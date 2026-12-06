@@ -1,0 +1,864 @@
+// Git: Fork-like Git client — repository tabs, branches/remotes/tags/stashes sidebar, commit graph,
+// commit details with diffs, local changes with file and hunk staging, fetch/pull/push/stash.
+import {
+  git as runGit, fs, h, store, toast, modal, prompt, confirmBox, alertBox, pickFolder, contextMenu, dropdown, splitter,
+  basename, dirname, join, bus, copyText, relTime, fmtDate, esc,
+} from "../core.js";
+import { currentView } from "../main.js";
+
+const COLORS = ["#4f8cff", "#e5534b", "#5fb760", "#d6a83a", "#a77bdb", "#44b3c2", "#e08a3c", "#d46ba8", "#8fbf3f", "#6c8ebf"];
+const ROW_H = 26, LANE_W = 14;
+const I = (d) => `<svg viewBox="0 0 24 24">${d}</svg>`;
+const ICONS = {
+  fetch: I('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
+  pull: I('<path d="M12 3v13M6 10l6 6 6-6"/><circle cx="12" cy="20" r="1.5"/>'),
+  push: I('<path d="M12 21V8M6 14l6-6 6 6"/><path d="M5 4h14"/>'),
+  stash: I('<path d="M4 7h16v4H4zM6 11v8h12v-8M10 15h4"/>'),
+  pop: I('<path d="M4 13h16v4H4zM12 3v7M9 7l3 3 3-3"/>'),
+  branch: I('<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 4-6 3-11 7"/>'),
+  merge: I('<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="15" r="2"/><path d="M6 7v10M7 6c3 6 6 8 9 9"/>'),
+  term: I('<path d="M4 6l6 6-6 6M12 18h8"/>'),
+  code: I('<path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/>'),
+  refresh: I('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>'),
+  tag: I('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.3"/>'),
+  remote: I('<path d="M4 15a5 5 0 0 1 3-9 6 6 0 0 1 11 2 4 4 0 0 1 0 8H7"/>'),
+  changes: I('<path d="M6 3h9l4 4v14H6z"/><path d="M10 13h5M12.5 10.5v5"/>'),
+  commits: I('<circle cx="12" cy="12" r="3"/><path d="M12 3v6M12 15v6"/>'),
+};
+
+export async function mount(el) {
+  const root = h("div", { class: "git-root" });
+  el.append(root);
+  const repoTabs = h("div", { class: "repo-tabs" });
+  const busyEl = h("div", { class: "busy", style: { display: "none" } }, h("span", { class: "spinner" }), h("span", { class: "busy-text" }));
+  const toolbar = h("div", { class: "toolbar", style: { position: "relative" } });
+  const body = h("div", { class: "git-body" });
+  root.append(repoTabs, toolbar, body);
+
+  let repos = store.get("git.repos", []); // [{path}]
+  let cur = null; // current repo state
+  const states = new Map();
+
+  // ---------- helpers ----------
+  const g = (args, opts) => runGit(cur.path, args, opts);
+  let busyCount = 0;
+  async function busy(text, fn) {
+    busyCount++;
+    busyEl.style.display = "flex";
+    busyEl.querySelector(".busy-text").textContent = text;
+    try { return await fn(); } finally { if (--busyCount === 0) busyEl.style.display = "none"; }
+  }
+  async function op(text, args, { refresh = true, quiet = false, input } = {}) {
+    try {
+      const r = await busy(text, () => g(args, { input }));
+      const out = (r.stdout + "\n" + r.stderr).trim();
+      if (!quiet) toast(out ? `${text}: xong\n${out.split("\n").slice(-4).join("\n")}` : `${text}: xong`, "ok");
+      return r;
+    } catch (e) {
+      alertBox(`${text} thất bại`, e.message);
+      return null;
+    } finally {
+      if (refresh) { await reload(); bus.emit("git-changed", cur.path); }
+    }
+  }
+
+  // ---------- repos ----------
+  function saveRepos() { store.set("git.repos", repos); store.set("git.active", cur?.path || null); }
+  async function openRepo(path) {
+    if (!path) return;
+    const r = await runGit(path, ["rev-parse", "--show-toplevel"], { allowFail: true }).catch((e) => ({ code: 1, stderr: e.message }));
+    if (r.code !== 0) {
+      if (await confirmBox("Không phải git repository", `${path}\nkhông nằm trong git repository. Khởi tạo repository mới tại đây?`, "git init")) {
+        try { await runGit(path, ["init"]); return openRepo(path); } catch (e) { return alertBox("git init thất bại", e.message); }
+      }
+      return;
+    }
+    const top = r.stdout.trim().replace(/\//g, "\\");
+    if (!repos.some((x) => x.path.toLowerCase() === top.toLowerCase())) repos.push({ path: top });
+    const rec = store.get("git.recent", []).filter((x) => x.toLowerCase() !== top.toLowerCase());
+    rec.unshift(top); store.set("git.recent", rec.slice(0, 15));
+    await selectRepo(repos.find((x) => x.path.toLowerCase() === top.toLowerCase()).path);
+  }
+  async function selectRepo(path) {
+    if (!states.has(path)) states.set(path, { path, view: "commits", showAll: true, filter: "", commits: [], status: null, refs: null, selSha: null, selFile: null, selChange: null });
+    cur = states.get(path);
+    saveRepos();
+    renderTabs();
+    renderLayout();
+    await reload();
+  }
+  function closeRepo(path) {
+    repos = repos.filter((x) => x.path !== path);
+    states.delete(path);
+    if (cur?.path === path) { cur = null; if (repos.length) return selectRepo(repos[repos.length - 1].path); }
+    saveRepos(); renderTabs(); renderLayout();
+  }
+  function renderTabs() {
+    repoTabs.replaceChildren(
+      ...repos.map((r) => h("div", { class: "repo-tab" + (cur?.path === r.path ? " active" : ""), title: r.path, onclick: () => selectRepo(r.path), onauxclick: (e) => e.button === 1 && closeRepo(r.path) },
+        basename(r.path), h("span", { class: "x", onclick: (e) => { e.stopPropagation(); closeRepo(r.path); } }, "✕"))),
+      h("div", { class: "repo-tab add", title: "Mở / clone repository", onclick: (e) => dropdown(e.currentTarget, [
+        { label: "Mở repository…", action: async () => openRepo(await pickFolder("Mở repository")) },
+        { label: "Clone repository…", action: () => cloneDialog() },
+        { label: "Khởi tạo repository mới…", action: () => initDialog() },
+      ]) }, "+"));
+  }
+  async function cloneDialog() {
+    const url = h("input", { class: "input", placeholder: "https://github.com/user/repo.git" });
+    const dir = h("input", { class: "input", value: store.get("git.cloneDir", "") });
+    const ok = await modal({ title: "Clone repository", width: "520px", body: h("div", {},
+      h("div", { class: "label" }, "URL"), url,
+      h("div", { class: "label", style: { marginTop: "8px" } }, "Thư mục cha"),
+      h("div", { class: "field-row" }, dir, h("button", { class: "btn", onclick: async () => { const d = await pickFolder("Chọn thư mục"); if (d) dir.value = d; } }, "…"))),
+    buttons: [{ label: "Huỷ", value: false }, { label: "Clone", value: true, primary: true }] });
+    if (!ok || !url.value.trim() || !dir.value.trim()) return;
+    store.set("git.cloneDir", dir.value.trim());
+    const name = basename(url.value.trim()).replace(/\.git$/, "");
+    try {
+      await busy("Đang clone…", () => runGit(dir.value.trim(), ["clone", "--progress", url.value.trim(), name]));
+      toast("Clone xong", "ok");
+      openRepo(join(dir.value.trim(), name));
+    } catch (e) { alertBox("Clone thất bại", e.message); }
+  }
+  async function initDialog() {
+    const d = await pickFolder("Chọn thư mục cho repository mới");
+    if (!d) return;
+    try { await runGit(d, ["init"]); openRepo(d); } catch (e) { alertBox("git init thất bại", e.message); }
+  }
+
+  // ---------- layout ----------
+  const side = h("div", { class: "git-side" });
+  const vsplit = h("div", { class: "vsplit" });
+  const main = h("div", { class: "git-main" });
+  splitter(vsplit, side, { key: "git.side", min: 160, max: 500 });
+
+  function renderLayout() {
+    if (!cur) {
+      toolbar.style.display = "none";
+      const rec = store.get("git.recent", []);
+      body.replaceChildren(h("div", { class: "git-empty" },
+        h("h2", {}, "DevSuite Git"),
+        h("div", { class: "muted" }, "Client Git kiểu Fork: đồ thị commit, stage từng hunk, branch, stash, fetch/pull/push."),
+        h("div", { class: "field-row" },
+          h("button", { class: "btn primary", onclick: async () => openRepo(await pickFolder("Mở repository")) }, "Mở repository"),
+          h("button", { class: "btn", onclick: () => cloneDialog() }, "Clone"),
+          h("button", { class: "btn", onclick: () => initDialog() }, "Khởi tạo")),
+        rec.length ? h("div", {}, h("div", { class: "muted", style: { margin: "10px 0 4px" } }, "Gần đây"), ...rec.slice(0, 8).map((p) => h("div", { class: "recent-repo", onclick: () => openRepo(p) }, p))) : null));
+      return;
+    }
+    toolbar.style.display = "";
+    body.replaceChildren(side, vsplit, main);
+    renderToolbar();
+  }
+  function tb(icon, label, title, fn, disabled) {
+    return h("button", { class: "tb-btn", title, disabled, onclick: fn }, h("span", { html: ICONS[icon] }), label);
+  }
+  function renderToolbar() {
+    const st = cur.status;
+    const ahead = st?.ahead || 0, behind = st?.behind || 0;
+    toolbar.replaceChildren(
+      tb("fetch", "Fetch", "git fetch --all --prune", () => op("Fetch", ["fetch", "--all", "--prune"])),
+      tb("pull", behind ? `Pull ↓${behind}` : "Pull", "git pull", (e) => pullMenu(e.currentTarget)),
+      tb("push", ahead ? `Push ↑${ahead}` : "Push", "git push", () => pushDialog()),
+      h("div", { class: "tb-sep" }),
+      tb("stash", "Stash", "Cất thay đổi (git stash)", () => stashDialog()),
+      tb("pop", "Pop", "Lấy lại stash mới nhất", () => op("Stash pop", ["stash", "pop"]), !(cur.refs?.stashes?.length)),
+      h("div", { class: "tb-sep" }),
+      tb("branch", "Branch", "Tạo branch mới", () => newBranchDialog()),
+      tb("merge", "Merge", "Merge branch vào branch hiện tại", (e) => mergeMenu(e.currentTarget)),
+      h("div", { class: "tb-sep" }),
+      tb("term", "Terminal", "Mở terminal tại repository", () => bus.emit("terminal-at", cur.path)),
+      tb("code", "Code", "Mở repository trong Code", () => bus.emit("open-folder-in-code", cur.path)),
+      h("div", { class: "tb-spacer" }),
+      h("div", { class: "muted", style: { marginRight: "10px", fontSize: "12px" } }, st ? (st.head ? `⎇ ${st.head}` : "HEAD tách rời") + (st.upstream ? `  →  ${st.upstream}` : "") : ""),
+      tb("refresh", "Làm mới", "Làm mới (F5)", () => reload()),
+      busyEl);
+  }
+  function pullMenu(anchor) {
+    dropdown(anchor, [
+      { label: "Pull (mặc định)", action: () => op("Pull", ["pull"]) },
+      { label: "Pull --rebase", action: () => op("Pull --rebase", ["pull", "--rebase"]) },
+      { label: "Pull --ff-only", action: () => op("Pull --ff-only", ["pull", "--ff-only"]) },
+    ]);
+  }
+  function mergeMenu(anchor) {
+    const head = cur.status?.head;
+    const items = (cur.refs?.locals || []).filter((b) => b.name !== head).map((b) => ({ label: b.name, action: () => mergeRef(b.name) }));
+    const rem = (cur.refs?.remotes || []).filter((b) => !b.name.endsWith("/HEAD")).slice(0, 30).map((b) => ({ label: b.name, action: () => mergeRef(b.name) }));
+    dropdown(anchor, items.length || rem.length ? [...items, items.length && rem.length ? "-" : null, ...rem] : [{ label: "Không có branch khác", disabled: true }]);
+  }
+
+  // ---------- loading ----------
+  async function reload() {
+    if (!cur) return;
+    const repo = cur;
+    try {
+      const [st, refs, log] = await Promise.all([loadStatus(), loadRefs(), loadLog()]);
+      if (repo !== cur) return;
+      Object.assign(cur, { status: st, refs, commits: log });
+      buildGraph();
+      renderToolbar();
+      renderSide();
+      renderMain();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+  async function loadStatus() {
+    const r = await g(["status", "--porcelain=v2", "--branch", "-z", "-uall"]);
+    const t = r.stdout.split("\0");
+    const s = { head: null, oid: null, upstream: null, ahead: 0, behind: 0, staged: [], unstaged: [], conflicts: 0 };
+    for (let i = 0; i < t.length; i++) {
+      const line = t[i];
+      if (!line) continue;
+      if (line.startsWith("# branch.head ")) { const v = line.slice(14); s.head = v === "(detached)" ? null : v; }
+      else if (line.startsWith("# branch.oid ")) s.oid = line.slice(13);
+      else if (line.startsWith("# branch.upstream ")) s.upstream = line.slice(18);
+      else if (line.startsWith("# branch.ab ")) { const m = line.match(/\+(\d+) -(\d+)/); if (m) { s.ahead = +m[1]; s.behind = +m[2]; } }
+      else if (line[0] === "1" || line[0] === "2") {
+        const f = line.split(" ");
+        const xy = f[1];
+        const path = f.slice(line[0] === "1" ? 8 : 9).join(" ");
+        const orig = line[0] === "2" ? t[++i] : null;
+        if (xy[0] !== ".") s.staged.push({ path, orig, st: xy[0] });
+        if (xy[1] !== ".") s.unstaged.push({ path, orig, st: xy[1] });
+      } else if (line[0] === "u") {
+        const f = line.split(" ");
+        s.unstaged.push({ path: f.slice(10).join(" "), st: "U", conflict: true });
+        s.conflicts++;
+      } else if (line[0] === "?") s.unstaged.push({ path: line.slice(2), st: "?", untracked: true });
+    }
+    return s;
+  }
+  async function loadRefs() {
+    const r = await g(["for-each-ref", "--format=%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)", "refs/heads", "refs/remotes", "refs/tags"]);
+    const refs = { locals: [], remotes: [], tags: [], stashes: [], bySha: {} };
+    const add = (sha, ref) => (refs.bySha[sha] ||= []).push(ref);
+    for (const line of r.stdout.split("\n")) {
+      if (!line) continue;
+      const [name, sha, up, track, head, peeled] = line.split("\x1f");
+      if (name.startsWith("refs/heads/")) { const b = { name: name.slice(11), sha, upstream: up, track, head: head === "*" }; refs.locals.push(b); add(sha, { type: b.head ? "head" : "local", name: b.name }); }
+      else if (name.startsWith("refs/remotes/")) { const b = { name: name.slice(13), sha }; refs.remotes.push(b); if (!b.name.endsWith("/HEAD")) add(sha, { type: "remote", name: b.name }); }
+      else if (name.startsWith("refs/tags/")) { const t = { name: name.slice(10), sha: peeled || sha }; refs.tags.push(t); add(t.sha, { type: "tag", name: t.name }); }
+    }
+    const s = await g(["stash", "list", "--format=%gd%x1f%H%x1f%s%x1f%ct"], { allowFail: true });
+    for (const line of s.stdout.split("\n")) {
+      if (!line) continue;
+      const [ref, sha, msg, ct] = line.split("\x1f");
+      refs.stashes.push({ ref, sha, msg, time: +ct });
+    }
+    const rm = await g(["remote"], { allowFail: true });
+    refs.remoteNames = rm.stdout.split("\n").filter(Boolean);
+    return refs;
+  }
+  async function loadLog() {
+    const args = ["log", "--date-order", "-n", "2000", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"];
+    if (cur.showAll) args.push("--branches", "--remotes", "--tags");
+    args.push("HEAD", "--");
+    const r = await g(args, { allowFail: true });
+    if (r.code !== 0) return []; // empty repository
+    return r.stdout.split("\x1e").map((x) => x.replace(/^\n/, "")).filter(Boolean).map((x) => {
+      const [sha, parents, an, ae, at, subject] = x.split("\x1f");
+      return { sha, parents: parents ? parents.split(" ") : [], author: an, email: ae, time: +at, subject };
+    });
+  }
+
+  // ---------- graph ----------
+  function buildGraph() {
+    const list = [];
+    const st = cur.status;
+    const dirty = st && (st.staged.length || st.unstaged.length);
+    if (dirty) list.push({ sha: "WIP", wip: true, parents: st.oid && st.oid !== "(initial)" ? [st.oid] : [], subject: `Thay đổi chưa commit (${st.staged.length + st.unstaged.length})`, author: "", time: Date.now() / 1000 });
+    list.push(...cur.commits);
+    const lanes = [];
+    let maxLanes = 1;
+    for (const c of list) {
+      const before = lanes.slice();
+      let idx = lanes.indexOf(c.sha);
+      if (idx === -1) { idx = lanes.indexOf(null); if (idx === -1) idx = lanes.length; }
+      const merging = [];
+      lanes.forEach((v, i) => { if (v === c.sha && i !== idx) { merging.push(i); lanes[i] = null; } });
+      lanes[idx] = c.parents[0] || null;
+      const outs = [];
+      c.parents.forEach((p, k) => {
+        if (k === 0) { outs.push(idx); return; }
+        let j = lanes.indexOf(p);
+        if (j === -1) { j = lanes.indexOf(null); if (j === -1) j = lanes.length; lanes[j] = p; }
+        outs.push(j);
+      });
+      while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+      c.g = { idx, before, merging, outs, after: lanes.slice() };
+      maxLanes = Math.max(maxLanes, before.length, lanes.length, idx + 1);
+    }
+    cur.rows = list;
+    cur.graphW = Math.min(maxLanes, 16) * LANE_W + 8;
+  }
+  function graphSvg(c) {
+    const { idx, before, merging, outs, after } = c.g;
+    const x = (i) => i * LANE_W + LANE_W / 2 + 2;
+    const mid = ROW_H / 2;
+    const col = (i) => COLORS[i % COLORS.length];
+    let s = "";
+    const line = (x1, y1, x2, y2, color) => {
+      s += x1 === x2 ? `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="2"/>`
+        : `<path d="M${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}" stroke="${color}" stroke-width="2" fill="none"/>`;
+    };
+    before.forEach((v, i) => {
+      if (v === null) return;
+      if (v === c.sha) line(x(i), 0, x(idx), mid, col(i));
+      else if (after[i] === v) line(x(i), 0, x(i), ROW_H, col(i));
+      else { const j = after.indexOf(v); if (j !== -1) line(x(i), 0, x(j), ROW_H, col(i)); }
+    });
+    merging.forEach((i) => { if (!before[i]) line(x(i), 0, x(idx), mid, col(i)); });
+    outs.forEach((j, k) => line(x(idx), mid, x(j), ROW_H, col(k === 0 ? idx : j)));
+    const dot = c.wip
+      ? `<circle cx="${x(idx)}" cy="${mid}" r="4.5" fill="var(--bg)" stroke="${col(idx)}" stroke-width="2" stroke-dasharray="2 2"/>`
+      : c.parents.length > 1 ? `<circle cx="${x(idx)}" cy="${mid}" r="4" fill="var(--bg)" stroke="${col(idx)}" stroke-width="2.5"/>`
+        : `<circle cx="${x(idx)}" cy="${mid}" r="4.5" fill="${col(idx)}"/>`;
+    return `<svg width="${cur.graphW}" height="${ROW_H}">${s}${dot}</svg>`;
+  }
+
+  // ---------- sidebar ----------
+  const collapsed = store.get("git.collapsed", { tags: true });
+  function renderSide() {
+    const r = cur.refs, st = cur.status;
+    if (!r || !st) return;
+    const nChanges = st.staged.length + st.unstaged.length;
+    const sec = (key, title, count, children) => {
+      const open = !collapsed[key];
+      return [h("div", { class: "sec", onclick: () => { collapsed[key] = open; store.set("git.collapsed", collapsed); renderSide(); } }, h("span", {}, (open ? "▾ " : "▸ ") + title), h("span", {}, count)), ...(open ? [children].flat() : [])];
+    };
+    const item = (icon, name, opts = {}) => h("div", { class: "item" + (opts.sel ? " sel" : "") + (opts.head ? " head" : "") + (opts.cls ? " " + opts.cls : ""), title: opts.title || name, onclick: opts.click, ondblclick: opts.dbl, oncontextmenu: opts.ctx },
+      h("span", { html: ICONS[icon] || "" }), h("span", { class: "nm" }, name), opts.extra || null);
+    // remotes grouped
+    const byRemote = {};
+    for (const b of r.remotes) { const [rm, ...rest] = b.name.split("/"); if (rest.join("/") === "HEAD") continue; (byRemote[rm] ||= []).push({ ...b, short: rest.join("/") }); }
+    side.replaceChildren(
+      item("changes", "Thay đổi chưa commit", { sel: cur.view === "changes", click: () => setView("changes"), extra: nChanges ? h("span", { class: "badge" }, nChanges) : null }),
+      item("commits", "Tất cả commit", { sel: cur.view === "commits", click: () => setView("commits") }),
+      ...sec("branches", "Branches", r.locals.length, r.locals.map((b) => item("branch", b.name, {
+        head: b.head, title: b.name + (b.upstream ? ` → ${b.upstream}` : ""),
+        extra: b.track ? h("span", { class: "trk" }, b.track.replace("[", "").replace("]", "").replace("ahead ", "↑").replace("behind ", "↓")) : null,
+        click: () => jumpTo(b.sha), dbl: () => !b.head && checkout(b.name), ctx: (e) => branchMenu(e, b),
+      }))),
+      ...sec("remotes", "Remotes", r.remoteNames.length, Object.keys(byRemote).length ? Object.entries(byRemote).map(([rm, list]) => h("div", {},
+        item("remote", rm, { ctx: (e) => contextMenu(e, [{ label: `Fetch ${rm}`, action: () => op(`Fetch ${rm}`, ["fetch", rm, "--prune"]) }, { label: "Copy URL", action: async () => copyText((await g(["remote", "get-url", rm])).stdout.trim()) }]) }),
+        h("div", { class: "group" }, list.map((b) => item("branch", b.short, { title: b.name, click: () => jumpTo(b.sha), dbl: () => checkoutRemote(b.name), ctx: (e) => remoteBranchMenu(e, b) }))))) : r.remoteNames.map((rm) => item("remote", rm))),
+      ...sec("tags", "Tags", r.tags.length, r.tags.map((t) => item("tag", t.name, { click: () => jumpTo(t.sha), ctx: (e) => tagMenu(e, t) }))),
+      ...sec("stashes", "Stashes", r.stashes.length, r.stashes.map((s) => item("stash", s.msg, { title: `${s.ref}: ${s.msg}`, sel: cur.view === "commits" && cur.selSha === s.sha, click: () => { setView("commits", false); selectCommit({ sha: s.sha, stash: s }); }, ctx: (e) => stashMenu(e, s) }))),
+    );
+  }
+  function setView(v, render = true) {
+    cur.view = v;
+    if (render) { renderSide(); renderMain(); }
+  }
+
+  // ---------- main area ----------
+  let listEl, diffEl, filesEl, infoEl;
+  function renderMain() {
+    if (cur.view === "changes") return renderChanges();
+    renderCommits();
+  }
+
+  // ===== commits view =====
+  function renderCommits() {
+    const filterIn = h("input", { class: "input", placeholder: "Lọc theo message, tác giả, SHA…", value: cur.filter });
+    filterIn.oninput = () => { cur.filter = filterIn.value; drawList(true); };
+    const allChk = h("input", { type: "checkbox" });
+    allChk.checked = cur.showAll;
+    allChk.onchange = async () => { cur.showAll = allChk.checked; await reload(); };
+    listEl = h("div", { class: "commit-list", tabindex: "0" });
+    const spacer = h("div", { style: { position: "relative" } });
+    listEl.append(spacer);
+    listEl.onscroll = () => drawList();
+    listEl.onkeydown = (e) => {
+      const rows = visibleRows();
+      const i = rows.findIndex((c) => c.sha === cur.selSha);
+      if (e.key === "ArrowDown" && i < rows.length - 1) { e.preventDefault(); selectCommit(rows[i + 1]); ensureVisible(i + 1); }
+      if (e.key === "ArrowUp" && i > 0) { e.preventDefault(); selectCommit(rows[i - 1]); ensureVisible(i - 1); }
+    };
+    const top = h("div", { class: "git-top" },
+      h("div", { class: "commit-filter" }, filterIn, h("label", { class: "check" }, allChk, "Tất cả branch"), h("span", { class: "tb-spacer" }), h("span", { class: "muted", style: { fontSize: "12px" } }, `${cur.commits.length} commit`)),
+      h("div", { class: "commit-head-row" }, h("span", { style: { flex: 1, paddingLeft: "10px" } }, "Mô tả"), h("span", { style: { width: "150px" } }, "Tác giả"), h("span", { style: { width: "130px" } }, "Ngày"), h("span", { style: { width: "70px" } }, "SHA")),
+      listEl);
+    const hs = h("div", { class: "hsplit" });
+    infoEl = h("div", { class: "details-info" });
+    filesEl = h("div", { class: "file-list" });
+    diffEl = h("div", { class: "diff-view" });
+    const filesBox = h("div", { class: "details-files" }, infoEl, filesEl);
+    const fs2 = h("div", { class: "vsplit" });
+    const bottom = h("div", { class: "git-bottom" }, h("div", { class: "details" }, filesBox, fs2, diffEl));
+    splitter(hs, bottom, { vertical: true, invert: true, key: "git.bottom", min: 100, max: 1200 });
+    splitter(fs2, filesBox, { key: "git.files", min: 180, max: 700 });
+    main.replaceChildren(top, hs, bottom);
+    drawList(true);
+    if (cur.selSha) { const c = cur.rows.find((x) => x.sha === cur.selSha); if (c) selectCommit(c, true); else if (cur.selStash) selectCommit({ sha: cur.selSha, stash: cur.selStash }, true); else showNoCommit(); }
+    else showNoCommit();
+  }
+  function showNoCommit() { infoEl.replaceChildren(h("div", { class: "muted" }, "Chọn một commit để xem chi tiết.")); filesEl.replaceChildren(); diffEl.replaceChildren(); }
+  let filtered = null;
+  function visibleRows() { return filtered || cur.rows || []; }
+  function ensureVisible(i) {
+    const y = i * ROW_H;
+    if (y < listEl.scrollTop) listEl.scrollTop = y;
+    else if (y + ROW_H > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = y + ROW_H - listEl.clientHeight;
+  }
+  function drawList(recompute) {
+    if (!listEl) return;
+    if (recompute) {
+      const q = cur.filter.trim().toLowerCase();
+      filtered = q ? cur.rows.filter((c) => !c.wip && (c.subject.toLowerCase().includes(q) || c.author.toLowerCase().includes(q) || c.sha.startsWith(q) || (c.email || "").toLowerCase().includes(q))) : null;
+    }
+    const rows = visibleRows();
+    const spacer = listEl.firstChild;
+    spacer.style.height = rows.length * ROW_H + "px";
+    const start = Math.max(0, Math.floor(listEl.scrollTop / ROW_H) - 10);
+    const end = Math.min(rows.length, start + Math.ceil(listEl.clientHeight / ROW_H) + 25);
+    const frag = [];
+    const showGraph = !filtered;
+    for (let i = start; i < end; i++) {
+      const c = rows[i];
+      const refs = (cur.refs?.bySha[c.sha] || []).slice().sort((a, b) => ["head", "local", "remote", "tag"].indexOf(a.type) - ["head", "local", "remote", "tag"].indexOf(b.type));
+      const stash = cur.refs?.stashes.find((s) => s.sha === c.sha);
+      const row = h("div", { class: "commit-row" + (c.sha === cur.selSha ? " sel" : "") + (c.wip ? " wip" : ""), style: { top: i * ROW_H + "px" } },
+        showGraph ? h("div", { class: "c-graph", html: graphSvg(c) }) : h("div", { style: { width: "10px" } }),
+        h("div", { class: "c-msg" }, ...refs.map((r) => h("span", { class: "ref " + r.type, title: r.name }, (r.type === "tag" ? "🏷 " : "") + r.name)), stash ? h("span", { class: "ref stash" }, stash.ref) : null, h("span", { class: "subj", title: c.subject }, c.subject)),
+        h("div", { class: "c-author", title: c.email || "" }, c.author),
+        h("div", { class: "c-date", title: c.wip ? "" : fmtDate(c.time) }, c.wip ? "" : relTime(c.time)),
+        h("div", { class: "c-sha" }, c.wip ? "" : c.sha.slice(0, 7)));
+      row.onclick = () => selectCommit(c);
+      row.ondblclick = () => { if (c.wip) setView("changes"); };
+      row.oncontextmenu = (e) => { if (!c.wip) { selectCommit(c); commitMenu(e, c); } };
+      frag.push(row);
+    }
+    spacer.replaceChildren(...frag);
+  }
+  function jumpTo(sha) {
+    if (cur.view !== "commits") setView("commits");
+    cur.filter = "";
+    const rows = visibleRows();
+    const i = rows.findIndex((c) => c.sha === sha);
+    if (i === -1) return toast("Commit không nằm trong 2000 commit gần nhất", "error");
+    selectCommit(rows[i]);
+    listEl.scrollTop = Math.max(0, i * ROW_H - listEl.clientHeight / 2);
+    drawList();
+  }
+  async function selectCommit(c, keepFile = false) {
+    if (c.wip) { cur.selSha = "WIP"; drawList(); return showWipSummary(); }
+    if (cur.selSha !== c.sha) keepFile = false;
+    cur.selSha = c.sha;
+    cur.selStash = c.stash || null;
+    drawList();
+    if (!infoEl) return;
+    const sha = c.sha;
+    const meta = (await g(["show", "-s", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B", sha])).stdout;
+    if (cur.selSha !== sha) return;
+    const [H, P, an, ae, at, cn, ct, msg] = meta.split("\x1f");
+    const parents = P ? P.trim().split(" ") : [];
+    const [subject, ...rest] = msg.trim().split("\n");
+    infoEl.replaceChildren(
+      h("div", { class: "kv" },
+        h("b", {}, "SHA"), h("a", { title: "Copy", onclick: () => copyText(H) }, H.slice(0, 12)),
+        h("b", {}, "Tác giả"), h("span", {}, `${an} <${ae}>`),
+        h("b", {}, "Ngày"), h("span", {}, fmtDate(+at) + (cn !== an ? `  (commit bởi ${cn})` : "")),
+        parents.length ? h("b", {}, parents.length > 1 ? "Parents" : "Parent") : null,
+        parents.length ? h("span", {}, ...parents.map((p) => h("a", { onclick: () => jumpTo(p), style: { marginRight: "8px" } }, p.slice(0, 7)))) : null),
+      h("div", { class: "msg" }, subject, rest.join("\n").trim() ? h("div", { class: "body" }, rest.join("\n").trim()) : null));
+    // files: diff against first parent (stash: against its base)
+    const base = parents[0];
+    const r = base ? await g(["diff", "--name-status", "-M", "-z", base, sha]) : await g(["diff-tree", "--no-commit-id", "--root", "-r", "--name-status", "-M", "-z", sha]);
+    if (cur.selSha !== sha) return;
+    const files = parseNameStatus(r.stdout, !base);
+    if (c.stash && parents[2]) { // untracked files stored in the third parent
+      const u = await g(["diff-tree", "--no-commit-id", "--root", "-r", "--name-status", "-z", parents[2]], { allowFail: true });
+      files.push(...parseNameStatus(u.stdout, true).map((f) => ({ ...f, untrackedOf: parents[2] })));
+    }
+    cur.commitFiles = files;
+    filesEl.replaceChildren(...files.map((f) => fileRow(f, () => showCommitFile(sha, base, f), (e) => contextMenu(e, [
+      { label: "Mở file trong Code", action: () => bus.emit("open-in-code", join(cur.path, f.path.replace(/\//g, "\\"))) },
+      { label: "Copy đường dẫn", action: () => copyText(f.path) },
+      { label: "Khôi phục file về phiên bản này", action: () => op("Checkout file", ["checkout", sha, "--", f.path]) },
+    ]))));
+    const pick = (keepFile && files.find((f) => f.path === cur.selFile)) || files[0];
+    if (pick) showCommitFile(sha, base, pick); else diffEl.replaceChildren(h("div", { class: "empty" }, "Commit không thay đổi file nào."));
+  }
+  function parseNameStatus(out, root) {
+    const t = out.split("\0").filter((x, i, a) => !(x === "" && i === a.length - 1));
+    const files = [];
+    let i = root && t[0] && /^[0-9a-f]{40}$/.test(t[0]) ? 1 : 0;
+    for (; i < t.length; i++) {
+      const s = t[i];
+      if (!s) continue;
+      const code = s[0];
+      if (code === "R" || code === "C") { files.push({ st: code, orig: t[i + 1], path: t[i + 2] }); i += 2; }
+      else { files.push({ st: code, path: t[i + 1] }); i += 1; }
+    }
+    return files;
+  }
+  function fileRow(f, click, ctx, extra) {
+    const name = basename(f.path), dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+    const badge = f.st === "?" ? "+" : f.st;
+    const row = h("div", { class: "file-row" + (cur.selFile === f.path ? " sel" : ""), title: (f.orig ? f.orig + " → " : "") + f.path },
+      h("span", { class: "st-badge st-" + (f.st === "?" ? "Q" : f.st) }, badge), h("span", { class: "fname" }, name), h("span", { class: "fdir" }, dir), extra || null);
+    row.onclick = () => { row.parentElement?.querySelectorAll(".file-row.sel").forEach((x) => x.classList.remove("sel")); row.classList.add("sel"); click(); };
+    if (ctx) row.oncontextmenu = ctx;
+    return row;
+  }
+  async function showCommitFile(sha, base, f) {
+    cur.selFile = f.path;
+    const args = f.untrackedOf ? ["show", "--format=", f.untrackedOf, "--", f.path]
+      : base ? ["diff", "-M", base, sha, "--", ...(f.orig ? [f.orig] : []), f.path] : ["show", "--format=", "-M", sha, "--", f.path];
+    const r = await g(args, { allowFail: true });
+    renderDiff(diffEl, r.stdout, { title: f.path, status: f.st });
+  }
+  function showWipSummary() {
+    const st = cur.status;
+    infoEl.replaceChildren(h("div", {}, h("b", {}, "Thay đổi chưa commit"), h("div", { class: "muted" }, `${st.staged.length} file đã stage, ${st.unstaged.length} file chưa stage`), h("button", { class: "btn primary", style: { marginTop: "8px" }, onclick: () => setView("changes") }, "Mở Local Changes")));
+    filesEl.replaceChildren(...[...st.staged, ...st.unstaged].map((f) => fileRow(f, () => { setView("changes"); })));
+    diffEl.replaceChildren();
+  }
+
+  // ===== changes view =====
+  function renderChanges() {
+    const st = cur.status;
+    if (!st) return;
+    const unstagedList = h("div", { class: "file-list" });
+    const stagedList = h("div", { class: "file-list" });
+    diffEl = h("div", { class: "diff-view" });
+    const msg = h("textarea", { class: "input", placeholder: "Commit message (Ctrl+Enter)" });
+    msg.value = cur.draftMsg || "";
+    msg.oninput = () => (cur.draftMsg = msg.value);
+    const amend = h("input", { type: "checkbox" });
+    amend.checked = !!cur.amend;
+    amend.onchange = async () => {
+      cur.amend = amend.checked;
+      if (amend.checked && !msg.value.trim()) { const r = await g(["log", "-1", "--format=%B"], { allowFail: true }); msg.value = r.stdout.trim(); cur.draftMsg = msg.value; }
+    };
+    const pushAfter = h("input", { type: "checkbox" });
+    pushAfter.checked = store.get("git.pushAfter", false);
+    pushAfter.onchange = () => store.set("git.pushAfter", pushAfter.checked);
+    const commitBtn = h("button", { class: "btn primary", disabled: !st.staged.length && !amend.checked }, st.staged.length ? `Commit ${st.staged.length} file` : "Commit");
+    const doCommit = async () => {
+      if (!msg.value.trim()) return toast("Nhập commit message", "error");
+      if (!st.staged.length && !amend.checked) return toast("Chưa có file nào được stage", "error");
+      const args = ["commit", "-F", "-"];
+      if (amend.checked) args.push("--amend");
+      const r = await op("Commit", args, { input: msg.value, quiet: true, refresh: false });
+      if (r) {
+        cur.draftMsg = ""; cur.amend = false;
+        toast("Đã commit: " + msg.value.split("\n")[0], "ok");
+        if (pushAfter.checked) await pushCurrent();
+      }
+      await reload(); bus.emit("git-changed", cur.path);
+    };
+    commitBtn.onclick = doCommit;
+    msg.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) doCommit(); };
+
+    const conflictBar = st.conflicts ? h("div", { class: "changes-sec-head", style: { color: "var(--orange)" } }, `⚠ ${st.conflicts} file xung đột`, h("span", { class: "grow" }),
+      h("button", { class: "btn", onclick: () => op("Merge --abort", ["merge", "--abort"]) }, "Huỷ merge"),
+      h("button", { class: "btn", onclick: () => op("Rebase --abort", ["rebase", "--abort"]) }, "Huỷ rebase"),
+      h("button", { class: "btn", onclick: () => op("Rebase --continue", ["-c", "core.editor=true", "rebase", "--continue"]) }, "Tiếp tục rebase")) : null;
+
+    const left = h("div", { class: "changes-left" },
+      conflictBar,
+      h("div", { class: "changes-sec" },
+        h("div", { class: "changes-sec-head" }, `Chưa stage (${st.unstaged.length})`, h("span", { class: "grow" }),
+          st.unstaged.length ? h("button", { class: "btn", onclick: () => op("Stage tất cả", ["add", "-A"], { quiet: true }) }, "Stage tất cả") : null),
+        unstagedList),
+      h("div", { class: "changes-sec" },
+        h("div", { class: "changes-sec-head" }, `Đã stage (${st.staged.length})`, h("span", { class: "grow" }),
+          st.staged.length ? h("button", { class: "btn", onclick: () => unstage(st.staged.map((f) => f.path)) }, "Bỏ stage tất cả") : null),
+        stagedList),
+      h("div", { class: "commit-box" }, msg,
+        h("div", { class: "row" }, h("label", { class: "check" }, amend, "Amend"), h("label", { class: "check" }, pushAfter, "Push sau khi commit"), h("span", { class: "tb-spacer" }), commitBtn)));
+    const vs = h("div", { class: "vsplit" });
+    splitter(vs, left, { key: "git.changes", min: 240, max: 800 });
+    main.replaceChildren(h("div", { class: "changes" }, left, vs, diffEl));
+
+    const fullPath = (p) => join(cur.path, p.replace(/\//g, "\\"));
+    unstagedList.replaceChildren(...st.unstaged.map((f) => fileRow(f, () => showChange(f, false), (e) => contextMenu(e, [
+      { label: "Stage", action: () => op("Stage", ["add", "--", f.path], { quiet: true }) },
+      { label: f.untracked ? "Xoá file (chưa được track)" : "Huỷ thay đổi (discard)", danger: true, action: () => discard([f]) },
+      "-",
+      f.conflict && { label: "Đánh dấu đã giải quyết", action: () => op("Resolve", ["add", "--", f.path], { quiet: true }) },
+      f.conflict && { label: "Dùng bản của mình (ours)", action: () => op("Ours", ["checkout", "--ours", "--", f.path], { quiet: true }) },
+      f.conflict && { label: "Dùng bản của họ (theirs)", action: () => op("Theirs", ["checkout", "--theirs", "--", f.path], { quiet: true }) },
+      f.conflict && "-",
+      { label: "Mở trong Code", action: () => bus.emit("open-in-code", fullPath(f.path)) },
+      { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", fullPath(f.path)) },
+      { label: "Copy đường dẫn", action: () => copyText(f.path) },
+      f.untracked && { label: "Thêm vào .gitignore", action: () => ignore(f.path) },
+    ]), h("button", { class: "icon-btn act-x", title: "Stage", onclick: (e) => { e.stopPropagation(); op("Stage", ["add", "--", f.path], { quiet: true }); } }, "+"))));
+    stagedList.replaceChildren(...st.staged.map((f) => fileRow(f, () => showChange(f, true), (e) => contextMenu(e, [
+      { label: "Bỏ stage", action: () => unstage([f.path]) },
+      { label: "Mở trong Code", action: () => bus.emit("open-in-code", fullPath(f.path)) },
+      { label: "Copy đường dẫn", action: () => copyText(f.path) },
+    ]), h("button", { class: "icon-btn act-x", title: "Bỏ stage", onclick: (e) => { e.stopPropagation(); unstage([f.path]); } }, "−"))));
+    for (const el of [unstagedList, stagedList]) el.ondblclick = (e) => { const row = e.target.closest(".file-row"); if (!row) return; const i = [...el.children].indexOf(row); const f = (el === unstagedList ? st.unstaged : st.staged)[i]; if (f) el === unstagedList ? op("Stage", ["add", "--", f.path], { quiet: true }) : unstage([f.path]); };
+
+    const sel = cur.selChange && (cur.selChange.staged ? st.staged : st.unstaged).find((f) => f.path === cur.selChange.path);
+    const first = sel ? [sel, cur.selChange.staged] : st.unstaged[0] ? [st.unstaged[0], false] : st.staged[0] ? [st.staged[0], true] : null;
+    if (first) { cur.selFile = first[0].path; showChange(first[0], first[1]); [...(first[1] ? stagedList : unstagedList).children].forEach((r) => r.classList.toggle("sel", r.title.endsWith(first[0].path))); }
+    else diffEl.replaceChildren(h("div", { class: "empty" }, "Không có thay đổi. Working tree sạch."));
+  }
+  async function showChange(f, staged) {
+    cur.selChange = { path: f.path, staged };
+    cur.selFile = f.path;
+    if (f.untracked) {
+      const r = await fs.read(join(cur.path, f.path.replace(/\//g, "\\"))).catch((e) => ({ error: e.message }));
+      if (r.binary || r.error) return diffEl.replaceChildren(h("div", { class: "empty" }, r.error || "File nhị phân"));
+      const lines = r.content.replace(/\r\n/g, "\n").split("\n");
+      if (lines[lines.length - 1] === "") lines.pop();
+      const text = `--- /dev/null\n+++ b/${f.path}\n@@ -0,0 +1,${lines.length} @@\n` + lines.map((l) => "+" + l).join("\n");
+      return renderDiff(diffEl, text, { title: f.path, status: "?" });
+    }
+    const r = await g(staged ? ["diff", "--cached", "-M", "--", f.path] : ["diff", "--", f.path], { allowFail: true });
+    renderDiff(diffEl, r.stdout, { title: f.path, status: f.st, hunks: f.conflict ? null : staged ? "staged" : "unstaged" });
+  }
+  async function unstage(paths) {
+    const hasHead = cur.status?.oid && cur.status.oid !== "(initial)";
+    await op("Bỏ stage", hasHead ? ["restore", "--staged", "--", ...paths] : ["rm", "--cached", "-r", "-q", "--", ...paths], { quiet: true });
+  }
+  async function discard(files) {
+    if (!(await confirmBox("Huỷ thay đổi", `Huỷ thay đổi của ${files.length === 1 ? files[0].path : files.length + " file"}?\nKhông thể hoàn tác.`, "Huỷ thay đổi", true))) return;
+    const untracked = files.filter((f) => f.untracked).map((f) => f.path);
+    const tracked = files.filter((f) => !f.untracked).map((f) => f.path);
+    if (tracked.length) await op("Discard", ["checkout", "--", ...tracked], { quiet: true });
+    if (untracked.length) await op("Xoá file", ["clean", "-f", "--", ...untracked], { quiet: true });
+  }
+  async function ignore(path) {
+    const gi = join(cur.path, ".gitignore");
+    const r = await fs.read(gi).catch(() => ({ content: "" }));
+    const content = (r.content || "").replace(/\s*$/, "");
+    await fs.write(gi, (content ? content + "\n" : "") + path + "\n");
+    reload();
+  }
+
+  // ---------- diff renderer ----------
+  function renderDiff(target, text, { title, status, hunks } = {}) {
+    const wrap = store.get("git.diffWrap", false);
+    target.classList.toggle("diff-wrap", wrap);
+    const head = h("div", { class: "diff-file-head" }, h("span", { class: "st-badge st-" + (status === "?" ? "Q" : status || "M") }, status === "?" ? "+" : status || "M"), h("span", { class: "grow" }, title || ""),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: wrap || null, onchange: (e) => { store.set("git.diffWrap", e.target.checked); target.classList.toggle("diff-wrap", e.target.checked); } }), "Wrap"),
+      title && cur ? h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, title.replace(/\//g, "\\"))) }, "Mở trong Code") : null);
+    if (!text.trim()) { target.replaceChildren(head, h("div", { class: "empty" }, "Không có khác biệt (hoặc chỉ đổi mode).")); return; }
+    if (/^Binary files /m.test(text)) { target.replaceChildren(head, h("div", { class: "empty" }, "File nhị phân đã thay đổi.")); return; }
+    const lines = text.split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    let header = [];
+    const out = [];
+    let oldN = 0, newN = 0, hunk = null;
+    const LIMIT = 6000;
+    let shown = 0;
+    for (const raw of lines) {
+      const l = raw.replace(/\r$/, "");
+      if (!hunk && !raw.startsWith("@@")) { header.push(raw); continue; }
+      if (raw.startsWith("diff --git")) { header = [raw]; hunk = null; continue; }
+      if (raw.startsWith("@@")) {
+        const m = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+        oldN = +m?.[1] || 0; newN = +m?.[2] || 0;
+        hunk = { header: header.slice(), lines: [raw] };
+        const hk = hunk;
+        const btns = hunks ? h("span", { class: "hunk-btns" },
+          hunks === "unstaged" ? h("button", { class: "btn", onclick: () => applyHunk(hk, ["apply", "--cached", "--whitespace=nowarn", "-"], "Stage hunk") }, "Stage hunk") : null,
+          hunks === "unstaged" ? h("button", { class: "btn", onclick: async () => { if (await confirmBox("Huỷ hunk", "Huỷ thay đổi trong hunk này? Không thể hoàn tác.", "Huỷ hunk", true)) applyHunk(hk, ["apply", "-R", "--whitespace=nowarn", "-"], "Discard hunk"); } }, "Huỷ hunk") : null,
+          hunks === "staged" ? h("button", { class: "btn", onclick: () => applyHunk(hk, ["apply", "--cached", "-R", "--whitespace=nowarn", "-"], "Unstage hunk") }, "Bỏ stage hunk") : null) : null;
+        out.push(h("tr", { class: "hunk" }, h("td", { class: "ln" }), h("td", { class: "ln" }), h("td", { class: "code" }, btns, l)));
+        continue;
+      }
+      hunk.lines.push(raw);
+      if (++shown > LIMIT) continue;
+      const c = l[0], body = l.slice(1);
+      if (c === "+") out.push(h("tr", { class: "add" }, h("td", { class: "ln" }), h("td", { class: "ln" }, newN++), h("td", { class: "code" }, "+" + body)));
+      else if (c === "-") out.push(h("tr", { class: "del" }, h("td", { class: "ln" }, oldN++), h("td", { class: "ln" }), h("td", { class: "code" }, "-" + body)));
+      else if (c === "\\") out.push(h("tr", { class: "meta" }, h("td", { class: "ln" }), h("td", { class: "ln" }), h("td", { class: "code" }, l)));
+      else out.push(h("tr", {}, h("td", { class: "ln" }, oldN++), h("td", { class: "ln" }, newN++), h("td", { class: "code" }, " " + body)));
+    }
+    if (shown > LIMIT) out.push(h("tr", { class: "meta" }, h("td", {}), h("td", {}), h("td", { class: "code" }, `… còn ${shown - LIMIT} dòng nữa không hiển thị`)));
+    target.replaceChildren(head, h("table", { class: "diff-table" }, h("tbody", {}, out)));
+  }
+  async function applyHunk(hunk, args, label) {
+    const patch = hunk.header.filter((l) => /^(diff --git|index |--- |\+\+\+ |new file mode|deleted file mode|old mode|new mode)/.test(l)).join("\n") + "\n" + hunk.lines.join("\n") + "\n";
+    await op(label, args, { input: patch, quiet: true });
+  }
+
+  // ---------- operations ----------
+  async function checkout(name) {
+    await op(`Checkout ${name}`, ["checkout", name]);
+  }
+  async function checkoutRemote(full) {
+    const short = full.split("/").slice(1).join("/");
+    const local = cur.refs.locals.find((b) => b.name === short);
+    if (local) return checkout(short);
+    await op(`Checkout ${short}`, ["checkout", "-b", short, "--track", full]);
+  }
+  async function mergeRef(ref) {
+    const head = cur.status?.head || "HEAD";
+    const ff = h("select", { class: "input" }, h("option", { value: "" }, "Mặc định (fast-forward nếu được)"), h("option", { value: "--no-ff" }, "Luôn tạo merge commit (--no-ff)"), h("option", { value: "--ff-only" }, "Chỉ fast-forward (--ff-only)"), h("option", { value: "--squash" }, "Squash"));
+    const ok = await modal({ title: "Merge", body: h("div", {}, h("div", { class: "confirm-text" }, `Merge "${ref}" vào "${head}"`), h("div", { class: "label", style: { marginTop: "8px" } }, "Kiểu merge"), ff), buttons: [{ label: "Huỷ", value: false }, { label: "Merge", value: true, primary: true }] });
+    if (!ok) return;
+    await op(`Merge ${ref}`, ["-c", "core.editor=true", "merge", "--no-edit", ...(ff.value ? [ff.value] : []), ref]);
+  }
+  async function rebaseOnto(ref) {
+    if (!(await confirmBox("Rebase", `Rebase "${cur.status?.head}" lên "${ref}"?`, "Rebase"))) return;
+    await op(`Rebase lên ${ref}`, ["-c", "core.editor=true", "rebase", ref]);
+  }
+  async function newBranchDialog(at) {
+    const name = h("input", { class: "input", placeholder: "feature/ten-branch" });
+    const co = h("input", { type: "checkbox", checked: true });
+    const ok = await modal({ title: "Tạo branch", body: h("div", {},
+      h("div", { class: "label" }, "Tên branch"), name,
+      h("div", { class: "muted", style: { margin: "6px 0", fontSize: "12px" } }, "Từ: " + (at ? at.slice(0, 7) : cur.status?.head || "HEAD")),
+      h("label", { class: "check" }, co, "Checkout sau khi tạo")),
+    buttons: [{ label: "Huỷ", value: false }, { label: "Tạo", value: true, primary: true }] });
+    const n = name.value.trim();
+    if (!ok || !n) return;
+    await op(`Tạo branch ${n}`, co.checked ? ["checkout", "-b", n, ...(at ? [at] : [])] : ["branch", n, ...(at ? [at] : [])]);
+  }
+  async function stashDialog() {
+    const msgIn = h("input", { class: "input", placeholder: "Mô tả (tuỳ chọn)" });
+    const untracked = h("input", { type: "checkbox", checked: true });
+    const staged = h("input", { type: "checkbox" });
+    const ok = await modal({ title: "Stash", body: h("div", {}, msgIn, h("label", { class: "check", style: { marginTop: "8px" } }, untracked, "Gồm cả file chưa track (-u)"), h("label", { class: "check" }, staged, "Chỉ các thay đổi đã stage (--staged)")), buttons: [{ label: "Huỷ", value: false }, { label: "Stash", value: true, primary: true }] });
+    if (!ok) return;
+    const args = ["stash", "push"];
+    if (untracked.checked && !staged.checked) args.push("-u");
+    if (staged.checked) args.push("--staged");
+    if (msgIn.value.trim()) args.push("-m", msgIn.value.trim());
+    await op("Stash", args);
+  }
+  async function pushCurrent() {
+    const st = cur.status;
+    if (!st.head) return toast("HEAD đang tách rời — không push được", "error");
+    if (st.upstream) return op("Push", ["push"]);
+    const rm = cur.refs.remoteNames[0];
+    if (!rm) return alertBox("Push", "Repository chưa có remote. Thêm remote: git remote add origin <url>");
+    return op(`Push ${st.head} → ${rm}`, ["push", "-u", rm, st.head]);
+  }
+  async function pushDialog() {
+    const st = cur.status;
+    if (!st?.head) return toast("HEAD đang tách rời — không push được", "error");
+    const remotes = cur.refs.remoteNames;
+    if (!remotes.length) {
+      const url = await prompt("Thêm remote 'origin'", "", { label: "Repository chưa có remote. Nhập URL:" });
+      if (!url) return;
+      if (!(await op("Thêm remote", ["remote", "add", "origin", url.trim()], { quiet: true }))) return;
+      return pushDialog();
+    }
+    const rmSel = h("select", { class: "input" }, remotes.map((r) => h("option", { value: r }, r)));
+    if (st.upstream) rmSel.value = st.upstream.split("/")[0];
+    const branchIn = h("input", { class: "input", value: st.upstream ? st.upstream.split("/").slice(1).join("/") : st.head });
+    const up = h("input", { type: "checkbox", checked: !st.upstream });
+    const tags = h("input", { type: "checkbox" });
+    const force = h("input", { type: "checkbox" });
+    const ok = await modal({ title: `Push "${st.head}"`, body: h("div", {},
+      h("div", { class: "label" }, "Remote"), rmSel,
+      h("div", { class: "label", style: { marginTop: "8px" } }, "Branch đích"), branchIn,
+      h("label", { class: "check", style: { marginTop: "8px" } }, up, "Đặt upstream (-u)"),
+      h("label", { class: "check" }, tags, "Push cả tags"),
+      h("label", { class: "check" }, force, "Force (--force-with-lease)")),
+    buttons: [{ label: "Huỷ", value: false }, { label: "Push", value: true, primary: true }] });
+    if (!ok) return;
+    const args = ["push"];
+    if (up.checked) args.push("-u");
+    if (tags.checked) args.push("--tags");
+    if (force.checked) args.push("--force-with-lease");
+    args.push(rmSel.value, `${st.head}:${branchIn.value.trim() || st.head}`);
+    await op("Push", args);
+  }
+
+  // ---------- context menus ----------
+  function branchMenu(e, b) {
+    const head = cur.status?.head;
+    contextMenu(e, [
+      { label: "Checkout", disabled: b.head, action: () => checkout(b.name) },
+      { label: `Merge "${b.name}" vào "${head}"`, disabled: b.head || !head, action: () => mergeRef(b.name) },
+      { label: `Rebase "${head}" lên "${b.name}"`, disabled: b.head || !head, action: () => rebaseOnto(b.name) },
+      "-",
+      { label: "Tạo branch từ đây…", action: () => newBranchDialog(b.name) },
+      { label: "Đổi tên…", action: async () => { const n = await prompt("Đổi tên branch", b.name); if (n && n !== b.name) op("Đổi tên branch", ["branch", "-m", b.name, n.trim()]); } },
+      b.head && { label: "Push…", action: () => pushDialog() },
+      b.upstream && !b.head && { label: `Fast-forward từ ${b.upstream}`, action: () => op("Fast-forward", ["fetch", ".", `${b.upstream}:${b.name}`]) },
+      "-",
+      { label: "Copy tên", action: () => copyText(b.name) },
+      { label: "Xoá…", danger: true, disabled: b.head, action: async () => {
+        const force = h("input", { type: "checkbox" });
+        const ok = await modal({ title: "Xoá branch", body: h("div", {}, h("div", { class: "confirm-text" }, `Xoá branch "${b.name}"?`), h("label", { class: "check", style: { marginTop: "8px" } }, force, "Xoá kể cả khi chưa merge (-D)")), buttons: [{ label: "Huỷ", value: false }, { label: "Xoá", value: true, danger: true }] });
+        if (ok) op("Xoá branch", ["branch", force.checked ? "-D" : "-d", b.name]);
+      } },
+    ]);
+  }
+  function remoteBranchMenu(e, b) {
+    const [rm, ...rest] = b.name.split("/");
+    contextMenu(e, [
+      { label: "Checkout (tạo branch local theo dõi)", action: () => checkoutRemote(b.name) },
+      { label: `Merge vào "${cur.status?.head}"`, disabled: !cur.status?.head, action: () => mergeRef(b.name) },
+      { label: `Rebase "${cur.status?.head}" lên đây`, disabled: !cur.status?.head, action: () => rebaseOnto(b.name) },
+      "-",
+      { label: "Copy tên", action: () => copyText(b.name) },
+      { label: "Xoá branch trên remote…", danger: true, action: async () => { if (await confirmBox("Xoá branch remote", `Xoá "${rest.join("/")}" trên remote "${rm}"?`, "Xoá", true)) op("Xoá branch remote", ["push", rm, "--delete", rest.join("/")]); } },
+    ]);
+  }
+  function tagMenu(e, t) {
+    contextMenu(e, [
+      { label: "Checkout", action: () => checkout(t.name) },
+      { label: "Push tag", disabled: !cur.refs.remoteNames.length, action: () => op("Push tag", ["push", cur.refs.remoteNames[0], `refs/tags/${t.name}`]) },
+      { label: "Copy tên", action: () => copyText(t.name) },
+      "-",
+      { label: "Xoá tag…", danger: true, action: async () => { if (await confirmBox("Xoá tag", `Xoá tag "${t.name}" (local)?`, "Xoá", true)) op("Xoá tag", ["tag", "-d", t.name]); } },
+    ]);
+  }
+  function stashMenu(e, s) {
+    contextMenu(e, [
+      { label: "Apply", action: () => op("Stash apply", ["stash", "apply", s.ref]) },
+      { label: "Pop", action: () => op("Stash pop", ["stash", "pop", s.ref]) },
+      { label: "Tạo branch từ stash…", action: async () => { const n = await prompt("Tên branch", ""); if (n) op("Stash branch", ["stash", "branch", n.trim(), s.ref]); } },
+      "-",
+      { label: "Xoá stash…", danger: true, action: async () => { if (await confirmBox("Xoá stash", `Xoá ${s.ref}: ${s.msg}?`, "Xoá", true)) op("Stash drop", ["stash", "drop", s.ref]); } },
+    ]);
+  }
+  function commitMenu(e, c) {
+    const head = cur.status?.head;
+    contextMenu(e, [
+      { label: "Checkout commit này (detached)", action: async () => { if (await confirmBox("Checkout", `Checkout ${c.sha.slice(0, 7)}? HEAD sẽ ở trạng thái tách rời.`, "Checkout")) checkout(c.sha); } },
+      { label: "Tạo branch tại đây…", action: () => newBranchDialog(c.sha) },
+      { label: "Tạo tag tại đây…", action: async () => {
+        const name = h("input", { class: "input", placeholder: "v1.0.0" });
+        const msg = h("input", { class: "input", placeholder: "Message (để trống = lightweight tag)" });
+        const ok = await modal({ title: "Tạo tag", body: h("div", {}, name, msg), buttons: [{ label: "Huỷ", value: false }, { label: "Tạo", value: true, primary: true }] });
+        if (ok && name.value.trim()) op("Tạo tag", msg.value.trim() ? ["tag", "-a", name.value.trim(), "-m", msg.value.trim(), c.sha] : ["tag", name.value.trim(), c.sha]);
+      } },
+      "-",
+      { label: "Cherry-pick", action: () => op("Cherry-pick", ["cherry-pick", ...(c.parents.length > 1 ? ["-m", "1"] : []), c.sha]) },
+      { label: "Revert", action: () => op("Revert", ["-c", "core.editor=true", "revert", "--no-edit", ...(c.parents.length > 1 ? ["-m", "1"] : []), c.sha]) },
+      { label: `Reset "${head || "HEAD"}" về đây…`, action: async () => {
+        const mode = h("select", { class: "input" }, h("option", { value: "--mixed" }, "Mixed — giữ thay đổi, bỏ stage"), h("option", { value: "--soft" }, "Soft — giữ thay đổi đã stage"), h("option", { value: "--hard" }, "Hard — XOÁ mọi thay đổi"));
+        const ok = await modal({ title: "Reset", body: h("div", {}, h("div", { class: "confirm-text" }, `Reset branch hiện tại về ${c.sha.slice(0, 7)} "${c.subject}"`), mode), buttons: [{ label: "Huỷ", value: false }, { label: "Reset", value: true, danger: true }] });
+        if (ok) op("Reset", ["reset", mode.value, c.sha]);
+      } },
+      { label: "Interactive: sửa message commit mới nhất…", disabled: c.sha !== cur.status?.oid, action: async () => { const m = await prompt("Sửa commit message", (await g(["log", "-1", "--format=%B"])).stdout.trim(), { multiline: true }); if (m) op("Amend message", ["commit", "--amend", "--only", "-F", "-"], { input: m }); } },
+      "-",
+      { label: "Copy SHA", action: () => copyText(c.sha) },
+      { label: "Copy message", action: () => copyText(c.subject) },
+    ]);
+  }
+
+  // ---------- keys / focus ----------
+  document.addEventListener("keydown", (e) => {
+    if (currentView() !== "git" || !cur || document.querySelector(".overlay")) return;
+    if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) { e.preventDefault(); reload(); }
+  });
+  window.addEventListener("focus", () => { if (currentView() === "git" && cur) reload(); });
+  bus.on("git-changed", (p) => { if (cur && p && cur.path.toLowerCase().startsWith(p.toLowerCase()) && currentView() !== "git") cur.stale = true; });
+
+  renderTabs();
+  const last = store.get("git.active", null);
+  if (last && repos.some((r) => r.path === last)) await selectRepo(last);
+  else if (repos.length) await selectRepo(repos[0].path);
+  else renderLayout();
+
+  return {
+    openRepo,
+    onShow() { if (cur) reload(); },
+  };
+}
