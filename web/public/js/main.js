@@ -1,5 +1,5 @@
 // DevSuite shell: activity bar, view switching, theme, global shortcuts.
-import { bus, store, getConfig, h, toast } from "./core.js";
+import { bus, store, getConfig, h, toast, api } from "./core.js";
 
 const views = {
   db: () => import("./views/embed.js").then((m) => m.mountDatabase),
@@ -12,9 +12,10 @@ const views = {
   mermaid: () => import("./views/mermaid.js").then((m) => m.mount),
   linux: () => import("./views/linux.js").then((m) => m.mount),
   onedrive: () => import("./views/onedrive.js").then((m) => m.mount),
+  arke: () => import("./views/arke.js").then((m) => m.mount),
 };
 const mounted = {};
-const order = ["db", "api", "code", "git", "notepad", "terminal", "calendar", "mermaid", "linux", "onedrive"];
+const order = ["db", "api", "code", "git", "notepad", "terminal", "calendar", "mermaid", "linux", "onedrive", "arke"];
 let current = null;
 
 export async function show(name) {
@@ -51,6 +52,11 @@ bus.on("git-file-history", async (path, mode) => (await show("git")).fileHistory
 bus.on("terminal-at", async (dir, profile) => (await show("terminal")).newTab?.(dir, profile));
 bus.on("open-in-mermaid", async (path) => (await show("mermaid")).openPath?.(path));
 bus.on("ssh-terminal", async (id, name) => (await show("terminal")).openSsh?.(id, name));
+// Arke (external file explorer): open the folder in Arke, or show the Arke tab when it is not installed yet.
+bus.on("open-in-arke", async (path) => {
+  try { await api("/arke/open", { body: { path } }); toast("Đã mở trong Arke", "ok"); }
+  catch (e) { toast(e.message, "error"); (await show("arke")).focusInstall?.(); }
+});
 
 document.querySelectorAll(".act[data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
 

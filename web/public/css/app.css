@@ -533,3 +533,30 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .pc-list { max-height: 55vh; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
 .commit-box .row { flex-wrap: wrap; row-gap: 4px; }
 .commit-box .row .check { white-space: nowrap; }
+
+/* Arke launcher */
+.ak-root { width: 100%; height: 100%; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
+.ak-head { display: flex; align-items: center; gap: 14px; }
+.ak-head h2 { margin: 0 0 2px; font-size: 20px; }
+.ak-logo { width: 44px; height: 44px; border-radius: 10px; flex: none; display: grid; place-items: center; font-weight: 700; font-size: 22px; color: #fff; background: linear-gradient(135deg, var(--accent), var(--purple)); }
+.ak-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+.ak-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.ak-card h3 { margin: 0 0 10px; font-size: 14px; }
+.ak-card .kv { display: grid; grid-template-columns: 80px 1fr; gap: 4px 10px; font-size: 13px; margin-bottom: 12px; }
+.ak-card .kv b { color: var(--fg3); font-weight: 500; }
+.ak-path { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ak-actions, .ak-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.ak-row { margin: 6px 0; } .ak-row .input { flex: 1; min-width: 200px; }
+.ak-card a { color: var(--accent); cursor: pointer; }
+.ak-progress { height: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; margin-top: 10px; }
+.ak-progress-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.ak-progress.err .ak-progress-fill { background: var(--red); }
+.ak-msg { font-size: 12px; margin-top: 6px; min-height: 16px; }
+.ak-places { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.ak-place { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg2); color: var(--fg); cursor: pointer; text-align: left; min-width: 0; font: inherit; }
+.ak-place:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-bg); }
+.ak-place:disabled { opacity: .5; cursor: default; }
+.ak-place-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ak-place-hint { font-size: 11px; color: var(--fg3); }
+.ak-tips ul { margin: 0 0 10px; padding-left: 18px; line-height: 1.8; font-size: 13px; }
+.ak-license { font-size: 12px; }

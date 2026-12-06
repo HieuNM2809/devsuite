@@ -176,6 +176,7 @@ export async function mount(el) {
       !e.dir && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", e.path) },
       { label: "Mở Terminal tại đây", action: () => newTerminal(dir) },
       e.dir && { label: "Mở trong Git", action: () => bus.emit("open-in-git", e.path) },
+      { label: e.dir ? "Mở trong Arke" : "Mở thư mục chứa trong Arke", action: () => bus.emit("open-in-arke", e.path) },
       !e.dir && { label: "Git: Lịch sử file", action: () => bus.emit("git-file-history", e.path, "history") },
       !e.dir && { label: "Git: Blame", action: () => bus.emit("git-file-history", e.path, "blame") },
       "-",

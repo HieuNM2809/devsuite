@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](README.vi.md)
 
-DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that puts ten developer tools in one window:
+DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that puts ten developer tools in one window, plus a launcher for the Arke file explorer:
 
 | Sidebar | Works like | What it is |
 |---|---|---|
@@ -16,6 +16,7 @@ DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that put
 | **Mermaid** (Ctrl+8) | Mermaid Live Editor | Diagram editor with live preview, templates for 11 diagram types, open/save `.mmd`, export SVG/PNG. Mermaid also renders in Markdown previews in Code |
 | **Linux** (Ctrl+9) | Linux admin panel | Manage servers over SSH: overview (CPU, memory, disks, network, ports, Docker), processes, systemd services, logs (journalctl / files), run commands with sudo, SSH terminal tabs |
 | **OneDrive** (Ctrl+0) | OneDrive in File Explorer | Browse your OneDrive folders with their Files On-Demand state, keep files on this device or free up space, open files in Code/Notepad/Mermaid, OneDrive on the web in its own window |
+| **Arke** | File Explorer | Launcher for [Arke](https://github.com/Koimsurai/Arke), a fast GPU-drawn file explorer written in Rust. Finds an installed copy or downloads the official portable exe from GitHub Releases (SHA-256 checked), opens folders from Code, Git and OneDrive in it. Arke runs in its own window |
 
 The tools call each other: open a file from Git in Code, open the repository of a Code folder in Git, open a terminal at a repository, and so on.
 
@@ -43,6 +44,7 @@ devsuite.exe (Tauri, WebView2)
      ├─ /api/term           WebSocket ↔ ConPTY terminal
      ├─ /api/linux/*        SSH (russh): hosts, overview, exec, WebSocket ↔ remote PTY
      ├─ /api/onedrive/*     OneDrive folders, Files On-Demand state, pin / free up space
+     ├─ /api/arke/*         find / download (SHA-256 checked) / launch Arke
      ├─ Strata server (navicat_fake) on its own port, same process
      └─ relay-server.exe (fakepostman) as a child process, killed with DevSuite (Job Object)
 ```
@@ -94,3 +96,5 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\d
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Arke is a separate program by Koimsurai under AGPL-3.0. DevSuite does not include its code; it downloads the official release on request and starts it as its own process.

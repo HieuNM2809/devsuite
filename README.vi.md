@@ -2,7 +2,7 @@
 
 [English](README.md) · **Tiếng Việt**
 
-DevSuite là ứng dụng desktop Windows viết bằng **Rust** (Tauri v2 + Axum), gộp mười công cụ lập trình vào một cửa sổ:
+DevSuite là ứng dụng desktop Windows viết bằng **Rust** (Tauri v2 + Axum), gộp mười công cụ lập trình vào một cửa sổ, kèm trình khởi chạy cho trình quản lý file Arke:
 
 | Thanh bên | Giống | Là gì |
 |---|---|---|
@@ -16,6 +16,7 @@ DevSuite là ứng dụng desktop Windows viết bằng **Rust** (Tauri v2 + Axu
 | **Mermaid** (Ctrl+8) | Mermaid Live Editor | Vẽ sơ đồ với xem trước trực tiếp, mẫu cho 11 loại sơ đồ, mở/lưu `.mmd`, xuất SVG/PNG. Mermaid cũng hiển thị trong xem trước Markdown của Code |
 | **Linux** (Ctrl+9) | Bảng quản trị Linux | Quản lý server qua SSH: tổng quan (CPU, RAM, ổ đĩa, mạng, cổng, Docker), tiến trình, dịch vụ systemd, nhật ký (journalctl / file), chạy lệnh có sudo, tab terminal SSH |
 | **OneDrive** (Ctrl+0) | OneDrive trong File Explorer | Duyệt thư mục OneDrive kèm trạng thái Files On-Demand, giữ file trên máy hoặc giải phóng dung lượng, mở file bằng Code/Notepad/Mermaid, OneDrive trên web trong cửa sổ riêng |
+| **Arke** | File Explorer | Trình khởi chạy [Arke](https://github.com/Koimsurai/Arke), trình quản lý file nhanh viết bằng Rust, vẽ bằng GPU. Tìm bản đã cài hoặc tải bản portable chính thức từ GitHub Releases (kiểm tra SHA-256), mở thư mục từ Code, Git, OneDrive trong Arke. Arke chạy trong cửa sổ riêng |
 
 Các công cụ gọi được nhau: mở file từ Git sang Code, mở repository của thư mục Code sang Git, mở terminal tại repository, v.v.
 
@@ -43,6 +44,7 @@ devsuite.exe (Tauri, WebView2)
      ├─ /api/term           WebSocket ↔ terminal ConPTY
      ├─ /api/linux/*        SSH (russh): server, tổng quan, chạy lệnh, WebSocket ↔ PTY từ xa
      ├─ /api/onedrive/*     thư mục OneDrive, trạng thái Files On-Demand, giữ trên máy / giải phóng
+     ├─ /api/arke/*         tìm / tải (kiểm tra SHA-256) / khởi chạy Arke
      ├─ Strata server (navicat_fake) trên cổng riêng, cùng tiến trình
      └─ relay-server.exe (fakepostman) là tiến trình con, tự tắt theo DevSuite (Job Object)
 ```
@@ -94,3 +96,5 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\d
 ## Giấy phép
 
 MIT — xem [LICENSE](LICENSE).
+
+Arke là chương trình riêng của Koimsurai, giấy phép AGPL-3.0. DevSuite không chứa mã của Arke; DevSuite chỉ tải bản phát hành chính thức khi bạn yêu cầu và khởi chạy nó như một tiến trình riêng.

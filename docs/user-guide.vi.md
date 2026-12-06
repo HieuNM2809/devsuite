@@ -2,7 +2,7 @@
 
 [English](user-guide.en.md) · **Tiếng Việt**
 
-DevSuite gộp mười công cụ lập trình vào một cửa sổ. Chọn công cụ ở thanh bên trái hoặc bấm phím tắt. Nút mặt trăng ở dưới cùng đổi giao diện sáng/tối.
+DevSuite gộp mười công cụ lập trình vào một cửa sổ, kèm trình khởi chạy cho trình quản lý file Arke. Chọn công cụ ở thanh bên trái hoặc bấm phím tắt. Nút mặt trăng ở dưới cùng đổi giao diện sáng/tối.
 
 | Phím tắt | Công cụ | Phím tắt | Công cụ |
 |---|---|---|---|
@@ -13,6 +13,8 @@ DevSuite gộp mười công cụ lập trình vào một cửa sổ. Chọn cô
 | Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
 
 Trong Notepad, Ctrl+0 dùng để đặt lại zoom. Muốn sang OneDrive, hãy bấm ra ngoài vùng văn bản trước.
+
+Arke không có phím tắt: bấm **Arke** ở cuối thanh bên.
 
 Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File đang mở, phiên terminal, tab truy vấn và ghi chú review vẫn còn khi quay lại.
 
@@ -187,6 +189,18 @@ DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows
 
 Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng dụng OneDrive của Windows, hoặc dùng OneDrive trên web.
 
+## 11. Arke (trình quản lý file)
+
+[Arke](https://github.com/Koimsurai/Arke) là trình quản lý file nhanh cho Windows, viết bằng Rust và vẽ bằng GPU. Đây là chương trình riêng, có cửa sổ riêng (giấy phép AGPL-3.0); DevSuite tìm, tải và mở thư mục trong Arke.
+
+- **Tìm Arke:** DevSuite tìm theo thứ tự: file exe bạn đã chọn, thư mục tải về của DevSuite, bản đã cài (Settings › Apps), Scoop, rồi `PATH`. Thẻ trạng thái hiện phiên bản, nơi tìm thấy và đường dẫn exe.
+- **Tải về:** chọn thư mục (mặc định `%LOCALAPPDATA%DevSuite	oolsrke`) rồi bấm **Tải và cài Arke**. DevSuite tải bản portable `arke-<phiên bản>.exe` mới nhất (x64 hoặc ARM64) từ GitHub Releases và so với mã SHA-256 được công bố trước khi lưu thành `arke.exe`. Thiếu mã hoặc mã không khớp thì file bị bỏ. Cùng nút này dùng để cập nhật bản đã tải; bản cài đặt và bản Scoop tự cập nhật.
+- **Chọn exe khác…** dùng một `arke.exe` có sẵn.
+- **Mở nhanh** liệt kê các thư mục cá nhân, thư mục Code gần đây, repository Git gần đây và OneDrive. Bấm vào để mở trong Arke.
+- **Mở trong Arke** còn có trong menu chuột phải của Explorer trong Code, OneDrive, danh sách thay đổi của Git, và nút **Arke** trên thanh công cụ Git. Với một file, Arke mở thư mục chứa file đó.
+
+Nếu Arke đang chạy ở chế độ một cửa sổ, thư mục được mở thành tab mới trong cửa sổ đó.
+
 ---
 
 ## Dữ liệu được lưu ở đâu
@@ -197,6 +211,7 @@ Mọi thứ nằm trong `%APPDATA%\DevSuite`:
 |---|---|
 | `relay\` | Collection, environment và lịch sử API, cùng tài khoản Relay cục bộ của DevSuite |
 | `linux\` | Danh sách server (`hosts.json`, secret mã hoá DPAPI) và host key đã ghi nhớ (`known_hosts.json`) |
+| `arke.json` | File exe Arke và thư mục tải về bạn đã chọn |
 | (bộ nhớ WebView) | Cài đặt giao diện, thư mục gần đây, nhận xét review, bản nháp Mermaid |
 
 Kết nối database do Strata lưu trong thư mục riêng của nó.
@@ -212,4 +227,5 @@ Khi gỡ cài đặt, bộ gỡ sẽ hỏi có xoá `%APPDATA%\DevSuite` không.
 | SSH báo "host key changed" | Server đã cài lại, hoặc có thứ gì đó đang chặn kết nối. Nếu tin tưởng thay đổi này, xoá mục của host đó trong `known_hosts.json`. |
 | Tab Dịch vụ trống | Server không dùng systemd (ví dụ Alpine hoặc container). Hãy dùng **Chạy lệnh** hoặc **Nhật ký** với file log. |
 | Trạng thái OneDrive không đổi | Ứng dụng OneDrive phải đang chạy và đã đăng nhập. "Giải phóng dung lượng" cho file đang mở ở ứng dụng khác sẽ chờ đến khi file được đóng. |
+| Tải Arke bị lỗi | DevSuite cần truy cập được github.com. Lỗi "SHA-256 không khớp" nghĩa là file đã bị thay đổi trên đường tải; không có gì được cài. |
 | Chế độ trình duyệt | Chạy `devsuite-web.exe` rồi mở địa chỉ được in ra. Khi đó hộp thoại chọn file sẽ là ô nhập đường dẫn đơn giản. |

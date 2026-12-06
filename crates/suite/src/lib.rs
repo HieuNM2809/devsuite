@@ -6,6 +6,7 @@
 //! * **API client** — Relay (`fakepostman`), run as the `relay-server` child process built
 //!   from the same workspace.
 
+mod arke;
 mod assets;
 mod fsapi;
 mod git;
@@ -79,6 +80,7 @@ pub fn router(state: AppState) -> Router {
         .route("/dialog", post(dialog))
         .route("/open-url", post(open_url))
         .route("/relay-login", get(relay_login))
+        .merge(arke::routes())
         .merge(fsapi::routes())
         .merge(git::routes())
         .merge(gitx::routes())

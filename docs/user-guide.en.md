@@ -2,7 +2,7 @@
 
 **English** · [Tiếng Việt](user-guide.vi.md)
 
-DevSuite puts ten developer tools in one window. Pick a tool in the left sidebar or press its shortcut. The moon button at the bottom switches between dark and light themes.
+DevSuite puts ten developer tools in one window, plus a launcher for the Arke file explorer. Pick a tool in the left sidebar or press its shortcut. The moon button at the bottom switches between dark and light themes.
 
 | Shortcut | Tool | Shortcut | Tool |
 |---|---|---|---|
@@ -13,6 +13,8 @@ DevSuite puts ten developer tools in one window. Pick a tool in the left sidebar
 | Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
 
 Inside Notepad, Ctrl+0 resets the zoom instead. Click outside the text first to switch to OneDrive.
+
+Arke has no shortcut: click **Arke** at the bottom of the sidebar.
 
 > **Note:** DevSuite's own screens (Code, Git, Notepad, Terminal, Calendar, Mermaid, Linux, OneDrive) are labelled in Vietnamese. This guide uses English names and gives the Vietnamese label in brackets where it helps, for example **Issues** [*Vấn đề*].
 
@@ -187,6 +189,18 @@ DevSuite shows the OneDrive folders that the Windows OneDrive app syncs on this 
 
 If no OneDrive folder is found, install and sign in to the Windows OneDrive app, or use OneDrive on the web.
 
+## 11. Arke (file explorer)
+
+[Arke](https://github.com/Koimsurai/Arke) is a fast file explorer for Windows, written in Rust and drawn on the GPU. It is a separate program with its own window (AGPL-3.0); DevSuite finds it, downloads it and opens folders in it.
+
+- **Finding Arke:** DevSuite looks in this order: the exe you chose, DevSuite's download folder, an installed copy (Settings › Apps), Scoop, then `PATH`. The status card shows the version, where it was found and the exe path.
+- **Download:** pick a folder (default `%LOCALAPPDATA%DevSuite	oolsrke`) and click **Download and install** [*Tải và cài Arke*]. DevSuite fetches the latest portable `arke-<version>.exe` (x64 or ARM64) from GitHub Releases and checks it against the published SHA-256 before saving it as `arke.exe`. If the checksum is missing or does not match, the file is discarded. The same button updates a downloaded copy; installer and Scoop copies update themselves.
+- **Choose exe** [*Chọn exe khác…*] points DevSuite at an `arke.exe` you already have.
+- **Quick open** lists your home folders, recent Code folders, recent Git repositories and OneDrive. Click one to open it in Arke.
+- **Open in Arke** [*Mở trong Arke*] is also in the right-click menus of the Code explorer, OneDrive and Git changes, and on the Git toolbar. For a file, Arke opens the folder that contains it.
+
+If Arke is already running in single-window mode, the folder opens as a new tab in that window.
+
 ---
 
 ## Where data is stored
@@ -197,6 +211,7 @@ Everything is in `%APPDATA%\DevSuite`:
 |---|---|
 | `relay\` | API collections, environments and history, plus DevSuite's local Relay account |
 | `linux\` | Servers (`hosts.json`, with DPAPI-encrypted secrets) and pinned host keys (`known_hosts.json`) |
+| `arke.json` | The Arke exe and download folder you chose |
 | (WebView storage) | UI settings, recent folders, review comments and the Mermaid draft |
 
 Database connections are stored by Strata in its own folder.
@@ -212,4 +227,5 @@ The uninstaller asks whether to delete `%APPDATA%\DevSuite`.
 | SSH: "host key changed" | The server was reinstalled or something is intercepting the connection. If you trust the change, remove that host's entry from `known_hosts.json`. |
 | Services tab is empty | The server does not use systemd (for example Alpine or a container). Use **Run command** or **Logs** with a file. |
 | OneDrive state does not change | The OneDrive app must be running and signed in. "Free up space" on a file that is open in another app waits until it is closed. |
+| Arke download fails | DevSuite needs to reach github.com. A "SHA-256 mismatch" means the file was changed on the way; nothing is installed. |
 | Browser mode | Run `devsuite-web.exe` and open the printed address. File dialogs then become simple path prompts. |
