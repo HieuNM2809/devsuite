@@ -18,6 +18,7 @@ pub fn routes() -> Router<AppState> {
         .route("/git/history", post(history))
         .route("/git/gutter", post(gutter))
         .route("/git/review", post(review))
+        .route("/git/show", post(show_file))
         .route("/md/render", post(markdown))
 }
 
@@ -731,6 +732,9 @@ struct ReviewReq {
     /// Branch / commit under review; empty = the working tree (committed + uncommitted changes).
     #[serde(default)]
     head: String,
+    /// true = only the staged changes (index vs HEAD): the "analyze code before commit" check.
+    #[serde(default)]
+    staged: bool,
 }
 
 #[derive(Serialize)]
@@ -857,16 +861,27 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
         let repo = r.repo.as_str();
         let head = if r.head.trim().is_empty() { None } else { Some(r.head.trim().to_string()) };
         let tip = head.clone().unwrap_or_else(|| "HEAD".into());
-        let mb = git_ok(repo, vec!["merge-base".into(), r.base.clone(), tip.clone()])
-            .map(|s| s.trim().to_string())
-            .map_err(|e| format!("Không tìm được điểm chung giữa {} và {tip}: {e}", r.base))?;
-        // Branch: changes on head since it left base. Working tree: everything since the merge base,
-        // including uncommitted edits.
-        let spec: Vec<String> = match &head {
-            Some(h) => vec![mb.clone(), h.clone()],
-            None => vec![mb.clone()],
+        let (mb, spec, log_range) = if r.staged {
+            // Staged changes only (index vs HEAD; a repo without commits compares with nothing).
+            let head_sha = git_ok(repo, s(&["rev-parse", "--verify", "-q", "HEAD"])).map(|x| x.trim().to_string()).unwrap_or_default();
+            let mut spec = s(&["--cached"]);
+            if !head_sha.is_empty() {
+                spec.push(head_sha.clone());
+            }
+            (head_sha, spec, String::new())
+        } else {
+            let mb = git_ok(repo, vec!["merge-base".into(), r.base.clone(), tip.clone()])
+                .map(|s| s.trim().to_string())
+                .map_err(|e| format!("Không tìm được điểm chung giữa {} và {tip}: {e}", r.base))?;
+            // Branch: changes on head since it left base. Working tree: everything since the merge
+            // base, including uncommitted edits.
+            let spec: Vec<String> = match &head {
+                Some(h) => vec![mb.clone(), h.clone()],
+                None => vec![mb.clone()],
+            };
+            let range = format!("{mb}..{tip}");
+            (mb, spec, range)
         };
-        let log_range = format!("{mb}..{tip}");
         let diff = |extra: &[&str]| {
             let mut a = s(&["diff", "-M", "--no-color", "--no-ext-diff"]);
             a.extend(s(extra));
@@ -877,7 +892,7 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
             let ns = sc.spawn(|| git_any(repo, diff(&["--name-status", "-z"])).1);
             let num = sc.spawn(|| git_any(repo, diff(&["--numstat", "-z"])).1);
             let patch = sc.spawn(|| git_any(repo, diff(&["-U0"])).1);
-            let log = sc.spawn(|| git_any(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone()]).1);
+            let log = sc.spawn(|| if log_range.is_empty() { String::new() } else { git_any(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone()]).1 });
             (ns.join().unwrap(), num.join().unwrap(), patch.join().unwrap(), log.join().unwrap())
         });
         // numstat -z: "add\tdel\tpath\0", renames: "add\tdel\t\0old\0new\0"
@@ -915,6 +930,39 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
             "commits": commits, "files": files, "findings": findings,
             "stats": { "files": files.len(), "add": add, "del": del },
         }))
+    })
+    .await
+}
+
+// ================================================================== file at a revision
+
+#[derive(Deserialize)]
+struct ShowReq {
+    repo: String,
+    /// Commit / branch / tag; "" or ":" = the index (staged version).
+    #[serde(default)]
+    rev: String,
+    path: String,
+}
+
+/// Content of one file at a revision, for the side-by-side diff viewer.
+/// `missing` = the file does not exist there (added / deleted file).
+async fn show_file(Json(r): Json<ShowReq>) -> Response {
+    blocking(move || {
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let rev = r.rev.trim().trim_end_matches(':');
+        let spec = format!("{rev}:{}", r.path.replace('\\', "/"));
+        let o = run_git(&r.repo, &["show".to_string(), spec], None).map_err(|e| format!("cannot run git: {e}"))?;
+        if o.code != 0 {
+            return Ok(json!({ "missing": true, "binary": false, "content": "" }));
+        }
+        if o.stdout.as_bytes().iter().take(8000).any(|&b| b == 0) {
+            return Ok(json!({ "missing": false, "binary": true, "content": "", "size": o.stdout.len() }));
+        }
+        if o.stdout.len() > LIMIT {
+            return Ok(json!({ "missing": false, "binary": false, "tooLarge": true, "content": "", "size": o.stdout.len() }));
+        }
+        Ok(json!({ "missing": false, "binary": false, "content": o.stdout, "size": o.stdout.len() }))
     })
     .await
 }

@@ -362,7 +362,7 @@ s stat1; head -1 /proc/stat
 sleep 0.4
 s stat2; head -1 /proc/stat
 s mem; cat /proc/meminfo
-s df; df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null
+s df; { df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null || df -PTk 2>/dev/null; } | awk 'NR==1 || ($2!="tmpfs" && $2!="devtmpfs" && $2!="squashfs" && $7 !~ /^\/etc\//)'
 s ps; ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu 2>/dev/null | head -n 31
 s svc; systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null
 s net; ip -brief addr 2>/dev/null || ip -o -4 addr 2>/dev/null | awk '{print $2, "UP", $4}'

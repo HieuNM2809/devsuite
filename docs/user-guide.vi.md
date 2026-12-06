@@ -66,6 +66,25 @@ Mở repository bằng **Mở repository** hoặc từ Code ("Mở trong Git"). 
 
 Nhận xét và dấu "đã xem" được lưu theo repository và khoảng so sánh, nên có thể dừng giữa chừng rồi quay lại.
 
+### So sánh thay đổi (trình so sánh kiểu WebStorm)
+
+Mọi diff trong công cụ Git đều mở trong trình so sánh hai bên giống **Show Diff** của WebStorm, gồm Review, Local Changes, chi tiết commit và lịch sử file.
+
+- **Bản cũ bên trái, bản mới bên phải**, tô màu cú pháp và đánh dấu thay đổi tới từng từ.
+  - Tiêu đề phía trên mỗi bên cho biết đó là bản nào: merge base, commit, *Index (đã stage)* hay *Working tree*.
+  - Dòng không có ở một bên được gạch chéo.
+- **F7 / Shift+F7** (hoặc nút **▼ / ▲**) nhảy tới thay đổi sau hoặc trước. Bộ đếm hiện *Thay đổi 2/5*.
+- **Hai bên / Một cột** đổi giữa so sánh song song và gộp một cột.
+- **Bỏ qua khoảng trắng** ẩn thay đổi chỉ do thụt lề hay dấu cách cuối dòng.
+- **Thu gọn đoạn không đổi** gập các đoạn không thay đổi.
+- **Bên working tree sửa được trực tiếp.** Sửa dòng ngay trong diff như WebStorm, Ctrl+S để lưu. Khi mở file khác, phần sửa cũng tự được lưu.
+- Trong Review, vấn đề được tô sáng trên dòng của nó, thông báo hiện ở cuối dòng, kèm chấm màu ở lề và vạch trên thanh cuộn. Nhận xét hiện thành khối ngay dưới dòng. Muốn thêm nhận xét, bấm vào số dòng hoặc chuột phải → *Thêm nhận xét review*.
+- **So sánh / Diff git** trên đầu file chuyển sang diff gộp kiểu git cổ điển, dùng khi cần stage hoặc huỷ từng hunk. Lựa chọn được ghi nhớ.
+
+### Phân tích code trước khi commit
+
+Giống hộp thoại commit của WebStorm, ô **Phân tích code** dưới ô commit message được bật sẵn. Khi bấm **Commit**, DevSuite chỉ kiểm tra **các dòng đã stage** bằng cùng bộ quy tắc của Review: secret, `debugger`, `console.log`, dấu xung đột, TODO mới… Nếu có vấn đề, một hộp thoại liệt kê file, dòng và đoạn code. Bạn có thể **Huỷ**, **Xem lại trong Review** (mở Review cho working tree), hoặc **Vẫn commit**.
+
 **Các kiểm tra tự động gồm:**
 
 - Dấu xung đột merge.

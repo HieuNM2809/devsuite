@@ -68,6 +68,25 @@ Open a repository with **Open repository** or from Code ("Open in Git"). The Git
 
 Comments and "viewed" marks are saved per repository and range, so you can stop and come back.
 
+### Comparing changes (WebStorm-style diff viewer)
+
+Every diff in the Git tool opens in a side-by-side comparison like WebStorm's **Show Diff**. This includes Review, Local Changes, commit details and file history.
+
+- The **old version is on the left and the new one on the right**, with syntax highlighting and word-level changes.
+  - The titles above each side say which version it is: merge base, commit, *Index (staged)* or *Working tree*.
+  - Lines that do not exist on one side are hatched.
+- **F7 / Shift+F7** (or **▼ / ▲**) jumps to the next or previous change. The counter shows *Change 2/5* [*Thay đổi 2/5*].
+- **Two panes / One column** [*Hai bên / Một cột*] switches between side-by-side and inline layout.
+- **Ignore whitespace** [*Bỏ qua khoảng trắng*] hides changes that are only indentation or trailing spaces.
+- **Collapse unchanged** [*Thu gọn đoạn không đổi*] folds the parts that did not change.
+- **The working-tree side can be edited.** Fix a line right in the diff, as in WebStorm. Ctrl+S saves. Edits are also saved automatically when you open another file.
+- In Review, issues are highlighted on their line with the message at the end of the line, a coloured dot in the gutter and a mark on the scrollbar. Comments appear as blocks under their line. To add one, click a line number or right-click → *Add review comment*.
+- **Compare / Git diff** [*So sánh / Diff git*] in the file header switches to the classic unified git diff. Use it to stage or discard single hunks. The choice is remembered.
+
+### Analyze code before commit
+
+Like WebStorm's commit dialog, the **Analyze code** [*Phân tích code*] box under the commit message is ticked by default. When you press **Commit**, DevSuite checks only the **staged** lines with the same rules as Review: secrets, `debugger`, `console.log`, conflict markers, new TODOs and so on. If something is found, a dialog lists it with file, line and code. You can **Cancel**, **Review it** (opens Review of your working tree), or **Commit anyway**.
+
 **Automatic checks include:**
 
 - Merge conflict markers.

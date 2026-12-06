@@ -378,7 +378,7 @@ export async function mount(el) {
       if (t.view) editor.restoreViewState(t.view);
     }
     crumb.replaceChildren(t ? (t.path ? relPath(t.path).split("/").join("  ›  ") : t.name) : "",
-      t?.model && /^(md|markdown|mmd|mermaid)$/.test(extname(t.path || t.name)) ? h("button", { class: "crumb-btn", title: "Mở preview (Ctrl+Shift+V)", onclick: () => openMarkdownPreview(t) }, "⧉ Preview") : null);
+      ...(t?.model && /^(md|markdown|mmd|mermaid)$/.test(extname(t.path || t.name)) ? [h("button", { class: "crumb-btn", title: "Mở preview (Ctrl+Shift+V)", onclick: () => openMarkdownPreview(t) }, "⧉ Preview")] : []));
     renderTabs(); updateStatus();
   }
   function renderTabs() {

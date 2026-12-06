@@ -379,12 +379,12 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .git-side .add-item { opacity: .75; }
 
 /* ---- Calendar ---- */
-.cal-root { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.cal-root { display: flex; flex-direction: column; height: 100%; min-height: 0; width: 100%; flex: 1; }
 .cal-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg2); }
 .cal-bar .tb-sep { width: 1px; height: 22px; background: var(--border); }
-.cal-frame { flex: 1; min-height: 0; display: flex; background: #fff; }
-.cal-frame iframe { flex: 1; border: 0; width: 100%; height: 100%; }
-.cal-help { margin: auto; max-width: 640px; padding: 28px; color: var(--fg); background: var(--bg); width: 100%; height: 100%; box-sizing: border-box; }
+.cal-frame { flex: 1; min-height: 0; display: flex; background: var(--bg); }
+.cal-frame iframe { flex: 1; border: 0; width: 100%; height: 100%; background: #fff; }
+.cal-help { margin: 40px auto; max-width: 680px; padding: 28px 32px; color: var(--fg); background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; align-self: flex-start; box-sizing: border-box; }
 .cal-help li { margin: 8px 0; line-height: 1.5; }
 
 /* ---- Git: code review ---- */
@@ -440,7 +440,7 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .mermaid-block.error { text-align: left; color: var(--red); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; padding: 8px; border: 1px solid var(--red); border-radius: 6px; }
 
 /* ---- Linux Admin ---- */
-.lx-root { display: flex; height: 100%; min-height: 0; }
+.lx-root { display: flex; height: 100%; min-height: 0; width: 100%; }
 .lx-side { width: 240px; flex: none; border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
 .lx-side-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .lx-hosts { flex: 1; overflow: auto; }
@@ -488,7 +488,7 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .lx-form-row { display: flex; gap: 8px; }
 
 /* ---- OneDrive ---- */
-.od-root { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 0 0 6px; }
+.od-root { display: flex; flex-direction: column; height: 100%; min-height: 0; width: 100%; padding: 0 0 6px; }
 .od-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg2); flex-wrap: wrap; }
 .od-sub { display: flex; align-items: center; padding: 6px 12px; }
 .od-crumbs a { cursor: pointer; color: var(--accent); }
@@ -498,3 +498,38 @@ textarea.input { resize: vertical; font-family: var(--mono); font-size: 12.5px; 
 .od-state { white-space: nowrap; font-size: 12px; } .od-cloud { color: var(--accent); } .od-local { color: var(--green); } .od-pinned { color: var(--green); font-weight: 600; }
 .od-legend { display: flex; gap: 18px; font-size: 11.5px; padding: 6px 12px 0; flex-wrap: wrap; }
 .lx-card .kv { display: grid; grid-template-columns: 90px 1fr; gap: 3px 10px; font-size: 13px; } .lx-card .kv b { color: var(--fg3); font-weight: 500; }
+
+/* ---- side-by-side diff viewer (diffview.js, WebStorm style) ---- */
+.diff-view.dv-host { display: flex; flex-direction: column; overflow: hidden; }
+.dv-bar { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-bottom: 1px solid var(--border); background: var(--bg2); font-family: var(--ui); font-size: 12.5px; flex-wrap: wrap; }
+.dv-bar .btn { padding: 2px 8px; }
+.dv-bar .input.dv-mode { width: auto; padding: 2px 6px; height: 26px; }
+.dv-counter { min-width: 110px; }
+.dv-edit-hint { font-size: 11.5px; }
+.dv-titles { display: grid; grid-template-columns: 1fr 1fr; font-family: var(--ui); font-size: 11.5px; color: var(--fg2); background: var(--bg2); border-bottom: 1px solid var(--border); }
+.dv-titles span { padding: 3px 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dv-titles span + span { border-left: 1px solid var(--border); }
+.dv-editor { flex: 1; min-height: 0; position: relative; }
+.dv-find-line.dv-sev-error { background: rgba(229, 83, 75, .10); }
+.dv-find-line.dv-sev-warning { background: rgba(214, 168, 58, .10); }
+.dv-find-line.dv-sev-info { background: rgba(79, 140, 255, .07); }
+.dv-glyph { border-radius: 50%; margin-left: 4px; width: 10px !important; height: 10px !important; margin-top: 5px; }
+.dv-glyph.dv-sev-error { background: var(--red); }
+.dv-glyph.dv-sev-warning { background: var(--yellow); }
+.dv-glyph.dv-sev-info { background: var(--accent); }
+.dv-find-msg { font-style: italic; font-family: var(--ui); }
+.dv-find-msg.dv-sev-error { color: var(--red) !important; }
+.dv-find-msg.dv-sev-warning { color: var(--yellow) !important; }
+.dv-find-msg.dv-sev-info { color: var(--accent) !important; }
+.dv-cmt-zone { padding: 2px 16px 2px 8px; font-size: 12.5px; z-index: 5; }
+.dv-cmt-zone .rv-cmt-box { margin: 3px 0; max-width: min(620px, 90%); }
+.seg-group { display: inline-flex; }
+.seg-group .btn.seg { border-radius: 0; padding: 2px 9px; }
+.seg-group .btn.seg:first-child { border-radius: 5px 0 0 5px; }
+.seg-group .btn.seg:last-child { border-radius: 0 5px 5px 0; margin-left: -1px; }
+.seg-group .btn.seg.on { background: var(--accent-bg); border-color: var(--accent); color: var(--fg); }
+.rv-file-notes:empty { display: none; }
+.rv-file-notes { border-bottom: 1px solid var(--border); background: var(--bg); font-family: var(--ui); }
+.pc-list { max-height: 55vh; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+.commit-box .row { flex-wrap: wrap; row-gap: 4px; }
+.commit-box .row .check { white-space: nowrap; }

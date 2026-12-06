@@ -9,7 +9,7 @@ DevSuite là ứng dụng desktop Windows viết bằng **Rust** (Tauri v2 + Axu
 | **Database** (Ctrl+1) | Navicat | Strata DB Studio (`navicat_fake`), liên kết dạng thư viện Rust: MySQL, PostgreSQL, SQLite, SQL Server, MongoDB, Redis, **Elasticsearch / OpenSearch**… |
 | **API** (Ctrl+2) | Postman | Relay (`fakepostman`), chạy như tiến trình con. Mở ra là dùng được — không cần đăng nhập |
 | **Code** (Ctrl+3) | Visual Studio Code | Monaco editor, Explorer, tìm & thay trong thư mục, Source Control, xem trước Markdown/ảnh, git gutter, terminal thật |
-| **Git** (Ctrl+4) | Fork | **Review code** cho branch và working tree, đồ thị commit, stage file/hunk, blame, lịch sử file, branch, remote, tag, stash |
+| **Git** (Ctrl+4) | Fork + diff WebStorm | **Review code** cho branch và working tree với trình so sánh hai bên kiểu WebStorm (F7 chuyển thay đổi, sửa trực tiếp working tree, vấn đề và nhận xét ngay trên dòng), phân tích code trước khi commit, đồ thị commit, stage file/hunk, blame, lịch sử file, branch, remote, tag, stash |
 | **Notepad** (Ctrl+5) | Notepad Windows 11 | Nhiều tab, tìm/thay, đi tới dòng, encoding, CRLF/LF, tự khôi phục phiên |
 | **Terminal** (Ctrl+6) | Windows Terminal | Tab cmd, PowerShell, PowerShell 7, Git Bash, WSL trên ConPTY thật |
 | **Lịch** (Ctrl+7) | Google Calendar | Google Calendar thật trong cửa sổ riêng, kèm chế độ xem nhúng của Google ngay trong tab |
@@ -38,7 +38,7 @@ devsuite.exe (Tauri, WebView2)
      ├─ /api/fs/*           đọc/ghi/tìm/thay file (Code, Notepad)
      ├─ /api/git/snapshot   status + refs + log + bố cục đồ thị commit trong một lần gọi (Rust)
      ├─ /api/git/review     review code: thống kê, file thay đổi, kiểm tra tự động (Rust)
-     ├─ /api/git/diff|commit|blame|history|gutter   phân tích bằng Rust
+     ├─ /api/git/diff|commit|blame|history|gutter|show   phân tích bằng Rust
      ├─ /api/md/render      Markdown → HTML an toàn (pulldown-cmark)
      ├─ /api/term           WebSocket ↔ terminal ConPTY
      ├─ /api/linux/*        SSH (russh): server, tổng quan, chạy lệnh, WebSocket ↔ PTY từ xa

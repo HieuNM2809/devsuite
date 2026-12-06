@@ -9,7 +9,7 @@ DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that put
 | **Database** (Ctrl+1) | Navicat | Strata DB Studio (`navicat_fake`), linked in as a Rust library: MySQL, PostgreSQL, SQLite, SQL Server, MongoDB, Redis, **Elasticsearch / OpenSearch** and more |
 | **API** (Ctrl+2) | Postman | Relay (`fakepostman`), run as a child process. Opens signed in — no login screen |
 | **Code** (Ctrl+3) | Visual Studio Code | Monaco editor, Explorer, search & replace in files, Source Control, Markdown/image preview, git gutter, real terminal |
-| **Git** (Ctrl+4) | Fork | **Code review** of branches and working trees, commit graph, file/hunk staging, blame, file history, branches, remotes, tags, stashes |
+| **Git** (Ctrl+4) | Fork + WebStorm diff | **Code review** of branches and working trees with a WebStorm-style side-by-side diff (F7 navigation, editable working tree, inline issues and comments), code analysis before commit, commit graph, file/hunk staging, blame, file history, branches, remotes, tags, stashes |
 | **Notepad** (Ctrl+5) | Windows 11 Notepad | Tabs, find/replace, go to line, encodings, CRLF/LF, session restore |
 | **Terminal** (Ctrl+6) | Windows Terminal | cmd, PowerShell, PowerShell 7, Git Bash and WSL tabs on a real ConPTY |
 | **Calendar** (Ctrl+7) | Google Calendar | The real Google Calendar in its own window, plus Google's embed view in the tab |
@@ -38,7 +38,7 @@ devsuite.exe (Tauri, WebView2)
      ├─ /api/fs/*           read/write/search/replace files (Code, Notepad)
      ├─ /api/git/snapshot   status + refs + log + commit-graph layout in one call (Rust)
      ├─ /api/git/review     code review: range stats, changed files, automatic checks (Rust)
-     ├─ /api/git/diff|commit|blame|history|gutter   parsed in Rust
+     ├─ /api/git/diff|commit|blame|history|gutter|show   parsed in Rust
      ├─ /api/md/render      Markdown → safe HTML (pulldown-cmark)
      ├─ /api/term           WebSocket ↔ ConPTY terminal
      ├─ /api/linux/*        SSH (russh): hosts, overview, exec, WebSocket ↔ remote PTY

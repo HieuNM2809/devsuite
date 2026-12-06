@@ -5,6 +5,7 @@ import {
   basename, dirname, join, bus, copyText, relTime, fmtDate, esc, api,
 } from "../core.js";
 import { currentView } from "../main.js";
+import { mountDiffView } from "../diffview.js";
 
 const COLORS = ["#4f8cff", "#e5534b", "#5fb760", "#d6a83a", "#a77bdb", "#44b3c2", "#e08a3c", "#d46ba8", "#8fbf3f", "#6c8ebf"];
 const ROW_H = 26, LANE_W = 14;
@@ -217,6 +218,76 @@ export async function mount(el) {
   // Parsed diff from Rust: { binary, hunks: [{ header, head, old, new, lines }] }
   const diffOf = (args) => api("/git/diff", { body: { repo: cur.path, args } });
 
+  // ---------- side-by-side diff (WebStorm style) ----------
+  // A "pair" names the two versions of a file: { orig, mod }, each { rev, path } (git object),
+  // { worktree: true, path } (file on disk, editable) or { empty: true } (does not exist).
+  let activeDv = null, dvSeq = 0;
+  function closeDv() {
+    if (activeDv?.isDirty()) activeDv.flush(); // autosave edits made in the diff (reads the text before disposing)
+    activeDv?.dispose(); activeDv = null;
+  }
+  const splitMode = () => store.get("git.diffMode", "split") === "split";
+  async function loadSide(s) {
+    if (!s || s.empty) return { content: "" };
+    if (s.worktree) {
+      const r = await fs.read(join(cur.path, s.path.replace(/\//g, "\\"))).catch((e) => ({ error: e.message }));
+      if (r.binary) return { binary: true };
+      return r.error ? { content: "", missing: true } : { content: r.content, encoding: r.encoding };
+    }
+    return api("/git/show", { body: { repo: cur.path, rev: s.rev, path: s.path } }).catch((e) => ({ content: "", error: e.message }));
+  }
+  /** Header of a diff panel: status, path, view mode switch, history/blame/open buttons. */
+  function diffHead({ title, status, pair, rerender, extra }) {
+    return h("div", { class: "diff-file-head" },
+      h("span", { class: "st-badge st-" + (status === "?" ? "Q" : status || "M") }, status === "?" ? "+" : status || "M"), h("span", { class: "grow" }, title || ""),
+      ...(extra || []),
+      pair && rerender ? segToggle(rerender) : null,
+      title && cur ? h("button", { class: "btn", onclick: () => showFileView(title, "history") }, "Lịch sử") : null,
+      title && cur && status !== "D" && status !== "?" ? h("button", { class: "btn", onclick: () => showFileView(title, "blame") }, "Blame") : null,
+      title && cur ? h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, title.replace(/\//g, "\\"))) }, "Mở trong Code") : null);
+  }
+  /** Mounts the Monaco diff viewer for a pair into `target`. `dv` = extra viewer options. */
+  async function sideBySide(target, pair, { head, dv = {}, fallback } = {}) {
+    const my = ++dvSeq;
+    closeDv();
+    target.classList.remove("diff-wrap");
+    target.classList.add("dv-host");
+    target.replaceChildren(head, h("div", { class: "empty" }, "Đang tải…"));
+    const [a, b] = await Promise.all([loadSide(pair.orig), loadSide(pair.mod)]);
+    if (my !== dvSeq) return null;
+    if (a.binary || b.binary) { target.replaceChildren(head, h("div", { class: "empty" }, "File nhị phân — không so sánh nội dung được.")); return null; }
+    if (a.tooLarge || b.tooLarge) { target.classList.remove("dv-host"); return fallback?.(); }
+    const path = pair.mod.path || pair.orig.path || "";
+    const label = (s) => s.empty ? "(không có)" : s.worktree ? "Working tree (đang sửa)" : s.rev === ":" ? "Index (đã stage)" : /^[0-9a-f]{40}$/.test(s.rev) ? s.rev.slice(0, 7) : s.rev;
+    const inst = await mountDiffView(target, {
+      path, original: a.content, modified: b.content, head,
+      leftTitle: `${label(pair.orig)}${pair.orig.path && pair.orig.path !== path ? " · " + pair.orig.path : ""}`, rightTitle: label(pair.mod),
+      editable: !!pair.mod.worktree && !b.missing,
+      onSave: async (text) => {
+        try { await fs.write(join(cur.path, path.replace(/\//g, "\\")), text, b.encoding); toast("Đã lưu " + path, "ok"); bus.emit("git-changed", cur.path); }
+        catch (e) { toast(e.message, "error"); throw e; }
+      },
+      ...dv,
+    });
+    if (my !== dvSeq) { inst.dispose(); return null; }
+    activeDv = inst;
+    return inst;
+  }
+  /** Shows one file's change: side-by-side when a pair is known and that mode is on, else the unified table. */
+  async function showDiff(target, o) {
+    const rerender = () => showDiff(target, o);
+    if (o.pair && splitMode()) return sideBySide(target, o.pair, { head: diffHead({ ...o, rerender }), fallback: () => unified() });
+    return unified();
+    async function unified() {
+      const my = ++dvSeq;
+      closeDv();
+      target.classList.remove("dv-host");
+      const d = await o.table().catch((e) => ({ error: e.message, hunks: [] }));
+      if (my !== dvSeq) return;
+      renderDiff(target, d, { ...o, rerender });
+    }
+  }
+
   // ---------- graph ----------
   function graphSvg(c) {
     const { idx, segs } = c.g;
@@ -276,6 +347,7 @@ export async function mount(el) {
   // ---------- main area ----------
   let listEl, diffEl, filesEl, infoEl;
   function renderMain() {
+    closeDv(); ++dvSeq;
     if (cur.view === "changes") return renderChanges();
     if (cur.view === "file") return renderFileView();
     if (cur.view === "review") return renderReview();
@@ -411,9 +483,10 @@ export async function mount(el) {
     cur.selFile = f.path;
     const args = f.untrackedOf ? ["show", "--format=", f.untrackedOf, "--", f.path]
       : base ? ["diff", "-M", base, sha, "--", ...(f.orig ? [f.orig] : []), f.path] : ["show", "--format=", "-M", sha, "--", f.path];
-    const d = await diffOf(args).catch((e) => ({ error: e.message }));
-    if (cur.selFile !== f.path) return;
-    renderDiff(diffEl, d, { title: f.path, status: f.st });
+    const pair = f.untrackedOf ? { orig: { empty: true }, mod: { rev: f.untrackedOf, path: f.path } }
+      : { orig: base ? { rev: base, path: f.orig || f.path } : { empty: true }, mod: f.st === "D" ? { empty: true, path: f.path } : { rev: sha, path: f.path } };
+    if (base && f.st === "A") pair.orig = { empty: true };
+    showDiff(diffEl, { title: f.path, status: f.st, pair, table: () => diffOf(args) });
   }
   function showWipSummary() {
     const st = cur.status;
@@ -441,10 +514,14 @@ export async function mount(el) {
     const pushAfter = h("input", { type: "checkbox" });
     pushAfter.checked = store.get("git.pushAfter", false);
     pushAfter.onchange = () => store.set("git.pushAfter", pushAfter.checked);
+    const analyze = h("input", { type: "checkbox" });
+    analyze.checked = store.get("git.analyze", true);
+    analyze.onchange = () => store.set("git.analyze", analyze.checked);
     const commitBtn = h("button", { class: "btn primary", disabled: !st.staged.length && !amend.checked }, st.staged.length ? `Commit ${st.staged.length} file` : "Commit");
     const doCommit = async () => {
       if (!msg.value.trim()) return toast("Nhập commit message", "error");
       if (!st.staged.length && !amend.checked) return toast("Chưa có file nào được stage", "error");
+      if (analyze.checked && st.staged.length && !(await preCommitCheck())) return;
       const args = ["commit", "-F", "-"];
       if (amend.checked) args.push("--amend");
       const r = await op("Commit", args, { input: msg.value, quiet: true, refresh: false });
@@ -474,7 +551,9 @@ export async function mount(el) {
           st.staged.length ? h("button", { class: "btn", onclick: () => unstage(st.staged.map((f) => f.path)) }, "Bỏ stage tất cả") : null),
         stagedList),
       h("div", { class: "commit-box" }, msg,
-        h("div", { class: "row" }, h("label", { class: "check" }, amend, "Amend"), h("label", { class: "check" }, pushAfter, "Push sau khi commit"), h("span", { class: "tb-spacer" }), commitBtn)));
+        h("div", { class: "row" }, h("label", { class: "check" }, amend, "Amend"), h("label", { class: "check" }, pushAfter, "Push sau khi commit"),
+          h("label", { class: "check", title: "Như WebStorm: kiểm tra các dòng đã stage (secret, debug còn sót, TODO, xung đột…) trước khi commit" }, analyze, "Phân tích code"),
+          h("span", { class: "tb-spacer" }), commitBtn)));
     const vs = h("div", { class: "vsplit" });
     splitter(vs, left, { key: "git.changes", min: 240, max: 800 });
     main.replaceChildren(h("div", { class: "changes" }, left, vs, diffEl));
@@ -510,15 +589,46 @@ export async function mount(el) {
     cur.selChange = { path: f.path, staged };
     cur.selFile = f.path;
     if (f.untracked) {
-      const r = await fs.read(join(cur.path, f.path.replace(/\//g, "\\"))).catch((e) => ({ error: e.message }));
-      if (r.binary || r.error) return diffEl.replaceChildren(h("div", { class: "empty" }, r.error || "File nhị phân"));
-      const lines = r.content.replace(/\r\n/g, "\n").split("\n");
-      if (lines[lines.length - 1] === "") lines.pop();
-      const d = { binary: false, hunks: lines.length ? [{ header: [], head: `@@ -0,0 +1,${lines.length} @@`, old: 0, new: 1, lines: lines.map((l) => "+" + l) }] : [] };
-      return renderDiff(diffEl, d, { title: f.path, status: "?" });
+      return showDiff(diffEl, { title: f.path, status: "?", pair: { orig: { empty: true }, mod: { worktree: true, path: f.path } }, table: async () => {
+        const r = await fs.read(join(cur.path, f.path.replace(/\//g, "\\")));
+        if (r.binary) return { binary: true, hunks: [] };
+        const lines = r.content.replace(/\r\n/g, "\n").split("\n");
+        if (lines[lines.length - 1] === "") lines.pop();
+        return { binary: false, hunks: lines.length ? [{ header: [], head: `@@ -0,0 +1,${lines.length} @@`, old: 0, new: 1, lines: lines.map((l) => "+" + l) }] : [] };
+      } });
     }
-    const d = await diffOf(staged ? ["diff", "--cached", "-M", "--", f.path] : ["diff", "--", f.path]).catch((e) => ({ error: e.message }));
-    renderDiff(diffEl, d, { title: f.path, status: f.st, hunks: f.conflict ? null : staged ? "staged" : "unstaged" });
+    // Staged: HEAD ↔ index. Unstaged: index ↔ working tree (editable, like WebStorm).
+    const hasHead = cur.status?.oid && cur.status.oid !== "(initial)";
+    const pair = f.conflict ? null : staged
+      ? { orig: hasHead && f.st !== "A" ? { rev: "HEAD", path: f.orig || f.path } : { empty: true }, mod: f.st === "D" ? { empty: true, path: f.path } : { rev: ":", path: f.path } }
+      : { orig: { rev: ":", path: f.path }, mod: f.st === "D" ? { empty: true, path: f.path } : { worktree: true, path: f.path } };
+    showDiff(diffEl, { title: f.path, status: f.st, hunks: f.conflict ? null : staged ? "staged" : "unstaged", pair,
+      table: () => diffOf(staged ? ["diff", "--cached", "-M", "--", f.path] : ["diff", "--", f.path]) });
+  }
+  // "Analyze code" before commit (as in WebStorm's commit dialog): run the review checks on the
+  // staged lines only. Errors, warnings and new TODOs stop the commit until the user decides.
+  async function preCommitCheck() {
+    let r;
+    try { r = await busy("Đang phân tích code trước khi commit…", () => api("/git/review", { body: { repo: cur.path, base: "HEAD", staged: true } })); }
+    catch (e) { toast("Không phân tích được: " + e.message, "error"); return true; }
+    const list = r.findings.filter((x) => x.sev !== "info" || x.rule === "todo")
+      .sort((a, b) => SEV_ORDER[a.sev] - SEV_ORDER[b.sev] || a.path.localeCompare(b.path) || a.line - b.line);
+    if (!list.length) return true;
+    const count = (s) => list.filter((x) => x.sev === s).length;
+    const body = h("div", { class: "pc-body" },
+      h("div", { style: { marginBottom: "8px" } }, `Phân tích ${r.files.length} file đã stage: `,
+        ...["error", "warning", "info"].filter(count).map((s) => h("span", { class: "rv-badge sev-" + s, style: { marginRight: "6px" } }, `${s === "info" ? "TODO" : SEV_LABEL[s]}: ${count(s)}`))),
+      h("div", { class: "pc-list" }, ...list.slice(0, 200).map((x) => h("div", { class: "rv-finding" },
+        h("div", {}, h("span", { class: "rv-badge sev-" + x.sev }, SEV_LABEL[x.sev]), " ", x.msg, h("span", { class: "muted" }, ` (${x.rule})`)),
+        h("div", { class: "muted fv-meta" }, `${x.path}${x.line ? ":" + x.line : ""}`),
+        x.text ? h("code", { class: "rv-code" }, x.text.trim()) : null))));
+    const v = await modal({ title: "Phân tích code trước khi commit", width: "720px", body, buttons: [
+      { label: "Huỷ", value: false },
+      { label: "Xem lại trong Review", value: "review" },
+      { label: count("error") ? "Vẫn commit" : "Commit", value: true, primary: !count("error"), danger: !!count("error") },
+    ] });
+    if (v === "review") { startReview(defaultBase(), ""); return false; }
+    return v === true;
   }
   async function unstage(paths) {
     const hasHead = cur.status?.oid && cur.status.oid !== "(initial)";
@@ -540,14 +650,12 @@ export async function mount(el) {
   }
 
   // ---------- diff renderer ----------
-  function renderDiff(target, d, { title, status, hunks } = {}) {
+  function renderDiff(target, d, { title, status, hunks, pair, rerender } = {}) {
     const wrap = store.get("git.diffWrap", false);
+    target.classList.remove("dv-host");
     target.classList.toggle("diff-wrap", wrap);
-    const head = h("div", { class: "diff-file-head" }, h("span", { class: "st-badge st-" + (status === "?" ? "Q" : status || "M") }, status === "?" ? "+" : status || "M"), h("span", { class: "grow" }, title || ""),
-      h("label", { class: "check" }, h("input", { type: "checkbox", checked: wrap || null, onchange: (e) => { store.set("git.diffWrap", e.target.checked); target.classList.toggle("diff-wrap", e.target.checked); } }), "Wrap"),
-      title && cur ? h("button", { class: "btn", onclick: () => showFileView(title, "history") }, "Lịch sử") : null,
-      title && cur && status !== "D" && status !== "?" ? h("button", { class: "btn", onclick: () => showFileView(title, "blame") }, "Blame") : null,
-      title && cur ? h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, title.replace(/\//g, "\\"))) }, "Mở trong Code") : null);
+    const head = diffHead({ title, status, pair, rerender, extra: [
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: wrap || null, onchange: (e) => { store.set("git.diffWrap", e.target.checked); target.classList.toggle("diff-wrap", e.target.checked); } }), "Wrap")] });
     if (d.error) { target.replaceChildren(head, h("div", { class: "empty" }, d.error)); return; }
     if (d.binary && !d.hunks.length) { target.replaceChildren(head, h("div", { class: "empty" }, "File nhị phân đã thay đổi.")); return; }
     if (!d.hunks.length) { target.replaceChildren(head, h("div", { class: "empty" }, "Không có khác biệt (hoặc chỉ đổi mode).")); return; }
@@ -631,7 +739,8 @@ export async function mount(el) {
       list.querySelectorAll(".sel").forEach((x) => x.classList.remove("sel"));
       row.classList.add("sel");
       const args = cm.parents[0] ? ["diff", "-M", cm.parents[0], cm.sha, "--", ...(cm.orig ? [cm.orig] : []), cm.path] : ["show", "--format=", cm.sha, "--", cm.path];
-      renderDiff(dv, await diffOf(args).catch((e) => ({ error: e.message })), { title: cm.path, status: cm.st });
+      const pair = { orig: cm.parents[0] && cm.st !== "A" ? { rev: cm.parents[0], path: cm.orig || cm.path } : { empty: true }, mod: cm.st === "D" ? { empty: true, path: cm.path } : { rev: cm.sha, path: cm.path } };
+      showDiff(dv, { title: cm.path, status: cm.st, pair, table: () => diffOf(args) });
     };
     list.append(...r.commits.map((cm) => {
       const row = h("div", { class: "fv-row", title: cm.sha },
@@ -786,6 +895,9 @@ export async function mount(el) {
   }
 
   async function showReviewFile(target, f, findings, focusLine) {
+    if (splitMode()) return showReviewSplit(target, f, findings, focusLine);
+    closeDv(); ++dvSeq;
+    target.classList.remove("dv-host");
     const rv = cur.review;
     const args = ["diff", "-M", "--no-color", ...rv.data.spec, "--", ...(f.orig ? [f.orig] : []), f.path];
     const d = await diffOf(args).catch((e) => ({ error: e.message, hunks: [] }));
@@ -808,6 +920,7 @@ export async function mount(el) {
         h("button", { class: "btn", disabled: idx <= 0, title: "File trước (Alt+↑)", onclick: () => nav(-1) }, "↑"),
         h("button", { class: "btn", disabled: idx >= rv.data.files.length - 1, title: "File sau (Alt+↓)", onclick: () => nav(1) }, "↓"),
         h("button", { class: "btn", title: "Nhận xét chung cho file", onclick: () => addComment(f.path, 0, "", draw) }, "💬 Nhận xét"),
+        segToggle(() => showReviewFile(target, f, findings)),
         h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, f.path.replace(/\//g, "\\")), focusLine || undefined) }, "Mở trong Code"));
       const cmtRows = (key) => comments.map((c, i) => [c, i]).filter(([c]) => c.key === key).map(([c, i]) =>
         `<tr class="rv-cmt"><td class="ln"></td><td class="ln"></td><td class="code"><div class="rv-cmt-box"><span class="rv-cmt-meta">💬 ${c.line ? "Dòng " + c.line + " · " : ""}${esc(fmtDate(c.time / 1000))}</span><button class="icon-btn" data-del="${i}" title="Xoá nhận xét">✕</button><div class="rv-cmt-text">${esc(c.text)}</div></div></td></tr>`).join("");
@@ -850,6 +963,68 @@ export async function mount(el) {
       }
     };
     draw();
+  }
+  // Side-by-side review (WebStorm "Show Diff" with review comments): base = merge base,
+  // right = the branch under review or the working tree (editable). Findings are shown at the end
+  // of their line; comments as blocks under the line; F7 / Shift+F7 jump between changes.
+  async function showReviewSplit(target, f, findings, focusLine) {
+    const rv = cur.review;
+    const idx = rv.data.files.findIndex((x) => x.path === f.path);
+    const nav = (k) => { const nf = rv.data.files[idx + k]; if (nf) { rv.sel = nf.path; renderReview(); } };
+    const notes = reviewNotes();
+    const viewed = h("input", { type: "checkbox", checked: notes.viewed[f.path] || null, onchange: (e) => {
+      const n = reviewNotes();
+      if (e.target.checked) n.viewed[f.path] = true; else delete n.viewed[f.path];
+      saveNotes(n);
+      if (e.target.checked && rv.data.files[idx + 1]) nav(1); else renderReview();
+    } });
+    let inst = null;
+    const fileBox = h("div", { class: "rv-file-notes" });
+    const drawFileNotes = () => {
+      const list = (reviewNotes().comments[f.path] || []).map((c, i) => [c, i]).filter(([c]) => c.key === "file");
+      fileBox.replaceChildren(
+        ...findings.filter((x) => !x.line).map((x) => h("div", { class: "rv-find sev-" + x.sev, style: { padding: "4px 10px" } }, `⚠ ${SEV_LABEL[x.sev]}: ${x.msg} (${x.rule})`)),
+        ...list.map(([c, i]) => h("div", { class: "rv-cmt-box", style: { margin: "6px 10px" } },
+          h("span", { class: "rv-cmt-meta" }, "💬 Nhận xét chung · " + fmtDate(c.time / 1000)),
+          h("button", { class: "icon-btn", title: "Xoá nhận xét", onclick: () => delCmt(i) }, "✕"),
+          h("div", { class: "rv-cmt-text" }, c.text))));
+    };
+    const refresh = () => { inst?.setComments(reviewNotes().comments[f.path] || []); drawFileNotes(); rv.updateSummary?.(); };
+    const delCmt = (i) => {
+      const n = reviewNotes();
+      n.comments[f.path]?.splice(i, 1);
+      if (!n.comments[f.path]?.length) delete n.comments[f.path];
+      saveNotes(n); refresh();
+    };
+    const head = h("div", {},
+      h("div", { class: "diff-file-head" },
+        h("span", { class: "st-badge st-" + f.st }, f.st), h("span", { class: "grow" }, (f.orig ? f.orig + " → " : "") + f.path),
+        h("label", { class: "check" }, viewed, "Đã xem"),
+        h("button", { class: "btn", disabled: idx <= 0, title: "File trước (Alt+↑)", onclick: () => nav(-1) }, "↑"),
+        h("button", { class: "btn", disabled: idx >= rv.data.files.length - 1, title: "File sau (Alt+↓)", onclick: () => nav(1) }, "↓"),
+        h("button", { class: "btn", title: "Nhận xét chung cho file", onclick: () => addComment(f.path, 0, "", refresh) }, "💬 Nhận xét"),
+        segToggle(() => showReviewFile(target, f, findings)),
+        h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, f.path.replace(/\//g, "\\")), focusLine || undefined) }, "Mở trong Code")),
+      fileBox);
+    drawFileNotes();
+    const pair = {
+      orig: f.st === "A" ? { empty: true } : { rev: rv.data.mergeBase, path: f.orig || f.path },
+      mod: f.st === "D" ? { empty: true, path: f.path } : rv.head ? { rev: rv.head, path: f.path } : { worktree: true, path: f.path },
+    };
+    inst = await sideBySide(target, pair, {
+      head,
+      dv: {
+        findings, comments: notes.comments[f.path] || [], focusLine,
+        note: "Bấm số dòng (hoặc chuột phải → Thêm nhận xét) để nhận xét · F7 / Shift+F7: thay đổi sau / trước" + (rv.head ? "" : " · Bên phải sửa được, Ctrl+S để lưu"),
+        onAddComment: (key, line, code) => addComment(f.path, line, key, refresh, code),
+        onDeleteComment: delCmt,
+      },
+      fallback: () => { store.set("git.diffMode", "table"); toast("File quá lớn cho chế độ song song — chuyển sang Unified", "info"); showReviewFile(target, f, findings, focusLine); },
+    });
+  }
+  function segToggle(rerender) {
+    const seg = (v, label, tip) => h("button", { class: "btn seg" + (store.get("git.diffMode", "split") === v ? " on" : ""), title: tip, onclick: () => { store.set("git.diffMode", v); rerender(); } }, label);
+    return h("span", { class: "seg-group" }, seg("split", "So sánh", "Trình so sánh kiểu WebStorm: tô màu cú pháp, F7 chuyển thay đổi, sửa trực tiếp"), seg("table", "Diff git", "Diff gộp kiểu git — stage / huỷ từng hunk"));
   }
   async function addComment(path, line, key, redraw, code) {
     const text = await prompt(line ? `Nhận xét dòng ${line}` : "Nhận xét cho file", "", { multiline: true, label: code ? code.slice(0, 160) : path });
@@ -1092,13 +1267,14 @@ export async function mount(el) {
   document.addEventListener("keydown", (e) => {
     if (currentView() !== "git" || !cur || document.querySelector(".overlay")) return;
     if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) { e.preventDefault(); if (cur.review) cur.review.data = null; reload(); }
-    if (cur.view === "review" && e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && cur.review?.data) {
+    if (cur.view === "review" && e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && cur.review?.data && !(activeDv?.editable && e.target.closest?.(".monaco-editor"))) {
       e.preventDefault();
       const fl = cur.review.data.files, i = fl.findIndex((f) => f.path === cur.review.sel), nf = fl[i + (e.key === "ArrowDown" ? 1 : -1)];
       if (nf) { cur.review.sel = nf.path; renderReview(); }
     }
   });
-  window.addEventListener("focus", () => { if (currentView() === "git" && cur) reload(); });
+  // Refresh when coming back to the window, unless the diff editor holds unsaved edits.
+  window.addEventListener("focus", () => { if (currentView() === "git" && cur && !activeDv?.isDirty()) reload(); });
   bus.on("git-changed", (p) => { if (cur && p && cur.path.toLowerCase().startsWith(p.toLowerCase()) && currentView() !== "git") cur.stale = true; });
 
   renderTabs();

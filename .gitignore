@@ -3,3 +3,4 @@
 /web/public/vendor
 /dist
 /web/.vendor-dl
+/.playwright-mcp
