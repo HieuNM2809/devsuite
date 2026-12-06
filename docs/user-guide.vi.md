@@ -1,0 +1,196 @@
+# Hướng dẫn sử dụng DevSuite
+
+[English](user-guide.en.md) · **Tiếng Việt**
+
+DevSuite gộp mười công cụ lập trình vào một cửa sổ. Chọn công cụ ở thanh bên trái hoặc bấm phím tắt. Nút mặt trăng ở dưới cùng đổi giao diện sáng/tối.
+
+| Phím tắt | Công cụ | Phím tắt | Công cụ |
+|---|---|---|---|
+| Ctrl+1 | Database | Ctrl+6 | Terminal |
+| Ctrl+2 | API | Ctrl+7 | Lịch |
+| Ctrl+3 | Code | Ctrl+8 | Mermaid |
+| Ctrl+4 | Git | Ctrl+9 | Linux |
+| Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
+
+Trong Notepad, Ctrl+0 dùng để đặt lại zoom. Muốn sang OneDrive, hãy bấm ra ngoài vùng văn bản trước.
+
+Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File đang mở, phiên terminal, tab truy vấn và ghi chú review vẫn còn khi quay lại.
+
+---
+
+## 1. Database (kiểu Navicat)
+
+Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis và Elasticsearch/OpenSearch.
+
+1. Bấm **New connection**, chọn loại CSDL, nhập host, cổng, user và mật khẩu. Có thể kết nối qua SSH tunnel.
+2. Bấm **Test**, rồi **Save**.
+3. Bấm đúp vào kết nối để mở. Mở rộng database, bảng, collection hoặc index trên cây.
+4. Mở **tab truy vấn** để chạy SQL, lệnh Mongo, lệnh Redis hoặc truy vấn DSL của Elasticsearch. Kết quả hiện trong bảng, có thể sửa, lọc và xuất.
+
+**Elasticsearch:** nhập địa chỉ HTTP (ví dụ `http://localhost:9200`), kèm user và mật khẩu nếu có bật bảo mật. Các index hiện trên cây. Bạn xem document trong bảng hoặc chạy request kiểu `GET /index/_search` trong tab truy vấn.
+
+Kết nối dùng chung với ứng dụng Strata chạy riêng.
+
+## 2. API (kiểu Postman)
+
+Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn hình login. DevSuite tự giữ một tài khoản cục bộ riêng.
+
+- Tạo **collection** và **request**. Mỗi request có method, URL, params, headers, body và auth.
+- Dùng **environment** với biến `{{tên_biến}}`.
+- Gửi request bằng **Ctrl+Enter**. Khung response hiện status, thời gian, dung lượng, headers và body đã định dạng.
+- Lịch sử, import cURL/collection Postman và sinh code nằm ở các menu bên.
+
+## 3. Code (kiểu VS Code)
+
+- **Mở thư mục** để hiện Explorer. Thư mục gần đây nằm ở màn hình chào. **Ctrl+O** mở một file, **Ctrl+N** tạo file mới.
+- **Ctrl+P** mở nhanh file. **Ctrl+Shift+P** mở command palette. **Ctrl+Shift+F** tìm và thay trong cả thư mục.
+- **Ctrl+S** lưu, **Ctrl+W** đóng tab, **Ctrl+B** ẩn/hiện thanh bên, **Ctrl+`** mở terminal tích hợp.
+- **Source Control** cho phép stage, unstage, huỷ thay đổi và commit. Lề editor đánh dấu dòng thêm, sửa và xoá.
+- **Xem trước Markdown** hiển thị an toàn và vẽ khối ```` ```mermaid ```` thành sơ đồ. File `.mmd` cũng xem trước dạng sơ đồ. Ảnh xem trực tiếp.
+- Chuột phải vào file để dùng **Git: Lịch sử file / Blame**, mở bằng Git, Notepad hoặc Mermaid, hay hiện trong Explorer.
+
+## 4. Git: tập trung review code
+
+Mở repository bằng **Mở repository** hoặc từ Code ("Mở trong Git"). Công cụ Git mở sẵn ở chế độ **Review**.
+
+### Review thay đổi
+
+1. Trên cùng, chọn **cần review** (một branch, hoặc *Working tree* cho thay đổi chưa commit) và **→ vào** branch đích (thường là `main`/`master`). DevSuite so sánh từ merge base, giống một pull request. Nút **⇄** đổi chiều, nút **↻** chạy lại.
+2. Dòng tóm tắt cho biết số commit và file, số dòng thêm và bớt, số file đã xem và số nhận xét.
+3. Khung trái có ba tab:
+   - **File**: mọi file thay đổi kèm số +/−. Tick **đã xem** khi xong một file.
+   - **Vấn đề**: kiểm tra tự động trên các dòng được thêm, xếp theo lỗi → cảnh báo → gợi ý. Bấm vào để nhảy tới dòng.
+   - **Commit**: các commit trong khoảng so sánh.
+4. Khung phải hiện diff của file đang chọn, các vấn đề hiện ngay dưới dòng tương ứng. **Bấm vào số dòng để thêm nhận xét.** **Alt+↑ / Alt+↓** chuyển file.
+5. **Copy báo cáo** chép một bản review Markdown vào clipboard, gồm tóm tắt, vấn đề và nhận xét theo file và dòng. **Xuất báo cáo…** lưu ra file `.md` để dán vào pull request hoặc chat.
+
+Nhận xét và dấu "đã xem" được lưu theo repository và khoảng so sánh, nên có thể dừng giữa chừng rồi quay lại.
+
+**Các kiểm tra tự động gồm:**
+
+- Dấu xung đột merge.
+- Private key, AWS key và access token.
+- Mật khẩu hoặc secret viết cứng, và file `.env` hay file khoá bị commit.
+- `debugger`, `console.log`, `dbg!`, `todo!` và `.unwrap()`.
+- Test bị focus (`it.only`, `fdescribe`) và lệnh in debug còn sót trong PHP, Python, Java, Go.
+- `SELECT *` và `eval`.
+- TODO/FIXME, dòng quá dài và khoảng trắng cuối dòng.
+
+### Các chức năng Git khác
+
+- **Commits**: đồ thị commit theo làn branch, chi tiết commit và diff từng file. Tải thêm lịch sử ở cuối danh sách.
+- **Changes**: stage hoặc unstage cả file hay từng **hunk**, huỷ thay đổi, commit (Ctrl+Enter). Có thể amend commit cuối.
+- **Blame / Lịch sử file**: chuột phải vào file. Blame cho biết ai sửa từng dòng và trong commit nào. Lịch sử theo được cả khi file đổi tên.
+- **Branch, remote, tag, stash** ở thanh bên: checkout, tạo, merge, rebase, xoá, push và pull.
+  - Chuột phải vào branch → **Review** để review branch đó vào branch hiện tại.
+  - Chuột phải vào remote để fetch, sửa hoặc xoá. Dùng **Thêm remote…** để thêm remote mới.
+
+## 5. Notepad
+
+Notepad dùng giống Notepad Windows 11:
+
+- Nhiều tab, tự khôi phục phiên.
+- Tìm (Ctrl+F), thay (Ctrl+H), tìm tiếp (F3), đi tới dòng (Ctrl+G).
+- Encoding (UTF-8, UTF-8 BOM, UTF-16), xuống dòng CRLF/LF, tự xuống dòng.
+- Zoom bằng Ctrl + +/−/0 hoặc Ctrl+lăn chuột. F5 chèn ngày giờ.
+
+## 6. Terminal
+
+Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** và **WSL**, tuỳ cái nào đã cài.
+
+- **+** mở tab mới, **⌄** chọn profile.
+- Ctrl+Shift+T mở tab mới, Ctrl+Shift+W đóng tab. Ctrl+= và Ctrl+− đổi cỡ chữ.
+- Bôi đen để copy. Dán bằng Ctrl+V hoặc chuột phải.
+- **Tab SSH** mở từ công cụ Linux cũng nằm ở đây.
+
+## 7. Lịch
+
+- **Mở Google Calendar** mở Google Calendar thật (calendar.google.com) trong một cửa sổ riêng của DevSuite. Đăng nhập tài khoản Google một lần ở đó. Ở chế độ trình duyệt, lịch mở trong trình duyệt của bạn.
+- Tab cũng có thể hiện **chế độ nhúng** của Google. Nhập Calendar ID (ví dụ địa chỉ Gmail, hoặc ID lịch trong *Cài đặt → Tích hợp lịch*) rồi chọn tuần, tháng hoặc lịch biểu. Chế độ nhúng chỉ hiện lịch bạn có quyền xem. Muốn tạo hoặc sửa sự kiện, hãy dùng cửa sổ đầy đủ.
+
+## 8. Mermaid
+
+Trình vẽ sơ đồ: viết mã Mermaid bên trái, sơ đồ cập nhật ngay bên phải khi gõ.
+
+- **Mẫu ▾** có flowchart, sequence, class, state, ER, Gantt, pie, mindmap, Git graph, timeline và kiến trúc.
+- **Mới / Mở… / Lưu / Lưu thành…** làm việc với file `.mmd`. Ctrl+S để lưu.
+- Zoom bằng **− / +**, Ctrl+lăn chuột, **Vừa** hoặc **1:1**. Kéo thanh chia để đổi kích thước hai khung.
+- **Copy SVG**, **Xuất SVG** và **Xuất PNG** (độ phân giải 2×, nền theo giao diện).
+- Lỗi cú pháp hiện dưới sơ đồ, sơ đồ đúng gần nhất vẫn được giữ.
+- Sơ đồ Mermaid cũng hiện trong xem trước Markdown của Code. File `.mmd` từ Code hoặc OneDrive mở thẳng vào đây.
+
+## 9. Linux: quản trị server qua SSH
+
+### Thêm server
+
+Bấm **+ Thêm** rồi nhập:
+
+- Tên, host, cổng (22) và user.
+- Xác thực: **mật khẩu**, hoặc file **private key** (kèm passphrase nếu có).
+- Nhóm, dùng để sắp xếp danh sách.
+
+Bấm **Kiểm tra kết nối**. Lần đầu, DevSuite hiện fingerprint host key của server và ghi nhớ nó. Nếu sau này key bị đổi, kết nối sẽ bị từ chối để chống tấn công man-in-the-middle. Mật khẩu được mã hoá bằng Windows DPAPI, không bao giờ lưu dạng chữ thường.
+
+### Các tab
+
+- **Tổng quan**: tự làm mới mỗi 5 giây.
+  - Hostname, hệ điều hành, kernel, uptime.
+  - % CPU và load.
+  - RAM và swap.
+  - Ổ đĩa.
+  - Card mạng.
+  - Cổng đang nghe.
+  - Container Docker.
+  - User đang đăng nhập.
+- **Tiến trình**: các tiến trình tốn CPU hoặc RAM nhất, có ô lọc. Chuột phải để dừng (`kill -15`) hoặc buộc dừng (`kill -9`).
+- **Dịch vụ**: các dịch vụ systemd kèm trạng thái. Có thể start, stop, restart, reload, enable, disable, xem status hoặc mở log. Cần server dùng systemd.
+- **Nhật ký**: `journalctl` (toàn bộ hoặc một unit) hoặc phần cuối của một file log bất kỳ, có lọc grep và tuỳ chọn sudo.
+- **Chạy lệnh**: chạy lệnh bất kỳ, có nút lệnh nhanh cho các kiểm tra thường dùng và lịch sử lệnh. Tick **sudo** để chạy bằng root. DevSuite đưa mật khẩu đã lưu vào `sudo -S` qua stdin, nên mật khẩu không xuất hiện trên dòng lệnh.
+- **>_ Terminal SSH** mở shell tương tác đầy đủ trong một tab Terminal.
+
+Chuột phải vào server trong danh sách để mở terminal, sửa, nhân bản, copy lệnh `ssh` hoặc xoá.
+
+## 10. OneDrive
+
+DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows đang đồng bộ trên máy, gồm cả tài khoản cá nhân và cơ quan/trường học.
+
+- Cột **Trạng thái** cho biết ☁ chỉ trên mạng, ✓ có trên máy này, hoặc ● luôn giữ trên máy này.
+- Bấm đúp vào thư mục để mở. Dùng **↑** hoặc Backspace để lên cấp, hoặc bấm đường dẫn để quay lại. Có thể lọc theo tên và sắp xếp theo mọi cột.
+- Bấm đúp vào file:
+  - File văn bản hoặc code mở trong **Code**.
+  - File `.mmd` mở trong **Mermaid**.
+  - File khác mở bằng ứng dụng mặc định của Windows.
+- **Chuột phải** vào mục (Ctrl+click để chọn nhiều):
+  - **Luôn giữ trên máy này** tải về và giữ lại.
+  - **Giải phóng dung lượng** đưa về trạng thái chỉ trên mạng.
+  - Ngoài ra có thể mở bằng Code, Notepad, Terminal hoặc Git, hiện trong Explorer, hay copy đường dẫn.
+- **OneDrive trên web** mở onedrive.live.com trong cửa sổ riêng, dùng để chia sẻ link, xem thùng rác và lịch sử phiên bản.
+
+Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng dụng OneDrive của Windows, hoặc dùng OneDrive trên web.
+
+---
+
+## Dữ liệu được lưu ở đâu
+
+Mọi thứ nằm trong `%APPDATA%\DevSuite`:
+
+| Thư mục | Nội dung |
+|---|---|
+| `relay\` | Collection, environment và lịch sử API, cùng tài khoản Relay cục bộ của DevSuite |
+| `linux\` | Danh sách server (`hosts.json`, secret mã hoá DPAPI) và host key đã ghi nhớ (`known_hosts.json`) |
+| (bộ nhớ WebView) | Cài đặt giao diện, thư mục gần đây, nhận xét review, bản nháp Mermaid |
+
+Kết nối database do Strata lưu trong thư mục riêng của nó.
+
+Khi gỡ cài đặt, bộ gỡ sẽ hỏi có xoá `%APPDATA%\DevSuite` không.
+
+## Xử lý sự cố
+
+| Vấn đề | Cách xử lý |
+|---|---|
+| Cửa sổ trắng | Cài Microsoft Edge WebView2 Runtime. |
+| Git báo không tìm thấy git | Cài Git for Windows và đảm bảo lệnh `git` có trong `PATH`. |
+| SSH báo "host key changed" | Server đã cài lại, hoặc có thứ gì đó đang chặn kết nối. Nếu tin tưởng thay đổi này, xoá mục của host đó trong `known_hosts.json`. |
+| Tab Dịch vụ trống | Server không dùng systemd (ví dụ Alpine hoặc container). Hãy dùng **Chạy lệnh** hoặc **Nhật ký** với file log. |
+| Trạng thái OneDrive không đổi | Ứng dụng OneDrive phải đang chạy và đã đăng nhập. "Giải phóng dung lượng" cho file đang mở ở ứng dụng khác sẽ chờ đến khi file được đóng. |
+| Chế độ trình duyệt | Chạy `devsuite-web.exe` rồi mở địa chỉ được in ra. Khi đó hộp thoại chọn file sẽ là ô nhập đường dẫn đơn giản. |

@@ -9,6 +9,9 @@
 mod assets;
 mod fsapi;
 mod git;
+mod linux;
+mod onedrive;
+mod gitx;
 mod services;
 mod term;
 
@@ -29,12 +32,17 @@ pub use services::Services;
 /// kind is "folder", "open" or "save".
 pub type DialogFn = Arc<dyn Fn(&str, &str) -> Option<PathBuf> + Send + Sync>;
 
+/// Opens a web page in its own app window (desktop): (label, url, title). Used for web apps that
+/// refuse to be framed, such as Google Calendar. Sign-ins persist in the app's WebView2 profile.
+pub type WindowFn = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+
 pub struct Options {
     /// Where DevSuite keeps its own data (relay database, settings). Default: %APPDATA%/DevSuite.
     pub data_dir: Option<PathBuf>,
     /// Token every /api call must carry. None = no auth (only for local development).
     pub token: Option<String>,
     pub dialog: Option<DialogFn>,
+    pub window: Option<WindowFn>,
 }
 
 #[derive(Clone)]
@@ -42,6 +50,7 @@ pub struct AppState {
     pub token: Option<Arc<str>>,
     pub services: Arc<Services>,
     pub dialog: Option<DialogFn>,
+    pub window: Option<WindowFn>,
     pub data_dir: PathBuf,
 }
 
@@ -60,16 +69,21 @@ pub async fn start(opts: Options) -> anyhow::Result<AppState> {
     let data_dir = opts.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
     let token = opts.token.filter(|t| !t.is_empty());
-    let services = Services::start(&data_dir, token.clone()).await?;
-    Ok(AppState { token: token.map(Arc::from), services: Arc::new(services), dialog: opts.dialog, data_dir })
+    let services = Services::start(&data_dir, token.clone(), opts.dialog.clone()).await?;
+    Ok(AppState { token: token.map(Arc::from), services: Arc::new(services), dialog: opts.dialog, window: opts.window, data_dir })
 }
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/config", get(config))
         .route("/dialog", post(dialog))
+        .route("/open-url", post(open_url))
+        .route("/relay-login", get(relay_login))
         .merge(fsapi::routes())
         .merge(git::routes())
+        .merge(gitx::routes())
+        .merge(linux::routes())
+        .merge(onedrive::routes())
         .merge(term::routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
@@ -108,6 +122,7 @@ async fn config(State(st): State<AppState>) -> Json<serde_json::Value> {
         "home": dirs::home_dir(),
         "dataDir": st.data_dir,
         "nativeDialogs": st.dialog.is_some(),
+        "appWindows": st.window.is_some(),
         "platform": std::env::consts::OS,
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -126,6 +141,60 @@ async fn dialog(State(st): State<AppState>, Json(r): Json<DialogReq>) -> Respons
     };
     let path = tokio::task::spawn_blocking(move || d(&r.kind, &r.name)).await.ok().flatten();
     Json(json!({ "path": path })).into_response()
+}
+
+/// Gives the browser the session cookie of DevSuite's Relay account and continues to Relay,
+/// so the API client opens already signed in. Cookies are per host (not per port), so a cookie
+/// set here for 127.0.0.1 is also sent to the Relay server on its own 127.0.0.1 port.
+async fn relay_login(State(st): State<AppState>) -> Response {
+    let Some(url) = st.services.relay_url() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "api client not running");
+    };
+    let mut r = axum::response::Redirect::temporary(&url).into_response();
+    if let Some(sid) = st.services.relay_sid() {
+        if let Ok(v) = format!("relay_sid={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1209600").parse() {
+            r.headers_mut().append(axum::http::header::SET_COOKIE, v);
+        }
+    }
+    r
+}
+
+#[derive(serde::Deserialize)]
+struct OpenReq {
+    url: String,
+    #[serde(default)]
+    title: String,
+    /// Open in an app window (desktop) instead of the default browser.
+    #[serde(default)]
+    window: bool,
+}
+
+/// Opens an http(s) URL in an app window (desktop) or in the system's default browser.
+async fn open_url(State(st): State<AppState>, Json(r): Json<OpenReq>) -> Response {
+    if !(r.url.starts_with("https://") || r.url.starts_with("http://")) {
+        return err(StatusCode::BAD_REQUEST, "only http(s) URLs");
+    }
+    if r.window {
+        if let Some(w) = st.window.clone() {
+            let label: String = r.title.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+            let label = if label.is_empty() { "web".to_string() } else { label };
+            return match w(&label, &r.url, &r.title) {
+                Ok(()) => Json(json!({ "ok": true, "window": true })).into_response(),
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+        }
+    }
+    #[cfg(windows)]
+    let res = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &r.url]).creation_flags(0x0800_0000).spawn()
+    };
+    #[cfg(not(windows))]
+    let res = std::process::Command::new("xdg-open").arg(&r.url).spawn();
+    match res {
+        Ok(_) => Json(json!({ "ok": true, "window": false })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 /// JSON error helper shared by the API modules.

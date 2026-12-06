@@ -1,6 +1,6 @@
 // Database (Strata, Navicat-like) and API (Relay, Postman-like) are full apps served by
 // their own servers inside DevSuite; they are embedded here as frames.
-import { getConfig, h } from "../core.js";
+import { getConfig, h, token } from "../core.js";
 
 function frame(el, url, title) {
   const f = h("iframe", { class: "embed", src: url, title, allow: "clipboard-read; clipboard-write" });
@@ -24,5 +24,8 @@ export async function mountApi(el) {
       h("pre", {}, c.relayError || "")));
     return {};
   }
-  return frame(el, c.relayUrl, "API");
+  // /api/relay-login sets the session cookie of DevSuite's built-in account, then redirects
+  // to Relay: no login screen.
+  const t = token();
+  return frame(el, "/api/relay-login" + (t ? "?token=" + encodeURIComponent(t) : ""), "API");
 }

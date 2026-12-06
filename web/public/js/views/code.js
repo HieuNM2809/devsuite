@@ -2,9 +2,13 @@
 // quick open (Ctrl+P), command palette (Ctrl+Shift+P).
 import {
   fs, git, h, store, toast, prompt, confirmBox, pickFolder, pickFile, contextMenu, splitter, basename, dirname, join,
-  extname, bus, copyText, fuzzy, token, esc, getConfig,
+  extname, bus, copyText, fuzzy, token, esc, getConfig, api,
 } from "../core.js";
 import { loadMonaco, languageFor } from "../monaco.js";
+import { renderMarkdown } from "../markdown.js";
+import { renderMermaid, renderMermaidBlocks } from "../mermaid.js";
+
+const IMG_EXT = new Set(["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "avif"]);
 import { currentView } from "../main.js";
 
 const FT = { js: "js", jsx: "js", mjs: "js", cjs: "js", ts: "ts", tsx: "ts", rs: "rs", go: "go", py: "py", json: "json", html: "html", htm: "html", vue: "html", css: "css", scss: "css", less: "css", md: "md", sql: "sql", java: "java", kt: "java", php: "php", c: "c", h: "c", cpp: "c", hpp: "c", cs: "cs", sh: "sh", ps1: "sh", bat: "sh", xml: "xml", yml: "yml", yaml: "yml", toml: "yml", png: "img", jpg: "img", jpeg: "img", gif: "img", svg: "img", ico: "img" };
@@ -27,8 +31,9 @@ export async function mount(el) {
   const editorHost = h("div", { class: "editor-host" });
   const monacoEl = h("div", { style: { position: "absolute", inset: "0" } });
   const diffEl = h("div", { style: { position: "absolute", inset: "0", display: "none" } });
+  const htmlEl = h("div", { class: "html-view", style: { display: "none" } });
   const welcome = h("div", { class: "welcome" });
-  editorHost.append(monacoEl, diffEl, welcome);
+  editorHost.append(monacoEl, diffEl, htmlEl, welcome);
   const editorWrap = h("div", { class: "code-editor-wrap" }, tabsBar, crumb, editorHost);
   const termTabs = h("div", { class: "term-tabs" });
   const termHost = h("div", { class: "term-host" });
@@ -171,6 +176,8 @@ export async function mount(el) {
       !e.dir && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", e.path) },
       { label: "Mở Terminal tại đây", action: () => newTerminal(dir) },
       e.dir && { label: "Mở trong Git", action: () => bus.emit("open-in-git", e.path) },
+      !e.dir && { label: "Git: Lịch sử file", action: () => bus.emit("git-file-history", e.path, "history") },
+      !e.dir && { label: "Git: Blame", action: () => bus.emit("git-file-history", e.path, "blame") },
       "-",
       { label: "Copy đường dẫn", action: () => copyText(e.path) },
       { label: "Copy đường dẫn tương đối", action: () => copyText(relPath(e.path)) },
@@ -264,23 +271,71 @@ export async function mount(el) {
   }
   async function openFileInner(path, line, { preview = false } = {}) {
     let t = tabFor(path);
+    if (!t && IMG_EXT.has(extname(path))) {
+      t = { path, name: basename(path), html: true, preview, render: () => h("div", { class: "img-view" },
+        h("img", { src: "/api/fs/raw?" + new URLSearchParams({ path, token: token() }), onload: (e) => { e.target.parentElement.querySelector(".img-info").textContent = `${e.target.naturalWidth} × ${e.target.naturalHeight}`; } }),
+        h("div", { class: "img-info muted" })) };
+      const prev = state.tabs.find((x) => x.preview && !x.dirty);
+      if (preview && prev) { state.tabs.splice(state.tabs.indexOf(prev), 1, t); disposeTab(prev); } else state.tabs.push(t);
+    }
     if (!t) {
       let r;
       try { r = await fs.read(path); } catch (e) { return toast(e.message, "error"); }
       if (r.binary) return toast("File nhị phân — không mở được trong editor", "error");
+      // A new preview replaces the current preview tab. Dispose that one first: it may own a
+      // model this file would otherwise pick up from getModel() just before it is disposed.
+      const prev = preview ? state.tabs.find((x) => x.preview && !x.dirty) : null;
+      const at = prev ? state.tabs.indexOf(prev) : -1;
+      if (prev) disposeTab(prev);
       const uri = monaco.Uri.file(path);
-      const model = monaco.editor.getModel(uri) || monaco.editor.createModel(r.content, languageFor(monaco, path), uri);
+      let model = monaco.editor.getModel(uri);
+      if (!model || model.isDisposed()) model = monaco.editor.createModel(r.content, languageFor(monaco, path), uri);
       t = { path, name: basename(path), model, encoding: r.encoding, mtime: r.mtime, dirty: false, saved: model.getAlternativeVersionId(), preview };
-      model.onDidChangeContent(() => { t.dirty = model.getAlternativeVersionId() !== t.saved; t.preview = false; renderTabs(); persistDirtySoon(); });
-      // replace the current preview tab
-      const prev = state.tabs.find((x) => x.preview && !x.dirty);
-      if (preview && prev) { const i = state.tabs.indexOf(prev); state.tabs.splice(i, 1, t); disposeTab(prev); }
+      model.onDidChangeContent(() => { t.dirty = model.getAlternativeVersionId() !== t.saved; t.preview = false; renderTabs(); persistDirtySoon(); bus.emit("code-model-changed", t); });
+      if (prev) state.tabs.splice(at, 1, t);
       else state.tabs.push(t);
     } else if (!preview) t.preview = false;
     activate(t);
+    if (t.html) return saveSession();
     if (line) { editor.revealLineInCenter(line); editor.setPosition({ lineNumber: line, column: 1 }); }
     if (!preview || line) editor.focus();
     saveSession();
+    updateGutter(t);
+  }
+  // git gutter: added / modified / deleted markers vs HEAD, refreshed on open and save
+  async function updateGutter(t) {
+    if (!t?.model || !t.path) return;
+    // ranges computed in Rust: [kind 0 add | 1 modify | 2 delete, start line, count]
+    const r = await api("/git/gutter", { body: { path: t.path } }).catch(() => null);
+    const decos = [];
+    for (const [kind, start, n] of r?.ranges || []) {
+      if (kind === 2) decos.push({ range: new monaco.Range(start, 1, start, 1), options: { linesDecorationsClassName: "gg-del", overviewRuler: { color: "#e5534b", position: 1 } } });
+      else decos.push({ range: new monaco.Range(start, 1, start + n - 1, 1), options: { isWholeLine: true, linesDecorationsClassName: kind === 0 ? "gg-add" : "gg-mod", overviewRuler: { color: kind === 0 ? "#5fb760" : "#4f8cff", position: 1 } } });
+    }
+    if (t.model.isDisposed()) return;
+    t.gutterIds = t.model.deltaDecorations(t.gutterIds || [], decos);
+  }
+  function openMarkdownPreview(src) {
+    if (!src?.model) return;
+    const id = "md:" + (src.path || src.name);
+    let t = state.tabs.find((x) => x.id === id);
+    if (!t) {
+      t = { id, name: "Preview " + src.name, html: true, src, render: () => {
+        const el = h("div", { class: "md-view", html: t.lastHtml || "" });
+        const text = src.model.getValue();
+        // .mmd files preview as one diagram; Markdown previews draw their ```mermaid blocks.
+        const job = /^(mmd|mermaid)$/.test(extname(src.path || src.name))
+          ? renderMermaid(text).then((svg) => `<div class="mermaid-block">${svg}</div>`, (e) => `<div class="mermaid-block error">Mermaid: ${esc(e.message || String(e))}</div>`)
+          : renderMarkdown(text);
+        job.then(async (html) => { el.innerHTML = html; await renderMermaidBlocks(el); t.lastHtml = el.innerHTML; }).catch((e) => { el.textContent = e.message; });
+        return el;
+      } };
+      let timer = 0;
+      const sub = src.model.onDidChangeContent(() => { clearTimeout(timer); timer = setTimeout(() => { if (state.active === t) activate(t, true); }, 150); });
+      t.dispose = () => sub.dispose();
+      state.tabs.splice(state.tabs.indexOf(src) + 1, 0, t);
+    }
+    activate(t);
   }
   let untitledSeq = 0;
   function newUntitled() {
@@ -303,12 +358,18 @@ export async function mount(el) {
     }
     activate(t);
   }
-  function activate(t) {
-    if (state.active && !state.active.diff && state.active.model) state.active.view = editor.saveViewState();
+  function activate(t, keepScroll = false) {
+    if (state.active && !state.active.diff && !state.active.html && state.active.model) state.active.view = editor.saveViewState();
     state.active = t;
     welcome.style.display = t ? "none" : "";
+    htmlEl.style.display = t?.html ? "" : "none";
     if (!t) { editor.setModel(null); monacoEl.style.display = ""; diffEl.style.display = "none"; }
-    else if (t.diff) {
+    else if (t.html) {
+      monacoEl.style.display = "none"; diffEl.style.display = "none";
+      const top = htmlEl.scrollTop;
+      htmlEl.replaceChildren(t.render());
+      if (keepScroll) htmlEl.scrollTop = top;
+    } else if (t.diff) {
       monacoEl.style.display = "none"; diffEl.style.display = "";
       diffEditor.setModel({ original: t.orig, modified: t.mod });
     } else {
@@ -316,13 +377,14 @@ export async function mount(el) {
       editor.setModel(t.model);
       if (t.view) editor.restoreViewState(t.view);
     }
-    crumb.textContent = t ? (t.path ? relPath(t.path).split("/").join("  ›  ") : t.name) : "";
+    crumb.replaceChildren(t ? (t.path ? relPath(t.path).split("/").join("  ›  ") : t.name) : "",
+      t?.model && /^(md|markdown|mmd|mermaid)$/.test(extname(t.path || t.name)) ? h("button", { class: "crumb-btn", title: "Mở preview (Ctrl+Shift+V)", onclick: () => openMarkdownPreview(t) }, "⧉ Preview") : null);
     renderTabs(); updateStatus();
   }
   function renderTabs() {
     tabsBar.replaceChildren(...state.tabs.map((t) => {
       const el = h("div", { class: "tab" + (t === state.active ? " active" : "") + (t.dirty ? " dirty" : ""), title: t.path || t.name, draggable: "true" },
-        t.diff ? h("span", { class: "tab-ic", style: { color: "var(--purple)" } }, "±") : ftIcon(t.name),
+        t.diff ? h("span", { class: "tab-ic", style: { color: "var(--purple)" } }, "±") : t.id?.startsWith("md:") ? h("span", { class: "tab-ic ft-md" }, "⧉") : ftIcon(t.name),
         h("span", { class: "tab-name", style: t.preview ? { fontStyle: "italic" } : null }, t.name),
         h("span", { class: "tab-x", onclick: (e) => { e.stopPropagation(); closeTab(t); } }, "✕"));
       el.onclick = () => activate(t);
@@ -336,6 +398,7 @@ export async function mount(el) {
         t.path && { label: "Copy đường dẫn", action: () => copyText(t.path) },
         t.path && { label: "Hiện trong Explorer", action: () => revealInTree(t.path) },
         t.path && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", t.path) },
+        t.path && { label: "Git: Lịch sử file", action: () => bus.emit("git-file-history", t.path, "history") },
       ]);
       el.ondragstart = (e) => { e.dataTransfer.setData("text/tab", String(state.tabs.indexOf(t))); };
       el.ondragover = (e) => e.preventDefault();
@@ -347,7 +410,8 @@ export async function mount(el) {
     tree.querySelectorAll(".tree-row").forEach((r) => r.classList.toggle("dirty", dirtyNow && state.tabs.some((t) => t.dirty && t.path === r.title)));
   }
   function disposeTab(t) {
-    if (t.diff) { t.orig.dispose(); t.mod.dispose(); } else t.model?.dispose();
+    if (t.diff) { t.orig.dispose(); t.mod.dispose(); } else if (t.html) t.dispose?.(); else t.model?.dispose();
+    for (const x of [...state.tabs]) if (x.src === t) closeTab(x); // its markdown preview
   }
   async function closeTab(t, force = false) {
     if (!t) return;
@@ -370,7 +434,7 @@ export async function mount(el) {
     activate(state.tabs[(i + d + state.tabs.length) % state.tabs.length]);
   }
   async function save(t) {
-    if (!t || t.diff) return false;
+    if (!t || t.diff || t.html) return false;
     if (!t.path) {
       const p = await import("../core.js").then((m) => m.pickSave(t.name + ".txt", state.root ? join(state.root, t.name + ".txt") : ""));
       if (!p) return false;
@@ -380,7 +444,7 @@ export async function mount(el) {
     try {
       const r = await fs.write(t.path, t.model.getValue(), t.encoding);
       t.saved = t.model.getAlternativeVersionId(); t.dirty = false; t.mtime = r.mtime; t.preview = false;
-      renderTabs(); saveSession(); persistDirtySoon();
+      renderTabs(); saveSession(); persistDirtySoon(); updateGutter(t);
       if (state.root && t.path.startsWith(state.root)) { dirCache.delete(dirname(t.path)); refreshScmSoon(); }
       return true;
     } catch (e) { toast("Lưu lỗi: " + e.message, "error"); return false; }
@@ -399,7 +463,7 @@ export async function mount(el) {
   // reload files changed on disk (when not dirty)
   async function checkExternalChanges() {
     for (const t of state.tabs) {
-      if (!t.path || t.diff || t.dirty) continue;
+      if (!t.path || t.diff || t.html || t.dirty) continue;
       const s = await fs.stat(t.path).catch(() => null);
       if (s && s.exists && s.mtime && t.mtime && s.mtime !== t.mtime) {
         const r = await fs.read(t.path).catch(() => null);
@@ -448,17 +512,40 @@ export async function mount(el) {
   const opt = (label, title, key) => { const b = h("button", { title, class: store.get("code.search." + key, false) ? "on" : "" }, label); b.onclick = () => { b.classList.toggle("on"); store.set("code.search." + key, b.classList.contains("on")); doSearch(); }; return b; };
   const optCase = opt("Aa", "Phân biệt hoa/thường", "case"), optWord = opt("ab", "Nguyên từ", "word"), optRe = opt(".*", "Regex", "regex");
   const searchInfo = h("div", { class: "muted", style: { fontSize: "12px" } });
+  const replaceInput = h("input", { class: "input", placeholder: "Thay bằng (Ctrl+Enter = thay tất cả)" });
+  const replaceBtn = h("button", { class: "btn", title: "Thay tất cả kết quả và lưu xuống file", onclick: () => doReplaceAll() }, "Thay tất cả");
+  let lastResults = [];
   const searchResults = h("div", { class: "search-results" });
   paneSearch.append(h("div", { class: "side-title" }, h("span", { class: "grow" }, "Tìm trong thư mục")),
-    h("div", { class: "search-box" }, h("div", { class: "search-input" }, searchInput, h("div", { class: "opts" }, optCase, optWord, optRe)), searchInfo), searchResults);
+    h("div", { class: "search-box" }, h("div", { class: "search-input" }, searchInput, h("div", { class: "opts" }, optCase, optWord, optRe)), h("div", { class: "field-row" }, replaceInput, replaceBtn), searchInfo), searchResults);
+  replaceInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.ctrlKey) doReplaceAll(); });
+  async function doReplaceAll() {
+    const q = searchInput.value;
+    if (!q || !state.root) return;
+    if (!lastResults.length) await doSearch();
+    if (!lastResults.length) return toast("Không có kết quả để thay", "error");
+    const n = lastResults.reduce((a, f) => a + f.matches.length, 0);
+    const ok = await confirmBox("Thay thế trong thư mục", `Thay ${n} chỗ "${q}" bằng "${replaceInput.value}" trong ${lastResults.length} file?\nFile đang mở chưa lưu sẽ được bỏ qua.`, "Thay tất cả", true);
+    if (!ok) return;
+    const dirty = new Set(state.tabs.filter((t) => t.dirty && t.path).map((t) => t.path.toLowerCase()));
+    const paths = lastResults.map((f) => f.path).filter((p) => !dirty.has(p.toLowerCase()));
+    try {
+      const r = await api("/fs/replace", { body: { q, replacement: replaceInput.value, paths, case: optCase.classList.contains("on"), word: optWord.classList.contains("on"), regex: optRe.classList.contains("on") } });
+      toast(`Đã thay ${r.count} chỗ trong ${r.files} file` + (r.errors?.length ? `\nLỗi: ${r.errors.join(", ")}` : ""), r.errors?.length ? "error" : "ok");
+      await checkExternalChanges();
+      doSearch(); refreshScmSoon();
+    } catch (e) { toast(e.message, "error"); }
+  }
   searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
   async function doSearch() {
     const q = searchInput.value;
+    lastResults = [];
     if (!q) { searchResults.replaceChildren(); searchInfo.textContent = ""; return; }
     if (!state.root) { searchInfo.textContent = "Mở một thư mục trước."; return; }
     searchInfo.textContent = "Đang tìm…";
     try {
       const r = await fs.search(state.root, q, { case: optCase.classList.contains("on"), word: optWord.classList.contains("on"), regex: optRe.classList.contains("on") });
+      lastResults = r.results;
       searchInfo.textContent = `${r.total} kết quả trong ${r.results.length} file` + (r.total >= 5000 ? " (đã giới hạn)" : "");
       searchResults.replaceChildren(...r.results.map((f) => {
         const lines = h("div", {}, f.matches.map((m) => {
@@ -644,6 +731,8 @@ export async function mount(el) {
     { label: "Editor: Thay thế", key: "Ctrl+H", run: () => runEditorAction("editor.action.startFindReplaceAction") },
     { label: "Editor: Đổi ngôn ngữ…", run: pickLanguage },
     { label: "Editor: Đổi CRLF/LF", run: toggleEol },
+    { label: "Markdown: Mở preview", key: "Ctrl+Shift+V", run: () => openMarkdownPreview(state.active?.src || state.active) },
+    { label: "Search: Thay thế trong thư mục", key: "Ctrl+Shift+H", run: () => { showPane("search"); setTimeout(() => replaceInput.focus(), 0); } },
     { label: "Editor: Command palette của Monaco", key: "F1", run: () => runEditorAction("editor.action.quickCommand") },
     { label: "Git: Mở repository trong Git", run: () => state.root && bus.emit("open-in-git", state.root) },
     { label: "Notepad: Mở file hiện tại trong Notepad", run: () => state.active?.path && bus.emit("open-in-notepad", state.active.path) },
@@ -699,7 +788,7 @@ export async function mount(el) {
         h("span", {}, "Command palette"), h("span", {}, h("kbd", {}, "Ctrl+Shift+P")),
         h("span", {}, "Tìm trong thư mục"), h("span", {}, h("kbd", {}, "Ctrl+Shift+F")),
         h("span", {}, "Terminal"), h("span", {}, h("kbd", {}, "Ctrl+`")),
-        h("span", {}, "Chuyển ứng dụng"), h("span", {}, h("kbd", {}, "Ctrl+1 … Ctrl+6"))));
+        h("span", {}, "Chuyển ứng dụng"), h("span", {}, h("kbd", {}, "Ctrl+1 … Ctrl+9, Ctrl+0"))));
   }
 
   // ---------- session ----------
@@ -740,6 +829,8 @@ export async function mount(el) {
     if (code === "KeyO" && !s) return run(() => openFileDialog());
     if (code === "KeyN" && !s && !termHost.contains(document.activeElement)) return run(() => newUntitled());
     if (code === "Tab") return run(() => cycleTab(s ? -1 : 1));
+    if (s && code === "KeyV" && state.active?.model && !termHost.contains(document.activeElement)) return run(() => openMarkdownPreview(state.active));
+    if (s && code === "KeyH") return run(() => { showPane("search"); setTimeout(() => replaceInput.focus(), 0); });
   }, true);
   window.addEventListener("beforeunload", (e) => { if (state.tabs.some((t) => t.dirty)) { persistDirtySoon(); e.preventDefault(); } });
   bus.on("git-changed", () => { refreshBranch(); refreshScmSoon(); checkExternalChanges(); });
@@ -757,6 +848,6 @@ export async function mount(el) {
     openFile: (p, line) => openFile(p, line),
     openFolder: (d) => openFolder(d),
     newTerminal: (d) => newTerminal(d),
-    onShow() { editor.layout(); fitActive(); checkExternalChanges(); refreshBranch(); if (paneScm.classList.contains("active")) refreshScm(); },
+    onShow() { editor.layout(); fitActive(); checkExternalChanges(); refreshBranch(); if (state.root) renderTree(); if (paneScm.classList.contains("active")) refreshScm(); if (state.active?.model) updateGutter(state.active); },
   };
 }

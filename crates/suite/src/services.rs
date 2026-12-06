@@ -28,15 +28,20 @@ pub struct Services {
     relay_port: Mutex<Option<u16>>,
     relay_error: Mutex<Option<String>>,
     relay_child: Mutex<Option<tokio::process::Child>>,
+    /// Session cookie value of DevSuite's built-in Relay account (no login screen).
+    relay_sid: Mutex<Option<String>>,
 }
 
 impl Services {
-    pub async fn start(data_dir: &Path, token: Option<String>) -> anyhow::Result<Self> {
+    pub async fn start(data_dir: &Path, token: Option<String>, dialog: Option<crate::DialogFn>) -> anyhow::Result<Self> {
+        // Desktop: Strata's exports use the native "Save as" dialog, as in the standalone app.
+        let save_dialog: Option<strata_server::SaveDialog> =
+            dialog.map(|d| std::sync::Arc::new(move |name: String| d("save", &name)) as strata_server::SaveDialog);
         // ---- Strata (database client) -------------------------------------------------
         let strata_state = strata_server::build_state(&strata_server::ServerOptions {
             data_dir: None, // share connection profiles with the standalone Strata app
             token: token.clone(),
-            save_dialog: None,
+            save_dialog,
         })?;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let strata_port = l.local_addr()?.port();
@@ -53,6 +58,7 @@ impl Services {
             relay_port: Mutex::new(None),
             relay_error: Mutex::new(None),
             relay_child: Mutex::new(None),
+            relay_sid: Mutex::new(None),
         };
         // ---- Relay (API client) ----------------------------------------------------------
         match start_relay(data_dir).await {
@@ -60,6 +66,10 @@ impl Services {
                 *s.relay_port.lock().unwrap() = Some(port);
                 *s.relay_child.lock().unwrap() = Some(child);
                 tracing::info!("api client on http://127.0.0.1:{port}");
+                match relay_autologin(port, &data_dir.join("relay")).await {
+                    Ok(sid) => *s.relay_sid.lock().unwrap() = sid,
+                    Err(e) => tracing::warn!("api client auto sign-in failed: {e:#}"),
+                }
             }
             Err(e) => {
                 tracing::error!("api client not started: {e:#}");
@@ -80,6 +90,10 @@ impl Services {
         self.relay_port.lock().unwrap().map(|p| format!("http://127.0.0.1:{p}/"))
     }
 
+    pub fn relay_sid(&self) -> Option<String> {
+        self.relay_sid.lock().unwrap().clone()
+    }
+
     pub fn relay_error(&self) -> Option<String> {
         self.relay_error.lock().unwrap().clone()
     }
@@ -96,6 +110,62 @@ impl Drop for Services {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Minimal HTTP/1.1 POST to the local Relay server. Returns (status, set-cookie relay_sid, body).
+async fn relay_post(port: u16, path: &str, body: &str) -> anyhow::Result<(u16, Option<String>, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let req = format!(
+        "POST {path} HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+X-Relay: 1
+Content-Length: {}
+Connection: close
+
+{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, rest) = text.split_once("
+
+").unwrap_or((&text, ""));
+    let status = head.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+    let sid = head.lines().filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).find_map(|l| {
+        let v = l.split_once(':')?.1.trim();
+        v.strip_prefix("relay_sid=").map(|t| t.split(';').next().unwrap_or("").to_string()).filter(|t| !t.is_empty())
+    });
+    Ok((status, sid, rest.to_string()))
+}
+
+/// Signs DevSuite in to Relay with its own built-in account, creating it on first run, so the
+/// API client opens without a login screen. The account's random password stays in the data
+/// folder (devsuite-account.json). Returns None if Relay already has other accounts that
+/// DevSuite does not know (e.g. DEVSUITE_RELAY_DATA points at an existing Relay database).
+async fn relay_autologin(port: u16, root: &Path) -> anyhow::Result<Option<String>> {
+    let file = root.join("devsuite-account.json");
+    let saved: Option<serde_json::Value> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(v) = &saved {
+        let body = serde_json::json!({ "username": v["username"], "password": v["password"] }).to_string();
+        let (st, sid, _) = relay_post(port, "/api/login", &body).await?;
+        if st == 200 && sid.is_some() {
+            return Ok(sid);
+        }
+    }
+    // First run: create the admin account (only possible while Relay has no users).
+    let password = crate::random_token();
+    let body = serde_json::json!({ "username": "devsuite", "name": "DevSuite", "password": password }).to_string();
+    let (st, sid, resp) = relay_post(port, "/api/setup", &body).await?;
+    if st == 200 && sid.is_some() {
+        std::fs::write(&file, serde_json::json!({ "username": "devsuite", "password": password }).to_string())?;
+        return Ok(sid);
+    }
+    tracing::info!("api client keeps its own sign-in (setup: {st} {})", resp.trim());
+    Ok(None)
 }
 
 fn relay_exe() -> Option<PathBuf> {

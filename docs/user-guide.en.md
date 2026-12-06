@@ -1,0 +1,196 @@
+# DevSuite user guide
+
+**English** · [Tiếng Việt](user-guide.vi.md)
+
+DevSuite puts ten developer tools in one window. Pick a tool in the left sidebar or press its shortcut. The moon button at the bottom switches between dark and light themes.
+
+| Shortcut | Tool | Shortcut | Tool |
+|---|---|---|---|
+| Ctrl+1 | Database | Ctrl+6 | Terminal |
+| Ctrl+2 | API | Ctrl+7 | Calendar |
+| Ctrl+3 | Code | Ctrl+8 | Mermaid |
+| Ctrl+4 | Git | Ctrl+9 | Linux |
+| Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
+
+Inside Notepad, Ctrl+0 resets the zoom instead. Click outside the text first to switch to OneDrive.
+
+> **Note:** DevSuite's own screens (Code, Git, Notepad, Terminal, Calendar, Mermaid, Linux, OneDrive) are labelled in Vietnamese. This guide uses English names and gives the Vietnamese label in brackets where it helps, for example **Issues** [*Vấn đề*].
+
+Every tool keeps its state while you switch: open files, terminal sessions, query tabs and review notes are still there when you come back.
+
+---
+
+## 1. Database (Navicat-style)
+
+The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis and Elasticsearch/OpenSearch.
+
+1. Click **New connection**, pick the engine and enter host, port, user and password. You can also connect through an SSH tunnel.
+2. Click **Test**, then **Save**.
+3. Double-click the connection to open it. Expand databases, tables, collections or indices in the tree.
+4. Open a **query tab** to run SQL, Mongo shell commands, Redis commands or Elasticsearch DSL queries. Results show in a grid that you can edit, filter and export.
+
+**Elasticsearch:** enter the HTTP address (for example `http://localhost:9200`) and the user and password if security is on. Indices show in the tree. You can open documents in the grid or run `GET /index/_search` style requests in the query tab.
+
+Connections are shared with the standalone Strata app.
+
+## 2. API (Postman-style)
+
+The API tool is Relay. It opens already signed in, so there is no login screen. DevSuite keeps its own local account.
+
+- Create **collections** and **requests**. Each request has a method, URL, params, headers, body and auth.
+- Use **environments** with `{{variable}}` placeholders.
+- Send a request with **Ctrl+Enter**. The response panel shows status, time, size, headers and a formatted body.
+- History, import from cURL/Postman collections and code snippets are in the side menus.
+
+## 3. Code (VS Code-style)
+
+- **Open folder** shows the Explorer. Recent folders are listed on the welcome screen. **Ctrl+O** opens a single file and **Ctrl+N** creates a new one.
+- **Ctrl+P** opens a file quickly. **Ctrl+Shift+P** opens the command palette. **Ctrl+Shift+F** searches and replaces in the whole folder.
+- **Ctrl+S** saves and **Ctrl+W** closes the tab. **Ctrl+B** toggles the sidebar. **Ctrl+`** opens the built-in terminal.
+- **Source Control** lets you stage, unstage, discard and commit. The editor gutter marks added, changed and deleted lines.
+- **Markdown preview** renders the page safely and draws ```` ```mermaid ```` blocks as diagrams. `.mmd` files also preview as diagrams. Images preview directly.
+- Right-click a file to use **Git: File history / Blame**, open it in Git, Notepad or Mermaid, or reveal it.
+
+## 4. Git: code review first
+
+Open a repository with **Open repository** or from Code ("Open in Git"). The Git tool opens in **Review** mode.
+
+### Reviewing changes
+
+1. At the top, pick **what to review** (a branch, or *Working tree* for uncommitted changes) and **what it goes into** [*→ vào*] (usually `main`/`master`). DevSuite compares from the merge base, like a pull request. **⇄** swaps the two sides and **↻** runs the review again.
+2. The summary shows the number of commits and files, lines added and removed, how many files you have viewed, and how many comments you made.
+3. The left panel has three tabs:
+   - **Files** [*File*]: every changed file with +/− counts. Tick **viewed** [*đã xem*] when you are done with a file.
+   - **Issues** [*Vấn đề*]: automatic checks on added lines, ranked error → warning → info. Click an issue to jump to its line.
+   - **Commits**: the commits in the range.
+4. The right panel shows the diff of the selected file. Issues appear inline under their line. **Click a line number to add a comment.** Use **Alt+↑ / Alt+↓** to move between files.
+5. **Copy report** [*Copy báo cáo*] puts a Markdown review (summary, issues, your comments by file and line) on the clipboard. **Export report…** [*Xuất báo cáo…*] saves it as a `.md` file to paste into a pull request or chat.
+
+Comments and "viewed" marks are saved per repository and range, so you can stop and come back.
+
+**Automatic checks include:**
+
+- Merge conflict markers.
+- Private keys, AWS keys and access tokens.
+- Hard-coded passwords and secrets, and committed `.env` or key files.
+- `debugger`, `console.log`, `dbg!`, `todo!` and `.unwrap()`.
+- Focused tests (`it.only`, `fdescribe`) and stray debug prints in PHP, Python, Java and Go.
+- `SELECT *` and `eval`.
+- TODO/FIXME, very long lines and trailing spaces.
+
+### Other Git features
+
+- **Commits**: a commit graph with branch lanes, commit details and the file diff. Load more history at the bottom.
+- **Changes**: stage or unstage whole files or single **hunks**, discard changes, and commit (Ctrl+Enter). You can amend the last commit.
+- **Blame / File history**: right-click a file. Blame shows who changed each line and in which commit. History follows renames.
+- **Branches, remotes, tags and stashes** in the sidebar: checkout, create, merge, rebase, delete, push and pull. Right-click a branch and choose **Review** to review it into the current branch. Right-click a remote to fetch, edit or remove it, or use **Add remote…**.
+
+## 5. Notepad
+
+The Notepad works like Windows 11 Notepad:
+
+- Tabs and session restore.
+- Find (Ctrl+F) and replace (Ctrl+H), find next (F3), go to line (Ctrl+G).
+- Encodings (UTF-8, UTF-8 BOM, UTF-16), CRLF/LF line endings and word wrap.
+- Zoom with Ctrl+ +/−/0 or Ctrl+wheel. F5 inserts the date and time.
+
+## 6. Terminal
+
+Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** and **WSL**, whichever are installed.
+
+- **+** opens a new tab, and **⌄** picks the profile.
+- Ctrl+Shift+T opens a new tab and Ctrl+Shift+W closes it. Ctrl+= and Ctrl+− change the font size.
+- Copy by selecting text. Paste with Ctrl+V or right-click.
+- **SSH tabs** opened from the Linux tool appear here too.
+
+## 7. Calendar
+
+- **Open Google Calendar** opens the real Google Calendar (calendar.google.com) in its own DevSuite window. Sign in there once with your Google account. In browser mode it opens in your browser.
+- The tab can also show Google's **embedded view** of a calendar. Enter a Calendar ID (for example your Gmail address, or a calendar's ID from *Settings → Integrate calendar*) and pick week, month or agenda. The embed only shows calendars you are allowed to see. Use the full window to create or edit events.
+
+## 8. Mermaid
+
+A diagram editor: write Mermaid code on the left and see the diagram on the right as you type.
+
+- **Templates ▾** offers flowchart, sequence, class, state, ER, Gantt, pie, mindmap, Git graph, timeline and architecture diagrams.
+- **New / Open… / Save / Save as…** work with `.mmd` files. Ctrl+S saves.
+- Zoom with **− / +**, Ctrl+wheel, **Fit** or **1:1**. Drag the splitter to resize the panels.
+- **Copy SVG**, **Export SVG** and **Export PNG** (2× resolution, on the theme background).
+- Syntax errors show under the diagram, and the last good diagram stays visible.
+- Mermaid diagrams also render in Markdown previews in Code, and `.mmd` files from Code or OneDrive open here.
+
+## 9. Linux: server administration over SSH
+
+### Adding a server
+
+Click **+ Add** [*+ Thêm*] and enter:
+
+- Name, host, port (22) and user.
+- Authentication: a **password**, or a **private key** file (with its passphrase if any).
+- A group, used to organise the list.
+
+Click **Test connection** [*Kiểm tra kết nối*]. The first time, DevSuite shows the server's host key fingerprint and remembers it. If the key changes later, the connection is refused, which protects you from man-in-the-middle attacks. Passwords are encrypted with Windows DPAPI and never stored in plain text.
+
+### Tabs
+
+- **Overview**: refreshes every 5 seconds.
+  - Hostname, OS, kernel and uptime.
+  - CPU usage and load.
+  - Memory and swap.
+  - Disks.
+  - Network interfaces.
+  - Listening ports.
+  - Docker containers.
+  - Logged-in users.
+- **Processes**: top processes by CPU or memory, with a filter. Right-click a process to stop it (`kill -15`) or force-stop it (`kill -9`).
+- **Services**: systemd services with state. Start, stop, restart, reload, enable or disable a service, view its status, or open its log. This needs a server that runs systemd.
+- **Logs**: `journalctl` (all, or one unit) or the tail of any log file, with a grep filter and an optional sudo.
+- **Run command**: run any command, with quick buttons for common checks and a history. Tick **sudo** to run as root. DevSuite sends the saved password to `sudo -S` on standard input, so it never appears in the command line.
+- **>_ SSH terminal** opens a full interactive shell in a Terminal tab.
+
+Right-click a server in the list to open a terminal, edit, duplicate, copy the `ssh` command or delete it.
+
+## 10. OneDrive
+
+DevSuite shows the OneDrive folders that the Windows OneDrive app syncs on this PC, both personal and work/school accounts.
+
+- The **Status** column shows ☁ online-only, ✓ available on this device, or ● always keep on this device.
+- Double-click a folder to open it. Use **↑** or Backspace to go up, and the breadcrumb to jump back. Filter by name and sort by any column.
+- Double-click a file:
+  - Text and code files open in **Code**.
+  - `.mmd` files open in **Mermaid**.
+  - Other files open in their default Windows app.
+- **Right-click** an item (Ctrl+click selects several):
+  - **Always keep on this device** downloads the item and keeps it.
+  - **Free up space** makes it online-only again.
+  - You can also open it in Code, Notepad, Terminal or Git, reveal it in Explorer, or copy the path.
+- **OneDrive on the web** opens onedrive.live.com in its own window, for sharing links, the recycle bin and version history.
+
+If no OneDrive folder is found, install and sign in to the Windows OneDrive app, or use OneDrive on the web.
+
+---
+
+## Where data is stored
+
+Everything is in `%APPDATA%\DevSuite`:
+
+| Folder | Contents |
+|---|---|
+| `relay\` | API collections, environments and history, plus DevSuite's local Relay account |
+| `linux\` | Servers (`hosts.json`, with DPAPI-encrypted secrets) and pinned host keys (`known_hosts.json`) |
+| (WebView storage) | UI settings, recent folders, review comments and the Mermaid draft |
+
+Database connections are stored by Strata in its own folder.
+
+The uninstaller asks whether to delete `%APPDATA%\DevSuite`.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Window is blank | Install the Microsoft Edge WebView2 Runtime. |
+| Git tool says git not found | Install Git for Windows and make sure `git` is on `PATH`. |
+| SSH: "host key changed" | The server was reinstalled or something is intercepting the connection. If you trust the change, remove that host's entry from `known_hosts.json`. |
+| Services tab is empty | The server does not use systemd (for example Alpine or a container). Use **Run command** or **Logs** with a file. |
+| OneDrive state does not change | The OneDrive app must be running and signed in. "Free up space" on a file that is open in another app waits until it is closed. |
+| Browser mode | Run `devsuite-web.exe` and open the printed address. File dialogs then become simple path prompts. |

@@ -1,8 +1,8 @@
 // Git: Fork-like Git client — repository tabs, branches/remotes/tags/stashes sidebar, commit graph,
 // commit details with diffs, local changes with file and hunk staging, fetch/pull/push/stash.
 import {
-  git as runGit, fs, h, store, toast, modal, prompt, confirmBox, alertBox, pickFolder, contextMenu, dropdown, splitter,
-  basename, dirname, join, bus, copyText, relTime, fmtDate, esc,
+  git as runGit, fs, h, store, toast, modal, prompt, confirmBox, alertBox, pickFolder, pickSave, contextMenu, dropdown, splitter,
+  basename, dirname, join, bus, copyText, relTime, fmtDate, esc, api,
 } from "../core.js";
 import { currentView } from "../main.js";
 
@@ -24,6 +24,7 @@ const ICONS = {
   remote: I('<path d="M4 15a5 5 0 0 1 3-9 6 6 0 0 1 11 2 4 4 0 0 1 0 8H7"/>'),
   changes: I('<path d="M6 3h9l4 4v14H6z"/><path d="M10 13h5M12.5 10.5v5"/>'),
   commits: I('<circle cx="12" cy="12" r="3"/><path d="M12 3v6M12 15v6"/>'),
+  review: I('<path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="2.5"/>'),
 };
 
 export async function mount(el) {
@@ -80,7 +81,7 @@ export async function mount(el) {
     await selectRepo(repos.find((x) => x.path.toLowerCase() === top.toLowerCase()).path);
   }
   async function selectRepo(path) {
-    if (!states.has(path)) states.set(path, { path, view: "commits", showAll: true, filter: "", commits: [], status: null, refs: null, selSha: null, selFile: null, selChange: null });
+    if (!states.has(path)) states.set(path, { path, view: "review", showAll: true, filter: "", commits: [], status: null, refs: null, selSha: null, selFile: null, selChange: null });
     cur = states.get(path);
     saveRepos();
     renderTabs();
@@ -157,6 +158,8 @@ export async function mount(el) {
     const st = cur.status;
     const ahead = st?.ahead || 0, behind = st?.behind || 0;
     toolbar.replaceChildren(
+      tb("review", "Review", "Review code: so sánh với branch đích", () => setView("review")),
+      h("div", { class: "tb-sep" }),
       tb("fetch", "Fetch", "git fetch --all --prune", () => op("Fetch", ["fetch", "--all", "--prune"])),
       tb("pull", behind ? `Pull ↓${behind}` : "Pull", "git pull", (e) => pullMenu(e.currentTarget)),
       tb("push", ahead ? `Push ↑${ahead}` : "Push", "git push", () => pushDialog()),
@@ -188,15 +191,16 @@ export async function mount(el) {
     dropdown(anchor, items.length || rem.length ? [...items, items.length && rem.length ? "-" : null, ...rem] : [{ label: "Không có branch khác", disabled: true }]);
   }
 
-  // ---------- loading ----------
+  // ---------- loading (parsing + graph layout run in Rust: /api/git/snapshot) ----------
   async function reload() {
     if (!cur) return;
     const repo = cur;
     try {
-      const [st, refs, log] = await Promise.all([loadStatus(), loadRefs(), loadLog()]);
+      const snap = await api("/git/snapshot", { body: { repo: repo.path, all: repo.showAll, limit: repo.limit || 2000 } });
       if (repo !== cur) return;
-      Object.assign(cur, { status: st, refs, commits: log });
-      buildGraph();
+      Object.assign(cur, { status: snap.status, refs: snap.refs, rows: snap.rows, count: snap.count, more: snap.more });
+      if (cur.review && cur.review.data && !cur.review.head) cur.review.data = null; // working tree may have changed
+      cur.graphW = Math.min(snap.lanes, 16) * LANE_W + 8;
       renderToolbar();
       renderSide();
       renderMain();
@@ -204,113 +208,28 @@ export async function mount(el) {
       toast(e.message, "error");
     }
   }
-  async function loadStatus() {
-    const r = await g(["status", "--porcelain=v2", "--branch", "-z", "-uall"]);
-    const t = r.stdout.split("\0");
-    const s = { head: null, oid: null, upstream: null, ahead: 0, behind: 0, staged: [], unstaged: [], conflicts: 0 };
-    for (let i = 0; i < t.length; i++) {
-      const line = t[i];
-      if (!line) continue;
-      if (line.startsWith("# branch.head ")) { const v = line.slice(14); s.head = v === "(detached)" ? null : v; }
-      else if (line.startsWith("# branch.oid ")) s.oid = line.slice(13);
-      else if (line.startsWith("# branch.upstream ")) s.upstream = line.slice(18);
-      else if (line.startsWith("# branch.ab ")) { const m = line.match(/\+(\d+) -(\d+)/); if (m) { s.ahead = +m[1]; s.behind = +m[2]; } }
-      else if (line[0] === "1" || line[0] === "2") {
-        const f = line.split(" ");
-        const xy = f[1];
-        const path = f.slice(line[0] === "1" ? 8 : 9).join(" ");
-        const orig = line[0] === "2" ? t[++i] : null;
-        if (xy[0] !== ".") s.staged.push({ path, orig, st: xy[0] });
-        if (xy[1] !== ".") s.unstaged.push({ path, orig, st: xy[1] });
-      } else if (line[0] === "u") {
-        const f = line.split(" ");
-        s.unstaged.push({ path: f.slice(10).join(" "), st: "U", conflict: true });
-        s.conflicts++;
-      } else if (line[0] === "?") s.unstaged.push({ path: line.slice(2), st: "?", untracked: true });
-    }
-    return s;
+  async function loadMore() {
+    cur.limit = (cur.limit || 2000) + 2000;
+    const top = listEl?.scrollTop || 0;
+    await busy("Đang tải thêm commit…", reload);
+    if (listEl) listEl.scrollTop = top;
   }
-  async function loadRefs() {
-    const r = await g(["for-each-ref", "--format=%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)", "refs/heads", "refs/remotes", "refs/tags"]);
-    const refs = { locals: [], remotes: [], tags: [], stashes: [], bySha: {} };
-    const add = (sha, ref) => (refs.bySha[sha] ||= []).push(ref);
-    for (const line of r.stdout.split("\n")) {
-      if (!line) continue;
-      const [name, sha, up, track, head, peeled] = line.split("\x1f");
-      if (name.startsWith("refs/heads/")) { const b = { name: name.slice(11), sha, upstream: up, track, head: head === "*" }; refs.locals.push(b); add(sha, { type: b.head ? "head" : "local", name: b.name }); }
-      else if (name.startsWith("refs/remotes/")) { const b = { name: name.slice(13), sha }; refs.remotes.push(b); if (!b.name.endsWith("/HEAD")) add(sha, { type: "remote", name: b.name }); }
-      else if (name.startsWith("refs/tags/")) { const t = { name: name.slice(10), sha: peeled || sha }; refs.tags.push(t); add(t.sha, { type: "tag", name: t.name }); }
-    }
-    const s = await g(["stash", "list", "--format=%gd%x1f%H%x1f%s%x1f%ct"], { allowFail: true });
-    for (const line of s.stdout.split("\n")) {
-      if (!line) continue;
-      const [ref, sha, msg, ct] = line.split("\x1f");
-      refs.stashes.push({ ref, sha, msg, time: +ct });
-    }
-    const rm = await g(["remote"], { allowFail: true });
-    refs.remoteNames = rm.stdout.split("\n").filter(Boolean);
-    return refs;
-  }
-  async function loadLog() {
-    const args = ["log", "--date-order", "-n", "2000", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"];
-    if (cur.showAll) args.push("--branches", "--remotes", "--tags");
-    args.push("HEAD", "--");
-    const r = await g(args, { allowFail: true });
-    if (r.code !== 0) return []; // empty repository
-    return r.stdout.split("\x1e").map((x) => x.replace(/^\n/, "")).filter(Boolean).map((x) => {
-      const [sha, parents, an, ae, at, subject] = x.split("\x1f");
-      return { sha, parents: parents ? parents.split(" ") : [], author: an, email: ae, time: +at, subject };
-    });
-  }
+  // Parsed diff from Rust: { binary, hunks: [{ header, head, old, new, lines }] }
+  const diffOf = (args) => api("/git/diff", { body: { repo: cur.path, args } });
 
   // ---------- graph ----------
-  function buildGraph() {
-    const list = [];
-    const st = cur.status;
-    const dirty = st && (st.staged.length || st.unstaged.length);
-    if (dirty) list.push({ sha: "WIP", wip: true, parents: st.oid && st.oid !== "(initial)" ? [st.oid] : [], subject: `Thay đổi chưa commit (${st.staged.length + st.unstaged.length})`, author: "", time: Date.now() / 1000 });
-    list.push(...cur.commits);
-    const lanes = [];
-    let maxLanes = 1;
-    for (const c of list) {
-      const before = lanes.slice();
-      let idx = lanes.indexOf(c.sha);
-      if (idx === -1) { idx = lanes.indexOf(null); if (idx === -1) idx = lanes.length; }
-      const merging = [];
-      lanes.forEach((v, i) => { if (v === c.sha && i !== idx) { merging.push(i); lanes[i] = null; } });
-      lanes[idx] = c.parents[0] || null;
-      const outs = [];
-      c.parents.forEach((p, k) => {
-        if (k === 0) { outs.push(idx); return; }
-        let j = lanes.indexOf(p);
-        if (j === -1) { j = lanes.indexOf(null); if (j === -1) j = lanes.length; lanes[j] = p; }
-        outs.push(j);
-      });
-      while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
-      c.g = { idx, before, merging, outs, after: lanes.slice() };
-      maxLanes = Math.max(maxLanes, before.length, lanes.length, idx + 1);
-    }
-    cur.rows = list;
-    cur.graphW = Math.min(maxLanes, 16) * LANE_W + 8;
-  }
   function graphSvg(c) {
-    const { idx, before, merging, outs, after } = c.g;
+    const { idx, segs } = c.g;
     const x = (i) => i * LANE_W + LANE_W / 2 + 2;
     const mid = ROW_H / 2;
     const col = (i) => COLORS[i % COLORS.length];
     let s = "";
-    const line = (x1, y1, x2, y2, color) => {
-      s += x1 === x2 ? `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="2"/>`
-        : `<path d="M${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}" stroke="${color}" stroke-width="2" fill="none"/>`;
-    };
-    before.forEach((v, i) => {
-      if (v === null) return;
-      if (v === c.sha) line(x(i), 0, x(idx), mid, col(i));
-      else if (after[i] === v) line(x(i), 0, x(i), ROW_H, col(i));
-      else { const j = after.indexOf(v); if (j !== -1) line(x(i), 0, x(j), ROW_H, col(i)); }
-    });
-    merging.forEach((i) => { if (!before[i]) line(x(i), 0, x(idx), mid, col(i)); });
-    outs.forEach((j, k) => line(x(idx), mid, x(j), ROW_H, col(k === 0 ? idx : j)));
+    for (const [a, b, kind, color] of segs) {
+      const y1 = kind === 2 ? mid : 0, y2 = kind === 1 ? mid : ROW_H;
+      const x1 = x(a), x2 = x(b);
+      s += x1 === x2 ? `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col(color)}" stroke-width="2"/>`
+        : `<path d="M${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}" stroke="${col(color)}" stroke-width="2" fill="none"/>`;
+    }
     const dot = c.wip
       ? `<circle cx="${x(idx)}" cy="${mid}" r="4.5" fill="var(--bg)" stroke="${col(idx)}" stroke-width="2" stroke-dasharray="2 2"/>`
       : c.parents.length > 1 ? `<circle cx="${x(idx)}" cy="${mid}" r="4" fill="var(--bg)" stroke="${col(idx)}" stroke-width="2.5"/>`
@@ -334,6 +253,7 @@ export async function mount(el) {
     const byRemote = {};
     for (const b of r.remotes) { const [rm, ...rest] = b.name.split("/"); if (rest.join("/") === "HEAD") continue; (byRemote[rm] ||= []).push({ ...b, short: rest.join("/") }); }
     side.replaceChildren(
+      item("review", "Review code", { sel: cur.view === "review", click: () => setView("review"), title: "So sánh branch / working tree với branch đích, kiểm tra tự động, nhận xét theo dòng" }),
       item("changes", "Thay đổi chưa commit", { sel: cur.view === "changes", click: () => setView("changes"), extra: nChanges ? h("span", { class: "badge" }, nChanges) : null }),
       item("commits", "Tất cả commit", { sel: cur.view === "commits", click: () => setView("commits") }),
       ...sec("branches", "Branches", r.locals.length, r.locals.map((b) => item("branch", b.name, {
@@ -342,8 +262,8 @@ export async function mount(el) {
         click: () => jumpTo(b.sha), dbl: () => !b.head && checkout(b.name), ctx: (e) => branchMenu(e, b),
       }))),
       ...sec("remotes", "Remotes", r.remoteNames.length, Object.keys(byRemote).length ? Object.entries(byRemote).map(([rm, list]) => h("div", {},
-        item("remote", rm, { ctx: (e) => contextMenu(e, [{ label: `Fetch ${rm}`, action: () => op(`Fetch ${rm}`, ["fetch", rm, "--prune"]) }, { label: "Copy URL", action: async () => copyText((await g(["remote", "get-url", rm])).stdout.trim()) }]) }),
-        h("div", { class: "group" }, list.map((b) => item("branch", b.short, { title: b.name, click: () => jumpTo(b.sha), dbl: () => checkoutRemote(b.name), ctx: (e) => remoteBranchMenu(e, b) }))))) : r.remoteNames.map((rm) => item("remote", rm))),
+        item("remote", rm, { title: cur.refs.remoteUrls?.[rm] || rm, ctx: (e) => remoteMenu(e, rm) }),
+        h("div", { class: "group" }, list.map((b) => item("branch", b.short, { title: b.name, click: () => jumpTo(b.sha), dbl: () => checkoutRemote(b.name), ctx: (e) => remoteBranchMenu(e, b) }))))) : r.remoteNames.map((rm) => item("remote", rm, { ctx: (e) => remoteMenu(e, rm) }))).concat(collapsed.remotes ? [] : [h("div", { class: "item add-item", onclick: () => remoteDialog() }, h("span", {}, "＋"), h("span", { class: "nm" }, "Thêm remote…"))]),
       ...sec("tags", "Tags", r.tags.length, r.tags.map((t) => item("tag", t.name, { click: () => jumpTo(t.sha), ctx: (e) => tagMenu(e, t) }))),
       ...sec("stashes", "Stashes", r.stashes.length, r.stashes.map((s) => item("stash", s.msg, { title: `${s.ref}: ${s.msg}`, sel: cur.view === "commits" && cur.selSha === s.sha, click: () => { setView("commits", false); selectCommit({ sha: s.sha, stash: s }); }, ctx: (e) => stashMenu(e, s) }))),
     );
@@ -357,6 +277,8 @@ export async function mount(el) {
   let listEl, diffEl, filesEl, infoEl;
   function renderMain() {
     if (cur.view === "changes") return renderChanges();
+    if (cur.view === "file") return renderFileView();
+    if (cur.view === "review") return renderReview();
     renderCommits();
   }
 
@@ -378,7 +300,7 @@ export async function mount(el) {
       if (e.key === "ArrowUp" && i > 0) { e.preventDefault(); selectCommit(rows[i - 1]); ensureVisible(i - 1); }
     };
     const top = h("div", { class: "git-top" },
-      h("div", { class: "commit-filter" }, filterIn, h("label", { class: "check" }, allChk, "Tất cả branch"), h("span", { class: "tb-spacer" }), h("span", { class: "muted", style: { fontSize: "12px" } }, `${cur.commits.length} commit`)),
+      h("div", { class: "commit-filter" }, filterIn, h("label", { class: "check" }, allChk, "Tất cả branch"), h("span", { class: "tb-spacer" }), h("span", { class: "muted", style: { fontSize: "12px" } }, `${cur.count} commit`), cur.more ? h("button", { class: "btn", style: { marginLeft: "6px" }, title: "Tải thêm 2000 commit cũ hơn", onclick: () => loadMore() }, "Tải thêm") : null),
       h("div", { class: "commit-head-row" }, h("span", { style: { flex: 1, paddingLeft: "10px" } }, "Mô tả"), h("span", { style: { width: "150px" } }, "Tác giả"), h("span", { style: { width: "130px" } }, "Ngày"), h("span", { style: { width: "70px" } }, "SHA")),
       listEl);
     const hs = h("div", { class: "hsplit" });
@@ -438,7 +360,7 @@ export async function mount(el) {
     cur.filter = "";
     const rows = visibleRows();
     const i = rows.findIndex((c) => c.sha === sha);
-    if (i === -1) return toast("Commit không nằm trong 2000 commit gần nhất", "error");
+    if (i === -1) return toast(cur.more ? "Commit chưa được tải — bấm \"Tải thêm\" để tải commit cũ hơn" : "Không tìm thấy commit trong danh sách", "error");
     selectCommit(rows[i]);
     listEl.scrollTop = Math.max(0, i * ROW_H - listEl.clientHeight / 2);
     drawList();
@@ -451,49 +373,30 @@ export async function mount(el) {
     drawList();
     if (!infoEl) return;
     const sha = c.sha;
-    const meta = (await g(["show", "-s", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B", sha])).stdout;
-    if (cur.selSha !== sha) return;
-    const [H, P, an, ae, at, cn, ct, msg] = meta.split("\x1f");
-    const parents = P ? P.trim().split(" ") : [];
-    const [subject, ...rest] = msg.trim().split("\n");
+    // meta + changed files (vs first parent; stash: plus untracked files) parsed in Rust
+    const d = await api("/git/commit", { body: { repo: cur.path, sha, stash: !!c.stash } }).catch((e) => { toast(e.message, "error"); return null; });
+    if (!d || cur.selSha !== sha) return;
+    const parents = d.parents;
     infoEl.replaceChildren(
       h("div", { class: "kv" },
-        h("b", {}, "SHA"), h("a", { title: "Copy", onclick: () => copyText(H) }, H.slice(0, 12)),
-        h("b", {}, "Tác giả"), h("span", {}, `${an} <${ae}>`),
-        h("b", {}, "Ngày"), h("span", {}, fmtDate(+at) + (cn !== an ? `  (commit bởi ${cn})` : "")),
+        h("b", {}, "SHA"), h("a", { title: "Copy", onclick: () => copyText(d.sha) }, d.sha.slice(0, 12)),
+        h("b", {}, "Tác giả"), h("span", {}, `${d.author} <${d.email}>`),
+        h("b", {}, "Ngày"), h("span", {}, fmtDate(d.time) + (d.committer !== d.author ? `  (commit bởi ${d.committer})` : "")),
         parents.length ? h("b", {}, parents.length > 1 ? "Parents" : "Parent") : null,
         parents.length ? h("span", {}, ...parents.map((p) => h("a", { onclick: () => jumpTo(p), style: { marginRight: "8px" } }, p.slice(0, 7)))) : null),
-      h("div", { class: "msg" }, subject, rest.join("\n").trim() ? h("div", { class: "body" }, rest.join("\n").trim()) : null));
-    // files: diff against first parent (stash: against its base)
-    const base = parents[0];
-    const r = base ? await g(["diff", "--name-status", "-M", "-z", base, sha]) : await g(["diff-tree", "--no-commit-id", "--root", "-r", "--name-status", "-M", "-z", sha]);
-    if (cur.selSha !== sha) return;
-    const files = parseNameStatus(r.stdout, !base);
-    if (c.stash && parents[2]) { // untracked files stored in the third parent
-      const u = await g(["diff-tree", "--no-commit-id", "--root", "-r", "--name-status", "-z", parents[2]], { allowFail: true });
-      files.push(...parseNameStatus(u.stdout, true).map((f) => ({ ...f, untrackedOf: parents[2] })));
-    }
+      h("div", { class: "msg" }, d.subject, d.body ? h("div", { class: "body" }, d.body) : null));
+    const base = d.base;
+    const files = d.files;
     cur.commitFiles = files;
     filesEl.replaceChildren(...files.map((f) => fileRow(f, () => showCommitFile(sha, base, f), (e) => contextMenu(e, [
       { label: "Mở file trong Code", action: () => bus.emit("open-in-code", join(cur.path, f.path.replace(/\//g, "\\"))) },
+      { label: "Lịch sử file", action: () => showFileView(f.path, "history") },
+      { label: "Blame", disabled: f.st === "D", action: () => showFileView(f.path, "blame", sha) },
       { label: "Copy đường dẫn", action: () => copyText(f.path) },
       { label: "Khôi phục file về phiên bản này", action: () => op("Checkout file", ["checkout", sha, "--", f.path]) },
     ]))));
     const pick = (keepFile && files.find((f) => f.path === cur.selFile)) || files[0];
     if (pick) showCommitFile(sha, base, pick); else diffEl.replaceChildren(h("div", { class: "empty" }, "Commit không thay đổi file nào."));
-  }
-  function parseNameStatus(out, root) {
-    const t = out.split("\0").filter((x, i, a) => !(x === "" && i === a.length - 1));
-    const files = [];
-    let i = root && t[0] && /^[0-9a-f]{40}$/.test(t[0]) ? 1 : 0;
-    for (; i < t.length; i++) {
-      const s = t[i];
-      if (!s) continue;
-      const code = s[0];
-      if (code === "R" || code === "C") { files.push({ st: code, orig: t[i + 1], path: t[i + 2] }); i += 2; }
-      else { files.push({ st: code, path: t[i + 1] }); i += 1; }
-    }
-    return files;
   }
   function fileRow(f, click, ctx, extra) {
     const name = basename(f.path), dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
@@ -508,8 +411,9 @@ export async function mount(el) {
     cur.selFile = f.path;
     const args = f.untrackedOf ? ["show", "--format=", f.untrackedOf, "--", f.path]
       : base ? ["diff", "-M", base, sha, "--", ...(f.orig ? [f.orig] : []), f.path] : ["show", "--format=", "-M", sha, "--", f.path];
-    const r = await g(args, { allowFail: true });
-    renderDiff(diffEl, r.stdout, { title: f.path, status: f.st });
+    const d = await diffOf(args).catch((e) => ({ error: e.message }));
+    if (cur.selFile !== f.path) return;
+    renderDiff(diffEl, d, { title: f.path, status: f.st });
   }
   function showWipSummary() {
     const st = cur.status;
@@ -586,6 +490,7 @@ export async function mount(el) {
       f.conflict && "-",
       { label: "Mở trong Code", action: () => bus.emit("open-in-code", fullPath(f.path)) },
       { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", fullPath(f.path)) },
+      !f.untracked && { label: "Lịch sử file", action: () => showFileView(f.path, "history") },
       { label: "Copy đường dẫn", action: () => copyText(f.path) },
       f.untracked && { label: "Thêm vào .gitignore", action: () => ignore(f.path) },
     ]), h("button", { class: "icon-btn act-x", title: "Stage", onclick: (e) => { e.stopPropagation(); op("Stage", ["add", "--", f.path], { quiet: true }); } }, "+"))));
@@ -609,11 +514,11 @@ export async function mount(el) {
       if (r.binary || r.error) return diffEl.replaceChildren(h("div", { class: "empty" }, r.error || "File nhị phân"));
       const lines = r.content.replace(/\r\n/g, "\n").split("\n");
       if (lines[lines.length - 1] === "") lines.pop();
-      const text = `--- /dev/null\n+++ b/${f.path}\n@@ -0,0 +1,${lines.length} @@\n` + lines.map((l) => "+" + l).join("\n");
-      return renderDiff(diffEl, text, { title: f.path, status: "?" });
+      const d = { binary: false, hunks: lines.length ? [{ header: [], head: `@@ -0,0 +1,${lines.length} @@`, old: 0, new: 1, lines: lines.map((l) => "+" + l) }] : [] };
+      return renderDiff(diffEl, d, { title: f.path, status: "?" });
     }
-    const r = await g(staged ? ["diff", "--cached", "-M", "--", f.path] : ["diff", "--", f.path], { allowFail: true });
-    renderDiff(diffEl, r.stdout, { title: f.path, status: f.st, hunks: f.conflict ? null : staged ? "staged" : "unstaged" });
+    const d = await diffOf(staged ? ["diff", "--cached", "-M", "--", f.path] : ["diff", "--", f.path]).catch((e) => ({ error: e.message }));
+    renderDiff(diffEl, d, { title: f.path, status: f.st, hunks: f.conflict ? null : staged ? "staged" : "unstaged" });
   }
   async function unstage(paths) {
     const hasHead = cur.status?.oid && cur.status.oid !== "(initial)";
@@ -635,51 +540,387 @@ export async function mount(el) {
   }
 
   // ---------- diff renderer ----------
-  function renderDiff(target, text, { title, status, hunks } = {}) {
+  function renderDiff(target, d, { title, status, hunks } = {}) {
     const wrap = store.get("git.diffWrap", false);
     target.classList.toggle("diff-wrap", wrap);
     const head = h("div", { class: "diff-file-head" }, h("span", { class: "st-badge st-" + (status === "?" ? "Q" : status || "M") }, status === "?" ? "+" : status || "M"), h("span", { class: "grow" }, title || ""),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: wrap || null, onchange: (e) => { store.set("git.diffWrap", e.target.checked); target.classList.toggle("diff-wrap", e.target.checked); } }), "Wrap"),
+      title && cur ? h("button", { class: "btn", onclick: () => showFileView(title, "history") }, "Lịch sử") : null,
+      title && cur && status !== "D" && status !== "?" ? h("button", { class: "btn", onclick: () => showFileView(title, "blame") }, "Blame") : null,
       title && cur ? h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, title.replace(/\//g, "\\"))) }, "Mở trong Code") : null);
-    if (!text.trim()) { target.replaceChildren(head, h("div", { class: "empty" }, "Không có khác biệt (hoặc chỉ đổi mode).")); return; }
-    if (/^Binary files /m.test(text)) { target.replaceChildren(head, h("div", { class: "empty" }, "File nhị phân đã thay đổi.")); return; }
-    const lines = text.split("\n");
-    if (lines[lines.length - 1] === "") lines.pop();
-    let header = [];
-    const out = [];
-    let oldN = 0, newN = 0, hunk = null;
+    if (d.error) { target.replaceChildren(head, h("div", { class: "empty" }, d.error)); return; }
+    if (d.binary && !d.hunks.length) { target.replaceChildren(head, h("div", { class: "empty" }, "File nhị phân đã thay đổi.")); return; }
+    if (!d.hunks.length) { target.replaceChildren(head, h("div", { class: "empty" }, "Không có khác biệt (hoặc chỉ đổi mode).")); return; }
     const LIMIT = 6000;
     let shown = 0;
-    for (const raw of lines) {
-      const l = raw.replace(/\r$/, "");
-      if (!hunk && !raw.startsWith("@@")) { header.push(raw); continue; }
-      if (raw.startsWith("diff --git")) { header = [raw]; hunk = null; continue; }
-      if (raw.startsWith("@@")) {
-        const m = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
-        oldN = +m?.[1] || 0; newN = +m?.[2] || 0;
-        hunk = { header: header.slice(), lines: [raw] };
-        const hk = hunk;
-        const btns = hunks ? h("span", { class: "hunk-btns" },
-          hunks === "unstaged" ? h("button", { class: "btn", onclick: () => applyHunk(hk, ["apply", "--cached", "--whitespace=nowarn", "-"], "Stage hunk") }, "Stage hunk") : null,
-          hunks === "unstaged" ? h("button", { class: "btn", onclick: async () => { if (await confirmBox("Huỷ hunk", "Huỷ thay đổi trong hunk này? Không thể hoàn tác.", "Huỷ hunk", true)) applyHunk(hk, ["apply", "-R", "--whitespace=nowarn", "-"], "Discard hunk"); } }, "Huỷ hunk") : null,
-          hunks === "staged" ? h("button", { class: "btn", onclick: () => applyHunk(hk, ["apply", "--cached", "-R", "--whitespace=nowarn", "-"], "Unstage hunk") }, "Bỏ stage hunk") : null) : null;
-        out.push(h("tr", { class: "hunk" }, h("td", { class: "ln" }), h("td", { class: "ln" }), h("td", { class: "code" }, btns, l)));
-        continue;
+    // Built as one HTML string: much faster than thousands of DOM calls for big diffs.
+    let html = "";
+    const btnHtml = (i) => !hunks ? "" : `<span class="hunk-btns">${hunks === "unstaged" ? `<button class="btn" data-act="stage" data-i="${i}">Stage hunk</button><button class="btn" data-act="discard" data-i="${i}">Huỷ hunk</button>` : `<button class="btn" data-act="unstage" data-i="${i}">Bỏ stage hunk</button>`}</span>`;
+    d.hunks.forEach((hk, i) => {
+      let oldN = hk.old, newN = hk.new;
+      html += `<tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="code">${btnHtml(i)}${esc(hk.head)}</td></tr>`;
+      for (const raw of hk.lines) {
+        if (++shown > LIMIT) continue;
+        const l = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        const ch = l[0], body = esc(l.slice(1));
+        if (ch === "+") html += `<tr class="add"><td class="ln"></td><td class="ln">${newN++}</td><td class="code">+${body}</td></tr>`;
+        else if (ch === "-") html += `<tr class="del"><td class="ln">${oldN++}</td><td class="ln"></td><td class="code">-${body}</td></tr>`;
+        else if (ch === "\\") html += `<tr class="meta"><td class="ln"></td><td class="ln"></td><td class="code">${esc(l)}</td></tr>`;
+        else html += `<tr><td class="ln">${oldN++}</td><td class="ln">${newN++}</td><td class="code"> ${body}</td></tr>`;
       }
-      hunk.lines.push(raw);
-      if (++shown > LIMIT) continue;
-      const c = l[0], body = l.slice(1);
-      if (c === "+") out.push(h("tr", { class: "add" }, h("td", { class: "ln" }), h("td", { class: "ln" }, newN++), h("td", { class: "code" }, "+" + body)));
-      else if (c === "-") out.push(h("tr", { class: "del" }, h("td", { class: "ln" }, oldN++), h("td", { class: "ln" }), h("td", { class: "code" }, "-" + body)));
-      else if (c === "\\") out.push(h("tr", { class: "meta" }, h("td", { class: "ln" }), h("td", { class: "ln" }), h("td", { class: "code" }, l)));
-      else out.push(h("tr", {}, h("td", { class: "ln" }, oldN++), h("td", { class: "ln" }, newN++), h("td", { class: "code" }, " " + body)));
-    }
-    if (shown > LIMIT) out.push(h("tr", { class: "meta" }, h("td", {}), h("td", {}), h("td", { class: "code" }, `… còn ${shown - LIMIT} dòng nữa không hiển thị`)));
-    target.replaceChildren(head, h("table", { class: "diff-table" }, h("tbody", {}, out)));
+    });
+    if (shown > LIMIT) html += `<tr class="meta"><td></td><td></td><td class="code">… còn ${shown - LIMIT} dòng nữa không hiển thị</td></tr>`;
+    const table = h("table", { class: "diff-table" }, h("tbody", { html }));
+    table.onclick = async (e) => {
+      const b = e.target.closest("button[data-act]");
+      if (!b) return;
+      const hk = d.hunks[+b.dataset.i];
+      if (b.dataset.act === "stage") applyHunk(hk, ["apply", "--cached", "--whitespace=nowarn", "-"], "Stage hunk");
+      else if (b.dataset.act === "unstage") applyHunk(hk, ["apply", "--cached", "-R", "--whitespace=nowarn", "-"], "Unstage hunk");
+      else if (await confirmBox("Huỷ hunk", "Huỷ thay đổi trong hunk này? Không thể hoàn tác.", "Huỷ hunk", true)) applyHunk(hk, ["apply", "-R", "--whitespace=nowarn", "-"], "Discard hunk");
+    };
+    target.replaceChildren(head, table);
   }
   async function applyHunk(hunk, args, label) {
-    const patch = hunk.header.filter((l) => /^(diff --git|index |--- |\+\+\+ |new file mode|deleted file mode|old mode|new mode)/.test(l)).join("\n") + "\n" + hunk.lines.join("\n") + "\n";
+    const patch = [...hunk.header, hunk.head, ...hunk.lines].join("\n") + "\n";
     await op(label, args, { input: patch, quiet: true });
+  }
+
+  // ===== file view: history (git log --follow) and blame, parsed in Rust =====
+  async function showFileView(path, mode = "history", rev) {
+    cur.fileView = { path, mode, rev };
+    setView("file");
+  }
+  async function renderFileView() {
+    const fv = cur.fileView;
+    if (!fv) return setView("commits");
+    const tabs = h("div", { class: "fv-tabs" },
+      h("button", { class: "btn" + (fv.mode === "history" ? " primary" : ""), onclick: () => { fv.mode = "history"; renderFileView(); } }, "Lịch sử"),
+      h("button", { class: "btn" + (fv.mode === "blame" ? " primary" : ""), onclick: () => { fv.mode = "blame"; renderFileView(); } }, "Blame"),
+      h("b", { style: { margin: "0 8px" } }, fv.path), fv.rev && fv.mode === "blame" ? h("span", { class: "muted" }, "@ " + fv.rev.slice(0, 7)) : null,
+      h("span", { class: "tb-spacer" }),
+      h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, fv.path.replace(/\//g, "\\"))) }, "Mở trong Code"),
+      h("button", { class: "btn", onclick: () => setView("commits") }, "✕ Đóng"));
+    const bodyEl = h("div", { class: "fv-body" }, h("div", { class: "empty" }, "Đang tải…"));
+    main.replaceChildren(h("div", { class: "file-view" }, tabs, bodyEl));
+    if (fv.mode === "blame") {
+      const r = await api("/git/blame", { body: { repo: cur.path, path: fv.path, rev: fv.rev || null } }).catch((e) => ({ error: e.message }));
+      if (cur.fileView !== fv || fv.mode !== "blame") return;
+      if (r.error) return bodyEl.replaceChildren(h("div", { class: "empty" }, r.error));
+      const hue = (i) => `hsl(${(i * 67 + 200) % 360} 40% 55% / .08)`;
+      let html = "", prev = -1;
+      r.lines.forEach(([ci, text], n) => {
+        const cm = r.commits[ci];
+        const first = ci !== prev;
+        prev = ci;
+        const info = first ? `<span class="bl-sha" data-sha="${cm.sha}">${cm.sha.startsWith("0000000") ? "chưa commit" : cm.sha.slice(0, 7)}</span> <span class="bl-au">${esc(cm.author)}</span> <span class="bl-dt">${cm.time ? relTime(cm.time) : ""}</span>` : "";
+        html += `<tr style="background:${hue(ci)}" title="${esc(cm.summary)}"><td class="bl-info${first ? " first" : ""}">${info}</td><td class="ln">${n + 1}</td><td class="code">${esc(text)}</td></tr>`;
+      });
+      const table = h("table", { class: "diff-table blame-table" }, h("tbody", { html }));
+      table.onclick = (e) => { const s = e.target.closest("[data-sha]"); if (s && !s.dataset.sha.startsWith("0000000")) { setView("commits"); jumpTo(s.dataset.sha); } };
+      bodyEl.replaceChildren(h("div", { class: "diff-view" }, table));
+      return;
+    }
+    const r = await api("/git/history", { body: { repo: cur.path, path: fv.path } }).catch((e) => ({ error: e.message }));
+    if (cur.fileView !== fv || fv.mode !== "history") return;
+    if (r.error) return bodyEl.replaceChildren(h("div", { class: "empty" }, r.error));
+    if (!r.commits.length) return bodyEl.replaceChildren(h("div", { class: "empty" }, "File chưa có commit nào."));
+    const list = h("div", { class: "file-list fv-list" });
+    const dv = h("div", { class: "diff-view" });
+    const show = async (cm, row) => {
+      list.querySelectorAll(".sel").forEach((x) => x.classList.remove("sel"));
+      row.classList.add("sel");
+      const args = cm.parents[0] ? ["diff", "-M", cm.parents[0], cm.sha, "--", ...(cm.orig ? [cm.orig] : []), cm.path] : ["show", "--format=", cm.sha, "--", cm.path];
+      renderDiff(dv, await diffOf(args).catch((e) => ({ error: e.message })), { title: cm.path, status: cm.st });
+    };
+    list.append(...r.commits.map((cm) => {
+      const row = h("div", { class: "fv-row", title: cm.sha },
+        h("div", { class: "fv-subj" }, h("span", { class: "st-badge st-" + cm.st }, cm.st), " ", cm.subject),
+        h("div", { class: "muted fv-meta" }, `${cm.sha.slice(0, 7)} · ${cm.author} · ${relTime(cm.time)}` + (cm.orig ? ` · ${cm.orig} → ${cm.path}` : "")));
+      row.onclick = () => show(cm, row);
+      row.ondblclick = () => { setView("commits"); jumpTo(cm.sha); };
+      row.oncontextmenu = (e) => contextMenu(e, [
+        { label: "Xem commit trong đồ thị", action: () => { setView("commits"); jumpTo(cm.sha); } },
+        { label: "Blame tại commit này", disabled: cm.st === "D", action: () => showFileView(cm.path, "blame", cm.sha) },
+        { label: "Khôi phục file về phiên bản này", disabled: cm.st === "D", action: () => op("Checkout file", ["checkout", cm.sha, "--", cm.path]) },
+        { label: "Copy SHA", action: () => copyText(cm.sha) },
+      ]);
+      return row;
+    }));
+    const vs = h("div", { class: "vsplit" });
+    splitter(vs, list, { key: "git.fvlist", min: 220, max: 700 });
+    bodyEl.replaceChildren(h("div", { class: "changes" }, list, vs, dv));
+    show(r.commits[0], list.firstChild);
+  }
+
+  // ===== code review: compare a branch (or the working tree) with its target branch =====
+  // Range stats, changed files and automatic checks come from Rust (/api/git/review).
+  // Line comments and "viewed" marks are kept per repo + branch pair in local storage.
+  const SEV_ORDER = { error: 0, warning: 1, info: 2 };
+  const SEV_LABEL = { error: "Lỗi", warning: "Cảnh báo", info: "Gợi ý" };
+  function defaultBase() {
+    const head = cur.status?.head;
+    const names = (cur.refs?.locals || []).map((b) => b.name);
+    for (const n of ["main", "master", "develop", "dev"]) if (names.includes(n) && n !== head) return n;
+    for (const n of ["origin/main", "origin/master", "origin/develop"]) if ((cur.refs?.remotes || []).some((b) => b.name === n)) return n;
+    return names.find((n) => n !== head) || names[0] || "HEAD";
+  }
+  // On a main branch: review the newest other branch into it; otherwise the working tree into main.
+  function defaultReview() {
+    const head = cur.status?.head, mains = ["main", "master", "develop", "dev"];
+    if (head && mains.includes(head)) {
+      const other = (cur.refs?.locals || []).filter((b) => !mains.includes(b.name)).map((b) => b.name)[0];
+      if (other) return { base: head, head: other };
+    }
+    return { base: defaultBase(), head: "" };
+  }
+  const reviewKey = () => `${cur.path}|${cur.review.base}|${cur.review.head || "WORKTREE"}`;
+  function reviewNotes() {
+    const all = store.get("git.reviews", {});
+    return all[reviewKey()] || { comments: {}, viewed: {} };
+  }
+  function saveNotes(n) {
+    const all = store.get("git.reviews", {});
+    all[reviewKey()] = n;
+    store.set("git.reviews", all);
+  }
+  function startReview(base, head) {
+    cur.review = { base, head: head || "", data: null, sel: null, tab: "files" };
+    setView("review");
+  }
+  async function renderReview() {
+    const rv = (cur.review ||= { ...defaultReview(), data: null, sel: null, tab: "files" });
+    const refNames = [...(cur.refs?.locals || []).map((b) => b.name), ...(cur.refs?.remotes || []).filter((b) => !b.name.endsWith("/HEAD")).map((b) => b.name), ...(cur.refs?.tags || []).map((t) => t.name)];
+    const headSel = h("select", { class: "input", style: { width: "220px" } },
+      h("option", { value: "" }, `Working tree (${cur.status?.head || "HEAD"} + chưa commit)`), ...refNames.map((n) => h("option", { value: n }, n)));
+    headSel.value = rv.head;
+    const baseSel = h("select", { class: "input", style: { width: "180px" } }, ...refNames.map((n) => h("option", { value: n }, n)));
+    baseSel.value = rv.base;
+    const run = () => { rv.head = headSel.value; rv.base = baseSel.value; rv.data = null; rv.sel = null; renderReview(); };
+    headSel.onchange = run; baseSel.onchange = run;
+    const summary = h("span", { class: "muted rv-summary" });
+    const bar = h("div", { class: "rv-bar" },
+      h("b", {}, "Review"), headSel, h("span", { class: "muted" }, "→ vào"), baseSel,
+      h("button", { class: "btn", title: "Đổi chiều so sánh", onclick: () => { if (!headSel.value) return; const b = baseSel.value; baseSel.value = headSel.value; headSel.value = b; run(); } }, "⇄"),
+      h("button", { class: "btn", title: "Chạy lại", onclick: run }, "↻"),
+      summary, h("span", { class: "tb-spacer" }),
+      h("button", { class: "btn", onclick: () => exportReview(false) }, "Copy báo cáo"),
+      h("button", { class: "btn primary", onclick: () => exportReview(true) }, "Xuất báo cáo…"));
+    const listEl = h("div", { class: "rv-list" });
+    const dv = h("div", { class: "diff-view" });
+    const tabsEl = h("div", { class: "rv-tabs" });
+    const left = h("div", { class: "rv-left", style: { width: store.get("git.rvlist", 340) + "px" } }, tabsEl, listEl);
+    const vs = h("div", { class: "vsplit" });
+    splitter(vs, left, { key: "git.rvlist", min: 240, max: 800 });
+    main.replaceChildren(h("div", { class: "file-view" }, bar, h("div", { class: "fv-body" }, h("div", { class: "changes" }, left, vs, dv))));
+    if (!rv.data) {
+      listEl.replaceChildren(h("div", { class: "empty" }, "Đang phân tích…"));
+      try {
+        rv.data = await busy("Đang phân tích thay đổi…", () => api("/git/review", { body: { repo: cur.path, base: rv.base, head: rv.head } }));
+      } catch (e) {
+        listEl.replaceChildren(h("div", { class: "empty" }, e.message));
+        return;
+      }
+      if (cur.view !== "review" || cur.review !== rv) return;
+    }
+    const d = rv.data;
+    const notes = reviewNotes();
+    const nComments = Object.values(notes.comments).reduce((a, l) => a + l.length, 0);
+    const nViewed = d.files.filter((f) => notes.viewed[f.path]).length;
+    const bySev = (s) => d.findings.filter((f) => f.sev === s).length;
+    rv.updateSummary = () => renderSummary();
+    renderSummary();
+    function renderSummary() {
+    const notes = reviewNotes();
+    const nComments = Object.values(notes.comments).reduce((a, l) => a + l.length, 0);
+    const nViewed = d.files.filter((f) => notes.viewed[f.path]).length;
+    summary.replaceChildren(
+      `${d.commits.length} commit · ${d.stats.files} file · `, h("span", { class: "add-n" }, `+${d.stats.add}`), " ", h("span", { class: "del-n" }, `−${d.stats.del}`),
+      ` · đã xem ${nViewed}/${d.files.length} · ${nComments} nhận xét`);
+    }
+    const findingsByPath = {};
+    for (const f of d.findings) (findingsByPath[f.path] ||= []).push(f);
+    const tab = (id, label) => h("button", { class: "rv-tab" + (rv.tab === id ? " on" : ""), onclick: () => { rv.tab = id; renderReview(); } }, label);
+    tabsEl.replaceChildren(
+      tab("files", `File (${d.files.length})`),
+      tab("findings", `Vấn đề (${d.findings.length})`),
+      tab("commits", `Commit (${d.commits.length})`));
+    const worst = (list) => list?.reduce((w, f) => (SEV_ORDER[f.sev] < SEV_ORDER[w] ? f.sev : w), "info");
+    const openFile = (f, line) => { rv.sel = f.path; listEl.querySelectorAll(".sel").forEach((x) => x.classList.toggle("sel", x.dataset.path === f.path)); showReviewFile(dv, f, findingsByPath[f.path] || [], line); };
+
+    if (rv.tab === "files") {
+      if (!d.files.length) listEl.replaceChildren(h("div", { class: "empty" }, `Không có khác biệt giữa ${rv.head || "working tree"} và ${rv.base}.`));
+      else listEl.replaceChildren(...d.files.map((f) => {
+        const fl = findingsByPath[f.path];
+        const nc = notes.comments[f.path]?.length || 0;
+        const chk = h("input", { type: "checkbox", checked: notes.viewed[f.path] || null, title: "Đã xem", onclick: (e) => e.stopPropagation(), onchange: (e) => {
+          const n = reviewNotes();
+          if (e.target.checked) n.viewed[f.path] = true; else delete n.viewed[f.path];
+          saveNotes(n); row.classList.toggle("viewed", e.target.checked); rv.updateSummary?.();
+        } });
+        const name = basename(f.path), dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+        const row = h("div", { class: "rv-file" + (rv.sel === f.path ? " sel" : "") + (notes.viewed[f.path] ? " viewed" : ""), "data-path": f.path, title: (f.orig ? f.orig + " → " : "") + f.path, onclick: () => openFile(f) },
+          chk, h("span", { class: "st-badge st-" + f.st }, f.st), h("span", { class: "fname" }, name), h("span", { class: "fdir" }, dir),
+          fl ? h("span", { class: "rv-badge sev-" + worst(fl), title: `${fl.length} vấn đề` }, fl.length) : null,
+          nc ? h("span", { class: "rv-badge cmt", title: `${nc} nhận xét` }, "💬" + nc) : null,
+          h("span", { class: "rv-stat" }, f.binary ? "bin" : h("span", {}, h("span", { class: "add-n" }, "+" + f.add), " ", h("span", { class: "del-n" }, "−" + f.del))));
+        return row;
+      }));
+    } else if (rv.tab === "findings") {
+      const sorted = d.findings.slice().sort((a, b) => SEV_ORDER[a.sev] - SEV_ORDER[b.sev] || a.path.localeCompare(b.path) || a.line - b.line);
+      listEl.replaceChildren(...(sorted.length ? [
+        h("div", { class: "rv-sevsum" }, ...["error", "warning", "info"].map((s) => h("span", { class: "rv-badge sev-" + s }, `${SEV_LABEL[s]}: ${bySev(s)}`))),
+        ...sorted.map((x) => h("div", { class: "rv-finding", onclick: () => { const f = d.files.find((y) => y.path === x.path); if (f) openFile(f, x.line); } },
+          h("div", {}, h("span", { class: "rv-badge sev-" + x.sev }, SEV_LABEL[x.sev]), " ", x.msg),
+          h("div", { class: "muted fv-meta" }, `${x.path}${x.line ? ":" + x.line : ""}`),
+          x.text ? h("code", { class: "rv-code" }, x.text.trim()) : null)),
+      ] : [h("div", { class: "empty" }, "Không phát hiện vấn đề nào trong các dòng được thêm. 👍")]));
+    } else {
+      listEl.replaceChildren(...(d.commits.length ? d.commits.map((cm) => h("div", { class: "fv-row", title: cm.sha, onclick: () => { setView("commits"); jumpTo(cm.sha); } },
+        h("div", { class: "fv-subj" }, cm.subject),
+        h("div", { class: "muted fv-meta" }, `${cm.sha.slice(0, 7)} · ${cm.author} · ${relTime(cm.time)}`))) : [h("div", { class: "empty" }, "Chưa có commit nào (chỉ có thay đổi chưa commit).")]));
+    }
+    const sel = d.files.find((f) => f.path === rv.sel) || d.files[0];
+    if (sel && rv.tab === "files") openFile(sel);
+    else if (!d.files.length) dv.replaceChildren(h("div", { class: "empty" }, "Không có gì để review."));
+  }
+
+  async function showReviewFile(target, f, findings, focusLine) {
+    const rv = cur.review;
+    const args = ["diff", "-M", "--no-color", ...rv.data.spec, "--", ...(f.orig ? [f.orig] : []), f.path];
+    const d = await diffOf(args).catch((e) => ({ error: e.message, hunks: [] }));
+    if (cur.review !== rv || rv.sel !== f.path) return;
+    const draw = () => {
+      if (!rv.data || cur.review !== rv) return;
+      const notes = reviewNotes();
+      const comments = notes.comments[f.path] || [];
+      const idx = rv.data.files.findIndex((x) => x.path === f.path);
+      const nav = (k) => { const nf = rv.data.files[idx + k]; if (nf) { rv.sel = nf.path; renderReview(); } };
+      const viewed = h("input", { type: "checkbox", checked: notes.viewed[f.path] || null, onchange: (e) => {
+        const n = reviewNotes();
+        if (e.target.checked) n.viewed[f.path] = true; else delete n.viewed[f.path];
+        saveNotes(n);
+        if (e.target.checked && rv.data.files[idx + 1]) nav(1); else renderReview();
+      } });
+      const head = h("div", { class: "diff-file-head" },
+        h("span", { class: "st-badge st-" + f.st }, f.st), h("span", { class: "grow" }, (f.orig ? f.orig + " → " : "") + f.path),
+        h("label", { class: "check" }, viewed, "Đã xem"),
+        h("button", { class: "btn", disabled: idx <= 0, title: "File trước (Alt+↑)", onclick: () => nav(-1) }, "↑"),
+        h("button", { class: "btn", disabled: idx >= rv.data.files.length - 1, title: "File sau (Alt+↓)", onclick: () => nav(1) }, "↓"),
+        h("button", { class: "btn", title: "Nhận xét chung cho file", onclick: () => addComment(f.path, 0, "", draw) }, "💬 Nhận xét"),
+        h("button", { class: "btn", onclick: () => bus.emit("open-in-code", join(cur.path, f.path.replace(/\//g, "\\")), focusLine || undefined) }, "Mở trong Code"));
+      const cmtRows = (key) => comments.map((c, i) => [c, i]).filter(([c]) => c.key === key).map(([c, i]) =>
+        `<tr class="rv-cmt"><td class="ln"></td><td class="ln"></td><td class="code"><div class="rv-cmt-box"><span class="rv-cmt-meta">💬 ${c.line ? "Dòng " + c.line + " · " : ""}${esc(fmtDate(c.time / 1000))}</span><button class="icon-btn" data-del="${i}" title="Xoá nhận xét">✕</button><div class="rv-cmt-text">${esc(c.text)}</div></div></td></tr>`).join("");
+      const findRows = (line) => findings.filter((x) => x.line === line).map((x) =>
+        `<tr class="rv-find sev-${x.sev}"><td class="ln"></td><td class="ln"></td><td class="code">⚠ ${SEV_LABEL[x.sev]}: ${esc(x.msg)} <span class="muted">(${x.rule})</span></td></tr>`).join("");
+      let html = findRows(0) + cmtRows("file");
+      if (d.error) html += `<tr class="meta"><td></td><td></td><td class="code">${esc(d.error)}</td></tr>`;
+      else if (!d.hunks.length) html += `<tr class="meta"><td></td><td></td><td class="code">${f.binary ? "File nhị phân." : "Không có khác biệt nội dung (đổi tên / mode)."}</td></tr>`;
+      let shown = 0;
+      for (const hk of d.hunks) {
+        let o = hk.old, n = hk.new;
+        html += `<tr class="hunk"><td class="ln"></td><td class="ln"></td><td class="code">${esc(hk.head)}</td></tr>`;
+        for (const raw of hk.lines) {
+          if (++shown > 8000) break;
+          const l = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+          const ch = l[0], body = esc(l.slice(1));
+          if (ch === "+") { html += `<tr class="add" data-k="n${n}" data-line="${n}"><td class="ln"></td><td class="ln rv-ln">${n}</td><td class="code">+${body}</td></tr>` + findRows(n) + cmtRows("n" + n); n++; }
+          else if (ch === "-") { html += `<tr class="del" data-k="o${o}" data-line="${o}"><td class="ln rv-ln">${o}</td><td class="ln"></td><td class="code">-${body}</td></tr>` + cmtRows("o" + o); o++; }
+          else if (ch === "\\") html += `<tr class="meta"><td class="ln"></td><td class="ln"></td><td class="code">${esc(l)}</td></tr>`;
+          else { html += `<tr data-k="n${n}" data-line="${n}"><td class="ln rv-ln">${o}</td><td class="ln rv-ln">${n}</td><td class="code"> ${body}</td></tr>` + cmtRows("n" + n); o++; n++; }
+        }
+      }
+      const table = h("table", { class: "diff-table rv-table" }, h("tbody", { html }));
+      table.onclick = async (e) => {
+        const del = e.target.closest("[data-del]");
+        if (del) {
+          const n = reviewNotes();
+          n.comments[f.path].splice(+del.dataset.del, 1);
+          if (!n.comments[f.path].length) delete n.comments[f.path];
+          saveNotes(n); draw(); rv.updateSummary?.(); return;
+        }
+        const tr = e.target.closest("tr[data-k]");
+        if (tr && e.target.closest(".rv-ln")) addComment(f.path, +tr.dataset.line, tr.dataset.k, draw, tr.querySelector(".code")?.textContent);
+      };
+      target.replaceChildren(head, h("div", { class: "rv-hint muted" }, "Bấm vào số dòng để thêm nhận xét."), table);
+      if (focusLine) {
+        const row = table.querySelector(`tr[data-k="n${focusLine}"]`);
+        if (row) { row.scrollIntoView({ block: "center" }); row.classList.add("rv-focus"); }
+        focusLine = 0;
+      }
+    };
+    draw();
+  }
+  async function addComment(path, line, key, redraw, code) {
+    const text = await prompt(line ? `Nhận xét dòng ${line}` : "Nhận xét cho file", "", { multiline: true, label: code ? code.slice(0, 160) : path });
+    if (!text?.trim()) return;
+    const n = reviewNotes();
+    (n.comments[path] ||= []).push({ key: key || "file", line, text: text.trim(), code: code ? code.slice(0, 200) : "", time: Date.now() });
+    saveNotes(n);
+    redraw();
+    cur.review?.updateSummary?.();
+  }
+  async function exportReview(toFile) {
+    const rv = cur.review;
+    if (!rv?.data) return;
+    const d = rv.data, n = reviewNotes();
+    const L = [];
+    L.push(`# Code review: \`${rv.head || cur.status?.head + " (working tree)"}\` → \`${rv.base}\``, "");
+    L.push(`- Repository: ${basename(cur.path)}`, `- Merge base: \`${d.mergeBase.slice(0, 10)}\``, `- ${d.commits.length} commit, ${d.stats.files} file, +${d.stats.add} / −${d.stats.del}`,
+      `- Đã xem: ${d.files.filter((f) => n.viewed[f.path]).length}/${d.files.length} file`, `- Ngày review: ${fmtDate(Date.now() / 1000)}`, "");
+    if (d.commits.length) { L.push("## Commit", ""); for (const c of d.commits) L.push(`- \`${c.sha.slice(0, 7)}\` ${c.subject} — ${c.author}`); L.push(""); }
+    L.push(`## Vấn đề tự động phát hiện (${d.findings.length})`, "");
+    if (!d.findings.length) L.push("Không có.", "");
+    for (const s of ["error", "warning", "info"]) {
+      const list = d.findings.filter((f) => f.sev === s);
+      if (!list.length) continue;
+      L.push(`### ${SEV_LABEL[s]} (${list.length})`, "");
+      for (const f of list) L.push(`- \`${f.path}${f.line ? ":" + f.line : ""}\` ${f.msg}${f.text ? ` — \`${f.text.trim().replace(/`/g, "'").slice(0, 120)}\`` : ""}`);
+      L.push("");
+    }
+    const files = Object.keys(n.comments).filter((p) => n.comments[p].length);
+    L.push(`## Nhận xét (${files.reduce((a, p) => a + n.comments[p].length, 0)})`, "");
+    if (!files.length) L.push("Không có.", "");
+    for (const p of files) {
+      L.push(`### ${p}`, "");
+      for (const c of n.comments[p].slice().sort((a, b) => a.line - b.line)) {
+        L.push(`- ${c.line ? `**Dòng ${c.line}**` : "**Chung**"}: ${c.text.replace(/\n/g, "\n  ")}`);
+        if (c.code) L.push(`  \`\`\`\n  ${c.code}\n  \`\`\``);
+      }
+      L.push("");
+    }
+    L.push("## File thay đổi", "", "| File | Trạng thái | + | − | Đã xem |", "|---|---|---|---|---|");
+    for (const f of d.files) L.push(`| ${f.path} | ${f.st} | ${f.add} | ${f.del} | ${n.viewed[f.path] ? "✔" : ""} |`);
+    const md = L.join("\n") + "\n";
+    if (!toFile) return copyText(md, "Đã copy báo cáo review (Markdown)");
+    const name = `review-${(rv.head || cur.status?.head || "worktree").replace(/[^\w.-]+/g, "_")}-vs-${rv.base.replace(/[^\w.-]+/g, "_")}.md`;
+    const path = await pickSave(name, join(cur.path, name));
+    if (!path) return;
+    try { await fs.write(path, md); toast("Đã lưu " + path, "ok"); } catch (e) { toast(e.message, "error"); }
+  }
+
+  // ---------- remotes ----------
+  async function remoteDialog(existing) {
+    const name = h("input", { class: "input", value: existing?.name || (cur.refs.remoteNames.length ? "" : "origin"), placeholder: "origin" });
+    const url = h("input", { class: "input", value: existing ? cur.refs.remoteUrls?.[existing.name] || "" : "", placeholder: "https://github.com/user/repo.git" });
+    const ok = await modal({ title: existing ? `Sửa remote "${existing.name}"` : "Thêm remote", width: "520px", body: h("div", {},
+      h("div", { class: "label" }, "Tên"), name, h("div", { class: "label", style: { marginTop: "8px" } }, "URL"), url),
+    buttons: [{ label: "Huỷ", value: false }, { label: existing ? "Lưu" : "Thêm", value: true, primary: true }] });
+    const n = name.value.trim(), u = url.value.trim();
+    if (!ok || !n || !u) return;
+    if (!existing) return op("Thêm remote", ["remote", "add", n, u], { quiet: true }).then((r) => r && op(`Fetch ${n}`, ["fetch", n, "--prune"]));
+    if (n !== existing.name && !(await op("Đổi tên remote", ["remote", "rename", existing.name, n], { quiet: true }))) return;
+    if (u !== cur.refs.remoteUrls?.[existing.name]) await op("Đổi URL remote", ["remote", "set-url", n, u], { quiet: true });
+  }
+  function remoteMenu(e, rm) {
+    contextMenu(e, [
+      { label: `Fetch ${rm}`, action: () => op(`Fetch ${rm}`, ["fetch", rm, "--prune"]) },
+      { label: "Sửa remote (tên / URL)…", action: () => remoteDialog({ name: rm }) },
+      { label: "Copy URL", action: () => copyText(cur.refs.remoteUrls?.[rm] || "") },
+      { label: "Thêm remote khác…", action: () => remoteDialog() },
+      "-",
+      { label: "Xoá remote…", danger: true, action: async () => { if (await confirmBox("Xoá remote", `Xoá remote "${rm}" (chỉ trong repository này)?`, "Xoá", true)) op("Xoá remote", ["remote", "remove", rm]); } },
+    ]);
   }
 
   // ---------- operations ----------
@@ -775,6 +1016,9 @@ export async function mount(el) {
       { label: `Merge "${b.name}" vào "${head}"`, disabled: b.head || !head, action: () => mergeRef(b.name) },
       { label: `Rebase "${head}" lên "${b.name}"`, disabled: b.head || !head, action: () => rebaseOnto(b.name) },
       "-",
+      { label: `Review "${b.name}" → ${defaultBase()}`, disabled: b.name === defaultBase(), action: () => startReview(defaultBase(), b.name) },
+      head && !b.head && { label: `Review "${head}" so với "${b.name}"`, action: () => startReview(b.name, head) },
+      "-",
       { label: "Tạo branch từ đây…", action: () => newBranchDialog(b.name) },
       { label: "Đổi tên…", action: async () => { const n = await prompt("Đổi tên branch", b.name); if (n && n !== b.name) op("Đổi tên branch", ["branch", "-m", b.name, n.trim()]); } },
       b.head && { label: "Push…", action: () => pushDialog() },
@@ -792,6 +1036,7 @@ export async function mount(el) {
     const [rm, ...rest] = b.name.split("/");
     contextMenu(e, [
       { label: "Checkout (tạo branch local theo dõi)", action: () => checkoutRemote(b.name) },
+      { label: `Review "${b.name}" → ${defaultBase()}`, action: () => startReview(defaultBase(), b.name) },
       { label: `Merge vào "${cur.status?.head}"`, disabled: !cur.status?.head, action: () => mergeRef(b.name) },
       { label: `Rebase "${cur.status?.head}" lên đây`, disabled: !cur.status?.head, action: () => rebaseOnto(b.name) },
       "-",
@@ -846,7 +1091,12 @@ export async function mount(el) {
   // ---------- keys / focus ----------
   document.addEventListener("keydown", (e) => {
     if (currentView() !== "git" || !cur || document.querySelector(".overlay")) return;
-    if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) { e.preventDefault(); reload(); }
+    if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) { e.preventDefault(); if (cur.review) cur.review.data = null; reload(); }
+    if (cur.view === "review" && e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && cur.review?.data) {
+      e.preventDefault();
+      const fl = cur.review.data.files, i = fl.findIndex((f) => f.path === cur.review.sel), nf = fl[i + (e.key === "ArrowDown" ? 1 : -1)];
+      if (nf) { cur.review.sel = nf.path; renderReview(); }
+    }
   });
   window.addEventListener("focus", () => { if (currentView() === "git" && cur) reload(); });
   bus.on("git-changed", (p) => { if (cur && p && cur.path.toLowerCase().startsWith(p.toLowerCase()) && currentView() !== "git") cur.stale = true; });
@@ -857,8 +1107,18 @@ export async function mount(el) {
   else if (repos.length) await selectRepo(repos[0].path);
   else renderLayout();
 
+  async function fileHistory(full, mode = "history") {
+    const r = await api("/git/toplevel", { body: { path: dirname(full) } }).catch(() => null);
+    if (!r?.toplevel) return toast("File không nằm trong git repository", "error");
+    await openRepo(r.toplevel);
+    const top = cur.path.replace(/\\/g, "/").toLowerCase();
+    const rel = full.replace(/\\/g, "/").slice(top.length).replace(/^\//, "");
+    showFileView(rel, mode);
+  }
+
   return {
     openRepo,
+    fileHistory,
     onShow() { if (cur) reload(); },
   };
 }

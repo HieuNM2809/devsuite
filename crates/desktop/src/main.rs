@@ -2,7 +2,7 @@
 //! (protected by a random token) and shows the UI in a native window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use devsuite_server::{random_token, start, DialogFn, Options};
+use devsuite_server::{random_token, start, DialogFn, Options, WindowFn};
 use std::sync::Arc;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -31,8 +31,32 @@ fn main() -> anyhow::Result<()> {
         .setup(move |app| {
             let tok = token.clone();
             let handle = app.handle().clone();
+            // Separate app windows for sites that cannot be framed (Google Calendar, …).
+            let wh = app.handle().clone();
+            let window: WindowFn = Arc::new(move |label: &str, url: &str, title: &str| {
+                let url: tauri::Url = url.parse().map_err(|e| format!("{e}"))?;
+                if let Some(w) = wh.get_webview_window(label) {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                    return Ok(());
+                }
+                let (h2, label, title) = (wh.clone(), label.to_string(), title.to_string());
+                // Window creation must not block the server thread; build it from the event loop.
+                wh.run_on_main_thread(move || {
+                    if let Err(e) = WebviewWindowBuilder::new(&h2, &label, WebviewUrl::External(url))
+                        .title(if title.is_empty() { "DevSuite" } else { &title })
+                        .inner_size(1280.0, 860.0)
+                        .center()
+                        .build()
+                    {
+                        tracing::error!("cannot open window: {e}");
+                    }
+                })
+                .map_err(|e| e.to_string())
+            });
             tauri::async_runtime::spawn(async move {
-                match start(Options { data_dir: None, token: Some(tok), dialog: Some(dialog) }).await {
+                match start(Options { data_dir: None, token: Some(tok), dialog: Some(dialog), window: Some(window) }).await {
                     Ok(state) => {
                         handle.manage(state.services.clone());
                         let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");

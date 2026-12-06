@@ -219,8 +219,18 @@ export function fmtSize(n) {
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
   return (n / 1048576).toFixed(1) + " MB";
 }
-export async function copyText(t) {
-  try { await navigator.clipboard.writeText(t); toast("Đã copy"); } catch { toast("Không copy được", "error"); }
+export async function copyText(t, msg = "Đã copy") {
+  let ok = false;
+  try { await navigator.clipboard.writeText(t); ok = true; } catch {
+    // Fallback for pages without clipboard permission (frames, unfocused windows).
+    const ta = Object.assign(document.createElement("textarea"), { value: t });
+    ta.style.cssText = "position:fixed;opacity:0;left:-9999px";
+    document.body.append(ta); ta.select();
+    try { ok = document.execCommand("copy"); } catch {}
+    ta.remove();
+  }
+  toast(ok ? msg : "Không copy được", ok ? "ok" : "error");
+  return ok;
 }
 /** Simple subsequence fuzzy match. Returns score (higher better) or -1. */
 export function fuzzy(q, s) {

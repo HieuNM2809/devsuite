@@ -29,6 +29,8 @@ pub fn routes() -> Router<AppState> {
         .route("/fs/files", get(files))
         .route("/fs/search", get(search))
         .route("/fs/roots", get(roots))
+        .route("/fs/raw", get(raw))
+        .route("/fs/replace", post(replace))
 }
 
 #[derive(Deserialize)]
@@ -137,8 +139,33 @@ fn encode(text: &str, encoding: &str) -> Vec<u8> {
             v
         }
         "windows-1252" => encoding_rs::WINDOWS_1252.encode(text).0.into_owned(),
+        // binary content sent by the UI (e.g. exported PNG images)
+        "base64" => base64_decode(text),
         _ => text.as_bytes().to_vec(),
     }
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for v in s.bytes().filter_map(val) {
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
 }
 
 async fn read(Query(q): Query<PathQ>) -> Response {
@@ -273,6 +300,75 @@ async fn files(Query(q): Query<FilesQ>) -> Response {
     Json(json!({ "files": res })).into_response()
 }
 
+/// Raw bytes with a guessed content type (image preview in Code).
+async fn raw(Query(q): Query<PathQ>) -> Response {
+    match std::fs::metadata(&q.path) {
+        Ok(m) if m.len() > MAX_READ => return err(StatusCode::PAYLOAD_TOO_LARGE, "file too large"),
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
+        _ => {}
+    }
+    match std::fs::read(&q.path) {
+        Ok(b) => {
+            let mime = mime_guess::from_path(&q.path).first_or_octet_stream();
+            ([(axum::http::header::CONTENT_TYPE, mime.as_ref().to_string())], b).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+fn build_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, regex::Error> {
+    let mut pat = if regex { q.to_string() } else { regex::escape(q) };
+    if word {
+        pat = format!(r"\b{pat}\b");
+    }
+    regex::RegexBuilder::new(&pat).case_insensitive(!case).build()
+}
+
+#[derive(Deserialize)]
+struct ReplaceReq {
+    q: String,
+    replacement: String,
+    /// Files to change (from a previous search).
+    paths: Vec<String>,
+    #[serde(default)]
+    regex: bool,
+    #[serde(default)]
+    case: bool,
+    #[serde(default)]
+    word: bool,
+}
+
+/// Replace in files: rewrites each listed text file, keeping its encoding. Returns the count.
+async fn replace(Json(r): Json<ReplaceReq>) -> Response {
+    let re = match build_regex(&r.q, r.regex, r.case, r.word) {
+        Ok(re) => re,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let (mut files, mut count, mut errors) = (0usize, 0usize, vec![]);
+        for p in &r.paths {
+            let Ok(bytes) = std::fs::read(p) else { errors.push(p.clone()); continue };
+            let Some((text, enc)) = decode(&bytes) else { continue };
+            let n = re.find_iter(&text).count();
+            if n == 0 {
+                continue;
+            }
+            // Literal replacement unless regex mode (where $1 group references are allowed).
+            let out = if r.regex { re.replace_all(&text, r.replacement.as_str()) } else { re.replace_all(&text, regex::NoExpand(&r.replacement)) };
+            if std::fs::write(p, encode(&out, enc)).is_ok() {
+                files += 1;
+                count += n;
+            } else {
+                errors.push(p.clone());
+            }
+        }
+        json!({ "files": files, "count": count, "errors": errors })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+    Json(res).into_response()
+}
+
 #[derive(Deserialize)]
 struct SearchQ {
     root: String,
@@ -286,11 +382,7 @@ struct SearchQ {
 }
 
 async fn search(Query(q): Query<SearchQ>) -> Response {
-    let mut pat = if q.regex { q.q.clone() } else { regex::escape(&q.q) };
-    if q.word {
-        pat = format!(r"\b{pat}\b");
-    }
-    let re = match regex::RegexBuilder::new(&pat).case_insensitive(!q.case).build() {
+    let re = match build_regex(&q.q, q.regex, q.case, q.word) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };

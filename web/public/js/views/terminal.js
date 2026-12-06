@@ -26,10 +26,10 @@ export async function mount(el) {
         brightBlack: "#767676", brightRed: "#e74856", brightGreen: "#16c60c", brightYellow: "#f9f1a5", brightBlue: "#3b78ff", brightMagenta: "#b4009e", brightCyan: "#61d6d6", brightWhite: "#f2f2f2" };
   bus.on("theme", () => tabs.forEach((t) => (t.term.options.theme = theme())));
 
-  function newTab(profileId = settings.profile, cwd = cfg.home || "") {
+  function newTab(profileId = settings.profile, cwd = cfg.home || "", title) {
     const Terminal = window.Terminal, FitAddon = window.FitAddon?.FitAddon;
     if (!Terminal) return toast("xterm.js chưa được tải", "error");
-    const prof = profiles.find((p) => p.id === profileId) || { id: profileId, name: profileId };
+    const prof = profiles.find((p) => p.id === profileId) || { id: profileId, name: title || profileId };
     const box = h("div", { class: "wt-pane" });
     host.append(box);
     const term = new Terminal({ fontFamily: "Cascadia Mono, Cascadia Code, Consolas, monospace", fontSize: settings.fontSize, cursorBlink: true, theme: theme(), scrollback: 10000 });
@@ -39,8 +39,11 @@ export async function mount(el) {
     const t = { id: ++seq, prof, term, fit, box, title: prof.name, cwd };
     tabs.push(t);
     select(t);
-    const q = new URLSearchParams({ token: token(), profile: prof.id, cwd, cols: term.cols, rows: term.rows });
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/term?${q}`);
+    // "ssh:<host id>" = remote shell of a Linux Admin host (SSH in Rust), otherwise a local PTY.
+    const ssh = prof.id.startsWith("ssh:");
+    const q = ssh ? new URLSearchParams({ token: token(), id: prof.id.slice(4), cols: term.cols, rows: term.rows })
+      : new URLSearchParams({ token: token(), profile: prof.id, cwd, cols: term.cols, rows: term.rows });
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/${ssh ? "linux/shell" : "term"}?${q}`);
     ws.binaryType = "arraybuffer";
     t.ws = ws;
     const enc = new TextEncoder();
@@ -134,6 +137,7 @@ export async function mount(el) {
   newTab();
   return {
     newTab: (cwd, profile) => newTab(profile || settings.profile, cwd),
+    openSsh: (id, name) => newTab("ssh:" + id, "", "SSH " + name),
     onShow() { setTimeout(() => { fitActive(); active?.term.focus(); }, 0); },
   };
 }

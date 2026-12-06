@@ -1,0 +1,633 @@
+//! Linux System Administration over SSH (pure Rust, russh).
+//!
+//! * Hosts live in `<data>/linux/hosts.json`. Passwords and key passphrases are encrypted with
+//!   Windows DPAPI (only this Windows user can decrypt them).
+//! * Host keys are trusted on first use and pinned in `<data>/linux/known_hosts.json`; a changed
+//!   key is refused.
+//! * One SSH connection per host is kept and reused by every request.
+//! * `/linux/overview` runs one script and parses CPU, memory, disks, processes, services,
+//!   network and users in Rust. `/linux/shell` is an interactive PTY over WebSocket (same
+//!   protocol as the local terminal).
+
+use crate::{err, AppState};
+use axum::{
+    extract::{ws::Message, Query, State, WebSocketUpgrade},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/linux/hosts", get(list_hosts).post(save_host))
+        .route("/linux/hosts/delete", post(delete_host))
+        .route("/linux/test", post(test_host))
+        .route("/linux/exec", post(exec))
+        .route("/linux/overview", post(overview))
+        .route("/linux/shell", get(shell))
+}
+
+// ================================================================== host store
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct Host {
+    id: String,
+    name: String,
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    user: String,
+    /// "password" | "key"
+    #[serde(default)]
+    auth: String,
+    /// DPAPI-encrypted, hex. Never sent to the UI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    secret: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    key_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    group: String,
+}
+fn default_port() -> u16 {
+    22
+}
+
+fn store_dir(st: &AppState) -> PathBuf {
+    st.data_dir.join("linux")
+}
+
+fn load_hosts(st: &AppState) -> Vec<Host> {
+    std::fs::read_to_string(store_dir(st).join("hosts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_hosts(st: &AppState, hosts: &[Host]) -> std::io::Result<()> {
+    let d = store_dir(st);
+    std::fs::create_dir_all(&d)?;
+    std::fs::write(d.join("hosts.json"), serde_json::to_string_pretty(hosts).unwrap_or_default())
+}
+
+fn public(h: &Host) -> Value {
+    json!({ "id": h.id, "name": h.name, "host": h.host, "port": h.port, "user": h.user, "auth": h.auth,
+            "keyPath": h.key_path, "group": h.group, "hasSecret": !h.secret.is_empty() })
+}
+
+async fn list_hosts(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "hosts": load_hosts(&st).iter().map(public).collect::<Vec<_>>() }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveReq {
+    #[serde(default)]
+    id: String,
+    name: String,
+    host: String,
+    #[serde(default = "default_port")]
+    port: u16,
+    user: String,
+    #[serde(default)]
+    auth: String,
+    /// New password / passphrase; None keeps the stored one.
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    key_path: String,
+    #[serde(default)]
+    group: String,
+}
+
+async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Response {
+    if r.host.trim().is_empty() || r.user.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "host and user are required");
+    }
+    let mut hosts = load_hosts(&st);
+    let id = if r.id.is_empty() { crate::random_token()[..12].to_string() } else { r.id.clone() };
+    let mut h = hosts.iter().find(|h| h.id == id).cloned().unwrap_or_default();
+    h.id = id.clone();
+    h.name = if r.name.trim().is_empty() { format!("{}@{}", r.user.trim(), r.host.trim()) } else { r.name.trim().into() };
+    h.host = r.host.trim().into();
+    h.port = r.port;
+    h.user = r.user.trim().into();
+    h.auth = if r.auth == "key" { "key".into() } else { "password".into() };
+    h.key_path = r.key_path.trim().into();
+    h.group = r.group.trim().into();
+    if let Some(s) = r.secret {
+        h.secret = if s.is_empty() { String::new() } else { hex::encode(dpapi::protect(s.as_bytes())) };
+    }
+    hosts.retain(|x| x.id != id);
+    hosts.push(h.clone());
+    hosts.sort_by(|a, b| a.group.cmp(&b.group).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    if let Err(e) = save_hosts(&st, &hosts) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    pool().lock().await.remove(&id); // settings changed: reconnect next time
+    Json(json!({ "host": public(&h) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct IdReq {
+    id: String,
+}
+
+async fn delete_host(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response {
+    let mut hosts = load_hosts(&st);
+    hosts.retain(|h| h.id != r.id);
+    if let Err(e) = save_hosts(&st, &hosts) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    pool().lock().await.remove(&r.id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+fn secret_of(h: &Host) -> Option<String> {
+    if h.secret.is_empty() {
+        return None;
+    }
+    let raw = hex::decode(&h.secret).ok()?;
+    String::from_utf8(dpapi::unprotect(&raw)?).ok()
+}
+
+// ================================================================== ssh client
+
+struct Client {
+    known: PathBuf,
+    key_id: String,
+    /// Fingerprint seen during the handshake, for error messages.
+    seen: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl russh::client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        use russh::keys::{ssh_key::HashAlg, PublicKeyOrCertificate as K};
+        let fp = match key {
+            K::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256).to_string(),
+            K::Certificate(c) => c.public_key().fingerprint(HashAlg::Sha256).to_string(),
+        };
+        *self.seen.lock().unwrap() = Some(fp.clone());
+        let mut known: HashMap<String, String> =
+            std::fs::read_to_string(&self.known).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        match known.get(&self.key_id) {
+            Some(k) => Ok(*k == fp),
+            None => {
+                // Trust on first use.
+                known.insert(self.key_id.clone(), fp);
+                if let Some(d) = self.known.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(&self.known, serde_json::to_string_pretty(&known).unwrap_or_default());
+                Ok(true)
+            }
+        }
+    }
+}
+
+type Handle = Arc<russh::client::Handle<Client>>;
+
+fn pool() -> &'static Mutex<HashMap<String, Handle>> {
+    static P: OnceLock<Mutex<HashMap<String, Handle>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
+    let config = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(600)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let handler = Client { known: store_dir(st).join("known_hosts.json"), key_id: format!("{}:{}", h.host, h.port), seen: seen.clone() };
+    let addr = (h.host.as_str(), h.port);
+    let mut session = tokio::time::timeout(Duration::from_secs(15), russh::client::connect(config, addr, handler))
+        .await
+        .map_err(|_| format!("Hết thời gian kết nối tới {}:{}", h.host, h.port))?
+        .map_err(|e| match e {
+            russh::Error::UnknownKey => format!(
+                "Host key của {}:{} đã THAY ĐỔI (hiện tại {}). Có thể bị tấn công MITM hoặc server được cài lại. Xoá dòng của host trong {} nếu bạn chắc chắn.",
+                h.host,
+                h.port,
+                seen.lock().unwrap().clone().unwrap_or_default(),
+                store_dir(st).join("known_hosts.json").display()
+            ),
+            e => format!("Không kết nối được {}:{}: {e}", h.host, h.port),
+        })?;
+    let secret = secret_of(h);
+    let ok = if h.auth == "key" {
+        let path = if h.key_path.is_empty() {
+            dirs::home_dir().map(|d| d.join(".ssh").join("id_ed25519")).filter(|p| p.is_file()).or_else(|| dirs::home_dir().map(|d| d.join(".ssh").join("id_rsa")))
+        } else {
+            Some(PathBuf::from(&h.key_path))
+        }
+        .ok_or("Không tìm thấy private key")?;
+        let key = russh::keys::load_secret_key(&path, secret.as_deref()).map_err(|e| format!("Không đọc được key {}: {e}", path.display()))?;
+        let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+        session
+            .authenticate_publickey(&h.user, russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+            .await
+            .map_err(|e| e.to_string())?
+            .success()
+    } else {
+        let pw = secret.ok_or("Chưa lưu mật khẩu cho host này")?;
+        session.authenticate_password(&h.user, pw).await.map_err(|e| e.to_string())?.success()
+    };
+    if !ok {
+        return Err(format!("Đăng nhập SSH thất bại cho {}@{}", h.user, h.host));
+    }
+    Ok(Arc::new(session))
+}
+
+async fn handle_for(st: &AppState, id: &str) -> Result<(Host, Handle), String> {
+    let h = load_hosts(st).into_iter().find(|h| h.id == id).ok_or("Không tìm thấy host")?;
+    let mut p = pool().lock().await;
+    if let Some(c) = p.get(id) {
+        if !c.is_closed() {
+            return Ok((h, c.clone()));
+        }
+    }
+    let c = connect(st, &h).await?;
+    p.insert(id.to_string(), c.clone());
+    Ok((h, c))
+}
+
+pub struct ExecOut {
+    code: Option<u32>,
+    stdout: String,
+    stderr: String,
+}
+
+async fn run(handle: &Handle, cmd: &str, stdin: Option<String>, timeout: Duration) -> Result<ExecOut, String> {
+    let mut ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+    ch.exec(true, cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    if let Some(input) = stdin {
+        ch.data(input.as_bytes()).await.map_err(|e| e.to_string())?;
+        ch.eof().await.map_err(|e| e.to_string())?;
+    }
+    let (mut out, mut errb, mut code) = (Vec::new(), Vec::new(), None);
+    let read = async {
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, .. } => errb.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                _ => {}
+            }
+            if out.len() > 16 * 1024 * 1024 {
+                break;
+            }
+        }
+    };
+    if tokio::time::timeout(timeout, read).await.is_err() {
+        let _ = ch.close().await;
+        return Err(format!("Lệnh chạy quá {} giây", timeout.as_secs()));
+    }
+    Ok(ExecOut { code, stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&errb).into_owned() })
+}
+
+/// Runs `cmd` on host `id`; retries once on a fresh connection if the pooled one died.
+async fn exec_on(st: &AppState, id: &str, cmd: &str, sudo: bool, timeout: Duration) -> Result<ExecOut, String> {
+    for attempt in 0..2 {
+        let (h, handle) = handle_for(st, id).await?;
+        let (cmd, input) = if sudo && h.user != "root" {
+            let quoted = cmd.replace('\'', r"'\''");
+            match (h.auth.as_str(), secret_of(&h)) {
+                ("password", Some(pw)) => (format!("sudo -S -p '' sh -c '{quoted}'"), Some(format!("{pw}\n"))),
+                _ => (format!("sudo -n sh -c '{quoted}'"), None),
+            }
+        } else {
+            (cmd.to_string(), None)
+        };
+        match run(&handle, &cmd, input, timeout).await {
+            Ok(o) => return Ok(o),
+            Err(e) if attempt == 0 && handle.is_closed() => {
+                pool().lock().await.remove(id);
+                tracing::debug!("ssh reconnect after: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("SSH connection lost".into())
+}
+
+#[derive(Deserialize)]
+struct ExecReq {
+    id: String,
+    cmd: String,
+    #[serde(default)]
+    sudo: bool,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+async fn exec(State(st): State<AppState>, Json(r): Json<ExecReq>) -> Response {
+    let t = Duration::from_secs(r.timeout.unwrap_or(120).clamp(1, 3600));
+    match exec_on(&st, &r.id, &r.cmd, r.sudo, t).await {
+        Ok(o) => Json(json!({ "code": o.code, "stdout": o.stdout, "stderr": o.stderr })).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn test_host(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response {
+    pool().lock().await.remove(&r.id);
+    match exec_on(&st, &r.id, "uname -a", false, Duration::from_secs(20)).await {
+        Ok(o) => Json(json!({ "ok": true, "uname": o.stdout.trim() })).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+// ================================================================== overview
+
+/// One round trip: every section is printed between markers and parsed here.
+const OVERVIEW_SCRIPT: &str = r#"export LC_ALL=C
+s() { echo "@@@$1"; }
+s host; hostname
+s os; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -s
+s kernel; uname -r
+s arch; uname -m
+s uptime; cat /proc/uptime
+s load; cat /proc/loadavg
+s ncpu; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo
+s stat1; head -1 /proc/stat
+sleep 0.4
+s stat2; head -1 /proc/stat
+s mem; cat /proc/meminfo
+s df; df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null
+s ps; ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu 2>/dev/null | head -n 31
+s svc; systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null
+s net; ip -brief addr 2>/dev/null || ip -o -4 addr 2>/dev/null | awk '{print $2, "UP", $4}'
+s who; who 2>/dev/null
+s ports; (ss -Htuln 2>/dev/null || netstat -tuln 2>/dev/null | tail -n +3) | head -n 60
+s docker; command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null
+s end
+"#;
+
+fn sections(out: &str) -> HashMap<&str, &str> {
+    let mut m = HashMap::new();
+    let mut rest = out;
+    while let Some(i) = rest.find("@@@") {
+        let after = &rest[i + 3..];
+        let name_end = after.find('\n').unwrap_or(after.len());
+        let name = after[..name_end].trim();
+        let body_start = (name_end + 1).min(after.len());
+        let body = &after[body_start..];
+        let end = body.find("@@@").unwrap_or(body.len());
+        m.insert(name, body[..end].trim_end());
+        rest = &body[end..];
+    }
+    m
+}
+
+fn cpu_percent(a: &str, b: &str) -> Option<f64> {
+    let nums = |s: &str| -> Vec<u64> { s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect() };
+    let (x, y) = (nums(a), nums(b));
+    if x.len() < 4 || y.len() < 4 {
+        return None;
+    }
+    let idle = |v: &[u64]| v[3] + v.get(4).copied().unwrap_or(0);
+    let total = |v: &[u64]| v.iter().sum::<u64>();
+    let dt = total(&y).saturating_sub(total(&x)) as f64;
+    let di = idle(&y).saturating_sub(idle(&x)) as f64;
+    (dt > 0.0).then(|| ((dt - di) / dt * 100.0).clamp(0.0, 100.0))
+}
+
+pub fn parse_overview(out: &str) -> Value {
+    let s = sections(out);
+    let g = |k: &str| s.get(k).copied().unwrap_or("");
+    let mem: HashMap<&str, u64> = g("mem")
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            Some((k.trim(), v.split_whitespace().next()?.parse::<u64>().ok()? * 1024))
+        })
+        .collect();
+    let m = |k: &str| mem.get(k).copied().unwrap_or(0);
+    let disks: Vec<Value> = g("df")
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 7).then(|| {
+                json!({ "fs": f[0], "type": f[1], "size": f[2].parse::<u64>().unwrap_or(0) * 1024, "used": f[3].parse::<u64>().unwrap_or(0) * 1024,
+                        "avail": f[4].parse::<u64>().unwrap_or(0) * 1024, "pct": f[5].trim_end_matches('%').parse::<u32>().unwrap_or(0), "mount": f[6..].join(" ") })
+            })
+        })
+        .collect();
+    let procs: Vec<Value> = g("ps")
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 7).then(|| {
+                json!({ "pid": f[0].parse::<u32>().unwrap_or(0), "user": f[1], "cpu": f[2].parse::<f64>().unwrap_or(0.0), "mem": f[3].parse::<f64>().unwrap_or(0.0),
+                        "rss": f[4].parse::<u64>().unwrap_or(0) * 1024, "time": f[5], "cmd": f[6..].join(" ") })
+            })
+        })
+        .collect();
+    let services: Vec<Value> = g("svc")
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 4 && f[0].ends_with(".service")).then(|| {
+                json!({ "name": f[0].trim_end_matches(".service"), "load": f[1], "active": f[2], "sub": f[3], "desc": f[4..].join(" ") })
+            })
+        })
+        .collect();
+    let net: Vec<Value> = g("net")
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 2).then(|| json!({ "iface": f[0], "state": f[1], "addrs": f[2..] }))
+        })
+        .collect();
+    let ports: Vec<Value> = g("ports")
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // ss: netid state recv send local peer ; netstat: proto recv send local foreign state
+            if f.len() >= 5 && (f[0] == "tcp" || f[0] == "udp" || f[0].starts_with("tcp") || f[0].starts_with("udp")) {
+                let local = if f[1].chars().all(|c| c.is_ascii_digit()) { f[3] } else { f[4] };
+                Some(json!({ "proto": f[0], "local": local }))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let docker: Vec<Value> = g("docker")
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.splitn(3, '|').collect();
+            (f.len() == 3).then(|| json!({ "name": f[0], "image": f[1], "status": f[2] }))
+        })
+        .collect();
+    let load: Vec<f64> = g("load").split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+    json!({
+        "hostname": g("host").trim(), "os": g("os").trim(), "kernel": g("kernel").trim(), "arch": g("arch").trim(),
+        "uptime": g("uptime").split_whitespace().next().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0),
+        "load": load, "ncpu": g("ncpu").trim().parse::<u32>().unwrap_or(1),
+        "cpu": cpu_percent(g("stat1"), g("stat2")),
+        "mem": { "total": m("MemTotal"), "available": m("MemAvailable"), "used": m("MemTotal").saturating_sub(m("MemAvailable")),
+                 "buffers": m("Buffers"), "cached": m("Cached"), "swapTotal": m("SwapTotal"), "swapUsed": m("SwapTotal").saturating_sub(m("SwapFree")) },
+        "disks": disks, "processes": procs, "services": services, "net": net, "ports": ports, "docker": docker,
+        "users": g("who").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
+        "systemd": !g("svc").is_empty(),
+    })
+}
+
+async fn overview(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response {
+    match exec_on(&st, &r.id, OVERVIEW_SCRIPT, false, Duration::from_secs(30)).await {
+        Ok(o) => Json(parse_overview(&o.stdout)).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+// ================================================================== interactive shell
+
+#[derive(Deserialize)]
+struct ShellQ {
+    id: String,
+    #[serde(default = "d_cols")]
+    cols: u32,
+    #[serde(default = "d_rows")]
+    rows: u32,
+}
+fn d_cols() -> u32 {
+    120
+}
+fn d_rows() -> u32 {
+    32
+}
+
+/// WebSocket ↔ remote PTY. Binary frames carry terminal data; text frames carry
+/// `{"resize":[cols,rows]}` (same protocol as /api/term).
+async fn shell(State(st): State<AppState>, ws: WebSocketUpgrade, Query(q): Query<ShellQ>) -> Response {
+    ws.on_upgrade(move |mut sock| async move {
+        let fail = |e: String| Message::Binary(format!("\r\n\x1b[31m{e}\x1b[0m\r\n").into_bytes().into());
+        let handle = match handle_for(&st, &q.id).await {
+            Ok((_, h)) => h,
+            Err(e) => {
+                let _ = sock.send(fail(e)).await;
+                return;
+            }
+        };
+        let ch = async {
+            let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+            ch.request_pty(false, "xterm-256color", q.cols, q.rows, 0, 0, &[]).await.map_err(|e| e.to_string())?;
+            ch.request_shell(false).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(ch)
+        }
+        .await;
+        let mut ch = match ch {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = sock.send(fail(e)).await;
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                msg = ch.wait() => match msg {
+                    Some(russh::ChannelMsg::Data { data }) | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                        if sock.send(Message::Binary(data.to_vec().into())).await.is_err() { break; }
+                    }
+                    Some(russh::ChannelMsg::ExitStatus { .. }) | Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                    _ => {}
+                },
+                m = sock.recv() => match m {
+                    Some(Ok(Message::Binary(b))) => { if ch.data(&b[..]).await.is_err() { break; } }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
+                                let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80) as u32;
+                                let rws = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24) as u32;
+                                let _ = ch.window_change(c, rws, 0, 0).await;
+                            } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
+                                if ch.data(d.as_bytes()).await.is_err() { break; }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                },
+            }
+        }
+        let _ = ch.close().await;
+        let _ = sock.send(Message::Binary(b"\r\n[SSH session closed]\r\n".to_vec().into())).await;
+    })
+}
+
+// ================================================================== DPAPI
+
+#[cfg(windows)]
+mod dpapi {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB},
+    };
+
+    fn call(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+        unsafe {
+            let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+            let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+            let ok = if protect {
+                CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+            } else {
+                CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+            };
+            if ok == 0 {
+                return None;
+            }
+            let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData as _);
+            Some(v)
+        }
+    }
+    pub fn protect(data: &[u8]) -> Vec<u8> {
+        call(data, true).unwrap_or_default()
+    }
+    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        call(data, false)
+    }
+}
+
+#[cfg(not(windows))]
+mod dpapi {
+    // Non-Windows builds keep the secret as-is (the data folder is private to the user).
+    pub fn protect(data: &[u8]) -> Vec<u8> {
+        data.to_vec()
+    }
+    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        Some(data.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn overview_parse() {
+        let out = "@@@host\nweb1\n@@@os\nUbuntu 24.04 LTS\n@@@uptime\n3600.5 100\n@@@load\n0.10 0.20 0.30 1/100 42\n@@@ncpu\n4\n@@@stat1\ncpu  100 0 100 800 0 0 0 0\n@@@stat2\ncpu  150 0 150 900 0 0 0 0\n@@@mem\nMemTotal: 1000 kB\nMemAvailable: 400 kB\n@@@df\nFilesystem Type 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 ext4 100 50 50 50% /\n@@@svc\nnginx.service loaded active running A high performance web server\n@@@end\n";
+        let v = super::parse_overview(out);
+        assert_eq!(v["hostname"], "web1");
+        assert_eq!(v["ncpu"], 4);
+        assert_eq!(v["cpu"].as_f64().unwrap().round(), 50.0);
+        assert_eq!(v["mem"]["used"], 600 * 1024);
+        assert_eq!(v["disks"][0]["mount"], "/");
+        assert_eq!(v["services"][0]["name"], "nginx");
+    }
+
+    #[test]
+    fn dpapi_roundtrip() {
+        let e = super::dpapi::protect(b"secret");
+        assert_eq!(super::dpapi::unprotect(&e).unwrap(), b"secret");
+    }
+}

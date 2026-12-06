@@ -1,74 +1,96 @@
 # DevSuite
 
-Một ứng dụng desktop viết bằng **Rust** (Tauri v2 + Axum) gộp sáu công cụ lập trình vào một cửa sổ:
+**English** · [Tiếng Việt](README.vi.md)
 
-| Thanh bên | Giống | Nguồn |
+DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that puts ten developer tools in one window:
+
+| Sidebar | Works like | What it is |
 |---|---|---|
-| **Database** (Ctrl+1) | Navicat | `D:\HieuNM\navicat_fake` (Strata DB Studio) — liên kết dạng thư viện Rust, chạy ngay trong tiến trình |
-| **API** (Ctrl+2) | Postman | `D:\HieuNM\fakepostman` (Relay) — build `relay-server` từ mã nguồn gốc, chạy như tiến trình con |
-| **Code** (Ctrl+3) | Visual Studio Code | Mới: Monaco Editor, Explorer, Search, Source Control, terminal thật (ConPTY + xterm.js) |
-| **Git** (Ctrl+4) | Fork | Mới: đồ thị commit, stage từng file/hunk, branch, remote, tag, stash, merge/rebase/cherry-pick/reset |
-| **Notepad** (Ctrl+5) | Notepad Windows 11 | Mới: nhiều tab, tìm/thay, đi tới dòng, encoding, CRLF/LF, tự khôi phục phiên |
-| **Terminal** (Ctrl+6) | Windows Terminal / cmd | Mới: nhiều tab cmd, PowerShell, PowerShell 7, Git Bash, WSL trên PTY thật; chuột phải để copy/dán |
+| **Database** (Ctrl+1) | Navicat | Strata DB Studio (`navicat_fake`), linked in as a Rust library: MySQL, PostgreSQL, SQLite, SQL Server, MongoDB, Redis, **Elasticsearch / OpenSearch** and more |
+| **API** (Ctrl+2) | Postman | Relay (`fakepostman`), run as a child process. Opens signed in — no login screen |
+| **Code** (Ctrl+3) | Visual Studio Code | Monaco editor, Explorer, search & replace in files, Source Control, Markdown/image preview, git gutter, real terminal |
+| **Git** (Ctrl+4) | Fork | **Code review** of branches and working trees, commit graph, file/hunk staging, blame, file history, branches, remotes, tags, stashes |
+| **Notepad** (Ctrl+5) | Windows 11 Notepad | Tabs, find/replace, go to line, encodings, CRLF/LF, session restore |
+| **Terminal** (Ctrl+6) | Windows Terminal | cmd, PowerShell, PowerShell 7, Git Bash and WSL tabs on a real ConPTY |
+| **Calendar** (Ctrl+7) | Google Calendar | The real Google Calendar in its own window, plus Google's embed view in the tab |
+| **Mermaid** (Ctrl+8) | Mermaid Live Editor | Diagram editor with live preview, templates for 11 diagram types, open/save `.mmd`, export SVG/PNG. Mermaid also renders in Markdown previews in Code |
+| **Linux** (Ctrl+9) | Linux admin panel | Manage servers over SSH: overview (CPU, memory, disks, network, ports, Docker), processes, systemd services, logs (journalctl / files), run commands with sudo, SSH terminal tabs |
+| **OneDrive** (Ctrl+0) | OneDrive in File Explorer | Browse your OneDrive folders with their Files On-Demand state, keep files on this device or free up space, open files in Code/Notepad/Mermaid, OneDrive on the web in its own window |
 
-Các ứng dụng gọi được nhau: mở file từ Git/Notepad sang Code, mở repository từ Code sang Git, nút Terminal trong Git mở cmd tại repository, v.v.
+The tools call each other: open a file from Git in Code, open the repository of a Code folder in Git, open a terminal at a repository, and so on.
 
-Relay dùng thư mục dữ liệu riêng `%APPDATA%\DevSuite\relay\data`; đặt biến môi trường `DEVSUITE_RELAY_DATA=D:\HieuNM\fakepostman\data` để dùng lại tài khoản và collection sẵn có.
+- **User guide:** [docs/user-guide.en.md](docs/user-guide.en.md) · [Hướng dẫn sử dụng](docs/user-guide.vi.md)
 
-## Kiến trúc
+## Install
+
+Download `DevSuite-<version>-setup.exe` and run it. It installs for the current user (no administrator rights) into `%LOCALAPPDATA%\Programs\DevSuite`, adds Start menu (and optionally Desktop) shortcuts and an entry in *Settings → Apps* to uninstall it. The installer is in English or Vietnamese.
+
+Requirements: Windows 10/11 x64, Microsoft Edge WebView2 Runtime (built into Windows 11; the installer offers the download if it is missing), and **Git for Windows** on `PATH` for the Git tool.
+
+A portable zip (`dist\DevSuite.zip`) is also produced by the build: unzip anywhere and run `devsuite.exe`.
+
+## Architecture
 
 ```
 devsuite.exe (Tauri, WebView2)
- └─ DevSuite server (Axum, 127.0.0.1:<ngẫu nhiên>, token ngẫu nhiên)
-     ├─ /            giao diện web/public (nhúng vào binary bằng rust-embed)
-     ├─ /api/fs/*    đọc/ghi/tìm file (Code, Notepad)
-     ├─ /api/git/*   chạy git (Git, Source Control)
-     ├─ /api/term    WebSocket ↔ PTY (terminal)
-     ├─ Strata server (navicat_fake) trên cổng riêng, cùng tiến trình
-     └─ relay-server.exe (fakepostman) — tiến trình con, tự tắt khi DevSuite tắt (Job Object)
+ └─ DevSuite server (Axum on 127.0.0.1:<random port>, random token on every /api call)
+     ├─ /                   web UI (web/public, embedded in the binary with rust-embed)
+     ├─ /api/fs/*           read/write/search/replace files (Code, Notepad)
+     ├─ /api/git/snapshot   status + refs + log + commit-graph layout in one call (Rust)
+     ├─ /api/git/review     code review: range stats, changed files, automatic checks (Rust)
+     ├─ /api/git/diff|commit|blame|history|gutter   parsed in Rust
+     ├─ /api/md/render      Markdown → safe HTML (pulldown-cmark)
+     ├─ /api/term           WebSocket ↔ ConPTY terminal
+     ├─ /api/linux/*        SSH (russh): hosts, overview, exec, WebSocket ↔ remote PTY
+     ├─ /api/onedrive/*     OneDrive folders, Files On-Demand state, pin / free up space
+     ├─ Strata server (navicat_fake) on its own port, same process
+     └─ relay-server.exe (fakepostman) as a child process, killed with DevSuite (Job Object)
 ```
 
-| Crate | Vai trò |
+All heavy work — parsing git output, laying out the commit graph, splitting diffs into hunks, blame, review checks, searching files, Markdown — runs in Rust. Independent git commands of one request run in parallel threads. The browser side only draws.
+
+| Crate | Role |
 |---|---|
-| `crates/suite` (`devsuite-server`) | Thư viện server + binary `devsuite-web` (chạy trong trình duyệt) |
-| `crates/desktop` (`devsuite`) | Ứng dụng desktop Tauri, hộp thoại mở/lưu file native |
-| `crates/relay` (`relay-server`) | Build server Relay trực tiếp từ `..\fakepostman\server-rs\src` |
+| `crates/suite` (`devsuite-server`) | Server library + `devsuite-web` binary (runs the suite in your browser) |
+| `crates/desktop` (`devsuite`) | Tauri desktop app: native open/save dialogs, extra windows (Google Calendar, OneDrive web) |
+| `crates/relay` (`relay-server`) | Builds Relay's server straight from `..\fakepostman\server-rs\src` |
 
-Giao diện Relay (`fakepostman\public`) và dữ liệu mẫu (`fakepostman\seed`) được nhúng vào binary lúc build và giải nén vào `%APPDATA%\DevSuite\relay` khi chạy. Dữ liệu Relay (tài khoản, collection) nằm ở `%APPDATA%\DevSuite\relay\data`. Kết nối database dùng chung file cấu hình với Strata DB Studio.
+Relay's UI (`fakepostman\public`) and sample data (`fakepostman\seed`) are embedded at build time and extracted to `%APPDATA%\DevSuite\relay`. On first start DevSuite creates its own Relay account (`devsuite`, random password in `%APPDATA%\DevSuite\relay\devsuite-account.json`) and signs the API tab in automatically. Database connections are shared with the standalone Strata app.
 
-## Build
+## Build from source
 
-Cần: Rust (toolchain GNU — xem `rust-toolchain.toml`), WinLibs MinGW-w64 ở `D:\rust\mingw64\bin` (hoặc đặt `MINGW_BIN`), Git, WebView2 Runtime.
-Hai thư mục `..\navicat_fake` và `..\fakepostman` phải nằm cạnh thư mục này:
+Needs Rust (GNU toolchain, see `rust-toolchain.toml`), WinLibs MinGW-w64 at `D:\rust\mingw64\bin` (or set `MINGW_BIN`) and Git. `navicat_fake` and `fakepostman` must sit next to this folder:
 
 ```powershell
 git clone https://github.com/HieuNM2809/navicat_fake.git ..\navicat_fake
 git clone https://github.com/HieuNM2809/relay-api-client.git ..\fakepostman
 ```
 
-Giao diện Strata (`navicat_fake\web\dist`) phải được build sẵn (`npm run build` trong `navicat_fake\web`).
+Strata's UI (`navicat_fake\web\dist`) must be built first (`npm run build` in `navicat_fake\web`).
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1                 # bản release
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Debug          # bản debug
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Package        # + dist\DevSuite.zip
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\devsuite   # cache build sang ổ khác
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1                       # release build
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Debug                # debug build
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Package              # + dist\DevSuite.zip
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Installer            # + dist\DevSuite-<version>-setup.exe
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\devsuite   # build cache on another drive
 ```
 
-`scripts\vendor.ps1` tải Monaco Editor và xterm.js vào `web\public\vendor` (tự chạy khi thiếu).
+`-Installer` uses NSIS 3 (`makensis`): set `NSIS_HOME`, put `makensis` on `PATH`, or let the script look in `%LOCALAPPDATA%\DevSuite-build\tools\nsis-3.11`. The installer script is `installer\devsuite.nsi`.
 
-## Chạy
+`scripts\vendor.ps1` downloads Monaco Editor, xterm.js and Mermaid into `web\public\vendor` (runs automatically when missing). Rust unit tests: `cargo test -p devsuite-server`.
 
-- Desktop: `devsuite.exe` (cần `relay-server.exe` nằm cùng thư mục).
-- Trình duyệt: `devsuite-web.exe [--port 5180] [--no-open]` rồi mở đường dẫn in ra (có token).
+## Run
 
-## Phím tắt chính
+- Desktop: `devsuite.exe` (`relay-server.exe` and `WebView2Loader.dll` must be in the same folder).
+- Browser: `devsuite-web.exe [--port 5180] [--no-open] [--no-token]`, then open the printed address (it contains the access token).
 
-| Phím | Tác dụng |
-|---|---|
-| Ctrl+1 … Ctrl+6 | Chuyển Database / API / Code / Git / Notepad / Terminal |
-| Terminal: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab, Ctrl+= / Ctrl+- | Tab mới, đóng tab, chuyển tab, cỡ chữ |
-| Code: Ctrl+P / Ctrl+Shift+P | Mở nhanh file / Command palette |
-| Code: Ctrl+Shift+F, Ctrl+Shift+G, Ctrl+B, Ctrl+\` | Tìm trong thư mục, Source Control, ẩn/hiện sidebar, terminal |
-| Git: F5 | Làm mới |
-| Notepad: Ctrl+N/O/S/W, Ctrl+F/H/G, F3, F5 | Tab mới, mở, lưu, đóng, tìm, thay, đi tới dòng, tìm tiếp, chèn ngày giờ |
+## Security notes
+
+- The server listens only on 127.0.0.1 and every API call needs the random token.
+- SSH passwords are encrypted with Windows DPAPI (only your Windows account can decrypt them). Host keys are pinned on first connect (`%APPDATA%\DevSuite\linux\known_hosts.json`); a changed key is refused.
+- Markdown is rendered without raw HTML; Mermaid runs with `securityLevel: "strict"`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

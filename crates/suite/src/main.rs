@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(5180);
     let token = if flag("--no-token") { None } else { Some(random_token()) };
 
-    let state = start(Options { data_dir: None, token: token.clone(), dialog: None }).await?;
+    let state = start(Options { data_dir: None, token: token.clone(), dialog: None, window: None }).await?;
     let services = state.services.clone();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = match &token {

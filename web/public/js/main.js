@@ -8,9 +8,13 @@ const views = {
   git: () => import("./views/git.js").then((m) => m.mount),
   notepad: () => import("./views/notepad.js").then((m) => m.mount),
   terminal: () => import("./views/terminal.js").then((m) => m.mount),
+  calendar: () => import("./views/calendar.js").then((m) => m.mount),
+  mermaid: () => import("./views/mermaid.js").then((m) => m.mount),
+  linux: () => import("./views/linux.js").then((m) => m.mount),
+  onedrive: () => import("./views/onedrive.js").then((m) => m.mount),
 };
 const mounted = {};
-const order = ["db", "api", "code", "git", "notepad", "terminal"];
+const order = ["db", "api", "code", "git", "notepad", "terminal", "calendar", "mermaid", "linux", "onedrive"];
 let current = null;
 
 export async function show(name) {
@@ -43,7 +47,10 @@ bus.on("open-in-code", async (path, line) => (await show("code")).openFile?.(pat
 bus.on("open-folder-in-code", async (dir) => (await show("code")).openFolder?.(dir));
 bus.on("open-in-notepad", async (path) => (await show("notepad")).openPath?.(path));
 bus.on("open-in-git", async (dir) => (await show("git")).openRepo?.(dir));
+bus.on("git-file-history", async (path, mode) => (await show("git")).fileHistory?.(path, mode));
 bus.on("terminal-at", async (dir, profile) => (await show("terminal")).newTab?.(dir, profile));
+bus.on("open-in-mermaid", async (path) => (await show("mermaid")).openPath?.(path));
+bus.on("ssh-terminal", async (id, name) => (await show("terminal")).openSsh?.(id, name));
 
 document.querySelectorAll(".act[data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
 
@@ -56,11 +63,11 @@ function applyTheme(t) {
 applyTheme(store.get("theme", "dark"));
 document.getElementById("theme-toggle").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 
-// Ctrl+1..6 switch apps
+// Ctrl+1..9, Ctrl+0 switch apps
 document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && /^[1-6]$/.test(e.key)) {
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && /^[0-9]$/.test(e.key) && order[(+e.key + 9) % 10]) {
     e.preventDefault();
-    show(order[+e.key - 1]);
+    show(order[(+e.key + 9) % 10]);
   }
 });
 
