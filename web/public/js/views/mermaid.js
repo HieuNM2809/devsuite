@@ -146,12 +146,25 @@ export async function mount(el) {
   el.append(h("div", { class: "mm-root" }, bar, body));
   editorHost.style.width = st.split + "%";
   const split = body.querySelector(".mm-split");
-  split.onmousedown = (e) => {
+  split.onpointerdown = (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     const r = body.getBoundingClientRect();
+    try { split.setPointerCapture(e.pointerId); } catch {}
+    document.body.classList.add("resizing-h");
     const move = (ev) => { st.split = Math.min(80, Math.max(15, ((ev.clientX - r.left) / r.width) * 100)); editorHost.style.width = st.split + "%"; editor.layout(); };
-    const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); store.set("mermaid", st); };
-    document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+    let done = false;
+    const up = () => {
+      if (done) return;
+      done = true;
+      for (const t of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"]) split.removeEventListener(t, t === "pointermove" ? move : up);
+      window.removeEventListener("blur", up);
+      document.body.classList.remove("resizing-h");
+      store.set("mermaid", st);
+    };
+    split.addEventListener("pointermove", move);
+    for (const t of ["pointerup", "pointercancel", "lostpointercapture"]) split.addEventListener(t, up);
+    window.addEventListener("blur", up);
   };
 
   const editor = monaco.editor.create(editorHost, {

@@ -177,10 +177,14 @@ export function dropdown(anchor, items) {
 /** Makes `handle` resize `target` (width when horizontal, height otherwise). */
 export function splitter(handle, target, { vertical = false, min = 120, max = 1200, key, invert = false } = {}) {
   if (key) { const v = store.get("split." + key); if (v) target.style[vertical ? "height" : "width"] = v + "px"; }
-  handle.addEventListener("mousedown", (e) => {
+  // Pointer capture keeps the drag ours even when the button is released outside the window;
+  // lostpointercapture / blur always end it, so the resize cursor can never stay stuck.
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     const start = vertical ? e.clientY : e.clientX;
     const size = vertical ? target.offsetHeight : target.offsetWidth;
+    try { handle.setPointerCapture(e.pointerId); } catch {}
     document.body.classList.add(vertical ? "resizing-v" : "resizing-h");
     const move = (ev) => {
       let d = (vertical ? ev.clientY : ev.clientX) - start;
@@ -189,14 +193,24 @@ export function splitter(handle, target, { vertical = false, min = 120, max = 12
       target.style[vertical ? "height" : "width"] = v + "px";
       window.dispatchEvent(new Event("suite-resize"));
     };
-    const up = () => {
-      document.removeEventListener("mousemove", move);
-      document.removeEventListener("mouseup", up);
+    let done = false;
+    const end = () => {
+      if (done) return;
+      done = true;
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", end);
+      handle.removeEventListener("pointercancel", end);
+      handle.removeEventListener("lostpointercapture", end);
+      window.removeEventListener("blur", end);
+      try { handle.releasePointerCapture(e.pointerId); } catch {}
       document.body.classList.remove("resizing-v", "resizing-h");
       if (key) store.set("split." + key, vertical ? target.offsetHeight : target.offsetWidth);
     };
-    document.addEventListener("mousemove", move);
-    document.addEventListener("mouseup", up);
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("lostpointercapture", end);
+    window.addEventListener("blur", end);
   });
 }
 
