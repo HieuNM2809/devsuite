@@ -68,7 +68,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);
-    let r = CornerRadius::same(6);
+    let r = CornerRadius::same(7);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.bg;
     w.noninteractive.weak_bg_fill = p.bg;
@@ -82,7 +82,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     w.inactive.corner_radius = r;
     w.hovered.bg_fill = p.bg3;
     w.hovered.weak_bg_fill = p.bg3;
-    w.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    w.hovered.bg_stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.7));
     w.hovered.fg_stroke = Stroke::new(1.0, p.fg);
     w.hovered.corner_radius = r;
     w.active.bg_fill = p.sel;
@@ -97,6 +97,15 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.set_theme(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.all_styles_mut(|s| {
+        s.animation_time = 0.14;
+        s.visuals.widgets.hovered.expansion = 1.0;
+        s.visuals.widgets.active.expansion = 0.5;
+        s.visuals.popup_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 36 }) };
+        s.visuals.window_shadow = egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 40 }) };
+        s.visuals.selection.bg_fill = p.sel;
+        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        s.spacing.scroll.bar_width = 8.0;
+        s.interaction.tooltip_delay = 0.35;
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         s.spacing.interact_size.y = 28.0;

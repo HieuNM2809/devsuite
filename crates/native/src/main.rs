@@ -242,6 +242,8 @@ impl ArkeDock {
 
 struct App {
     /// Test switch DEVSUITE_NATIVE_SHOT=<file.bmp>: render off-screen, save a screenshot, quit.
+    /// Set when the tool changes: the new tool fades in.
+    fade: bool,
     shot: Option<(PathBuf, std::time::Instant, bool, Arc<std::sync::atomic::AtomicBool>)>,
     settings: Settings,
     palette: theme::Palette,
@@ -266,7 +268,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, arke: ArkeDock::new() }
+        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -278,6 +280,7 @@ impl App {
 
     fn select(&mut self, t: Tool) {
         if self.settings.tool != t {
+            self.fade = true;
             if self.settings.tool == Tool::Arke {
                 self.arke.hide();
             }
@@ -297,22 +300,44 @@ impl App {
                 ui.painter().rect_filled(logo, 9.0, p.accent);
                 ui.painter().text(logo.center(), egui::Align2::CENTER_CENTER, "</>", egui::FontId::proportional(14.0), Color32::WHITE);
                 ui.add_space(10.0);
+                let ctx = ui.ctx().clone();
+                // The active pill slides to the selected tool; it is painted under the buttons.
+                let pill_layer = ui.painter().clone();
+                let pill_slot = pill_layer.add(egui::Shape::Noop);
+                let mut active_y = None;
                 for (i, t) in Tool::ALL.iter().copied().enumerate() {
                     let on = self.settings.tool == t;
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(56.0, 50.0), egui::Sense::click());
-                    let bg = if on { p.sel } else if resp.hovered() { p.bg3 } else { Color32::TRANSPARENT };
-                    ui.painter().rect_filled(rect, 8.0, bg);
                     if on {
-                        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() - 6.0, rect.top() + 10.0), egui::vec2(3.0, 30.0)), 2.0, p.accent);
+                        active_y = Some(rect.top());
                     }
-                    let fg = if on { p.accent } else { p.fg2 };
-                    ui.painter().text(rect.center() - egui::vec2(0.0, 7.0), egui::Align2::CENTER_CENTER, t.icon(), egui::FontId::proportional(17.0), fg);
+                    let hover = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !on, 0.15);
+                    if hover > 0.0 {
+                        ui.painter().rect_filled(rect.shrink(2.0 * (1.0 - hover)), 9.0, p.bg3.gamma_multiply(hover));
+                    }
+                    let press = ctx.animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+                    let lift = 2.0 * hover - 1.0 * press;
+                    let fg = if on { p.accent } else { lerp_color(p.fg2, p.fg, hover) };
+                    ui.painter().text(rect.center() - egui::vec2(0.0, 7.0 + lift), egui::Align2::CENTER_CENTER, t.icon(), egui::FontId::proportional(17.0 + 2.0 * hover), fg);
                     ui.painter().text(rect.center() + egui::vec2(0.0, 13.0), egui::Align2::CENTER_CENTER, t.label(), egui::FontId::proportional(10.5), fg);
                     let key = if i == 9 { 0 } else { i + 1 };
                     let resp = resp.on_hover_text(format!("{} (Ctrl+{key}){}", t.label(), if t.native() { "" } else { " — not ported yet" }));
                     if resp.clicked() {
                         self.select(t);
                     }
+                }
+                if let Some(y) = active_y {
+                    let y = ctx.animate_value_with_time(egui::Id::NULL.with("nav-pill"), y, 0.22);
+                    let left = ui.max_rect().center().x - 28.0;
+                    let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(56.0, 50.0));
+                    let bar = egui::Rect::from_min_size(egui::pos2(left - 6.0, y + 10.0), egui::vec2(3.0, 30.0));
+                    pill_layer.set(
+                        pill_slot,
+                        egui::Shape::Vec(vec![
+                            egui::Shape::rect_filled(pill, 9.0, p.sel),
+                            egui::Shape::rect_filled(bar, 2.0, p.accent),
+                        ]),
+                    );
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     let btn = ui.add(egui::Button::new(RichText::new(if p.dark { "☾" } else { "☀" }).size(17.0)).frame(false)).on_hover_text("Appearance");
@@ -420,6 +445,16 @@ impl eframe::App for App {
             }
             t => self.placeholder(ui, t),
         });
+        if std::mem::take(&mut self.fade) {
+            ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
+        }
+        let fade = ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.0, 0.18);
+        if fade > 0.001 {
+            let r = ui.ctx().content_rect();
+            let r = egui::Rect::from_min_max(egui::pos2(r.min.x + 68.0, r.min.y), r.max);
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("fade")))
+                .rect_filled(r, 0.0, p.bg.gamma_multiply(fade));
+        }
         for a in actions {
             match a {
                 Action::OpenInArke(path) => {
@@ -467,4 +502,9 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("DevSuite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
