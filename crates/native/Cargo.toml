@@ -24,3 +24,7 @@ wry = "0.58"
 strata-server = { path = "../../../navicat_fake/crates/server" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "http2"] }
 base64 = "0.22"
+mermaid-rs-renderer = { version = "0.3", default-features = false, features = ["png"] }
+rfd = { version = "0.15", default-features = false }
+usvg = "0.47"
+resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }

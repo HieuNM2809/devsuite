@@ -8,6 +8,7 @@
 
 mod api;
 mod backend;
+mod mermaid;
 mod calendar;
 mod database;
 mod git;
@@ -66,7 +67,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid)
     }
 }
 
@@ -250,6 +251,7 @@ struct App {
     calendar: Option<calendar::Calendar>,
     database: Option<database::Database>,
     api: Option<api::Api>,
+    mermaid: Option<mermaid::Mermaid>,
     arke: ArkeDock,
 }
 
@@ -264,7 +266,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, arke: ArkeDock::new() }
+        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -396,6 +398,7 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Mermaid => self.mermaid.get_or_insert_with(mermaid::Mermaid::new).ui(ui, &p),
             Tool::Api => {
                 let ctx = ui.ctx().clone();
                 self.api.get_or_insert_with(|| api::Api::new(&ctx)).ui(ui, &p);
@@ -431,6 +434,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Give Arke's window back before this window goes away.
         devsuite_server::arke_dock::shutdown();
+        if let Some(m) = &self.mermaid {
+            m.on_exit();
+        }
     }
 }
 
