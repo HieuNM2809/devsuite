@@ -9,6 +9,7 @@
 mod api;
 mod backend;
 mod mermaid;
+mod terminal;
 mod calendar;
 mod database;
 mod git;
@@ -67,13 +68,14 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid | Tool::Terminal)
     }
 }
 
 /// Things a tool asks the shell to do.
 pub enum Action {
     OpenInArke(PathBuf),
+    OpenTerminal(PathBuf),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,6 +256,7 @@ struct App {
     database: Option<database::Database>,
     api: Option<api::Api>,
     mermaid: Option<mermaid::Mermaid>,
+    terminal: Option<terminal::Terminal>,
     arke: ArkeDock,
 }
 
@@ -268,7 +271,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, arke: ArkeDock::new() }
+        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, terminal: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -423,6 +426,7 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Terminal => self.terminal.get_or_insert_with(terminal::Terminal::new).ui(ui, &p),
             Tool::Mermaid => self.mermaid.get_or_insert_with(mermaid::Mermaid::new).ui(ui, &p),
             Tool::Api => {
                 let ctx = ui.ctx().clone();
@@ -457,6 +461,10 @@ impl eframe::App for App {
         }
         for a in actions {
             match a {
+                Action::OpenTerminal(dir) => {
+                    self.terminal.get_or_insert_with(terminal::Terminal::new).open_in(&ctx, &dir);
+                    self.select(Tool::Terminal);
+                }
                 Action::OpenInArke(path) => {
                     let dir = if path.is_dir() { path } else { path.parent().map(|d| d.to_path_buf()).unwrap_or(path) };
                     self.arke.pending = Some(dir);

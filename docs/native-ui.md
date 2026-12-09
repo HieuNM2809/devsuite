@@ -23,10 +23,10 @@ that window costs about 315 MB while the tab is open.
 | `main.rs` | Window, sidebar (Ctrl+1..0), animated tool switch, appearance presets, test switches |
 | `theme.rs` | The 8 presets shared with the WebView app, widget style, fonts (Segoe UI, Consolas) |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
-| `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs` | One file per tool |
+| `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs` | One file per tool |
 
 Each tool is created the first time its tab opens. Its settings are saved next to the
-WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json` and `native-mermaid.json`.
+WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json` and `native-terminal.json`.
 
 ## Look and motion
 
@@ -52,7 +52,7 @@ WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json` and `nat
 | API | done (core) | Reads the Relay workspace (collections, environments, globals) with DevSuite's built-in session, sends requests from Rust (reqwest), saves back to Relay on Ctrl+S. Supports {{variables}} including $guid/$timestamp/$isoTimestamp/$randomInt, :path variables, params synced with the URL, headers, raw/JSON/urlencoded/form-data text/GraphQL bodies, auth inherit/bearer/basic/API key, highlighted JSON response |
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, templates, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
 | Code | not started | |
-| Terminal | not started | |
+| Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+-), clear, restart after exit, "Open terminal here" from OneDrive |
 
 Until a tool is ported, its tab offers to open the WebView app.
 
@@ -67,8 +67,12 @@ Until these exist natively, use the WebView app for them.
   search and replace across a folder, go to line, format, CRLF/LF, language switch, Markdown
   preview (with Mermaid blocks), Source Control panel, built-in terminal panel, AI agent
   launchers, open in Git or Arke.
-- **Terminal** (xterm in the WebView app). Missing: shell tabs (PowerShell, cmd, Git Bash, WSL),
-  SSH sessions, open terminal here.
+
+
+### Terminal
+
+- SSH tabs to the Linux tool's servers, the AI agent launcher bar.
+- Mouse reporting for full-screen apps (vim, htop mouse clicks), search in the output, clickable links.
 
 ### Git
 
@@ -91,7 +95,7 @@ Until these exist natively, use the WebView app for them.
 
 ### OneDrive
 
-- Open terminal here, open in Code. Both wait for the Code and Terminal tools. Open in Git.
+- Open in Code (waits for the Code tool), open in Git.
 
 ### Arke
 
@@ -130,6 +134,7 @@ These environment switches let the app be checked without taking over the screen
 | `DEVSUITE_NATIVE_STRATA_DIR=<folder>` | Uses a separate Database connection store |
 | `DEVSUITE_NATIVE_DB_OPEN=<db>/<table>[;<sql>]` | Opens that table (and runs the query) on the first connection |
 | `DEVSUITE_NATIVE_API_SEND=<url>` | Opens a new GET request for that URL in the API tab and sends it |
+| `DEVSUITE_NATIVE_TERM_RUN=<command>` | Types that command into the first terminal tab |
 | `DEVSUITE_NATIVE_MERMAID=<template>` | Starts the Mermaid tab on that template (Flowchart, Sequence, ER, Gantt, …) |
 
 ## Build
