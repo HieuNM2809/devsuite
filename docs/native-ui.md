@@ -16,7 +16,7 @@ Renderer: OpenGL (glow). Release build, measured: window in about 0.8 s, about 1
 | Arke | done | Docked into the native window through `arke_dock` |
 | Linux | done | Servers, add/edit (password encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status), network, Docker, ports, run command, SSH in Windows Terminal |
 | Git | done | Repo tabs, branches/remotes/tags/stashes, commit graph, commit details with colored diff, stage/unstage/discard, commit, stash, fetch/pull/push, checkout/merge/cherry-pick/revert |
-| Calendar | next | Google pages open in the browser |
+| Calendar | done | Google Calendar, Tasks and Keep in one WebView2 child window, created only when this tab opens and freed 3 minutes after you leave it (~315 MB while open). Own profile: sign in to Google once |
 | Database, API | later | Large UIs (Strata, Relay); port screen by screen |
 | Code, Terminal, Mermaid | last | Need a native editor and terminal emulator to replace Monaco, xterm and Mermaid |
 

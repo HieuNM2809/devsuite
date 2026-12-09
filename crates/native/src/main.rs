@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod calendar;
 mod git;
 mod linux;
 mod onedrive;
@@ -63,7 +64,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar)
     }
 }
 
@@ -244,6 +245,7 @@ struct App {
     onedrive: Option<onedrive::OneDrive>,
     linux: Option<linux::Linux>,
     git: Option<git::Git>,
+    calendar: Option<calendar::Calendar>,
     arke: ArkeDock,
 }
 
@@ -258,7 +260,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { shot, settings, palette, onedrive: None, linux: None, git: None, arke: ArkeDock::new() }
+        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -272,6 +274,9 @@ impl App {
         if self.settings.tool != t {
             if self.settings.tool == Tool::Arke {
                 self.arke.hide();
+            }
+            if let Some(c) = self.calendar.as_mut() {
+                c.hide();
             }
             self.settings.tool = t;
             self.save_settings();
@@ -356,9 +361,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.take_shot(&ctx);
+        if let Some(c) = self.calendar.as_mut() {
+            c.tick(&ctx);
+        }
         // Ctrl+1..9, Ctrl+0
         let pick = ctx.input(|i| {
             if !i.modifiers.ctrl {
@@ -384,6 +392,9 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Calendar => {
+                self.calendar.get_or_insert_with(calendar::Calendar::new).ui(ui, &p, frame);
+            }
             Tool::Git => {
                 let ctx = ui.ctx().clone();
                 self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p);
