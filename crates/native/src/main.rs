@@ -8,6 +8,8 @@
 
 mod api;
 mod backend;
+mod code;
+mod syntax;
 mod mermaid;
 mod terminal;
 mod calendar;
@@ -68,7 +70,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid | Tool::Terminal)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid | Tool::Terminal | Tool::Code)
     }
 }
 
@@ -76,6 +78,8 @@ impl Tool {
 pub enum Action {
     OpenInArke(PathBuf),
     OpenTerminal(PathBuf),
+    OpenInGit(PathBuf),
+    OpenInCode(PathBuf),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,6 +261,7 @@ struct App {
     api: Option<api::Api>,
     mermaid: Option<mermaid::Mermaid>,
     terminal: Option<terminal::Terminal>,
+    code: Option<code::Code>,
     arke: ArkeDock,
 }
 
@@ -271,7 +276,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, terminal: None, arke: ArkeDock::new() }
+        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, terminal: None, code: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -376,24 +381,7 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 
-    fn placeholder(&self, ui: &mut egui::Ui, t: Tool) {
-        let p = self.palette;
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() / 2.0 - 90.0);
-            ui.label(RichText::new(t.icon()).size(40.0).color(p.fg3));
-            ui.label(RichText::new(format!("{} is not ported to the native UI yet", t.label())).size(18.0).strong());
-            ui.label(RichText::new("It still runs in the WebView app. See docs/native-ui.md for the order the tools are ported in.").color(p.fg2));
-            ui.add_space(12.0);
-            let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("devsuite.exe"))).filter(|p| p.is_file());
-            if let Some(exe) = exe {
-                if ui.button("Open the WebView app").clicked() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
-            }
-        });
-    }
 }
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -426,6 +414,10 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Code => {
+                let ctx = ui.ctx().clone();
+                self.code.get_or_insert_with(|| code::Code::new(&ctx)).ui(ui, &p, &mut actions);
+            }
             Tool::Terminal => self.terminal.get_or_insert_with(terminal::Terminal::new).ui(ui, &p),
             Tool::Mermaid => self.mermaid.get_or_insert_with(mermaid::Mermaid::new).ui(ui, &p),
             Tool::Api => {
@@ -447,7 +439,6 @@ impl eframe::App for App {
                 let ctx = ui.ctx().clone();
                 self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p);
             }
-            t => self.placeholder(ui, t),
         });
         if std::mem::take(&mut self.fade) {
             ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
@@ -465,6 +456,14 @@ impl eframe::App for App {
                     self.terminal.get_or_insert_with(terminal::Terminal::new).open_in(&ctx, &dir);
                     self.select(Tool::Terminal);
                 }
+                Action::OpenInGit(path) => {
+                    self.git.get_or_insert_with(|| git::Git::new(&ctx)).open_folder(&ctx, &path.to_string_lossy());
+                    self.select(Tool::Git);
+                }
+                Action::OpenInCode(path) => {
+                    self.code.get_or_insert_with(|| code::Code::new(&ctx)).open_path(&ctx, &path);
+                    self.select(Tool::Code);
+                }
                 Action::OpenInArke(path) => {
                     let dir = if path.is_dir() { path } else { path.parent().map(|d| d.to_path_buf()).unwrap_or(path) };
                     self.arke.pending = Some(dir);
@@ -479,6 +478,9 @@ impl eframe::App for App {
         devsuite_server::arke_dock::shutdown();
         if let Some(m) = &self.mermaid {
             m.on_exit();
+        }
+        if let Some(c) = &self.code {
+            c.on_exit();
         }
     }
 }

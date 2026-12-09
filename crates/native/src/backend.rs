@@ -48,7 +48,7 @@ async fn strata_router() -> Result<axum::Router, String> {
         .cloned()
 }
 
-async fn call_async(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+pub async fn call_async(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     use tower::ServiceExt;
     let (r, path) = match path.strip_prefix("strata:") {
         Some(p) => (strata_router().await?, p),

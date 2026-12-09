@@ -214,6 +214,9 @@ pub struct Terminal {
     want_focus: bool,
     /// Test switch DEVSUITE_NATIVE_TERM_RUN=<command>: typed into the first tab once.
     demo: Option<String>,
+    /// Set when this terminal lives in Code's bottom panel: new tabs start here and the global
+    /// shortcuts (Ctrl+Shift+T, Ctrl+=/-) are left to the editor.
+    embedded: Option<PathBuf>,
 }
 
 impl Terminal {
@@ -231,6 +234,27 @@ impl Terminal {
             next_id: 1,
             want_focus: true,
             demo: std::env::var("DEVSUITE_NATIVE_TERM_RUN").ok(),
+            embedded: None,
+        }
+    }
+
+    /// A terminal for Code's bottom panel, starting in `dir`.
+    pub fn embedded(dir: PathBuf) -> Self {
+        let mut t = Self::new();
+        t.embedded = Some(dir);
+        t.next_id = 1 << 20;
+        t.demo = None;
+        t
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    pub fn close_active(&mut self) {
+        if !self.tabs.is_empty() {
+            self.tabs.remove(self.active.min(self.tabs.len() - 1));
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
         }
     }
 
@@ -270,7 +294,8 @@ impl Terminal {
         let ctx = ui.ctx().clone();
         if self.tabs.is_empty() && self.error.is_none() {
             let id = self.default_profile.clone();
-            self.new_tab(&ctx, &id, Self::home());
+            let dir = self.embedded.clone().unwrap_or_else(Self::home);
+            self.new_tab(&ctx, &id, dir);
         }
         self.toolbar(ui, p, &ctx);
         if let Some(e) = &self.error {
@@ -532,6 +557,7 @@ impl Terminal {
             let cs = i.modifiers.ctrl && i.modifiers.shift;
             (cs && i.key_pressed(egui::Key::T), i.modifiers.ctrl && (i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus)), i.modifiers.ctrl && i.key_pressed(egui::Key::Minus))
         });
+        let (shift_t, zoom_in, zoom_out) = if self.embedded.is_some() { (false, false, false) } else { (shift_t, zoom_in, zoom_out) };
         if shift_t {
             new = Some(self.default_profile.clone());
         }

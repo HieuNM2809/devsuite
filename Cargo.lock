@@ -1904,6 +1904,7 @@ dependencies = [
  "egui_extras",
  "mermaid-rs-renderer",
  "portable-pty",
+ "regex",
  "reqwest 0.12.28",
  "resvg",
  "rfd",

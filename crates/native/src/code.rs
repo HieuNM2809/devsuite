@@ -1,0 +1,3177 @@
+//! Code, native: a small VS Code drawn by egui. Explorer, search in folder, source control,
+//! tabs with a highlighted editor, find/replace, quick open (Ctrl+P), command palette
+//! (Ctrl+Shift+P) and a terminal panel (Ctrl+`). Files are read and written through the
+//! backend's /fs routes, so encodings (UTF-8 BOM, UTF-16, Windows-1252) round-trip.
+
+use crate::backend::{self, Pending};
+use crate::syntax::{self, Lang};
+use crate::terminal::Terminal;
+use crate::theme::Palette;
+use crate::Action;
+use eframe::egui::{self, text::CCursor, text::CCursorRange, Color32, Key, Modifiers, RichText};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+enum Pane {
+    #[default]
+    Explorer,
+    Search,
+    Scm,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+enum AutoSave {
+    Off,
+    #[default]
+    AfterDelay,
+    OnFocusChange,
+}
+
+impl AutoSave {
+    fn label(self) -> &'static str {
+        match self {
+            AutoSave::Off => "Auto Save: Off",
+            AutoSave::AfterDelay => "● Auto Save",
+            AutoSave::OnFocusChange => "● Auto Save (focus)",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            AutoSave::Off => AutoSave::AfterDelay,
+            AutoSave::AfterDelay => AutoSave::OnFocusChange,
+            AutoSave::OnFocusChange => AutoSave::Off,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Draft {
+    path: Option<PathBuf>,
+    name: String,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    root: Option<PathBuf>,
+    #[serde(default)]
+    expanded: Vec<PathBuf>,
+    #[serde(default)]
+    tabs: Vec<PathBuf>,
+    active: Option<PathBuf>,
+    #[serde(default)]
+    recent: Vec<PathBuf>,
+    font: Option<f32>,
+    #[serde(default)]
+    wrap: bool,
+    #[serde(default)]
+    auto_save: AutoSave,
+    #[serde(default)]
+    pane: Pane,
+    #[serde(default)]
+    side: Option<bool>,
+    #[serde(default)]
+    panel: bool,
+    #[serde(default)]
+    drafts: Vec<Draft>,
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-code.json")
+}
+
+enum Body {
+    Loading,
+    Text,
+    Diff(Vec<(u8, String)>),
+    Binary(String),
+}
+
+struct Doc {
+    id: u64,
+    path: Option<PathBuf>,
+    name: String,
+    text: String,
+    saved: String,
+    encoding: String,
+    crlf: bool,
+    mtime: u64,
+    dirty: bool,
+    preview: bool,
+    lang: Lang,
+    indent: String,
+    gutter: Vec<[u32; 3]>,
+    body: Body,
+    hl: syntax::Cache,
+    edited: Option<Instant>,
+    /// Select this char range and scroll to it on the next frame; `bool`: also focus the editor.
+    reveal: Option<(usize, usize, bool)>,
+    /// Line, column, selected chars (status bar).
+    pos: (usize, usize, usize),
+    last_cursor: Option<(usize, usize)>,
+    saving: bool,
+}
+
+impl Doc {
+    fn new(id: u64, path: Option<PathBuf>, name: String) -> Self {
+        let lang = path.as_deref().map(Lang::from_path).unwrap_or(Lang::Plain);
+        Doc {
+            id,
+            path,
+            name,
+            text: String::new(),
+            saved: String::new(),
+            encoding: "utf-8".into(),
+            crlf: cfg!(windows),
+            mtime: 0,
+            dirty: false,
+            preview: false,
+            lang,
+            indent: "    ".into(),
+            gutter: vec![],
+            body: Body::Loading,
+            hl: syntax::Cache::default(),
+            edited: None,
+            reveal: None,
+            pos: (1, 1, 0),
+            last_cursor: None,
+            saving: false,
+        }
+    }
+    fn is_text(&self) -> bool {
+        matches!(self.body, Body::Text)
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    path: PathBuf,
+    dir: bool,
+}
+
+struct Hit {
+    line: usize,
+    col: usize,
+    len: usize,
+    text: String,
+}
+
+struct FileHits {
+    path: PathBuf,
+    hits: Vec<Hit>,
+    open: bool,
+}
+
+struct ScmItem {
+    x: char,
+    y: char,
+    rel: String,
+    full: PathBuf,
+}
+
+enum Job {
+    Open { id: u64, sel: Option<(usize, usize, usize)>, draft: Option<String> },
+    Save { id: u64, text: String },
+    Gutter { id: u64 },
+    Reload { id: u64 },
+    Search,
+    Replace,
+    Top,
+    Status,
+    Diff { id: u64 },
+    Commit,
+    Branch,
+    Files,
+    Init,
+    PickFolder,
+    PickFile,
+    SaveAs { id: u64 },
+}
+
+enum Modal {
+    Create { dir: PathBuf, is_dir: bool, name: String },
+    Rename { path: PathBuf, name: String },
+    Delete { path: PathBuf, dir: bool },
+    CloseDirty { id: u64 },
+    ReplaceAll,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum QMode {
+    Files,
+    Commands,
+    Lang,
+}
+
+struct Quick {
+    mode: QMode,
+    q: String,
+    sel: usize,
+    focus: bool,
+}
+
+struct Find {
+    q: String,
+    rep: String,
+    case: bool,
+    word: bool,
+    regex: bool,
+    replace: bool,
+    cur: usize,
+    focus: bool,
+    key: u64,
+    matches: Vec<(usize, usize)>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Cmd {
+    OpenFolder,
+    OpenFile,
+    NewFile,
+    Save,
+    SaveAll,
+    CloseFolder,
+    CloseEditor,
+    CloseAll,
+    ToggleTerminal,
+    NewTerminal,
+    ToggleSide,
+    Explorer,
+    Search,
+    Scm,
+    Wrap,
+    FontUp,
+    FontDown,
+    GotoLine,
+    Find,
+    Replace,
+    Lang,
+    Eol,
+    Comment,
+    ReplaceInFolder,
+    OpenInGit,
+    Reveal,
+    AutoSave,
+}
+
+const COMMANDS: &[(&str, &str, Cmd)] = &[
+    ("File: Open Folder…", "", Cmd::OpenFolder),
+    ("File: Open File…", "Ctrl+O", Cmd::OpenFile),
+    ("File: New Untitled File", "Ctrl+N", Cmd::NewFile),
+    ("File: Save", "Ctrl+S", Cmd::Save),
+    ("File: Save All", "Ctrl+Alt+S", Cmd::SaveAll),
+    ("File: Close Folder", "", Cmd::CloseFolder),
+    ("File: Toggle Auto Save", "", Cmd::AutoSave),
+    ("View: Close Editor", "Ctrl+W", Cmd::CloseEditor),
+    ("View: Close All Editors", "", Cmd::CloseAll),
+    ("View: Toggle Terminal", "Ctrl+`", Cmd::ToggleTerminal),
+    ("Terminal: New Terminal", "", Cmd::NewTerminal),
+    ("View: Toggle Sidebar", "Ctrl+B", Cmd::ToggleSide),
+    ("View: Explorer", "Ctrl+Shift+E", Cmd::Explorer),
+    ("View: Search in Folder", "Ctrl+Shift+F", Cmd::Search),
+    ("View: Source Control", "Ctrl+Shift+G", Cmd::Scm),
+    ("View: Toggle Word Wrap", "Alt+Z", Cmd::Wrap),
+    ("View: Bigger Editor Font", "Ctrl+=", Cmd::FontUp),
+    ("View: Smaller Editor Font", "Ctrl+-", Cmd::FontDown),
+    ("Editor: Go to Line…", "Ctrl+G", Cmd::GotoLine),
+    ("Editor: Find", "Ctrl+F", Cmd::Find),
+    ("Editor: Replace", "Ctrl+H", Cmd::Replace),
+    ("Editor: Toggle Line Comment", "Ctrl+/", Cmd::Comment),
+    ("Editor: Change Language…", "", Cmd::Lang),
+    ("Editor: Toggle CRLF/LF", "", Cmd::Eol),
+    ("Search: Replace in Folder", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
+    ("Git: Open Repository in Git", "", Cmd::OpenInGit),
+    ("Explorer: Reveal Active File", "", Cmd::Reveal),
+];
+
+pub struct Code {
+    root: Option<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    dirs: HashMap<PathBuf, Vec<Entry>>,
+    sel: Option<PathBuf>,
+    docs: Vec<Doc>,
+    active: Option<u64>,
+    next_id: u64,
+    pane: Pane,
+    side: bool,
+    panel: bool,
+    term: Option<Terminal>,
+    font: f32,
+    wrap: bool,
+    auto_save: AutoSave,
+    recent: Vec<PathBuf>,
+    jobs: Vec<(Job, Pending)>,
+    // search
+    sq: String,
+    srep: String,
+    s_case: bool,
+    s_word: bool,
+    s_re: bool,
+    s_results: Vec<FileHits>,
+    s_info: String,
+    s_focus: bool,
+    // source control
+    scm_top: Option<PathBuf>,
+    scm_items: Vec<ScmItem>,
+    scm_msg: String,
+    scm_state: String,
+    branch: String,
+    // overlays
+    quick: Option<Quick>,
+    files: Option<Vec<String>>,
+    find: Option<Find>,
+    modal: Option<Modal>,
+    toast: Option<(String, bool, Instant)>,
+    restore_active: Option<PathBuf>,
+    persist_at: Option<Instant>,
+    last_poll: Instant,
+    window_focused: bool,
+    /// Test switch DEVSUITE_NATIVE_CODE_OPEN: opens a folder or file and never writes the session.
+    no_persist: bool,
+}
+
+fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn mtime_ms(p: &Path) -> Option<u64> {
+    std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+fn byte_of(t: &str, ci: usize) -> usize {
+    t.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(t.len())
+}
+
+fn char_of(t: &str, bi: usize) -> usize {
+    t[..bi.min(t.len())].chars().count()
+}
+
+fn line_start(t: &str, b: usize) -> usize {
+    t[..b].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn line_end(t: &str, b: usize) -> usize {
+    t[b..].find('\n').map(|i| b + i).unwrap_or(t.len())
+}
+
+/// Char index of `line` (1-based), `col` (1-based).
+fn char_at_line(t: &str, line: usize, col: usize) -> usize {
+    let mut b = 0;
+    for _ in 1..line.max(1) {
+        match t[b..].find('\n') {
+            Some(i) => b += i + 1,
+            None => break,
+        }
+    }
+    let le = line_end(t, b);
+    let line_chars = t[b..le].chars().count();
+    char_of(t, b) + (col.max(1) - 1).min(line_chars)
+}
+
+fn detect_indent(t: &str) -> String {
+    let (mut tabs, mut two, mut four) = (0, 0, 0);
+    for l in t.lines().take(3000) {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if l.starts_with('\t') {
+            tabs += 1;
+        } else {
+            let n = l.len() - l.trim_start_matches(' ').len();
+            if n == 2 {
+                two += 1;
+            } else if n == 4 {
+                four += 1;
+            }
+        }
+    }
+    if tabs > two + four {
+        "\t".into()
+    } else if two > 0 && two * 2 >= four {
+        "  ".into()
+    } else {
+        "    ".into()
+    }
+}
+
+/// Subsequence match, case-insensitive. Higher is better.
+fn fuzzy(q: &str, s: &str) -> Option<i32> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let s_low: Vec<char> = s.to_lowercase().chars().collect();
+    let sb: Vec<char> = s.chars().collect();
+    let mut score = 0;
+    let mut si = 0;
+    let mut last: Option<usize> = None;
+    for qc in q.to_lowercase().chars() {
+        if qc == ' ' {
+            continue;
+        }
+        let mut found = None;
+        while si < s_low.len() {
+            if s_low[si] == qc {
+                found = Some(si);
+                break;
+            }
+            si += 1;
+        }
+        let i = found?;
+        score += 1;
+        if last == Some(i.wrapping_sub(1)) {
+            score += 5;
+        }
+        if i == 0 || matches!(sb.get(i - 1), Some('/' | '\\' | '_' | '-' | '.' | ' ')) || (sb[i].is_uppercase() && sb.get(i - 1).is_some_and(|c| c.is_lowercase())) {
+            score += 4;
+        }
+        last = Some(i);
+        si = i + 1;
+    }
+    // Prefer matches in the file name and shorter paths.
+    let name_start = s.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    if last.is_some_and(|l| l >= s[..name_start].chars().count()) {
+        score += 6;
+    }
+    Some(score * 10 - (s.len() as i32 / 8))
+}
+
+fn ft_badge(name: &str) -> (&'static str, Color32) {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    let c = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+    match ext.as_str() {
+        "rs" => ("RS", c(0xdea584)),
+        "js" | "mjs" | "cjs" | "jsx" => ("JS", c(0xd8b41c)),
+        "ts" | "tsx" => ("TS", c(0x3178c6)),
+        "json" | "jsonc" => ("{}", c(0xcb9a1c)),
+        "md" => ("M↓", c(0x4a8fd8)),
+        "py" => ("PY", c(0x3c78aa)),
+        "go" => ("GO", c(0x00add8)),
+        "html" | "htm" | "vue" => ("<>", c(0xe44d26)),
+        "css" | "scss" | "less" => ("#", c(0x663399)),
+        "java" | "kt" => ("JV", c(0xb07219)),
+        "cs" => ("C#", c(0x68217a)),
+        "c" | "h" | "cpp" | "hpp" => ("C", c(0x659ad2)),
+        "php" => ("PH", c(0x777bb4)),
+        "sql" => ("SQ", c(0xe38c00)),
+        "sh" | "bash" | "ps1" | "bat" | "cmd" => ("$", c(0x4eaa25)),
+        "yml" | "yaml" | "toml" | "ini" | "cfg" => ("≡", c(0xcb4b16)),
+        "xml" | "svg" => ("<>", c(0x0060ac)),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => ("▣", c(0x26a269)),
+        "lock" => ("🔒", c(0x8b949e)),
+        "mmd" => ("◇", c(0xff3670)),
+        _ => ("≡", c(0x8b949e)),
+    }
+}
+
+const IMG_EXT: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "avif", "tiff"];
+
+impl Code {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        let open_env = std::env::var_os("DEVSUITE_NATIVE_CODE_OPEN").map(PathBuf::from);
+        let mut c = Code {
+            root: None,
+            expanded: HashSet::new(),
+            dirs: HashMap::new(),
+            sel: None,
+            docs: vec![],
+            active: None,
+            next_id: 1,
+            pane: s.pane,
+            side: s.side.unwrap_or(true),
+            panel: false,
+            term: None,
+            font: s.font.unwrap_or(14.0).clamp(8.0, 32.0),
+            wrap: s.wrap,
+            auto_save: s.auto_save,
+            recent: s.recent.clone(),
+            jobs: vec![],
+            sq: String::new(),
+            srep: String::new(),
+            s_case: false,
+            s_word: false,
+            s_re: false,
+            s_results: vec![],
+            s_info: String::new(),
+            s_focus: false,
+            scm_top: None,
+            scm_items: vec![],
+            scm_msg: String::new(),
+            scm_state: String::new(),
+            branch: String::new(),
+            quick: None,
+            files: None,
+            find: None,
+            modal: None,
+            toast: None,
+            restore_active: None,
+            persist_at: None,
+            last_poll: Instant::now(),
+            window_focused: true,
+            no_persist: open_env.is_some(),
+        };
+        if let Some(p) = open_env {
+            if p.is_dir() {
+                c.open_folder(ctx, p);
+            } else {
+                if let Some(d) = p.parent() {
+                    c.open_folder(ctx, d.to_path_buf());
+                }
+                c.open_file(ctx, &p, false, None);
+            }
+            // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term — screenshots only.
+            for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
+                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                match k {
+                    "search" => {
+                        c.pane = Pane::Search;
+                        c.sq = v.into();
+                        c.run_search(ctx);
+                    }
+                    "find" => c.find = Some(Find { q: v.into(), rep: String::new(), case: false, word: false, regex: false, replace: true, cur: 0, focus: false, key: 0, matches: vec![], error: None }),
+                    "scm" => {
+                        c.pane = Pane::Scm;
+                        c.refresh_scm(ctx);
+                    }
+                    "quick" => c.quick_open(ctx),
+                    "palette" => c.quick = Some(Quick { mode: QMode::Commands, q: String::new(), sel: 0, focus: true }),
+                    "term" => c.panel = true,
+                    _ => {}
+                }
+            }
+            return c;
+        }
+        if let Some(root) = s.root.filter(|r| r.is_dir()) {
+            c.expanded = s.expanded.into_iter().collect();
+            c.set_root(ctx, root, true);
+        }
+        for path in &s.tabs {
+            let draft = s.drafts.iter().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, path))).map(|d| d.text.clone());
+            c.open_inner(ctx, path, false, None, draft);
+        }
+        for d in s.drafts.iter().filter(|d| d.path.is_none()) {
+            c.new_untitled(Some(d.name.clone()), d.text.clone());
+        }
+        c.restore_active = s.active;
+        if s.panel {
+            c.panel = true;
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------ session
+
+    fn persist(&self) {
+        if self.no_persist {
+            return;
+        }
+        let s = Saved {
+            root: self.root.clone(),
+            expanded: self.expanded.iter().cloned().collect(),
+            tabs: self.docs.iter().filter(|d| !matches!(d.body, Body::Diff(_))).filter_map(|d| d.path.clone()).collect(),
+            active: self.active_doc().and_then(|d| d.path.clone()),
+            recent: self.recent.clone(),
+            font: Some(self.font),
+            wrap: self.wrap,
+            auto_save: self.auto_save,
+            pane: self.pane,
+            side: Some(self.side),
+            panel: self.panel,
+            drafts: self.docs.iter().filter(|d| d.dirty && d.is_text()).map(|d| Draft { path: d.path.clone(), name: d.name.clone(), text: d.text.clone() }).collect(),
+        };
+        if let Ok(t) = serde_json::to_string(&s) {
+            let _ = std::fs::write(saved_path(), t);
+        }
+    }
+
+    pub fn on_exit(&self) {
+        self.persist();
+    }
+
+    fn toast(&mut self, msg: impl Into<String>, ok: bool) {
+        self.toast = Some((msg.into(), ok, Instant::now()));
+    }
+
+    fn active_doc(&self) -> Option<&Doc> {
+        self.active.and_then(|id| self.docs.iter().find(|d| d.id == id))
+    }
+
+    fn doc_mut(&mut self, id: u64) -> Option<&mut Doc> {
+        self.docs.iter_mut().find(|d| d.id == id)
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        match &self.root {
+            Some(r) => p.strip_prefix(r).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.display().to_string()),
+            None => p.display().to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------------ folders and files
+
+    /// Opens a path from another tool: a folder becomes the workspace, a file opens in a tab.
+    pub fn open_path(&mut self, ctx: &egui::Context, p: &Path) {
+        if p.is_dir() {
+            self.open_folder(ctx, p.to_path_buf());
+        } else {
+            if self.root.is_none() {
+                if let Some(d) = p.parent() {
+                    self.open_folder(ctx, d.to_path_buf());
+                }
+            }
+            self.open_file(ctx, p, false, None);
+        }
+    }
+
+    fn open_folder(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.expanded.clear();
+        self.set_root(ctx, dir, false);
+    }
+
+    fn set_root(&mut self, ctx: &egui::Context, dir: PathBuf, restore: bool) {
+        self.recent.retain(|r| !same_path(r, &dir));
+        self.recent.insert(0, dir.clone());
+        self.recent.truncate(12);
+        self.root = Some(dir);
+        self.dirs.clear();
+        self.files = None;
+        self.sel = None;
+        self.s_results.clear();
+        self.s_info.clear();
+        self.scm_items.clear();
+        self.scm_top = None;
+        self.refresh_branch(ctx);
+        if self.pane == Pane::Scm {
+            self.refresh_scm(ctx);
+        }
+        if !restore {
+            self.persist();
+        }
+    }
+
+    fn close_folder(&mut self) {
+        self.root = None;
+        self.dirs.clear();
+        self.expanded.clear();
+        self.branch.clear();
+        self.scm_items.clear();
+        self.files = None;
+        self.persist();
+    }
+
+    fn list(&mut self, dir: &Path) -> Vec<Entry> {
+        if let Some(v) = self.dirs.get(dir) {
+            return v.clone();
+        }
+        let mut v: Vec<Entry> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| {
+                        let path = e.path();
+                        let dir = e.file_type().map(|t| t.is_dir() || (t.is_symlink() && path.is_dir())).unwrap_or(false);
+                        Entry { name: e.file_name().to_string_lossy().into_owned(), path, dir }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        self.dirs.insert(dir.to_path_buf(), v.clone());
+        v
+    }
+
+    fn refresh_tree(&mut self) {
+        self.dirs.clear();
+        self.files = None;
+    }
+
+    fn refresh_branch(&mut self, ctx: &egui::Context) {
+        self.branch.clear();
+        if let Some(r) = &self.root {
+            let p = backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--abbrev-ref", "HEAD"] }));
+            self.jobs.push((Job::Branch, p));
+        }
+    }
+
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn new_untitled(&mut self, name: Option<String>, text: String) {
+        let id = self.new_id();
+        let n = self.docs.iter().filter(|d| d.path.is_none() && d.name.starts_with("Untitled-")).count() + 1;
+        let mut d = Doc::new(id, None, name.unwrap_or_else(|| format!("Untitled-{n}")));
+        d.body = Body::Text;
+        d.dirty = !text.is_empty();
+        d.text = text;
+        d.reveal = Some((0, 0, true));
+        self.docs.push(d);
+        self.active = Some(id);
+    }
+
+    /// Opens `path` in a tab (or shows its tab). `preview`: replaces the current preview tab.
+    /// `sel`: (line, col, len) to select once loaded.
+    fn open_file(&mut self, ctx: &egui::Context, path: &Path, preview: bool, sel: Option<(usize, usize, usize)>) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, path)) && !matches!(d.body, Body::Diff(_))) {
+            if !preview {
+                d.preview = false;
+            }
+            if let Some((l, c, n)) = sel {
+                if d.is_text() {
+                    let a = char_at_line(&d.text, l, c);
+                    d.reveal = Some((a, a + n, true));
+                }
+            } else if !preview {
+                let a = d.last_cursor.map(|c| c.0).unwrap_or(0);
+                if d.is_text() {
+                    d.reveal = Some((a, a, true));
+                }
+            }
+            self.active = Some(d.id);
+            self.persist();
+            return;
+        }
+        let id = self.open_inner(ctx, path, preview, sel, None);
+        self.active = Some(id);
+        self.persist();
+    }
+
+    fn open_inner(&mut self, ctx: &egui::Context, path: &Path, preview: bool, sel: Option<(usize, usize, usize)>, draft: Option<String>) -> u64 {
+        let id = self.new_id();
+        let mut d = Doc::new(id, Some(path.to_path_buf()), file_name(path));
+        d.preview = preview;
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if IMG_EXT.contains(&ext.as_str()) {
+            d.body = Body::Binary("Image".into());
+        } else {
+            let p = backend::get(ctx, &format!("/fs/read?path={}", enc(&path.to_string_lossy())));
+            self.jobs.push((Job::Open { id, sel, draft }, p));
+        }
+        // A new preview tab takes the place of the old one (unless that one was edited).
+        if preview {
+            if let Some(i) = self.docs.iter().position(|x| x.preview && !x.dirty) {
+                self.docs[i] = d;
+                return id;
+            }
+        }
+        // Insert after the active tab, like VS Code.
+        let at = self.active.and_then(|a| self.docs.iter().position(|x| x.id == a)).map(|i| i + 1).unwrap_or(self.docs.len());
+        self.docs.insert(at, d);
+        id
+    }
+
+    fn save(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(d) = self.doc_mut(id) else { return };
+        if !d.is_text() || d.saving {
+            return;
+        }
+        let Some(path) = d.path.clone() else {
+            let name = d.name.clone();
+            let dir = self.root.clone();
+            let p = backend::spawn(ctx, async move {
+                let r = tokio::task::spawn_blocking(move || {
+                    let mut f = rfd::FileDialog::new().set_title("Save As").set_file_name(format!("{name}.txt"));
+                    if let Some(d) = dir {
+                        f = f.set_directory(d);
+                    }
+                    f.save_file()
+                })
+                .await
+                .ok()
+                .flatten();
+                Ok(r.map(|p| json!(p)).unwrap_or(Value::Null))
+            });
+            self.jobs.push((Job::SaveAs { id }, p));
+            return;
+        };
+        d.saving = true;
+        let text = d.text.clone();
+        let content = if d.crlf { text.replace('\n', "\r\n") } else { text.clone() };
+        let p = backend::post(ctx, "/fs/write", json!({ "path": path, "content": content, "encoding": d.encoding }));
+        self.jobs.push((Job::Save { id, text }, p));
+    }
+
+    fn save_all(&mut self, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some()).map(|d| d.id).collect();
+        for id in ids {
+            self.save(ctx, id);
+        }
+    }
+
+    fn close(&mut self, id: u64, force: bool) {
+        let Some(i) = self.docs.iter().position(|d| d.id == id) else { return };
+        if self.docs[i].dirty && !force {
+            self.active = Some(id);
+            self.modal = Some(Modal::CloseDirty { id });
+            return;
+        }
+        self.docs.remove(i);
+        if self.active == Some(id) {
+            self.active = self.docs.get(i.min(self.docs.len().saturating_sub(1))).map(|d| d.id);
+            if let Some(a) = self.active {
+                if let Some(d) = self.doc_mut(a) {
+                    let c = d.last_cursor.map(|c| c.0).unwrap_or(0);
+                    if d.is_text() {
+                        d.reveal = Some((c, c, true));
+                    }
+                }
+            }
+        }
+        self.find = self.find.take().filter(|_| self.active.is_some());
+        self.persist();
+    }
+
+    fn cycle(&mut self, step: i32) {
+        if self.docs.is_empty() {
+            return;
+        }
+        let i = self.active.and_then(|a| self.docs.iter().position(|d| d.id == a)).unwrap_or(0) as i32;
+        let n = self.docs.len() as i32;
+        self.active = Some(self.docs[((i + step).rem_euclid(n)) as usize].id);
+    }
+
+    fn reveal_in_tree(&mut self, p: &Path) {
+        let Some(root) = self.root.clone() else { return };
+        if !p.starts_with(&root) {
+            return;
+        }
+        let mut d = p.parent();
+        while let Some(x) = d {
+            if x == root || !x.starts_with(&root) {
+                break;
+            }
+            self.expanded.insert(x.to_path_buf());
+            d = x.parent();
+        }
+        self.sel = Some(p.to_path_buf());
+        self.pane = Pane::Explorer;
+        self.side = true;
+    }
+
+    fn open_diff(&mut self, ctx: &egui::Context, it_idx: usize) {
+        let Some(top) = self.scm_top.clone() else { return };
+        let Some(it) = self.scm_items.get(it_idx) else { return };
+        let (x, rel, full) = (it.x, it.rel.clone(), it.full.clone());
+        let title = format!("{} (HEAD ↔ Working)", file_name(Path::new(&rel)));
+        let id = match self.docs.iter().find(|d| d.name == title && matches!(d.body, Body::Diff(_))) {
+            Some(d) => d.id,
+            None => {
+                let id = self.new_id();
+                let mut d = Doc::new(id, Some(full), title);
+                d.body = Body::Diff(vec![]);
+                self.docs.push(d);
+                id
+            }
+        };
+        let args: Vec<String> = if x == '?' {
+            vec!["diff".into(), "--no-color".into(), "--no-index".into(), "--".into(), if cfg!(windows) { "NUL".into() } else { "/dev/null".into() }, rel.clone()]
+        } else {
+            vec!["diff".into(), "--no-color".into(), "HEAD".into(), "--".into(), rel]
+        };
+        let p = backend::post(ctx, "/git/exec", json!({ "repo": top, "args": args }));
+        self.jobs.push((Job::Diff { id }, p));
+        self.active = Some(id);
+    }
+
+    // ------------------------------------------------------------------ search / scm
+
+    fn run_search(&mut self, ctx: &egui::Context) {
+        self.s_results.clear();
+        if self.sq.is_empty() {
+            self.s_info.clear();
+            return;
+        }
+        let Some(root) = &self.root else {
+            self.s_info = "Open a folder first.".into();
+            return;
+        };
+        self.s_info = "Searching…".into();
+        let url = format!("/fs/search?root={}&q={}&case={}&word={}&regex={}", enc(&root.to_string_lossy()), enc(&self.sq), self.s_case, self.s_word, self.s_re);
+        self.jobs.push((Job::Search, backend::get(ctx, &url)));
+    }
+
+    fn replace_in_folder(&mut self, ctx: &egui::Context) {
+        let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
+        let paths: Vec<String> = self.s_results.iter().filter(|f| !dirty.iter().any(|d| same_path(d, &f.path))).map(|f| f.path.to_string_lossy().into_owned()).collect();
+        let body = json!({ "q": self.sq, "replacement": self.srep, "paths": paths, "case": self.s_case, "word": self.s_word, "regex": self.s_re });
+        self.jobs.push((Job::Replace, backend::post(ctx, "/fs/replace", body)));
+    }
+
+    fn refresh_scm(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.root else {
+            self.scm_state = "No folder open.".into();
+            return;
+        };
+        self.scm_state = "Loading…".into();
+        self.jobs.push((Job::Top, backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--show-toplevel"] }))));
+    }
+
+    fn commit(&mut self, ctx: &egui::Context) {
+        let msg = self.scm_msg.trim().to_string();
+        if msg.is_empty() {
+            self.toast("Type a commit message first", false);
+            return;
+        }
+        let Some(top) = self.scm_top.clone() else { return };
+        // Save first, then add + commit in one job.
+        let writes: Vec<(String, String, String)> = self
+            .docs
+            .iter()
+            .filter(|d| d.dirty && d.path.is_some() && d.is_text())
+            .map(|d| (d.path.as_ref().unwrap().to_string_lossy().into_owned(), if d.crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() }, d.encoding.clone()))
+            .collect();
+        for d in self.docs.iter_mut().filter(|d| d.dirty && d.path.is_some() && d.is_text()) {
+            d.saved = d.text.clone();
+            d.dirty = false;
+        }
+        let p = backend::spawn(ctx, async move {
+            for (path, content, encoding) in writes {
+                backend_call("POST", "/fs/write", Some(json!({ "path": path, "content": content, "encoding": encoding }))).await?;
+            }
+            let a = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["add", "-A"] }))).await?;
+            if a["code"].as_i64() != Some(0) {
+                return Err(a["stderr"].as_str().unwrap_or("git add failed").to_string());
+            }
+            let c = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["commit", "-F", "-"], "input": msg }))).await?;
+            if c["code"].as_i64() != Some(0) {
+                return Err(format!("{}{}", c["stdout"].as_str().unwrap_or(""), c["stderr"].as_str().unwrap_or("")).trim().to_string());
+            }
+            Ok(c)
+        });
+        self.jobs.push((Job::Commit, p));
+    }
+
+    // ------------------------------------------------------------------ jobs
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let jobs = std::mem::take(&mut self.jobs);
+        let mut done = vec![];
+        for (j, p) in jobs {
+            match p.poll() {
+                Some(r) => done.push((j, r)),
+                None => self.jobs.push((j, p)),
+            }
+        }
+        for (j, r) in done {
+            self.finish(ctx, j, r);
+        }
+    }
+
+    fn finish(&mut self, ctx: &egui::Context, job: Job, r: Result<Value, String>) {
+        match job {
+            Job::Open { id, sel, draft } => {
+                let Some(d) = self.doc_mut(id) else { return };
+                match r {
+                    Ok(v) if v["binary"].as_bool() == Some(true) => d.body = Body::Binary("Binary file".into()),
+                    Ok(v) => {
+                        let content = v["content"].as_str().unwrap_or("");
+                        d.crlf = v["eol"].as_str() == Some("CRLF");
+                        d.text = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
+                        d.saved = d.text.clone();
+                        d.encoding = v["encoding"].as_str().unwrap_or("utf-8").to_string();
+                        d.mtime = v["mtime"].as_u64().unwrap_or(0);
+                        d.indent = detect_indent(&d.text);
+                        d.body = Body::Text;
+                        if let Some(t) = draft.filter(|t| *t != d.text) {
+                            d.text = t;
+                            d.dirty = true;
+                        }
+                        let focus = !d.preview;
+                        d.reveal = Some(match sel {
+                            Some((l, c, n)) => {
+                                let a = char_at_line(&d.text, l, c);
+                                (a, a + n, true)
+                            }
+                            None => (0, 0, focus),
+                        });
+                        let path = d.path.clone();
+                        if let Some(p) = path {
+                            self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                        }
+                    }
+                    Err(e) => d.body = Body::Binary(format!("Could not open: {e}")),
+                }
+                if let Some(a) = self.restore_active.clone() {
+                    if let Some(d) = self.docs.iter().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, &a))) {
+                        self.active = Some(d.id);
+                        self.restore_active = None;
+                    }
+                }
+            }
+            Job::Save { id, text } => {
+                let Some(d) = self.doc_mut(id) else { return };
+                d.saving = false;
+                match r {
+                    Ok(v) => {
+                        d.saved = text;
+                        d.dirty = d.text != d.saved;
+                        d.preview = false;
+                        d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                        let path = d.path.clone();
+                        if let Some(p) = path {
+                            if let Some(parent) = p.parent() {
+                                self.dirs.remove(parent);
+                            }
+                            self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                        }
+                        if self.pane == Pane::Scm {
+                            self.refresh_scm(ctx);
+                        }
+                        self.persist();
+                    }
+                    Err(e) => self.toast(format!("Save failed: {e}"), false),
+                }
+            }
+            Job::SaveAs { id } => {
+                if let Ok(Value::String(p)) = r {
+                    let path = PathBuf::from(p);
+                    if let Some(d) = self.doc_mut(id) {
+                        d.name = file_name(&path);
+                        d.lang = Lang::from_path(&path);
+                        d.path = Some(path);
+                    }
+                    self.save(ctx, id);
+                    self.refresh_tree();
+                }
+            }
+            Job::Gutter { id } => {
+                if let (Some(d), Ok(v)) = (self.doc_mut(id), r) {
+                    d.gutter = v["ranges"].as_array().map(|a| a.iter().filter_map(|x| Some([x[0].as_u64()? as u32, x[1].as_u64()? as u32, x[2].as_u64()? as u32])).collect()).unwrap_or_default();
+                }
+            }
+            Job::Reload { id } => {
+                if let (Some(d), Ok(v)) = (self.doc_mut(id), r) {
+                    if !d.dirty {
+                        if let Some(content) = v["content"].as_str() {
+                            let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
+                            if t != d.text {
+                                d.text = t.clone();
+                            }
+                            d.saved = t;
+                            d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                        }
+                    }
+                }
+            }
+            Job::Search => match r {
+                Ok(v) => {
+                    self.s_results = v["results"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|f| FileHits {
+                                    path: PathBuf::from(f["path"].as_str().unwrap_or("")),
+                                    open: true,
+                                    hits: f["matches"]
+                                        .as_array()
+                                        .map(|m| m.iter().map(|h| Hit { line: h["line"].as_u64().unwrap_or(1) as usize, col: h["col"].as_u64().unwrap_or(1) as usize, len: h["len"].as_u64().unwrap_or(0) as usize, text: h["text"].as_str().unwrap_or("").to_string() }).collect())
+                                        .unwrap_or_default(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let total = v["total"].as_u64().unwrap_or(0);
+                    self.s_info = format!("{total} results in {} files{}", self.s_results.len(), if total >= 5000 { " (limit reached)" } else { "" });
+                }
+                Err(e) => self.s_info = e,
+            },
+            Job::Replace => match r {
+                Ok(v) => {
+                    let errs = v["errors"].as_array().map(|a| a.len()).unwrap_or(0);
+                    self.toast(format!("Replaced {} in {} files{}", v["count"], v["files"], if errs > 0 { format!(", {errs} failed") } else { String::new() }), errs == 0);
+                    self.check_disk(ctx, true);
+                    self.run_search(ctx);
+                    if self.pane == Pane::Scm {
+                        self.refresh_scm(ctx);
+                    }
+                }
+                Err(e) => self.toast(e, false),
+            },
+            Job::Top => match r {
+                Ok(v) if v["code"].as_i64() == Some(0) => {
+                    let top = PathBuf::from(v["stdout"].as_str().unwrap_or("").trim().replace('/', "\\"));
+                    self.scm_top = Some(top.clone());
+                    self.jobs.push((Job::Status, backend::post(ctx, "/git/exec", json!({ "repo": top, "args": ["status", "--porcelain=v1", "-z", "-uall"] }))));
+                }
+                _ => {
+                    self.scm_top = None;
+                    self.scm_items.clear();
+                    self.scm_state = "not-repo".into();
+                }
+            },
+            Job::Status => {
+                if let (Ok(v), Some(top)) = (r, self.scm_top.clone()) {
+                    let out = v["stdout"].as_str().unwrap_or("");
+                    let parts: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
+                    let mut items = vec![];
+                    let mut i = 0;
+                    while i < parts.len() {
+                        let s = parts[i];
+                        if s.len() > 3 {
+                            let mut ch = s.chars();
+                            let (x, y) = (ch.next().unwrap_or(' '), ch.next().unwrap_or(' '));
+                            let rel = s[3..].to_string();
+                            if x == 'R' || x == 'C' {
+                                i += 1;
+                            }
+                            items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel });
+                        }
+                        i += 1;
+                    }
+                    self.scm_state = if items.is_empty() { "No changes.".into() } else { String::new() };
+                    self.scm_items = items;
+                }
+            }
+            Job::Diff { id } => {
+                let lines = match r {
+                    Ok(v) => {
+                        let out = v["stdout"].as_str().unwrap_or("");
+                        if out.is_empty() {
+                            vec![(b' ', "No differences.".to_string())]
+                        } else {
+                            out.lines()
+                                .filter(|l| !(l.starts_with("diff --git") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("new file mode")))
+                                .map(|l| (l.bytes().next().unwrap_or(b' '), l.to_string()))
+                                .collect()
+                        }
+                    }
+                    Err(e) => vec![(b'-', e)],
+                };
+                if let Some(d) = self.doc_mut(id) {
+                    d.body = Body::Diff(lines);
+                }
+            }
+            Job::Commit => match r {
+                Ok(_) => {
+                    self.scm_msg.clear();
+                    self.toast("Committed", true);
+                    self.refresh_scm(ctx);
+                    let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.is_text()).map(|d| d.id).collect();
+                    for id in ids {
+                        let p = self.doc_mut(id).and_then(|d| d.path.clone()).unwrap();
+                        self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                    }
+                }
+                Err(e) => self.toast(e, false),
+            },
+            Job::Branch => {
+                if let Ok(v) = r {
+                    if v["code"].as_i64() == Some(0) {
+                        self.branch = v["stdout"].as_str().unwrap_or("").trim().to_string();
+                    }
+                }
+            }
+            Job::Files => {
+                if let Ok(v) = r {
+                    self.files = Some(v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
+                }
+            }
+            Job::Init => {
+                self.refresh_scm(ctx);
+                self.refresh_branch(ctx);
+            }
+            Job::PickFolder => {
+                if let Ok(Value::String(p)) = r {
+                    self.open_folder(ctx, PathBuf::from(p));
+                }
+            }
+            Job::PickFile => {
+                if let Ok(Value::String(p)) = r {
+                    self.open_file(ctx, Path::new(&p), false, None);
+                }
+            }
+        }
+    }
+
+    fn pick(&mut self, ctx: &egui::Context, folder: bool) {
+        let dir = self.root.clone();
+        let p = backend::spawn(ctx, async move {
+            let r = tokio::task::spawn_blocking(move || {
+                let mut f = rfd::FileDialog::new().set_title(if folder { "Open Folder" } else { "Open File" });
+                if let Some(d) = dir {
+                    f = f.set_directory(d);
+                }
+                if folder {
+                    f.pick_folder()
+                } else {
+                    f.pick_file()
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(r.map(|p| json!(p)).unwrap_or(Value::Null))
+        });
+        self.jobs.push((if folder { Job::PickFolder } else { Job::PickFile }, p));
+    }
+
+    /// Reloads open files that changed on disk (only those without unsaved edits).
+    fn check_disk(&mut self, ctx: &egui::Context, force: bool) {
+        let mut reload = vec![];
+        for d in &self.docs {
+            if d.dirty || d.saving || !d.is_text() {
+                continue;
+            }
+            if let Some(p) = &d.path {
+                if let Some(m) = mtime_ms(p) {
+                    if force || (d.mtime != 0 && m != d.mtime) {
+                        reload.push((d.id, p.clone()));
+                    }
+                }
+            }
+        }
+        for (id, p) in reload {
+            if let Some(d) = self.doc_mut(id) {
+                d.mtime = mtime_ms(&p).unwrap_or(0);
+            }
+            self.jobs.push((Job::Reload { id }, backend::get(ctx, &format!("/fs/read?path={}", enc(&p.to_string_lossy())))));
+        }
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    fn run(&mut self, ctx: &egui::Context, c: Cmd, actions: &mut Vec<Action>) {
+        match c {
+            Cmd::OpenFolder => self.pick(ctx, true),
+            Cmd::OpenFile => self.pick(ctx, false),
+            Cmd::NewFile => self.new_untitled(None, String::new()),
+            Cmd::Save => {
+                if let Some(a) = self.active {
+                    self.save(ctx, a);
+                }
+            }
+            Cmd::SaveAll => self.save_all(ctx),
+            Cmd::CloseFolder => self.close_folder(),
+            Cmd::CloseEditor => {
+                if let Some(a) = self.active {
+                    self.close(a, false);
+                }
+            }
+            Cmd::CloseAll => {
+                for id in self.docs.iter().map(|d| d.id).collect::<Vec<_>>() {
+                    self.close(id, false);
+                    if self.modal.is_some() {
+                        break;
+                    }
+                }
+            }
+            Cmd::ToggleTerminal => {
+                self.panel = !self.panel;
+                self.persist();
+            }
+            Cmd::NewTerminal => {
+                self.panel = true;
+                let dir = self.root.clone().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
+                self.term.get_or_insert_with(|| Terminal::embedded(dir.clone())).open_in(ctx, &dir);
+            }
+            Cmd::ToggleSide => {
+                self.side = !self.side;
+                self.persist();
+            }
+            Cmd::Explorer => self.show_pane(ctx, Pane::Explorer),
+            Cmd::Search => self.show_pane(ctx, Pane::Search),
+            Cmd::Scm => self.show_pane(ctx, Pane::Scm),
+            Cmd::Wrap => {
+                self.wrap = !self.wrap;
+                self.persist();
+            }
+            Cmd::FontUp | Cmd::FontDown => {
+                self.font = (self.font + if matches!(c, Cmd::FontUp) { 1.0 } else { -1.0 }).clamp(8.0, 32.0);
+                self.persist();
+            }
+            Cmd::GotoLine => {
+                self.quick = Some(Quick { mode: QMode::Files, q: ":".into(), sel: 0, focus: true });
+            }
+            Cmd::Find | Cmd::Replace => {
+                if self.active_doc().is_some_and(|d| d.is_text()) {
+                    let replace = matches!(c, Cmd::Replace);
+                    let seed = self.active_doc().and_then(|d| {
+                        let (a, b) = d.last_cursor?;
+                        let (a, b) = (a.min(b), a.max(b));
+                        let s: String = d.text.chars().skip(a).take(b - a).collect();
+                        (!s.is_empty() && !s.contains('\n')).then_some(s)
+                    });
+                    match &mut self.find {
+                        Some(f) => {
+                            f.replace = replace || f.replace;
+                            f.focus = true;
+                            if let Some(s) = seed {
+                                f.q = s;
+                            }
+                        }
+                        None => self.find = Some(Find { q: seed.unwrap_or_default(), rep: String::new(), case: false, word: false, regex: false, replace, cur: 0, focus: true, key: 0, matches: vec![], error: None }),
+                    }
+                }
+            }
+            Cmd::Lang => {
+                if self.active_doc().is_some_and(|d| d.is_text()) {
+                    self.quick = Some(Quick { mode: QMode::Lang, q: String::new(), sel: 0, focus: true });
+                }
+            }
+            Cmd::Eol => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        d.crlf = !d.crlf;
+                        d.dirty = true;
+                        d.edited = Some(Instant::now());
+                    }
+                }
+            }
+            Cmd::Comment => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        if let Some(r) = d.last_cursor {
+                            let ed = egui::Id::NULL.with(("code-ed", d.id));
+                            toggle_comment(ctx, ed, d, r);
+                        }
+                    }
+                }
+            }
+            Cmd::ReplaceInFolder => {
+                self.show_pane(ctx, Pane::Search);
+            }
+            Cmd::OpenInGit => {
+                if let Some(r) = &self.root {
+                    actions.push(Action::OpenInGit(r.clone()));
+                }
+            }
+            Cmd::Reveal => {
+                if let Some(p) = self.active_doc().and_then(|d| d.path.clone()) {
+                    self.reveal_in_tree(&p);
+                }
+            }
+            Cmd::AutoSave => {
+                self.auto_save = self.auto_save.next();
+                let l = self.auto_save.label();
+                self.toast(l, true);
+                self.persist();
+            }
+        }
+    }
+
+    fn show_pane(&mut self, ctx: &egui::Context, pane: Pane) {
+        self.side = true;
+        self.pane = pane;
+        if pane == Pane::Search {
+            self.s_focus = true;
+        }
+        if pane == Pane::Scm {
+            self.refresh_scm(ctx);
+        }
+        self.persist();
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.modal.is_some() {
+            return;
+        }
+        let mut cmds = vec![];
+        let mut quick_open = false;
+        let mut cycle = 0;
+        ctx.input_mut(|i| {
+            let ctrl = Modifiers::COMMAND;
+            let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+            if i.consume_key(cs, Key::P) || i.consume_key(Modifiers::NONE, Key::F1) {
+                cmds.push(None);
+            }
+            if i.consume_key(ctrl, Key::P) {
+                quick_open = true;
+            }
+            if i.consume_key(cs, Key::F) {
+                cmds.push(Some(Cmd::Search));
+            }
+            if i.consume_key(cs, Key::H) {
+                cmds.push(Some(Cmd::ReplaceInFolder));
+            }
+            if i.consume_key(cs, Key::E) {
+                cmds.push(Some(Cmd::Explorer));
+            }
+            if i.consume_key(cs, Key::G) {
+                cmds.push(Some(Cmd::Scm));
+            }
+            if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S) {
+                cmds.push(Some(Cmd::SaveAll));
+            }
+            if i.consume_key(ctrl, Key::S) {
+                cmds.push(Some(Cmd::Save));
+            }
+            if i.consume_key(ctrl, Key::W) {
+                cmds.push(Some(Cmd::CloseEditor));
+            }
+            if i.consume_key(ctrl, Key::N) {
+                cmds.push(Some(Cmd::NewFile));
+            }
+            if i.consume_key(ctrl, Key::O) {
+                cmds.push(Some(Cmd::OpenFile));
+            }
+            if i.consume_key(ctrl, Key::B) {
+                cmds.push(Some(Cmd::ToggleSide));
+            }
+            if i.consume_key(ctrl, Key::Backtick) {
+                cmds.push(Some(Cmd::ToggleTerminal));
+            }
+            if i.consume_key(ctrl, Key::G) {
+                cmds.push(Some(Cmd::GotoLine));
+            }
+            if i.consume_key(ctrl, Key::F) {
+                cmds.push(Some(Cmd::Find));
+            }
+            if i.consume_key(ctrl, Key::H) {
+                cmds.push(Some(Cmd::Replace));
+            }
+            if i.consume_key(ctrl, Key::Slash) {
+                cmds.push(Some(Cmd::Comment));
+            }
+            if i.consume_key(Modifiers::ALT, Key::Z) {
+                cmds.push(Some(Cmd::Wrap));
+            }
+            if i.consume_key(ctrl, Key::Equals) || i.consume_key(ctrl, Key::Plus) {
+                cmds.push(Some(Cmd::FontUp));
+            }
+            if i.consume_key(ctrl, Key::Minus) {
+                cmds.push(Some(Cmd::FontDown));
+            }
+            if i.consume_key(cs, Key::Tab) {
+                cycle = -1;
+            } else if i.consume_key(ctrl, Key::Tab) {
+                cycle = 1;
+            }
+        });
+        if quick_open {
+            self.quick_open(ctx);
+        }
+        if cycle != 0 {
+            self.cycle(cycle);
+        }
+        for c in cmds {
+            match c {
+                None => self.quick = Some(Quick { mode: QMode::Commands, q: String::new(), sel: 0, focus: true }),
+                Some(c) => self.run(ctx, c, actions),
+            }
+        }
+    }
+
+    fn quick_open(&mut self, ctx: &egui::Context) {
+        let Some(root) = &self.root else {
+            self.pick(ctx, false);
+            return;
+        };
+        if self.files.is_none() {
+            self.jobs.push((Job::Files, backend::get(ctx, &format!("/fs/files?root={}", enc(&root.to_string_lossy())))));
+        }
+        self.quick = Some(Quick { mode: QMode::Files, q: String::new(), sel: 0, focus: true });
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        self.shortcuts(&ctx, actions);
+        self.timers(&ctx);
+
+        egui::Panel::bottom("code-status").exact_size(26.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
+        if self.side {
+            egui::Panel::left("code-side").resizable(true).default_size(270.0).size_range(160.0..=700.0).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
+        }
+        if self.panel {
+            egui::Panel::bottom("code-term").resizable(true).default_size(260.0).size_range(90.0..=900.0).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                let dir = self.root.clone().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
+                let term = self.term.get_or_insert_with(|| Terminal::embedded(dir));
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("TERMINAL").size(11.0).strong().color(p.fg2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("⌄").on_hover_text("Hide panel (Ctrl+`)").clicked() {
+                            self.panel = false;
+                        }
+                        if ui.small_button("🗑").on_hover_text("Kill terminal").clicked() {
+                            term.close_active();
+                            if term.is_empty() {
+                                self.panel = false;
+                            }
+                        }
+                    });
+                });
+                if self.panel {
+                    term.ui(ui, p);
+                }
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.center_ui(ui, p, &ctx, actions));
+
+        self.quick_ui(&ctx, p, actions);
+        self.modal_ui(&ctx, p);
+        if let Some((msg, ok, at)) = &self.toast {
+            let age = at.elapsed().as_secs_f32();
+            if age > 4.0 {
+                self.toast = None;
+            } else {
+                let alpha = ((4.0 - age) * 3.0).clamp(0.0, 1.0);
+                let r = ctx.content_rect();
+                egui::Area::new(egui::Id::NULL.with("code-toast")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(r.right() - 24.0, r.bottom() - 46.0)).pivot(egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
+                    ui.multiply_opacity(alpha);
+                    egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if *ok { p.border } else { Color32::from_rgb(0xcf, 0x22, 0x2e) })).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+                        ui.label(RichText::new(msg.as_str()).color(if *ok { p.fg } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }));
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn timers(&mut self, ctx: &egui::Context) {
+        // Auto save after a pause in typing.
+        if self.auto_save == AutoSave::AfterDelay {
+            let due: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && !d.saving && d.edited.is_some_and(|t| t.elapsed() >= AUTO_SAVE_DELAY)).map(|d| d.id).collect();
+            for id in due {
+                if let Some(d) = self.doc_mut(id) {
+                    d.edited = None;
+                }
+                self.save(ctx, id);
+            }
+            if self.docs.iter().any(|d| d.edited.is_some()) {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        // On focus change: save when the window loses focus; re-read changed files when it gets it back.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused != self.window_focused {
+            self.window_focused = focused;
+            if !focused {
+                if self.auto_save == AutoSave::OnFocusChange {
+                    self.save_all(ctx);
+                }
+                self.persist();
+            } else {
+                self.refresh_tree();
+                self.check_disk(ctx, false);
+                self.refresh_branch(ctx);
+                if self.pane == Pane::Scm {
+                    self.refresh_scm(ctx);
+                }
+            }
+        }
+        if self.last_poll.elapsed() > Duration::from_secs(3) {
+            self.last_poll = Instant::now();
+            self.check_disk(ctx, false);
+        }
+        if let Some(t) = self.persist_at {
+            if t.elapsed() > Duration::from_millis(800) {
+                self.persist_at = None;
+                self.persist();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- sidebar
+
+    fn side_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (pane, label) in [(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, "Source Control")] {
+                    let on = self.pane == pane;
+                    let mut text = RichText::new(label).size(12.5);
+                    text = if on { text.color(p.fg).strong() } else { text.color(p.fg2) };
+                    let n = if pane == Pane::Scm && !self.scm_items.is_empty() { format!(" {}", self.scm_items.len()) } else { String::new() };
+                    let b = ui.add(egui::Button::new(RichText::new(format!("{}{n}", text.text())).size(12.5).color(if on { p.fg } else { p.fg2 })).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).corner_radius(6));
+                    if b.clicked() {
+                        self.show_pane(ctx, pane);
+                    }
+                }
+            });
+        });
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+        ui.add_space(4.0);
+        match self.pane {
+            Pane::Explorer => self.explorer_ui(ui, p, ctx, actions),
+            Pane::Search => self.search_ui(ui, p, ctx),
+            Pane::Scm => self.scm_ui(ui, p, ctx, actions),
+        }
+    }
+
+    fn icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
+        ui.add(egui::Button::new(RichText::new(icon).size(13.0)).frame(false).min_size(egui::vec2(22.0, 22.0))).on_hover_text(tip).clicked()
+    }
+
+    fn explorer_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(root) = self.root.clone() else {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No folder open").color(p.fg2));
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new(RichText::new("Open Folder").color(Color32::WHITE)).fill(p.accent).corner_radius(6)).clicked() {
+                    self.pick(ctx, true);
+                }
+                if !self.recent.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Recent").size(11.5).color(p.fg3));
+                    for r in self.recent.clone().iter().take(8) {
+                        if ui.link(file_name(r)).on_hover_text(r.display().to_string()).clicked() {
+                            self.open_folder(ctx, r.clone());
+                        }
+                    }
+                }
+            });
+            return;
+        };
+        let mut create: Option<(PathBuf, bool)> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(file_name(&root).to_uppercase()).size(11.5).strong().color(p.fg2)).on_hover_text(root.display().to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if Self::icon_btn(ui, "📂", "Open Folder…") {
+                    self.pick(ctx, true);
+                }
+                if Self::icon_btn(ui, "⊟", "Collapse All") {
+                    self.expanded.clear();
+                    self.persist();
+                }
+                if Self::icon_btn(ui, "⟳", "Refresh") {
+                    self.refresh_tree();
+                }
+                let target = self.selected_dir();
+                if Self::icon_btn(ui, "🗀", "New Folder…") {
+                    create = Some((target.clone(), true));
+                }
+                if Self::icon_btn(ui, "🗋", "New File…") {
+                    create = Some((target, false));
+                }
+            });
+        });
+        if let Some((dir, is_dir)) = create {
+            self.modal = Some(Modal::Create { dir, is_dir, name: String::new() });
+        }
+        // Flatten the visible tree.
+        let mut rows: Vec<(Entry, usize)> = vec![];
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        // Depth-first, keeping order: walk recursively.
+        fn walk(c: &mut Code, dir: &Path, depth: usize, rows: &mut Vec<(Entry, usize)>) {
+            for e in c.list(dir) {
+                let open = e.dir && c.expanded.contains(&e.path);
+                let path = e.path.clone();
+                rows.push((e, depth));
+                if open && rows.len() < 20000 {
+                    walk(c, &path, depth + 1, rows);
+                }
+            }
+        }
+        stack.clear();
+        walk(self, &root, 0, &mut rows);
+        let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
+        let active_path = self.active_doc().and_then(|d| d.path.clone());
+        let row_h = 22.0;
+        let mut clicked: Option<(Entry, bool)> = None;
+        let mut menu: Option<(Entry, &'static str)> = None;
+        egui::ScrollArea::vertical().id_salt("code-tree").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+            for (e, depth) in &rows[range] {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                let selected = self.sel.as_deref() == Some(e.path.as_path());
+                let is_active = active_path.as_deref() == Some(e.path.as_path());
+                if selected {
+                    ui.painter().rect_filled(rect, 0.0, p.sel.gamma_multiply(if p.dark { 0.8 } else { 1.0 }));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
+                } else if is_active {
+                    ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.45));
+                }
+                let x0 = rect.left() + 10.0 + *depth as f32 * 14.0;
+                // Indent guides.
+                for d in 0..*depth {
+                    let x = rect.left() + 16.0 + d as f32 * 14.0;
+                    ui.painter().vline(x, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+                }
+                let cy = rect.center().y;
+                let painter = ui.painter();
+                if e.dir {
+                    let open = self.expanded.contains(&e.path);
+                    painter.text(egui::pos2(x0 + 4.0, cy), egui::Align2::CENTER_CENTER, if open { "⏷" } else { "⏵" }, egui::FontId::proportional(10.0), p.fg3);
+                    painter.text(egui::pos2(x0 + 18.0, cy), egui::Align2::CENTER_CENTER, if open { "📂" } else { "📁" }, egui::FontId::proportional(13.0), Color32::from_rgb(0xdc, 0xb6, 0x4f));
+                } else {
+                    let (b, c) = ft_badge(&e.name);
+                    painter.text(egui::pos2(x0 + 18.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
+                }
+                let is_dirty = dirty.iter().any(|d| same_path(d, &e.path));
+                let color = if is_dirty { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg };
+                painter.text(egui::pos2(x0 + 30.0, cy), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(13.0), color);
+                if is_dirty {
+                    painter.circle_filled(egui::pos2(rect.right() - 12.0, cy), 3.5, color);
+                }
+                if resp.clicked() {
+                    clicked = Some((e.clone(), false));
+                }
+                if resp.double_clicked() {
+                    clicked = Some((e.clone(), true));
+                }
+                let e2 = e.clone();
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    let mut item = |ui: &mut egui::Ui, label: &str, what: &'static str| {
+                        if ui.button(label).clicked() {
+                            menu = Some((e2.clone(), what));
+                            ui.close();
+                        }
+                    };
+                    item(ui, "New File…", "new-file");
+                    item(ui, "New Folder…", "new-folder");
+                    ui.separator();
+                    if !e2.dir {
+                        item(ui, "Open", "open");
+                    }
+                    item(ui, "Open in Terminal", "terminal");
+                    if e2.dir {
+                        item(ui, "Open in Git", "git");
+                    }
+                    item(ui, "Reveal in Arke", "arke");
+                    ui.separator();
+                    item(ui, "Copy Path", "copy");
+                    item(ui, "Copy Relative Path", "copy-rel");
+                    ui.separator();
+                    item(ui, "Rename…      F2", "rename");
+                    item(ui, "Delete       Del", "delete");
+                });
+            }
+        });
+        // Click on empty space: context menu for the root folder.
+        let rest = ui.interact(ui.max_rect(), ui.make_persistent_id("tree-bg"), egui::Sense::click());
+        rest.context_menu(|ui| {
+            if ui.button("New File…").clicked() {
+                menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-file"));
+                ui.close();
+            }
+            if ui.button("New Folder…").clicked() {
+                menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-folder"));
+                ui.close();
+            }
+        });
+        if let Some((e, dbl)) = clicked {
+            self.sel = Some(e.path.clone());
+            if e.dir {
+                if !dbl {
+                    if !self.expanded.remove(&e.path) {
+                        self.expanded.insert(e.path.clone());
+                    }
+                    self.persist();
+                }
+            } else {
+                self.open_file(ctx, &e.path, !dbl, None);
+            }
+        }
+        if let Some((e, what)) = menu {
+            self.sel = Some(e.path.clone());
+            let dir = if e.dir { e.path.clone() } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
+            match what {
+                "new-file" => self.modal = Some(Modal::Create { dir, is_dir: false, name: String::new() }),
+                "new-folder" => self.modal = Some(Modal::Create { dir, is_dir: true, name: String::new() }),
+                "open" => self.open_file(ctx, &e.path, false, None),
+                "terminal" => {
+                    self.panel = true;
+                    self.term.get_or_insert_with(|| Terminal::embedded(dir.clone())).open_in(ctx, &dir);
+                }
+                "git" => actions.push(Action::OpenInGit(e.path.clone())),
+                "arke" => actions.push(Action::OpenInArke(e.path.clone())),
+                "copy" => ctx.copy_text(e.path.display().to_string()),
+                "copy-rel" => ctx.copy_text(self.rel(&e.path)),
+                "rename" => self.modal = Some(Modal::Rename { name: e.name.clone(), path: e.path }),
+                "delete" => self.modal = Some(Modal::Delete { path: e.path, dir: e.dir }),
+                _ => {}
+            }
+        }
+        // F2 / Delete on the selected entry while nothing has keyboard focus.
+        if ui.ui_contains_pointer() && ctx.memory(|m| m.focused().is_none()) {
+            if let Some(sel) = self.sel.clone().filter(|s| *s != root) {
+                if ctx.input(|i| i.key_pressed(Key::F2)) {
+                    self.modal = Some(Modal::Rename { name: file_name(&sel), path: sel });
+                } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                    let dir = sel.is_dir();
+                    self.modal = Some(Modal::Delete { path: sel, dir });
+                }
+            }
+        }
+    }
+
+    fn selected_dir(&self) -> PathBuf {
+        let root = self.root.clone().unwrap_or_default();
+        match &self.sel {
+            Some(s) if s.is_dir() => s.clone(),
+            Some(s) => s.parent().map(Path::to_path_buf).unwrap_or(root),
+            None => root,
+        }
+    }
+
+    fn search_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let mut go = false;
+        let mut replace = false;
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let w = (ui.available_width() - 86.0).max(60.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.sq).hint_text("Search (Enter)").desired_width(w));
+                if std::mem::take(&mut self.s_focus) {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    go = true;
+                }
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (on, label, tip) in [(&mut self.s_case, "Aa", "Match Case"), (&mut self.s_word, "ab", "Match Whole Word"), (&mut self.s_re, ".*", "Use Regular Expression")] {
+                    if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.5)).selected(*on).min_size(egui::vec2(26.0, 22.0))).on_hover_text(tip).clicked() {
+                        *on = !*on;
+                        go = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = (ui.available_width() - 96.0).max(60.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.srep).hint_text("Replace").desired_width(w));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.ctrl) {
+                    replace = true;
+                }
+                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new("Replace All").min_size(egui::vec2(88.0, 0.0))).on_hover_text("Replace in every file found and save (Ctrl+Enter)").clicked() {
+                    replace = true;
+                }
+            });
+            if !self.s_info.is_empty() {
+                ui.label(RichText::new(&self.s_info).size(11.5).color(p.fg2));
+            }
+        });
+        if go {
+            self.run_search(ctx);
+        }
+        if replace && !self.s_results.is_empty() {
+            self.modal = Some(Modal::ReplaceAll);
+        }
+        let mut open: Option<(PathBuf, usize, usize, usize)> = None;
+        let root = self.root.clone();
+        egui::ScrollArea::vertical().id_salt("code-search").auto_shrink(false).show(ui, |ui| {
+            for f in self.s_results.iter_mut() {
+                let name = file_name(&f.path);
+                let dir = root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
+                }
+                let cy = rect.center().y;
+                ui.painter().text(egui::pos2(rect.left() + 12.0, cy), egui::Align2::CENTER_CENTER, if f.open { "⏷" } else { "⏵" }, egui::FontId::proportional(10.0), p.fg3);
+                let (b, c) = ft_badge(&name);
+                ui.painter().text(egui::pos2(rect.left() + 28.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
+                let g = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), p.fg);
+                let nw = g.size().x;
+                ui.painter().galley(egui::pos2(rect.left() + 40.0, cy - g.size().y / 2.0), g, p.fg);
+                ui.painter().text(egui::pos2(rect.left() + 46.0 + nw, cy), egui::Align2::LEFT_CENTER, &dir, egui::FontId::proportional(11.5), p.fg3);
+                let badge = f.hits.len().to_string();
+                ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, badge, egui::FontId::proportional(11.0), p.fg2);
+                if resp.clicked() {
+                    f.open = !f.open;
+                }
+                if !f.open {
+                    continue;
+                }
+                for h in &f.hits {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
+                    }
+                    let chars: Vec<char> = h.text.chars().collect();
+                    let s = h.col.saturating_sub(1).min(chars.len());
+                    let e = (s + h.len).min(chars.len());
+                    let pre: String = chars[s.saturating_sub(30)..s].iter().collect::<String>().trim_start().to_string();
+                    let hit: String = chars[s..e].iter().collect();
+                    let post: String = chars[e..(e + 120).min(chars.len())].iter().collect();
+                    let font = egui::FontId::proportional(12.5);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&pre, 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg2, ..Default::default() });
+                    job.append(&hit, 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg, background: Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if p.dark { 90 } else { 70 }), ..Default::default() });
+                    job.append(&post, 0.0, egui::TextFormat { font_id: font, color: p.fg2, ..Default::default() });
+                    let g = ui.painter().layout_job(job);
+                    let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                    clip.galley(egui::pos2(rect.left() + 34.0, rect.center().y - g.size().y / 2.0), g, p.fg);
+                    if resp.on_hover_text(format!("{}: {}", h.line, h.text.trim())).clicked() {
+                        open = Some((f.path.clone(), h.line, h.col, h.len));
+                    }
+                }
+            }
+        });
+        if let Some((path, l, c, n)) = open {
+            self.open_file(ctx, &path, true, Some((l, c, n)));
+        }
+    }
+
+    fn scm_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("SOURCE CONTROL").size(11.5).strong().color(p.fg2));
+            if !self.branch.is_empty() {
+                ui.label(RichText::new(format!("⑂ {}", self.branch)).size(11.5).color(p.fg3));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if Self::icon_btn(ui, "⑂", "Open in Git") {
+                    if let Some(r) = &self.root {
+                        actions.push(Action::OpenInGit(r.clone()));
+                    }
+                }
+                if Self::icon_btn(ui, "⟳", "Refresh") {
+                    self.refresh_scm(ctx);
+                }
+            });
+        });
+        if self.scm_state == "not-repo" {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("This folder is not a git repository.").color(p.fg2));
+                if ui.button("Initialize Repository").clicked() {
+                    if let Some(r) = &self.root {
+                        let p = backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["init"] }));
+                        self.jobs.push((Job::Init, p));
+                    }
+                }
+            });
+            return;
+        }
+        let mut commit = false;
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            let r = ui.add(egui::TextEdit::multiline(&mut self.scm_msg).hint_text("Message (Ctrl+Enter to commit)").desired_rows(3).desired_width(f32::INFINITY));
+            if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                commit = true;
+            }
+            ui.add_space(4.0);
+            let b = egui::Button::new(RichText::new("✓ Commit All").color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 28.0));
+            if ui.add_enabled(!self.scm_items.is_empty(), b).clicked() {
+                commit = true;
+            }
+        });
+        if commit {
+            self.commit(ctx);
+        }
+        if !self.scm_state.is_empty() {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(&self.scm_state).color(p.fg3)));
+        }
+        let mut open_diff = None;
+        let mut open_file = None;
+        egui::ScrollArea::vertical().id_salt("code-scm").auto_shrink(false).show(ui, |ui| {
+            for (i, it) in self.scm_items.iter().enumerate() {
+                let st = if it.x == '?' { 'U' } else if it.y != ' ' { it.y } else { it.x };
+                let color = match st {
+                    'M' => Color32::from_rgb(0xd2, 0x99, 0x22),
+                    'A' | 'U' => Color32::from_rgb(0x3f, 0xb9, 0x50),
+                    'D' => Color32::from_rgb(0xe5, 0x53, 0x4b),
+                    'R' => Color32::from_rgb(0xa3, 0x71, 0xf7),
+                    _ => p.fg2,
+                };
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
+                }
+                let cy = rect.center().y;
+                let name = file_name(Path::new(&it.rel));
+                let (b, c) = ft_badge(&name);
+                ui.painter().text(egui::pos2(rect.left() + 18.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
+                let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), if st == 'D' { color } else { p.fg });
+                let nw = g.size().x;
+                ui.painter().galley(egui::pos2(rect.left() + 30.0, cy - g.size().y / 2.0), g, p.fg);
+                let dir = Path::new(&it.rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.painter().with_clip_rect(rect.shrink2(egui::vec2(24.0, 0.0))).text(egui::pos2(rect.left() + 36.0 + nw, cy), egui::Align2::LEFT_CENTER, dir, egui::FontId::proportional(11.5), p.fg3);
+                ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, st.to_string(), egui::FontId::monospace(12.0), color);
+                if resp.clicked() {
+                    open_diff = Some(i);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Open File").clicked() {
+                        open_file = Some(it.full.clone());
+                        ui.close();
+                    }
+                    if ui.button("Open Changes").clicked() {
+                        open_diff = Some(i);
+                        ui.close();
+                    }
+                    if ui.button("Copy Path").clicked() {
+                        ctx.copy_text(it.full.display().to_string());
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(i) = open_diff {
+            self.open_diff(ctx, i);
+        }
+        if let Some(f) = open_file {
+            self.open_file(ctx, &f, false, None);
+        }
+    }
+
+    // ---------------------------------------------------------------- center
+
+    fn center_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.docs.is_empty() {
+            self.welcome_ui(ui, p, ctx, actions);
+            return;
+        }
+        if self.active.is_none_or(|a| !self.docs.iter().any(|d| d.id == a)) {
+            self.active = self.docs.first().map(|d| d.id);
+        }
+        self.tabs_ui(ui, p, ctx);
+        let Some(id) = self.active else { return };
+        // Breadcrumb.
+        let crumb = self.active_doc().map(|d| match &d.path {
+            Some(path) => self.rel(path).split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ›  "),
+            None => d.name.clone(),
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new(crumb.unwrap_or_default()).size(12.0).color(p.fg3));
+        });
+        let rect = ui.available_rect_before_wrap();
+        let idx = self.docs.iter().position(|d| d.id == id).unwrap();
+        match &self.docs[idx].body {
+            Body::Loading => {
+                ui.centered_and_justified(|ui| ui.spinner());
+            }
+            Body::Binary(msg) => {
+                let msg = msg.clone();
+                let path = self.docs[idx].path.clone();
+                ui.vertical_centered(|ui| {
+                    ui.add_space(rect.height() * 0.3);
+                    ui.label(RichText::new(if msg == "Image" { "🖼" } else { "⬚" }).size(42.0).color(p.fg3));
+                    ui.label(RichText::new(if msg == "Image" { "Image files are not shown in the editor." } else { msg.as_str() }).color(p.fg2));
+                    if let Some(path) = path {
+                        ui.add_space(8.0);
+                        if ui.button("Open with the default app").clicked() {
+                            let _ = std::process::Command::new("explorer").arg(&path).spawn();
+                        }
+                    }
+                });
+            }
+            Body::Diff(_) => self.diff_ui(ui, p, idx),
+            Body::Text => {
+                self.editor_ui(ui, p, ctx, idx);
+                self.find_ui(ui, p, ctx, idx, rect);
+            }
+        }
+    }
+
+    fn welcome_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let r = ui.available_rect_before_wrap();
+        ui.vertical_centered(|ui| {
+            ui.add_space((r.height() * 0.16).max(20.0));
+            ui.label(RichText::new("</>").size(54.0).color(p.accent.gamma_multiply(0.85)));
+            ui.label(RichText::new("DevSuite Code").size(26.0).strong().color(p.fg));
+            ui.label(RichText::new("Editing evolved — in native Rust").size(13.0).color(p.fg3));
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                let w = 4.0 * 128.0;
+                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                let b = |ui: &mut egui::Ui, label: &str, primary: bool| {
+                    let btn = egui::Button::new(RichText::new(label).color(if primary { Color32::WHITE } else { p.fg })).fill(if primary { p.accent } else { p.bg2 }).corner_radius(7).min_size(egui::vec2(120.0, 32.0));
+                    ui.add(btn).clicked()
+                };
+                if b(ui, "Open Folder…", true) {
+                    self.pick(ctx, true);
+                }
+                if b(ui, "Open File…", false) {
+                    self.pick(ctx, false);
+                }
+                if b(ui, "New File", false) {
+                    self.new_untitled(None, String::new());
+                }
+                if b(ui, "Terminal", false) {
+                    self.run(ctx, Cmd::NewTerminal, actions);
+                }
+            });
+            if !self.recent.is_empty() {
+                ui.add_space(22.0);
+                ui.label(RichText::new("Recent").size(12.0).color(p.fg3));
+                for d in self.recent.clone().iter().take(6) {
+                    let label = format!("{}   {}", file_name(d), d.display());
+                    if ui.add(egui::Label::new(RichText::new(label).color(p.accent).size(13.0)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.open_folder(ctx, d.clone());
+                    }
+                }
+            }
+            ui.add_space(22.0);
+            egui::Grid::new("code-keys").num_columns(2).spacing(egui::vec2(28.0, 8.0)).show(ui, |ui| {
+                for (l, k) in [("Quick open file", "Ctrl+P"), ("Command palette", "Ctrl+Shift+P"), ("Search in folder", "Ctrl+Shift+F"), ("Toggle terminal", "Ctrl+`"), ("Switch tool", "Ctrl+1 … Ctrl+0")] {
+                    ui.label(RichText::new(l).color(p.fg2));
+                    ui.label(RichText::new(k).monospace().color(p.fg).background_color(p.bg2));
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let mut activate = None;
+        let mut close = None;
+        let mut pin = None;
+        let mut menu: Option<(u64, &'static str)> = None;
+        egui::Frame::new().fill(p.panel).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal().id_salt("code-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for d in &self.docs {
+                        let on = Some(d.id) == self.active;
+                        let font = egui::FontId::proportional(13.0);
+                        let (badge, bc) = match d.body {
+                            Body::Diff(_) => ("±", Color32::from_rgb(0xa3, 0x71, 0xf7)),
+                            _ => ft_badge(&d.name),
+                        };
+                        let name_g = ui.painter().layout_no_wrap(d.name.clone(), font.clone(), if on { p.fg } else { p.fg2 });
+                        let w = 30.0 + name_g.size().x + 30.0;
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
+                        let hover = resp.hovered();
+                        if on {
+                            ui.painter().rect_filled(rect, 0.0, p.bg);
+                            ui.painter().hline(rect.x_range(), rect.top() + 1.0, egui::Stroke::new(2.0, p.accent));
+                        } else if hover {
+                            ui.painter().rect_filled(rect, 0.0, p.bg2);
+                        }
+                        ui.painter().vline(rect.right() - 0.5, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+                        let cy = rect.center().y;
+                        ui.painter().text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(9.5), bc);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&d.name, 0.0, egui::TextFormat { font_id: font.clone(), color: if on { p.fg } else { p.fg2 }, italics: d.preview, ..Default::default() });
+                        let g = ui.painter().layout_job(job);
+                        ui.painter().galley(egui::pos2(rect.left() + 28.0, cy - g.size().y / 2.0), g, p.fg);
+                        let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, cy), egui::vec2(18.0, 18.0));
+                        let x_hover = ui.rect_contains_pointer(xr);
+                        if d.dirty && !x_hover {
+                            ui.painter().circle_filled(xr.center(), 4.0, if on { p.fg } else { p.fg2 });
+                        } else if on || hover {
+                            if x_hover {
+                                ui.painter().rect_filled(xr, 4.0, p.bg3);
+                            }
+                            ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(11.0), p.fg2);
+                        }
+                        if resp.clicked() {
+                            if x_hover {
+                                close = Some(d.id);
+                            } else {
+                                activate = Some(d.id);
+                            }
+                        }
+                        if resp.double_clicked() {
+                            pin = Some(d.id);
+                        }
+                        if resp.middle_clicked() {
+                            close = Some(d.id);
+                        }
+                        if on && self.active_changed_scroll(ctx) {
+                            resp.scroll_to_me(None);
+                        }
+                        let id = d.id;
+                        let has_path = d.path.is_some();
+                        resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
+                            ui.set_min_width(190.0);
+                            for (label, what) in [("Close        Ctrl+W", "close"), ("Close Others", "others"), ("Close All", "all")] {
+                                if ui.button(label).clicked() {
+                                    menu = Some((id, what));
+                                    ui.close();
+                                }
+                            }
+                            if has_path {
+                                ui.separator();
+                                for (label, what) in [("Copy Path", "copy"), ("Reveal in Explorer", "reveal")] {
+                                    if ui.button(label).clicked() {
+                                        menu = Some((id, what));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        });
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+        if let Some(id) = activate {
+            self.active = Some(id);
+            if let Some(d) = self.doc_mut(id) {
+                let c = d.last_cursor.map(|c| c.0).unwrap_or(0);
+                if d.is_text() {
+                    d.reveal = Some((c, c, true));
+                }
+            }
+            self.persist();
+        }
+        if let Some(id) = pin {
+            if let Some(d) = self.doc_mut(id) {
+                d.preview = false;
+            }
+        }
+        if let Some(id) = close {
+            self.close(id, false);
+        }
+        if let Some((id, what)) = menu {
+            match what {
+                "close" => self.close(id, false),
+                "others" => {
+                    for x in self.docs.iter().map(|d| d.id).filter(|x| *x != id).collect::<Vec<_>>() {
+                        self.close(x, false);
+                        if self.modal.is_some() {
+                            break;
+                        }
+                    }
+                }
+                "all" => self.run(ctx, Cmd::CloseAll, &mut vec![]),
+                "copy" => {
+                    if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
+                        ctx.copy_text(p.display().to_string());
+                    }
+                }
+                "reveal" => {
+                    if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
+                        self.reveal_in_tree(&p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// True once after the active tab changed (so its tab scrolls into view).
+    fn active_changed_scroll(&self, ctx: &egui::Context) -> bool {
+        let id = egui::Id::NULL.with("code-last-active");
+        let prev = ctx.data(|d| d.get_temp::<u64>(id));
+        let now = self.active.unwrap_or(0);
+        if prev != Some(now) {
+            ctx.data_mut(|d| d.insert_temp(id, now));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) {
+        let Body::Diff(lines) = &self.docs[idx].body else { return };
+        if lines.is_empty() {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        }
+        let font = egui::FontId::monospace(self.font - 1.0);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
+        let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
+        egui::ScrollArea::both().id_salt(("code-diff", self.docs[idx].id)).auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
+            for (k, l) in &lines[range] {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1600.0), row_h), egui::Sense::hover());
+                let (bg, fg) = match k {
+                    b'+' => (add_bg, p.fg),
+                    b'-' => (del_bg, p.fg),
+                    b'@' => (p.bg2, Color32::from_rgb(0x4f, 0x8c, 0xff)),
+                    b'\\' => (Color32::TRANSPARENT, p.fg3),
+                    _ => (Color32::TRANSPARENT, p.fg2),
+                };
+                ui.painter().rect_filled(rect, 0.0, bg);
+                ui.painter().text(egui::pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, l.replace('\t', "    "), font.clone(), fg);
+            }
+        });
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize) {
+        let font = egui::FontId::monospace(self.font);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let wrap = self.wrap;
+        let doc = &mut self.docs[idx];
+        let ed_id = egui::Id::NULL.with(("code-ed", doc.id));
+        let lines = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let gutter_w = 30.0 + 8.0 * (self.font / 13.0) * lines.to_string().len().max(3) as f32;
+
+        // Our keys (indent, outdent, auto-indent, comment) before the TextEdit sees them.
+        if ui.memory(|m| m.has_focus(ed_id)) {
+            editor_keys(ctx, ed_id, doc);
+        }
+        // Programmatic selection (open at a line, find, go to line).
+        let reveal = doc.reveal.take();
+        if let Some((a, b, focus)) = reveal {
+            let mut st = egui::TextEdit::load_state(ctx, ed_id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            egui::TextEdit::store_state(ctx, ed_id, st);
+            if focus {
+                ui.memory_mut(|m| m.request_focus(ed_id));
+            }
+        }
+        let find_ranges: Vec<(usize, usize)> = self.find.as_ref().map(|f| f.matches.clone()).unwrap_or_default();
+        let find_cur = self.find.as_ref().map(|f| f.cur);
+        let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, .. } = doc;
+        let lang = *lang;
+        let (dark, fg) = (p.dark, p.fg);
+        let mut changed = false;
+        let mut cursor_rect = None;
+        egui::ScrollArea::both().id_salt(("code-scroll", ed_id)).auto_shrink(false).show(ui, |ui| {
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let font2 = font.clone();
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
+                let mut job = hl.get(buf.as_str(), lang, dark, fg, &font2);
+                job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let avail = ui.available_size() - egui::vec2(gutter_w + 10.0, 0.0);
+            let out = ui
+                .horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(gutter_w + 10.0);
+                    egui::TextEdit::multiline(text)
+                        .id(ed_id)
+                        .font(font.clone())
+                        .code_editor()
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin { left: 0, right: 20, top: 6, bottom: 6 })
+                        .desired_width(if wrap { avail.x - 20.0 } else { f32::INFINITY })
+                        .min_size(avail)
+                        .lock_focus(true)
+                        .layouter(&mut layouter)
+                        .show(ui)
+                })
+                .inner;
+            changed = out.response.changed();
+            let clip = ui.clip_rect();
+            let galley = &out.galley;
+            let gp = out.galley_pos;
+            // Current line, find matches: painted under the text.
+            let mut under = vec![];
+            if let Some(cr) = out.cursor_range {
+                let c = galley.pos_from_cursor(cr.primary).translate(gp.to_vec2());
+                cursor_rect = Some(c);
+                if out.response.has_focus() || cr.primary.index == cr.secondary.index {
+                    let line = egui::Rect::from_min_max(egui::pos2(clip.left(), c.top()), egui::pos2(clip.right(), c.top() + row_h));
+                    under.push(egui::Shape::rect_filled(line, 0.0, if dark { Color32::from_white_alpha(9) } else { Color32::from_black_alpha(9) }));
+                }
+                let (a, b) = (cr.primary.index.0, cr.secondary.index.0);
+                *last_cursor = Some((a, b));
+            }
+            if !find_ranges.is_empty() {
+                let top = galley.cursor_from_pos(egui::vec2(0.0, clip.top() - gp.y - row_h)).index.0;
+                let bot = galley.cursor_from_pos(egui::vec2(f32::INFINITY, clip.bottom() - gp.y + row_h)).index.0;
+                let first = find_ranges.partition_point(|r| r.1 < top);
+                for (k, (a, b)) in find_ranges.iter().enumerate().skip(first) {
+                    if *a > bot {
+                        break;
+                    }
+                    let ra = galley.pos_from_cursor(CCursor::new(*a)).translate(gp.to_vec2());
+                    let rb = galley.pos_from_cursor(CCursor::new(*b)).translate(gp.to_vec2());
+                    if (ra.top() - rb.top()).abs() < 1.0 {
+                        let r = egui::Rect::from_min_max(ra.min, egui::pos2(rb.max.x.max(ra.min.x + 2.0), ra.min.y + row_h));
+                        let cur = Some(k) == find_cur;
+                        under.push(egui::Shape::rect_filled(r, 2.0, if cur { Color32::from_rgba_unmultiplied(0xf2, 0x9e, 0x4c, if dark { 150 } else { 170 }) } else { Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if dark { 60 } else { 55 }) }));
+                    }
+                }
+            }
+            ui.painter().set(bg_slot, egui::Shape::Vec(under));
+
+            // Gutter: fixed at the left edge, over horizontally scrolled text.
+            let g_rect = egui::Rect::from_min_max(egui::pos2(clip.left(), clip.top()), egui::pos2(clip.left() + gutter_w, clip.bottom()));
+            let painter = ui.painter();
+            painter.rect_filled(g_rect, 0.0, p.bg);
+            let cur_line = out.cursor_range.map(|cr| galley.layout_from_cursor(cr.primary));
+            let num_font = egui::FontId::monospace((self.font - 1.5).max(8.0));
+            let mut line = 1usize;
+            let mut new_line = true;
+            let mut line_rows: Vec<(f32, f32)> = Vec::with_capacity(lines);
+            let cur_row = cur_line.map(|c| c.row);
+            let mut cur_line_no = 0;
+            for (ri, row) in galley.rows.iter().enumerate() {
+                let r = row.rect().translate(gp.to_vec2());
+                if new_line {
+                    line_rows.push((r.top(), r.top() + row_h));
+                    if r.bottom() >= clip.top() && r.top() <= clip.bottom() {
+                        let is_cur = cur_row.is_some_and(|cr| {
+                            // The cursor's line: the logical line containing its row.
+                            let mut k = cr;
+                            while k > 0 && !galley.rows[k - 1].ends_with_newline {
+                                k -= 1;
+                            }
+                            k == ri
+                        });
+                        if is_cur {
+                            cur_line_no = line;
+                        }
+                        painter.text(egui::pos2(g_rect.right() - 14.0, r.top() + row_h / 2.0), egui::Align2::RIGHT_CENTER, line.to_string(), num_font.clone(), if is_cur { p.fg } else { p.fg3 });
+                    }
+                } else if let Some(last) = line_rows.last_mut() {
+                    last.1 = r.top() + row_h;
+                }
+                new_line = row.ends_with_newline;
+                if row.ends_with_newline {
+                    line += 1;
+                }
+            }
+            let _ = cur_line_no;
+            // Git change bars.
+            for [kind, start, n] in gutter.iter().copied() {
+                let x = g_rect.right() - 6.0;
+                if kind == 2 {
+                    if let Some((t, _)) = line_rows.get(start.saturating_sub(1) as usize) {
+                        let y = *t;
+                        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x - 3.0, y - 4.0), egui::pos2(x + 3.0, y), egui::pos2(x - 3.0, y + 4.0)], Color32::from_rgb(0xe5, 0x53, 0x4b), egui::Stroke::NONE));
+                    }
+                    continue;
+                }
+                let (a, b) = (start.saturating_sub(1) as usize, (start + n).saturating_sub(1) as usize);
+                if let (Some(t), Some(bt)) = (line_rows.get(a), line_rows.get(b.saturating_sub(1).max(a))) {
+                    let r = egui::Rect::from_min_max(egui::pos2(x - 1.5, t.0), egui::pos2(x + 1.5, bt.1));
+                    painter.rect_filled(r, 0.0, if kind == 0 { Color32::from_rgb(0x3f, 0xb9, 0x50) } else { Color32::from_rgb(0x4f, 0x8c, 0xff) });
+                }
+            }
+            painter.vline(g_rect.right() - 0.5, g_rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.5)));
+            if let Some((a, b, _)) = reveal {
+                let ra = galley.pos_from_cursor(CCursor::new(a)).translate(gp.to_vec2());
+                let rb = galley.pos_from_cursor(CCursor::new(b)).translate(gp.to_vec2());
+                // Scroll vertically to center it; horizontally only when it is out of view.
+                let target = ra.union(rb);
+                let x = if target.left() < clip.left() + gutter_w || target.right() > clip.right() { target.expand2(egui::vec2(60.0, 0.0)).x_range() } else { clip.x_range() };
+                let y = target.expand2(egui::vec2(0.0, row_h * 2.0)).y_range();
+                ui.scroll_to_rect(egui::Rect::from_x_y_ranges(x, y), Some(egui::Align::Center));
+            }
+        });
+        let _ = cursor_rect;
+        if let Some((a, b)) = *last_cursor {
+            let ba = byte_of(text, a.min(b));
+            let ls = line_start(text, byte_of(text, a));
+            let l = text[..ls].bytes().filter(|x| *x == b'\n').count() + 1;
+            let col = text[ls..byte_of(text, a)].chars().count() + 1;
+            let _ = ba;
+            *pos = (l, col, a.abs_diff(b));
+        }
+        if changed {
+            *dirty = *text != *saved;
+            *preview = false;
+            *edited = Some(Instant::now());
+            self.persist_at = Some(Instant::now());
+        }
+    }
+
+    fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, area: egui::Rect) {
+        let Some(f) = self.find.as_mut() else { return };
+        let doc = &mut self.docs[idx];
+        // Recompute matches when the query, options or text change.
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&f.q, f.case, f.word, f.regex, doc.id, &doc.text).hash(&mut h);
+            let key = h.finish();
+            if key != f.key {
+                f.key = key;
+                f.matches.clear();
+                f.error = None;
+                if !f.q.is_empty() {
+                    let pat = if f.regex { f.q.clone() } else { regex::escape(&f.q) };
+                    let pat = if f.word { format!(r"\b{pat}\b") } else { pat };
+                    match regex::RegexBuilder::new(&pat).case_insensitive(!f.case).multi_line(true).build() {
+                        Ok(re) => {
+                            // Byte ranges to char ranges in one walk.
+                            let (mut bi, mut ci) = (0usize, 0usize);
+                            for m in re.find_iter(&doc.text).take(20000) {
+                                if m.start() == m.end() {
+                                    continue;
+                                }
+                                ci += doc.text[bi..m.start()].chars().count();
+                                let a = ci;
+                                ci += doc.text[m.start()..m.end()].chars().count();
+                                bi = m.end();
+                                f.matches.push((a, ci));
+                            }
+                        }
+                        Err(e) => f.error = Some(e.to_string()),
+                    }
+                }
+                let c = doc.last_cursor.map(|c| c.0.min(c.1)).unwrap_or(0);
+                f.cur = f.matches.iter().position(|m| m.0 >= c).unwrap_or(0);
+                if let Some(m) = f.matches.get(f.cur) {
+                    doc.reveal = Some((m.0, m.1, false));
+                }
+            }
+        }
+        let mut close = false;
+        let mut step = 0i32;
+        let mut replace_one = false;
+        let mut replace_all = false;
+        let w = 500.0;
+        let pos = egui::pos2(area.right() - w - 24.0, area.top() + 2.0);
+        egui::Area::new(egui::Id::NULL.with("code-find")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text("Toggle Replace").clicked() {
+                        f.replace = !f.replace;
+                    }
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text("Find").desired_width(180.0));
+                    if std::mem::take(&mut f.focus) {
+                        r.request_focus();
+                        if let Some(mut st) = egui::TextEdit::load_state(ctx, r.id) {
+                            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(f.q.chars().count()))));
+                            st.store(ctx, r.id);
+                        }
+                    }
+                    if r.has_focus() {
+                        ui.input_mut(|i| {
+                            if i.consume_key(Modifiers::SHIFT, Key::Enter) {
+                                step = -1;
+                            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                                step = 1;
+                            }
+                        });
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                        r.request_focus();
+                    }
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (on, label, tip) in [(&mut f.case, "Aa", "Match Case"), (&mut f.word, "ab", "Match Whole Word"), (&mut f.regex, ".*", "Use Regular Expression")] {
+                        if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.0)).selected(*on).min_size(egui::vec2(24.0, 20.0))).on_hover_text(tip).clicked() {
+                            *on = !*on;
+                        }
+                    }
+                    let info = if let Some(e) = &f.error {
+                        RichText::new(if e.len() > 12 { "bad regex" } else { e }).color(Color32::from_rgb(0xe5, 0x53, 0x4b))
+                    } else if f.q.is_empty() {
+                        RichText::new("").color(p.fg3)
+                    } else if f.matches.is_empty() {
+                        RichText::new("No results").color(Color32::from_rgb(0xe5, 0x53, 0x4b))
+                    } else {
+                        RichText::new(format!("{} of {}", f.cur + 1, f.matches.len())).color(p.fg2)
+                    };
+                    ui.label(info.size(11.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Close (Escape)").clicked() {
+                            close = true;
+                        }
+                        if ui.small_button("↓").on_hover_text("Next (Enter)").clicked() {
+                            step = 1;
+                        }
+                        if ui.small_button("↑").on_hover_text("Previous (Shift+Enter)").clicked() {
+                            step = -1;
+                        }
+                    });
+                });
+                if f.replace {
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text("Replace").desired_width(180.0));
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            replace_one = true;
+                            r.request_focus();
+                        }
+                        if ui.small_button("Replace").clicked() {
+                            replace_one = true;
+                        }
+                        if ui.small_button("Replace All").clicked() {
+                            replace_all = true;
+                        }
+                    });
+                }
+            });
+        });
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            close = true;
+        }
+        if step != 0 && !f.matches.is_empty() {
+            let n = f.matches.len() as i32;
+            f.cur = (f.cur as i32 + step).rem_euclid(n) as usize;
+            let m = f.matches[f.cur];
+            doc.reveal = Some((m.0, m.1, false));
+        }
+        if (replace_one || replace_all) && !f.matches.is_empty() {
+            let pat = if f.regex { f.q.clone() } else { regex::escape(&f.q) };
+            let pat = if f.word { format!(r"\b{pat}\b") } else { pat };
+            if let Ok(re) = regex::RegexBuilder::new(&pat).case_insensitive(!f.case).multi_line(true).build() {
+                if replace_all {
+                    let n = f.matches.len();
+                    let out = if f.regex { re.replace_all(&doc.text, f.rep.as_str()).into_owned() } else { re.replace_all(&doc.text, regex::NoExpand(&f.rep)).into_owned() };
+                    doc.text = out;
+                    self.toast = Some((format!("Replaced {n} occurrences"), true, Instant::now()));
+                } else {
+                    let (a, b) = f.matches[f.cur];
+                    let (ba, bb) = (byte_of(&doc.text, a), byte_of(&doc.text, b));
+                    let piece = doc.text[ba..bb].to_string();
+                    let rep = if f.regex { re.replace(&piece, f.rep.as_str()).into_owned() } else { f.rep.clone() };
+                    doc.text.replace_range(ba..bb, &rep);
+                    let e = a + rep.chars().count();
+                    doc.reveal = Some((e, e, false));
+                }
+                doc.dirty = doc.text != doc.saved;
+                doc.edited = Some(Instant::now());
+                doc.preview = false;
+            }
+        }
+        if close {
+            self.find = None;
+            let c = doc.last_cursor.unwrap_or((0, 0));
+            doc.reveal = Some((c.0, c.1, true));
+        }
+    }
+
+    // ---------------------------------------------------------------- status bar
+
+    fn status_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let item = |ui: &mut egui::Ui, text: String, tip: &str| ui.add(egui::Button::new(RichText::new(text).size(12.0).color(p.fg2)).frame(false)).on_hover_text(tip).clicked();
+            let left = if !self.branch.is_empty() {
+                format!("⑂ {}", self.branch)
+            } else if let Some(r) = &self.root {
+                file_name(r)
+            } else {
+                "No folder".into()
+            };
+            if item(ui, left, "Open in Git") {
+                if let Some(r) = &self.root {
+                    actions.push(Action::OpenInGit(r.clone()));
+                }
+            }
+            if !self.jobs.is_empty() {
+                ui.add(egui::Spinner::new().size(11.0));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if item(ui, "⌨".into(), "Toggle Terminal (Ctrl+`)") {
+                    self.panel = !self.panel;
+                    self.persist();
+                }
+                let doc = self.active_doc().filter(|d| d.is_text()).map(|d| (d.lang.name(), d.crlf, d.encoding.clone(), d.indent.clone(), d.pos));
+                if let Some((lang, crlf, encoding, indent, (l, c, n))) = doc {
+                    if item(ui, lang.to_string(), "Select Language Mode") {
+                        self.run(ctx, Cmd::Lang, actions);
+                    }
+                    if item(ui, if crlf { "CRLF".into() } else { "LF".into() }, "Toggle End of Line Sequence") {
+                        self.run(ctx, Cmd::Eol, actions);
+                    }
+                    let enc = match encoding.as_str() {
+                        "utf-8" => "UTF-8",
+                        "utf-8-bom" => "UTF-8 with BOM",
+                        "utf-16le" => "UTF-16 LE",
+                        "utf-16be" => "UTF-16 BE",
+                        "windows-1252" => "Windows 1252",
+                        x => x,
+                    };
+                    item(ui, enc.to_string(), "Encoding");
+                    item(ui, if indent == "\t" { "Tab Size: 4".into() } else { format!("Spaces: {}", indent.len()) }, "Indentation");
+                    let pos = if n > 0 { format!("Ln {l}, Col {c} ({n} selected)") } else { format!("Ln {l}, Col {c}") };
+                    if item(ui, pos, "Go to Line (Ctrl+G)") {
+                        self.run(ctx, Cmd::GotoLine, actions);
+                    }
+                }
+                let on = self.auto_save != AutoSave::Off;
+                let b = ui.add(egui::Button::new(RichText::new(self.auto_save.label()).size(12.0).color(if on { p.accent } else { p.fg3 })).frame(false)).on_hover_text("Click to change auto save (Off / After delay / On focus change)");
+                if b.clicked() {
+                    self.run(ctx, Cmd::AutoSave, actions);
+                }
+                if self.wrap {
+                    ui.label(RichText::new("Wrap").size(12.0).color(p.fg3));
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- overlays
+
+    fn quick_ui(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<Action>) {
+        let Some(q) = self.quick.as_mut() else { return };
+        // Items for the current text.
+        #[derive(Clone)]
+        enum It {
+            File(String),
+            Line(usize),
+            Cmd(usize),
+            Lang(Lang),
+            Recent(PathBuf),
+        }
+        let mut items: Vec<(String, String, String, It)> = vec![];
+        let text = q.q.clone();
+        match q.mode {
+            QMode::Files if text.starts_with(':') => {
+                if let Ok(n) = text[1..].trim().parse::<usize>() {
+                    items.push((format!("Go to line {n}"), String::new(), String::new(), It::Line(n)));
+                } else if let Some(d) = self.active_doc() {
+                    items.push((format!("Type a line number between 1 and {}", d.text.lines().count().max(1)), String::new(), String::new(), It::Line(0)));
+                }
+            }
+            QMode::Files => match &self.files {
+                None => items.push(("Indexing files…".into(), String::new(), String::new(), It::Line(0))),
+                Some(files) => {
+                    let mut scored: Vec<(i32, &String)> = if text.is_empty() {
+                        let open: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).filter_map(|p| p.strip_prefix(self.root.as_ref()?).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).collect();
+                        files.iter().filter(|f| open.contains(f)).chain(files.iter().filter(|f| !open.contains(f)).take(60)).map(|f| (0, f)).collect()
+                    } else {
+                        let mut v: Vec<(i32, &String)> = files.iter().filter_map(|f| fuzzy(&text, f).map(|s| (s, f))).collect();
+                        v.sort_by(|a, b| b.0.cmp(&a.0));
+                        v.truncate(80);
+                        v
+                    };
+                    scored.dedup_by(|a, b| a.1 == b.1);
+                    for (_, f) in scored {
+                        let name = f.rsplit('/').next().unwrap_or(f).to_string();
+                        items.push((name, f.clone(), String::new(), It::File(f.clone())));
+                    }
+                }
+            },
+            QMode::Commands => {
+                let mut v: Vec<(i32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| fuzzy(&text, c.0).map(|s| (s, i))).collect();
+                if !text.is_empty() {
+                    v.sort_by(|a, b| b.0.cmp(&a.0));
+                }
+                for (_, i) in v {
+                    items.push((COMMANDS[i].0.to_string(), String::new(), COMMANDS[i].1.to_string(), It::Cmd(i)));
+                }
+                for r in self.recent.iter().take(8) {
+                    let label = format!("Open Recent: {}", file_name(r));
+                    if fuzzy(&text, &label).is_some() {
+                        items.push((label, r.display().to_string(), String::new(), It::Recent(r.clone())));
+                    }
+                }
+            }
+            QMode::Lang => {
+                for l in Lang::ALL {
+                    if fuzzy(&text, l.name()).is_some() {
+                        items.push((l.name().to_string(), String::new(), String::new(), It::Lang(l)));
+                    }
+                }
+            }
+        }
+        let q = self.quick.as_mut().unwrap();
+        q.sel = q.sel.min(items.len().saturating_sub(1));
+        // The popup sizes itself from the previous frame: draw once more when the list changes.
+        let count_id = egui::Id::NULL.with("code-quick-count");
+        if ctx.data(|d| d.get_temp::<usize>(count_id)) != Some(items.len()) {
+            ctx.data_mut(|d| d.insert_temp(count_id, items.len()));
+            ctx.request_repaint();
+        }
+        let list_h = (items.len().min(200) as f32 * 26.0 + 4.0).min(420.0);
+        let mut chosen: Option<It> = None;
+        let mut close = false;
+        let r = ctx.content_rect();
+        let w = 620.0_f32.min(r.width() - 120.0);
+        let placeholder = match q.mode {
+            QMode::Files => "Search files by name (type : to go to a line)",
+            QMode::Commands => "> Type a command",
+            QMode::Lang => "Select language mode",
+        };
+        let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(r.center().x - w / 2.0 + 34.0, r.top() + 46.0)).show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(8).shadow(ui.visuals().window_shadow).show(ui, |ui| {
+                ui.set_width(w);
+                let te = ui.add(egui::TextEdit::singleline(&mut q.q).hint_text(placeholder).desired_width(f32::INFINITY).font(egui::FontId::proportional(14.0)));
+                if std::mem::take(&mut q.focus) {
+                    te.request_focus();
+                    if let Some(mut st) = egui::TextEdit::load_state(ctx, te.id) {
+                        let n = q.q.chars().count();
+                        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(n))));
+                        st.store(ctx, te.id);
+                    }
+                }
+                if te.changed() {
+                    q.sel = 0;
+                }
+                ui.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        q.sel = (q.sel + 1).min(items.len().saturating_sub(1));
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        q.sel = q.sel.saturating_sub(1);
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Enter) {
+                        chosen = items.get(q.sel).map(|x| x.3.clone());
+                        close = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        close = true;
+                    }
+                });
+                if te.lost_focus() && !close {
+                    te.request_focus();
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink(false).show(ui, |ui| {
+                    for (i, (label, desc, key, it)) in items.iter().enumerate().take(200) {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                        let on = i == q.sel;
+                        if on {
+                            ui.painter().rect_filled(rect, 6.0, p.sel);
+                            resp.scroll_to_me(None);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, p.bg2);
+                        }
+                        let cy = rect.center().y;
+                        let mut x = rect.left() + 10.0;
+                        if let It::File(_) = it {
+                            let (b, c) = ft_badge(label);
+                            ui.painter().text(egui::pos2(x + 6.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
+                            x += 20.0;
+                        }
+                        let g = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(13.5), p.fg);
+                        let lw = g.size().x;
+                        ui.painter().galley(egui::pos2(x, cy - g.size().y / 2.0), g, p.fg);
+                        if !desc.is_empty() {
+                            ui.painter().with_clip_rect(rect).text(egui::pos2(x + lw + 10.0, cy), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(12.0), p.fg3);
+                        }
+                        if !key.is_empty() {
+                            ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, key, egui::FontId::monospace(11.5), p.fg2);
+                        }
+                        if resp.clicked() {
+                            chosen = Some(it.clone());
+                            close = true;
+                        }
+                    }
+                });
+            });
+        });
+        // Click outside closes.
+        if ctx.input(|i| i.pointer.any_pressed()) && !ctx.rect_contains_pointer(area.response.layer_id, area.response.rect) {
+            close = true;
+        }
+        if close {
+            self.quick = None;
+        }
+        match chosen {
+            Some(It::File(f)) => {
+                if let Some(root) = self.root.clone() {
+                    self.open_file(ctx, &root.join(f.replace('/', "\\")), false, None);
+                }
+            }
+            Some(It::Line(n)) if n > 0 => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        let c = char_at_line(&d.text, n, 1);
+                        d.reveal = Some((c, c, true));
+                    }
+                }
+            }
+            Some(It::Cmd(i)) => self.run(ctx, COMMANDS[i].2, actions),
+            Some(It::Lang(l)) => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        d.lang = l;
+                    }
+                }
+            }
+            Some(It::Recent(r)) => self.open_folder(ctx, r),
+            _ => {}
+        }
+    }
+
+    fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(modal) = self.modal.as_mut() else { return };
+        let mut result: Option<bool> = None;
+        let mut dont_save = false;
+        let resp = egui::Modal::new(egui::Id::NULL.with("code-modal")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(420.0);
+            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            match modal {
+                Modal::Create { dir, is_dir, name } => {
+                    ui.label(RichText::new(if *is_dir { "New Folder" } else { "New File" }).size(16.0).strong());
+                    ui.label(RichText::new(dir.display().to_string()).size(11.5).color(p.fg3));
+                    ui.add_space(8.0);
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("name, or path/with/folders").desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if enter && !name.trim().is_empty() {
+                        result = Some(true);
+                    }
+                }
+                Modal::Rename { path, name } => {
+                    ui.label(RichText::new("Rename").size(16.0).strong());
+                    ui.label(RichText::new(path.display().to_string()).size(11.5).color(p.fg3));
+                    ui.add_space(8.0);
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if enter && !name.trim().is_empty() {
+                        result = Some(true);
+                    }
+                }
+                Modal::Delete { path, dir } => {
+                    ui.label(RichText::new("Delete").size(16.0).strong());
+                    ui.add_space(6.0);
+                    ui.label(format!("Permanently delete \"{}\"{}?", file_name(path), if *dir { " and everything in it" } else { "" }));
+                    ui.label(RichText::new("This cannot be undone.").color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                }
+                Modal::CloseDirty { id } => {
+                    let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
+                    ui.label(RichText::new("Code").size(16.0).strong());
+                    ui.add_space(6.0);
+                    ui.label(format!("Save the changes to \"{name}\"?"));
+                    ui.label(RichText::new("Your changes are lost if you don't save them.").color(p.fg2));
+                }
+                Modal::ReplaceAll => {
+                    let n: usize = self.s_results.iter().map(|f| f.hits.len()).sum();
+                    ui.label(RichText::new("Replace in Folder").size(16.0).strong());
+                    ui.add_space(6.0);
+                    ui.label(format!("Replace {n} occurrences of \"{}\" with \"{}\" in {} files?", self.sq, self.srep, self.s_results.len()));
+                    ui.label(RichText::new("Files with unsaved changes are skipped.").color(p.fg2));
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (ok, danger) = match modal {
+                        Modal::Create { .. } => ("Create", false),
+                        Modal::Rename { .. } => ("Rename", false),
+                        Modal::Delete { .. } => ("Delete", true),
+                        Modal::CloseDirty { .. } => ("Save", false),
+                        Modal::ReplaceAll => ("Replace All", true),
+                    };
+                    let fill = if danger { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.accent };
+                    if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(fill).corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
+                        result = Some(true);
+                    }
+                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new("Don't Save").corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
+                        dont_save = true;
+                        result = Some(true);
+                    }
+                    if ui.add(egui::Button::new("Cancel").corner_radius(6).min_size(egui::vec2(76.0, 28.0))).clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        });
+        if resp.should_close() && result.is_none() {
+            result = Some(false);
+        }
+        let Some(ok) = result else { return };
+        let modal = self.modal.take().unwrap();
+        if !ok {
+            return;
+        }
+        match modal {
+            Modal::Create { dir, is_dir, name } => {
+                let path = dir.join(name.trim().replace('/', "\\"));
+                let res = if path.exists() {
+                    Err("already exists".to_string())
+                } else if is_dir {
+                    std::fs::create_dir_all(&path).map_err(|e| e.to_string())
+                } else {
+                    path.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&path, b"")).map_err(|e| e.to_string())
+                };
+                match res {
+                    Ok(()) => {
+                        self.expanded.insert(dir);
+                        self.refresh_tree();
+                        self.sel = Some(path.clone());
+                        if !is_dir {
+                            self.open_file(ctx, &path, false, None);
+                        }
+                    }
+                    Err(e) => self.toast(e, false),
+                }
+            }
+            Modal::Rename { path, name } => {
+                let to = path.with_file_name(name.trim());
+                if to.exists() {
+                    self.toast("A file or folder with that name already exists", false);
+                    return;
+                }
+                match std::fs::rename(&path, &to) {
+                    Ok(()) => {
+                        for d in self.docs.iter_mut() {
+                            if let Some(dp) = d.path.clone() {
+                                if let Ok(rest) = dp.strip_prefix(&path) {
+                                    let np = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                                    d.name = file_name(&np);
+                                    d.path = Some(np);
+                                }
+                            }
+                        }
+                        if self.expanded.remove(&path) {
+                            self.expanded.insert(to.clone());
+                        }
+                        self.sel = Some(to);
+                        self.refresh_tree();
+                        self.persist();
+                    }
+                    Err(e) => self.toast(e.to_string(), false),
+                }
+            }
+            Modal::Delete { path, dir } => {
+                let res = if dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                match res {
+                    Ok(()) => {
+                        let gone: Vec<u64> = self.docs.iter().filter(|d| d.path.as_ref().is_some_and(|p| p.starts_with(&path))).map(|d| d.id).collect();
+                        for id in gone {
+                            self.close(id, true);
+                        }
+                        self.sel = None;
+                        self.refresh_tree();
+                    }
+                    Err(e) => self.toast(e.to_string(), false),
+                }
+            }
+            Modal::CloseDirty { id } => {
+                if dont_save {
+                    self.close(id, true);
+                } else {
+                    let has_path = self.docs.iter().find(|d| d.id == id).is_some_and(|d| d.path.is_some());
+                    self.save(ctx, id);
+                    if has_path {
+                        self.close(id, true);
+                    }
+                }
+            }
+            Modal::ReplaceAll => self.replace_in_folder(ctx),
+        }
+    }
+}
+
+/// Calls the in-process backend from inside a spawned job.
+async fn backend_call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    backend::call_async(method, path, body).await
+}
+
+// ------------------------------------------------------------------ editing keys
+
+fn sel_range(ctx: &egui::Context, id: egui::Id, t: &str) -> (usize, usize) {
+    let st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let r = st.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(t.chars().count())));
+    let (a, b) = (r.primary.index.0, r.secondary.index.0);
+    (a.min(b), a.max(b))
+}
+
+fn set_sel(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+    egui::TextEdit::store_state(ctx, id, st);
+}
+
+/// Line block covered by the selection: byte range from the first line's start to the last line's end.
+fn block(t: &str, a: usize, b: usize) -> (usize, usize) {
+    let (ba, mut bb) = (byte_of(t, a), byte_of(t, b));
+    if bb > ba && t[..bb].ends_with('\n') {
+        bb -= 1;
+    }
+    (line_start(t, ba), line_end(t, bb))
+}
+
+fn mark_edit(d: &mut Doc) {
+    d.dirty = d.text != d.saved;
+    d.edited = Some(Instant::now());
+    d.preview = false;
+}
+
+fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
+    let (tab, shift_tab, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Enter)));
+    if !(tab || shift_tab || enter) {
+        return;
+    }
+    let (a, b) = sel_range(ctx, id, &d.text);
+    let unit = d.indent.clone();
+    let uw = if unit == "\t" { 1 } else { unit.len() };
+    let t = &mut d.text;
+    if enter {
+        let (ba, bb) = (byte_of(t, a), byte_of(t, b));
+        let ls = line_start(t, ba);
+        let lead: String = t[ls..ba].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let before = t[ls..ba].trim_end().chars().last();
+        let after = t[bb..].chars().next();
+        let opens = matches!(before, Some('{' | '[' | '(')) || (before == Some(':') && matches!(d.lang, Lang::Python | Lang::Yaml));
+        let mut ins = format!("\n{lead}");
+        let mut caret = a + ins.chars().count();
+        if opens {
+            ins.push_str(&unit);
+            caret += unit.chars().count();
+            if matches!((before, after), (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')'))) {
+                ins.push_str(&format!("\n{lead}"));
+            }
+        }
+        t.replace_range(ba..bb, &ins);
+        set_sel(ctx, id, caret, caret);
+    } else if tab && a == b || tab && !t[byte_of(t, a)..byte_of(t, b)].contains('\n') {
+        let (ba, bb) = (byte_of(t, a), byte_of(t, b));
+        let ins = if unit == "\t" {
+            "\t".to_string()
+        } else {
+            let col = t[line_start(t, ba)..ba].chars().count();
+            " ".repeat(uw - col % uw)
+        };
+        t.replace_range(ba..bb, &ins);
+        let c = a + ins.chars().count();
+        set_sel(ctx, id, c, c);
+    } else {
+        // Indent / outdent every line in the selection.
+        let (s, e) = block(t, a, b);
+        let lines: Vec<String> = t[s..e]
+            .split('\n')
+            .map(|l| {
+                if tab {
+                    if l.is_empty() { l.to_string() } else { format!("{unit}{l}") }
+                } else if let Some(r) = l.strip_prefix('\t') {
+                    r.to_string()
+                } else {
+                    let n = l.len() - l.trim_start_matches(' ').len();
+                    l[n.min(uw)..].to_string()
+                }
+            })
+            .collect();
+        let new = lines.join("\n");
+        let cs = char_of(t, s);
+        t.replace_range(s..e, &new);
+        if a == b {
+            // Shift+Tab on a single line keeps the caret on its text.
+            let delta = (e - s) as i64 - new.len() as i64;
+            let c = (a as i64 - delta).max(cs as i64) as usize;
+            set_sel(ctx, id, c, c);
+        } else {
+            set_sel(ctx, id, cs, cs + new.chars().count());
+        }
+    }
+    mark_edit(d);
+}
+
+fn toggle_comment(ctx: &egui::Context, id: egui::Id, d: &mut Doc, (a, b): (usize, usize)) {
+    let Some(tok) = d.lang.line_comment() else { return };
+    let (a, b) = (a.min(b), a.max(b));
+    let t = &mut d.text;
+    let (s, e) = block(t, a, b);
+    let block_lines: Vec<&str> = t[s..e].split('\n').collect();
+    let all = block_lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(tok.trim_end()));
+    let min_indent = block_lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let new: Vec<String> = block_lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.to_string()
+            } else if all {
+                let n = l.len() - l.trim_start().len();
+                let rest = &l[n + tok.trim_end().len()..];
+                format!("{}{}", &l[..n], rest.strip_prefix(' ').unwrap_or(rest))
+            } else {
+                format!("{}{} {}", &l[..min_indent], tok.trim_end(), &l[min_indent..])
+            }
+        })
+        .collect();
+    let new = new.join("\n");
+    let cs = char_of(t, s);
+    t.replace_range(s..e, &new);
+    if a == b {
+        let c = (cs + new.chars().count()).min(a + if all { 0 } else { tok.trim_end().len() + 1 });
+        let c = if all { a.saturating_sub(tok.trim_end().len() + 1).max(cs) } else { c };
+        set_sel(ctx, id, c, c);
+    } else {
+        set_sel(ctx, id, cs, cs + new.chars().count());
+    }
+    mark_edit(d);
+}

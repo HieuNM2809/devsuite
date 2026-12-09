@@ -29,4 +29,5 @@ rfd = { version = "0.15", default-features = false }
 usvg = "0.47"
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }
 vt100 = "0.18"
+regex = "1"
 portable-pty = "0.9"

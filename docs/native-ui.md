@@ -23,10 +23,11 @@ that window costs about 315 MB while the tab is open.
 | `main.rs` | Window, sidebar (Ctrl+1..0), animated tool switch, appearance presets, test switches |
 | `theme.rs` | The 8 presets shared with the WebView app, widget style, fonts (Segoe UI, Consolas) |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
-| `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs` | One file per tool |
+| `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs`, `code.rs` | One file per tool |
+| `syntax.rs` | Code's syntax colors: one hand-written single-pass lexer for 28 languages (no regex, no syntect), cached per text so typing only re-lexes when the text changes |
 
 Each tool is created the first time its tab opens. Its settings are saved next to the
-WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json` and `native-terminal.json`.
+WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json`, `native-terminal.json` and `native-code.json` (open folder, tabs, unsaved drafts).
 
 ## Look and motion
 
@@ -51,22 +52,24 @@ WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native
 | Database | done (core) | Strata engine in-process, with the same connection profiles as the Strata app: connections (add/edit/test/delete), database and object tree with filter, table data (WHERE filter, sort, 200-row pages), structure, DDL, SQL query tabs (Ctrl+Enter runs the selection), result grids |
 | API | done (core) | Reads the Relay workspace (collections, environments, globals) with DevSuite's built-in session, sends requests from Rust (reqwest), saves back to Relay on Ctrl+S. Supports {{variables}} including $guid/$timestamp/$isoTimestamp/$randomInt, :path variables, params synced with the URL, headers, raw/JSON/urlencoded/form-data text/GraphQL bodies, auth inherit/bearer/basic/API key, highlighted JSON response |
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, templates, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
-| Code | not started | |
+| Code | done (core) | Explorer (new file/folder, rename F2, delete, copy path, open in Terminal/Git/Arke), tabs (preview tab, dirty dot, middle-click close, close others/all), editor with line numbers, syntax colors, current line, git change bars, Tab/Shift+Tab indent, auto-indent on Enter, Ctrl+/ comment, word wrap (Alt+Z), font size; find/replace in the file (Ctrl+F/H, case/word/regex), go to line (Ctrl+G), search and replace in the folder (Ctrl+Shift+F/H), quick open (Ctrl+P), command palette (Ctrl+Shift+P), Source Control (changes, diff tab, commit all, init), terminal panel (Ctrl+`), status bar (branch, position, indent, encoding, CRLF/LF, language), auto save (off / after delay / on focus change), encodings kept on save, files changed on disk reloaded, session and unsaved drafts restored |
 | Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+-), clear, restart after exit, "Open terminal here" from OneDrive |
 
-Until a tool is ported, its tab offers to open the WebView app.
+Every tool now has a native tab. The lists below are what the WebView app still does better.
 
 ## Not ported yet
 
 This list compares the native tools with the WebView app (`web/public/js/views`), Strata and Relay.
 Until these exist natively, use the WebView app for them.
 
-### Whole tools
+### Code (compared with Monaco in the WebView app)
 
-- **Code** (Monaco in the WebView app). Missing: the explorer, editor tabs, quick open (Ctrl+P),
-  search and replace across a folder, go to line, format, CRLF/LF, language switch, Markdown
-  preview (with Mermaid blocks), Source Control panel, built-in terminal panel, AI agent
-  launchers, open in Git or Arke.
+- IntelliSense, error markers, format document, multiple cursors, minimap, sticky scroll, bracket
+  pair colors, code folding.
+- Markdown preview (with Mermaid blocks) and image preview. Images open in the default app.
+- Side-by-side diff (the native diff tab is a colored unified diff), split editors, dragging tabs.
+- Git blame and file history from the explorer.
+- Very large files (several MB) are slow to edit: colors are turned off above 2 MB.
 
 
 ### Terminal
@@ -86,7 +89,7 @@ Until these exist natively, use the WebView app for them.
 - Add to .gitignore.
 - Review mode with comments, and the pre-commit code analysis.
 - Load older commits beyond the first page.
-- Open a file in Code.
+- Open a file in Code from a commit.
 
 ### Linux
 
@@ -95,7 +98,7 @@ Until these exist natively, use the WebView app for them.
 
 ### OneDrive
 
-- Open in Code (waits for the Code tool), open in Git.
+- Open in Git.
 
 ### Arke
 
@@ -136,6 +139,8 @@ These environment switches let the app be checked without taking over the screen
 | `DEVSUITE_NATIVE_API_SEND=<url>` | Opens a new GET request for that URL in the API tab and sends it |
 | `DEVSUITE_NATIVE_TERM_RUN=<command>` | Types that command into the first terminal tab |
 | `DEVSUITE_NATIVE_MERMAID=<template>` | Starts the Mermaid tab on that template (Flowchart, Sequence, ER, Gantt, …) |
+| `DEVSUITE_NATIVE_CODE_OPEN=<folder or file>` | Opens it in the Code tab and does not save the Code session |
+| `DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term` | With `CODE_OPEN`: shows those panes and overlays for a screenshot |
 
 ## Build
 

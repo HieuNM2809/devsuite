@@ -132,6 +132,9 @@ impl OneDrive {
                         let _ = std::process::Command::new("explorer.exe").arg("https://onedrive.live.com/").spawn();
                     }
                     if let Some(c) = self.cwd.clone() {
+                        if ui.button("Code").on_hover_text("Open this folder in Code").clicked() {
+                            actions.push(Action::OpenInCode(c.clone()));
+                        }
                         if ui.button("Terminal").on_hover_text("Open a terminal in this folder").clicked() {
                             actions.push(Action::OpenTerminal(c.clone()));
                         }
@@ -273,6 +276,10 @@ impl OneDrive {
                                 }
                                 if ui.button(if e.dir { "Open in Arke" } else { "Open containing folder in Arke" }).clicked() {
                                     actions.push(Action::OpenInArke(e.path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Open in Code").clicked() {
+                                    actions.push(Action::OpenInCode(e.path.clone()));
                                     ui.close();
                                 }
                                 if ui.button("Open terminal here").clicked() {
