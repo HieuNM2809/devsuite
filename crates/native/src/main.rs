@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod git;
 mod linux;
 mod onedrive;
 mod theme;
@@ -62,7 +63,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git)
     }
 }
 
@@ -236,10 +237,13 @@ impl ArkeDock {
 // ---------- App ----------
 
 struct App {
+    /// Test switch DEVSUITE_NATIVE_SHOT=<file.bmp>: render off-screen, save a screenshot, quit.
+    shot: Option<(PathBuf, std::time::Instant, bool, Arc<std::sync::atomic::AtomicBool>)>,
     settings: Settings,
     palette: theme::Palette,
     onedrive: Option<onedrive::OneDrive>,
     linux: Option<linux::Linux>,
+    git: Option<git::Git>,
     arke: ArkeDock,
 }
 
@@ -249,7 +253,12 @@ impl App {
         let settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let palette = theme::by_id(&settings.preset);
         theme::apply(&cc.egui_ctx, &palette);
-        Self { settings, palette, onedrive: None, linux: None, arke: ArkeDock::new() }
+        let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").map(|p| (PathBuf::from(p), std::time::Instant::now(), false, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let mut settings = settings;
+        if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
+            settings.tool = t;
+        }
+        Self { shot, settings, palette, onedrive: None, linux: None, git: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -313,6 +322,21 @@ impl App {
         });
     }
 
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        let Some((path, start, asked, done)) = self.shot.as_mut() else { return };
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if !*asked && start.elapsed().as_secs_f32() > 5.0 {
+            *asked = true;
+            let (path, done) = (path.clone(), done.clone());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let _ = save_bmp(&path, &img);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
     fn placeholder(&self, ui: &mut egui::Ui, t: Tool) {
         let p = self.palette;
         ui.vertical_centered(|ui| {
@@ -334,6 +358,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.take_shot(&ctx);
         // Ctrl+1..9, Ctrl+0
         let pick = ctx.input(|i| {
             if !i.modifiers.ctrl {
@@ -359,6 +384,10 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Git => {
+                let ctx = ui.ctx().clone();
+                self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p);
+            }
             Tool::Linux => {
                 let ctx = ui.ctx().clone();
                 self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p);
@@ -382,9 +411,30 @@ impl eframe::App for App {
     }
 }
 
+fn save_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
+    let row = w * 4;
+    let mut out = Vec::with_capacity(54 + (row * h) as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54u32 + row * h).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for c in img.pixels() {
+        out.extend_from_slice(&[c.b(), c.g(), c.r(), 255]);
+    }
+    std::fs::write(path, out)
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0]),
+        viewport: egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0])
+            .with_position(if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { egui::pos2(-4000.0, 100.0) } else { egui::pos2(80.0, 40.0) }),
         ..Default::default()
     };
     eframe::run_native("DevSuite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

@@ -15,12 +15,17 @@ Renderer: OpenGL (glow). Release build, measured: window in about 0.8 s, about 1
 | OneDrive | done | List, sort, filter, breadcrumb, keep on device / free up space, open, reveal, open in Arke |
 | Arke | done | Docked into the native window through `arke_dock` |
 | Linux | done | Servers, add/edit (password encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status), network, Docker, ports, run command, SSH in Windows Terminal |
-| Git | next | Backend already Rust (`git.rs`); needs a diff view |
+| Git | done | Repo tabs, branches/remotes/tags/stashes, commit graph, commit details with colored diff, stage/unstage/discard, commit, stash, fetch/pull/push, checkout/merge/cherry-pick/revert |
 | Calendar | next | Google pages open in the browser |
 | Database, API | later | Large UIs (Strata, Relay); port screen by screen |
 | Code, Terminal, Mermaid | last | Need a native editor and terminal emulator to replace Monaco, xterm and Mermaid |
 
 Until a tool is ported, its tab offers to open the WebView app.
+
+## Testing without a visible window
+
+`DEVSUITE_NATIVE_SHOT=<file.bmp>` renders the app off-screen, saves a screenshot after 5 s and
+quits. `DEVSUITE_NATIVE_TOOL=<Git|Linux|OneDrive|…>` picks the tab.
 
 ## Build
 

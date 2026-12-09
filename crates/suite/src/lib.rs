@@ -10,7 +10,7 @@ pub mod arke;
 pub mod arke_dock;
 mod assets;
 mod fsapi;
-mod git;
+pub mod git;
 mod linux;
 pub mod onedrive;
 mod gitx;

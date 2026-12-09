@@ -93,7 +93,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     w.open.bg_fill = p.bg3;
     w.open.weak_bg_fill = p.bg3;
     w.open.corner_radius = r;
-    ctx.set_visuals(v);
+    ctx.set_visuals_of(egui::Theme::Light, v.clone());
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.set_theme(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
