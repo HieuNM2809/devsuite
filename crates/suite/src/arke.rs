@@ -42,6 +42,12 @@ struct Config {
     version: Option<String>,
 }
 
+/// The Arke exe DevSuite would use (chosen, downloaded, installed, Scoop or PATH), for the native UI.
+pub fn find_arke(data_dir: &Path) -> Option<PathBuf> {
+    let c: Config = std::fs::read_to_string(data_dir.join("arke.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    find(&c).map(|(p, _)| p)
+}
+
 fn cfg_path(st: &AppState) -> PathBuf {
     st.data_dir.join("arke.json")
 }

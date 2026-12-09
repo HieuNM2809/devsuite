@@ -72,36 +72,9 @@ struct PathReq {
 }
 
 async fn list(Json(r): Json<PathReq>) -> Response {
-    let res = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
-        let mut items = Vec::new();
-        for e in std::fs::read_dir(&r.path)? {
-            let Ok(e) = e else { continue };
-            // symlink_metadata: never triggers a download of online-only files
-            let Ok(m) = e.path().symlink_metadata() else { continue };
-            #[cfg(windows)]
-            let attrs = std::os::windows::fs::MetadataExt::file_attributes(&m);
-            #[cfg(not(windows))]
-            let attrs = 0u32;
-            const HIDDEN: u32 = 0x2;
-            const SYSTEM: u32 = 0x4;
-            let name = e.file_name().to_string_lossy().into_owned();
-            if attrs & (HIDDEN | SYSTEM) != 0 || name == "desktop.ini" {
-                continue;
-            }
-            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            items.push(json!({
-                "name": name, "path": e.path(), "dir": m.is_dir(), "size": if m.is_dir() { 0 } else { m.len() },
-                "mtime": mtime, "state": state(attrs),
-            }));
-        }
-        items.sort_by(|a, b| {
-            b["dir"].as_bool().cmp(&a["dir"].as_bool()).then_with(|| a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase()))
-        });
-        Ok(json!({ "path": r.path, "items": items }))
-    })
-    .await;
-    match res {
-        Ok(Ok(v)) => Json(v).into_response(),
+    let path = r.path.clone();
+    match tokio::task::spawn_blocking(move || list_dir(Path::new(&path))).await {
+        Ok(Ok(items)) => Json(json!({ "path": r.path, "items": items })).into_response(),
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -120,35 +93,9 @@ fn inside_onedrive(p: &Path) -> bool {
 }
 
 async fn pin(Json(r): Json<PinReq>) -> Response {
-    let res = tokio::task::spawn_blocking(move || {
-        let mut errors = Vec::new();
-        for p in &r.paths {
-            let path = Path::new(p);
-            if !inside_onedrive(path) {
-                errors.push(format!("{p}: không nằm trong thư mục OneDrive"));
-                continue;
-            }
-            let mut cmd = std::process::Command::new("attrib");
-            cmd.args(if r.keep { ["+P", "-U"] } else { ["-P", "+U"] }).arg(p);
-            if path.is_dir() {
-                cmd.args(["/S", "/D"]);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            match cmd.output() {
-                Ok(o) if o.status.success() => {}
-                Ok(o) => errors.push(format!("{p}: {}", String::from_utf8_lossy(&o.stdout).trim())),
-                Err(e) => errors.push(format!("{p}: {e}")),
-            }
-        }
-        errors
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "errors": res })).into_response()
+    let paths: Vec<PathBuf> = r.paths.iter().map(PathBuf::from).collect();
+    let errors = tokio::task::spawn_blocking(move || set_pinned(&paths, r.keep)).await.unwrap_or_default();
+    Json(json!({ "errors": errors })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -161,23 +108,99 @@ struct OpenReq {
 
 /// Opens a local file/folder with its default app, or reveals it in Explorer.
 async fn open_path(Json(r): Json<OpenReq>) -> Response {
-    let p = PathBuf::from(&r.path);
-    if !p.exists() {
-        return err(StatusCode::NOT_FOUND, "path not found");
-    }
-    #[cfg(windows)]
-    let res = {
-        use std::os::windows::process::CommandExt;
-        if r.reveal {
-            std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", r.path)).spawn()
-        } else {
-            std::process::Command::new("explorer.exe").arg(&p).spawn()
-        }
-    };
-    #[cfg(not(windows))]
-    let res = std::process::Command::new("xdg-open").arg(if r.reveal { p.parent().unwrap_or(&p) } else { &p }).spawn();
-    match res {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
+    match open_in_shell(Path::new(&r.path), r.reveal) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => err(StatusCode::NOT_FOUND, e),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+// ---------- Plain Rust API (used by the HTTP routes above and by the native UI) ----------
+
+/// One file or folder in a OneDrive folder.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub dir: bool,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub mtime: u64,
+    /// cloud | local | pinned
+    pub state: &'static str,
+}
+
+/// The OneDrive folders of this Windows user: (label, path).
+pub fn list_roots() -> Vec<(String, PathBuf)> {
+    onedrive_roots()
+}
+
+/// Lists a folder (folders first, then by name). Never downloads online-only files.
+pub fn list_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut items = Vec::new();
+    for e in std::fs::read_dir(path)? {
+        let Ok(e) = e else { continue };
+        let Ok(m) = e.path().symlink_metadata() else { continue };
+        #[cfg(windows)]
+        let attrs = std::os::windows::fs::MetadataExt::file_attributes(&m);
+        #[cfg(not(windows))]
+        let attrs = 0u32;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if attrs & (HIDDEN | SYSTEM) != 0 || name == "desktop.ini" {
+            continue;
+        }
+        let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        items.push(Entry { name, path: e.path(), dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime, state: state(attrs) });
+    }
+    items.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(items)
+}
+
+/// Always keep on this device (`keep`) or free up space; returns one message per failure.
+pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    for path in paths {
+        let p = path.to_string_lossy();
+        if !inside_onedrive(path) {
+            errors.push(format!("{p}: not inside a OneDrive folder"));
+            continue;
+        }
+        let mut cmd = std::process::Command::new("attrib");
+        cmd.args(if keep { ["+P", "-U"] } else { ["-P", "+U"] }).arg(path);
+        if path.is_dir() {
+            cmd.args(["/S", "/D"]);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => errors.push(format!("{p}: {}", String::from_utf8_lossy(&o.stdout).trim())),
+            Err(e) => errors.push(format!("{p}: {e}")),
+        }
+    }
+    errors
+}
+
+/// Opens a file or folder with its default app, or shows it selected in Explorer.
+pub fn open_in_shell(path: &Path, reveal: bool) -> std::io::Result<()> {
+    if !path.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "path not found"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if reveal {
+            std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+        } else {
+            std::process::Command::new("explorer.exe").arg(path).spawn()?;
+        }
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("xdg-open").arg(if reveal { path.parent().unwrap_or(path) } else { path }).spawn()?;
+    Ok(())
 }

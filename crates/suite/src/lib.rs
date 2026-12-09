@@ -6,13 +6,13 @@
 //! * **API client** — Relay (`fakepostman`), run as the `relay-server` child process built
 //!   from the same workspace.
 
-mod arke;
-mod arke_dock;
+pub mod arke;
+pub mod arke_dock;
 mod assets;
 mod fsapi;
 mod git;
 mod linux;
-mod onedrive;
+pub mod onedrive;
 mod gitx;
 mod services;
 mod term;
