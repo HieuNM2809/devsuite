@@ -20,6 +20,7 @@ DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that put
 The tools call each other: open a file from Git in Code, open the repository of a Code folder in Git, open a terminal at a repository, and so on.
 
 - **User guide:** [docs/user-guide.en.md](docs/user-guide.en.md) · [Hướng dẫn sử dụng](docs/user-guide.vi.md)
+- **What changed:** [docs/CHANGELOG.md](docs/CHANGELOG.md) · [Nhật ký thay đổi](docs/CHANGELOG.vi.md)
 
 **Appearance:** white by default; the moon button picks a background (White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite) or Auto to follow Windows.
 

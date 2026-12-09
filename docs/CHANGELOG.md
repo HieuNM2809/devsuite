@@ -1,0 +1,78 @@
+# Changelog
+
+[Tiếng Việt](CHANGELOG.vi.md)
+
+## Unreleased (after 0.2.0)
+
+Built as `dist\DevSuite-0.2.0-setup.exe`. The version number has not been raised yet.
+
+### Arke inside DevSuite
+- In the desktop app, the Arke tab docks Arke's own window inside DevSuite. Arke no longer opens in a separate window.
+- Arke runs a single window per user. If that window is already open, DevSuite docks it into the tab. **Pop out** gives it back as a normal window with its tabs, and so does closing DevSuite.
+- The bar above Arke has **Open folder…**, **Re-dock**, **Pop out** and **Setup**. Setup holds the download and settings page.
+- **Open in Arke** from Code, Git and OneDrive opens the folder as a new tab in the docked Arke.
+- Arke steps aside while a DevSuite menu or dialog is open.
+- New shortcut: Ctrl+0.
+
+### Terminal: AI agents
+- One-click tabs for **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** and **OpenCode**. Each opens in the current tab's folder; right-click a button to choose another folder.
+- A CLI that is not installed shows dimmed. Clicking it opens PowerShell with the install command typed in. Nothing runs until you press Enter.
+- The agent list and its commands are fixed on the server: the page only sends an id, never a command line.
+
+### Calendar: Google Calendar, Tasks and Keep
+- The three Google apps open inside the tab, in child webviews of the desktop app.
+- They use DevSuite's WebView2 profile, so you sign in to Google once and stay signed in.
+- **Reload**, **Home** and **Open in window** buttons.
+- The browser build keeps the embedded calendar view.
+
+### Code
+- **Auto save** has three modes: *after delay* (the default, saves 1 s after you stop typing), *on focus change* and *off*. Click **Auto Save** in the status bar to switch.
+- Notepad has been removed: Code does its job. The first time this version starts, Notepad drafts move into Code as unsaved tabs.
+
+### Database (Strata)
+- **Reload** plus an **Auto** setting (off, 5 s, 10 s, 30 s, 1 min, 5 min) in table tabs, query tabs and the server monitor.
+  - The setting is kept per tab.
+  - Auto reload pauses while there are unsaved edits, while a dialog is open, and while the tab or window is hidden.
+  - Query tabs only re-run read-only queries.
+- **Duplicate table…** copies a table, collection, index or key, with or without its data.
+- **Duplicate database…** copies a whole database. Each engine uses its own copy method:
+
+  | Engine | How the database is copied |
+  |---|---|
+  | MySQL | `CREATE TABLE … LIKE` and `INSERT … SELECT` |
+  | PostgreSQL | `CREATE DATABASE … TEMPLATE` |
+  | SQLite | `VACUUM INTO`, which writes a new file next to the old one |
+  | MongoDB | DevSuite's background transfer job |
+
+### API (Relay)
+- Paste a cURL command into the URL bar and the request is filled in. Commands copied from bash, Windows cmd (`^` line breaks) and PowerShell (`curl.exe`, backtick line breaks) all work.
+- An **Auto save** checkbox next to Save. When it is ticked, a saved request is written 0.8 s after the last change.
+  - Requests in read-only shared collections are not saved.
+  - Pending saves are written when a tab closes or the page reloads.
+
+### Look and feel
+- The default background is now white.
+- New background presets: White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite, and **Auto**, which follows Windows. Pick one with the moon button.
+- Buttons are softer and slightly translucent, with hover lift, press feedback and focus rings. These effects are off when Windows asks for reduced motion.
+- Text added in this release is in English.
+
+### Fixes
+- The resize cursor no longer stays stuck after you drag a splitter.
+- The user guides gave a garbled default Arke download path. It now reads `%LOCALAPPDATA%\DevSuite\tools\Arke`.
+
+### How this was tested
+All checks used the debug build and the release `devsuite.exe`, driven through WebView2 DevTools and Playwright. Test data was removed afterwards.
+
+| Area | Check | Result |
+|---|---|---|
+| All tabs | Opened each of the 10 tabs in the release build | Pass |
+| Arke | Docked a running Arke, opened a folder from another tab (new Arke tab), hid it on tab switch, used Pop out to give it back | Pass |
+| Terminal | Agent buttons list installed and missing CLIs; Claude Code started in its own tab | Pass |
+| Calendar | The Google sign-in page loaded inside the tab | Pass (sign-in itself was left to the user) |
+| Code | Typing in an open file saved it to disk without Ctrl+S | Pass |
+| Appearance | The menu lists all presets and switching applies them | Pass |
+| Strata | With Auto at 5 s, a row inserted from outside appeared in the grid on its own | Pass |
+| Strata | Duplicated a SQLite table with its data (same schema, 3 rows) and the whole SQLite database (new file) | Pass |
+| Relay | A pasted multi-line cURL filled in method and URL | Pass |
+| Relay | With auto save on, an edited saved request was written and kept after a reload | Pass |
+| Not tested | Duplicate on MySQL, PostgreSQL, MongoDB, Elasticsearch and Redis | Would change real databases |

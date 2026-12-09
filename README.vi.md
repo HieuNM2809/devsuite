@@ -22,6 +22,7 @@ DevSuite là ứng dụng desktop Windows viết bằng **Rust** (Tauri v2 + Axu
 Các công cụ gọi được nhau: mở file từ Git sang Code, mở repository của thư mục Code sang Git, mở terminal tại repository, v.v.
 
 - **Hướng dẫn sử dụng:** [docs/user-guide.vi.md](docs/user-guide.vi.md) · [User guide (English)](docs/user-guide.en.md)
+- **Nhật ký thay đổi:** [docs/CHANGELOG.vi.md](docs/CHANGELOG.vi.md) · [Changelog (English)](docs/CHANGELOG.md)
 
 ## Cài đặt
 
