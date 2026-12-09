@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backend;
+mod linux;
 mod onedrive;
 mod theme;
 
@@ -60,7 +62,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux)
     }
 }
 
@@ -237,6 +239,7 @@ struct App {
     settings: Settings,
     palette: theme::Palette,
     onedrive: Option<onedrive::OneDrive>,
+    linux: Option<linux::Linux>,
     arke: ArkeDock,
 }
 
@@ -246,7 +249,7 @@ impl App {
         let settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let palette = theme::by_id(&settings.preset);
         theme::apply(&cc.egui_ctx, &palette);
-        Self { settings, palette, onedrive: None, arke: ArkeDock::new() }
+        Self { settings, palette, onedrive: None, linux: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -356,6 +359,10 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Linux => {
+                let ctx = ui.ctx().clone();
+                self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p);
+            }
             t => self.placeholder(ui, t),
         });
         for a in actions {
@@ -369,7 +376,7 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Give Arke's window back before this window goes away.
         devsuite_server::arke_dock::shutdown();
     }

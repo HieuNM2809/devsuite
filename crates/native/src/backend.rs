@@ -1,0 +1,84 @@
+//! The DevSuite backend running inside this process. Tools call its routes as function calls
+//! (axum Router + tower oneshot): no TCP socket, no HTTP client, no JavaScript.
+//! Calls run on a small tokio runtime; results come back through `Pending` without blocking a frame.
+
+use eframe::egui;
+use serde_json::Value;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::OnceLock;
+
+struct Inner {
+    rt: tokio::runtime::Runtime,
+    router: tokio::sync::OnceCell<axum::Router>,
+}
+
+fn inner() -> &'static Inner {
+    static I: OnceLock<Inner> = OnceLock::new();
+    I.get_or_init(|| Inner {
+        rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("backend").build().expect("tokio runtime"),
+        router: tokio::sync::OnceCell::new(),
+    })
+}
+
+async fn router() -> Result<axum::Router, String> {
+    inner()
+        .router
+        .get_or_try_init(|| async {
+            let st = devsuite_server::start(devsuite_server::Options { data_dir: None, token: None, dialog: None, window: None, embed: None })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(devsuite_server::router(st))
+        })
+        .await
+        .cloned()
+}
+
+async fn call_async(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    use tower::ServiceExt;
+    let r = router().await?;
+    let mut req = axum::http::Request::builder().method(method).uri(format!("/api{path}"));
+    let body = match body {
+        Some(v) => {
+            req = req.header("content-type", "application/json");
+            axum::body::Body::from(serde_json::to_vec(&v).unwrap_or_default())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let resp = r.oneshot(req.body(body).map_err(|e| e.to_string())?).await.unwrap_or_else(|e| match e {});
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{status}: {v}")))
+    }
+}
+
+/// A call in flight. `poll` returns the result once, when it arrives.
+pub struct Pending(Receiver<Result<Value, String>>);
+
+impl Pending {
+    pub fn poll(&self) -> Option<Result<Value, String>> {
+        self.0.try_recv().ok()
+    }
+}
+
+/// Starts a call; the UI repaints when the result is in.
+pub fn call(ctx: &egui::Context, method: &str, path: &str, body: Option<Value>) -> Pending {
+    let (tx, rx) = channel();
+    let (ctx, method, path) = (ctx.clone(), method.to_string(), path.to_string());
+    inner().rt.spawn(async move {
+        let _ = tx.send(call_async(&method, &path, body).await);
+        ctx.request_repaint();
+    });
+    Pending(rx)
+}
+
+pub fn get(ctx: &egui::Context, path: &str) -> Pending {
+    call(ctx, "GET", path, None)
+}
+
+pub fn post(ctx: &egui::Context, path: &str, body: Value) -> Pending {
+    call(ctx, "POST", path, Some(body))
+}

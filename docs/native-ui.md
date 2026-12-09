@@ -1,7 +1,11 @@
 # Native Rust UI (devsuite-native)
 
 `crates/native` is DevSuite drawn by Rust on the GPU (egui), with no WebView. Tools call the
-Rust backend (`devsuite_server`) as plain functions instead of HTTP + JavaScript.
+Rust backend (`devsuite_server`) in the same process: plain functions, or its routes called
+through `backend.rs` (tower oneshot, no socket) instead of HTTP + JavaScript.
+
+Renderer: OpenGL (glow). Release build, measured: window in about 0.8 s, about 106 MB RAM
+(51 MB private). The WebView app uses about 200 MB plus about 860 MB in WebView2.
 
 ## Status
 
@@ -10,8 +14,9 @@ Rust backend (`devsuite_server`) as plain functions instead of HTTP + JavaScript
 | Shell: sidebar, Ctrl+1..0, background presets | done | Same 8 presets as the WebView app, saved in `native.json` |
 | OneDrive | done | List, sort, filter, breadcrumb, keep on device / free up space, open, reveal, open in Arke |
 | Arke | done | Docked into the native window through `arke_dock` |
+| Linux | done | Servers, add/edit (password encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status), network, Docker, ports, run command, SSH in Windows Terminal |
 | Git | next | Backend already Rust (`git.rs`); needs a diff view |
-| Linux, Calendar | next | Linux: SSH list and actions. Calendar: Google pages open in the browser |
+| Calendar | next | Google pages open in the browser |
 | Database, API | later | Large UIs (Strata, Relay); port screen by screen |
 | Code, Terminal, Mermaid | last | Need a native editor and terminal emulator to replace Monaco, xterm and Mermaid |
 
