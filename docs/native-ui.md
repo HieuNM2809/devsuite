@@ -17,7 +17,8 @@ Renderer: OpenGL (glow). Release build, measured: window in about 0.8 s, about 1
 | Linux | done | Servers, add/edit (password encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status), network, Docker, ports, run command, SSH in Windows Terminal |
 | Git | done | Repo tabs, branches/remotes/tags/stashes, commit graph, commit details with colored diff, stage/unstage/discard, commit, stash, fetch/pull/push, checkout/merge/cherry-pick/revert |
 | Calendar | done | Google Calendar, Tasks and Keep in one WebView2 child window, created only when this tab opens and freed 3 minutes after you leave it (~315 MB while open). Own profile: sign in to Google once |
-| Database, API | later | Large UIs (Strata, Relay); port screen by screen |
+| Database | done (core) | Strata engine in-process, same profiles as the Strata app: connections (add/edit/test/delete), database and object tree with filter, table data (WHERE filter, sort, 200-row pages), structure, DDL, SQL query tabs (Ctrl+Enter, runs the selection), result grids. Not yet: editing cells, export/import, ER diagram, Redis key editor |
+| API | next | Relay UI |
 | Code, Terminal, Mermaid | last | Need a native editor and terminal emulator to replace Monaco, xterm and Mermaid |
 
 Until a tool is ported, its tab offers to open the WebView app.
@@ -26,6 +27,8 @@ Until a tool is ported, its tab offers to open the WebView app.
 
 `DEVSUITE_NATIVE_SHOT=<file.bmp>` renders the app off-screen, saves a screenshot after 5 s and
 quits. `DEVSUITE_NATIVE_TOOL=<Git|Linux|OneDrive|…>` picks the tab.
+`DEVSUITE_NATIVE_STRATA_DIR=<folder>` uses a separate connection store, and
+`DEVSUITE_NATIVE_DB_OPEN=<db>/<table>[;<sql>]` opens that table (and runs the query) on its first connection.
 
 ## Build
 

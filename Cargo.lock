@@ -1876,6 +1876,7 @@ dependencies = [
  "egui_extras",
  "serde",
  "serde_json",
+ "strata-server",
  "tokio",
  "tower",
  "wry",

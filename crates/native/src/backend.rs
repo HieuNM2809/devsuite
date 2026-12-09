@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 struct Inner {
     rt: tokio::runtime::Runtime,
     router: tokio::sync::OnceCell<axum::Router>,
+    strata: tokio::sync::OnceCell<axum::Router>,
 }
 
 fn inner() -> &'static Inner {
@@ -17,6 +18,7 @@ fn inner() -> &'static Inner {
     I.get_or_init(|| Inner {
         rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("backend").build().expect("tokio runtime"),
         router: tokio::sync::OnceCell::new(),
+        strata: tokio::sync::OnceCell::new(),
     })
 }
 
@@ -33,9 +35,24 @@ async fn router() -> Result<axum::Router, String> {
         .cloned()
 }
 
+/// The database engine (Strata), with the same connection profiles as the standalone app.
+async fn strata_router() -> Result<axum::Router, String> {
+    inner()
+        .strata
+        .get_or_try_init(|| async {
+            let st = strata_server::build_state(&strata_server::ServerOptions { data_dir: std::env::var_os("DEVSUITE_NATIVE_STRATA_DIR").map(std::path::PathBuf::from), token: None, save_dialog: None }).map_err(|e| e.to_string())?;
+            Ok::<_, String>(strata_server::router(st))
+        })
+        .await
+        .cloned()
+}
+
 async fn call_async(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     use tower::ServiceExt;
-    let r = router().await?;
+    let (r, path) = match path.strip_prefix("strata:") {
+        Some(p) => (strata_router().await?, p),
+        None => (router().await?, path),
+    };
     let mut req = axum::http::Request::builder().method(method).uri(format!("/api{path}"));
     let body = match body {
         Some(v) => {
