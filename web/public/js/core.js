@@ -258,3 +258,42 @@ export function fuzzy(q, s) {
   if (b.includes(q)) score += 20;
   return score - t.length * 0.01;
 }
+
+// ---------- Shared appearance ----------
+// Every tool takes its colors from the background preset (main.js sets data-theme and data-bg on
+// <html>; app.css defines the variables). "theme" on the bus fires after every change.
+const PALETTE_KEYS = ["bg", "bg2", "bg3", "bg4", "panel", "fg", "fg2", "fg3", "border", "border2", "accent", "accent2", "accent-bg", "sel"];
+/** The current preset's colors, e.g. { theme: "light", bg: "#ffffff", fg: "#1f2328", … }. */
+export function palette() {
+  const root = document.documentElement, cs = getComputedStyle(root);
+  const p = { theme: root.dataset.theme === "light" ? "light" : "dark", preset: root.dataset.bg || (root.dataset.theme === "light" ? "white" : "dark") };
+  for (const k of PALETTE_KEYS) p[k] = cs.getPropertyValue("--" + k).trim();
+  return p;
+}
+/** Defines (once per preset) and returns a Monaco theme whose background matches the preset. */
+export function editorTheme() {
+  const p = palette(), monaco = window.monaco;
+  const id = "devsuite-" + p.preset;
+  if (!monaco) return p.theme === "light" ? "vs" : "vs-dark";
+  const hex = (v) => (/^#[0-9a-f]{6}$/i.test(v) ? v : undefined);
+  const colors = {
+    "editor.background": hex(p.bg), "editorGutter.background": hex(p.bg), "minimap.background": hex(p.bg),
+    "editor.lineHighlightBackground": hex(p.bg2), "editor.lineHighlightBorder": hex(p.bg2),
+    "editorWidget.background": hex(p.bg2), "editorWidget.border": hex(p.border), "editorHoverWidget.background": hex(p.bg2),
+    "editorSuggestWidget.background": hex(p.bg2), "editorLineNumber.foreground": hex(p.fg3), "editorLineNumber.activeForeground": hex(p.fg2),
+    "editor.selectionBackground": hex(p.sel), "editorStickyScroll.background": hex(p.bg), "peekViewEditor.background": hex(p.bg2),
+  };
+  for (const k in colors) if (!colors[k]) delete colors[k];
+  monaco.editor.defineTheme(id, { base: p.theme === "light" ? "vs" : "vs-dark", inherit: true, rules: [], colors });
+  return id;
+}
+/** xterm.js colors for the preset (ANSI colors stay readable on light and dark backgrounds). */
+export function terminalTheme() {
+  const p = palette();
+  const base = { background: p.bg, foreground: p.fg, cursor: p.fg, cursorAccent: p.bg, selectionBackground: p.sel };
+  return p.theme === "light"
+    ? { ...base, black: "#24292f", red: "#cf222e", green: "#116329", yellow: "#7d4e00", blue: "#0969da", magenta: "#8250df", cyan: "#1b7c83", white: "#6e7781",
+        brightBlack: "#57606a", brightRed: "#a40e26", brightGreen: "#1a7f37", brightYellow: "#633c01", brightBlue: "#218bff", brightMagenta: "#a475f9", brightCyan: "#3192aa", brightWhite: "#8c959f" }
+    : { ...base, black: "#0c0c0c", red: "#e74856", green: "#16c60c", yellow: "#c19c00", blue: "#3b78ff", magenta: "#b4009e", cyan: "#3a96dd", white: "#cccccc",
+        brightBlack: "#767676", brightRed: "#ff6e78", brightGreen: "#4ae04a", brightYellow: "#f9f1a5", brightBlue: "#6fa0ff", brightMagenta: "#d670d6", brightCyan: "#61d6d6", brightWhite: "#f2f2f2" };
+}

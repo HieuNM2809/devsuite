@@ -2,7 +2,7 @@
 // quick open (Ctrl+P), command palette (Ctrl+Shift+P).
 import {
   fs, git, h, store, toast, prompt, confirmBox, pickFolder, pickFile, contextMenu, splitter, basename, dirname, join,
-  extname, bus, copyText, fuzzy, token, esc, getConfig, api,
+  extname, bus, copyText, fuzzy, token, esc, getConfig, api, editorTheme, terminalTheme,
 } from "../core.js";
 import { loadMonaco, languageFor } from "../monaco.js";
 import { renderMarkdown } from "../markdown.js";
@@ -74,7 +74,7 @@ export async function mount(el) {
     renderWhitespace: "selection", bracketPairColorization: { enabled: true }, guides: { bracketPairs: true },
     scrollBeyondLastLine: true, cursorBlinking: "smooth", stickyScroll: { enabled: true }, tabSize: 4, detectIndentation: true,
   });
-  const theme = () => (document.documentElement.dataset.theme === "light" ? "vs" : "vs-dark");
+  const theme = () => editorTheme();
   monaco.editor.setTheme(theme());
   bus.on("theme", () => { monaco.editor.setTheme(theme()); termTheme(); });
   const editor = monaco.editor.create(monacoEl, { ...editorOpts(), model: null });
@@ -645,9 +645,7 @@ export async function mount(el) {
   const terms = [];
   let activeTerm = null;
   let termSeq = 0;
-  const xtermTheme = () => document.documentElement.dataset.theme === "light"
-    ? { background: "#ffffff", foreground: "#1f2328", cursor: "#1f2328", selectionBackground: "#cfe0ff" }
-    : { background: "#1e1f22", foreground: "#dfe1e5", cursor: "#dfe1e5", selectionBackground: "#2f4a7a" };
+  const xtermTheme = () => terminalTheme();
   function termTheme() { for (const t of terms) t.term.options.theme = xtermTheme(); }
   function togglePanel(force) {
     const show = force ?? panel.classList.contains("hidden");

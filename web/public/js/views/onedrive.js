@@ -34,27 +34,34 @@ export async function mount(el) {
   }
 
   const crumbs = h("div", { class: "od-crumbs" });
-  const search = h("input", { class: "input", placeholder: "Lọc trong thư mục…", style: { width: "220px" } });
+  const search = h("input", { class: "input od-search", placeholder: "Lọc trong thư mục…" });
   search.oninput = () => { filter = search.value.toLowerCase(); draw(); };
-  const rootSel = h("select", { class: "input", style: { width: "220px" } }, ...roots.map((r) => h("option", { value: r.path }, r.name)));
+  const rootSel = h("select", { class: "input od-rootsel" }, ...roots.map((r) => h("option", { value: r.path }, r.name)));
   rootSel.onchange = () => go(rootSel.value);
-  const info = h("span", { class: "muted", style: { fontSize: "12px" } });
+  const info = h("span", { class: "od-info" });
   const tbody = h("tbody");
   const th = (key, label, cls) => h("th", { class: "sortable " + (cls || ""), onclick: () => { sort = { key, asc: sort.key === key ? !sort.asc : true }; store.set("onedrive.sort", sort); draw(); } }, label + (sort.key === key ? (sort.asc ? " ▲" : " ▼") : ""));
   const thead = h("thead");
   root.append(
     h("div", { class: "od-bar" },
-      h("b", {}, "OneDrive"), rootSel,
-      h("button", { class: "btn", title: "Lên thư mục cha", onclick: () => up() }, "↑"),
-      h("button", { class: "btn", title: "Làm mới", onclick: () => go(cwd) }, "↻"),
+      h("div", { class: "od-title" }, h("span", { class: "od-logo" }, "☁"), h("b", {}, "OneDrive")),
+      rootSel,
+      h("div", { class: "od-group" },
+        h("button", { class: "btn od-icon", title: "Lên thư mục cha (Backspace)", onclick: () => up() }, "↑"),
+        h("button", { class: "btn od-icon", title: "Làm mới", onclick: () => go(cwd) }, "↻")),
       search, h("span", { class: "tb-spacer" }),
-      h("button", { class: "btn", onclick: () => api("/open-path", { body: { path: cwd } }).catch((e) => toast(e.message, "error")) }, "Mở trong Explorer"),
-      h("button", { class: "btn", onclick: () => bus.emit("open-folder-in-code", cwd) }, "Mở thư mục trong Code"),
-      h("button", { class: "btn", title: "Mở thư mục này trong Arke", onclick: () => bus.emit("open-in-arke", cwd) }, "Arke"),
+      h("div", { class: "od-group" },
+        h("button", { class: "btn", title: "Mở thư mục này trong File Explorer", onclick: () => api("/open-path", { body: { path: cwd } }).catch((e) => toast(e.message, "error")) }, "Explorer"),
+        h("button", { class: "btn", title: "Mở thư mục này trong Code", onclick: () => bus.emit("open-folder-in-code", cwd) }, "Code"),
+        h("button", { class: "btn", title: "Mở thư mục này trong Arke", onclick: () => bus.emit("open-in-arke", cwd) }, "Arke")),
       h("button", { class: "btn primary", onclick: openWeb }, "OneDrive trên web")),
     h("div", { class: "od-sub" }, crumbs, h("span", { class: "tb-spacer" }), info),
-    h("div", { class: "lx-scroll od-list" }, h("table", { class: "lx-table lx-data od-table" }, thead, tbody)),
-    h("div", { class: "od-legend muted" }, ...Object.values(STATE).map(([i, t]) => h("span", {}, h("b", {}, i), " ", t)), h("span", {}, "Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")));
+    h("div", { class: "od-card" },
+      h("div", { class: "od-list" }, h("table", { class: "od-table" },
+        h("colgroup", {}, h("col", { style: { width: "44px" } }), h("col", {}), h("col", { style: { width: "210px" } }), h("col", { style: { width: "150px" } }), h("col", { style: { width: "110px" } })),
+        thead, tbody))),
+    h("div", { class: "od-legend" }, ...Object.entries(STATE).map(([k, [i, t]]) => h("span", { class: "od-badge od-" + k }, i, " ", t)),
+      h("span", { class: "od-hint" }, "Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")));
 
   async function go(path) {
     try {
@@ -77,7 +84,7 @@ export async function mount(el) {
     const rel = cwd.slice(rt.path.length).split("\\").filter(Boolean);
     const parts = [h("a", { onclick: () => go(rt.path) }, rt.name)];
     let p = rt.path;
-    for (const seg of rel) { p = join(p, seg); const target = p; parts.push(h("span", { class: "muted" }, " › "), h("a", { onclick: () => go(target) }, seg)); }
+    for (const seg of rel) { p = join(p, seg); const target = p; parts.push(h("span", { class: "od-sep" }, "›"), h("a", { onclick: () => go(target) }, seg)); }
     crumbs.replaceChildren(...parts);
   }
   function openItem(it) {
@@ -113,7 +120,7 @@ export async function mount(el) {
   }
   function draw() {
     drawCrumbs();
-    thead.replaceChildren(h("tr", {}, h("th", { style: { width: "28px" } }), th("name", "Tên"), th("state", "Trạng thái"), th("mtime", "Sửa đổi", "num"), th("size", "Kích thước", "num")));
+    thead.replaceChildren(h("tr", {}, h("th", {}), th("name", "Tên"), th("state", "Trạng thái"), th("mtime", "Sửa đổi", "num"), th("size", "Kích thước", "num")));
     const k = sort.key, dir = sort.asc ? 1 : -1;
     const shown = items.filter((x) => !filter || x.name.toLowerCase().includes(filter)).sort((a, b) =>
       (b.dir - a.dir) || (k === "name" ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) : k === "state" ? a.state.localeCompare(b.state) : (a[k] - b[k])) * dir);
@@ -128,12 +135,12 @@ export async function mount(el) {
           draw();
         },
         ondblclick: () => openItem(it), oncontextmenu: (e) => menu(e, it) },
-        h("td", {}, icon(it)), h("td", {}, it.name),
-        h("td", { class: "od-state od-" + it.state, title: st }, si, " ", h("span", { class: "muted" }, st)),
+        h("td", { class: "od-ic" }, icon(it)), h("td", { class: "od-name" }, it.name),
+        h("td", { title: st }, si ? h("span", { class: "od-badge od-" + it.state }, si, " ", st) : ""),
         h("td", { class: "num muted", title: fmtDate(it.mtime) }, relTime(it.mtime)),
         h("td", { class: "num muted" }, it.dir ? "" : fmtSize(it.size)));
       return tr;
-    }) : [h("tr", {}, h("td", { colspan: 5, class: "muted", style: { padding: "20px", textAlign: "center" } }, filter ? "Không có mục khớp." : "Thư mục trống."))]));
+    }) : [h("tr", {}, h("td", { colspan: 5, class: "od-empty" }, filter ? "Không có mục khớp." : "Thư mục trống."))]));
   }
   root.addEventListener("keydown", (e) => { if (e.key === "Backspace" && document.activeElement !== search) up(); });
   await go(cwd);

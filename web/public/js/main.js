@@ -83,13 +83,13 @@ function applyAppearance(id) {
   const pick = id === "auto" ? (darkQuery.matches ? "dark" : "white") : id;
   const bg = BACKGROUNDS.find((b) => b.id === pick) || BACKGROUNDS[0];
   const root = document.documentElement;
-  const changed = root.dataset.theme !== bg.theme;
   root.dataset.theme = bg.theme;
   if (bg.id === "white" || bg.id === "dark") delete root.dataset.bg;
   else root.dataset.bg = bg.id;
   store.set("appearance", id);
   store.set("theme", bg.theme);
-  if (changed) bus.emit("theme", bg.theme);
+  // Every tool (editors, terminals, Database and API frames) follows the preset.
+  bus.emit("theme", bg.theme);
 }
 applyAppearance(store.get("appearance", "white"));
 darkQuery.addEventListener("change", () => { if (store.get("appearance") === "auto") applyAppearance("auto"); });

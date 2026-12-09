@@ -51,6 +51,8 @@
   - Thay đổi đang chờ được ghi khi đóng tab hoặc tải lại trang.
 
 ### Giao diện
+- **Một nền cho mọi công cụ:** nền đã chọn giờ áp dụng cả cho Database và API (nút đổi theme riêng của chúng được ẩn khi chạy trong DevSuite), editor của Code và Mermaid, trình so sánh diff và mọi terminal. Đổi nền là mọi công cụ đổi cùng lúc.
+- **Làm lại giao diện tab OneDrive:** danh sách dạng thẻ với cột cố định, nhãn trạng thái, nhóm nút trên thanh công cụ, ô tìm kiếm và đường dẫn bấm được.
 - Nền mặc định giờ là trắng.
 - Các nền mới: White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite, và **Auto** theo Windows. Chọn bằng nút mặt trăng.
 - Nút mềm hơn, hơi trong suốt, nổi lên khi rê chuột, có phản hồi khi bấm và viền khi được focus. Các hiệu ứng này tắt khi Windows bật chế độ giảm chuyển động.

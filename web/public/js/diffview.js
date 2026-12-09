@@ -4,7 +4,7 @@
 // an editable right side for working-tree files (Ctrl+S saves), review findings shown at the end
 // of their line, and review comments shown as blocks under their line (click a line number or
 // the gutter to add one).
-import { h, store, esc } from "./core.js";
+import { h, store, esc, editorTheme } from "./core.js";
 import { loadMonaco, languageFor } from "./monaco.js";
 
 const SEV_LABEL = { error: "Lỗi", warning: "Cảnh báo", info: "Gợi ý" };
@@ -56,7 +56,7 @@ export async function mountDiffView(host, opts) {
     hideUnchangedRegions: { enabled: st.collapse },
     renderOverviewRuler: true, glyphMargin: true, lineDecorationsWidth: 6,
     minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 13,
-    theme: document.documentElement.dataset.theme === "light" ? "vs" : "vs-dark",
+    theme: editorTheme(),
     renderIndicators: true, diffWordWrap: "off", useInlineViewWhenSpaceIsLimited: false,
   });
   editor.setModel({ original: origModel, modified: modModel });
@@ -185,9 +185,9 @@ export async function mountDiffView(host, opts) {
   }
   drawComments();
 
-  const onTheme = () => monaco.editor.setTheme(document.documentElement.dataset.theme === "light" ? "vs" : "vs-dark");
+  const onTheme = () => monaco.editor.setTheme(editorTheme());
   const mo = new MutationObserver(onTheme);
-  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-bg"] });
 
   return {
     editor,

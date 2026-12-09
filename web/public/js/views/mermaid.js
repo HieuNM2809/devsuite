@@ -1,6 +1,6 @@
 // Mermaid: live diagram editor — Monaco on the left, rendered diagram on the right.
 // Templates for every common diagram type, open/save .mmd files, export SVG / PNG, zoom.
-import { h, store, toast, fs, pickFile, pickSave, copyText, bus, basename, dropdown } from "../core.js";
+import { h, store, toast, fs, pickFile, pickSave, copyText, bus, basename, dropdown, editorTheme } from "../core.js";
 import { loadMonaco } from "../monaco.js";
 import { renderMermaid } from "../mermaid.js";
 
@@ -169,9 +169,9 @@ export async function mount(el) {
 
   const editor = monaco.editor.create(editorHost, {
     value: st.code, language: "markdown", automaticLayout: true, minimap: { enabled: false }, fontSize: 13,
-    theme: document.documentElement.dataset.theme === "light" ? "vs" : "vs-dark", wordWrap: "on", scrollBeyondLastLine: false,
+    theme: editorTheme(), wordWrap: "on", scrollBeyondLastLine: false,
   });
-  bus.on("theme", (t) => { monaco.editor.setTheme(t === "light" ? "vs" : "vs-dark"); render(); });
+  bus.on("theme", () => { monaco.editor.setTheme(editorTheme()); render(); });
   let timer = 0, renderSeq = 0;
   editor.onDidChangeModelContent(() => {
     dirty = true; updateTitle();
