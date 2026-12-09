@@ -29,6 +29,7 @@ async fn router() -> Result<axum::Router, String> {
             let st = devsuite_server::start(devsuite_server::Options { data_dir: None, token: None, dialog: None, window: None, embed: None })
                 .await
                 .map_err(|e| e.to_string())?;
+            let _ = STATE.set(st.clone());
             Ok::<_, String>(devsuite_server::router(st))
         })
         .await
@@ -98,4 +99,30 @@ pub fn get(ctx: &egui::Context, path: &str) -> Pending {
 
 pub fn post(ctx: &egui::Context, path: &str, body: Value) -> Pending {
     call(ctx, "POST", path, Some(body))
+}
+
+static STATE: OnceLock<devsuite_server::AppState> = OnceLock::new();
+
+/// Relay (the API client server DevSuite starts): its URL and the session of DevSuite's built-in
+/// account, once the backend is up.
+pub async fn relay_session() -> Result<(String, String), String> {
+    let _ = router().await?;
+    let st = STATE.get().ok_or("backend not started")?;
+    let url = st.services.relay_url().ok_or_else(|| st.services.relay_error().unwrap_or_else(|| "Relay did not start".into()))?;
+    let sid = st.services.relay_sid().ok_or("Relay sign-in failed")?;
+    Ok((url, sid))
+}
+
+/// Runs any async job on the backend runtime; the UI repaints when it is done.
+pub fn spawn<F>(ctx: &egui::Context, fut: F) -> Pending
+where
+    F: std::future::Future<Output = Result<Value, String>> + Send + 'static,
+{
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    inner().rt.spawn(async move {
+        let _ = tx.send(fut.await);
+        ctx.request_repaint();
+    });
+    Pending(rx)
 }

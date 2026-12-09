@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api;
 mod backend;
 mod calendar;
 mod database;
@@ -65,7 +66,7 @@ impl Tool {
         }
     }
     fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database)
+        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api)
     }
 }
 
@@ -248,6 +249,7 @@ struct App {
     git: Option<git::Git>,
     calendar: Option<calendar::Calendar>,
     database: Option<database::Database>,
+    api: Option<api::Api>,
     arke: ArkeDock,
 }
 
@@ -262,7 +264,7 @@ impl App {
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, arke: ArkeDock::new() }
+        Self { shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, arke: ArkeDock::new() }
     }
 
     fn save_settings(&self) {
@@ -394,6 +396,10 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
+            Tool::Api => {
+                let ctx = ui.ctx().clone();
+                self.api.get_or_insert_with(|| api::Api::new(&ctx)).ui(ui, &p);
+            }
             Tool::Database => {
                 let ctx = ui.ctx().clone();
                 self.database.get_or_insert_with(|| database::Database::new(&ctx)).ui(ui, &p);

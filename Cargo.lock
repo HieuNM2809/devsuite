@@ -1869,11 +1869,13 @@ name = "devsuite-native"
 version = "0.2.0"
 dependencies = [
  "axum 0.8.9",
+ "base64 0.22.1",
  "chrono",
  "devsuite-server",
  "dirs 6.0.0",
  "eframe",
  "egui_extras",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "strata-server",
