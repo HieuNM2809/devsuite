@@ -7,6 +7,7 @@
 //!   from the same workspace.
 
 mod arke;
+mod arke_dock;
 mod assets;
 mod fsapi;
 mod git;
@@ -28,6 +29,8 @@ use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 
 pub use services::Services;
+/// Gives a docked Arke window back (call before the DevSuite window closes).
+pub use arke_dock::shutdown as undock_arke;
 
 /// Native dialog callback supplied by the desktop app: (kind, suggested name) -> path.
 /// kind is "folder", "open" or "save".
@@ -37,6 +40,30 @@ pub type DialogFn = Arc<dyn Fn(&str, &str) -> Option<PathBuf> + Send + Sync>;
 /// refuse to be framed, such as Google Calendar. Sign-ins persist in the app's WebView2 profile.
 pub type WindowFn = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
 
+/// A web page shown inside the main window over part of the UI (desktop only): Google Calendar,
+/// Tasks and Keep refuse iframes, so the desktop app places a real child webview there.
+pub type EmbedFn = Arc<dyn Fn(EmbedReq) -> Result<(), String> + Send + Sync>;
+
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct EmbedReq {
+    /// show | bounds | hide | hide-all | reload | navigate
+    pub action: String,
+    /// Which embedded page: calendar, tasks, keep…
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Area in the main window, in CSS (logical) pixels.
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+}
+
 pub struct Options {
     /// Where DevSuite keeps its own data (relay database, settings). Default: %APPDATA%/DevSuite.
     pub data_dir: Option<PathBuf>,
@@ -44,6 +71,7 @@ pub struct Options {
     pub token: Option<String>,
     pub dialog: Option<DialogFn>,
     pub window: Option<WindowFn>,
+    pub embed: Option<EmbedFn>,
 }
 
 #[derive(Clone)]
@@ -52,6 +80,7 @@ pub struct AppState {
     pub services: Arc<Services>,
     pub dialog: Option<DialogFn>,
     pub window: Option<WindowFn>,
+    pub embed: Option<EmbedFn>,
     pub data_dir: PathBuf,
 }
 
@@ -71,7 +100,7 @@ pub async fn start(opts: Options) -> anyhow::Result<AppState> {
     std::fs::create_dir_all(&data_dir)?;
     let token = opts.token.filter(|t| !t.is_empty());
     let services = Services::start(&data_dir, token.clone(), opts.dialog.clone()).await?;
-    Ok(AppState { token: token.map(Arc::from), services: Arc::new(services), dialog: opts.dialog, window: opts.window, data_dir })
+    Ok(AppState { token: token.map(Arc::from), services: Arc::new(services), dialog: opts.dialog, window: opts.window, embed: opts.embed, data_dir })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -79,6 +108,7 @@ pub fn router(state: AppState) -> Router {
         .route("/config", get(config))
         .route("/dialog", post(dialog))
         .route("/open-url", post(open_url))
+        .route("/embed", post(embed))
         .route("/relay-login", get(relay_login))
         .merge(arke::routes())
         .merge(fsapi::routes())
@@ -125,6 +155,7 @@ async fn config(State(st): State<AppState>) -> Json<serde_json::Value> {
         "dataDir": st.data_dir,
         "nativeDialogs": st.dialog.is_some(),
         "appWindows": st.window.is_some(),
+        "embed": st.embed.is_some(),
         "platform": std::env::consts::OS,
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -195,6 +226,25 @@ async fn open_url(State(st): State<AppState>, Json(r): Json<OpenReq>) -> Respons
     let res = std::process::Command::new("xdg-open").arg(&r.url).spawn();
     match res {
         Ok(_) => Json(json!({ "ok": true, "window": false })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Shows, moves or hides an embedded web page (desktop app). Only http(s) URLs.
+async fn embed(State(st): State<AppState>, Json(r): Json<EmbedReq>) -> Response {
+    let Some(f) = st.embed.clone() else { return err(StatusCode::NOT_IMPLEMENTED, "embedded pages need the desktop app") };
+    if let Some(u) = &r.url {
+        if !(u.starts_with("https://") || u.starts_with("http://")) {
+            return err(StatusCode::BAD_REQUEST, "only http(s) URLs");
+        }
+    }
+    if !r.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return err(StatusCode::BAD_REQUEST, "bad id");
+    }
+    // Creating a webview waits for the UI thread, so keep it off the async workers.
+    match tokio::task::spawn_blocking(move || f(r)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

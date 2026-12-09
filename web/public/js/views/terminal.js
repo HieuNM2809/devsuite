@@ -3,6 +3,9 @@ import { api, h, store, toast, dropdown, contextMenu, getConfig, token, bus, bas
 import { currentView } from "../main.js";
 
 const ICON = { cmd: "C:\\>", powershell: "PS", pwsh: "PS7", bash: "$_", wsl: "🐧", default: ">_" };
+// AI coding agents get their own tab icon.
+const AGENT_ICON = { claude: "✳", codex: "◎", gemini: "✦", copilot: "⧉", qwen: "Q", opencode: "⌬" };
+const iconOf = (id) => ICON[id] || (id.startsWith("ai:") ? AGENT_ICON[id.slice(3)] || "AI" : ">_");
 
 export async function mount(el) {
   const root = h("div", { class: "wt-root" });
@@ -13,6 +16,7 @@ export async function mount(el) {
 
   const settings = store.get("term.settings", { profile: "cmd", fontSize: 14 });
   const profiles = (await api("/term/profiles").catch(() => ({ profiles: [] }))).profiles;
+  let agents = (await api("/term/agents").catch(() => ({ agents: [] }))).agents;
   if (!profiles.some((p) => p.id === settings.profile)) settings.profile = profiles[0]?.id || "default";
   const cfg = await getConfig().catch(() => ({}));
   const tabs = [];
@@ -29,7 +33,8 @@ export async function mount(el) {
   function newTab(profileId = settings.profile, cwd = cfg.home || "", title) {
     const Terminal = window.Terminal, FitAddon = window.FitAddon?.FitAddon;
     if (!Terminal) return toast("xterm.js chưa được tải", "error");
-    const prof = profiles.find((p) => p.id === profileId) || { id: profileId, name: title || profileId };
+    const ag = profileId.startsWith("ai:") ? agents.find((a) => "ai:" + a.id === profileId) : null;
+    const prof = profiles.find((p) => p.id === profileId) || { id: profileId, name: title || ag?.name || profileId };
     const box = h("div", { class: "wt-pane" });
     host.append(box);
     const term = new Terminal({ fontFamily: "Cascadia Mono, Cascadia Code, Consolas, monospace", fontSize: settings.fontSize, cursorBlink: true, theme: theme(), scrollback: 10000 });
@@ -53,7 +58,7 @@ export async function mount(el) {
     ws.onclose = () => { t.dead = true; term.write("\r\n\x1b[90m[Tiến trình đã kết thúc — Enter để đóng tab]\x1b[0m\r\n"); };
     term.onData((d) => { if (t.dead) { if (d === "\r") close(t); return; } send(d); });
     term.onResize(({ cols, rows }) => ws.readyState === 1 && ws.send(JSON.stringify({ resize: [cols, rows] })));
-    term.onTitleChange((s) => { if (s) { t.title = s.replace(/^.*[\\/]/, "") || s; renderTabs(); } });
+    term.onTitleChange((s) => { if (s && !(prof.id.startsWith("ai:") && /\.exe$|^[A-Z]:\\/i.test(s))) { t.title = s.replace(/^.*[\\/]/, "") || s; renderTabs(); } });
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
       const k = e.key.toLowerCase();
@@ -106,15 +111,39 @@ export async function mount(el) {
           { label: "Đóng tab", action: () => close(t) },
           { label: "Đóng các tab khác", action: () => tabs.filter((x) => x !== t).forEach(close) },
         ]) },
-        h("span", { class: "wt-ic" }, ICON[t.prof.id] || ">_"), h("span", { class: "nm" }, t.title),
+        h("span", { class: "wt-ic" + (t.prof.id.startsWith("ai:") ? " ai" : "") }, iconOf(t.prof.id)), h("span", { class: "nm" }, t.title),
         h("span", { class: "x", onclick: (e) => { e.stopPropagation(); close(t); } }, "✕"))),
       h("button", { class: "wt-add", title: `Tab mới: ${profiles.find((p) => p.id === settings.profile)?.name || ""} (Ctrl+Shift+T)`, onclick: () => newTab() }, "+"),
       h("button", { class: "wt-add", title: "Chọn shell", onclick: (e) => profileMenu(e.currentTarget) }, "⌄"),
       h("span", { class: "tb-spacer" }),
-      h("span", { class: "muted", style: { fontSize: "11.5px", padding: "0 10px" } }, "Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- cỡ chữ"));
+      agentBar());
     if (!tabs.length) host.replaceChildren(h("div", { class: "embed-msg" }, h("p", {}, "Không có terminal nào đang mở."),
-      h("div", { class: "field-row", style: { justifyContent: "center" } }, ...profiles.map((p) => h("button", { class: "btn", onclick: () => newTab(p.id) }, p.name)))));
+      h("div", { class: "field-row", style: { justifyContent: "center" } }, ...profiles.map((p) => h("button", { class: "btn", onclick: () => newTab(p.id) }, p.name))),
+      agents.length ? h("p", { class: "muted", style: { marginTop: "14px" } }, "AI agents") : null,
+      agents.length ? h("div", { class: "field-row", style: { justifyContent: "center", flexWrap: "wrap" } },
+        ...agents.map((a) => h("button", { class: "btn" + (a.installed ? "" : " ghost-missing"), title: a.installed ? a.name : `Not installed: ${a.install}`, onclick: () => startAgent(a) }, (AGENT_ICON[a.id] || "AI") + " " + a.name))) : null,
+      h("p", { class: "muted", style: { fontSize: "11.5px", marginTop: "14px" } }, "Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+= / Ctrl+- font size")));
     else host.querySelector(".embed-msg")?.remove();
+  }
+  // One-click AI agents: a new tab in the current tab's folder (right-click: pick another folder).
+  function agentFolder() { return active?.cwd || cfg.home || ""; }
+  function startAgent(a, cwd = agentFolder()) {
+    if (a.installed) return newTab("ai:" + a.id, cwd, a.name);
+    // Not installed: open a shell with the install command typed in, for the user to run.
+    const t = newTab(settings.profile === "cmd" ? "powershell" : settings.profile, cwd, "Install " + a.name);
+    setTimeout(() => t?.send?.(a.install), 900);
+    toast(`${a.name} is not installed. The install command is typed in the new tab: press Enter to run it.`, "info");
+  }
+  function agentBar() {
+    if (!agents.length) return null;
+    return h("div", { class: "wt-agents" },
+      ...agents.map((a) => h("button", {
+        class: "wt-agent" + (a.installed ? "" : " missing"), "data-agent": a.id,
+        title: a.installed ? `${a.name}: new tab in ${agentFolder() || "home"} (right-click: choose folder)` : `${a.name} is not installed. Click to get the install command: ${a.install}`,
+        onclick: () => startAgent(a),
+        oncontextmenu: async (e) => { e.preventDefault(); const p = await import("../core.js").then((m) => m.pickFolder("Open " + a.name + " in folder", agentFolder())); if (p) startAgent(a, p); },
+      }, h("span", { class: "ic" }, AGENT_ICON[a.id] || "AI"), a.name)),
+      h("button", { class: "wt-agent ghost", title: "Check again which agents are installed", onclick: async () => { agents = (await api("/term/agents").catch(() => ({ agents }))).agents; renderTabs(); } }, "↻"));
   }
   function fitActive() { try { active?.fit.fit(); } catch {} }
   function setFont(n) { settings.fontSize = Math.max(8, Math.min(32, n)); store.set("term.settings", settings); tabs.forEach((t) => (t.term.options.fontSize = settings.fontSize)); fitActive(); }

@@ -1,6 +1,8 @@
-// Arke: launcher for the Arke file explorer (github.com/Koimsurai/Arke, AGPL-3.0).
-// Arke is a native GPU-rendered app with its own window, so this tab finds it, downloads the
-// official portable exe when it is missing (SHA-256 checked, in Rust), and opens folders in it.
+// Arke: the Arke file explorer (github.com/Koimsurai/Arke, AGPL-3.0) inside DevSuite.
+// Arke is a native GPU-rendered app with its own window. In the desktop app that window is docked
+// in this tab (POST /api/arke/dock: Rust re-parents it and keeps it over the tab's area). This tab
+// also finds Arke, downloads the official portable exe when it is missing (SHA-256 checked, in
+// Rust) and opens folders in it. In the browser build Arke opens in its own window.
 import { h, store, toast, api, getConfig, pickFolder, pickFile, fmtSize, basename, join } from "../core.js";
 
 const REPO_URL = "https://github.com/Koimsurai/Arke";
@@ -8,9 +10,92 @@ const SOURCE = { devsuite: "tải bởi DevSuite", installer: "bản cài đặt
 
 export async function mount(el) {
   const cfg = await getConfig().catch(() => ({}));
+  const wrap = h("div", { class: "ak-wrap" });
   const root = h("div", { class: "ak-root" });
-  el.append(root);
+  el.append(wrap);
   let status = null, latest = null, pollTimer = 0;
+
+  // ---- Docked Arke (desktop app) ----
+  const canDock = !!cfg.embed;
+  let mode = canDock ? "dock" : "setup";
+  let visible = false, covered = false, started = false, last = "", pending = null, busy = false;
+  const dockMsg = h("div", { class: "ak-dock-msg muted" });
+  const dockHost = h("div", { class: "ak-dock-host" }, dockMsg);
+  const dockTitle = h("span", { class: "muted ak-dock-path" });
+  const dockView = h("div", { class: "ak-dock" },
+    h("div", { class: "cal-bar ak-dock-bar" },
+      h("b", {}, "Arke"), dockTitle,
+      h("span", { class: "tb-spacer" }),
+      h("button", { class: "btn", title: "Open a folder in the docked Arke", onclick: async () => { const p = await pickFolder("Open folder in Arke"); if (p) openIn(p); } }, "Open folder…"),
+      h("button", { class: "btn", title: "Undock Arke and dock it again (fixes a misplaced window)", onclick: async () => { await dockCall("release"); started = false; place(true); } }, "↻ Re-dock"),
+      h("button", { class: "btn", title: "Open Arke in its own window instead", onclick: popOut }, "Pop out"),
+      h("button", { class: "btn", title: "Install, update and choose the Arke exe", onclick: () => setMode("setup") }, "Setup")),
+    dockHost);
+  wrap.append(dockView, root);
+
+  const dockCall = (action, extra = {}) => api("/arke/dock", { body: { action, ...extra } }).catch((e) => { if (action !== "hide") throw e; });
+  // Arke's window sits on top of the page, so it steps aside while a DevSuite dialog or menu is open.
+  const blocked = () => !!document.querySelector(".overlay, .ctx-menu");
+  const rect = () => {
+    const r = dockHost.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+    return { x: Math.round(r.left * d), y: Math.round(r.top * d), w: Math.round(r.width * d), h: Math.round(r.height * d) };
+  };
+  function setDockMsg(text, retry) {
+    dockMsg.replaceChildren(h("div", {}, text), retry ? h("button", { class: "btn primary", style: { marginTop: "10px" }, onclick: () => { started = false; place(true); } }, "Start Arke") : "");
+  }
+  async function place(force) {
+    if (!visible || mode !== "dock" || !dockHost.isConnected) return;
+    if (!status?.exe) { setDockMsg("Arke is not installed yet. Open Setup to download it."); return; }
+    const r = rect();
+    if (r.w < 40 || r.h < 40) return;
+    if (blocked()) {
+      if (!covered) { covered = true; dockCall("hide"); }
+      return;
+    }
+    const path = pending;
+    const key = `${r.x},${r.y},${r.w},${r.h}`;
+    if (!force && !covered && !path && key === last) return;
+    covered = false;
+    last = key;
+    pending = null;
+    const action = !started || path ? "show" : "bounds";
+    // Arke's background is translucent: keep the area behind it empty.
+    if (action === "show") { if (busy && !path) return; busy = true; setDockMsg(path ? "Opening " + path + " in Arke…" : "Starting Arke…"); }
+    try {
+      const res = await dockCall(action, { path, ...r });
+      if (action === "show") {
+        started = true;
+        if (path) dockTitle.textContent = path;
+        setDockMsg("");
+        // The area may have moved while Arke was starting.
+        last = ""; place();
+      } else if (res && res.docked === false) {
+        started = false;
+        setDockMsg("Arke was closed.", true);
+      }
+    } catch (e) {
+      started = false;
+      setDockMsg(e.message, true);
+    } finally {
+      if (action === "show") busy = false;
+    }
+  }
+  function setMode(m) {
+    mode = m;
+    dockView.style.display = m === "dock" ? "" : "none";
+    root.style.display = m === "dock" ? "none" : "";
+    if (m === "dock") requestAnimationFrame(() => place(true));
+    else dockCall("hide");
+  }
+  async function popOut() {
+    // Arke becomes a normal window again (same Arke, same tabs).
+    await dockCall("release").catch((e) => toast(e.message, "error"));
+    started = false;
+    setMode("setup");
+  }
+  new ResizeObserver(() => place()).observe(dockHost);
+  window.addEventListener("resize", () => place());
+  new MutationObserver(() => { if (visible && mode === "dock" && blocked() !== covered) place(true); }).observe(document.body, { childList: true });
 
   const statusBox = h("div", { class: "ak-card" });
   const installBox = h("div", { class: "ak-card" });
@@ -27,7 +112,8 @@ export async function mount(el) {
         h("h2", {}, "Arke"),
         h("div", { class: "muted" }, "Trình quản lý file cho Windows: nhanh, không treo, vẽ bằng GPU, viết bằng Rust. Arke chạy trong cửa sổ riêng; DevSuite tìm, tải và mở thư mục trong Arke.")),
       h("span", { class: "tb-spacer" }),
-      h("button", { class: "btn", onclick: () => openWeb(REPO_URL) }, "Trang GitHub")),
+      h("button", { class: "btn", onclick: () => openWeb(REPO_URL) }, "Trang GitHub"),
+      canDock ? h("button", { class: "btn primary", title: "Show Arke inside DevSuite", onclick: () => setMode("dock") }, "Back to Arke") : null),
     h("div", { class: "ak-grid" }, statusBox, installBox),
     quickBox,
     h("div", { class: "ak-card ak-tips" },
@@ -102,6 +188,11 @@ export async function mount(el) {
         h("span", { class: "ak-place-icon" }, "📁"), h("span", { class: "ak-place-name" }, p.label), p.hint ? h("span", { class: "ak-place-hint" }, p.hint) : null))));
   }
   async function openIn(path) {
+    if (canDock && status?.exe) {
+      pending = path || null;
+      if (mode !== "dock") setMode("dock"); else place(true);
+      return;
+    }
     try { await api("/arke/open", { body: { path } }); toast(path ? "Đã mở trong Arke: " + path : "Đã mở Arke", "ok"); }
     catch (e) { toast(e.message, "error"); }
   }
@@ -133,10 +224,13 @@ export async function mount(el) {
   }
 
   await refresh();
+  setMode(mode);
   api("/arke/latest").then((r) => { latest = r; drawInstall(); }).catch((e) => { latest = null; progMsg.textContent = "Không hỏi được GitHub: " + e.message; });
   poll();
   return {
-    onShow() { refresh(); },
-    focusInstall() { dirIn.focus(); },
+    onShow() { visible = true; last = ""; refresh(); if (mode === "dock") requestAnimationFrame(() => place(true)); },
+    onHide() { visible = false; last = ""; dockCall("hide"); },
+    focusInstall() { setMode("setup"); dirIn.focus(); },
+    openIn,
   };
 }

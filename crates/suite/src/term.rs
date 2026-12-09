@@ -17,7 +17,7 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/term", get(term)).route("/term/profiles", get(profiles))
+    Router::new().route("/term", get(term)).route("/term/profiles", get(profiles)).route("/term/agents", get(agents))
 }
 
 #[derive(Deserialize)]
@@ -42,8 +42,67 @@ fn profile(name: &str) -> Option<(String, Vec<String>)> {
         "pwsh" => Some(("pwsh.exe".into(), vec!["-NoLogo".into()])),
         "bash" => git_bash().map(|b| (b, vec!["--login".into(), "-i".into()])),
         "wsl" => Some(("wsl.exe".into(), vec![])),
-        _ => None,
+        other => other.strip_prefix("ai:").and_then(agent).map(|a| agent_command(a.cmd)),
     }
+}
+
+/// AI coding agents (CLIs) the Terminal offers as one-click tabs. Fixed here: the UI only sends the id.
+struct Agent {
+    id: &'static str,
+    name: &'static str,
+    /// Command typed in the shell.
+    cmd: &'static str,
+    /// How to install it (shown and typed, never run by DevSuite).
+    install: &'static str,
+}
+const AGENTS: &[Agent] = &[
+    Agent { id: "claude", name: "Claude Code", cmd: "claude", install: "npm install -g @anthropic-ai/claude-code" },
+    Agent { id: "codex", name: "Codex", cmd: "codex", install: "npm install -g @openai/codex" },
+    Agent { id: "gemini", name: "Gemini CLI", cmd: "gemini", install: "npm install -g @google/gemini-cli" },
+    Agent { id: "copilot", name: "Copilot CLI", cmd: "copilot", install: "npm install -g @github/copilot" },
+    Agent { id: "qwen", name: "Qwen Code", cmd: "qwen", install: "npm install -g @qwen-code/qwen-code" },
+    Agent { id: "opencode", name: "OpenCode", cmd: "opencode", install: "npm install -g opencode-ai" },
+];
+fn agent(id: &str) -> Option<&'static Agent> {
+    AGENTS.iter().find(|a| a.id == id)
+}
+/// Runs the agent inside PowerShell (or the login shell elsewhere) so the shell stays open when it exits.
+fn agent_command(cmd: &str) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        let ps = if on_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
+        (ps.into(), vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.into()])
+    } else {
+        let sh = default_shell();
+        (sh.clone(), vec!["-c".into(), format!("{cmd}; exec {sh} -l")])
+    }
+}
+/// True when the agent command can be found on PATH (npm installs add .cmd / .ps1 shims on Windows).
+fn agent_installed(cmd: &str) -> bool {
+    let mut names = vec![cmd.to_string()];
+    if cfg!(windows) {
+        names = vec![format!("{cmd}.exe"), format!("{cmd}.cmd"), format!("{cmd}.ps1"), format!("{cmd}.bat")];
+    }
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(h) = dirs::home_dir() {
+        dirs.push(h.join(".local").join("bin"));
+    }
+    if let Some(a) = dirs::data_dir() {
+        dirs.push(a.join("npm"));
+    }
+    dirs.iter().any(|d| names.iter().any(|n| d.join(n).is_file()))
+}
+
+/// Lists the AI agents and whether each is installed.
+async fn agents() -> axum::Json<serde_json::Value> {
+    let list = tokio::task::spawn_blocking(|| {
+        AGENTS
+            .iter()
+            .map(|a| serde_json::json!({ "id": a.id, "name": a.name, "cmd": a.cmd, "install": a.install, "installed": agent_installed(a.cmd) }))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    axum::Json(serde_json::json!({ "agents": list }))
 }
 
 fn git_bash() -> Option<String> {

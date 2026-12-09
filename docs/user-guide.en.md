@@ -6,17 +6,17 @@ DevSuite puts ten developer tools in one window, plus a launcher for the Arke fi
 
 | Shortcut | Tool | Shortcut | Tool |
 |---|---|---|---|
-| Ctrl+1 | Database | Ctrl+6 | Terminal |
-| Ctrl+2 | API | Ctrl+7 | Calendar |
-| Ctrl+3 | Code | Ctrl+8 | Mermaid |
-| Ctrl+4 | Git | Ctrl+9 | Linux |
-| Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
+| Ctrl+1 | Database | Ctrl+6 | Calendar |
+| Ctrl+2 | API | Ctrl+7 | Mermaid |
+| Ctrl+3 | Code | Ctrl+8 | Linux |
+| Ctrl+4 | Git | Ctrl+9 | OneDrive |
+| Ctrl+5 | Terminal | Ctrl+0 | Arke |
 
-Inside Notepad, Ctrl+0 resets the zoom instead. Click outside the text first to switch to OneDrive.
+The Notepad tab is gone: Code does its job (see section 3). Drafts you had in Notepad were moved into Code as unsaved tabs the first time this version started.
 
-Arke has no shortcut: click **Arke** at the bottom of the sidebar.
+**Appearance:** DevSuite starts with a white background. Click the moon button at the bottom of the sidebar to pick a background: White, Paper (warm), Mist (soft blue), Mint, Rose, Dark, Midnight (navy), Graphite (black), or **Auto** to follow Windows' light/dark setting.
 
-> **Note:** DevSuite's own screens (Code, Git, Notepad, Terminal, Calendar, Mermaid, Linux, OneDrive) are labelled in Vietnamese. This guide uses English names and gives the Vietnamese label in brackets where it helps, for example **Issues** [*Vấn đề*].
+> **Note:** DevSuite's own screens (Code, Git, Terminal, Calendar, Mermaid, Linux, OneDrive) are labelled in Vietnamese. This guide uses English names and gives the Vietnamese label in brackets where it helps, for example **Issues** [*Vấn đề*].
 
 Every tool keeps its state while you switch: open files, terminal sessions, query tabs and review notes are still there when you come back.
 
@@ -30,6 +30,8 @@ The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQ
 2. Click **Test**, then **Save**.
 3. Double-click the connection to open it. Expand databases, tables, collections or indices in the tree.
 4. Open a **query tab** to run SQL, Mongo shell commands, Redis commands or Elasticsearch DSL queries. Results show in a grid that you can edit, filter and export.
+5. **Reload and auto reload:** a table tab and a query tab have a **Reload** button (F5 in a table) and an **Auto** list: off, 5 s, 10 s, 30 s, 1 min or 5 min. Auto reload pauses while you have unsaved edits or a dialog open, and in a query tab it only runs read-only queries (SELECT, SHOW, find, GET…). The choice is kept per tab.
+6. **Duplicate:** right-click a table and choose **Duplicate table…** (collection, index or key for MongoDB, Elasticsearch and Redis), give the new name and pick **Structure and data** or **Structure only**. Right-click a database and choose **Duplicate database…** to copy a whole MySQL, PostgreSQL, MongoDB or SQLite database. MySQL uses `CREATE TABLE … LIKE`, PostgreSQL copies with `CREATE DATABASE … TEMPLATE` (nobody else may be connected to the source), SQLite writes a copy of the file next to it, and MongoDB copies in the background.
 
 **Elasticsearch:** enter the HTTP address (for example `http://localhost:9200`) and the user and password if security is on. Indices show in the tree. You can open documents in the grid or run `GET /index/_search` style requests in the query tab.
 
@@ -43,6 +45,8 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - Use **environments** with `{{variable}}` placeholders.
 - Send a request with **Ctrl+Enter**. The response panel shows status, time, size, headers and a formatted body.
 - History, import from cURL/Postman collections and code snippets are in the side menus.
+- **Paste a cURL command** straight into the URL bar: the method, URL, headers and body are filled in. Commands copied from bash, Windows cmd (`^` line breaks) and PowerShell (`curl.exe`, backtick line breaks) all work.
+- **Auto save:** with the **Auto save** box next to **Save** ticked, changes to a saved request are written about a second after you stop typing. A new request must be saved once first. Requests in read-only shared collections are not saved.
 
 ## 3. Code (VS Code-style)
 
@@ -51,7 +55,8 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - **Ctrl+S** saves and **Ctrl+W** closes the tab. **Ctrl+B** toggles the sidebar. **Ctrl+`** opens the built-in terminal.
 - **Source Control** lets you stage, unstage, discard and commit. The editor gutter marks added, changed and deleted lines.
 - **Markdown preview** renders the page safely and draws ```` ```mermaid ```` blocks as diagrams. `.mmd` files also preview as diagrams. Images preview directly.
-- Right-click a file to use **Git: File history / Blame**, open it in Git, Notepad or Mermaid, or reveal it.
+- Right-click a file to use **Git: File history / Blame**, open it in Git, Mermaid or Arke, or reveal it.
+- **Auto save:** the **Auto Save** item in the status bar switches between *after delay* (saves a second after you stop typing, the default), *on focus change* (saves when you leave the editor, the window or the Code tab) and *off*. Untitled files are not auto-saved: save them once with Ctrl+S.
 
 ## 4. Git: code review first
 
@@ -106,16 +111,7 @@ Like WebStorm's commit dialog, the **Analyze code** [*Phân tích code*] box und
 - **Blame / File history**: right-click a file. Blame shows who changed each line and in which commit. History follows renames.
 - **Branches, remotes, tags and stashes** in the sidebar: checkout, create, merge, rebase, delete, push and pull. Right-click a branch and choose **Review** to review it into the current branch. Right-click a remote to fetch, edit or remove it, or use **Add remote…**.
 
-## 5. Notepad
-
-The Notepad works like Windows 11 Notepad:
-
-- Tabs and session restore.
-- Find (Ctrl+F) and replace (Ctrl+H), find next (F3), go to line (Ctrl+G).
-- Encodings (UTF-8, UTF-8 BOM, UTF-16), CRLF/LF line endings and word wrap.
-- Zoom with Ctrl+ +/−/0 or Ctrl+wheel. F5 inserts the date and time.
-
-## 6. Terminal
+## 5. Terminal
 
 Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** and **WSL**, whichever are installed.
 
@@ -123,13 +119,18 @@ Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **G
 - Ctrl+Shift+T opens a new tab and Ctrl+Shift+W closes it. Ctrl+= and Ctrl+− change the font size.
 - Copy by selecting text. Paste with Ctrl+V or right-click.
 - **SSH tabs** opened from the Linux tool appear here too.
+- **AI agents:** the buttons on the right of the tab bar open **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** or **OpenCode** in a new tab, in the current tab's folder (right-click a button to pick another folder). A dimmed button means that CLI is not installed: clicking it opens a PowerShell tab with the install command typed in (for example `npm install -g @anthropic-ai/claude-code`) so you can review it and press Enter. **↻** checks again after installing.
 
-## 7. Calendar
+## 6. Calendar
 
-- **Open Google Calendar** opens the real Google Calendar (calendar.google.com) in its own DevSuite window. Sign in there once with your Google account. In browser mode it opens in your browser.
-- The tab can also show Google's **embedded view** of a calendar. Enter a Calendar ID (for example your Gmail address, or a calendar's ID from *Settings → Integrate calendar*) and pick week, month or agenda. The embed only shows calendars you are allowed to see. Use the full window to create or edit events.
+The tab shows **Google Calendar**, **Google Tasks** and **Google Keep** (notes) right inside DevSuite. Pick one with the buttons at the top.
 
-## 8. Mermaid
+- Sign in to Google the first time. The sign-in is kept, so next time the pages open signed in.
+- **Reload** reloads the page, **Home** goes back to its start page, and **Open in window** opens it in a separate window.
+- While a DevSuite menu or dialog is open, the page steps aside and comes back when it closes.
+- In browser mode (devsuite-web) the tab shows Google's embed view of a calendar instead.
+
+## 7. Mermaid
 
 A diagram editor: write Mermaid code on the left and see the diagram on the right as you type.
 
@@ -140,7 +141,7 @@ A diagram editor: write Mermaid code on the left and see the diagram on the righ
 - Syntax errors show under the diagram, and the last good diagram stays visible.
 - Mermaid diagrams also render in Markdown previews in Code, and `.mmd` files from Code or OneDrive open here.
 
-## 9. Linux: server administration over SSH
+## 8. Linux: server administration over SSH
 
 ### Adding a server
 
@@ -171,7 +172,7 @@ Click **Test connection** [*Kiểm tra kết nối*]. The first time, DevSuite s
 
 Right-click a server in the list to open a terminal, edit, duplicate, copy the `ssh` command or delete it.
 
-## 10. OneDrive
+## 9. OneDrive
 
 DevSuite shows the OneDrive folders that the Windows OneDrive app syncs on this PC, both personal and work/school accounts.
 
@@ -184,22 +185,24 @@ DevSuite shows the OneDrive folders that the Windows OneDrive app syncs on this 
 - **Right-click** an item (Ctrl+click selects several):
   - **Always keep on this device** downloads the item and keeps it.
   - **Free up space** makes it online-only again.
-  - You can also open it in Code, Notepad, Terminal or Git, reveal it in Explorer, or copy the path.
+  - You can also open it in Code, Terminal, Git or Arke, reveal it in Explorer, or copy the path.
 - **OneDrive on the web** opens onedrive.live.com in its own window, for sharing links, the recycle bin and version history.
 
 If no OneDrive folder is found, install and sign in to the Windows OneDrive app, or use OneDrive on the web.
 
-## 11. Arke (file explorer)
+## 10. Arke (file explorer)
 
-[Arke](https://github.com/Koimsurai/Arke) is a fast file explorer for Windows, written in Rust and drawn on the GPU. It is a separate program with its own window (AGPL-3.0); DevSuite finds it, downloads it and opens folders in it.
+[Arke](https://github.com/Koimsurai/Arke) is a fast file explorer for Windows, written in Rust and drawn on the GPU. It is a separate program (AGPL-3.0); DevSuite finds it, downloads it and shows it inside the Arke tab.
+
+- **Docked Arke:** in the desktop app, opening the tab starts Arke and docks its window in the tab. When Arke is already running, DevSuite docks that window instead. The bar above it has **Open folder…**, **Re-dock** (if the window is misplaced), **Pop out** (gives Arke back as a normal window, with its tabs) and **Setup** (the download and settings page below; **Back to Arke** returns). Arke is given back as a normal window when DevSuite closes. In browser mode Arke opens in its own window.
 
 - **Finding Arke:** DevSuite looks in this order: the exe you chose, DevSuite's download folder, an installed copy (Settings › Apps), Scoop, then `PATH`. The status card shows the version, where it was found and the exe path.
-- **Download:** pick a folder (default `%LOCALAPPDATA%DevSuite	oolsrke`) and click **Download and install** [*Tải và cài Arke*]. DevSuite fetches the latest portable `arke-<version>.exe` (x64 or ARM64) from GitHub Releases and checks it against the published SHA-256 before saving it as `arke.exe`. If the checksum is missing or does not match, the file is discarded. The same button updates a downloaded copy; installer and Scoop copies update themselves.
+- **Download:** pick a folder (default `%LOCALAPPDATA%\DevSuite\tools\Arke`) and click **Download and install** [*Tải và cài Arke*]. DevSuite fetches the latest portable `arke-<version>.exe` (x64 or ARM64) from GitHub Releases and checks it against the published SHA-256 before saving it as `arke.exe`. If the checksum is missing or does not match, the file is discarded. The same button updates a downloaded copy; installer and Scoop copies update themselves.
 - **Choose exe** [*Chọn exe khác…*] points DevSuite at an `arke.exe` you already have.
-- **Quick open** lists your home folders, recent Code folders, recent Git repositories and OneDrive. Click one to open it in Arke.
+- **Quick open** lists your home folders, recent Code folders, recent Git repositories and OneDrive. Click one to open it in the docked Arke.
 - **Open in Arke** [*Mở trong Arke*] is also in the right-click menus of the Code explorer, OneDrive and Git changes, and on the Git toolbar. For a file, Arke opens the folder that contains it.
 
-If Arke is already running in single-window mode, the folder opens as a new tab in that window.
+Arke runs one window per user: a folder opened from DevSuite becomes a new tab in it.
 
 ---
 

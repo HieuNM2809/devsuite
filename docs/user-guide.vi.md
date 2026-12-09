@@ -6,15 +6,15 @@ DevSuite gộp mười công cụ lập trình vào một cửa sổ, kèm trìn
 
 | Phím tắt | Công cụ | Phím tắt | Công cụ |
 |---|---|---|---|
-| Ctrl+1 | Database | Ctrl+6 | Terminal |
-| Ctrl+2 | API | Ctrl+7 | Lịch |
-| Ctrl+3 | Code | Ctrl+8 | Mermaid |
-| Ctrl+4 | Git | Ctrl+9 | Linux |
-| Ctrl+5 | Notepad | Ctrl+0 | OneDrive |
+| Ctrl+1 | Database | Ctrl+6 | Lịch |
+| Ctrl+2 | API | Ctrl+7 | Mermaid |
+| Ctrl+3 | Code | Ctrl+8 | Linux |
+| Ctrl+4 | Git | Ctrl+9 | OneDrive |
+| Ctrl+5 | Terminal | Ctrl+0 | Arke |
 
-Trong Notepad, Ctrl+0 dùng để đặt lại zoom. Muốn sang OneDrive, hãy bấm ra ngoài vùng văn bản trước.
+Tab Notepad đã bỏ: Code làm thay việc của nó (xem mục 3). Bản nháp trong Notepad được chuyển sang Code thành tab chưa lưu ở lần đầu chạy phiên bản này.
 
-Arke không có phím tắt: bấm **Arke** ở cuối thanh bên.
+**Giao diện:** DevSuite mặc định nền trắng. Bấm nút mặt trăng ở cuối thanh bên để chọn nền: White, Paper (ấm), Mist (xanh nhạt), Mint, Rose, Dark, Midnight (xanh đêm), Graphite (đen), hoặc **Auto** theo chế độ sáng/tối của Windows.
 
 Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File đang mở, phiên terminal, tab truy vấn và ghi chú review vẫn còn khi quay lại.
 
@@ -28,6 +28,8 @@ Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreS
 2. Bấm **Test**, rồi **Save**.
 3. Bấm đúp vào kết nối để mở. Mở rộng database, bảng, collection hoặc index trên cây.
 4. Mở **tab truy vấn** để chạy SQL, lệnh Mongo, lệnh Redis hoặc truy vấn DSL của Elasticsearch. Kết quả hiện trong bảng, có thể sửa, lọc và xuất.
+5. **Tải lại và tự tải lại:** tab bảng và tab truy vấn có nút **Reload** (F5 trong tab bảng) và danh sách **Auto**: tắt, 5 giây, 10 giây, 30 giây, 1 phút hoặc 5 phút. Tự tải lại tạm dừng khi bạn đang sửa chưa lưu hoặc đang mở hộp thoại; trong tab truy vấn chỉ chạy lại truy vấn chỉ đọc (SELECT, SHOW, find, GET…). Lựa chọn được nhớ theo từng tab.
+6. **Nhân đôi:** chuột phải vào bảng, chọn **Duplicate table…** (collection, index hoặc key với MongoDB, Elasticsearch, Redis), nhập tên mới rồi chọn **Structure and data** (cấu trúc và dữ liệu) hoặc **Structure only** (chỉ cấu trúc). Chuột phải vào database, chọn **Duplicate database…** để sao chép cả database MySQL, PostgreSQL, MongoDB hoặc SQLite. MySQL dùng `CREATE TABLE … LIKE`, PostgreSQL sao chép bằng `CREATE DATABASE … TEMPLATE` (không ai khác được kết nối vào database nguồn), SQLite ghi bản sao file ngay cạnh file gốc, MongoDB sao chép chạy nền.
 
 **Elasticsearch:** nhập địa chỉ HTTP (ví dụ `http://localhost:9200`), kèm user và mật khẩu nếu có bật bảo mật. Các index hiện trên cây. Bạn xem document trong bảng hoặc chạy request kiểu `GET /index/_search` trong tab truy vấn.
 
@@ -41,6 +43,8 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - Dùng **environment** với biến `{{tên_biến}}`.
 - Gửi request bằng **Ctrl+Enter**. Khung response hiện status, thời gian, dung lượng, headers và body đã định dạng.
 - Lịch sử, import cURL/collection Postman và sinh code nằm ở các menu bên.
+- **Dán lệnh cURL** thẳng vào ô URL: method, URL, headers và body được điền sẵn. Lệnh copy từ bash, cmd của Windows (xuống dòng bằng `^`) và PowerShell (`curl.exe`, xuống dòng bằng dấu backtick) đều dùng được.
+- **Tự lưu:** khi tick ô **Auto save** cạnh nút **Save**, thay đổi của request đã lưu được ghi sau khoảng một giây ngừng gõ. Request mới phải lưu một lần trước. Request trong collection chia sẻ chỉ đọc thì không được lưu.
 
 ## 3. Code (kiểu VS Code)
 
@@ -49,7 +53,8 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - **Ctrl+S** lưu, **Ctrl+W** đóng tab, **Ctrl+B** ẩn/hiện thanh bên, **Ctrl+`** mở terminal tích hợp.
 - **Source Control** cho phép stage, unstage, huỷ thay đổi và commit. Lề editor đánh dấu dòng thêm, sửa và xoá.
 - **Xem trước Markdown** hiển thị an toàn và vẽ khối ```` ```mermaid ```` thành sơ đồ. File `.mmd` cũng xem trước dạng sơ đồ. Ảnh xem trực tiếp.
-- Chuột phải vào file để dùng **Git: Lịch sử file / Blame**, mở bằng Git, Notepad hoặc Mermaid, hay hiện trong Explorer.
+- Chuột phải vào file để dùng **Git: Lịch sử file / Blame**, mở bằng Git, Mermaid hoặc Arke, hay hiện trong Explorer.
+- **Tự lưu:** mục **Auto Save** trên thanh trạng thái chuyển giữa *after delay* (lưu sau một giây ngừng gõ, mặc định), *on focus change* (lưu khi rời editor, cửa sổ hoặc tab Code) và *off*. File chưa có tên thì không tự lưu: hãy lưu một lần bằng Ctrl+S.
 
 ## 4. Git: tập trung review code
 
@@ -106,16 +111,7 @@ Giống hộp thoại commit của WebStorm, ô **Phân tích code** dưới ô 
   - Chuột phải vào branch → **Review** để review branch đó vào branch hiện tại.
   - Chuột phải vào remote để fetch, sửa hoặc xoá. Dùng **Thêm remote…** để thêm remote mới.
 
-## 5. Notepad
-
-Notepad dùng giống Notepad Windows 11:
-
-- Nhiều tab, tự khôi phục phiên.
-- Tìm (Ctrl+F), thay (Ctrl+H), tìm tiếp (F3), đi tới dòng (Ctrl+G).
-- Encoding (UTF-8, UTF-8 BOM, UTF-16), xuống dòng CRLF/LF, tự xuống dòng.
-- Zoom bằng Ctrl + +/−/0 hoặc Ctrl+lăn chuột. F5 chèn ngày giờ.
-
-## 6. Terminal
+## 5. Terminal
 
 Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** và **WSL**, tuỳ cái nào đã cài.
 
@@ -123,13 +119,18 @@ Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**,
 - Ctrl+Shift+T mở tab mới, Ctrl+Shift+W đóng tab. Ctrl+= và Ctrl+− đổi cỡ chữ.
 - Bôi đen để copy. Dán bằng Ctrl+V hoặc chuột phải.
 - **Tab SSH** mở từ công cụ Linux cũng nằm ở đây.
+- **AI agent:** các nút bên phải thanh tab mở **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** hoặc **OpenCode** trong tab mới, tại thư mục của tab hiện tại (chuột phải vào nút để chọn thư mục khác). Nút mờ là CLI đó chưa cài: bấm vào sẽ mở tab PowerShell có sẵn lệnh cài (ví dụ `npm install -g @anthropic-ai/claude-code`) để bạn xem rồi bấm Enter. **↻** kiểm tra lại sau khi cài.
 
-## 7. Lịch
+## 6. Lịch
 
-- **Mở Google Calendar** mở Google Calendar thật (calendar.google.com) trong một cửa sổ riêng của DevSuite. Đăng nhập tài khoản Google một lần ở đó. Ở chế độ trình duyệt, lịch mở trong trình duyệt của bạn.
-- Tab cũng có thể hiện **chế độ nhúng** của Google. Nhập Calendar ID (ví dụ địa chỉ Gmail, hoặc ID lịch trong *Cài đặt → Tích hợp lịch*) rồi chọn tuần, tháng hoặc lịch biểu. Chế độ nhúng chỉ hiện lịch bạn có quyền xem. Muốn tạo hoặc sửa sự kiện, hãy dùng cửa sổ đầy đủ.
+Tab hiện **Google Calendar**, **Google Tasks** và **Google Keep** (ghi chú) ngay trong DevSuite. Chọn bằng các nút ở trên cùng.
 
-## 8. Mermaid
+- Lần đầu đăng nhập Google. Phiên đăng nhập được giữ lại, lần sau mở ra là đã đăng nhập.
+- **Reload** tải lại trang, **Home** về trang đầu, **Open in window** mở trong cửa sổ riêng.
+- Khi đang mở menu hoặc hộp thoại của DevSuite, trang tạm ẩn và hiện lại khi đóng.
+- Ở chế độ trình duyệt (devsuite-web), tab hiện chế độ nhúng lịch của Google.
+
+## 7. Mermaid
 
 Trình vẽ sơ đồ: viết mã Mermaid bên trái, sơ đồ cập nhật ngay bên phải khi gõ.
 
@@ -140,7 +141,7 @@ Trình vẽ sơ đồ: viết mã Mermaid bên trái, sơ đồ cập nhật nga
 - Lỗi cú pháp hiện dưới sơ đồ, sơ đồ đúng gần nhất vẫn được giữ.
 - Sơ đồ Mermaid cũng hiện trong xem trước Markdown của Code. File `.mmd` từ Code hoặc OneDrive mở thẳng vào đây.
 
-## 9. Linux: quản trị server qua SSH
+## 8. Linux: quản trị server qua SSH
 
 ### Thêm server
 
@@ -171,7 +172,7 @@ Bấm **Kiểm tra kết nối**. Lần đầu, DevSuite hiện fingerprint host
 
 Chuột phải vào server trong danh sách để mở terminal, sửa, nhân bản, copy lệnh `ssh` hoặc xoá.
 
-## 10. OneDrive
+## 9. OneDrive
 
 DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows đang đồng bộ trên máy, gồm cả tài khoản cá nhân và cơ quan/trường học.
 
@@ -184,22 +185,24 @@ DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows
 - **Chuột phải** vào mục (Ctrl+click để chọn nhiều):
   - **Luôn giữ trên máy này** tải về và giữ lại.
   - **Giải phóng dung lượng** đưa về trạng thái chỉ trên mạng.
-  - Ngoài ra có thể mở bằng Code, Notepad, Terminal hoặc Git, hiện trong Explorer, hay copy đường dẫn.
+  - Ngoài ra có thể mở bằng Code, Terminal, Git hoặc Arke, hiện trong Explorer, hay copy đường dẫn.
 - **OneDrive trên web** mở onedrive.live.com trong cửa sổ riêng, dùng để chia sẻ link, xem thùng rác và lịch sử phiên bản.
 
 Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng dụng OneDrive của Windows, hoặc dùng OneDrive trên web.
 
-## 11. Arke (trình quản lý file)
+## 10. Arke (trình quản lý file)
 
-[Arke](https://github.com/Koimsurai/Arke) là trình quản lý file nhanh cho Windows, viết bằng Rust và vẽ bằng GPU. Đây là chương trình riêng, có cửa sổ riêng (giấy phép AGPL-3.0); DevSuite tìm, tải và mở thư mục trong Arke.
+[Arke](https://github.com/Koimsurai/Arke) là trình quản lý file nhanh cho Windows, viết bằng Rust và vẽ bằng GPU. Đây là chương trình riêng (giấy phép AGPL-3.0); DevSuite tìm, tải và hiển thị Arke ngay trong tab Arke.
+
+- **Arke gắn trong tab:** trong bản desktop, mở tab sẽ khởi chạy Arke và gắn cửa sổ của nó vào tab. Nếu Arke đang chạy sẵn, DevSuite gắn chính cửa sổ đó. Thanh phía trên có **Open folder…** (mở thư mục), **Re-dock** (gắn lại nếu cửa sổ lệch chỗ), **Pop out** (trả Arke về cửa sổ thường, giữ nguyên các tab) và **Setup** (trang tải về và cài đặt bên dưới; **Back to Arke** để quay lại). Khi đóng DevSuite, Arke được trả lại thành cửa sổ thường. Ở chế độ trình duyệt, Arke mở trong cửa sổ riêng.
 
 - **Tìm Arke:** DevSuite tìm theo thứ tự: file exe bạn đã chọn, thư mục tải về của DevSuite, bản đã cài (Settings › Apps), Scoop, rồi `PATH`. Thẻ trạng thái hiện phiên bản, nơi tìm thấy và đường dẫn exe.
-- **Tải về:** chọn thư mục (mặc định `%LOCALAPPDATA%DevSuite	oolsrke`) rồi bấm **Tải và cài Arke**. DevSuite tải bản portable `arke-<phiên bản>.exe` mới nhất (x64 hoặc ARM64) từ GitHub Releases và so với mã SHA-256 được công bố trước khi lưu thành `arke.exe`. Thiếu mã hoặc mã không khớp thì file bị bỏ. Cùng nút này dùng để cập nhật bản đã tải; bản cài đặt và bản Scoop tự cập nhật.
+- **Tải về:** chọn thư mục (mặc định `%LOCALAPPDATA%\DevSuite\tools\Arke`) rồi bấm **Tải và cài Arke**. DevSuite tải bản portable `arke-<phiên bản>.exe` mới nhất (x64 hoặc ARM64) từ GitHub Releases và so với mã SHA-256 được công bố trước khi lưu thành `arke.exe`. Thiếu mã hoặc mã không khớp thì file bị bỏ. Cùng nút này dùng để cập nhật bản đã tải; bản cài đặt và bản Scoop tự cập nhật.
 - **Chọn exe khác…** dùng một `arke.exe` có sẵn.
-- **Mở nhanh** liệt kê các thư mục cá nhân, thư mục Code gần đây, repository Git gần đây và OneDrive. Bấm vào để mở trong Arke.
+- **Mở nhanh** liệt kê các thư mục cá nhân, thư mục Code gần đây, repository Git gần đây và OneDrive. Bấm vào để mở trong Arke đang gắn trong tab.
 - **Mở trong Arke** còn có trong menu chuột phải của Explorer trong Code, OneDrive, danh sách thay đổi của Git, và nút **Arke** trên thanh công cụ Git. Với một file, Arke mở thư mục chứa file đó.
 
-Nếu Arke đang chạy ở chế độ một cửa sổ, thư mục được mở thành tab mới trong cửa sổ đó.
+Arke chạy một cửa sổ cho mỗi người dùng: thư mục mở từ DevSuite thành tab mới trong cửa sổ đó.
 
 ---
 

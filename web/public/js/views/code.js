@@ -53,7 +53,12 @@ export async function mount(el) {
   const sbEnc = h("div", { class: "sb" });
   const sbEol = h("div", { class: "sb click", title: "Đổi CRLF/LF", onclick: () => toggleEol() });
   const sbLang = h("div", { class: "sb click", title: "Đổi ngôn ngữ", onclick: () => pickLanguage() });
-  const statusbar = h("div", { class: "statusbar" }, sbBranch, sbErrors, h("div", { class: "grow" }), sbPos, sbIndent, sbEnc, sbEol, sbLang,
+  // Auto save (like VS Code files.autoSave): off | afterDelay | onFocusChange. Untitled files are never auto saved.
+  const AUTO_MODES = { off: "Auto Save: Off", afterDelay: "Auto Save: After delay", onFocusChange: "Auto Save: On focus change" };
+  let autoSave = store.get("code.autoSave", "afterDelay");
+  const AUTO_DELAY = 1000;
+  const sbAuto = h("div", { class: "sb click", title: "Click to change auto save (Off / After delay / On focus change)", onclick: () => cycleAutoSave() });
+  const statusbar = h("div", { class: "statusbar" }, sbBranch, sbErrors, h("div", { class: "grow" }), sbAuto, sbPos, sbIndent, sbEnc, sbEol, sbLang,
     h("div", { class: "sb click", title: "Terminal (Ctrl+`)", onclick: () => togglePanel() }, "⌨"));
   root.append(h("div", { class: "code-main" }, side, vsplit, center), statusbar);
   splitter(vsplit, side, { key: "code.side", min: 160, max: 700 });
@@ -89,7 +94,10 @@ export async function mount(el) {
   editor.addCommand(K.CtrlCmd | KC.KeyO, () => openFileDialog());
   editor.addCommand(K.CtrlCmd | KC.Tab, () => cycleTab(1));
   editor.addCommand(K.CtrlCmd | K.Shift | KC.Tab, () => cycleTab(-1));
-  for (let i = 1; i <= 6; i++) editor.addCommand(K.CtrlCmd | (KC.Digit1 + i - 1), () => import("../main.js").then((m) => m.show(["db", "api", "code", "git", "notepad", "terminal"][i - 1])));
+  for (let i = 0; i <= 9; i++) editor.addCommand(K.CtrlCmd | (KC.Digit0 + i), () => import("../main.js").then((m) => m.order[(i + 9) % 10] && m.show(m.order[(i + 9) % 10])));
+  renderAutoSave();
+  editor.onDidBlurEditorText(() => autoSaveOnBlur());
+  window.addEventListener("blur", () => { flushAutoSave(); autoSaveOnBlur(); });
   editor.onDidChangeCursorPosition(updateStatus);
   editor.onDidChangeCursorSelection(updateStatus);
   monaco.editor.onDidChangeMarkers(() => updateStatus());
@@ -173,7 +181,6 @@ export async function mount(el) {
       { label: "Thư mục mới…", action: () => createIn(dir, true) },
       "-",
       !e.dir && { label: "Mở", action: () => openFile(e.path) },
-      !e.dir && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", e.path) },
       { label: "Mở Terminal tại đây", action: () => newTerminal(dir) },
       e.dir && { label: "Mở trong Git", action: () => bus.emit("open-in-git", e.path) },
       { label: e.dir ? "Mở trong Arke" : "Mở thư mục chứa trong Arke", action: () => bus.emit("open-in-arke", e.path) },
@@ -292,7 +299,7 @@ export async function mount(el) {
       let model = monaco.editor.getModel(uri);
       if (!model || model.isDisposed()) model = monaco.editor.createModel(r.content, languageFor(monaco, path), uri);
       t = { path, name: basename(path), model, encoding: r.encoding, mtime: r.mtime, dirty: false, saved: model.getAlternativeVersionId(), preview };
-      model.onDidChangeContent(() => { t.dirty = model.getAlternativeVersionId() !== t.saved; t.preview = false; renderTabs(); persistDirtySoon(); bus.emit("code-model-changed", t); });
+      model.onDidChangeContent(() => { t.dirty = model.getAlternativeVersionId() !== t.saved; t.preview = false; renderTabs(); persistDirtySoon(); bus.emit("code-model-changed", t); scheduleAutoSave(t); });
       if (prev) state.tabs.splice(at, 1, t);
       else state.tabs.push(t);
     } else if (!preview) t.preview = false;
@@ -339,10 +346,10 @@ export async function mount(el) {
     activate(t);
   }
   let untitledSeq = 0;
-  function newUntitled() {
-    const name = `Untitled-${++untitledSeq}`;
-    const model = monaco.editor.createModel("", "plaintext");
-    const t = { path: null, name, model, encoding: "utf-8", dirty: false, saved: model.getAlternativeVersionId() };
+  function newUntitled(content = "", title = "") {
+    const name = title || `Untitled-${++untitledSeq}`;
+    const model = monaco.editor.createModel(content, "plaintext");
+    const t = { path: null, name, model, encoding: "utf-8", dirty: content.length > 0, saved: model.getAlternativeVersionId() };
     model.onDidChangeContent(() => { t.dirty = model.getValueLength() > 0; renderTabs(); });
     state.tabs.push(t);
     activate(t);
@@ -398,7 +405,6 @@ export async function mount(el) {
         "-",
         t.path && { label: "Copy đường dẫn", action: () => copyText(t.path) },
         t.path && { label: "Hiện trong Explorer", action: () => revealInTree(t.path) },
-        t.path && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", t.path) },
         t.path && { label: "Git: Lịch sử file", action: () => bus.emit("git-file-history", t.path, "history") },
       ]);
       el.ondragstart = (e) => { e.dataTransfer.setData("text/tab", String(state.tabs.indexOf(t))); };
@@ -451,6 +457,27 @@ export async function mount(el) {
     } catch (e) { toast("Lưu lỗi: " + e.message, "error"); return false; }
   }
   async function saveAll() { for (const t of state.tabs) if (t.dirty) await save(t); }
+  function renderAutoSave() { sbAuto.textContent = autoSave === "off" ? "Auto Save: Off" : autoSave === "afterDelay" ? "● Auto Save" : "● Auto Save (focus)"; sbAuto.classList.toggle("on", autoSave !== "off"); sbAuto.title = AUTO_MODES[autoSave] + " (click to change)"; }
+  function cycleAutoSave() {
+    const order = ["off", "afterDelay", "onFocusChange"];
+    autoSave = order[(order.indexOf(autoSave) + 1) % order.length];
+    store.set("code.autoSave", autoSave);
+    renderAutoSave();
+    toast(AUTO_MODES[autoSave], "ok");
+    if (autoSave === "afterDelay") for (const t of state.tabs) scheduleAutoSave(t);
+  }
+  const autoTimers = new Map();
+  function scheduleAutoSave(t) {
+    if (autoSave !== "afterDelay" || !t?.path || !t.dirty) return;
+    clearTimeout(autoTimers.get(t));
+    autoTimers.set(t, setTimeout(() => { autoTimers.delete(t); if (t.dirty && state.tabs.includes(t)) save(t); }, AUTO_DELAY));
+  }
+  /** Saves at once whatever "after delay" was still waiting to save. */
+  function flushAutoSave() { for (const [t, h] of autoTimers) { clearTimeout(h); autoTimers.delete(t); if (t.dirty && state.tabs.includes(t)) save(t); } }
+  async function autoSaveOnBlur() {
+    if (autoSave !== "onFocusChange") return;
+    for (const t of state.tabs) if (t.dirty && t.path) await save(t);
+  }
   async function revealInTree(p) {
     if (!state.root || !p.toLowerCase().startsWith(state.root.toLowerCase())) return;
     let d = dirname(p);
@@ -736,7 +763,6 @@ export async function mount(el) {
     { label: "Search: Thay thế trong thư mục", key: "Ctrl+Shift+H", run: () => { showPane("search"); setTimeout(() => replaceInput.focus(), 0); } },
     { label: "Editor: Command palette của Monaco", key: "F1", run: () => runEditorAction("editor.action.quickCommand") },
     { label: "Git: Mở repository trong Git", run: () => state.root && bus.emit("open-in-git", state.root) },
-    { label: "Notepad: Mở file hiện tại trong Notepad", run: () => state.active?.path && bus.emit("open-in-notepad", state.active.path) },
     { label: "Explorer: Hiện file hiện tại", run: () => state.active?.path && revealInTree(state.active.path) },
     ...store.get("code.recent", []).map((d) => ({ label: "Mở gần đây: " + basename(d), desc: d, run: () => openFolder(d) })),
   ];
@@ -849,6 +875,8 @@ export async function mount(el) {
     openFile: (p, line) => openFile(p, line),
     openFolder: (d) => openFolder(d),
     newTerminal: (d) => newTerminal(d),
+    importDrafts: (list) => { for (const d of list) newUntitled(d.content, d.title); },
+    onHide() { flushAutoSave(); autoSaveOnBlur(); },
     onShow() { editor.layout(); fitActive(); checkExternalChanges(); refreshBranch(); if (state.root) renderTree(); if (paneScm.classList.contains("active")) refreshScm(); if (state.active?.model) updateGutter(state.active); },
   };
 }

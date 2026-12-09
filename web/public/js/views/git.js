@@ -570,7 +570,6 @@ export async function mount(el) {
       f.conflict && { label: "Dùng bản của họ (theirs)", action: () => op("Theirs", ["checkout", "--theirs", "--", f.path], { quiet: true }) },
       f.conflict && "-",
       { label: "Mở trong Code", action: () => bus.emit("open-in-code", fullPath(f.path)) },
-      { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", fullPath(f.path)) },
       { label: "Hiện trong Arke", action: () => bus.emit("open-in-arke", fullPath(f.path)) },
       !f.untracked && { label: "Lịch sử file", action: () => showFileView(f.path, "history") },
       { label: "Copy đường dẫn", action: () => copyText(f.path) },

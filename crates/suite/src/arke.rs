@@ -1,5 +1,6 @@
 //! Arke (github.com/Koimsurai/Arke): a native, GPU-rendered file explorer for Windows (AGPL-3.0).
-//! Arke draws its own window, so DevSuite does not embed it: it finds an installed Arke (installer,
+//! Arke draws its own native window; the desktop app docks that window in the Arke tab (arke_dock.rs).
+//! DevSuite finds an installed Arke (installer,
 //! Scoop, PATH, or a portable copy), can download the official portable exe from GitHub Releases
 //! (checked against the release's SHA-256 file), and opens folders in it (`arke.exe <folder>`).
 //! Arke is a separate program; DevSuite only starts it.
@@ -25,6 +26,7 @@ pub fn routes() -> Router<AppState> {
         .route("/arke/progress", get(progress))
         .route("/arke/config", post(set_config))
         .route("/arke/open", post(open))
+        .route("/arke/dock", post(dock))
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -340,6 +342,26 @@ async fn set_config(State(st): State<AppState>, Json(r): Json<ConfigReq>) -> Res
     match save_cfg(&st, &c) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Docks Arke inside the DevSuite window (desktop app on Windows; see arke_dock.rs).
+async fn dock(State(st): State<AppState>, Json(r): Json<crate::arke_dock::DockReq>) -> Response {
+    if st.embed.is_none() {
+        return err(StatusCode::BAD_REQUEST, "Arke can only be docked in the DevSuite desktop app");
+    }
+    let exe = if r.action == "show" {
+        match find(&load_cfg(&st)) {
+            Some((e, _)) => e,
+            None => return err(StatusCode::NOT_FOUND, "Arke is not installed yet"),
+        }
+    } else {
+        PathBuf::new()
+    };
+    match tokio::task::spawn_blocking(move || crate::arke_dock::dock(&exe, &r)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

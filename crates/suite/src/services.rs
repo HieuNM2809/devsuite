@@ -100,6 +100,7 @@ impl Services {
 
     /// Stops the child process (also happens automatically when this process dies, via a job object).
     pub fn shutdown(&self) {
+        crate::arke_dock::shutdown();
         if let Some(mut c) = self.relay_child.lock().unwrap().take() {
             let _ = c.start_kill();
         }

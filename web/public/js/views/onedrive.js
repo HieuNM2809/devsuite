@@ -1,5 +1,5 @@
 // OneDrive: browse the OneDrive sync folders on this PC with their Files On-Demand state,
-// open files in DevSuite (Code / Notepad / Mermaid) or their default app, keep files on this
+// open files in DevSuite (Code / Mermaid) or their default app, keep files on this
 // device or free up space, and open OneDrive on the web in its own window.
 import { h, store, toast, api, getConfig, contextMenu, copyText, bus, fmtSize, relTime, fmtDate, extname, basename, join } from "../core.js";
 
@@ -54,7 +54,7 @@ export async function mount(el) {
       h("button", { class: "btn primary", onclick: openWeb }, "OneDrive trên web")),
     h("div", { class: "od-sub" }, crumbs, h("span", { class: "tb-spacer" }), info),
     h("div", { class: "lx-scroll od-list" }, h("table", { class: "lx-table lx-data od-table" }, thead, tbody)),
-    h("div", { class: "od-legend muted" }, ...Object.values(STATE).map(([i, t]) => h("span", {}, h("b", {}, i), " ", t)), h("span", {}, "Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Notepad…")));
+    h("div", { class: "od-legend muted" }, ...Object.values(STATE).map(([i, t]) => h("span", {}, h("b", {}, i), " ", t)), h("span", {}, "Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")));
 
   async function go(path) {
     try {
@@ -98,7 +98,6 @@ export async function mount(el) {
     contextMenu(e, [
       { label: it.dir ? "Mở thư mục" : "Mở", action: () => openItem(it) },
       !it.dir && { label: "Mở trong Code", action: () => bus.emit("open-in-code", it.path) },
-      !it.dir && { label: "Mở trong Notepad", action: () => bus.emit("open-in-notepad", it.path) },
       !it.dir && { label: "Mở bằng ứng dụng mặc định", action: () => api("/open-path", { body: { path: it.path } }) },
       it.dir && { label: "Mở thư mục trong Code", action: () => bus.emit("open-folder-in-code", it.path) },
       it.dir && { label: "Mở Terminal tại đây", action: () => bus.emit("terminal-at", it.path) },
