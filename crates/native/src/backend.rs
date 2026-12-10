@@ -48,6 +48,37 @@ async fn strata_router() -> Result<axum::Router, String> {
         .cloned()
 }
 
+/// Like `call_async` but returns the body as bytes (file exports).
+pub async fn call_raw(method: &str, path: &str, body: Option<Value>) -> Result<Vec<u8>, String> {
+    let (ok, bytes) = send(method, path, body).await?;
+    if ok {
+        Ok(bytes)
+    } else {
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        Err(v.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| v.to_string()))
+    }
+}
+
+async fn send(method: &str, path: &str, body: Option<Value>) -> Result<(bool, Vec<u8>), String> {
+    use tower::ServiceExt;
+    let (r, path) = match path.strip_prefix("strata:") {
+        Some(p) => (strata_router().await?, p),
+        None => (router().await?, path),
+    };
+    let mut req = axum::http::Request::builder().method(method).uri(format!("/api{path}"));
+    let body = match body {
+        Some(v) => {
+            req = req.header("content-type", "application/json");
+            axum::body::Body::from(serde_json::to_vec(&v).unwrap_or_default())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let resp = r.oneshot(req.body(body).map_err(|e| e.to_string())?).await.unwrap_or_else(|e| match e {});
+    let ok = resp.status().is_success();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.map_err(|e| e.to_string())?;
+    Ok((ok, bytes.to_vec()))
+}
+
 pub async fn call_async(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     use tower::ServiceExt;
     let (r, path) = match path.strip_prefix("strata:") {

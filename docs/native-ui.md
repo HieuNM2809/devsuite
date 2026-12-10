@@ -21,7 +21,11 @@ that window costs about 315 MB while the tab is open.
 | File | What it holds |
 | --- | --- |
 | `main.rs` | Window, sidebar (Ctrl+1..0), animated tool switch, appearance presets, test switches |
-| `theme.rs` | The 8 presets shared with the WebView app, widget style, fonts (Segoe UI, Consolas) |
+| `theme.rs` | The 8 presets shared with the WebView app, widget style (13 px text, 26 px controls, 5 px corners, as in `web/public/css/app.css`), fonts (Segoe UI, Consolas) |
+| `icons.rs` | The WebView app's line icons (24×24 SVG paths, stroke 1.75), rasterised once per size by resvg and tinted per use |
+| `kit.rs` | Shared widgets in the WebView app's style: toolbar buttons (icon over label), icon buttons, list sections with a count and an add button, tree rows, primary buttons, empty states, toasts |
+| `palette.rs` | The app-wide command palette (Ctrl+K) |
+| `preview.rs` | Code's Markdown and image preview |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
 | `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs`, `code.rs` | One file per tool |
 | `syntax.rs` | Code's syntax colors: one hand-written single-pass lexer for 28 languages (no regex, no syntect), cached per text so typing only re-lexes when the text changes |
@@ -31,10 +35,29 @@ WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native
 
 ## Look and motion
 
-- Widgets have rounded corners and grow slightly on hover. Popups and menus cast soft shadows,
-  and scrollbars float over the content.
-- In the sidebar, the selected-tool pill slides to the tool you pick. Icons lift and brighten
-  on hover and dip when pressed.
+The native UI follows the WebView app's look: the same sidebar (64 px, line icons over a label,
+accent-tinted pill with a bar on the left), toolbars of icon-over-label buttons, compact 13 px
+text, and lists with small uppercase section titles.
+
+- Text uses Segoe UI with its Semibold and Bold faces for titles, like the WebView app's 600/700
+  weights.
+- Database has Strata's top bar (Strata DB Studio, + Connection, New query, search), its welcome
+  page and a status bar; API has Relay's top bar, a home page with a greeting banner, counts,
+  recent requests and quick actions, and a status bar.
+- Git shows the commit table with Description / Author / Date / SHA columns, relative dates and
+  outlined ref labels, and the commit details under the graph (files on the left, diff on the
+  right), with "Uncommitted changes" and "All commits" at the top of the left list.
+- Terminal has the WebView app's flat tab strip with the shortcut hint on the right; Linux puts its
+  tabs in the header row and starts the overview with a System card.
+- Tabs in a view are underlined (Linux, Database table views).
+- Buttons and inputs have 5 px corners; popups and menus cast soft shadows, and scrollbars float
+  over the content.
+- In the sidebar, the selected-tool pill slides to the tool you pick.
+- Results of Git operations, cURL import and OneDrive renames show as toasts in the bottom-right
+  corner (errors stay 8 s, click to dismiss).
+- Ctrl+K (or a click on the logo) opens the command palette: go to a tool, change the theme, open
+  a folder in Code, open a repository in Git, open a terminal. In the Terminal tab Ctrl+K is left
+  to the shell.
 - Switching tools fades the new tool in (180 ms).
 - Mermaid draws its diagram on a card with a shadow, over a dotted canvas you can pan, with a
   floating zoom bar and short-lived toasts.
@@ -66,30 +89,24 @@ Until these exist natively, use the WebView app for them.
 
 - IntelliSense, error markers, format document, multiple cursors, minimap, sticky scroll, bracket
   pair colors, code folding.
-- Markdown preview (with Mermaid blocks) and image preview. Images open in the default app.
 - Side-by-side diff (the native diff tab is a colored unified diff), split editors, dragging tabs.
-- Git blame and file history from the explorer.
 - Very large files (several MB) are slow to edit: colors are turned off above 2 MB.
 
 
 ### Terminal
 
-- SSH tabs to the Linux tool's servers, the AI agent launcher bar.
-- Mouse reporting for full-screen apps (vim, htop mouse clicks), search in the output, clickable links.
+- The AI agent launcher bar.
+- Mouse reporting for full-screen apps (vim, htop mouse clicks), clickable links.
+
+Search in the output is native: Ctrl+Shift+F opens a find bar over the scrollback and the screen
+(Enter / Shift+Enter for next / previous, match case), and matches are highlighted.
 
 ### Git
 
-- Blame, file history, restore a file to a commit's version.
-- Create a branch or tag (from a commit or a stash), rename branch, delete or push tags, delete
-  remote branches.
-- Reset (soft/mixed/hard), pull --rebase.
-- Clone a repository, init a new repository.
-- Add, edit and remove remotes.
-- Conflict resolution (ours/theirs, mark resolved).
-- Add to .gitignore.
+- Restore a file to a commit's version, edit a remote's URL.
 - Review mode with comments, and the pre-commit code analysis.
-- Load older commits beyond the first page.
 - Open a file in Code from a commit.
+- Side-by-side diff, staging single lines, interactive rebase.
 
 ### Linux
 
@@ -98,7 +115,8 @@ Until these exist natively, use the WebView app for them.
 
 ### OneDrive
 
-- Open in Git.
+- Nothing is missing. The native tab also renames (F2), creates folders and previews Markdown and
+  images in Code.
 
 ### Arke
 
@@ -108,15 +126,22 @@ Until these exist natively, use the WebView app for them.
 
 ### Database (compared with the Strata app)
 
-- Editing cells, inserting and deleting rows.
-- Export and import (CSV, JSON, SQL), ER diagram, Redis key editor, MongoDB document editor,
-  Elasticsearch query tools.
+- Import (CSV, JSON, SQL), ER diagram, EXPLAIN plans, SQL autocomplete, Redis key editor, MongoDB
+  document editor, Elasticsearch query tools.
+
+The native tab edits cells, inserts, duplicates and deletes rows (with an SQL preview before
+saving), exports tables and results, and keeps a query history (History button; the last 300
+queries in `%APPDATA%\DevSuite\native-db-history.json`).
 
 ### API (compared with the Relay app)
 
 - Pre-request and test scripts, the collection runner, mock servers, WebSocket requests.
 - File fields in form-data, binary bodies, OAuth 2 and Digest auth, client certificates.
-- Importing cURL, OpenAPI and Postman files, history, cookies.
+- Importing OpenAPI and Postman files, request history, cookies.
+
+cURL works natively: paste a `curl` command into the URL box (or use the import button) to fill
+the method, URL, headers, body and basic auth; the copy button puts the request on the clipboard
+as a `curl` command.
 - Team workspace, users and roles.
 - Creating, renaming and deleting folders and collections. New requests are saved into the first
   collection.
@@ -138,6 +163,8 @@ These environment switches let the app be checked without taking over the screen
 | `DEVSUITE_NATIVE_DB_OPEN=<db>/<table>[;<sql>]` | Opens that table (and runs the query) on the first connection |
 | `DEVSUITE_NATIVE_API_SEND=<url>` | Opens a new GET request for that URL in the API tab and sends it |
 | `DEVSUITE_NATIVE_TERM_RUN=<command>` | Types that command into the first terminal tab |
+| `DEVSUITE_NATIVE_TERM_FIND=<text>` | Opens the Terminal find bar searching for that text |
+| `DEVSUITE_NATIVE_PALETTE=1` | Opens the command palette at start |
 | `DEVSUITE_NATIVE_MERMAID=<template>` | Starts the Mermaid tab on that template (Flowchart, Sequence, ER, Gantt, …) |
 | `DEVSUITE_NATIVE_CODE_OPEN=<folder or file>` | Opens it in the Code tab and does not save the Code session |
 | `DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term` | With `CODE_OPEN`: shows those panes and overlays for a screenshot |

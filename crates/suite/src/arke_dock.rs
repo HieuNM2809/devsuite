@@ -30,7 +30,7 @@ pub struct DockReq {
 }
 
 #[cfg(windows)]
-pub use imp::{dock, shutdown};
+pub use imp::{dock, shutdown, tick};
 
 #[cfg(not(windows))]
 pub fn dock(_exe: &Path, _r: &DockReq) -> Result<serde_json::Value, String> {
@@ -38,6 +38,8 @@ pub fn dock(_exe: &Path, _r: &DockReq) -> Result<serde_json::Value, String> {
 }
 #[cfg(not(windows))]
 pub fn shutdown() {}
+#[cfg(not(windows))]
+pub fn tick() {}
 
 #[cfg(windows)]
 mod imp {
@@ -64,6 +66,71 @@ mod imp {
     }
 
     static DOCK: Mutex<Option<Docked>> = Mutex::new(None);
+    /// Arke pop-ups (dialogs, update notices) already brought over the docked area: moved once, so
+    /// the user can still drag them elsewhere.
+    static MOVED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    /// Called every half second while DevSuite runs: a docked Arke is a child window, so Windows
+    /// places its dialogs relative to the screen, not to it; one can end up off the visible area
+    /// while Arke greys itself out waiting for it. Bring such pop-ups over the docked area.
+    pub fn tick() {
+        let g = match DOCK.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(d) = g.as_ref() else { return };
+        unsafe {
+            let h = d.hwnd as HWND;
+            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 {
+                return;
+            }
+            let mut area: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut area);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            let mut f = Pops { pid, skip: d.hwnd, out: Vec::new() };
+            EnumWindows(Some(pops_cb), &mut f as *mut Pops as LPARAM);
+            let mut moved = MOVED.lock().unwrap();
+            moved.retain(|w| IsWindow(*w as HWND) != 0);
+            for (w, rc) in f.out {
+                if moved.contains(&w) {
+                    continue;
+                }
+                let (pw, ph) = (rc.right - rc.left, rc.bottom - rc.top);
+                let ix = (rc.right.min(area.right) - rc.left.max(area.left)).max(0) as i64;
+                let iy = (rc.bottom.min(area.bottom) - rc.top.max(area.top)).max(0) as i64;
+                // Mostly inside already (menus, tooltips): leave it.
+                if ix * iy * 10 >= pw as i64 * ph as i64 * 6 {
+                    continue;
+                }
+                let x = area.left + ((area.right - area.left) - pw).max(0) / 2;
+                let y = area.top + ((area.bottom - area.top) - ph).max(0) / 2;
+                SetWindowPos(w as HWND, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+                moved.push(w);
+            }
+        }
+    }
+
+    struct Pops {
+        pid: u32,
+        skip: isize,
+        out: Vec<(isize, RECT)>,
+    }
+
+    unsafe extern "system" fn pops_cb(h: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp as *mut Pops);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid != f.pid || h as isize == f.skip || IsWindowVisible(h) == 0 {
+            return 1;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut rc);
+        if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 24 {
+            f.out.push((h as isize, rc));
+        }
+        1
+    }
 
     pub fn dock(exe: &Path, r: &DockReq) -> Result<Value, String> {
         let mut g = DOCK.lock().unwrap();
@@ -92,7 +159,10 @@ mod imp {
                 }
                 let d = g.as_ref().unwrap();
                 place(d, r);
-                Ok(json!({ "ok": true, "adopted": d.child.is_none() }))
+                let adopted = d.child.is_none();
+                drop(g);
+                tick();
+                Ok(json!({ "ok": true, "adopted": adopted }))
             }
             "bounds" => {
                 if let Some(d) = g.as_ref() {

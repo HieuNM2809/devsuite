@@ -36,9 +36,9 @@ enum AutoSave {
 impl AutoSave {
     fn label(self) -> &'static str {
         match self {
-            AutoSave::Off => "Auto Save: Off",
-            AutoSave::AfterDelay => "● Auto Save",
-            AutoSave::OnFocusChange => "● Auto Save (focus)",
+            AutoSave::Off => crate::i18n::t("Tự lưu: Tắt"),
+            AutoSave::AfterDelay => crate::i18n::t("● Tự lưu"),
+            AutoSave::OnFocusChange => crate::i18n::t("● Tự lưu (khi rời)"),
         }
     }
     fn next(self) -> Self {
@@ -91,6 +91,9 @@ enum Body {
     Text,
     Diff(Vec<(u8, String)>),
     Binary(String),
+    Image,
+    /// Rendered view of another tab (Markdown, Mermaid, SVG).
+    Preview(u64),
 }
 
 struct Doc {
@@ -260,36 +263,38 @@ enum Cmd {
     OpenInGit,
     Reveal,
     AutoSave,
+    Preview,
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
-    ("File: Open Folder…", "", Cmd::OpenFolder),
-    ("File: Open File…", "Ctrl+O", Cmd::OpenFile),
-    ("File: New Untitled File", "Ctrl+N", Cmd::NewFile),
-    ("File: Save", "Ctrl+S", Cmd::Save),
-    ("File: Save All", "Ctrl+Alt+S", Cmd::SaveAll),
-    ("File: Close Folder", "", Cmd::CloseFolder),
-    ("File: Toggle Auto Save", "", Cmd::AutoSave),
-    ("View: Close Editor", "Ctrl+W", Cmd::CloseEditor),
-    ("View: Close All Editors", "", Cmd::CloseAll),
-    ("View: Toggle Terminal", "Ctrl+`", Cmd::ToggleTerminal),
-    ("Terminal: New Terminal", "", Cmd::NewTerminal),
-    ("View: Toggle Sidebar", "Ctrl+B", Cmd::ToggleSide),
+    ("File: Mở thư mục…", "", Cmd::OpenFolder),
+    ("File: Mở file…", "Ctrl+O", Cmd::OpenFile),
+    ("File: File mới (Untitled)", "Ctrl+N", Cmd::NewFile),
+    ("File: Lưu", "Ctrl+S", Cmd::Save),
+    ("File: Lưu tất cả", "Ctrl+Alt+S", Cmd::SaveAll),
+    ("File: Đóng thư mục", "", Cmd::CloseFolder),
+    ("File: Bật/tắt tự lưu", "", Cmd::AutoSave),
+    ("View: Đóng editor", "Ctrl+W", Cmd::CloseEditor),
+    ("View: Đóng tất cả editor", "", Cmd::CloseAll),
+    ("View: Bật/tắt Terminal", "Ctrl+`", Cmd::ToggleTerminal),
+    ("Terminal: Terminal mới", "", Cmd::NewTerminal),
+    ("View: Bật/tắt Sidebar", "Ctrl+B", Cmd::ToggleSide),
     ("View: Explorer", "Ctrl+Shift+E", Cmd::Explorer),
-    ("View: Search in Folder", "Ctrl+Shift+F", Cmd::Search),
+    ("View: Tìm trong thư mục", "Ctrl+Shift+F", Cmd::Search),
     ("View: Source Control", "Ctrl+Shift+G", Cmd::Scm),
-    ("View: Toggle Word Wrap", "Alt+Z", Cmd::Wrap),
-    ("View: Bigger Editor Font", "Ctrl+=", Cmd::FontUp),
-    ("View: Smaller Editor Font", "Ctrl+-", Cmd::FontDown),
-    ("Editor: Go to Line…", "Ctrl+G", Cmd::GotoLine),
-    ("Editor: Find", "Ctrl+F", Cmd::Find),
-    ("Editor: Replace", "Ctrl+H", Cmd::Replace),
-    ("Editor: Toggle Line Comment", "Ctrl+/", Cmd::Comment),
-    ("Editor: Change Language…", "", Cmd::Lang),
-    ("Editor: Toggle CRLF/LF", "", Cmd::Eol),
-    ("Search: Replace in Folder", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
-    ("Git: Open Repository in Git", "", Cmd::OpenInGit),
-    ("Explorer: Reveal Active File", "", Cmd::Reveal),
+    ("View: Bật/tắt Word Wrap", "Alt+Z", Cmd::Wrap),
+    ("View: Tăng cỡ chữ", "Ctrl+=", Cmd::FontUp),
+    ("View: Giảm cỡ chữ", "Ctrl+-", Cmd::FontDown),
+    ("Editor: Đi tới dòng…", "Ctrl+G", Cmd::GotoLine),
+    ("Editor: Tìm", "Ctrl+F", Cmd::Find),
+    ("Editor: Thay thế", "Ctrl+H", Cmd::Replace),
+    ("Editor: Bật/tắt comment dòng", "Ctrl+/", Cmd::Comment),
+    ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
+    ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
+    ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
+    ("Git: Mở repository trong Git", "", Cmd::OpenInGit),
+    ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
+    ("Markdown: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
 ];
 
 pub struct Code {
@@ -309,6 +314,7 @@ pub struct Code {
     auto_save: AutoSave,
     recent: Vec<PathBuf>,
     jobs: Vec<(Job, Pending)>,
+    images: crate::preview::Images,
     // search
     sq: String,
     srep: String,
@@ -487,6 +493,36 @@ fn ft_badge(name: &str) -> (&'static str, Color32) {
     }
 }
 
+fn previewable(d: &Doc) -> bool {
+    matches!(d.body, Body::Preview(_)) || (d.is_text() && (matches!(d.lang, Lang::Markdown | Lang::Mermaid) || d.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))))
+}
+
+fn human_size(n: u64) -> String {
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+fn checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
+    let painter = ui.painter_at(rect);
+    let (a, b) = if p.dark { (Color32::from_gray(38), Color32::from_gray(46)) } else { (Color32::from_gray(245), Color32::from_gray(232)) };
+    painter.rect_filled(rect, 0.0, a);
+    let s = 12.0;
+    let mut y = rect.top();
+    let mut row = 0;
+    while y < rect.bottom() {
+        let mut x = rect.left() + if row % 2 == 0 { 0.0 } else { s };
+        while x < rect.right() {
+            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(s, s)), 0.0, b);
+            x += 2.0 * s;
+        }
+        y += s;
+        row += 1;
+    }
+}
+
 const IMG_EXT: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "avif", "tiff"];
 
 impl Code {
@@ -510,6 +546,7 @@ impl Code {
             auto_save: s.auto_save,
             recent: s.recent.clone(),
             jobs: vec![],
+            images: Default::default(),
             sq: String::new(),
             srep: String::new(),
             s_case: false,
@@ -560,6 +597,15 @@ impl Code {
                     "quick" => c.quick_open(ctx),
                     "palette" => c.quick = Some(Quick { mode: QMode::Commands, q: String::new(), sel: 0, focus: true }),
                     "term" => c.panel = true,
+                    "preview" => {
+                        if let Some(src) = c.active {
+                            let id = c.new_id();
+                            let mut d = Doc::new(id, None, "Preview".into());
+                            d.body = Body::Preview(src);
+                            c.docs.push(d);
+                            c.active = Some(id);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -592,7 +638,7 @@ impl Code {
         let s = Saved {
             root: self.root.clone(),
             expanded: self.expanded.iter().cloned().collect(),
-            tabs: self.docs.iter().filter(|d| !matches!(d.body, Body::Diff(_))).filter_map(|d| d.path.clone()).collect(),
+            tabs: self.docs.iter().filter(|d| !matches!(d.body, Body::Diff(_) | Body::Preview(_))).filter_map(|d| d.path.clone()).collect(),
             active: self.active_doc().and_then(|d| d.path.clone()),
             recent: self.recent.clone(),
             font: Some(self.font),
@@ -766,7 +812,7 @@ impl Code {
         d.preview = preview;
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if IMG_EXT.contains(&ext.as_str()) {
-            d.body = Body::Binary("Image".into());
+            d.body = Body::Image;
         } else {
             let p = backend::get(ctx, &format!("/fs/read?path={}", enc(&path.to_string_lossy())));
             self.jobs.push((Job::Open { id, sel, draft }, p));
@@ -906,10 +952,10 @@ impl Code {
             return;
         }
         let Some(root) = &self.root else {
-            self.s_info = "Open a folder first.".into();
+            self.s_info = crate::i18n::t("Mở một thư mục trước.").into();
             return;
         };
-        self.s_info = "Searching…".into();
+        self.s_info = crate::i18n::t("Đang tìm…").into();
         let url = format!("/fs/search?root={}&q={}&case={}&word={}&regex={}", enc(&root.to_string_lossy()), enc(&self.sq), self.s_case, self.s_word, self.s_re);
         self.jobs.push((Job::Search, backend::get(ctx, &url)));
     }
@@ -923,17 +969,17 @@ impl Code {
 
     fn refresh_scm(&mut self, ctx: &egui::Context) {
         let Some(r) = &self.root else {
-            self.scm_state = "No folder open.".into();
+            self.scm_state = crate::i18n::t("Chưa mở thư mục.").into();
             return;
         };
-        self.scm_state = "Loading…".into();
+        self.scm_state = crate::i18n::t("Đang tải…").into();
         self.jobs.push((Job::Top, backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--show-toplevel"] }))));
     }
 
     fn commit(&mut self, ctx: &egui::Context) {
         let msg = self.scm_msg.trim().to_string();
         if msg.is_empty() {
-            self.toast("Type a commit message first", false);
+            self.toast(crate::i18n::t("Nhập commit message"), false);
             return;
         }
         let Some(top) = self.scm_top.clone() else { return };
@@ -1013,7 +1059,7 @@ impl Code {
                             self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
                         }
                     }
-                    Err(e) => d.body = Body::Binary(format!("Could not open: {e}")),
+                    Err(e) => d.body = Body::Binary(crate::i18n::tf(format!("Không mở được: {e}"))),
                 }
                 if let Some(a) = self.restore_active.clone() {
                     if let Some(d) = self.docs.iter().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, &a))) {
@@ -1043,7 +1089,7 @@ impl Code {
                         }
                         self.persist();
                     }
-                    Err(e) => self.toast(format!("Save failed: {e}"), false),
+                    Err(e) => self.toast(crate::i18n::tf(format!("Lưu lỗi: {e}")), false),
                 }
             }
             Job::SaveAs { id } => {
@@ -1095,7 +1141,7 @@ impl Code {
                         })
                         .unwrap_or_default();
                     let total = v["total"].as_u64().unwrap_or(0);
-                    self.s_info = format!("{total} results in {} files{}", self.s_results.len(), if total >= 5000 { " (limit reached)" } else { "" });
+                    self.s_info = crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { " (đã giới hạn)" } else { "" }));
                 }
                 Err(e) => self.s_info = e,
             },
@@ -1142,7 +1188,7 @@ impl Code {
                         }
                         i += 1;
                     }
-                    self.scm_state = if items.is_empty() { "No changes.".into() } else { String::new() };
+                    self.scm_state = if items.is_empty() { crate::i18n::t("Không có thay đổi.").into() } else { String::new() };
                     self.scm_items = items;
                 }
             }
@@ -1151,7 +1197,7 @@ impl Code {
                     Ok(v) => {
                         let out = v["stdout"].as_str().unwrap_or("");
                         if out.is_empty() {
-                            vec![(b' ', "No differences.".to_string())]
+                            vec![(b' ', crate::i18n::t("Không có khác biệt.").to_string())]
                         } else {
                             out.lines()
                                 .filter(|l| !(l.starts_with("diff --git") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("new file mode")))
@@ -1168,7 +1214,7 @@ impl Code {
             Job::Commit => match r {
                 Ok(_) => {
                     self.scm_msg.clear();
-                    self.toast("Committed", true);
+                    self.toast(crate::i18n::t("Đã commit"), true);
                     self.refresh_scm(ctx);
                     let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.is_text()).map(|d| d.id).collect();
                     for id in ids {
@@ -1211,7 +1257,7 @@ impl Code {
         let dir = self.root.clone();
         let p = backend::spawn(ctx, async move {
             let r = tokio::task::spawn_blocking(move || {
-                let mut f = rfd::FileDialog::new().set_title(if folder { "Open Folder" } else { "Open File" });
+                let mut f = rfd::FileDialog::new().set_title(if folder { crate::i18n::t("Mở thư mục") } else { crate::i18n::t("Mở file") });
                 if let Some(d) = dir {
                     f = f.set_directory(d);
                 }
@@ -1364,6 +1410,7 @@ impl Code {
                     self.reveal_in_tree(&p);
                 }
             }
+            Cmd::Preview => self.open_preview(),
             Cmd::AutoSave => {
                 self.auto_save = self.auto_save.next();
                 let l = self.auto_save.label();
@@ -1371,6 +1418,31 @@ impl Code {
                 self.persist();
             }
         }
+    }
+
+    /// Opens (or shows) the rendered view of the active Markdown / Mermaid / SVG tab, next to it.
+    fn open_preview(&mut self) {
+        let Some(src) = self.active_doc() else { return };
+        let src_id = match src.body {
+            Body::Preview(s) => s,
+            _ => src.id,
+        };
+        let Some(src) = self.docs.iter().find(|d| d.id == src_id) else { return };
+        if !previewable(src) {
+            self.toast(crate::i18n::t("Preview dùng cho file Markdown, Mermaid và SVG"), false);
+            return;
+        }
+        if let Some(d) = self.docs.iter().find(|d| matches!(d.body, Body::Preview(s) if s == src_id)) {
+            self.active = Some(d.id);
+            return;
+        }
+        let name = format!("Preview {}", src.name);
+        let id = self.new_id();
+        let mut d = Doc::new(id, None, name);
+        d.body = Body::Preview(src_id);
+        let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
+        self.docs.insert(at, d);
+        self.active = Some(id);
     }
 
     fn show_pane(&mut self, ctx: &egui::Context, pane: Pane) {
@@ -1412,6 +1484,9 @@ impl Code {
             }
             if i.consume_key(cs, Key::G) {
                 cmds.push(Some(Cmd::Scm));
+            }
+            if i.consume_key(cs, Key::V) {
+                cmds.push(Some(Cmd::Preview));
             }
             if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S) {
                 cmds.push(Some(Cmd::SaveAll));
@@ -1504,12 +1579,12 @@ impl Code {
                 let term = self.term.get_or_insert_with(|| Terminal::embedded(dir));
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(RichText::new("TERMINAL").size(11.0).strong().color(p.fg2));
+                    ui.label(RichText::new("TERMINAL").size(11.0).family(crate::theme::semibold()).color(p.fg2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("⌄").on_hover_text("Hide panel (Ctrl+`)").clicked() {
+                        if ui.small_button("⌄").on_hover_text(crate::i18n::t("Ẩn panel (Ctrl+`)")).clicked() {
                             self.panel = false;
                         }
-                        if ui.small_button("🗑").on_hover_text("Kill terminal").clicked() {
+                        if ui.small_button("🗑").on_hover_text(crate::i18n::t("Dừng terminal")).clicked() {
                             term.close_active();
                             if term.is_empty() {
                                 self.panel = false;
@@ -1599,7 +1674,7 @@ impl Code {
                 for (pane, label) in [(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, "Source Control")] {
                     let on = self.pane == pane;
                     let mut text = RichText::new(label).size(12.5);
-                    text = if on { text.color(p.fg).strong() } else { text.color(p.fg2) };
+                    text = if on { text.color(p.fg).family(crate::theme::semibold()) } else { text.color(p.fg2) };
                     let n = if pane == Pane::Scm && !self.scm_items.is_empty() { format!(" {}", self.scm_items.len()) } else { String::new() };
                     let b = ui.add(egui::Button::new(RichText::new(format!("{}{n}", text.text())).size(12.5).color(if on { p.fg } else { p.fg2 })).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).corner_radius(6));
                     if b.clicked() {
@@ -1618,21 +1693,32 @@ impl Code {
     }
 
     fn icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
-        ui.add(egui::Button::new(RichText::new(icon).size(13.0)).frame(false).min_size(egui::vec2(22.0, 22.0))).on_hover_text(tip).clicked()
+        // The glyphs callers pass map to the shared line icons.
+        let name = match icon {
+            "📂" => "folder",
+            "⊟" => "collapse",
+            "⟳" => "refresh",
+            "🗀" => "new-folder",
+            "🗋" => "new-file",
+            "⑂" => "git",
+            other => other,
+        };
+        let p = crate::theme::current(ui.ctx());
+        crate::kit::icon_btn(ui, &p, name, tip).clicked()
     }
 
     fn explorer_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(root) = self.root.clone() else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No folder open").color(p.fg2));
+                ui.label(RichText::new(crate::i18n::t("Chưa mở thư mục")).color(p.fg2));
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new("Open Folder").color(Color32::WHITE)).fill(p.accent).corner_radius(6)).clicked() {
+                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Mở thư mục")).color(Color32::WHITE)).fill(p.accent).corner_radius(6)).clicked() {
                     self.pick(ctx, true);
                 }
                 if !self.recent.is_empty() {
                     ui.add_space(16.0);
-                    ui.label(RichText::new("Recent").size(11.5).color(p.fg3));
+                    ui.label(RichText::new(crate::i18n::t("Gần đây")).size(11.5).color(p.fg3));
                     for r in self.recent.clone().iter().take(8) {
                         if ui.link(file_name(r)).on_hover_text(r.display().to_string()).clicked() {
                             self.open_folder(ctx, r.clone());
@@ -1645,24 +1731,24 @@ impl Code {
         let mut create: Option<(PathBuf, bool)> = None;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(file_name(&root).to_uppercase()).size(11.5).strong().color(p.fg2)).on_hover_text(root.display().to_string());
+            ui.label(RichText::new(file_name(&root).to_uppercase()).size(11.5).family(crate::theme::semibold()).color(p.fg2)).on_hover_text(root.display().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                if Self::icon_btn(ui, "📂", "Open Folder…") {
+                if Self::icon_btn(ui, "📂", crate::i18n::t("Mở thư mục…")) {
                     self.pick(ctx, true);
                 }
-                if Self::icon_btn(ui, "⊟", "Collapse All") {
+                if Self::icon_btn(ui, "⊟", crate::i18n::t("Thu gọn tất cả")) {
                     self.expanded.clear();
                     self.persist();
                 }
-                if Self::icon_btn(ui, "⟳", "Refresh") {
+                if Self::icon_btn(ui, "⟳", crate::i18n::t("Làm mới")) {
                     self.refresh_tree();
                 }
                 let target = self.selected_dir();
-                if Self::icon_btn(ui, "🗀", "New Folder…") {
+                if Self::icon_btn(ui, "🗀", crate::i18n::t("Thư mục mới…")) {
                     create = Some((target.clone(), true));
                 }
-                if Self::icon_btn(ui, "🗋", "New File…") {
+                if Self::icon_btn(ui, "🗋", crate::i18n::t("File mới…")) {
                     create = Some((target, false));
                 }
             });
@@ -1740,34 +1826,37 @@ impl Code {
                             ui.close();
                         }
                     };
-                    item(ui, "New File…", "new-file");
-                    item(ui, "New Folder…", "new-folder");
+                    item(ui, crate::i18n::t("File mới…"), "new-file");
+                    item(ui, crate::i18n::t("Thư mục mới…"), "new-folder");
                     ui.separator();
                     if !e2.dir {
-                        item(ui, "Open", "open");
+                        item(ui, crate::i18n::t("Mở"), "open");
                     }
-                    item(ui, "Open in Terminal", "terminal");
+                    if e2.name.to_lowercase().ends_with(".mmd") {
+                        item(ui, crate::i18n::t("Mở trong Mermaid"), "mermaid");
+                    }
+                    item(ui, crate::i18n::t("Mở Terminal tại đây"), "terminal");
                     if e2.dir {
-                        item(ui, "Open in Git", "git");
+                        item(ui, crate::i18n::t("Mở trong Git"), "git");
                     }
-                    item(ui, "Reveal in Arke", "arke");
+                    item(ui, crate::i18n::t("Hiện trong Arke"), "arke");
                     ui.separator();
-                    item(ui, "Copy Path", "copy");
-                    item(ui, "Copy Relative Path", "copy-rel");
+                    item(ui, crate::i18n::t("Copy đường dẫn"), "copy");
+                    item(ui, crate::i18n::t("Copy đường dẫn tương đối"), "copy-rel");
                     ui.separator();
-                    item(ui, "Rename…      F2", "rename");
-                    item(ui, "Delete       Del", "delete");
+                    item(ui, crate::i18n::t("Đổi tên…      F2"), "rename");
+                    item(ui, crate::i18n::t("Xoá       Del"), "delete");
                 });
             }
         });
         // Click on empty space: context menu for the root folder.
         let rest = ui.interact(ui.max_rect(), ui.make_persistent_id("tree-bg"), egui::Sense::click());
         rest.context_menu(|ui| {
-            if ui.button("New File…").clicked() {
+            if ui.button(crate::i18n::t("File mới…")).clicked() {
                 menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-file"));
                 ui.close();
             }
-            if ui.button("New Folder…").clicked() {
+            if ui.button(crate::i18n::t("Thư mục mới…")).clicked() {
                 menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-folder"));
                 ui.close();
             }
@@ -1798,6 +1887,7 @@ impl Code {
                 }
                 "git" => actions.push(Action::OpenInGit(e.path.clone())),
                 "arke" => actions.push(Action::OpenInArke(e.path.clone())),
+                "mermaid" => actions.push(Action::OpenInMermaid(e.path.clone())),
                 "copy" => ctx.copy_text(e.path.display().to_string()),
                 "copy-rel" => ctx.copy_text(self.rel(&e.path)),
                 "rename" => self.modal = Some(Modal::Rename { name: e.name.clone(), path: e.path }),
@@ -1835,7 +1925,7 @@ impl Code {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let w = (ui.available_width() - 86.0).max(60.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut self.sq).hint_text("Search (Enter)").desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.sq).hint_text(crate::i18n::t("Tìm kiếm (Enter)")).desired_width(w));
                 if std::mem::take(&mut self.s_focus) {
                     r.request_focus();
                 }
@@ -1843,7 +1933,7 @@ impl Code {
                     go = true;
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (on, label, tip) in [(&mut self.s_case, "Aa", "Match Case"), (&mut self.s_word, "ab", "Match Whole Word"), (&mut self.s_re, ".*", "Use Regular Expression")] {
+                for (on, label, tip) in [(&mut self.s_case, "Aa", crate::i18n::t("Phân biệt hoa/thường")), (&mut self.s_word, "ab", crate::i18n::t("Nguyên từ")), (&mut self.s_re, ".*", crate::i18n::t("Dùng biểu thức chính quy"))] {
                     if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.5)).selected(*on).min_size(egui::vec2(26.0, 22.0))).on_hover_text(tip).clicked() {
                         *on = !*on;
                         go = true;
@@ -1853,11 +1943,11 @@ impl Code {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let w = (ui.available_width() - 96.0).max(60.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut self.srep).hint_text("Replace").desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.srep).hint_text(crate::i18n::t("Thay thế")).desired_width(w));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.ctrl) {
                     replace = true;
                 }
-                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new("Replace All").min_size(egui::vec2(88.0, 0.0))).on_hover_text("Replace in every file found and save (Ctrl+Enter)").clicked() {
+                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new(crate::i18n::t("Thay tất cả")).min_size(egui::vec2(88.0, 0.0))).on_hover_text(crate::i18n::t("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)")).clicked() {
                     replace = true;
                 }
             });
@@ -1930,18 +2020,18 @@ impl Code {
     fn scm_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("SOURCE CONTROL").size(11.5).strong().color(p.fg2));
+            ui.label(RichText::new("SOURCE CONTROL").size(11.5).family(crate::theme::semibold()).color(p.fg2));
             if !self.branch.is_empty() {
                 ui.label(RichText::new(format!("⑂ {}", self.branch)).size(11.5).color(p.fg3));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                if Self::icon_btn(ui, "⑂", "Open in Git") {
+                if Self::icon_btn(ui, "⑂", crate::i18n::t("Mở trong Git")) {
                     if let Some(r) = &self.root {
                         actions.push(Action::OpenInGit(r.clone()));
                     }
                 }
-                if Self::icon_btn(ui, "⟳", "Refresh") {
+                if Self::icon_btn(ui, "⟳", crate::i18n::t("Làm mới")) {
                     self.refresh_scm(ctx);
                 }
             });
@@ -1949,8 +2039,8 @@ impl Code {
         if self.scm_state == "not-repo" {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("This folder is not a git repository.").color(p.fg2));
-                if ui.button("Initialize Repository").clicked() {
+                ui.label(RichText::new(crate::i18n::t("Thư mục không phải git repository.")).color(p.fg2));
+                if ui.button(crate::i18n::t("Khởi tạo repository")).clicked() {
                     if let Some(r) = &self.root {
                         let p = backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["init"] }));
                         self.jobs.push((Job::Init, p));
@@ -1961,12 +2051,12 @@ impl Code {
         }
         let mut commit = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-            let r = ui.add(egui::TextEdit::multiline(&mut self.scm_msg).hint_text("Message (Ctrl+Enter to commit)").desired_rows(3).desired_width(f32::INFINITY));
+            let r = ui.add(egui::TextEdit::multiline(&mut self.scm_msg).hint_text(crate::i18n::t("Commit message (Ctrl+Enter để commit)")).desired_rows(3).desired_width(f32::INFINITY));
             if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
                 commit = true;
             }
             ui.add_space(4.0);
-            let b = egui::Button::new(RichText::new("✓ Commit All").color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 28.0));
+            let b = egui::Button::new(RichText::new(crate::i18n::t("✓ Commit tất cả")).color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 28.0));
             if ui.add_enabled(!self.scm_items.is_empty(), b).clicked() {
                 commit = true;
             }
@@ -2008,15 +2098,15 @@ impl Code {
                     open_diff = Some(i);
                 }
                 resp.context_menu(|ui| {
-                    if ui.button("Open File").clicked() {
+                    if ui.button(crate::i18n::t("Mở file")).clicked() {
                         open_file = Some(it.full.clone());
                         ui.close();
                     }
-                    if ui.button("Open Changes").clicked() {
+                    if ui.button(crate::i18n::t("Mở thay đổi")).clicked() {
                         open_diff = Some(i);
                         ui.close();
                     }
-                    if ui.button("Copy Path").clicked() {
+                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
                         ctx.copy_text(it.full.display().to_string());
                         ui.close();
                     }
@@ -2048,10 +2138,24 @@ impl Code {
             Some(path) => self.rel(path).split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ›  "),
             None => d.name.clone(),
         });
+        let can_preview = self.active_doc().is_some_and(previewable);
+        let mut want_preview = false;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             ui.label(RichText::new(crumb.unwrap_or_default()).size(12.0).color(p.fg3));
+            if can_preview {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    if ui.add(egui::Button::new(RichText::new(crate::i18n::t("⧉ Mở preview")).size(12.0)).corner_radius(6)).on_hover_text("Ctrl+Shift+V").clicked() {
+                        want_preview = true;
+                    }
+                });
+            }
         });
+        if want_preview {
+            self.open_preview();
+            return;
+        }
         let rect = ui.available_rect_before_wrap();
         let idx = self.docs.iter().position(|d| d.id == id).unwrap();
         match &self.docs[idx].body {
@@ -2067,13 +2171,18 @@ impl Code {
                     ui.label(RichText::new(if msg == "Image" { "Image files are not shown in the editor." } else { msg.as_str() }).color(p.fg2));
                     if let Some(path) = path {
                         ui.add_space(8.0);
-                        if ui.button("Open with the default app").clicked() {
+                        if ui.button(crate::i18n::t("Mở bằng ứng dụng mặc định")).clicked() {
                             let _ = std::process::Command::new("explorer").arg(&path).spawn();
                         }
                     }
                 });
             }
             Body::Diff(_) => self.diff_ui(ui, p, idx),
+            Body::Image => self.image_ui(ui, p, idx),
+            Body::Preview(src) => {
+                let src = *src;
+                self.preview_ui(ui, p, ctx, src);
+            }
             Body::Text => {
                 self.editor_ui(ui, p, ctx, idx);
                 self.find_ui(ui, p, ctx, idx, rect);
@@ -2086,8 +2195,8 @@ impl Code {
         ui.vertical_centered(|ui| {
             ui.add_space((r.height() * 0.16).max(20.0));
             ui.label(RichText::new("</>").size(54.0).color(p.accent.gamma_multiply(0.85)));
-            ui.label(RichText::new("DevSuite Code").size(26.0).strong().color(p.fg));
-            ui.label(RichText::new("Editing evolved — in native Rust").size(13.0).color(p.fg3));
+            ui.label(RichText::new("DevSuite Code").size(26.0).family(crate::theme::semibold()).color(p.fg));
+            ui.label(RichText::new(crate::i18n::t("Trình soạn thảo native viết bằng Rust")).size(13.0).color(p.fg3));
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 let w = 4.0 * 128.0;
@@ -2096,13 +2205,13 @@ impl Code {
                     let btn = egui::Button::new(RichText::new(label).color(if primary { Color32::WHITE } else { p.fg })).fill(if primary { p.accent } else { p.bg2 }).corner_radius(7).min_size(egui::vec2(120.0, 32.0));
                     ui.add(btn).clicked()
                 };
-                if b(ui, "Open Folder…", true) {
+                if b(ui, crate::i18n::t("Mở thư mục…"), true) {
                     self.pick(ctx, true);
                 }
-                if b(ui, "Open File…", false) {
+                if b(ui, crate::i18n::t("Mở file…"), false) {
                     self.pick(ctx, false);
                 }
-                if b(ui, "New File", false) {
+                if b(ui, crate::i18n::t("File mới"), false) {
                     self.new_untitled(None, String::new());
                 }
                 if b(ui, "Terminal", false) {
@@ -2111,7 +2220,7 @@ impl Code {
             });
             if !self.recent.is_empty() {
                 ui.add_space(22.0);
-                ui.label(RichText::new("Recent").size(12.0).color(p.fg3));
+                ui.label(RichText::new(crate::i18n::t("Gần đây")).size(12.0).color(p.fg3));
                 for d in self.recent.clone().iter().take(6) {
                     let label = format!("{}   {}", file_name(d), d.display());
                     if ui.add(egui::Label::new(RichText::new(label).color(p.accent).size(13.0)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -2121,7 +2230,7 @@ impl Code {
             }
             ui.add_space(22.0);
             egui::Grid::new("code-keys").num_columns(2).spacing(egui::vec2(28.0, 8.0)).show(ui, |ui| {
-                for (l, k) in [("Quick open file", "Ctrl+P"), ("Command palette", "Ctrl+Shift+P"), ("Search in folder", "Ctrl+Shift+F"), ("Toggle terminal", "Ctrl+`"), ("Switch tool", "Ctrl+1 … Ctrl+0")] {
+                for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")] {
                     ui.label(RichText::new(l).color(p.fg2));
                     ui.label(RichText::new(k).monospace().color(p.fg).background_color(p.bg2));
                     ui.end_row();
@@ -2194,7 +2303,7 @@ impl Code {
                         let has_path = d.path.is_some();
                         resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
                             ui.set_min_width(190.0);
-                            for (label, what) in [("Close        Ctrl+W", "close"), ("Close Others", "others"), ("Close All", "all")] {
+                            for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng tất cả"), "all")] {
                                 if ui.button(label).clicked() {
                                     menu = Some((id, what));
                                     ui.close();
@@ -2202,7 +2311,7 @@ impl Code {
                             }
                             if has_path {
                                 ui.separator();
-                                for (label, what) in [("Copy Path", "copy"), ("Reveal in Explorer", "reveal")] {
+                                for (label, what) in [(crate::i18n::t("Copy đường dẫn"), "copy"), (crate::i18n::t("Hiện trong Explorer"), "reveal")] {
                                     if ui.button(label).clicked() {
                                         menu = Some((id, what));
                                         ui.close();
@@ -2271,6 +2380,88 @@ impl Code {
         } else {
             false
         }
+    }
+
+    fn image_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) {
+        let Some(path) = self.docs[idx].path.clone() else { return };
+        let mtime = mtime_ms(&path).unwrap_or(0);
+        let key = crate::preview::key_of(("file", &path, mtime));
+        let pc = path.clone();
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        checkerboard(ui, rect, p);
+        match self.images.get(ui.ctx(), key, move || crate::preview::load_image(&pc)) {
+            None => {
+                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0)), egui::Spinner::new());
+            }
+            Some(Ok((tex, size))) => {
+                let room = rect.shrink(24.0);
+                let s = (room.width() / size.x).min(room.height() / size.y).min(1.0);
+                let r = egui::Rect::from_center_size(rect.center(), size * s);
+                ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let info = format!("{} × {}   {}   {:.0}%", size.x as u32, size.y as u32, human_size(bytes), s * 100.0);
+                let g = ui.painter().layout_no_wrap(info, egui::FontId::proportional(12.0), p.fg2);
+                let ir = egui::Rect::from_min_size(egui::pos2(rect.right() - g.size().x - 28.0, rect.bottom() - g.size().y - 20.0), g.size() + egui::vec2(16.0, 8.0));
+                ui.painter().rect_filled(ir, 6.0, p.bg2.gamma_multiply(0.92));
+                ui.painter().galley(ir.min + egui::vec2(8.0, 4.0), g, p.fg2);
+            }
+            Some(Err(e)) => {
+                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(400.0, 40.0)), egui::Label::new(RichText::new(crate::i18n::tf(format!("Không hiển thị được ảnh: {e}"))).color(p.fg2)));
+            }
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, src: u64) {
+        let Some(d) = self.docs.iter().find(|d| d.id == src) else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("File nguồn đã đóng.")).color(p.fg3)));
+            return;
+        };
+        let (text, path, lang) = (d.text.clone(), d.path.clone(), d.lang);
+        let base = path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
+        let is_svg = path.as_ref().and_then(|x| x.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let mut env = crate::preview::Env { p, base: base.clone(), images: &mut self.images, click: None, size: 14.5 };
+        egui::ScrollArea::vertical().id_salt(("code-preview", src)).auto_shrink(false).show(ui, |ui| {
+            let w = ui.available_width().min(940.0);
+            let pad = ((ui.available_width() - w) / 2.0).max(24.0);
+            egui::Frame::new().inner_margin(egui::Margin { left: pad as i8, right: 24, top: 20, bottom: 40 }).show(ui, |ui| {
+                ui.set_max_width(w);
+                if is_svg {
+                    let key = crate::preview::key_of(("svg", &text));
+                    let t2 = text.clone();
+                    match env.images.get(ctx, key, move || crate::mermaid::svg_image(&t2, 2.0)) {
+                        Some(Ok((tex, size))) => {
+                            let s = (w / size.x).min(1.0);
+                            ui.add(egui::Image::new(&tex).fit_to_exact_size(size * s));
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(e).color(p.fg2));
+                        }
+                        None => {
+                            ui.spinner();
+                        }
+                    }
+                } else if lang == Lang::Mermaid {
+                    crate::preview::mermaid(ui, &text, &mut env);
+                } else {
+                    crate::preview::markdown(ui, &text, &mut env);
+                }
+            });
+        });
+        if let Some(crate::preview::Click::Link(url)) = env.click {
+            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+                let _ = std::process::Command::new("explorer").arg(&url).spawn();
+            } else if !url.starts_with('#') {
+                let rel = url.split('#').next().unwrap_or("").replace('/', "\\");
+                if let Some(b) = base {
+                    let target = b.join(rel);
+                    if target.is_file() {
+                        self.open_file(ctx, &target, false, None);
+                    }
+                }
+            }
+        }
+        self.images.trim();
     }
 
     fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) {
@@ -2522,10 +2713,10 @@ impl Code {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text("Toggle Replace").clicked() {
+                    if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text(crate::i18n::t("Bật/tắt thay thế")).clicked() {
                         f.replace = !f.replace;
                     }
-                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text("Find").desired_width(180.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(180.0));
                     if std::mem::take(&mut f.focus) {
                         r.request_focus();
                         if let Some(mut st) = egui::TextEdit::load_state(ctx, r.id) {
@@ -2547,7 +2738,7 @@ impl Code {
                         r.request_focus();
                     }
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (on, label, tip) in [(&mut f.case, "Aa", "Match Case"), (&mut f.word, "ab", "Match Whole Word"), (&mut f.regex, ".*", "Use Regular Expression")] {
+                    for (on, label, tip) in [(&mut f.case, "Aa", crate::i18n::t("Phân biệt hoa/thường")), (&mut f.word, "ab", crate::i18n::t("Nguyên từ")), (&mut f.regex, ".*", crate::i18n::t("Dùng biểu thức chính quy"))] {
                         if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.0)).selected(*on).min_size(egui::vec2(24.0, 20.0))).on_hover_text(tip).clicked() {
                             *on = !*on;
                         }
@@ -2557,19 +2748,19 @@ impl Code {
                     } else if f.q.is_empty() {
                         RichText::new("").color(p.fg3)
                     } else if f.matches.is_empty() {
-                        RichText::new("No results").color(Color32::from_rgb(0xe5, 0x53, 0x4b))
+                        RichText::new(crate::i18n::t("Không có kết quả")).color(Color32::from_rgb(0xe5, 0x53, 0x4b))
                     } else {
-                        RichText::new(format!("{} of {}", f.cur + 1, f.matches.len())).color(p.fg2)
+                        RichText::new(format!("{} / {}", f.cur + 1, f.matches.len())).color(p.fg2)
                     };
                     ui.label(info.size(11.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").on_hover_text("Close (Escape)").clicked() {
+                        if ui.small_button("✕").on_hover_text(crate::i18n::t("Đóng (Esc)")).clicked() {
                             close = true;
                         }
-                        if ui.small_button("↓").on_hover_text("Next (Enter)").clicked() {
+                        if ui.small_button("↓").on_hover_text(crate::i18n::t("Kết quả sau (Enter)")).clicked() {
                             step = 1;
                         }
-                        if ui.small_button("↑").on_hover_text("Previous (Shift+Enter)").clicked() {
+                        if ui.small_button("↑").on_hover_text(crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
                             step = -1;
                         }
                     });
@@ -2577,15 +2768,15 @@ impl Code {
                 if f.replace {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
-                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text("Replace").desired_width(180.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(crate::i18n::t("Thay thế")).desired_width(180.0));
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             replace_one = true;
                             r.request_focus();
                         }
-                        if ui.small_button("Replace").clicked() {
+                        if ui.small_button(crate::i18n::t("Thay thế")).clicked() {
                             replace_one = true;
                         }
-                        if ui.small_button("Replace All").clicked() {
+                        if ui.small_button(crate::i18n::t("Thay tất cả")).clicked() {
                             replace_all = true;
                         }
                     });
@@ -2609,7 +2800,7 @@ impl Code {
                     let n = f.matches.len();
                     let out = if f.regex { re.replace_all(&doc.text, f.rep.as_str()).into_owned() } else { re.replace_all(&doc.text, regex::NoExpand(&f.rep)).into_owned() };
                     doc.text = out;
-                    self.toast = Some((format!("Replaced {n} occurrences"), true, Instant::now()));
+                    self.toast = Some((crate::i18n::tf(format!("Đã thay {n} chỗ")), true, Instant::now()));
                 } else {
                     let (a, b) = f.matches[f.cur];
                     let (ba, bb) = (byte_of(&doc.text, a), byte_of(&doc.text, b));
@@ -2642,9 +2833,9 @@ impl Code {
             } else if let Some(r) = &self.root {
                 file_name(r)
             } else {
-                "No folder".into()
+                crate::i18n::t("Chưa mở thư mục").into()
             };
-            if item(ui, left, "Open in Git") {
+            if item(ui, left, crate::i18n::t("Mở trong Git")) {
                 if let Some(r) = &self.root {
                     actions.push(Action::OpenInGit(r.clone()));
                 }
@@ -2653,16 +2844,16 @@ impl Code {
                 ui.add(egui::Spinner::new().size(11.0));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if item(ui, "⌨".into(), "Toggle Terminal (Ctrl+`)") {
+                if item(ui, "⌨".into(), crate::i18n::t("Bật/tắt Terminal (Ctrl+`)")) {
                     self.panel = !self.panel;
                     self.persist();
                 }
                 let doc = self.active_doc().filter(|d| d.is_text()).map(|d| (d.lang.name(), d.crlf, d.encoding.clone(), d.indent.clone(), d.pos));
                 if let Some((lang, crlf, encoding, indent, (l, c, n))) = doc {
-                    if item(ui, lang.to_string(), "Select Language Mode") {
+                    if item(ui, lang.to_string(), crate::i18n::t("Chọn ngôn ngữ")) {
                         self.run(ctx, Cmd::Lang, actions);
                     }
-                    if item(ui, if crlf { "CRLF".into() } else { "LF".into() }, "Toggle End of Line Sequence") {
+                    if item(ui, if crlf { "CRLF".into() } else { "LF".into() }, crate::i18n::t("Đổi kiểu xuống dòng")) {
                         self.run(ctx, Cmd::Eol, actions);
                     }
                     let enc = match encoding.as_str() {
@@ -2675,13 +2866,13 @@ impl Code {
                     };
                     item(ui, enc.to_string(), "Encoding");
                     item(ui, if indent == "\t" { "Tab Size: 4".into() } else { format!("Spaces: {}", indent.len()) }, "Indentation");
-                    let pos = if n > 0 { format!("Ln {l}, Col {c} ({n} selected)") } else { format!("Ln {l}, Col {c}") };
-                    if item(ui, pos, "Go to Line (Ctrl+G)") {
+                    let pos = if n > 0 { crate::i18n::tf(format!("Dòng {l}, Cột {c} (đã chọn {n})")) } else { crate::i18n::tf(format!("Dòng {l}, Cột {c}")) };
+                    if item(ui, pos, crate::i18n::t("Đi tới dòng (Ctrl+G)")) {
                         self.run(ctx, Cmd::GotoLine, actions);
                     }
                 }
                 let on = self.auto_save != AutoSave::Off;
-                let b = ui.add(egui::Button::new(RichText::new(self.auto_save.label()).size(12.0).color(if on { p.accent } else { p.fg3 })).frame(false)).on_hover_text("Click to change auto save (Off / After delay / On focus change)");
+                let b = ui.add(egui::Button::new(RichText::new(self.auto_save.label()).size(12.0).color(if on { p.accent } else { p.fg3 })).frame(false)).on_hover_text(crate::i18n::t("Bấm để đổi kiểu tự lưu (Tắt / Sau một lúc / Khi rời editor)"));
                 if b.clicked() {
                     self.run(ctx, Cmd::AutoSave, actions);
                 }
@@ -2710,13 +2901,13 @@ impl Code {
         match q.mode {
             QMode::Files if text.starts_with(':') => {
                 if let Ok(n) = text[1..].trim().parse::<usize>() {
-                    items.push((format!("Go to line {n}"), String::new(), String::new(), It::Line(n)));
+                    items.push((crate::i18n::tf(format!("Đi tới dòng {n}")), String::new(), String::new(), It::Line(n)));
                 } else if let Some(d) = self.active_doc() {
-                    items.push((format!("Type a line number between 1 and {}", d.text.lines().count().max(1)), String::new(), String::new(), It::Line(0)));
+                    items.push((crate::i18n::tf(format!("Nhập số dòng từ 1 đến {}", d.text.lines().count().max(1))), String::new(), String::new(), It::Line(0)));
                 }
             }
             QMode::Files => match &self.files {
-                None => items.push(("Indexing files…".into(), String::new(), String::new(), It::Line(0))),
+                None => items.push((crate::i18n::t("Đang lập chỉ mục file…").into(), String::new(), String::new(), It::Line(0))),
                 Some(files) => {
                     let mut scored: Vec<(i32, &String)> = if text.is_empty() {
                         let open: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).filter_map(|p| p.strip_prefix(self.root.as_ref()?).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).collect();
@@ -2743,7 +2934,7 @@ impl Code {
                     items.push((COMMANDS[i].0.to_string(), String::new(), COMMANDS[i].1.to_string(), It::Cmd(i)));
                 }
                 for r in self.recent.iter().take(8) {
-                    let label = format!("Open Recent: {}", file_name(r));
+                    let label = crate::i18n::tf(format!("Mở gần đây: {}", file_name(r)));
                     if fuzzy(&text, &label).is_some() {
                         items.push((label, r.display().to_string(), String::new(), It::Recent(r.clone())));
                     }
@@ -2771,9 +2962,9 @@ impl Code {
         let r = ctx.content_rect();
         let w = 620.0_f32.min(r.width() - 120.0);
         let placeholder = match q.mode {
-            QMode::Files => "Search files by name (type : to go to a line)",
-            QMode::Commands => "> Type a command",
-            QMode::Lang => "Select language mode",
+            QMode::Files => crate::i18n::t("Tìm file theo tên… (gõ : để đi tới dòng)"),
+            QMode::Commands => crate::i18n::t("> Lệnh…"),
+            QMode::Lang => crate::i18n::t("Chọn ngôn ngữ"),
         };
         let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(r.center().x - w / 2.0 + 34.0, r.top() + 46.0)).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(8).shadow(ui.visuals().window_shadow).show(ui, |ui| {
@@ -2886,17 +3077,17 @@ impl Code {
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             match modal {
                 Modal::Create { dir, is_dir, name } => {
-                    ui.label(RichText::new(if *is_dir { "New Folder" } else { "New File" }).size(16.0).strong());
+                    ui.label(RichText::new(if *is_dir { crate::i18n::t("Thư mục mới") } else { crate::i18n::t("File mới") }).size(16.0).family(crate::theme::semibold()));
                     ui.label(RichText::new(dir.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
-                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("name, or path/with/folders").desired_width(f32::INFINITY));
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("Tên (có thể gồm thư mục con, vd: src/app.js)")).desired_width(f32::INFINITY));
                     r.request_focus();
                     if enter && !name.trim().is_empty() {
                         result = Some(true);
                     }
                 }
                 Modal::Rename { path, name } => {
-                    ui.label(RichText::new("Rename").size(16.0).strong());
+                    ui.label(RichText::new(crate::i18n::t("Đổi tên")).size(16.0).family(crate::theme::semibold()));
                     ui.label(RichText::new(path.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
@@ -2906,45 +3097,45 @@ impl Code {
                     }
                 }
                 Modal::Delete { path, dir } => {
-                    ui.label(RichText::new("Delete").size(16.0).strong());
+                    ui.label(RichText::new(crate::i18n::t("Xoá")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(format!("Permanently delete \"{}\"{}?", file_name(path), if *dir { " and everything in it" } else { "" }));
-                    ui.label(RichText::new("This cannot be undone.").color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                    ui.label(crate::i18n::tf(format!("Xoá vĩnh viễn \"{}\"{}?", file_name(path), if *dir { " và toàn bộ nội dung" } else { "" })));
+                    ui.label(RichText::new(crate::i18n::t("Không thể hoàn tác.")).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
                 }
                 Modal::CloseDirty { id } => {
                     let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
-                    ui.label(RichText::new("Code").size(16.0).strong());
+                    ui.label(RichText::new("Code").size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(format!("Save the changes to \"{name}\"?"));
-                    ui.label(RichText::new("Your changes are lost if you don't save them.").color(p.fg2));
+                    ui.label(crate::i18n::tf(format!("Lưu thay đổi của \"{name}\"?")));
+                    ui.label(RichText::new(crate::i18n::t("Thay đổi sẽ mất nếu không lưu.")).color(p.fg2));
                 }
                 Modal::ReplaceAll => {
                     let n: usize = self.s_results.iter().map(|f| f.hits.len()).sum();
-                    ui.label(RichText::new("Replace in Folder").size(16.0).strong());
+                    ui.label(RichText::new(crate::i18n::t("Thay thế trong thư mục")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(format!("Replace {n} occurrences of \"{}\" with \"{}\" in {} files?", self.sq, self.srep, self.s_results.len()));
-                    ui.label(RichText::new("Files with unsaved changes are skipped.").color(p.fg2));
+                    ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {} file?", self.sq, self.srep, self.s_results.len())));
+                    ui.label(RichText::new(crate::i18n::t("File đang mở chưa lưu sẽ được bỏ qua.")).color(p.fg2));
                 }
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (ok, danger) = match modal {
-                        Modal::Create { .. } => ("Create", false),
-                        Modal::Rename { .. } => ("Rename", false),
-                        Modal::Delete { .. } => ("Delete", true),
-                        Modal::CloseDirty { .. } => ("Save", false),
-                        Modal::ReplaceAll => ("Replace All", true),
+                        Modal::Create { .. } => (crate::i18n::t("Tạo"), false),
+                        Modal::Rename { .. } => (crate::i18n::t("Đổi tên"), false),
+                        Modal::Delete { .. } => (crate::i18n::t("Xoá"), true),
+                        Modal::CloseDirty { .. } => (crate::i18n::t("Lưu"), false),
+                        Modal::ReplaceAll => (crate::i18n::t("Thay tất cả"), true),
                     };
                     let fill = if danger { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.accent };
                     if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(fill).corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
                         result = Some(true);
                     }
-                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new("Don't Save").corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
+                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new(crate::i18n::t("Không lưu")).corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
                         dont_save = true;
                         result = Some(true);
                     }
-                    if ui.add(egui::Button::new("Cancel").corner_radius(6).min_size(egui::vec2(76.0, 28.0))).clicked() {
+                    if ui.add(egui::Button::new(crate::i18n::t("Huỷ")).corner_radius(6).min_size(egui::vec2(76.0, 28.0))).clicked() {
                         result = Some(false);
                     }
                 });
@@ -2962,7 +3153,7 @@ impl Code {
             Modal::Create { dir, is_dir, name } => {
                 let path = dir.join(name.trim().replace('/', "\\"));
                 let res = if path.exists() {
-                    Err("already exists".to_string())
+                    Err(crate::i18n::t("đã tồn tại").to_string())
                 } else if is_dir {
                     std::fs::create_dir_all(&path).map_err(|e| e.to_string())
                 } else {
@@ -2983,7 +3174,7 @@ impl Code {
             Modal::Rename { path, name } => {
                 let to = path.with_file_name(name.trim());
                 if to.exists() {
-                    self.toast("A file or folder with that name already exists", false);
+                    self.toast(crate::i18n::t("Đã có file hoặc thư mục trùng tên"), false);
                     return;
                 }
                 match std::fs::rename(&path, &to) {

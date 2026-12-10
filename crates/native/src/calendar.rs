@@ -59,19 +59,19 @@ impl Calendar {
         let mut reload = false;
         egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, (label, _)) in PAGES.iter().enumerate() {
-                    if ui.selectable_label(i == self.page, RichText::new(*label).strong()).clicked() {
-                        go = Some(i);
-                    }
+                let labels: Vec<&str> = PAGES.iter().map(|(l, _)| *l).collect();
+                if let Some(i) = crate::kit::segmented(ui, p, "calendar-pages", self.page, &labels) {
+                    go = Some(i);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Open in browser").clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if crate::kit::btn(ui, p, "external", crate::i18n::t("Mở trong trình duyệt")).clicked() {
                         let _ = std::process::Command::new("explorer.exe").arg(PAGES[self.page].1).spawn();
                     }
-                    if ui.button("Home").on_hover_text("Back to the start page").clicked() {
+                    if crate::kit::btn(ui, p, "home", crate::i18n::t("Trang chủ")).on_hover_text(crate::i18n::t("Về trang đầu")).clicked() {
                         go = Some(self.page);
                     }
-                    if ui.button("↻").on_hover_text("Reload").clicked() {
+                    if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại")).clicked() {
                         reload = true;
                     }
                 });
@@ -92,7 +92,7 @@ impl Calendar {
                     self.error = None;
                     self.last = Some(rect);
                 }
-                Err(e) => self.error = Some(format!("Could not start WebView2: {e}")),
+                Err(e) => self.error = Some(crate::i18n::tf(format!("Không khởi động được WebView2: {e}"))),
             }
         }
         let Some(view) = &self.view else {

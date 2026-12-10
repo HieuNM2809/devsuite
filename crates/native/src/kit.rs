@@ -1,0 +1,418 @@
+//! Shared widgets, styled after the WebView app's CSS (`web/public/css/app.css`): toolbar buttons
+//! with an icon over a label, icon buttons, section titles, primary/danger buttons, toasts and the
+//! app-wide status bar text that each tool fills in.
+
+use crate::icons;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+
+pub const GREEN: Color32 = Color32::from_rgb(0x5f, 0xb7, 0x60);
+pub const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
+
+/// Hover and press amounts (0..1) for a widget, eased over ~120 ms / 80 ms, so fills and colours
+/// fade in and out instead of snapping. Also sets the pointing-hand cursor on hover.
+pub fn anim(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
+    let ctx = ui.ctx();
+    let click = resp.sense.senses_click();
+    let h = ctx.animate_bool_with_time(resp.id.with("fx-h"), resp.hovered() && click, 0.12);
+    let d = ctx.animate_bool_with_time(resp.id.with("fx-d"), click && resp.is_pointer_button_down_on(), 0.08);
+    if resp.hovered() && click {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    (h, d)
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    crate::theme::mix(a, b, t)
+}
+
+/// A fill that fades in with hover and deepens a little while pressed.
+fn fx_fill(p: &Palette, h: f32, d: f32) -> Color32 {
+    mix(p.bg3, bg4(p), d).gamma_multiply(h.max(d))
+}
+
+/// `.tb-btn`: icon (18 px) over an 11 px label, hover fills with bg3.
+pub fn tb_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: bool) -> egui::Response {
+    let font = egui::FontId::proportional(11.0);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), p.fg).size().x).max(30.0) + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(46.0), 42.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (h, d) = if enabled { anim(ui, &resp) } else { (0.0, 0.0) };
+    if h > 0.0 || d > 0.0 {
+        ui.painter().rect_filled(rect, 7.0, fx_fill(p, h, d));
+    }
+    let mut fg = mix(p.fg2, p.fg, h);
+    if !enabled {
+        fg = fg.gamma_multiply(0.4);
+    }
+    // The icon lifts 1 px on hover and sinks back while pressed.
+    let lift = h - d * 1.5;
+    icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0 - lift), Vec2::splat(18.0)), icon, 18.0, fg);
+    ui.painter().text(rect.center_top() + egui::vec2(0.0, 32.0), egui::Align2::CENTER_CENTER, label, font, fg);
+    resp
+}
+
+/// `.tb-sep`: a 1 px divider 26 px tall.
+pub fn tb_sep(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 26.0), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, p.border));
+}
+
+/// `.icon-btn`: a 16 px icon in a 24 px square; `on` shows the accent state.
+pub fn icon_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str) -> egui::Response {
+    icon_btn_on(ui, p, icon, tip, false)
+}
+
+pub fn icon_btn_on(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (h, d) = anim(ui, &resp);
+    if on {
+        ui.painter().rect_filled(rect, 6.0, accent_bg(p));
+    } else if h > 0.0 || d > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, fx_fill(p, h, d));
+    }
+    let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
+    icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0 - d * 1.5)), icon, 16.0, fg);
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+/// `--accent-bg`: the accent at 18 % (dark) or 12 % (light).
+pub fn accent_bg(p: &Palette) -> Color32 {
+    p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.13 })
+}
+
+
+/// `.btn.primary`.
+pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(5)
+}
+
+
+
+/// `.toolbar`: the panel-coloured strip under a tool's tabs.
+pub fn toolbar_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3))
+}
+
+/// The empty state of a view: an icon, a title, a line of help and optional actions.
+pub fn empty_state(ui: &mut egui::Ui, p: &Palette, icon: &str, title: impl Into<egui::WidgetText>, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).max(20.0));
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
+        ui.painter().rect_filled(r, 14.0, p.bg2);
+        icons::paint(ui, r, icon, 30.0, p.accent);
+        ui.add_space(14.0);
+        ui.label(title);
+        ui.add_space(4.0);
+        ui.label(RichText::new(help).color(p.fg2));
+        ui.add_space(12.0);
+        add(ui);
+    });
+}
+
+// ---------- toasts ----------
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub enum Kind {
+    Info,
+    Ok,
+    Error,
+}
+
+#[derive(Clone)]
+struct Toast {
+    kind: Kind,
+    text: String,
+    born: f64,
+}
+
+fn toasts_id() -> egui::Id {
+    egui::Id::NULL.with("kit-toasts")
+}
+
+/// Shows a toast in the bottom-right corner for a few seconds (errors stay longer).
+pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
+    let now = ctx.input(|i| i.time);
+    let text = text.into();
+    ctx.data_mut(|d| {
+        let list = d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id());
+        list.retain(|t| t.text != text);
+        list.push(Toast { kind, text, born: now });
+        if list.len() > 5 {
+            list.remove(0);
+        }
+    });
+    ctx.request_repaint();
+}
+
+pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
+    let now = ctx.input(|i| i.time);
+    let mut list = ctx.data_mut(|d| d.get_temp::<Vec<Toast>>(toasts_id())).unwrap_or_default();
+    list.retain(|t| now - t.born < if t.kind == Kind::Error { 8.0 } else { 4.0 });
+    if list.is_empty() {
+        ctx.data_mut(|d| d.remove::<Vec<Toast>>(toasts_id()));
+        return;
+    }
+    let mut closed = None;
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::NULL.with("kit-toasts-area"))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .fixed_pos(screen.right_bottom() - egui::vec2(16.0, 34.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            for (i, t) in list.iter().enumerate() {
+                let age = (now - t.born) as f32;
+                let fade = (age / 0.18).min(1.0);
+                let color = match t.kind {
+                    Kind::Info => p.accent,
+                    Kind::Ok => GREEN,
+                    Kind::Error => RED,
+                };
+                let r = egui::Frame::new()
+                    .fill(p.bg3)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(6)
+                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) })
+                    .inner_margin(egui::Margin { left: 14, right: 12, top: 9, bottom: 9 })
+                    .multiply_with_opacity(fade)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, match t.kind { Kind::Info => "info", Kind::Ok => "ok", Kind::Error => "alert" }, 16.0, color);
+                            ui.add(egui::Label::new(&t.text).wrap());
+                        });
+                    });
+                let bar = egui::Rect::from_min_size(r.response.rect.min, egui::vec2(4.0, r.response.rect.height()));
+                ui.painter().rect_filled(bar, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, color);
+                if r.response.interact(Sense::click()).clicked() {
+                    closed = Some(i);
+                }
+                ui.add_space(6.0);
+            }
+        });
+    if let Some(i) = closed {
+        list.remove(i);
+    }
+    ctx.data_mut(|d| d.insert_temp(toasts_id(), list));
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+}
+
+/// A collapsible list section like the WebView app's Git sidebar ("▾ BRANCHES  2  +"): a small
+/// uppercase header with a count and an optional add button. Returns (open, add clicked).
+pub fn section(ui: &mut egui::Ui, p: &Palette, id: &str, title: &str, count: usize, default_open: bool, add_tip: Option<&str>) -> (bool, bool) {
+    let key = egui::Id::NULL.with(("kit-section", id));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(key, default_open));
+    let mut add = false;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    let (h, d) = anim(ui, &resp);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 5.0, fx_fill(p, h, d));
+    }
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(12.0)), if open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
+    let t: String = title.to_uppercase().chars().flat_map(|c| [c, '\u{200A}']).collect();
+    ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, t, egui::FontId::new(11.0, crate::theme::semibold()), p.fg2);
+    let mut right = rect.right() - 6.0;
+    if let Some(tip) = add_tip {
+        let r = egui::Rect::from_center_size(egui::pos2(right - 10.0, rect.center().y), Vec2::splat(20.0));
+        let b = ui.interact(r, key.with("add"), Sense::click());
+        if b.hovered() {
+            ui.painter().rect_filled(r, 4.0, bg4(p));
+        }
+        icons::paint(ui, r, "plus", 14.0, if b.hovered() { p.fg } else { p.fg3 });
+        add = b.on_hover_text(tip).clicked();
+        right -= 24.0;
+    }
+    ui.painter().text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(11.0), p.fg3);
+    if resp.clicked() && !add {
+        open = !open;
+        ui.data_mut(|d| d.insert_persisted(key, open));
+    }
+    (open, add)
+}
+
+fn bg4(p: &Palette) -> Color32 {
+    crate::theme::bg4(p)
+}
+
+/// `.tree-row`: a 22 px row with an icon and a name; hover fills with bg3, `sel` with the selection.
+pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, strong: bool, sel: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    // Selection and hover run edge to edge of the panel, as in the WebView app's lists.
+    let full = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
+    let (h, d) = anim(ui, &resp);
+    if sel {
+        ui.painter().rect_filled(full, 0.0, p.sel);
+    } else if h > 0.0 {
+        ui.painter().rect_filled(full, 0.0, fx_fill(p, h, d));
+    }
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0)), icon, 14.0, if strong { p.accent } else { p.fg3 });
+    let font = if strong { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, p.fg);
+    let pos = egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0);
+    let w = g.size().x;
+    ui.painter().galley(pos, g, p.fg);
+    if !extra.is_empty() {
+        ui.painter().text(egui::pos2(pos.x + w + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), p.fg3);
+    }
+    resp
+}
+
+/// Underlined tabs (`.code-sidetabs`, Linux's tabs in the WebView app): returns true when the
+/// selection changed.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    let bar_layer = ui.painter().clone();
+    let bar_slot = bar_layer.add(egui::Shape::Noop);
+    let mut bar_at: Option<(egui::Id, egui::Rect)> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (v, label) in items {
+            let on = *value == *v;
+            let font = egui::FontId::proportional(13.0);
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 22.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+            let (h, d) = anim(ui, &resp);
+            if !on && h > 0.0 {
+                ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 3.0)), 6.0, fx_fill(p, h, d));
+            }
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, font, if on { p.fg } else { mix(p.fg2, p.fg, h) });
+            if on {
+                bar_at = Some((ui.scope_id(), rect));
+            }
+            if resp.clicked() && !on {
+                *value = *v;
+                changed = true;
+            }
+        }
+    });
+    // The underline slides to the active tab.
+    if let Some((id, rect)) = bar_at {
+        let ctx = ui.ctx();
+        let l = ctx.animate_value_with_time(id.with("tab-bar-l"), rect.left() + 4.0, 0.18);
+        let r = ctx.animate_value_with_time(id.with("tab-bar-r"), rect.right() - 4.0, 0.18);
+        let bar = egui::Rect::from_min_max(egui::pos2(l, rect.bottom() - 2.0), egui::pos2(r, rect.bottom()));
+        bar_layer.set(bar_slot, egui::Shape::rect_filled(bar, 1.0, p.accent));
+    }
+    changed
+}
+
+/// The status bar at the bottom of a tool (Strata / Relay style): left and right items.
+pub fn status_bar(ui: &mut egui::Ui, p: &Palette, left: &[String], right: &[String]) {
+    egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            for t in left {
+                ui.label(RichText::new(t).size(11.5).color(p.fg2));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for t in right.iter().rev() {
+                    ui.label(RichText::new(t).size(11.5).color(p.fg2));
+                }
+            });
+        });
+    });
+}
+
+/// A product header bar (Strata's / Relay's top bar): coloured logo square, name, then
+/// whatever `add` puts on the row.
+pub fn app_header(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            ui.painter().rect_filled(r, 6.0, accent);
+            icons::paint(ui, r, icon, 16.0, Color32::WHITE);
+            ui.label(RichText::new(name).family(crate::theme::bold()).size(15.5));
+            ui.add_space(10.0);
+            add(ui);
+        });
+    });
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+}
+
+/// `.btn` with a leading icon, flat until hovered (header buttons like "+ Connection").
+pub fn flat_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 36.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let (h, d) = anim(ui, &resp);
+    if h > 0.0 || d > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, fx_fill(p, h, d));
+    }
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(15.0)), icon, 15.0, mix(p.fg2, p.accent, h));
+    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+    resp
+}
+
+/// `.badge`: a small rounded count.
+pub fn badge(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    egui::Frame::new().fill(p.bg3).corner_radius(9).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(p.fg2))).response
+}
+
+/// An outlined button with an optional leading icon: the fill fades in on hover, the border takes
+/// the accent, and it sinks 1 px while pressed. `label` may be empty for an icon-only square.
+pub fn btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let tw = if label.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) };
+    let iw = if icon.is_empty() { 0.0 } else { 15.0 };
+    let gap = if iw > 0.0 && tw > 0.0 { 7.0 } else { 0.0 };
+    let w = if tw == 0.0 { 30.0 } else { tw + iw + gap + 24.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (h, d) = anim(ui, &resp);
+    let r = rect.translate(Vec2::new(0.0, d));
+    let fill = mix(mix(p.bg2, p.bg3, h), bg4(p), d);
+    let stroke = mix(crate::theme::border2(p), p.accent, h * 0.7);
+    if !p.dark {
+        ui.painter().rect_filled(r.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha((14.0 * (1.0 - d)) as u8));
+    }
+    ui.painter().rect(r, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let fg = mix(p.fg2, p.fg, h);
+    let mut x = r.center().x - (iw + gap + tw) / 2.0;
+    if iw > 0.0 {
+        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, mix(fg, p.accent, h));
+        x += iw + gap;
+    }
+    if tw > 0.0 {
+        ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+    }
+    resp
+}
+
+/// A segmented control: the items sit in a rounded track and the selected one is a raised pill
+/// that slides between them. Returns the newly picked index.
+pub fn segmented(ui: &mut egui::Ui, p: &Palette, id: &str, selected: usize, items: &[&str]) -> Option<usize> {
+    let font = egui::FontId::new(13.0, crate::theme::semibold());
+    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + 26.0).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 6.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(total, 32.0), Sense::hover());
+    ui.painter().rect_filled(track, 9.0, p.bg3);
+    let mut x = track.left() + 3.0;
+    let mut cells = Vec::new();
+    for w in &widths {
+        cells.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), Vec2::new(*w, 26.0)));
+        x += w;
+    }
+    let key = egui::Id::NULL.with(("seg", id));
+    if let Some(r) = cells.get(selected) {
+        let ctx = ui.ctx();
+        let l = ctx.animate_value_with_time(key.with("l"), r.left(), 0.2);
+        let rr = ctx.animate_value_with_time(key.with("r"), r.right(), 0.2);
+        let pill = egui::Rect::from_min_max(egui::pos2(l, r.top()), egui::pos2(rr, r.bottom()));
+        ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha(if p.dark { 60 } else { 22 }));
+        ui.painter().rect_filled(pill, 7.0, if p.dark { bg4(p) } else { Color32::WHITE });
+    }
+    let mut picked = None;
+    for (i, r) in cells.iter().enumerate() {
+        let resp = ui.interact(*r, key.with(i), Sense::click());
+        let (h, _) = anim(ui, &resp);
+        let on = i == selected;
+        let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, items[i], font.clone(), fg);
+        if resp.clicked() && !on {
+            picked = Some(i);
+        }
+    }
+    picked
+}

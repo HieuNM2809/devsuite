@@ -2,8 +2,10 @@
 //! details with colored diffs, staging, commit and fetch/pull/push. Uses the in-process backend
 //! (`/git/snapshot`, `/git/commit`, `/git/diff`, `/git/exec`).
 
+use crate::{icons, kit};
 use crate::backend::{self, Pending};
 use crate::theme::Palette;
+use crate::Action;
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -29,6 +31,28 @@ enum DiffSel {
     Commit { sha: String, base: Option<String>, path: String },
     Unstaged { path: String, untracked: bool },
     Staged { path: String },
+    /// A file in a review / branch comparison: `git diff -M <spec> -- path`.
+    Range { spec: Vec<String>, path: String, orig: Option<String> },
+}
+
+/// Code review / branch comparison: what `head` (a branch, or the working tree when empty)
+/// changes compared with `base`, from their merge base. Data from `/git/review`.
+struct Review {
+    base: String,
+    head: String,
+    req: Option<Pending>,
+    data: Option<Value>,
+    /// 0 files, 1 findings, 2 commits
+    tab: u8,
+    sel: Option<String>,
+    viewed: std::collections::HashSet<String>,
+    focus_line: Option<u64>,
+}
+
+impl Review {
+    fn new(base: String, head: String) -> Self {
+        Self { base, head, req: None, data: None, tab: 0, sel: None, viewed: Default::default(), focus_line: None }
+    }
 }
 
 struct Repo {
@@ -45,6 +69,78 @@ struct Repo {
     op_req: Option<(String, Pending)>,
     output: Option<(String, bool)>,
     filter: String,
+    limit: usize,
+    prompt: Option<Prompt>,
+    view: Option<FileView>,
+    amend: bool,
+    review: Option<Review>,
+}
+
+/// A small dialog asking for a name / mode / confirmation before running git.
+struct Prompt {
+    kind: PKind,
+    a: String,
+    b: String,
+    flag: bool,
+    focused: bool,
+}
+
+enum PKind {
+    Branch { from: String },
+    Tag { at: String },
+    Rename { old: String },
+    Reset { to: String },
+    Remote,
+    Confirm { text: String, label: String, args: Vec<String> },
+}
+
+impl Prompt {
+    fn new(kind: PKind) -> Self {
+        let a = match &kind {
+            PKind::Rename { old } => old.clone(),
+            PKind::Reset { .. } => "mixed".into(),
+            _ => String::new(),
+        };
+        Self { kind, a, b: String::new(), flag: true, focused: false }
+    }
+    fn confirm(text: impl Into<String>, label: &str, args: &[&str]) -> Self {
+        Self::new(PKind::Confirm { text: text.into(), label: label.into(), args: args.iter().map(|s| s.to_string()).collect() })
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ViewKind {
+    History,
+    Blame,
+}
+
+/// File history or blame, shown in the right panel instead of the commit details.
+struct FileView {
+    kind: ViewKind,
+    path: String,
+    req: Option<Pending>,
+    data: Option<Value>,
+    sel: Option<String>,
+}
+
+fn short(s: &str) -> &str {
+    &s[..s.len().min(8)]
+}
+
+/// A merge / rebase / cherry-pick / revert that stopped half way: (name, git command).
+fn op_state(repo: &str) -> Option<(&'static str, &'static str)> {
+    let g = PathBuf::from(repo).join(".git");
+    if g.join("rebase-merge").exists() || g.join("rebase-apply").exists() {
+        Some(("Rebase", "rebase"))
+    } else if g.join("MERGE_HEAD").exists() {
+        Some(("Merge", "merge"))
+    } else if g.join("CHERRY_PICK_HEAD").exists() {
+        Some(("Cherry-pick", "cherry-pick"))
+    } else if g.join("REVERT_HEAD").exists() {
+        Some(("Revert", "revert"))
+    } else {
+        None
+    }
 }
 
 impl Repo {
@@ -63,6 +159,11 @@ impl Repo {
             op_req: None,
             output: None,
             filter: String::new(),
+            limit: 2000,
+            prompt: None,
+            view: None,
+            amend: false,
+            review: None,
         };
         r.refresh(ctx);
         r
@@ -73,7 +174,7 @@ impl Repo {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
-        self.snap_req = Some(backend::post(ctx, "/git/snapshot", json!({ "repo": self.path, "all": true, "limit": 2000 })));
+        self.snap_req = Some(backend::post(ctx, "/git/snapshot", json!({ "repo": self.path, "all": true, "limit": self.limit })));
     }
 
     fn select(&mut self, ctx: &egui::Context, sha: &str) {
@@ -94,10 +195,97 @@ impl Repo {
             DiffSel::Unstaged { path, untracked: true } => vec!["diff".into(), "--no-index".into(), "--".into(), "/dev/null".into(), path.clone()],
             DiffSel::Unstaged { path, .. } => vec!["diff".into(), "--".into(), path.clone()],
             DiffSel::Staged { path } => vec!["diff".into(), "--cached".into(), "-M".into(), "--".into(), path.clone()],
+            DiffSel::Range { spec, path, orig } => {
+                let mut a: Vec<String> = vec!["diff".into(), "-M".into(), "--no-color".into()];
+                a.extend(spec.iter().cloned());
+                a.push("--".into());
+                a.extend(orig.iter().cloned());
+                a.push(path.clone());
+                a
+            }
         };
         self.diff_sel = Some(sel);
         self.diff = None;
         self.diff_req = Some(backend::post(ctx, "/git/diff", json!({ "repo": self.path, "args": args })));
+    }
+
+    fn open_view(&mut self, ctx: &egui::Context, kind: ViewKind, path: String) {
+        let route = if kind == ViewKind::History { "/git/history" } else { "/git/blame" };
+        let req = backend::post(ctx, route, json!({ "repo": self.path, "path": path }));
+        self.view = Some(FileView { kind, path, req: Some(req), data: None, sel: None });
+        self.diff_sel = None;
+        self.diff = None;
+    }
+
+    /// Opens the review view comparing `head` (empty = working tree) with `base`.
+    fn start_review(&mut self, ctx: &egui::Context, base: String, head: String) {
+        self.view = None;
+        self.diff_sel = None;
+        self.diff = None;
+        let mut r = Review::new(base, head);
+        r.req = Some(backend::post(ctx, "/git/review", json!({ "repo": self.path, "base": r.base, "head": r.head })));
+        self.review = Some(r);
+    }
+
+    fn rerun_review(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.review.as_ref() {
+            let (b, h) = (r.base.clone(), r.head.clone());
+            self.start_review(ctx, b, h);
+        }
+    }
+
+    /// Branch names for the pickers: locals, remotes (without */HEAD), tags.
+    fn ref_names(&self) -> Vec<String> {
+        let Some(s) = self.snap.as_ref() else { return Vec::new() };
+        let mut v = Vec::new();
+        for k in ["locals", "remotes", "tags"] {
+            for r in s["refs"][k].as_array().into_iter().flatten() {
+                if let Some(n) = r["name"].as_str() {
+                    if !n.ends_with("/HEAD") {
+                        v.push(n.to_string());
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    fn head_name(&self) -> String {
+        self.snap.as_ref().and_then(|s| s["status"]["head"].as_str()).unwrap_or("HEAD").to_string()
+    }
+
+    /// The branch a change usually goes into: main / master / develop, else another branch.
+    fn default_base(&self) -> String {
+        let head = self.head_name();
+        let names = self.ref_names();
+        for n in ["main", "master", "develop", "dev", "origin/main", "origin/master", "origin/develop"] {
+            if n != head && names.iter().any(|x| x == n) {
+                return n.to_string();
+            }
+        }
+        names.into_iter().find(|n| *n != head).unwrap_or_else(|| "HEAD".into())
+    }
+
+    /// On a main branch: the newest other branch into it; otherwise the working tree into main.
+    fn default_review(&self) -> (String, String) {
+        let head = self.head_name();
+        let mains = ["main", "master", "develop", "dev"];
+        if mains.contains(&head.as_str()) {
+            let other = self.snap.as_ref().and_then(|s| s["refs"]["locals"].as_array()).and_then(|a| a.iter().filter_map(|b| b["name"].as_str()).find(|n| !mains.contains(n)).map(str::to_string));
+            if let Some(o) = other {
+                return (head, o);
+            }
+        }
+        (self.default_base(), String::new())
+    }
+
+    /// The first remote's name (for push -u and remote deletes).
+    fn remote(&self) -> String {
+        self.snap
+            .as_ref()
+            .and_then(|s| s["refs"]["remotes"].as_array())
+            .and_then(|a| a.iter().filter_map(|r| r["name"].as_str()).filter_map(|n| n.split_once('/')).map(|x| x.0.to_string()).find(|n| n == "origin").or_else(|| a.first().and_then(|r| r["name"].as_str()).and_then(|n| n.split_once('/')).map(|x| x.0.to_string())))
+            .unwrap_or_else(|| "origin".into())
     }
 
     fn git(&mut self, ctx: &egui::Context, label: &str, args: &[&str]) {
@@ -126,6 +314,36 @@ impl Repo {
                 Err(e) => self.output = Some((e, true)),
             }
         }
+        if let Some(v) = self.view.as_mut() {
+            if let Some(r) = v.req.as_ref().and_then(Pending::poll) {
+                v.req = None;
+                match r {
+                    Ok(d) => v.data = Some(d),
+                    Err(e) => self.output = Some((e, true)),
+                }
+            }
+        }
+        if let Some(rv) = self.review.as_mut() {
+            if let Some(r) = rv.req.as_ref().and_then(Pending::poll) {
+                rv.req = None;
+                match r {
+                    Ok(d) => {
+                        rv.data = Some(d);
+                        let first = rv.data.as_ref().and_then(|d| d["files"][0].clone().as_object().cloned());
+                        if let Some(f) = first {
+                            let path = f.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                            let orig = f.get("orig").and_then(Value::as_str).map(str::to_string);
+                            let spec: Vec<String> = rv.data.as_ref().and_then(|d| d["spec"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                            rv.sel = Some(path.clone());
+                            self.show_diff(ctx, DiffSel::Range { spec, path, orig });
+                        }
+                    }
+                    Err(e) => {
+                        rv.data = Some(json!({ "error": e }));
+                    }
+                }
+            }
+        }
         if let Some(r) = self.detail_req.as_ref().and_then(Pending::poll) {
             self.detail_req = None;
             match r {
@@ -150,13 +368,20 @@ impl Repo {
                     if code == 0 {
                         if label == "Commit" {
                             self.message.clear();
+                            self.amend = false;
                         }
-                        self.output = Some((if text.is_empty() { format!("{label}: done") } else { format!("{label}: {text}") }, false));
+                        let short: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
+                        kit::toast(ctx, kit::Kind::Ok, if short.is_empty() { format!("{label}: xong") } else { format!("{label}: {short}") });
+                        self.output = None;
                     } else {
-                        self.output = Some((format!("{label} failed: {text}"), true));
+                        kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label} lỗi: {text}")));
+                        self.output = Some((crate::i18n::tf(format!("{label} lỗi: {text}")), true));
                     }
                 }
-                Err(e) => self.output = Some((format!("{label} failed: {e}"), true)),
+                Err(e) => {
+                    kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label} lỗi: {e}")));
+                    self.output = Some((crate::i18n::tf(format!("{label} lỗi: {e}")), true));
+                }
             }
             self.refresh(ctx);
         }
@@ -169,6 +394,10 @@ pub struct Git {
     recent: Vec<String>,
     open_path: String,
     opening: bool,
+    clone_url: String,
+    clone_dir: String,
+    clone_req: Option<(PathBuf, Pending)>,
+    open_err: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -187,7 +416,20 @@ impl Git {
         let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
         let repos: Vec<Repo> = s.open.into_iter().filter(|p| PathBuf::from(p).join(".git").exists()).map(|p| Repo::new(ctx, p)).collect();
         let active = s.active.min(repos.len().saturating_sub(1));
-        Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new() }
+        let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
+        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None };
+        // Test switch: DEVSUITE_NATIVE_GIT_DEMO=blame=<path> | history=<path> | branch | reset | open
+        if let (Ok(d), Some(r)) = (std::env::var("DEVSUITE_NATIVE_GIT_DEMO"), g.repos.get_mut(g.active)) {
+            match d.split_once('=') {
+                Some(("blame", f)) => r.open_view(ctx, ViewKind::Blame, f.into()),
+                Some(("history", f)) => r.open_view(ctx, ViewKind::History, f.into()),
+                _ if d == "branch" => r.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() })),
+                _ if d == "reset" => r.prompt = Some(Prompt::new(PKind::Reset { to: "HEAD~1".into() })),
+                _ if d == "open" => g.opening = true,
+                _ => {}
+            }
+        }
+        g
     }
 
     fn save(&self) {
@@ -196,9 +438,13 @@ impl Git {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: &str) -> Result<(), String> {
+        let pb = PathBuf::from(path.trim());
+        let dir = if pb.is_file() { pb.parent().map(|d| d.to_path_buf()).unwrap_or(pb) } else { pb };
+        let path = dir.to_string_lossy().into_owned();
+        let path = path.as_str();
         let out = devsuite_server::git::run_git(path.trim(), &["rev-parse".into(), "--show-toplevel".into()], None).map_err(|e| e.to_string())?;
         if out.code != 0 {
-            return Err(format!("Not a git repository: {}", path.trim()));
+            return Err(crate::i18n::tf(format!("Không phải git repository: {}", path.trim())));
         }
         let top = out.stdout.trim().replace('/', "\\");
         if let Some(i) = self.repos.iter().position(|r| r.path.eq_ignore_ascii_case(&top)) {
@@ -216,26 +462,61 @@ impl Git {
     }
 
     /// Opens a folder from another tool (e.g. "Open in Git").
-    #[allow(dead_code)]
     pub fn open_folder(&mut self, ctx: &egui::Context, path: &str) {
-        let _ = self.open(ctx, path);
+        if let Err(e) = self.open(ctx, path) {
+            kit::toast(ctx, kit::Kind::Error, e);
+        }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
         let ctx = ui.ctx().clone();
         for r in &mut self.repos {
             r.poll(&ctx);
         }
+        let cloned = self.clone_req.as_ref().and_then(|(d, p)| p.poll().map(|r| (d.clone(), r)));
+        if let Some((dest, r)) = cloned {
+            self.clone_req = None;
+            match r {
+                Ok(v) if v["code"].as_i64() == Some(0) => {
+                    if let Err(e) = self.open(&ctx, &dest.to_string_lossy()) {
+                        self.open_err = Some(e);
+                    }
+                }
+                Ok(v) => self.open_err = Some(format!("Clone failed: {}", v["stderr"].as_str().unwrap_or("").trim())),
+                Err(e) => self.open_err = Some(crate::i18n::tf(format!("Clone thất bại: {e}"))),
+            }
+        }
         // Repository tabs
         let mut close = None;
         let mut pick = None;
-        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        // Flat repository tabs, like the WebView app's: the active one joins the view below.
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::ZERO).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 for (i, r) in self.repos.iter().enumerate() {
                     let on = i == self.active && !self.opening;
-                    let b = ui.add(egui::Button::new(RichText::new(r.name()).strong()).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { Stroke::new(1.0, p.border) } else { Stroke::NONE }))
-                        .on_hover_text(&r.path);
+                    let name = r.name();
+                    let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), p.fg).size().x);
+                    let (rect, b) = ui.allocate_exact_size(egui::vec2(tw + 46.0, 32.0), egui::Sense::click());
+                    if on {
+                        ui.painter().rect_filled(rect, 0.0, p.bg);
+                        ui.painter().hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, p.accent));
+                    } else if b.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, p.bg3);
+                    }
+                    ui.painter().vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.border));
+                    ui.painter().text(egui::pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), if on { p.fg } else { p.fg2 });
+                    let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(18.0, 18.0));
+                    let xb = ui.interact(xr, egui::Id::NULL.with(("git-repo-x", i)), egui::Sense::click());
+                    if xb.hovered() {
+                        ui.painter().rect_filled(xr, 4.0, crate::theme::bg4(p));
+                    }
+                    crate::icons::paint(ui, xr, "x", 12.0, if xb.hovered() || on { p.fg2 } else { p.fg3 });
+                    if xb.on_hover_text(crate::i18n::t("Đóng")).clicked() {
+                        close = Some(i);
+                    }
+                    let b = b.on_hover_text(&r.path);
                     if b.clicked() {
                         pick = Some(i);
                     }
@@ -243,17 +524,26 @@ impl Git {
                         close = Some(i);
                     }
                     b.context_menu(|ui| {
-                        if ui.button("Close").clicked() {
+                        if ui.button(crate::i18n::t("Đóng")).clicked() {
                             close = Some(i);
                             ui.close();
                         }
-                        if ui.button("Show in Explorer").clicked() {
+                        if ui.button(crate::i18n::t("Hiện trong Explorer")).clicked() {
                             let _ = devsuite_server::onedrive::open_in_shell(std::path::Path::new(&r.path), false);
+                            ui.close();
+                        }
+                        if ui.button(crate::i18n::t("Mở trong Code")).clicked() {
+                            actions.push(Action::OpenInCode(PathBuf::from(&r.path)));
+                            ui.close();
+                        }
+                        if ui.button(crate::i18n::t("Mở trong Terminal")).clicked() {
+                            actions.push(Action::OpenTerminal(PathBuf::from(&r.path)));
                             ui.close();
                         }
                     });
                 }
-                if ui.button("+").on_hover_text("Open a repository").clicked() {
+                ui.add_space(6.0);
+                if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Mở repository")).clicked() {
                     self.opening = true;
                 }
             });
@@ -274,27 +564,55 @@ impl Git {
             return;
         }
         let repo = &mut self.repos[self.active];
-        repo_ui(ui, p, repo, &ctx);
+        repo_ui(ui, p, repo, &ctx, actions);
     }
 
     fn open_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
-        let mut err = None;
         egui::Frame::new().inner_margin(24).show(ui, |ui| {
-            ui.label(RichText::new("Open a repository").strong().size(18.0));
+            ui.set_max_width(640.0);
+            ui.label(RichText::new(crate::i18n::t("Mở repository")).family(crate::theme::semibold()).size(18.0));
             ui.add_space(8.0);
             let mut go = None;
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.open_path).hint_text("D:\\path\\to\\repo").desired_width(460.0));
-                if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | ui.button("Open").clicked() {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.open_path).hint_text("D:\\path\\to\\repo").desired_width(420.0));
+                if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | ui.button(crate::i18n::t("Mở")).clicked() {
                     go = Some(self.open_path.clone());
                 }
-                if !self.repos.is_empty() && ui.button("Cancel").clicked() {
+                let dir = PathBuf::from(self.open_path.trim());
+                if dir.is_dir() && !dir.join(".git").exists() && ui.button("Init here").on_hover_text("git init in this folder").clicked() {
+                    match devsuite_server::git::run_git(self.open_path.trim(), &["init".into()], None) {
+                        Ok(o) if o.code == 0 => go = Some(self.open_path.clone()),
+                        Ok(o) => self.open_err = Some(o.stderr),
+                        Err(e) => self.open_err = Some(e.to_string()),
+                    }
+                }
+                if !self.repos.is_empty() && ui.button(crate::i18n::t("Huỷ")).clicked() {
                     self.opening = false;
                 }
             });
+            ui.add_space(16.0);
+            ui.label(RichText::new("Clone").family(crate::theme::semibold()).size(15.0));
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::singleline(&mut self.clone_url).hint_text("https://github.com/owner/repo.git").desired_width(520.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("into").color(p.fg2));
+                ui.add(egui::TextEdit::singleline(&mut self.clone_dir).desired_width(360.0));
+                let url = self.clone_url.trim().to_string();
+                let name = url.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("").trim_end_matches(".git").to_string();
+                let busy = self.clone_req.is_some();
+                if ui.add_enabled(!busy && !name.is_empty() && PathBuf::from(self.clone_dir.trim()).is_dir(), egui::Button::new("Clone")).clicked() {
+                    let dest = PathBuf::from(self.clone_dir.trim()).join(&name);
+                    self.open_err = None;
+                    self.clone_req = Some((dest, backend::post(ctx, "/git/exec", json!({ "repo": self.clone_dir.trim(), "args": ["clone", url, name] }))));
+                }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new(crate::i18n::t("Đang clone…")).color(p.fg2));
+                }
+            });
             if !self.recent.is_empty() {
-                ui.add_space(12.0);
-                ui.label(RichText::new("Recent").color(p.fg2));
+                ui.add_space(16.0);
+                ui.label(RichText::new(crate::i18n::t("Gần đây")).family(crate::theme::semibold()).size(15.0));
                 for r in self.recent.clone() {
                     if ui.link(&r).clicked() {
                         go = Some(r);
@@ -302,65 +620,185 @@ impl Git {
                 }
             }
             if let Some(path) = go {
-                if let Err(e) = self.open(ctx, &path) {
-                    err = Some(e);
+                match self.open(ctx, &path) {
+                    Ok(()) => self.open_err = None,
+                    Err(e) => self.open_err = Some(e),
                 }
             }
+            if let Some(e) = &self.open_err {
+                ui.add_space(8.0);
+                ui.label(RichText::new(e).color(red()));
+            }
         });
-        if let Some(e) = err {
-            ui.label(RichText::new(e).color(red()));
-        }
     }
 }
 
-fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context) {
+fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let busy = repo.op_req.is_some();
-    // Toolbar
-    egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+    // Toolbar, like the WebView app's: icon-over-label buttons in groups.
+    kit::toolbar_frame(p).show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             let st = repo.snap.as_ref().map(|s| s["status"].clone()).unwrap_or(Value::Null);
-            ui.label(RichText::new(format!("⑂ {}", st["head"].as_str().unwrap_or("…"))).strong().size(15.0));
-            let (ahead, behind) = (st["ahead"].as_u64().unwrap_or(0), st["behind"].as_u64().unwrap_or(0));
-            if ahead + behind > 0 {
-                ui.label(RichText::new(format!("↑{ahead} ↓{behind}")).color(p.fg2));
+            let has_upstream = st["upstream"].as_str().is_some();
+            if kit::tb_btn(ui, p, "fetch", "Fetch", !busy).on_hover_text("git fetch --all --prune").clicked() {
+                repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]);
             }
-            ui.add_space(12.0);
-            for (label, args) in [("Fetch", &["fetch", "--all", "--prune"][..]), ("Pull", &["pull", "--ff-only"][..]), ("Push", &["push"][..])] {
-                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                    repo.git(ctx, label, args);
+            if kit::tb_btn(ui, p, "pull", "Pull", !busy).on_hover_text(crate::i18n::t("Chỉ fast-forward (--ff-only)")).clicked() {
+                repo.git(ctx, "Pull", &["pull", "--ff-only"]);
+            }
+            if kit::tb_btn(ui, p, "push", "Push", !busy).on_hover_text(if has_upstream { crate::i18n::t("Push lên upstream") } else { crate::i18n::t("Push và đặt upstream") }).clicked() {
+                if has_upstream {
+                    repo.git(ctx, "Push", &["push"]);
+                } else {
+                    let r = repo.remote();
+                    repo.git(ctx, "Push", &["push", "-u", &r, "HEAD"]);
                 }
             }
-            if ui.add_enabled(repo.snap_req.is_none(), egui::Button::new("↻")).on_hover_text("Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
-                repo.refresh(ctx);
+            kit::tb_sep(ui, p);
+            let stashes = repo.snap.as_ref().and_then(|s| s["refs"]["stashes"].as_array()).map_or(0, Vec::len);
+            if kit::tb_btn(ui, p, "stash", "Stash", !busy).on_hover_text(crate::i18n::t("Cất thay đổi (git stash), gồm cả file chưa track")).clicked() {
+                repo.git(ctx, "Stash", &["stash", "push", "-u"]);
+            }
+            if kit::tb_btn(ui, p, "pop", "Pop", !busy && stashes > 0).on_hover_text(crate::i18n::t("Áp dụng và bỏ stash mới nhất")).clicked() {
+                repo.git(ctx, "Stash pop", &["stash", "pop"]);
+            }
+            kit::tb_sep(ui, p);
+            if kit::tb_btn(ui, p, "branch", "Branch", !busy).on_hover_text(crate::i18n::t("Branch mới tại HEAD")).clicked() {
+                repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
+            }
+            if kit::tb_btn(ui, p, "tag", "Tag", !busy).on_hover_text(crate::i18n::t("Tag mới tại HEAD")).clicked() {
+                repo.prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
+            }
+            let more = kit::tb_btn(ui, p, "chevron-down", crate::i18n::t("Thêm"), !busy);
+            egui::Popup::menu(&more).show(|ui| {
+                if ui.button("Pull (rebase)").clicked() {
+                    repo.git(ctx, "Pull", &["pull", "--rebase"]);
+                }
+                if ui.button("Pull (merge)").clicked() {
+                    repo.git(ctx, "Pull", &["pull", "--no-rebase"]);
+                }
+                if ui.button("Force push (with lease)…").clicked() {
+                    repo.prompt = Some(Prompt::confirm(crate::i18n::t("Ghi đè branch trên remote bằng branch local? Commit người khác push sau lần fetch cuối vẫn được giữ (--force-with-lease)."), "Force push", &["push", "--force-with-lease"]));
+                }
+                ui.separator();
+                if ui.button(crate::i18n::t("Thêm remote…")).clicked() {
+                    repo.prompt = Some(Prompt::new(PKind::Remote));
+                }
+                if ui.button(crate::i18n::t("Push tất cả tag")).clicked() {
+                    let r = repo.remote();
+                    repo.git(ctx, "Push tags", &["push", &r, "--tags"]);
+                }
+                ui.separator();
+                if ui.button(crate::i18n::t("Sửa .gitignore")).clicked() {
+                    actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(".gitignore")));
+                }
+            });
+            kit::tb_sep(ui, p);
+            if kit::tb_btn(ui, p, "term", "Terminal", true).on_hover_text(crate::i18n::t("Mở terminal tại repository này")).clicked() {
+                actions.push(Action::OpenTerminal(PathBuf::from(&repo.path)));
+            }
+            if kit::tb_btn(ui, p, "brackets", "Code", true).on_hover_text(crate::i18n::t("Mở repository này trong Code")).clicked() {
+                actions.push(Action::OpenInCode(PathBuf::from(&repo.path)));
             }
             if busy {
+                ui.add_space(8.0);
                 ui.spinner();
                 ui.label(RichText::new(repo.op_req.as_ref().map(|(l, _)| format!("{l}…")).unwrap_or_default()).color(p.fg2));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text("🔍  Filter commits…").desired_width(220.0));
+                if kit::tb_btn(ui, p, "refresh", crate::i18n::t("Làm mới"), repo.snap_req.is_none()).on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                    repo.refresh(ctx);
+                }
+                ui.add_space(6.0);
+                let (ahead, behind) = (st["ahead"].as_u64().unwrap_or(0), st["behind"].as_u64().unwrap_or(0));
+                if ahead + behind > 0 {
+                    ui.label(RichText::new(format!("↑{ahead} ↓{behind}")).size(12.0).color(p.fg2));
+                }
+                ui.label(RichText::new(st["head"].as_str().unwrap_or("…")).size(12.0).color(p.fg2));
+                icons::show(ui, "branch", 14.0, p.fg2);
+            });
+        });
+    });
+    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+    egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            icons::show(ui, "search", 14.0, p.fg3);
+            ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(crate::i18n::t("Lọc theo nội dung, tác giả, SHA…")).desired_width(320.0));
+            let shown = repo.snap.as_ref().and_then(|s| s["rows"].as_array()).map_or(0, Vec::len);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{shown} commit")).size(12.0).color(p.fg3));
+                if shown >= repo.limit && ui.add_enabled(repo.snap_req.is_none(), egui::Button::new(crate::i18n::t("Tải thêm"))).clicked() {
+                    repo.limit += 3000;
+                    repo.refresh(ctx);
+                }
             });
         });
         if let Some((m, e)) = &repo.output {
             ui.label(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 }));
         }
+        if let Some((name, cmd)) = op_state(&repo.path) {
+            let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
+            egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let text = if conflicts > 0 { crate::i18n::tf(format!("Đang {name} — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục.")) } else { crate::i18n::tf(format!("Đang {name} — sẵn sàng tiếp tục.")) };
+                    ui.label(RichText::new(text).family(crate::theme::semibold()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Huỷ bỏ"))).clicked() {
+                            repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ {} và quay về trạng thái trước?", name.to_lowercase())), crate::i18n::t("Huỷ bỏ"), &[cmd, "--abort"]));
+                        }
+                        if cmd == "rebase" && ui.add_enabled(!busy, egui::Button::new("Skip")).clicked() {
+                            repo.git(ctx, "Rebase skip", &["rebase", "--skip"]);
+                        }
+                        if ui.add_enabled(!busy && conflicts == 0, egui::Button::new(RichText::new(crate::i18n::t("Tiếp tục")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+                            if cmd == "merge" {
+                                repo.git(ctx, "Merge", &["commit", "--no-edit"]);
+                            } else {
+                                repo.git(ctx, name, &["-c", "core.editor=true", cmd, "--continue"]);
+                            }
+                        }
+                    });
+                });
+            });
+        }
     });
+    prompt_ui(ctx, p, repo);
     let Some(snap) = repo.snap.clone() else {
         ui.centered_and_justified(|ui| ui.spinner());
         return;
     };
 
     // Branches
-    egui::Panel::left("git-refs").resizable(true).default_size(220.0).frame(egui::Frame::new().fill(p.panel).inner_margin(8)).show(ui, |ui| {
+    egui::Panel::left("git-refs").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| refs_ui(ui, p, repo, &snap, ctx));
     });
-    // Details
-    egui::Panel::right("git-detail").resizable(true).default_size(560.0).frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
-        if repo.selected.as_deref() == Some("WIP") {
-            wip_ui(ui, p, repo, &snap, ctx);
-        } else {
-            detail_ui(ui, p, repo, ctx);
+    if repo.review.is_some() {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| review_ui(ui, p, repo, ctx, actions));
+        return;
+    }
+    // Details under the graph: files on the left, the diff on the right (like the WebView app).
+    let detail_h = (ui.available_height() * 0.45).max(220.0);
+    egui::Panel::bottom("git-detail").resizable(true).default_size(detail_h).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+        if repo.view.is_some() {
+            egui::Frame::new().inner_margin(10).show(ui, |ui| view_ui(ui, p, repo, ctx, actions));
+            return;
         }
+        egui::Panel::left("git-detail-files").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("git-detail-scroll").auto_shrink(false).show(ui, |ui| {
+                if repo.selected.as_deref() == Some("WIP") {
+                    wip_ui(ui, p, repo, &snap, ctx, actions);
+                } else {
+                    detail_ui(ui, p, repo, ctx, actions);
+                }
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 })).show(ui, |ui| {
+            if repo.selected.is_none() {
+                ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Chọn một commit để xem thay đổi")).color(p.fg3)));
+            } else {
+                diff_ui(ui, p, repo);
+            }
+        });
     });
     // Graph
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| graph_ui(ui, p, repo, &snap, ctx));
@@ -370,15 +808,46 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     let refs = &snap["refs"];
     let mut action: Option<(String, Vec<String>)> = None;
     let mut jump: Option<String> = None;
-    egui::CollapsingHeader::new(RichText::new("Branches").strong()).default_open(true).show(ui, |ui| {
+    let mut prompt: Option<Prompt> = None;
+    let mut compare: Option<(String, String)> = None;
+    let remote = repo.remote();
+    let n = |k: &str| refs[k].as_array().map_or(0, Vec::len);
+    let changes = snap["status"]["unstaged"].as_array().map_or(0, Vec::len) + snap["status"]["staged"].as_array().map_or(0, Vec::len);
+    let on_wip = repo.selected.as_deref() == Some("WIP");
+    if kit::tree_row(ui, p, "changes", crate::i18n::t("Thay đổi chưa commit"), &if changes > 0 { changes.to_string() } else { String::new() }, false, on_wip).clicked() {
+        jump = Some("WIP".into());
+        repo.review = None;
+    }
+    let on_review = repo.review.is_some();
+    if kit::tree_row(ui, p, "commits", crate::i18n::t("Tất cả commit"), "", false, !on_wip && repo.view.is_none() && !on_review).clicked() {
+        repo.view = None;
+        repo.review = None;
+        jump = snap["rows"].as_array().and_then(|r| r.iter().find(|x| x["sha"].as_str() != Some("WIP"))).and_then(|x| x["sha"].as_str()).map(str::to_string);
+    }
+    let comparing = repo.review.as_ref().is_some_and(|r| !r.head.is_empty());
+    if kit::tree_row(ui, p, "review", "Review code", "", false, on_review && !comparing).on_hover_text(crate::i18n::t("Review thay đổi (working tree hoặc branch) trước khi merge vào branch đích: file, vấn đề tự phát hiện, commit")).clicked() {
+        let (b, h) = repo.default_review();
+        repo.start_review(ctx, b, h);
+    }
+    if kit::tree_row(ui, p, "merge", crate::i18n::t("So sánh branch"), "", false, on_review && comparing).on_hover_text(crate::i18n::t("So sánh hai branch: commit và file khác nhau")).clicked() {
+        let head = repo.head_name();
+        let other = repo.ref_names().into_iter().find(|n| *n != head).unwrap_or_else(|| head.clone());
+        repo.start_review(ctx, head, other);
+    }
+    ui.add_space(6.0);
+    let (open, add) = kit::section(ui, p, "branches", "Branches", n("locals"), true, Some(crate::i18n::t("Branch mới tại HEAD")));
+    if add {
+        prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
+    }
+    if open {
         for b in refs["locals"].as_array().cloned().unwrap_or_default() {
             let name = b["name"].as_str().unwrap_or("").to_string();
             let head = b["head"].as_bool().unwrap_or(false);
             let track = b["track"].as_str().unwrap_or("");
-            let text = RichText::new(format!("{}{name} {track}", if head { "● " } else { "   " }));
-            let r = ui.selectable_label(false, if head { text.strong().color(p.accent) } else { text });
+            let r = kit::tree_row(ui, p, "branch", &name, track, head, false);
             if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
+                repo.review = None;
             }
             if r.double_clicked() && !head {
                 action = Some(("Checkout".into(), vec!["checkout".into(), name.clone()]));
@@ -388,54 +857,137 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     action = Some(("Checkout".into(), vec!["checkout".into(), name.clone()]));
                     ui.close();
                 }
-                if !head && ui.button(format!("Merge {name} into current")).clicked() {
+                if !head && ui.button(crate::i18n::tf(format!("Merge {name} vào branch hiện tại"))).clicked() {
                     action = Some(("Merge".into(), vec!["merge".into(), "--no-edit".into(), name.clone()]));
                     ui.close();
                 }
-                if !head && ui.button(format!("Delete {name}")).clicked() {
-                    action = Some(("Delete branch".into(), vec!["branch".into(), "-d".into(), name.clone()]));
+                if !head && ui.button(crate::i18n::tf(format!("Rebase branch hiện tại lên {name}"))).clicked() {
+                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase branch hiện tại lên {name}?")), "Rebase", &["rebase", &name]));
                     ui.close();
                 }
-                if ui.button("Copy name").clicked() {
+                if !head && ui.button(crate::i18n::tf(format!("So sánh {name} với branch hiện tại"))).clicked() {
+                    compare = Some((repo.head_name(), name.clone()));
+                    ui.close();
+                }
+                if ui.button(format!("Review {name}…")).clicked() {
+                    let base = repo.default_base();
+                    compare = Some((if base == name { repo.head_name() } else { base }, name.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(crate::i18n::t("Branch mới từ đây…")).clicked() {
+                    prompt = Some(Prompt::new(PKind::Branch { from: name.clone() }));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Đổi tên…")).clicked() {
+                    prompt = Some(Prompt::new(PKind::Rename { old: name.clone() }));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::tf(format!("Push lên {remote}"))).clicked() {
+                    action = Some(("Push".into(), vec!["push".into(), "-u".into(), remote.clone(), name.clone()]));
+                    ui.close();
+                }
+                ui.separator();
+                if !head && ui.button(crate::i18n::tf(format!("Xoá {name}"))).clicked() {
+                    action = Some((crate::i18n::t("Xoá branch").into(), vec!["branch".into(), "-d".into(), name.clone()]));
+                    ui.close();
+                }
+                if !head && ui.button(crate::i18n::t("Xoá cưỡng bức…")).clicked() {
+                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá {name} dù còn commit chưa merge vào đâu? Các commit đó sẽ mất.")), crate::i18n::t("Xoá cưỡng bức"), &["branch", "-D", &name]));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Copy tên")).clicked() {
                     ui.ctx().copy_text(name.clone());
                     ui.close();
                 }
             });
         }
-    });
-    egui::CollapsingHeader::new(RichText::new("Remotes").strong()).default_open(false).show(ui, |ui| {
+    }
+    let (open, add) = kit::section(ui, p, "remotes", "Remotes", n("remotes"), true, Some(crate::i18n::t("Thêm remote")));
+    if add {
+        prompt = Some(Prompt::new(PKind::Remote));
+    }
+    if open {
         for b in refs["remotes"].as_array().cloned().unwrap_or_default() {
             let name = b["name"].as_str().unwrap_or("").to_string();
-            let r = ui.selectable_label(false, &name);
+            let r = kit::tree_row(ui, p, "remote", &name, "", false, false);
             if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
             }
             r.context_menu(|ui| {
-                if let Some(local) = name.split_once('/').map(|x| x.1.to_string()) {
-                    if ui.button(format!("Checkout as {local}")).clicked() {
+                if let Some((rem, local)) = name.split_once('/').map(|x| (x.0.to_string(), x.1.to_string())) {
+                    if ui.button(crate::i18n::tf(format!("Checkout thành {local}"))).clicked() {
                         action = Some(("Checkout".into(), vec!["checkout".into(), "--track".into(), name.clone()]));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::tf(format!("Merge {name} vào branch hiện tại"))).clicked() {
+                        action = Some(("Merge".into(), vec!["merge".into(), "--no-edit".into(), name.clone()]));
+                        ui.close();
+                    }
+                    if ui.button(format!("Fetch {rem}")).clicked() {
+                        action = Some(("Fetch".into(), vec!["fetch".into(), "--prune".into(), rem.clone()]));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if local != "HEAD" && ui.button(crate::i18n::tf(format!("Xoá {local} trên {rem}…"))).clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá branch {local} trên remote {rem}? Người khác cũng sẽ mất branch này.")), crate::i18n::t("Xoá"), &["push", &rem, "--delete", &local]));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::tf(format!("Gỡ remote {rem}…"))).clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Gỡ remote {rem} khỏi repository này? Không có gì trên server bị xoá.")), crate::i18n::t("Gỡ"), &["remote", "remove", &rem]));
                         ui.close();
                     }
                 }
             });
         }
-    });
-    egui::CollapsingHeader::new(RichText::new("Tags").strong()).default_open(false).show(ui, |ui| {
+    }
+    let (open, add) = kit::section(ui, p, "tags", "Tags", n("tags"), false, Some(crate::i18n::t("Tag mới tại HEAD")));
+    if add {
+        prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
+    }
+    if open {
         for b in refs["tags"].as_array().cloned().unwrap_or_default() {
-            if ui.selectable_label(false, b["name"].as_str().unwrap_or("")).clicked() {
+            let name = b["name"].as_str().unwrap_or("").to_string();
+            let r = kit::tree_row(ui, p, "tag", &name, "", false, false);
+            if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
             }
+            r.context_menu(|ui| {
+                if ui.button(crate::i18n::tf(format!("Push lên {remote}"))).clicked() {
+                    action = Some(("Push tag".into(), vec!["push".into(), remote.clone(), format!("refs/tags/{name}")]));
+                    ui.close();
+                }
+                if ui.button("Checkout").clicked() {
+                    action = Some(("Checkout".into(), vec!["checkout".into(), name.clone()]));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Copy tên")).clicked() {
+                    ui.ctx().copy_text(name.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(crate::i18n::t("Xoá")).clicked() {
+                    action = Some((crate::i18n::t("Xoá tag").into(), vec!["tag".into(), "-d".into(), name.clone()]));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::tf(format!("Xoá trên {remote}…"))).clicked() {
+                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá tag {name} trên remote {remote}?")), crate::i18n::t("Xoá"), &["push", &remote, "--delete", &format!("refs/tags/{name}")]));
+                    ui.close();
+                }
+            });
         }
-    });
-    egui::CollapsingHeader::new(RichText::new("Stashes").strong()).default_open(false).show(ui, |ui| {
+    }
+    let stash_n = n("stashes");
+    let (open, _) = kit::section(ui, p, "stashes", "Stashes", stash_n, false, None);
+    if open {
         for s in refs["stashes"].as_array().cloned().unwrap_or_default() {
             let reference = s["ref"].as_str().unwrap_or("").to_string();
-            let r = ui.selectable_label(false, format!("{reference} {}", s["msg"].as_str().unwrap_or("")));
+            let r = kit::tree_row(ui, p, "stash", &reference, s["msg"].as_str().unwrap_or(""), false, false);
             if r.clicked() {
                 jump = s["sha"].as_str().map(str::to_string);
             }
             r.context_menu(|ui| {
-                if ui.button("Apply").clicked() {
+                if ui.button(crate::i18n::t("Áp dụng")).clicked() {
                     action = Some(("Stash apply".into(), vec!["stash".into(), "apply".into(), reference.clone()]));
                     ui.close();
                 }
@@ -443,16 +995,22 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     action = Some(("Stash pop".into(), vec!["stash".into(), "pop".into(), reference.clone()]));
                     ui.close();
                 }
-                if ui.button("Drop").clicked() {
-                    action = Some(("Stash drop".into(), vec!["stash".into(), "drop".into(), reference.clone()]));
+                if ui.button(crate::i18n::t("Bỏ…")).clicked() {
+                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Bỏ {reference}? Thay đổi trong đó sẽ mất.")), crate::i18n::t("Bỏ"), &["stash", "drop", &reference]));
                     ui.close();
                 }
             });
         }
-    });
+    }
     let _ = p;
+    if prompt.is_some() {
+        repo.prompt = prompt;
+    }
     if let Some(sha) = jump {
         repo.select(ctx, &sha);
+    }
+    if let Some((b, h)) = compare {
+        repo.start_review(ctx, b, h);
     }
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -476,6 +1034,22 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     let by_sha = &snap["refs"]["bySha"];
     let mut click = None;
     let mut action: Option<(String, Vec<String>)> = None;
+    let mut prompt: Option<Prompt> = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    // Column header, like the WebView app's commit table.
+    let (col_author, col_date, col_sha) = (350.0, 200.0, 70.0);
+    {
+        let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(hr, 0.0, p.panel);
+        painter.hline(hr.x_range(), hr.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let font = egui::FontId::proportional(11.5);
+        let right = hr.right() - 8.0;
+        painter.text(Pos2::new(hr.left() + 10.0, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Mô tả"), font.clone(), p.fg3);
+        painter.text(Pos2::new(right - col_author, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tác giả"), font.clone(), p.fg3);
+        painter.text(Pos2::new(right - col_date, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Ngày"), font.clone(), p.fg3);
+        painter.text(Pos2::new(right - col_sha, hr.center().y), egui::Align2::LEFT_CENTER, "SHA", font, p.fg3);
+    }
     egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         for i in range {
             let r = &rows[idx[i]];
@@ -521,30 +1095,46 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                 for t in tags {
                     let name = t["name"].as_str().unwrap_or("");
                     let kind = t["type"].as_str().unwrap_or("");
-                    let (bg, fg) = match kind {
-                        "head" => (p.accent, Color32::WHITE),
-                        "local" => (lane_color(1).gamma_multiply(0.25), p.fg),
-                        "remote" => (p.bg3, p.fg2),
-                        "tag" => (lane_color(2).gamma_multiply(0.3), p.fg),
-                        _ => (p.bg3, p.fg2),
+                    // Outlined ref labels, coloured by kind (WebView app style).
+                    let edge = match kind {
+                        "head" | "local" => p.accent,
+                        "remote" => p.fg3,
+                        "tag" => lane_color(2),
+                        _ => lane_color(1),
                     };
-                    let galley = painter.layout_no_wrap(name.to_string(), egui::FontId::proportional(11.5), fg);
+                    let galley = painter.layout_no_wrap(name.to_string(), egui::FontId::proportional(11.5), p.fg);
                     let w = galley.size().x + 12.0;
                     let br = egui::Rect::from_min_size(Pos2::new(tx, mid_y - 9.0), egui::vec2(w, 18.0));
-                    painter.rect_filled(br, 9.0, bg);
-                    painter.galley(Pos2::new(tx + 6.0, mid_y - galley.size().y / 2.0), galley, fg);
+                    painter.rect_filled(br, 3.0, edge.gamma_multiply(0.14));
+                    painter.rect_stroke(br, 3.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                    painter.galley(Pos2::new(tx + 6.0, mid_y - galley.size().y / 2.0), galley, p.fg);
                     tx += w + 4.0;
                 }
             }
             let right = rect.right() - 8.0;
-            let date = fmt_date(r["time"].as_i64().unwrap_or(0));
-            painter.text(Pos2::new(right, mid_y), egui::Align2::RIGHT_CENTER, &date, egui::FontId::proportional(12.0), p.fg3);
-            let author = r["author"].as_str().unwrap_or("");
-            painter.text(Pos2::new(right - 120.0, mid_y), egui::Align2::RIGHT_CENTER, author, egui::FontId::proportional(12.0), p.fg2);
-            let subject_max = (right - 270.0 - tx).max(40.0);
+            let wip = sha == "WIP";
+            if !wip {
+                let t = r["time"].as_i64().unwrap_or(0);
+                let date = rel_date(t);
+                let dr = painter.text(Pos2::new(right - col_date, mid_y), egui::Align2::LEFT_CENTER, &date, egui::FontId::proportional(12.5), p.fg2);
+                if ui.rect_contains_pointer(dr) {
+                    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with(("git-date", sha)), egui::PopupAnchor::Pointer).show(|ui| ui.label(fmt_date(t)));
+                }
+                painter.text(Pos2::new(right - col_sha, mid_y), egui::Align2::LEFT_CENTER, short(sha), egui::FontId::monospace(11.5), p.fg3);
+                let author = r["author"].as_str().unwrap_or("");
+                let mut aj = egui::text::LayoutJob::simple_singleline(author.to_string(), egui::FontId::proportional(12.5), p.fg2);
+                aj.wrap = egui::text::TextWrapping::truncate_at_width(col_author - col_date - 12.0);
+                let ag = painter.layout_job(aj);
+                painter.galley(Pos2::new(right - col_author, mid_y - ag.size().y / 2.0), ag, p.fg2);
+            }
+            let subject_max = (right - col_author - 12.0 - tx).max(40.0);
             let subj = r["subject"].as_str().unwrap_or("");
-            let color = if r["wip"].as_bool().unwrap_or(false) { p.accent } else { p.fg };
+            let wip_row = r["wip"].as_bool().unwrap_or(false);
+            let color = if wip_row { p.fg2 } else { p.fg };
             let mut job = egui::text::LayoutJob::simple_singleline(subj.to_string(), egui::FontId::proportional(13.0), color);
+            if wip_row {
+                job.sections[0].format.italics = true;
+            }
             job.wrap = egui::text::TextWrapping::truncate_at_width(subject_max);
             let g = painter.layout_job(job);
             painter.galley(Pos2::new(tx, mid_y - g.size().y / 2.0), g, color);
@@ -554,7 +1144,7 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             if sha != "WIP" {
                 let sha_s = sha.to_string();
                 resp.context_menu(|ui| {
-                    if ui.button("Checkout this commit").clicked() {
+                    if ui.button(crate::i18n::t("Checkout commit này (detached)")).clicked() {
                         action = Some(("Checkout".into(), vec!["checkout".into(), sha_s.clone()]));
                         ui.close();
                     }
@@ -564,6 +1154,23 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                     }
                     if ui.button("Revert").clicked() {
                         action = Some(("Revert".into(), vec!["revert".into(), "--no-edit".into(), sha_s.clone()]));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(crate::i18n::t("Tạo branch tại đây…")).clicked() {
+                        prompt = Some(Prompt::new(PKind::Branch { from: sha_s.clone() }));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Tạo tag tại đây…")).clicked() {
+                        prompt = Some(Prompt::new(PKind::Tag { at: sha_s.clone() }));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Reset branch hiện tại về đây…")).clicked() {
+                        prompt = Some(Prompt::new(PKind::Reset { to: sha_s.clone() }));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Rebase branch hiện tại lên đây…")).clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase branch hiện tại lên {}?", short(&sha_s))), "Rebase", &["rebase", &sha_s]));
                         ui.close();
                     }
                     ui.separator();
@@ -578,13 +1185,16 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     if let Some(s) = click {
         repo.select(ctx, &s);
     }
+    if prompt.is_some() {
+        repo.prompt = prompt;
+    }
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git(ctx, &label, &a);
     }
 }
 
-fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context) {
+fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(d) = repo.detail.clone() else {
         if repo.detail_req.is_some() {
             ui.spinner();
@@ -592,7 +1202,7 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         return;
     };
     let sha = d["sha"].as_str().unwrap_or("").to_string();
-    ui.label(RichText::new(d["subject"].as_str().unwrap_or("")).strong().size(15.0));
+    ui.label(RichText::new(d["subject"].as_str().unwrap_or("")).family(crate::theme::semibold()).size(15.0));
     let body = d["body"].as_str().unwrap_or("");
     if !body.is_empty() {
         ui.label(RichText::new(body).color(p.fg2));
@@ -608,29 +1218,51 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     let base = d["base"].as_str().map(str::to_string);
     let files = d["files"].as_array().cloned().unwrap_or_default();
     let mut pick = None;
+    let mut view: Option<(ViewKind, String)> = None;
     egui::ScrollArea::vertical().id_salt("commit-files").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
         for f in &files {
             let path = f["path"].as_str().unwrap_or("").to_string();
             let sel = matches!(&repo.diff_sel, Some(DiffSel::Commit { path: p2, .. }) if *p2 == path);
             ui.horizontal(|ui| {
                 status_badge(ui, f["st"].as_str().unwrap_or("M"));
-                if ui.selectable_label(sel, &path).clicked() {
+                let r = ui.selectable_label(sel, &path);
+                if r.clicked() {
                     pick = Some(path.clone());
                 }
+                r.context_menu(|ui| {
+                    if ui.button(crate::i18n::t("Mở trong Code")).clicked() {
+                        actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Lịch sử file")).clicked() {
+                        view = Some((ViewKind::History, path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Blame").clicked() {
+                        view = Some((ViewKind::Blame, path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                        ui.ctx().copy_text(path.clone());
+                        ui.close();
+                    }
+                });
             });
         }
     });
+    if let Some((k, path)) = view {
+        repo.open_view(ctx, k, path);
+        return;
+    }
     if pick.is_none() && repo.diff_sel.is_none() {
         pick = files.first().and_then(|f| f["path"].as_str()).map(str::to_string);
     }
     if let Some(path) = pick {
         repo.show_diff(ctx, DiffSel::Commit { sha: sha.clone(), base, path });
     }
-    ui.separator();
-    diff_ui(ui, p, repo);
 }
 
-fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context) {
+fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let st = &snap["status"];
     let unstaged = st["unstaged"].as_array().cloned().unwrap_or_default();
     let staged = st["staged"].as_array().cloned().unwrap_or_default();
@@ -638,6 +1270,9 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     let mut action: Option<(String, Vec<String>)> = None;
     let busy = repo.op_req.is_some();
     let mut auto: Option<DiffSel> = None;
+    let mut view: Option<(ViewKind, String)> = None;
+    let mut prompt: Option<Prompt> = None;
+    let mut ignore: Option<String> = None;
     if repo.diff_sel.is_none() && repo.diff_req.is_none() {
         if let Some(f) = unstaged.first() {
             auto = Some(DiffSel::Unstaged { path: f["path"].as_str().unwrap_or("").into(), untracked: f["untracked"].as_bool().unwrap_or(false) });
@@ -647,14 +1282,14 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     }
     let mut list = |ui: &mut egui::Ui, title: &str, items: &[Value], staged_list: bool, repo: &Repo| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{title} ({})", items.len())).strong());
+            ui.label(RichText::new(format!("{title} ({})", items.len())).family(crate::theme::semibold()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !items.is_empty() {
                     if staged_list {
-                        if ui.add_enabled(!busy, egui::Button::new("Unstage all").small()).clicked() {
-                            action = Some(("Unstage".into(), vec!["reset".into(), "-q".into()]));
+                        if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Bỏ stage tất cả")).small()).clicked() {
+                            action = Some((crate::i18n::t("Bỏ stage").into(), vec!["reset".into(), "-q".into()]));
                         }
-                    } else if ui.add_enabled(!busy, egui::Button::new("Stage all").small()).clicked() {
+                    } else if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Stage tất cả")).small()).clicked() {
                         action = Some(("Stage".into(), vec!["add".into(), "-A".into()]));
                     }
                 }
@@ -666,6 +1301,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                 let untracked = f["untracked"].as_bool().unwrap_or(false);
                 let me = if staged_list { DiffSel::Staged { path: path.clone() } } else { DiffSel::Unstaged { path: path.clone(), untracked } };
                 ui.horizontal(|ui| {
+                    let conflict = f["conflict"].as_bool().unwrap_or(false);
                     status_badge(ui, if untracked { "?" } else { f["st"].as_str().unwrap_or("M") });
                     let r = ui.selectable_label(repo.diff_sel.as_ref() == Some(&me), &path);
                     if r.clicked() {
@@ -673,15 +1309,44 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                     }
                     if r.double_clicked() {
                         action = Some(if staged_list {
-                            ("Unstage".into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()])
+                            (crate::i18n::t("Bỏ stage").into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()])
                         } else {
                             ("Stage".into(), vec!["add".into(), "--".into(), path.clone()])
                         });
                     }
                     r.context_menu(|ui| {
+                        if ui.button(crate::i18n::t("Mở trong Code")).clicked() {
+                            actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
+                            ui.close();
+                        }
+                        if conflict {
+                            if ui.button(crate::i18n::t("Dùng bản của mình (ours)")).clicked() {
+                                action = Some((crate::i18n::t("Dùng ours").into(), vec!["checkout".into(), "--ours".into(), "--".into(), path.clone()]));
+                                ui.close();
+                            }
+                            if ui.button(crate::i18n::t("Dùng bản của họ (theirs)")).clicked() {
+                                action = Some((crate::i18n::t("Dùng theirs").into(), vec!["checkout".into(), "--theirs".into(), "--".into(), path.clone()]));
+                                ui.close();
+                            }
+                            if ui.button(crate::i18n::t("Đánh dấu đã giải quyết")).clicked() {
+                                action = Some((crate::i18n::t("Đã giải quyết").into(), vec!["add".into(), "--".into(), path.clone()]));
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
+                        if !untracked {
+                            if ui.button(crate::i18n::t("Lịch sử file")).clicked() {
+                                view = Some((ViewKind::History, path.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Blame").clicked() {
+                                view = Some((ViewKind::Blame, path.clone()));
+                                ui.close();
+                            }
+                        }
                         if staged_list {
-                            if ui.button("Unstage").clicked() {
-                                action = Some(("Unstage".into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()]));
+                            if ui.button(crate::i18n::t("Bỏ stage")).clicked() {
+                                action = Some((crate::i18n::t("Bỏ stage").into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()]));
                                 ui.close();
                             }
                         } else {
@@ -689,9 +1354,19 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                                 action = Some(("Stage".into(), vec!["add".into(), "--".into(), path.clone()]));
                                 ui.close();
                             }
-                            if !untracked && ui.button("Discard changes").clicked() {
-                                action = Some(("Discard".into(), vec!["restore".into(), "--".into(), path.clone()]));
+                            if !untracked && !conflict && ui.button(crate::i18n::t("Huỷ thay đổi…")).clicked() {
+                                prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ thay đổi trong {path}? Không thể hoàn tác.")), crate::i18n::t("Huỷ thay đổi"), &["restore", "--", &path]));
                                 ui.close();
+                            }
+                            if untracked {
+                                if ui.button(crate::i18n::t("Thêm vào .gitignore")).clicked() {
+                                    ignore = Some(path.clone());
+                                    ui.close();
+                                }
+                                if ui.button(crate::i18n::t("Xoá file…")).clicked() {
+                                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá file chưa track {path}? File không nằm trong git nên không khôi phục được.")), crate::i18n::t("Xoá"), &["clean", "-f", "--", &path]));
+                                    ui.close();
+                                }
                             }
                         }
                     });
@@ -699,21 +1374,53 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             }
         });
     };
-    list(ui, "Unstaged", &unstaged, false, repo);
+    list(ui, crate::i18n::t("Chưa stage"), &unstaged, false, repo);
     ui.separator();
-    list(ui, "Staged", &staged, true, repo);
+    list(ui, crate::i18n::t("Đã stage"), &staged, true, repo);
     ui.separator();
     ui.add(egui::TextEdit::multiline(&mut repo.message).hint_text("Commit message").desired_rows(3).desired_width(f32::INFINITY));
     ui.horizontal(|ui| {
-        let can = !busy && !staged.is_empty() && !repo.message.trim().is_empty();
-        if ui.add_enabled(can, egui::Button::new(RichText::new(format!("Commit {} file(s)", staged.len())).color(Color32::WHITE)).fill(p.accent)).clicked() {
-            action = Some(("Commit".into(), vec!["commit".into(), "-m".into(), repo.message.trim().to_string()]));
+        let can = !busy && (repo.amend || !staged.is_empty()) && !repo.message.trim().is_empty();
+        let label = if repo.amend { crate::i18n::t("Sửa commit cuối").to_string() } else { format!("Commit {} file", staged.len()) };
+        if ui.add_enabled(can, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(p.accent)).clicked() {
+            let mut args = vec!["commit".to_string()];
+            if repo.amend {
+                args.push("--amend".into());
+            }
+            args.extend(["-m".to_string(), repo.message.trim().to_string()]);
+            action = Some(("Commit".into(), args));
+        }
+        if ui.checkbox(&mut repo.amend, "Amend").on_hover_text(crate::i18n::t("Thay commit cuối (message và file đã stage)")).changed() && repo.amend && repo.message.trim().is_empty() {
+            let oid = st["oid"].as_str().unwrap_or("");
+            if let Some(subj) = snap["rows"].as_array().and_then(|a| a.iter().find(|r| r["sha"] == oid)).and_then(|r| r["subject"].as_str()) {
+                repo.message = subj.to_string();
+            }
         }
         if ui.add_enabled(!busy && !unstaged.is_empty(), egui::Button::new("Stash")).clicked() {
             action = Some(("Stash".into(), vec!["stash".into(), "push".into(), "-u".into()]));
         }
     });
-    ui.label(RichText::new("Double-click a file to stage or unstage it.").size(11.5).color(p.fg3));
+    ui.label(RichText::new(crate::i18n::t("Nhấp đúp vào file để stage hoặc bỏ stage.")).size(11.5).color(p.fg3));
+    if let Some(path) = ignore {
+        let gi = PathBuf::from(&repo.path).join(".gitignore");
+        let mut text = std::fs::read_to_string(&gi).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("/{path}\n"));
+        repo.output = Some(match std::fs::write(&gi, text) {
+            Ok(()) => (crate::i18n::tf(format!("Đã thêm /{path} vào .gitignore")), false),
+            Err(e) => (crate::i18n::tf(format!("Không ghi được .gitignore: {e}")), true),
+        });
+        repo.refresh(ctx);
+    }
+    if prompt.is_some() {
+        repo.prompt = prompt;
+    }
+    if let Some((k, path)) = view {
+        repo.open_view(ctx, k, path);
+        return;
+    }
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git(ctx, &label, &a);
@@ -721,18 +1428,238 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     if let Some(s) = sel.or(auto) {
         repo.show_diff(ctx, s);
     }
+}
+
+fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
+    let Some(pr) = repo.prompt.as_mut() else { return };
+    let mut go: Option<(String, Vec<String>)> = None;
+    let mut cancel = false;
+    let m = egui::Modal::new(egui::Id::NULL.with("git-prompt")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        ui.set_width(440.0);
+        let title = match &pr.kind {
+            PKind::Branch { .. } => crate::i18n::t("Branch mới"),
+            PKind::Tag { .. } => crate::i18n::t("Tag mới"),
+            PKind::Rename { .. } => crate::i18n::t("Đổi tên branch"),
+            PKind::Reset { .. } => crate::i18n::t("Reset branch hiện tại"),
+            PKind::Remote => crate::i18n::t("Thêm remote"),
+            PKind::Confirm { label, .. } => label.as_str(),
+        };
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
+        ui.add_space(8.0);
+        let focus = !pr.focused;
+        pr.focused = true;
+        let field = |ui: &mut egui::Ui, v: &mut String, hint: &str, first: bool| {
+            let r = ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(f32::INFINITY));
+            if first && focus {
+                r.request_focus();
+            }
+        };
+        let (ok, label, args, danger): (bool, String, Vec<String>, bool) = match &pr.kind {
+            PKind::Branch { from } => {
+                ui.label(RichText::new(format!("Starting at {}", if from == "HEAD" { "the current commit".into() } else { short(from).to_string() })).color(p.fg2));
+                field(ui, &mut pr.a, "feature/my-branch", true);
+                ui.checkbox(&mut pr.flag, crate::i18n::t("Checkout sau khi tạo"));
+                let n = pr.a.trim().to_string();
+                let args = if pr.flag { vec!["checkout".into(), "-b".into(), n.clone(), from.clone()] } else { vec!["branch".into(), n.clone(), from.clone()] };
+                (!n.is_empty() && !n.contains(' '), crate::i18n::t("Tạo branch").into(), args, false)
+            }
+            PKind::Tag { at } => {
+                ui.label(RichText::new(format!("At {}", if at == "HEAD" { "the current commit".into() } else { short(at).to_string() })).color(p.fg2));
+                field(ui, &mut pr.a, "v1.0.0", true);
+                field(ui, &mut pr.b, crate::i18n::t("Message (tuỳ chọn: tạo annotated tag)"), false);
+                let n = pr.a.trim().to_string();
+                let args = if pr.b.trim().is_empty() { vec!["tag".into(), n.clone(), at.clone()] } else { vec!["tag".into(), "-a".into(), n.clone(), "-m".into(), pr.b.trim().into(), at.clone()] };
+                (!n.is_empty() && !n.contains(' '), crate::i18n::t("Tạo tag").into(), args, false)
+            }
+            PKind::Rename { old } => {
+                field(ui, &mut pr.a, "new-name", true);
+                let n = pr.a.trim().to_string();
+                (!n.is_empty() && n != *old && !n.contains(' '), crate::i18n::t("Đổi tên").into(), vec!["branch".into(), "-m".into(), old.clone(), n], false)
+            }
+            PKind::Reset { to } => {
+                ui.label(RichText::new(crate::i18n::tf(format!("Đưa branch hiện tại về {}.", short(to)))).color(p.fg2));
+                ui.add_space(4.0);
+                ui.radio_value(&mut pr.a, "soft".into(), crate::i18n::t("Soft — giữ mọi thay đổi ở trạng thái stage"));
+                ui.radio_value(&mut pr.a, "mixed".into(), crate::i18n::t("Mixed — giữ thay đổi trong working tree, chưa stage"));
+                ui.radio_value(&mut pr.a, "hard".into(), crate::i18n::t("Hard — XOÁ mọi thay đổi"));
+                let hard = pr.a == "hard";
+                if hard {
+                    ui.label(RichText::new(crate::i18n::t("Thay đổi chưa commit và các commit sau đó trên branch này sẽ mất.")).color(red()));
+                }
+                (true, "Reset".into(), vec!["reset".into(), format!("--{}", pr.a), to.clone()], hard)
+            }
+            PKind::Remote => {
+                field(ui, &mut pr.a, "origin", true);
+                field(ui, &mut pr.b, "https://github.com/owner/repo.git", false);
+                let (n, u) = (pr.a.trim().to_string(), pr.b.trim().to_string());
+                (!n.is_empty() && !u.is_empty(), crate::i18n::t("Thêm remote").into(), vec!["remote".into(), "add".into(), n, u], false)
+            }
+            PKind::Confirm { text, label, args } => {
+                ui.label(text);
+                (true, label.clone(), args.clone(), true)
+            }
+        };
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fill = if danger { red() } else { p.accent };
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(&label).color(Color32::WHITE)).fill(fill)).clicked() || (ok && enter && !danger) {
+                    go = Some((label.clone(), args.clone()));
+                }
+                if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    });
+    if m.should_close() {
+        cancel = true;
+    }
+    if let Some((label, args)) = go {
+        repo.prompt = None;
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        repo.git(ctx, &label, &a);
+    } else if cancel {
+        repo.prompt = None;
+    }
+}
+
+fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let Some(v) = repo.view.as_ref() else { return };
+    let (kind, path, data, loading, vsel) = (v.kind, v.path.clone(), v.data.clone(), v.req.is_some(), v.sel.clone());
+    let mut close = false;
+    let mut select: Option<String> = None;
+    ui.horizontal(|ui| {
+        if ui.button(crate::i18n::t("← Quay lại")).clicked() {
+            close = true;
+        }
+        ui.label(RichText::new(if kind == ViewKind::History { crate::i18n::t("Lịch sử") } else { "Blame" }).family(crate::theme::semibold()).size(15.0));
+        ui.label(RichText::new(&path).color(p.fg2));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(crate::i18n::t("Mở trong Code")).clicked() {
+                actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
+            }
+            let other = if kind == ViewKind::History { ViewKind::Blame } else { ViewKind::History };
+            if ui.small_button(if other == ViewKind::Blame { "Blame" } else { crate::i18n::t("Lịch sử") }).clicked() {
+                repo.open_view(ctx, other, path.clone());
+            }
+        });
+    });
     ui.separator();
-    diff_ui(ui, p, repo);
+    let Some(d) = data else {
+        if loading {
+            ui.spinner();
+        }
+        if close {
+            repo.view = None;
+        }
+        return;
+    };
+    match kind {
+        ViewKind::History => {
+            let commits = d["commits"].as_array().cloned().unwrap_or_default();
+            let mut pick: Option<(String, String)> = None;
+            ui.label(RichText::new(crate::i18n::tf(format!("{} commit đã sửa file này — nhấp đúp để mở commit", commits.len()))).size(12.0).color(p.fg3));
+            egui::ScrollArea::vertical().id_salt("file-history").max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                for c in &commits {
+                    let sha = c["sha"].as_str().unwrap_or("").to_string();
+                    let on = vsel.as_deref() == Some(sha.as_str());
+                    let text = format!("{}  {}", short(&sha), c["subject"].as_str().unwrap_or(""));
+                    let r = ui.horizontal(|ui| {
+                        status_badge(ui, c["st"].as_str().unwrap_or("M"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(fmt_date(c["time"].as_i64().unwrap_or(0))).size(12.0).color(p.fg3));
+                            ui.label(RichText::new(c["author"].as_str().unwrap_or("")).size(12.0).color(p.fg2));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Button::selectable(on, RichText::new(text)).truncate())).inner
+                        })
+                        .inner
+                    }).inner;
+                    if r.clicked() || (vsel.is_none() && pick.is_none() && Some(c) == commits.first()) {
+                        pick = Some((sha.clone(), c["path"].as_str().unwrap_or(&path).to_string()));
+                    }
+                    if r.double_clicked() {
+                        select = Some(sha.clone());
+                    }
+                }
+            });
+            if let Some((sha, fpath)) = pick {
+                if let Some(v) = repo.view.as_mut() {
+                    v.sel = Some(sha.clone());
+                }
+                repo.show_diff(ctx, DiffSel::Commit { sha, base: None, path: fpath });
+            }
+            ui.separator();
+            diff_ui(ui, p, repo);
+        }
+        ViewKind::Blame => {
+            let commits = d["commits"].as_array().cloned().unwrap_or_default();
+            let lines = d["lines"].as_array().cloned().unwrap_or_default();
+            let row_h = 18.0;
+            let font = egui::FontId::monospace(12.5);
+            let ann_w = 230.0;
+            egui::ScrollArea::both().id_salt("blame").auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
+                for i in range {
+                    let l = &lines[i];
+                    let ci = l[0].as_u64().unwrap_or(0) as usize;
+                    let text = l[1].as_str().unwrap_or("");
+                    let c = &commits[ci.min(commits.len().saturating_sub(1))];
+                    let first = i == 0 || lines[i - 1][0].as_u64() != Some(ci as u64);
+                    let w = (ann_w + 60.0 + text.len() as f32 * 7.6).max(ui.available_width());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    let shade = lane_color((ci % 8) as u16).gamma_multiply(if p.dark { 0.10 } else { 0.08 });
+                    painter.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(ann_w, row_h)), 0.0, shade);
+                    if first {
+                        painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+                        let sha = c["sha"].as_str().unwrap_or("");
+                        let ann = format!("{}  {}", short(sha), c["author"].as_str().unwrap_or(""));
+                        let mut job = egui::text::LayoutJob::simple_singleline(ann, egui::FontId::proportional(12.0), p.fg2);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(ann_w - 112.0);
+                        let g = painter.layout_job(job);
+                        painter.galley(egui::pos2(rect.left() + 6.0, rect.center().y - g.size().y / 2.0), g, p.fg2);
+                        painter.text(egui::pos2(rect.left() + ann_w - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER, fmt_date(c["time"].as_i64().unwrap_or(0)), egui::FontId::proportional(11.5), p.fg3);
+                    }
+                    painter.text(egui::pos2(rect.left() + ann_w + 40.0, rect.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), p.fg3);
+                    painter.text(egui::pos2(rect.left() + ann_w + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), p.fg);
+                    let resp = resp.on_hover_text(format!("{}\n{} — {}\nDouble-click to open the commit", c["summary"].as_str().unwrap_or(""), c["author"].as_str().unwrap_or(""), fmt_date(c["time"].as_i64().unwrap_or(0))));
+                    if resp.double_clicked() {
+                        select = c["sha"].as_str().map(str::to_string).filter(|s| !s.starts_with("0000000"));
+                    }
+                }
+            });
+        }
+    }
+    if let Some(sha) = select {
+        repo.view = None;
+        repo.select(ctx, &sha);
+    } else if close {
+        repo.view = None;
+        if let Some(sel) = repo.selected.clone() {
+            repo.select(ctx, &sel);
+        }
+    }
 }
 
 fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &Repo) {
+    // Review findings for the file shown: (new line, severity, message).
+    let marks: Vec<(u64, String, String)> = match (&repo.review, &repo.diff_sel) {
+        (Some(rv), Some(DiffSel::Range { path, .. })) => rv
+            .data
+            .as_ref()
+            .and_then(|d| d["findings"].as_array())
+            .map(|a| a.iter().filter(|f| f["path"].as_str() == Some(path.as_str())).map(|f| (f["line"].as_u64().unwrap_or(0), f["sev"].as_str().unwrap_or("info").to_string(), f["msg"].as_str().unwrap_or("").to_string())).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let focus = repo.review.as_ref().and_then(|r| r.focus_line);
     if repo.diff_req.is_some() {
         ui.spinner();
         return;
     }
     let Some(d) = &repo.diff else { return };
     if d["binary"].as_bool().unwrap_or(false) {
-        ui.label(RichText::new("Binary file").color(p.fg2));
+        ui.label(RichText::new(crate::i18n::t("File nhị phân.")).color(p.fg2));
         return;
     }
     let (add_bg, del_bg) = if p.dark {
@@ -744,7 +1671,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &Repo) {
     egui::ScrollArea::both().id_salt("diff").auto_shrink(false).show(ui, |ui| {
         let hunks = d["hunks"].as_array().cloned().unwrap_or_default();
         if hunks.is_empty() {
-            ui.label(RichText::new("No changes").color(p.fg3));
+            ui.label(RichText::new(crate::i18n::t("Không có thay đổi")).color(p.fg3));
         }
         for h in hunks {
             ui.label(RichText::new(h["head"].as_str().unwrap_or("")).monospace().size(12.0).color(p.accent));
@@ -767,9 +1694,23 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &Repo) {
                         (Color32::TRANSPARENT, (o - 1).to_string(), (n - 1).to_string())
                     }
                 };
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(900.0), 18.0), egui::Sense::hover());
+                let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(900.0), 18.0), egui::Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(rect, 0.0, bg);
+                if kind == "+" {
+                    let line = n - 1;
+                    let here: Vec<&(u64, String, String)> = marks.iter().filter(|m| m.0 == line).collect();
+                    if let Some(m) = here.first() {
+                        let c = sev_color(&m.1);
+                        painter.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, c);
+                        painter.text(Pos2::new(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("⚠ {}", m.2), egui::FontId::proportional(11.5), c);
+                        let tip = here.iter().map(|m| format!("{}: {}", sev_label(&m.1), m.2)).collect::<Vec<_>>().join("\n");
+                        row.on_hover_text(tip);
+                    }
+                    if focus == Some(line) {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
+                }
                 let y = rect.center().y;
                 painter.text(Pos2::new(rect.left() + 34.0, y), egui::Align2::RIGHT_CENTER, on, font.clone(), p.fg3);
                 painter.text(Pos2::new(rect.left() + 72.0, y), egui::Align2::RIGHT_CENTER, nn, font.clone(), p.fg3);
@@ -801,3 +1742,341 @@ fn fmt_date(secs: i64) -> String {
     Local.timestamp_opt(secs, 0).single().map(|t| t.format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default()
 }
 
+
+/// "5 phút trước", "2 giờ trước", "3 ngày trước", then the date (like the WebView app).
+fn rel_date(secs: i64) -> String {
+    if secs == 0 {
+        return String::new();
+    }
+    let d = chrono::Local::now().timestamp() - secs;
+    match d {
+        i64::MIN..=59 => crate::i18n::t("vừa xong").into(),
+        60..=3599 => crate::i18n::tf(format!("{} phút trước", d / 60)),
+        3600..=86_399 => crate::i18n::tf(format!("{} giờ trước", d / 3600)),
+        86_400..=2_591_999 => crate::i18n::tf(format!("{} ngày trước", d / 86_400)),
+        _ => {
+            use chrono::{Local, TimeZone};
+            Local.timestamp_opt(secs, 0).single().map(|t| t.format("%d/%m/%Y").to_string()).unwrap_or_default()
+        }
+    }
+}
+
+fn sev_color(sev: &str) -> Color32 {
+    match sev {
+        "error" => red(),
+        "warning" => Color32::from_rgb(0xd2, 0x99, 0x22),
+        _ => Color32::from_rgb(0x2f, 0x6f, 0xe4),
+    }
+}
+
+fn sev_label(sev: &str) -> &'static str {
+    match sev {
+        "error" => crate::i18n::t("Lỗi"),
+        "warning" => crate::i18n::t("Cảnh báo"),
+        _ => crate::i18n::t("Gợi ý"),
+    }
+}
+
+/// The review / compare view: a bar with the two branches, then the changed files (or findings,
+/// or commits) on the left and the selected file's diff on the right, with findings marked.
+fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let names = repo.ref_names();
+    let head_name = repo.head_name();
+    let mut rerun = false;
+    let mut close = false;
+    let mut open_file: Option<(String, Option<String>, Option<u64>)> = None;
+    let mut jump: Option<String> = None;
+    {
+        let rv = repo.review.as_mut().unwrap();
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                icons::show(ui, "review", 16.0, p.accent);
+                ui.label(RichText::new(if rv.head.is_empty() { "Review" } else { crate::i18n::t("So sánh") }).family(crate::theme::bold()).size(14.0));
+                let wt = crate::i18n::tf(format!("Working tree ({head_name} + chưa commit)"));
+                let before = (rv.base.clone(), rv.head.clone());
+                egui::ComboBox::from_id_salt("rv-head").width(230.0).selected_text(if rv.head.is_empty() { wt.clone() } else { rv.head.clone() }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut rv.head, String::new(), wt.clone());
+                    for n in &names {
+                        ui.selectable_value(&mut rv.head, n.clone(), n);
+                    }
+                });
+                ui.label(RichText::new(crate::i18n::t("→ vào")).color(p.fg2));
+                egui::ComboBox::from_id_salt("rv-base").width(190.0).selected_text(rv.base.clone()).show_ui(ui, |ui| {
+                    for n in &names {
+                        ui.selectable_value(&mut rv.base, n.clone(), n);
+                    }
+                });
+                if before != (rv.base.clone(), rv.head.clone()) {
+                    rerun = true;
+                }
+                if kit::btn(ui, p, "merge", "").on_hover_text(crate::i18n::t("Đổi chiều so sánh")).clicked() && !rv.head.is_empty() {
+                    std::mem::swap(&mut rv.base, &mut rv.head);
+                    rerun = true;
+                }
+                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Chạy lại")).clicked() {
+                    rerun = true;
+                }
+                if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
+                    let st = &d["stats"];
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{} commit · {} file ·", d["commits"].as_array().map_or(0, Vec::len), st["files"].as_u64().unwrap_or(0))).color(p.fg2));
+                    ui.label(RichText::new(format!("+{}", st["add"].as_u64().unwrap_or(0))).color(Color32::from_rgb(0x2e, 0xa0, 0x43)));
+                    ui.label(RichText::new(format!("−{}", st["del"].as_u64().unwrap_or(0))).color(red()));
+                    let total = d["files"].as_array().map_or(0, Vec::len);
+                    ui.label(RichText::new(crate::i18n::tf(format!("· đã xem {}/{}", rv.viewed.len().min(total), total))).color(p.fg2));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
+                        close = true;
+                    }
+                    if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
+                        if kit::btn(ui, p, "copy", crate::i18n::t("Copy báo cáo")).clicked() {
+                            ctx.copy_text(review_report(rv, d, &head_name));
+                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã copy báo cáo review"));
+                        }
+                    }
+                });
+            });
+        });
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+    }
+    if close {
+        repo.review = None;
+        repo.diff_sel = None;
+        repo.diff = None;
+        return;
+    }
+    if rerun {
+        repo.rerun_review(ctx);
+        return;
+    }
+    let rv = repo.review.as_mut().unwrap();
+    let Some(d) = rv.data.clone() else {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(crate::i18n::t("Đang phân tích thay đổi…")).color(p.fg2));
+        });
+        return;
+    };
+    if let Some(e) = d["error"].as_str() {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new(e).color(red())));
+        return;
+    }
+    let files = d["files"].as_array().cloned().unwrap_or_default();
+    let findings = d["findings"].as_array().cloned().unwrap_or_default();
+    let commits = d["commits"].as_array().cloned().unwrap_or_default();
+    egui::Panel::left("rv-list").resizable(true).default_size(360.0).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
+        let mut tab = rv.tab;
+        kit::tabs(ui, p, &mut tab, &[(0u8, &format!("File ({})", files.len())), (1u8, &crate::i18n::tf(format!("Vấn đề ({})", findings.len()))), (2u8, &format!("Commit ({})", commits.len()))]);
+        rv.tab = tab;
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("rv-scroll").auto_shrink(false).show(ui, |ui| match rv.tab {
+            0 => {
+                if files.is_empty() {
+                    ui.label(RichText::new(crate::i18n::tf(format!("Không có khác biệt giữa {} và {}.", if rv.head.is_empty() { "working tree" } else { &rv.head }, rv.base))).color(p.fg3));
+                }
+                for f in &files {
+                    let path = f["path"].as_str().unwrap_or("").to_string();
+                    let st = f["st"].as_str().unwrap_or("M");
+                    let n_find = findings.iter().filter(|x| x["path"].as_str() == Some(path.as_str())).count();
+                    let sel = rv.sel.as_deref() == Some(path.as_str());
+                    let viewed = rv.viewed.contains(&path);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                    let (h, _) = kit::anim(ui, &resp);
+                    if sel {
+                        ui.painter().rect_filled(rect, 5.0, p.sel);
+                    } else if h > 0.0 {
+                        ui.painter().rect_filled(rect, 5.0, p.bg3.gamma_multiply(h));
+                    }
+                    // viewed checkbox
+                    let cb = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), egui::vec2(14.0, 14.0));
+                    let cbr = ui.interact(cb, egui::Id::NULL.with(("rv-viewed", &path)), egui::Sense::click());
+                    ui.painter().rect(cb, 3.0, if viewed { p.accent } else { p.bg }, Stroke::new(1.0, if viewed { p.accent } else { crate::theme::border2(p) }), egui::StrokeKind::Inside);
+                    if viewed {
+                        icons::paint(ui, cb, "check", 12.0, Color32::WHITE);
+                    }
+                    if cbr.on_hover_text(crate::i18n::t("Đã xem")).clicked() {
+                        if !rv.viewed.remove(&path) {
+                            rv.viewed.insert(path.clone());
+                        }
+                    }
+                    let mut x = rect.left() + 26.0;
+                    let (c, t) = match st {
+                        "A" => (Color32::from_rgb(0x2e, 0xa0, 0x43), "A"),
+                        "D" => (red(), "D"),
+                        "R" | "C" => (Color32::from_rgb(0x89, 0x57, 0xe5), st),
+                        _ => (Color32::from_rgb(0xd2, 0x99, 0x22), "M"),
+                    };
+                    let b = egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
+                    ui.painter().rect_filled(b, 4.0, c);
+                    ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(10.5), Color32::WHITE);
+                    x += 22.0;
+                    let (dir, name) = path.rsplit_once('/').map(|(d, n)| (d.to_string(), n.to_string())).unwrap_or((String::new(), path.clone()));
+                    let fg = if viewed { p.fg3 } else { p.fg };
+                    let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), fg);
+                    let gw = g.size().x;
+                    ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
+                    // right side: findings + stats
+                    let mut rx = rect.right() - 6.0;
+                    let stat = if f["binary"].as_bool().unwrap_or(false) { "bin".to_string() } else { format!("+{} −{}", f["add"].as_u64().unwrap_or(0), f["del"].as_u64().unwrap_or(0)) };
+                    let sg = ui.painter().layout_no_wrap(stat, egui::FontId::proportional(11.5), p.fg3);
+                    rx -= sg.size().x;
+                    ui.painter().galley(egui::pos2(rx, rect.center().y - sg.size().y / 2.0), sg, p.fg3);
+                    if n_find > 0 {
+                        let worst = findings.iter().filter(|x| x["path"].as_str() == Some(path.as_str())).map(|x| x["sev"].as_str().unwrap_or("info")).min_by_key(|s| match *s { "error" => 0, "warning" => 1, _ => 2 }).unwrap_or("info");
+                        let br = egui::Rect::from_min_size(egui::pos2(rx - 30.0, rect.center().y - 8.0), egui::vec2(24.0, 16.0));
+                        ui.painter().rect_filled(br, 8.0, sev_color(worst));
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, n_find.to_string(), egui::FontId::proportional(10.5), Color32::WHITE);
+                        rx -= 34.0;
+                    }
+                    if !dir.is_empty() && x + gw + 8.0 < rx - 20.0 {
+                        let dg = ui.painter().layout(dir, egui::FontId::proportional(11.5), p.fg3, rx - (x + gw + 8.0) - 6.0);
+                        ui.painter().with_clip_rect(egui::Rect::from_x_y_ranges(x + gw + 8.0..=rx - 6.0, rect.y_range())).galley(egui::pos2(x + gw + 8.0, rect.center().y - 7.0), dg, p.fg3);
+                    }
+                    let resp = resp.on_hover_text(match f["orig"].as_str() { Some(o) => format!("{o} → {path}"), None => path.clone() });
+                    if resp.clicked() && !cbr_clicked_guard() {
+                        open_file = Some((path.clone(), f["orig"].as_str().map(str::to_string), None));
+                    }
+                }
+            }
+            1 => {
+                if findings.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Không phát hiện vấn đề nào trong các dòng được thêm.")).color(p.fg3));
+                }
+                let mut sorted = findings.clone();
+                sorted.sort_by_key(|x| (match x["sev"].as_str() { Some("error") => 0, Some("warning") => 1, _ => 2 }, x["path"].as_str().unwrap_or("").to_string(), x["line"].as_u64().unwrap_or(0)));
+                for x in &sorted {
+                    let sev = x["sev"].as_str().unwrap_or("info");
+                    let path = x["path"].as_str().unwrap_or("");
+                    let line = x["line"].as_u64().unwrap_or(0);
+                    let resp = egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            egui::Frame::new().fill(sev_color(sev)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| ui.label(RichText::new(sev_label(sev)).size(11.0).color(Color32::WHITE)));
+                            ui.label(x["msg"].as_str().unwrap_or(""));
+                        });
+                        ui.label(RichText::new(if line > 0 { format!("{path}:{line}") } else { path.to_string() }).size(11.5).color(p.fg3));
+                        if let Some(t) = x["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                            ui.label(RichText::new(t.trim()).monospace().size(11.5).color(p.fg2));
+                        }
+                    });
+                    let r = ui.interact(resp.response.rect, egui::Id::NULL.with(("rv-find", path, line, x["rule"].as_str().unwrap_or(""))), egui::Sense::click());
+                    if r.clicked() {
+                        let orig = files.iter().find(|f| f["path"].as_str() == Some(path)).and_then(|f| f["orig"].as_str()).map(str::to_string);
+                        open_file = Some((path.to_string(), orig, (line > 0).then_some(line)));
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+            _ => {
+                if commits.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Chưa có commit nào (chỉ có thay đổi chưa commit).")).color(p.fg3));
+                }
+                for c in &commits {
+                    let sha = c["sha"].as_str().unwrap_or("");
+                    let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(c["subject"].as_str().unwrap_or(""));
+                        ui.label(RichText::new(format!("{} · {} · {}", short(sha), c["author"].as_str().unwrap_or(""), rel_date(c["time"].as_i64().unwrap_or(0)))).size(11.5).color(p.fg3));
+                    });
+                    let r = ui.interact(resp.response.rect, egui::Id::NULL.with(("rv-commit", sha)), egui::Sense::click());
+                    if r.hovered() {
+                        ui.painter().rect_filled(resp.response.rect, 5.0, p.bg3.gamma_multiply(0.6));
+                    }
+                    if r.on_hover_text(crate::i18n::t("Xem commit trong đồ thị")).clicked() {
+                        jump = Some(sha.to_string());
+                    }
+                }
+            }
+        });
+    });
+    // Diff of the selected file
+    let sel_path = rv.sel.clone();
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
+        if let Some(path) = &sel_path {
+            let idx = files.iter().position(|f| f["path"].as_str() == Some(path.as_str()));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(path).family(crate::theme::semibold()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if kit::btn(ui, p, "brackets", crate::i18n::t("Mở trong Code")).clicked() {
+                        actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
+                    }
+                    let next = idx.and_then(|i| files.get(i + 1));
+                    if kit::btn(ui, p, "chevron-down", "").on_hover_text("File sau").clicked() {
+                        if let Some(f) = next {
+                            open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
+                        }
+                    }
+                    let prev = idx.and_then(|i| i.checked_sub(1)).and_then(|i| files.get(i));
+                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("File trước")).clicked() {
+                        if let Some(f) = prev {
+                            open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
+                        }
+                    }
+                    let rv = repo.review.as_mut().unwrap();
+                    let mut v = rv.viewed.contains(path);
+                    if ui.checkbox(&mut v, crate::i18n::t("Đã xem")).changed() {
+                        if v {
+                            rv.viewed.insert(path.clone());
+                            if let Some(f) = next {
+                                open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
+                            }
+                        } else {
+                            rv.viewed.remove(path);
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            diff_ui(ui, p, repo);
+        } else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Không có gì để review.")).color(p.fg3)));
+        }
+    });
+    if let Some(rv) = repo.review.as_mut() {
+        rv.focus_line = None;
+    }
+    if let Some((path, orig, line)) = open_file {
+        let spec: Vec<String> = d["spec"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if let Some(rv) = repo.review.as_mut() {
+            rv.sel = Some(path.clone());
+            rv.focus_line = line;
+            if line.is_some() {
+                rv.tab = 1;
+            }
+        }
+        repo.show_diff(ctx, DiffSel::Range { spec, path, orig });
+    }
+    if let Some(sha) = jump {
+        repo.review = None;
+        repo.select(ctx, &sha);
+    }
+}
+
+fn cbr_clicked_guard() -> bool {
+    false
+}
+
+/// A plain-text review report to paste into a PR or chat.
+fn review_report(rv: &Review, d: &Value, head_name: &str) -> String {
+    let head = if rv.head.is_empty() { format!("working tree ({head_name})") } else { rv.head.clone() };
+    let st = &d["stats"];
+    let mut out = format!("Review: {head} → {}\n{} commit · {} file · +{} −{}\n\n", rv.base, d["commits"].as_array().map_or(0, Vec::len), st["files"].as_u64().unwrap_or(0), st["add"].as_u64().unwrap_or(0), st["del"].as_u64().unwrap_or(0));
+    out.push_str("File:\n");
+    for f in d["files"].as_array().into_iter().flatten() {
+        out.push_str(&format!("  {} {}  +{} −{}\n", f["st"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["add"].as_u64().unwrap_or(0), f["del"].as_u64().unwrap_or(0)));
+    }
+    let findings = d["findings"].as_array().cloned().unwrap_or_default();
+    if !findings.is_empty() {
+        out.push_str(crate::i18n::t("\nVấn đề:\n"));
+        for x in &findings {
+            out.push_str(&format!("  [{}] {}:{} {}\n", sev_label(x["sev"].as_str().unwrap_or("")), x["path"].as_str().unwrap_or(""), x["line"].as_u64().unwrap_or(0), x["msg"].as_str().unwrap_or("")));
+        }
+    }
+    out
+}

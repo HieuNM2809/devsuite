@@ -1,0 +1,573 @@
+//! English UI text. The native UI is written in Vietnamese (as the WebView app); with English
+//! chosen, `t` / `tf` look each text up here. Texts with placeholders (`{}`, `{name}`) are
+//! matched as templates. One setting for every tool (Settings → Language).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static EN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_english(on: bool) {
+    EN.store(on, Ordering::Relaxed);
+}
+
+pub fn english() -> bool {
+    EN.load(Ordering::Relaxed)
+}
+
+/// Translates a fixed text.
+pub fn t(s: &'static str) -> &'static str {
+    if !english() {
+        return s;
+    }
+    dict().get(s).copied().unwrap_or(s)
+}
+
+/// Translates a formatted text (matched against the templates).
+pub fn tf(s: String) -> String {
+    if !english() {
+        return s;
+    }
+    if let Some(e) = dict().get(s.as_str()) {
+        return e.to_string();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&s) {
+        return v.clone();
+    }
+    let mut out = s.clone();
+    for (re, names, en) in templates() {
+        if let Some(c) = re.captures(&s) {
+            let mut r = String::new();
+            let mut pos = 0usize;
+            let mut rest = *en;
+            while let Some(i) = rest.find('{') {
+                r.push_str(&rest[..i]);
+                let Some(j) = rest[i..].find('}') else { break };
+                let name = &rest[i + 1..i + j];
+                let name = name.split(':').next().unwrap_or("");
+                let idx = if name.is_empty() {
+                    let k = pos;
+                    pos += 1;
+                    names.iter().enumerate().filter(|(_, n)| n.is_empty()).nth(k).map(|(x, _)| x)
+                } else {
+                    names.iter().position(|n| n == name)
+                };
+                if let Some(v) = idx.and_then(|x| c.get(x + 1)) {
+                    r.push_str(v.as_str());
+                }
+                rest = &rest[i + j + 1..];
+            }
+            r.push_str(rest);
+            out = r;
+            break;
+        }
+    }
+    let mut g = cache.lock().unwrap();
+    if g.len() > 4000 {
+        g.clear();
+    }
+    g.insert(s, out.clone());
+    out
+}
+
+fn templates() -> &'static Vec<(regex::Regex, Vec<String>, &'static str)> {
+    static T: OnceLock<Vec<(regex::Regex, Vec<String>, &'static str)>> = OnceLock::new();
+    T.get_or_init(|| {
+        let ph = regex::Regex::new(r"\{([A-Za-z_0-9]*)(:[^}]*)?\}").unwrap();
+        let mut v = Vec::new();
+        for (vi, en) in dict() {
+            if !vi.contains('{') {
+                continue;
+            }
+            let mut pat = String::from("^");
+            let mut names = Vec::new();
+            let mut last = 0;
+            for m in ph.captures_iter(vi) {
+                let all = m.get(0).unwrap();
+                pat.push_str(&regex::escape(&vi[last..all.start()]));
+                pat.push_str("(.*?)");
+                names.push(m.get(1).map_or("", |x| x.as_str()).to_string());
+                last = all.end();
+            }
+            pat.push_str(&regex::escape(&vi[last..]));
+            pat.push('$');
+            if let Ok(re) = regex::RegexBuilder::new(&pat).dot_matches_new_line(true).build() {
+                v.push((re, names, *en));
+            }
+        }
+        // Longer templates first, so a specific one wins over a short generic one.
+        v.sort_by_key(|x| std::cmp::Reverse(x.0.as_str().len()));
+        v
+    })
+}
+
+fn dict() -> &'static HashMap<&'static str, &'static str> {
+    static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    D.get_or_init(|| {
+        HashMap::from([
+            ("Chưa cài Arke. Hãy tải Arke ở tab Arke của bản WebView.", "Arke is not installed. Use the Arke tab of the WebView app to download it."),
+            ("Đang mở Arke…", "Starting Arke…"),
+            ("Arke đã đóng.", "Arke was closed."),
+            ("Tách ra", "Pop out"),
+            ("Trả Arke về cửa sổ riêng", "Give Arke back as a normal window"),
+            ("↻ Gắn lại", "↻ Re-dock"),
+            ("Tách rồi gắn Arke lại", "Undock and dock Arke again"),
+            ("Arke chưa được gắn vào.", "Arke is not docked."),
+            ("Bảng lệnh (Ctrl+K)", "Command palette (Ctrl+K)"),
+            (" — chưa có trong bản native", " — not ported yet"),
+            ("Giao diện: nền và sáng/tối", "Appearance: background and light/dark"),
+            ("Mở {}", "Go to {}"),
+            ("Code: Mở thư mục…", "Code: Open folder…"),
+            ("Git: Mở repository…", "Git: Open repository…"),
+            ("Terminal: Tab mới", "Terminal: New tab"),
+            ("Mở công cụ, đổi giao diện, chạy lệnh…", "Go to a tool, change the theme, run a command…"),
+            ("Không có lệnh phù hợp", "No matching command"),
+            ("Giao diện: {}", "Theme: {}"),
+            ("{label} lỗi: {text}", "{label} failed: {text}"),
+            ("{label} lỗi: {e}", "{label} failed: {e}"),
+            ("Không phải git repository: {}", "Not a git repository: {}"),
+            ("Clone thất bại: {e}", "Clone failed: {e}"),
+            ("Đóng", "Close"),
+            ("Hiện trong Explorer", "Show in Explorer"),
+            ("Mở trong Code", "Open in Code"),
+            ("Mở trong Terminal", "Open in Terminal"),
+            ("Mở repository", "Open a repository"),
+            ("Mở", "Open"),
+            ("Huỷ", "Cancel"),
+            ("Đang clone…", "Cloning…"),
+            ("Gần đây", "Recent"),
+            ("Chỉ fast-forward (--ff-only)", "Fast-forward only"),
+            ("Push lên upstream", "Push to upstream"),
+            ("Push và đặt upstream", "Push and set upstream"),
+            ("Cất thay đổi (git stash), gồm cả file chưa track", "Stash all changes, untracked files included"),
+            ("Áp dụng và bỏ stash mới nhất", "Apply and drop the latest stash"),
+            ("Branch mới tại HEAD", "New branch at HEAD"),
+            ("Tag mới tại HEAD", "New tag at HEAD"),
+            ("Thêm", "More"),
+            ("Ghi đè branch trên remote bằng branch local? Commit người khác push sau lần fetch cuối vẫn được giữ (--force-with-lease).", "Overwrite the remote branch with your local one? Commits others pushed since your last fetch are kept safe (--force-with-lease)."),
+            ("Thêm remote…", "Add remote…"),
+            ("Push tất cả tag", "Push all tags"),
+            ("Sửa .gitignore", "Edit .gitignore"),
+            ("Mở terminal tại repository này", "Open a terminal in this repository"),
+            ("Mở repository này trong Code", "Open this repository in Code"),
+            ("Làm mới", "Refresh"),
+            ("Làm mới (F5)", "Refresh (F5)"),
+            ("Lọc theo nội dung, tác giả, SHA…", "Filter by message, author, SHA…"),
+            ("Tải thêm", "Load more"),
+            ("Đang {name} — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục.", "{name} in progress — {conflicts} conflicted file(s). Resolve them, stage, then continue."),
+            ("Đang {name} — sẵn sàng tiếp tục.", "{name} in progress — ready to continue."),
+            ("Huỷ bỏ", "Abort"),
+            ("Huỷ {} và quay về trạng thái trước?", "Abort the {} and go back to where you were?"),
+            ("Tiếp tục", "Continue"),
+            ("Merge {name} vào branch hiện tại", "Merge {name} into current"),
+            ("Rebase branch hiện tại lên {name}", "Rebase current onto {name}"),
+            ("Rebase branch hiện tại lên {name}?", "Rebase the current branch onto {name}?"),
+            ("Branch mới từ đây…", "New branch from here…"),
+            ("Đổi tên…", "Rename…"),
+            ("Push lên {remote}", "Push to {remote}"),
+            ("Xoá {name}", "Delete {name}"),
+            ("Xoá branch", "Delete branch"),
+            ("Xoá cưỡng bức…", "Force delete…"),
+            ("Xoá {name} dù còn commit chưa merge vào đâu? Các commit đó sẽ mất.", "Delete {name} even though it has commits not merged anywhere? Those commits will be lost."),
+            ("Xoá cưỡng bức", "Force delete"),
+            ("Copy tên", "Copy name"),
+            ("Thêm remote", "Add remote"),
+            ("Checkout thành {local}", "Checkout as {local}"),
+            ("Xoá {local} trên {rem}…", "Delete {local} on {rem}…"),
+            ("Xoá branch {local} trên remote {rem}? Người khác cũng sẽ mất branch này.", "Delete branch {local} on the remote {rem}? Others will lose it too."),
+            ("Xoá", "Delete"),
+            ("Gỡ remote {rem}…", "Remove remote {rem}…"),
+            ("Gỡ remote {rem} khỏi repository này? Không có gì trên server bị xoá.", "Remove the remote {rem} from this repository? Nothing on the server is deleted."),
+            ("Gỡ", "Remove"),
+            ("Xoá tag", "Delete tag"),
+            ("Xoá trên {remote}…", "Delete on {remote}…"),
+            ("Xoá tag {name} trên remote {remote}?", "Delete tag {name} on the remote {remote}?"),
+            ("Áp dụng", "Apply"),
+            ("Bỏ…", "Drop…"),
+            ("Bỏ {reference}? Thay đổi trong đó sẽ mất.", "Drop {reference}? Its changes will be lost."),
+            ("Bỏ", "Drop"),
+            ("Checkout commit này (detached)", "Checkout this commit"),
+            ("Tạo branch tại đây…", "Create branch here…"),
+            ("Tạo tag tại đây…", "Create tag here…"),
+            ("Reset branch hiện tại về đây…", "Reset current branch to here…"),
+            ("Rebase branch hiện tại lên đây…", "Rebase current onto here…"),
+            ("Rebase branch hiện tại lên {}?", "Rebase the current branch onto {}?"),
+            ("Lịch sử file", "File history"),
+            ("Copy đường dẫn", "Copy path"),
+            ("Bỏ stage tất cả", "Unstage all"),
+            ("Bỏ stage", "Unstage"),
+            ("Stage tất cả", "Stage all"),
+            ("Dùng bản của mình (ours)", "Use ours (current)"),
+            ("Dùng ours", "Use ours"),
+            ("Dùng bản của họ (theirs)", "Use theirs (incoming)"),
+            ("Dùng theirs", "Use theirs"),
+            ("Đánh dấu đã giải quyết", "Mark resolved"),
+            ("Đã giải quyết", "Resolved"),
+            ("Huỷ thay đổi…", "Discard changes…"),
+            ("Huỷ thay đổi trong {path}? Không thể hoàn tác.", "Discard your changes to {path}? This cannot be undone."),
+            ("Huỷ thay đổi", "Discard"),
+            ("Thêm vào .gitignore", "Add to .gitignore"),
+            ("Xoá file…", "Delete file…"),
+            ("Xoá file chưa track {path}? File không nằm trong git nên không khôi phục được.", "Delete the untracked file {path}? It is not in git, so it cannot be restored."),
+            ("Chưa stage", "Unstaged"),
+            ("Đã stage", "Staged"),
+            ("Sửa commit cuối", "Amend last commit"),
+            ("Thay commit cuối (message và file đã stage)", "Replace the last commit (message and staged files)"),
+            ("Nhấp đúp vào file để stage hoặc bỏ stage.", "Double-click a file to stage or unstage it."),
+            ("Đã thêm /{path} vào .gitignore", "Added /{path} to .gitignore"),
+            ("Không ghi được .gitignore: {e}", "Could not write .gitignore: {e}"),
+            ("Branch mới", "New branch"),
+            ("Tag mới", "New tag"),
+            ("Đổi tên branch", "Rename branch"),
+            ("Reset branch hiện tại", "Reset current branch"),
+            ("Checkout sau khi tạo", "Check out the new branch"),
+            ("Tạo branch", "Create branch"),
+            ("Message (tuỳ chọn: tạo annotated tag)", "Message (optional: makes an annotated tag)"),
+            ("Tạo tag", "Create tag"),
+            ("Đổi tên", "Rename"),
+            ("Đưa branch hiện tại về {}.", "Move the current branch to {}."),
+            ("Soft — giữ mọi thay đổi ở trạng thái stage", "Soft — keep all changes staged"),
+            ("Mixed — giữ thay đổi trong working tree, chưa stage", "Mixed — keep changes in the working tree, unstaged"),
+            ("Hard — XOÁ mọi thay đổi", "Hard — discard all changes"),
+            ("Thay đổi chưa commit và các commit sau đó trên branch này sẽ mất.", "Uncommitted changes and later commits on this branch will be lost."),
+            ("← Quay lại", "← Back"),
+            ("Lịch sử", "History"),
+            ("{} commit đã sửa file này — nhấp đúp để mở commit", "{} commit(s) touched this file — double-click to open the commit"),
+            ("File nhị phân.", "Binary file"),
+            ("Không có thay đổi", "No changes"),
+            ("Không mở được {}: {e}", "Could not start {}: {e}"),
+            ("↑ lùi {} dòng", "↑ {} lines back"),
+            ("Tiến trình đã kết thúc.", "The process has exited."),
+            ("Chạy lại", "Run again"),
+            ("Tìm trong output", "Find in output"),
+            ("Phân biệt hoa/thường", "Match case"),
+            ("Không có kết quả", "No results"),
+            ("Kết quả sau (Enter)", "Next match (Enter)"),
+            ("Kết quả trước (Shift+Enter)", "Previous match (Shift+Enter)"),
+            ("Đóng (Esc)", "Close (Esc)"),
+            ("Đóng tab (Ctrl+Shift+W)", "Close (Ctrl+Shift+W)"),
+            ("Terminal mới (Ctrl+Shift+T)", "New terminal (Ctrl+Shift+T)"),
+            ("Chọn shell", "Choose a shell"),
+            ("  ✓ mặc định", "  ✓ default"),
+            ("Mặc định cho tab mới", "Default for new tabs"),
+            ("Xoá màn hình và lịch sử cuộn", "Clear the screen and scrollback"),
+            ("Tìm trong output (Ctrl+Shift+F)", "Find in output (Ctrl+Shift+F)"),
+            ("Không có terminal nào đang mở. Bấm + để mở.", "All terminals are closed. Press + to open one."),
+            ("Thêm server", "Add a server"),
+            ("Chưa có server nào. Bấm + để thêm server SSH.", "No servers yet. Add one to see its CPU, memory, disks and services."),
+            ("Chọn hoặc thêm một server.", "Pick or add a server."),
+            ("Đang kết nối…", "Connecting…"),
+            ("Thử lại", "Retry"),
+            ("Tổng quan", "Overview"),
+            ("Tiến trình", "Processes"),
+            ("Dịch vụ", "Services"),
+            ("Mạng & Docker", "Network & Docker"),
+            ("Chạy lệnh", "Run command"),
+            ("Tự làm mới mỗi 5 giây", "Refresh every 5 s"),
+            ("Mở ssh trong Windows Terminal", "Open ssh in Windows Terminal"),
+            ("Xoá server", "Delete server"),
+            ("Sửa", "Edit"),
+            ("Mở phiên ssh trong tab Terminal của DevSuite", "Open an ssh session in DevSuite's Terminal tab"),
+            ("Người dùng", "User"),
+            ("Lệnh", "Command"),
+            ("Dừng", "Kill"),
+            ("Lọc dịch vụ…", "Filter services…"),
+            ("Trạng thái", "State"),
+            ("Mô tả", "Description"),
+            ("Lệnh shell, ví dụ: df -h", "Command, e.g. df -h"),
+            ("Chạy", "Run"),
+            ("Đang chạy…", "Running…"),
+            ("Thêm server SSH", "Add server"),
+            ("Sửa server", "Edit server"),
+            ("Tên hiển thị", "Name"),
+            ("192.168.1.10 hoặc server.example.com", "10.0.0.5 or example.com"),
+            ("Cổng", "Port"),
+            ("Đăng nhập bằng", "Sign in with"),
+            ("Mật khẩu", "Password"),
+            ("đã lưu (để trống để giữ nguyên)", "saved (leave empty to keep)"),
+            ("Nhóm", "Group"),
+            ("Production / Staging (tuỳ chọn)", "optional, e.g. Production"),
+            ("Mật khẩu được mã hoá bằng Windows DPAPI: chỉ tài khoản Windows này giải mã được.", "The password is encrypted with Windows (DPAPI): only your Windows account can read it."),
+            ("Lưu", "Save"),
+            ("HỆ THỐNG", "SYSTEM"),
+            ("Bộ nhớ", "Memory"),
+            ("Dung lượng ổ đĩa", "Disks"),
+            ("{pct:.0}% · trống {} / {} · {}", "{pct:.0}% · {} free of {} · {}"),
+            ("Đang đăng nhập", "Signed in"),
+            ("Card mạng", "Interfaces"),
+            ("Cổng đang nghe", "Listening ports"),
+            ("Luôn giữ trên máy này: OneDrive đang tải về", "Always kept on this device: OneDrive downloads it now"),
+            ("Đã giải phóng dung lượng (chỉ giữ trên mạng)", "Space freed: online-only now"),
+            ("Không tìm thấy thư mục OneDrive trên máy này. Hãy cài và đăng nhập ứng dụng OneDrive của Windows, hoặc dùng OneDrive trên web.", "No OneDrive folder on this PC. Install and sign in to the OneDrive app, or use OneDrive on the web."),
+            ("Lên thư mục cha (Backspace)", "Parent folder (Backspace)"),
+            ("Lọc trong thư mục…", "Filter this folder…"),
+            ("OneDrive trên web", "OneDrive on the web"),
+            ("Mở thư mục này trong Code", "Open this folder in Code"),
+            ("Mở Terminal tại đây", "Open a terminal in this folder"),
+            ("Mở thư mục này trong Arke", "Open this folder in Arke"),
+            ("Mở thư mục này trong File Explorer", "Open this folder in File Explorer"),
+            ("{} mục · {} · {} chỉ trên mạng", "{} items · {} · {} online-only"),
+            ("Tên", "Name"),
+            ("Sửa đổi", "Modified"),
+            ("Kích thước", "Size"),
+            ("Mở thư mục", "Open folder"),
+            ("Mở trong Arke", "Open in Arke"),
+            ("Mở thư mục chứa trong Arke", "Open containing folder in Arke"),
+            ("Mở trong Mermaid", "Open in Mermaid"),
+            ("Luôn giữ trên máy này{n}", "Always keep on this device{n}"),
+            ("Giải phóng dung lượng{n}", "Free up space{n}"),
+            ("Đổi tên…    F2", "Rename…    F2"),
+            ("Xem trước trong Code", "Preview in Code"),
+            ("Thư mục mới…", "New folder…"),
+            ("Thư mục mới", "New folder"),
+            ("Thư mục trống.", "This folder is empty."),
+            ("Không có mục khớp.", "Nothing matches."),
+            ("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…", "Right-click: keep on device / free up space, open in Arke…"),
+            ("☁ Chỉ trên mạng", "☁ Online-only"),
+            ("● Luôn giữ trên máy này", "● Always on this device"),
+            ("✓ Có trên máy này", "✓ On this device"),
+            ("Hôm nay %H:%M", "Today %H:%M"),
+            ("{days} ngày trước", "{days} days ago"),
+            ("Tạo", "Create"),
+            ("Tên không hợp lệ: trống hoặc có một trong các ký tự \\ / : * ? \" < > |", "That name is not allowed: it is empty or has one of \\ / : * ? \" < > |"),
+            ("{name} đã tồn tại", "{name} already exists"),
+            ("Đã đổi tên thành {name}", "Renamed to {name}"),
+            ("Đã tạo {name}", "Created {name}"),
+            ("Không vẽ được sơ đồ (lỗi trình vẽ)", "The diagram could not be drawn (renderer error)"),
+            ("Không mở được: {e}", "Could not open: {e}"),
+            ("Đã lưu {}", "Saved {}"),
+            ("Không lưu được: {e}", "Could not save: {e}"),
+            ("Đã xuất {}", "Exported {}"),
+            ("Không xuất được: {e}", "Could not export: {e}"),
+            ("Mẫu", "Templates"),
+            ("Mới", "New"),
+            ("Mở file .mmd", "Open a .mmd file"),
+            ("Lưu thành", "Save as"),
+            ("Xuất PNG", "Export PNG"),
+            ("Xuất SVG", "Export SVG"),
+            ("Đã copy SVG vào clipboard", "SVG copied to the clipboard"),
+            ("Đang vẽ…", "Drawing…"),
+            ("Thu nhỏ (Ctrl+lăn chuột)", "Zoom out (Ctrl+wheel)"),
+            ("Phóng to (Ctrl+lăn chuột)", "Zoom in (Ctrl+wheel)"),
+            ("Vừa", "Fit"),
+            ("Vừa khung (nhấp đúp vào vùng vẽ)", "Fit to the window (double-click the canvas)"),
+            ("Kích thước thật", "Actual size"),
+            ("Mở trong trình duyệt", "Open in browser"),
+            ("Trang chủ", "Home"),
+            ("Về trang đầu", "Back to the start page"),
+            ("Tải lại", "Reload"),
+            ("Không khởi động được WebView2: {e}", "Could not start WebView2: {e}"),
+            ("Đang vẽ sơ đồ…", "Drawing diagram…"),
+            ("Tự lưu: Tắt", "Auto Save: Off"),
+            ("● Tự lưu", "● Auto Save"),
+            ("● Tự lưu (khi rời)", "● Auto Save (focus)"),
+            ("File: Mở thư mục…", "File: Open Folder…"),
+            ("File: Mở file…", "File: Open File…"),
+            ("File: File mới (Untitled)", "File: New Untitled File"),
+            ("File: Lưu", "File: Save"),
+            ("File: Lưu tất cả", "File: Save All"),
+            ("File: Đóng thư mục", "File: Close Folder"),
+            ("File: Bật/tắt tự lưu", "File: Toggle Auto Save"),
+            ("View: Đóng editor", "View: Close Editor"),
+            ("View: Đóng tất cả editor", "View: Close All Editors"),
+            ("View: Bật/tắt Terminal", "View: Toggle Terminal"),
+            ("Terminal: Terminal mới", "Terminal: New Terminal"),
+            ("View: Bật/tắt Sidebar", "View: Toggle Sidebar"),
+            ("View: Tìm trong thư mục", "View: Search in Folder"),
+            ("View: Bật/tắt Word Wrap", "View: Toggle Word Wrap"),
+            ("View: Tăng cỡ chữ", "View: Bigger Editor Font"),
+            ("View: Giảm cỡ chữ", "View: Smaller Editor Font"),
+            ("Editor: Đi tới dòng…", "Editor: Go to Line…"),
+            ("Editor: Tìm", "Editor: Find"),
+            ("Editor: Thay thế", "Editor: Replace"),
+            ("Editor: Bật/tắt comment dòng", "Editor: Toggle Line Comment"),
+            ("Editor: Đổi ngôn ngữ…", "Editor: Change Language…"),
+            ("Editor: Đổi CRLF/LF", "Editor: Toggle CRLF/LF"),
+            ("Search: Thay thế trong thư mục", "Search: Replace in Folder"),
+            ("Git: Mở repository trong Git", "Git: Open Repository in Git"),
+            ("Explorer: Hiện file hiện tại", "Explorer: Reveal Active File"),
+            ("Markdown: Mở preview", "Markdown: Open Preview to the Side"),
+            ("Mở một thư mục trước.", "Open a folder first."),
+            ("Đang tìm…", "Searching…"),
+            ("Chưa mở thư mục.", "No folder open."),
+            ("Đang tải…", "Loading…"),
+            ("Nhập commit message", "Type a commit message first"),
+            ("Lưu lỗi: {e}", "Save failed: {e}"),
+            ("{total} kết quả trong {} file{}", "{total} results in {} files{}"),
+            (" (đã giới hạn)", " (limit reached)"),
+            ("Không có thay đổi.", "No changes."),
+            ("Không có khác biệt.", "No differences."),
+            ("Đã commit", "Committed"),
+            ("Mở file", "Open File"),
+            ("Preview dùng cho file Markdown, Mermaid và SVG", "Preview works for Markdown, Mermaid and SVG files"),
+            ("Ẩn panel (Ctrl+`)", "Hide panel (Ctrl+`)"),
+            ("Dừng terminal", "Kill terminal"),
+            ("Chưa mở thư mục", "No folder open"),
+            ("Mở thư mục…", "Open Folder…"),
+            ("Thu gọn tất cả", "Collapse All"),
+            ("File mới…", "New File…"),
+            ("Mở trong Git", "Open in Git"),
+            ("Hiện trong Arke", "Reveal in Arke"),
+            ("Copy đường dẫn tương đối", "Copy Relative Path"),
+            ("Đổi tên…      F2", "Rename…      F2"),
+            ("Xoá       Del", "Delete       Del"),
+            ("Tìm kiếm (Enter)", "Search (Enter)"),
+            ("Nguyên từ", "Match Whole Word"),
+            ("Dùng biểu thức chính quy", "Use Regular Expression"),
+            ("Thay thế", "Replace"),
+            ("Thay tất cả", "Replace All"),
+            ("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)", "Replace in every file found and save (Ctrl+Enter)"),
+            ("Thư mục không phải git repository.", "This folder is not a git repository."),
+            ("Khởi tạo repository", "Initialize Repository"),
+            ("Commit message (Ctrl+Enter để commit)", "Message (Ctrl+Enter to commit)"),
+            ("✓ Commit tất cả", "✓ Commit All"),
+            ("Mở thay đổi", "Open Changes"),
+            ("⧉ Mở preview", "⧉ Open Preview"),
+            ("Mở bằng ứng dụng mặc định", "Open with the default app"),
+            ("Trình soạn thảo native viết bằng Rust", "Editing evolved — in native Rust"),
+            ("Mở file…", "Open File…"),
+            ("File mới", "New File"),
+            ("Mở nhanh file", "Quick open file"),
+            ("Bảng lệnh", "Command palette"),
+            ("Tìm trong thư mục", "Search in folder"),
+            ("Bật/tắt Terminal", "Toggle terminal"),
+            ("Chuyển ứng dụng", "Switch tool"),
+            ("Đóng        Ctrl+W", "Close        Ctrl+W"),
+            ("Đóng các tab khác", "Close Others"),
+            ("Đóng tất cả", "Close All"),
+            ("Không hiển thị được ảnh: {e}", "Could not show this image: {e}"),
+            ("File nguồn đã đóng.", "The source file was closed."),
+            ("Bật/tắt thay thế", "Toggle Replace"),
+            ("Tìm", "Find"),
+            ("Đã thay {n} chỗ", "Replaced {n} occurrences"),
+            ("Bật/tắt Terminal (Ctrl+`)", "Toggle Terminal (Ctrl+`)"),
+            ("Chọn ngôn ngữ", "Select Language Mode"),
+            ("Đổi kiểu xuống dòng", "Toggle End of Line Sequence"),
+            ("Dòng {l}, Cột {c} (đã chọn {n})", "Ln {l}, Col {c} ({n} selected)"),
+            ("Dòng {l}, Cột {c}", "Ln {l}, Col {c}"),
+            ("Đi tới dòng (Ctrl+G)", "Go to Line (Ctrl+G)"),
+            ("Bấm để đổi kiểu tự lưu (Tắt / Sau một lúc / Khi rời editor)", "Click to change auto save (Off / After delay / On focus change)"),
+            ("Đi tới dòng {n}", "Go to line {n}"),
+            ("Nhập số dòng từ 1 đến {}", "Type a line number between 1 and {}"),
+            ("Đang lập chỉ mục file…", "Indexing files…"),
+            ("Mở gần đây: {}", "Open Recent: {}"),
+            ("Tìm file theo tên… (gõ : để đi tới dòng)", "Search files by name (type : to go to a line)"),
+            ("> Lệnh…", "> Type a command"),
+            ("Tên (có thể gồm thư mục con, vd: src/app.js)", "name, or path/with/folders"),
+            ("Xoá vĩnh viễn \"{}\"{}?", "Permanently delete \"{}\"{}?"),
+            (" và toàn bộ nội dung", " and everything in it"),
+            ("Không thể hoàn tác.", "This cannot be undone."),
+            ("Lưu thay đổi của \"{name}\"?", "Save the changes to \"{name}\"?"),
+            ("Thay đổi sẽ mất nếu không lưu.", "Your changes are lost if you don't save them."),
+            ("Thay thế trong thư mục", "Replace in Folder"),
+            ("Thay {n} chỗ \"{}\" bằng \"{}\" trong {} file?", "Replace {n} occurrences of \"{}\" with \"{}\" in {} files?"),
+            ("File đang mở chưa lưu sẽ được bỏ qua.", "Files with unsaved changes are skipped."),
+            ("Không lưu", "Don't Save"),
+            ("đã tồn tại", "already exists"),
+            ("Đã có file hoặc thư mục trùng tên", "A file or folder with that name already exists"),
+            ("Chọn một commit để xem thay đổi", "Select a commit to see its changes"),
+            ("Thay đổi chưa commit", "Uncommitted changes"),
+            ("Tất cả commit", "All commits"),
+            ("Review thay đổi (working tree hoặc branch) trước khi merge vào branch đích: file, vấn đề tự phát hiện, commit", "Review changes (working tree or a branch) before merging into the target branch: files, detected issues, commits"),
+            ("So sánh branch", "Compare branches"),
+            ("So sánh hai branch: commit và file khác nhau", "Compare two branches: differing commits and files"),
+            ("So sánh {name} với branch hiện tại", "Compare {name} with the current branch"),
+            ("Tác giả", "Author"),
+            ("Ngày", "Date"),
+            ("vừa xong", "just now"),
+            ("{} phút trước", "{} min ago"),
+            ("{} giờ trước", "{} h ago"),
+            ("{} ngày trước", "{} days ago"),
+            ("Lỗi", "Error"),
+            ("Cảnh báo", "Warning"),
+            ("Gợi ý", "Hint"),
+            ("So sánh", "Compare"),
+            ("Working tree ({head_name} + chưa commit)", "Working tree ({head_name} + uncommitted)"),
+            ("→ vào", "→ into"),
+            ("Đổi chiều so sánh", "Swap sides"),
+            ("· đã xem {}/{}", "· viewed {}/{}"),
+            ("Copy báo cáo", "Copy report"),
+            ("Đã copy báo cáo review", "Review report copied"),
+            ("Đang phân tích thay đổi…", "Analysing changes…"),
+            ("Vấn đề ({})", "Issues ({})"),
+            ("Không có khác biệt giữa {} và {}.", "No differences between {} and {}."),
+            ("Đã xem", "Viewed"),
+            ("Không phát hiện vấn đề nào trong các dòng được thêm.", "No issues found in the added lines."),
+            ("Chưa có commit nào (chỉ có thay đổi chưa commit).", "No commits yet (only uncommitted changes)."),
+            ("Xem commit trong đồ thị", "Show the commit in the graph"),
+            ("File trước", "Previous file"),
+            ("Không có gì để review.", "Nothing to review."),
+            ("\nVấn đề:\n", "\nIssues:\n"),
+            ("Gắn lại", "Re-dock"),
+            ("Lịch", "Calendar"),
+            ("Mở {label} ({cmd}) trong tab mới", "Open {label} ({cmd}) in a new tab"),
+            ("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- cỡ chữ · chuột phải: copy/dán", "Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+= / Ctrl+- font size · right click: copy/paste"),
+            ("Ngôn ngữ", "Language"),
+            ("Giao diện", "Appearance"),
+            ("Nền", "Background"),
+            ("Màu nền tuỳ chỉnh", "Custom background"),
+            ("Dùng nền chung cho mọi tool", "Same background for every tool"),
+            ("Database và API dùng màu riêng (giống bản web)", "Database and API keep their own colours (as in the web app)"),
+            ("Bỏ màu tuỳ chỉnh", "Clear custom colour"),
+            ("Cài đặt: ngôn ngữ, giao diện, nền", "Settings: language, appearance, background"),
+            ("Màu nhấn", "Accent colour"),
+            ("%%{init}%% trong code được ưu tiên hơn.", "%%{init}%% in the code wins."),
+            ("Tự vẽ", "Auto render"),
+            ("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)", "Redraw while typing (like mermaid.live's Auto sync)"),
+            ("Vẽ", "Render"),
+            ("Có thay đổi chưa vẽ", "Changes not rendered yet"),
+            ("Thoát", "Exit"),
+            ("Toàn màn", "Full view"),
+            ("Chỉ xem sơ đồ (Esc để thoát)", "Diagram only (Esc to leave)"),
+            ("Tài liệu", "Docs"),
+            ("Chia sẻ", "Share"),
+            ("Copy link mermaid.live", "Copy mermaid.live link"),
+            ("Đã copy link mermaid.live", "Copied the mermaid.live link"),
+            ("Mở trên mermaid.live", "Open in mermaid.live"),
+            ("Mở trình duyệt với nội dung sơ đồ này", "Opens the browser with this diagram"),
+            ("Copy link ảnh PNG (mermaid.ink)", "Copy PNG image link (mermaid.ink)"),
+            ("Đã copy link ảnh", "Copied the image link"),
+            ("Copy link ảnh SVG (mermaid.ink)", "Copy SVG image link (mermaid.ink)"),
+            ("Copy Markdown", "Copy Markdown"),
+            ("Đã copy Markdown", "Copied as Markdown"),
+            ("Link chứa toàn bộ nội dung sơ đồ.", "Links contain the whole diagram text."),
+            ("Xuất", "Export"),
+            ("Cỡ PNG", "PNG size"),
+            ("Nền trong suốt", "Transparent background"),
+            ("Xuất PNG…", "Export PNG…"),
+            ("Xuất SVG…", "Export SVG…"),
+            ("Copy ảnh PNG", "Copy PNG image"),
+            ("Đã copy ảnh vào clipboard", "Copied the image to the clipboard"),
+            ("Copy mã SVG", "Copy SVG code"),
+            ("dòng", "lines"),
+            ("ký tự", "chars"),
+            ("Lỗi cú pháp", "Syntax error"),
+            ("Vẽ trong", "Rendered in"),
+            ("Cấu hình Mermaid (JSON), giống tab Config của mermaid.live.", "Mermaid configuration (JSON), like mermaid.live's Config tab."),
+            ("Hỗ trợ: theme, themeVariables (primaryColor, lineColor, textColor, background, fontSize…), nodeSpacing, rankSpacing.", "Supported: theme, themeVariables (primaryColor, lineColor, textColor, background, fontSize…), nodeSpacing, rankSpacing."),
+            ("⚠ JSON không hợp lệ: đang bỏ qua cấu hình", "⚠ Invalid JSON: the configuration is ignored"),
+            ("Thứ tự ưu tiên: %%{init: {...}}%% trong code → Theme trên thanh công cụ → \"theme\" ở đây. Để Theme = \"Theo app\" thì \"theme\" ở đây mới có tác dụng.", "Order: %%{init: {...}}%% in the code → Theme in the toolbar → \"theme\" here. Set Theme to \"Follow app\" for \"theme\" here to apply."),
+            ("Lưu phiên bản", "Save version"),
+            ("Ghim nội dung hiện tại vào lịch sử", "Pin the current text in the history"),
+            ("Đã lưu phiên bản", "Version saved"),
+            ("Xoá hết (trừ đã ghim)", "Clear all (keep pinned)"),
+            ("Tự lưu khi sơ đồ vẽ được (tối đa 1 lần/phút), khi mở file, đổi mẫu hoặc lưu.", "Saved automatically when the diagram renders (at most once a minute), on open, template change or save."),
+            ("Chưa có phiên bản nào.", "No versions yet."),
+            ("Khôi phục", "Restore"),
+            ("Bỏ ghim", "Unpin"),
+            ("Ghim", "Pin"),
+            ("Copy nội dung", "Copy text"),
+            ("Đã khôi phục phiên bản (bản trước đó vẫn nằm trong lịch sử)", "Version restored (the previous text is still in the history)"),
+            ("Vừa khung", "Fit to view"),
+            ("Bấm để xem đầy đủ", "Click for the full message"),
+            ("Dòng {l}", "Line {l}"),
+            ("Theo app", "Follow app"),
+            ("Trống", "Empty"),
+            ("Màu riêng", "Custom colours"),
+            ("Giãn rộng", "Spacious"),
+        ])
+    })
+}

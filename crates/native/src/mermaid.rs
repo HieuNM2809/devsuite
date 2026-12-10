@@ -1,16 +1,24 @@
-//! Mermaid, native: editor on the left, diagram on the right. Drawn entirely in Rust:
-//! mermaid-rs-renderer turns the text into SVG, resvg turns the SVG into pixels, egui shows them.
-//! No browser, no JavaScript. Rendering runs on a worker thread; the last good diagram stays
+//! Mermaid, native, with what mermaid.live offers: code editor with highlighting, live preview,
+//! a Config tab (JSON: theme, themeVariables, spacing), `%%{init: …}%%` directives, five themes,
+//! auto-render on/off, pan & zoom, PNG (1–4×, transparent) / SVG export, copy as image, share
+//! links (mermaid.live, mermaid.ink, Markdown), a history of versions, 23 sample diagrams,
+//! error line marking and a full-screen view.
+//!
+//! Drawn entirely in Rust: mermaid-rs-renderer turns the text into SVG, resvg turns the SVG into
+//! pixels, egui shows them. Rendering runs on a worker thread; the last good diagram stays
 //! visible while the text has an error.
 
+use crate::i18n::t;
+use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const TEMPLATES: [(&str, &str); 12] = [
+const TEMPLATES: [(&str, &str); 23] = [
     ("Flowchart", "flowchart LR\n    A[Người dùng] -->|HTTP| B(API Gateway)\n    B --> C{Đã đăng nhập?}\n    C -->|Có| D[Service]\n    C -->|Không| E[Trang login]\n    D --> F[(Database)]\n"),
     ("Sequence", "sequenceDiagram\n    autonumber\n    actor U as Người dùng\n    participant W as Web\n    participant A as API\n    participant D as DB\n    U->>W: Bấm \"Đặt hàng\"\n    W->>A: POST /orders\n    A->>D: INSERT order\n    D-->>A: id = 42\n    A-->>W: 201 Created\n    W-->>U: Hiện mã đơn #42\n"),
     ("Class", "classDiagram\n    class Order {\n      +int id\n      +Date createdAt\n      +total() decimal\n    }\n    class OrderItem {\n      +int qty\n      +decimal price\n    }\n    Order \"1\" *-- \"many\" OrderItem\n    Customer \"1\" --> \"many\" Order\n"),
@@ -21,9 +29,51 @@ const TEMPLATES: [(&str, &str); 12] = [
     ("Mindmap", "mindmap\n  root((DevSuite))\n    Database\n      MySQL\n      PostgreSQL\n      Elasticsearch\n    API\n    Code\n    Git\n      Review\n      Blame\n    Linux Admin\n"),
     ("Git graph", "gitGraph\n    commit\n    branch feature\n    checkout feature\n    commit\n    commit\n    checkout main\n    merge feature\n    commit\n"),
     ("Timeline", "timeline\n    title Lịch sử dự án\n    2024 : Ý tưởng\n    2025 : Bản beta : Người dùng đầu tiên\n    2026 : Phát hành 1.0\n"),
-    ("Architecture", "flowchart TB\n    subgraph Client\n      UI[Web UI]\n    end\n    subgraph Server\n      API[Axum API] --> GIT[git engine]\n      API --> DB[(SQLite)]\n    end\n    UI -- WebSocket --> API\n"),
-    ("Journey", "journey\n    title Mua hàng online\n    section Tìm\n      Tìm sản phẩm: 4: Khách\n      Xem đánh giá: 3: Khách\n    section Mua\n      Thanh toán: 2: Khách, Hệ thống\n      Nhận hàng: 5: Khách\n"),
+    ("User journey", "journey\n    title Mua hàng online\n    section Tìm\n      Tìm sản phẩm: 4: Khách\n      Xem đánh giá: 3: Khách\n    section Mua\n      Thanh toán: 2: Khách, Hệ thống\n      Nhận hàng: 5: Khách\n"),
+    ("Subgraphs", "flowchart TB\n    subgraph Client\n      UI[Web UI]\n    end\n    subgraph Server\n      API[Axum API] --> GIT[git engine]\n      API --> DB[(SQLite)]\n    end\n    UI -- WebSocket --> API\n"),
+    ("Requirement", "requirementDiagram\n    requirement login_req {\n      id: 1\n      text: Người dùng phải đăng nhập\n      risk: high\n      verifymethod: test\n    }\n    element login_page {\n      type: page\n    }\n    login_page - satisfies -> login_req\n"),
+    ("C4 context", "C4Context\n    title Hệ thống đặt hàng\n    Person(customer, \"Khách hàng\", \"Mua sắm online\")\n    System(shop, \"Website bán hàng\", \"Cho phép đặt hàng\")\n    System_Ext(pay, \"Cổng thanh toán\")\n    Rel(customer, shop, \"Dùng\")\n    Rel(shop, pay, \"Thanh toán qua\", \"HTTPS\")\n"),
+    ("Sankey", "sankey-beta\nTruy cập,Xem sản phẩm,1000\nXem sản phẩm,Thêm giỏ hàng,400\nXem sản phẩm,Thoát,600\nThêm giỏ hàng,Thanh toán,250\nThêm giỏ hàng,Bỏ giỏ,150\n"),
+    ("Quadrant", "quadrantChart\n    title Ưu tiên tính năng\n    x-axis Công sức thấp --> Công sức cao\n    y-axis Giá trị thấp --> Giá trị cao\n    quadrant-1 Làm ngay\n    quadrant-2 Lên kế hoạch\n    quadrant-3 Bỏ qua\n    quadrant-4 Cân nhắc\n    Tìm kiếm: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Báo cáo: [0.7, 0.75]\n    Đa ngôn ngữ: [0.8, 0.3]\n"),
+    ("XY chart", "xychart-beta\n    title \"Doanh thu theo tháng\"\n    x-axis [T1, T2, T3, T4, T5, T6]\n    y-axis \"Triệu đồng\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n"),
+    ("Block", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n"),
+    ("Packet", "packet-beta\n    title Gói TCP\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n"),
+    ("Kanban", "kanban\n  Todo\n    t1[Thiết kế màn hình]\n    t2[Viết API]\n  Doing\n    t3[Review code]\n  Done\n    t4[Deploy staging]\n"),
+    ("Architecture", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n"),
+    ("Radar", "radar-beta\n    title Kỹ năng\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Test\"]\n    curve x[\"Bạn\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n"),
+    ("Treemap", "treemap-beta\n\"Dịch vụ\"\n    \"API\": 40\n    \"Web\": 30\n\"Hạ tầng\"\n    \"DB\": 20\n    \"Cache\": 10\n"),
 ];
+
+/// Diagram keyword → (name, docs page).
+const KINDS: [(&str, &str, &str); 23] = [
+    ("flowchart", "Flowchart", "flowchart"),
+    ("graph", "Flowchart", "flowchart"),
+    ("sequencediagram", "Sequence", "sequenceDiagram"),
+    ("classdiagram", "Class", "classDiagram"),
+    ("statediagram", "State", "stateDiagram"),
+    ("erdiagram", "ER", "entityRelationshipDiagram"),
+    ("gantt", "Gantt", "gantt"),
+    ("pie", "Pie", "pie"),
+    ("mindmap", "Mindmap", "mindmap"),
+    ("gitgraph", "Git graph", "gitgraph"),
+    ("timeline", "Timeline", "timeline"),
+    ("journey", "User journey", "userJourney"),
+    ("requirementdiagram", "Requirement", "requirementDiagram"),
+    ("c4", "C4", "c4"),
+    ("sankey", "Sankey", "sankey"),
+    ("quadrantchart", "Quadrant", "quadrantChart"),
+    ("xychart", "XY chart", "xyChart"),
+    ("block", "Block", "block"),
+    ("packet", "Packet", "packet"),
+    ("kanban", "Kanban", "kanban"),
+    ("architecture", "Architecture", "architecture"),
+    ("radar", "Radar", "radar"),
+    ("treemap", "Treemap", "treemap"),
+];
+
+const THEMES: [(&str, &str); 6] = [("auto", "Theo app"), ("default", "Default"), ("dark", "Dark"), ("forest", "Forest"), ("neutral", "Neutral"), ("modern", "Modern")];
+
+const DEFAULT_CONFIG: &str = "{\n  \"themeVariables\": {}\n}\n";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
@@ -31,10 +81,34 @@ struct Saved {
     path: Option<PathBuf>,
     #[serde(default)]
     split: Option<f32>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    config: Option<String>,
+    #[serde(default)]
+    manual: bool,
+}
+
+/// One saved version of the text.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Snap {
+    at: i64,
+    code: String,
+    #[serde(default)]
+    pinned: bool,
+}
+
+/// Screenshot runs (test switches) leave the saved state alone.
+fn shot_mode() -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
 fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-mermaid.json")
+}
+
+fn history_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-mermaid-history.json")
 }
 
 /// System fonts, loaded once (the first load takes ~100 ms).
@@ -51,37 +125,146 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
 
 struct Job {
     seq: u64,
-    /// Ok((svg, image, natural size)) or the error text.
-    result: Result<(String, egui::ColorImage, egui::Vec2), String>,
+    /// Ok((svg, image, natural size, background)) or the error text.
+    result: Result<(String, egui::ColorImage, egui::Vec2, [u8; 4]), String>,
+    ms: u128,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What a render depends on besides the text.
+#[derive(Clone, PartialEq)]
 struct Look {
     dark: bool,
     bg: [u8; 3],
+    /// "auto" follows the app; otherwise a Mermaid theme name.
+    theme: String,
+    config: String,
+    transparent: bool,
 }
 
-impl Look {
-    fn rgba(self) -> Option<[u8; 4]> {
-        Some([self.bg[0], self.bg[1], self.bg[2], 255])
+fn hex(c: &str) -> Option<[u8; 4]> {
+    let c = c.trim().trim_start_matches('#');
+    let v = |i: usize| u8::from_str_radix(c.get(i..i + 2)?, 16).ok();
+    match c.len() {
+        6 | 8 => Some([v(0)?, v(2)?, v(4)?, 255]),
+        3 => {
+            let d = |i: usize| u8::from_str_radix(&c[i..i + 1].repeat(2), 16).ok();
+            Some([d(0)?, d(1)?, d(2)?, 255])
+        }
+        _ => None,
     }
 }
 
-fn theme(look: Look) -> mermaid_rs_renderer::Theme {
-    let dark = look.dark;
-    let mut t = if dark { mermaid_rs_renderer::Theme::dark() } else { mermaid_rs_renderer::Theme::modern() };
-    t.font_family = "Segoe UI, sans-serif".into();
-    t.background = format!("#{:02x}{:02x}{:02x}", look.bg[0], look.bg[1], look.bg[2]);
-    t
+/// JSON or the JSON5-ish text Mermaid accepts in directives (single quotes, bare keys).
+fn loose_json(s: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        return Some(v);
+    }
+    let fixed = s.replace('\'', "\"");
+    let re = regex::Regex::new(r#"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:"#).ok()?;
+    serde_json::from_str(&re.replace_all(&fixed, "$1\"$2\":")).ok()
 }
 
-fn to_svg(code: &str, look: Look) -> Result<String, String> {
-    let opts = mermaid_rs_renderer::RenderOptions { theme: theme(look), layout: Default::default() };
+/// The `%%{init: {...}}%%` object in the text, if any.
+fn init_directive(code: &str) -> Option<Value> {
+    for line in code.lines().take(20) {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("%%{") {
+            let body = rest.trim_end_matches("}%%").trim();
+            let body = body.strip_prefix("init").or_else(|| body.strip_prefix("initialize"))?.trim_start().strip_prefix(':')?.trim();
+            return loose_json(body);
+        }
+    }
+    None
+}
+
+fn apply_vars(t: &mut mermaid_rs_renderer::Theme, vars: &Value) {
+    let s = |k: &str| vars.get(k).and_then(Value::as_str).map(str::to_string);
+    let pairs: [(&str, &mut String); 16] = [
+        ("primaryColor", &mut t.primary_color),
+        ("primaryTextColor", &mut t.primary_text_color),
+        ("primaryBorderColor", &mut t.primary_border_color),
+        ("lineColor", &mut t.line_color),
+        ("secondaryColor", &mut t.secondary_color),
+        ("tertiaryColor", &mut t.tertiary_color),
+        ("textColor", &mut t.text_color),
+        ("edgeLabelBackground", &mut t.edge_label_background),
+        ("clusterBkg", &mut t.cluster_background),
+        ("clusterBorder", &mut t.cluster_border),
+        ("background", &mut t.background),
+        ("actorBkg", &mut t.sequence_actor_fill),
+        ("actorBorder", &mut t.sequence_actor_border),
+        ("actorLineColor", &mut t.sequence_actor_line),
+        ("noteBkgColor", &mut t.sequence_note_fill),
+        ("noteBorderColor", &mut t.sequence_note_border),
+    ];
+    for (k, slot) in pairs {
+        if let Some(v) = s(k) {
+            *slot = v;
+        }
+    }
+    if let Some(f) = s("fontFamily") {
+        t.font_family = f;
+    }
+    if let Some(n) = vars.get("fontSize").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim_end_matches("px").parse().ok()))) {
+        t.font_size = n as f32;
+    }
+}
+
+/// Theme and layout from (lowest first) the app look, the Config tab and the text's init directive.
+fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
+    let config = loose_json(&look.config).unwrap_or(Value::Null);
+    let init = init_directive(code).unwrap_or(Value::Null);
+    // %%{init}%% wins, then the toolbar theme, then the Config tab; "auto" follows the app.
+    let name = init["theme"].as_str().map(str::to_string).or_else(|| (look.theme != "auto").then(|| look.theme.clone())).or_else(|| config["theme"].as_str().map(str::to_string)).unwrap_or_else(|| "auto".into());
+    let (mut theme, own_bg) = match mermaid_rs_renderer::Theme::from_name(&name) {
+        Some(t) if name != "auto" => (t, true),
+        _ => (if look.dark { mermaid_rs_renderer::Theme::dark() } else { mermaid_rs_renderer::Theme::modern() }, false),
+    };
+    theme.font_family = "Segoe UI, sans-serif".into();
+    if !own_bg {
+        theme.background = format!("#{:02x}{:02x}{:02x}", look.bg[0], look.bg[1], look.bg[2]);
+    }
+    for src in [&config, &init] {
+        if let Some(v) = src.get("themeVariables") {
+            apply_vars(&mut theme, v);
+        }
+    }
+    let mut layout = mermaid_rs_renderer::LayoutConfig::default();
+    for src in [&config, &init] {
+        for scope in [src, &src["flowchart"]] {
+            if let Some(n) = scope["nodeSpacing"].as_f64() {
+                layout.node_spacing = n as f32;
+            }
+            if let Some(n) = scope["rankSpacing"].as_f64() {
+                layout.rank_spacing = n as f32;
+            }
+        }
+    }
+    mermaid_rs_renderer::RenderOptions { theme, layout }
+}
+
+/// SVG plus the background it should sit on.
+fn to_svg(code: &str, look: &Look) -> Result<(String, [u8; 4]), String> {
+    let opts = options(code, look);
+    let bg = if look.transparent { [0, 0, 0, 0] } else { hex(&opts.theme.background).unwrap_or([look.bg[0], look.bg[1], look.bg[2], 255]) };
     // The parser can panic on odd input; keep that inside this job.
     let code = code.to_string();
-    std::panic::catch_unwind(move || mermaid_rs_renderer::render_with_options(&code, opts))
-        .map_err(|_| "The diagram could not be drawn (renderer error)".to_string())?
-        .map_err(|e| format!("{e:#}"))
+    let svg = std::panic::catch_unwind(move || mermaid_rs_renderer::render_with_options(&code, opts))
+        .map_err(|_| t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string())?
+        .map_err(|e| format!("{e:#}"))?;
+    Ok((svg, bg))
+}
+
+/// A diagram as pixels on the page color `bg` (Markdown previews in Code).
+pub fn render_image(code: &str, dark: bool, bg: [u8; 3], scale: f32) -> Result<(egui::ColorImage, egui::Vec2), String> {
+    let look = Look { dark, bg, theme: "auto".into(), config: String::new(), transparent: false };
+    let (svg, bgc) = to_svg(code, &look)?;
+    raster(&svg, scale, Some(bgc))
+}
+
+/// An SVG file as pixels (image preview in Code).
+pub fn svg_image(svg: &str, scale: f32) -> Result<(egui::ColorImage, egui::Vec2), String> {
+    raster(svg, scale, None)
 }
 
 /// SVG to pixels at `scale` (1.0 = natural size), with the diagram's background.
@@ -106,6 +289,38 @@ fn pixmap(svg: &str, scale: f32, bg: Option<[u8; 4]>) -> Result<(resvg::tiny_ski
     Ok((pm, egui::vec2(size.width(), size.height())))
 }
 
+/// The diagram type of the text: (name, docs page).
+fn kind_of(code: &str) -> Option<(&'static str, &'static str)> {
+    let first = code.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%") && !l.starts_with("---") && !l.starts_with("title:"))?.to_lowercase();
+    KINDS.iter().find(|(k, _, _)| first.starts_with(k)).map(|(_, n, d)| (*n, *d))
+}
+
+/// The 1-based line an error message points at, if it names one.
+fn error_line(e: &str) -> Option<usize> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bline (\d+)|\bat (\d+):\d+|opened at line (\d+)").unwrap());
+    let c = re.captures(e)?;
+    c.iter().skip(1).flatten().next()?.as_str().parse().ok()
+}
+
+fn ago(at: i64) -> String {
+    let now = chrono::Local::now().timestamp();
+    let d = (now - at).max(0);
+    match d {
+        0..=59 => t("vừa xong").to_string(),
+        60..=3599 => crate::i18n::tf(format!("{} phút trước", d / 60)),
+        3600..=86_399 => crate::i18n::tf(format!("{} giờ trước", d / 3600)),
+        _ => chrono::DateTime::from_timestamp(at, 0).map(|x| x.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Code,
+    Config,
+    History,
+}
+
 pub struct Mermaid {
     code: String,
     path: Option<PathBuf>,
@@ -116,10 +331,12 @@ pub struct Mermaid {
     seq: u64,
     rx: Option<Receiver<Job>>,
     svg: String,
+    svg_bg: [u8; 4],
     natural: egui::Vec2,
     tex: Option<egui::TextureHandle>,
     tex_scale: f32,
     error: Option<String>,
+    error_open: bool,
     zoom: f32,
     fit: bool,
     look: Option<Look>,
@@ -127,6 +344,19 @@ pub struct Mermaid {
     status_at: Option<Instant>,
     dialog: Option<Receiver<(&'static str, Option<PathBuf>)>>,
     pan: egui::Vec2,
+    theme: String,
+    config: String,
+    /// Auto render off: only "Vẽ" / Ctrl+Enter redraws.
+    manual: bool,
+    side: Side,
+    history: Vec<Snap>,
+    last_snap: Option<Instant>,
+    present: bool,
+    png_scale: f32,
+    transparent: bool,
+    render_ms: u128,
+    /// "Vẽ" was pressed.
+    force: bool,
 }
 
 impl Mermaid {
@@ -134,6 +364,14 @@ impl Mermaid {
         let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
         let code = if s.code.trim().is_empty() { TEMPLATES[0].1.to_string() } else { s.code };
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|(_, c)| c.to_string())).unwrap_or(code);
+        let history: Vec<Snap> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // Test switches: DEVSUITE_NATIVE_MERMAID_THEME / _SIDE.
+        let theme = std::env::var("DEVSUITE_NATIVE_MERMAID_THEME").ok().or(s.theme).unwrap_or_else(|| "auto".into());
+        let side = match std::env::var("DEVSUITE_NATIVE_MERMAID_SIDE").as_deref() {
+            Ok("config") => Side::Config,
+            Ok("history") => Side::History,
+            _ => Side::Code,
+        };
         Self {
             code,
             path: s.path,
@@ -143,10 +381,12 @@ impl Mermaid {
             seq: 0,
             rx: None,
             svg: String::new(),
+            svg_bg: [255, 255, 255, 255],
             natural: egui::Vec2::ZERO,
             tex: None,
             tex_scale: 1.0,
             error: None,
+            error_open: false,
             zoom: 1.0,
             fit: true,
             look: None,
@@ -154,14 +394,60 @@ impl Mermaid {
             status_at: None,
             dialog: None,
             pan: egui::Vec2::ZERO,
+            theme,
+            config: s.config.unwrap_or_else(|| DEFAULT_CONFIG.to_string()),
+            manual: s.manual,
+            side,
+            history,
+            last_snap: None,
+            present: false,
+            png_scale: 2.0,
+            transparent: false,
+            render_ms: 0,
+            force: false,
         }
     }
 
     fn persist(&self) {
-        let s = Saved { code: self.code.clone(), path: self.path.clone(), split: Some(self.split) };
+        if shot_mode() {
+            return;
+        }
+        let s = Saved { code: self.code.clone(), path: self.path.clone(), split: Some(self.split), theme: Some(self.theme.clone()), config: Some(self.config.clone()), manual: self.manual };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = std::fs::write(saved_path(), t);
         }
+    }
+
+    fn save_history(&self) {
+        if shot_mode() {
+            return;
+        }
+        if let Ok(t) = serde_json::to_string(&self.history) {
+            let _ = std::fs::write(history_path(), t);
+        }
+    }
+
+    /// Keeps the current text as a version (unless it is the latest one already).
+    fn snapshot(&mut self, pinned: bool) {
+        if self.code.trim().is_empty() || self.history.last().is_some_and(|s| s.code == self.code) {
+            if pinned {
+                if let Some(s) = self.history.last_mut() {
+                    s.pinned = true;
+                    self.save_history();
+                }
+            }
+            return;
+        }
+        self.history.push(Snap { at: chrono::Local::now().timestamp(), code: self.code.clone(), pinned });
+        // Keep pinned versions and the latest 100 others.
+        let unpinned = self.history.iter().filter(|s| !s.pinned).count();
+        if unpinned > 100 {
+            if let Some(i) = self.history.iter().position(|s| !s.pinned) {
+                self.history.remove(i);
+            }
+        }
+        self.last_snap = Some(Instant::now());
+        self.save_history();
     }
 
     pub fn on_exit(&self) {
@@ -169,44 +455,46 @@ impl Mermaid {
     }
 
     /// Starts drawing the current text (and pixels at `scale`) on a worker thread.
-    fn render(&mut self, ctx: &egui::Context, look: Look, scale: f32) {
+    fn render(&mut self, ctx: &egui::Context, look: &Look, scale: f32) {
         self.seq += 1;
         let seq = self.seq;
         let code = self.code.clone();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
+        let look = look.clone();
         std::thread::spawn(move || {
-            let result = to_svg(&code, look).and_then(|svg| {
-                let bg = look.rgba();
-                raster(&svg, scale, bg).map(|(img, n)| (svg, img, n))
-            });
-            let _ = tx.send(Job { seq, result });
+            let t0 = Instant::now();
+            let result = to_svg(&code, &look).and_then(|(svg, bg)| raster(&svg, scale, Some(bg)).map(|(img, n)| (svg, img, n, bg)));
+            let _ = tx.send(Job { seq, result, ms: t0.elapsed().as_millis() });
             ctx.request_repaint();
         });
     }
 
     /// Re-rasterizes the current SVG at a new scale (zoom change), keeping the text as is.
-    fn reraster(&mut self, ctx: &egui::Context, look: Look, scale: f32) {
+    fn reraster(&mut self, ctx: &egui::Context, scale: f32) {
         if self.svg.is_empty() {
             return;
         }
         self.seq += 1;
         let seq = self.seq;
         let svg = self.svg.clone();
+        let bg = self.svg_bg;
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
+        let ms = self.render_ms;
         std::thread::spawn(move || {
-            let bg = look.rgba();
-            let result = raster(&svg, scale, bg).map(|(img, n)| (svg, img, n));
-            let _ = tx.send(Job { seq, result });
+            let result = raster(&svg, scale, Some(bg)).map(|(img, n)| (svg, img, n, bg));
+            let _ = tx.send(Job { seq, result, ms });
             ctx.request_repaint();
         });
         self.tex_scale = scale;
     }
 
     fn set_code(&mut self, code: &str, as_new: bool) {
+        // The text being replaced goes into the history first.
+        self.snapshot(false);
         self.code = code.to_string();
         if as_new {
             self.path = None;
@@ -232,12 +520,25 @@ impl Mermaid {
             }
             let p = match kind {
                 "open" => d.set_title("Open Mermaid file").add_filter("Mermaid", &["mmd", "mermaid", "md", "txt"]).add_filter("All files", &["*"]).pick_file(),
-                "svg" => d.set_title("Export SVG").set_file_name(&name).add_filter("SVG", &["svg"]).save_file(),
-                "png" => d.set_title("Export PNG").set_file_name(&name).add_filter("PNG", &["png"]).save_file(),
-                _ => d.set_title("Save as").set_file_name(&name).add_filter("Mermaid", &["mmd"]).save_file(),
+                "svg" => d.set_title(t("Xuất SVG")).set_file_name(&name).add_filter("SVG", &["svg"]).save_file(),
+                "png" => d.set_title(t("Xuất PNG")).set_file_name(&name).add_filter("PNG", &["png"]).save_file(),
+                _ => d.set_title(t("Lưu thành")).set_file_name(&name).add_filter("Mermaid", &["mmd"]).save_file(),
             };
             let _ = tx.send((kind, p));
         });
+    }
+
+    /// Opens a .mmd file (from Code or OneDrive).
+    pub fn open_file(&mut self, p: PathBuf) {
+        match std::fs::read_to_string(&p) {
+            Ok(t) => {
+                self.set_code(&t, false);
+                self.path = Some(p);
+                self.dirty = false;
+                self.persist();
+            }
+            Err(e) => self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true)),
+        }
     }
 
     fn base_name(&self) -> String {
@@ -247,16 +548,26 @@ impl Mermaid {
     fn save_to(&mut self, p: PathBuf) {
         match std::fs::write(&p, &self.code) {
             Ok(()) => {
-                self.status = Some((format!("Saved {}", p.display()), false));
+                self.status = Some((crate::i18n::tf(format!("Đã lưu {}", p.display())), false));
                 self.path = Some(p);
                 self.dirty = false;
+                self.snapshot(false);
                 self.persist();
             }
-            Err(e) => self.status = Some((format!("Could not save: {e}"), true)),
+            Err(e) => self.status = Some((crate::i18n::tf(format!("Không lưu được: {e}")), true)),
         }
     }
 
-    fn dialog_done(&mut self, kind: &str, p: PathBuf, look: Look) {
+    /// The SVG with the export background (the preview SVG has none of its own).
+    fn export_bg(&self) -> Option<[u8; 4]> {
+        if self.transparent {
+            None
+        } else {
+            Some(self.svg_bg)
+        }
+    }
+
+    fn dialog_done(&mut self, kind: &str, p: PathBuf) {
         match kind {
             "open" => match std::fs::read_to_string(&p) {
                 Ok(t) => {
@@ -265,40 +576,68 @@ impl Mermaid {
                     self.dirty = false;
                     self.persist();
                 }
-                Err(e) => self.status = Some((format!("Could not open: {e}"), true)),
+                Err(e) => self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true)),
             },
             "svg" => {
                 self.status = Some(match std::fs::write(&p, &self.svg) {
-                    Ok(()) => (format!("Exported {}", p.display()), false),
-                    Err(e) => (format!("Could not export: {e}"), true),
+                    Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
+                    Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 })
             }
             "png" => {
-                let r = pixmap(&self.svg, 2.0, look.rgba()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
+                let r = pixmap(&self.svg, self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
                 self.status = Some(match r {
-                    Ok(()) => (format!("Exported {}", p.display()), false),
-                    Err(e) => (format!("Could not export: {e}"), true),
+                    Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
+                    Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 });
             }
             _ => self.save_to(p),
         }
     }
 
+    /// The mermaid.live editor state as a `#base64:` link.
+    fn live_link(&self) -> String {
+        use base64::Engine;
+        let theme = if self.theme == "auto" { "default".to_string() } else { self.theme.clone() };
+        let mut cfg = loose_json(&self.config).unwrap_or_else(|| serde_json::json!({}));
+        if cfg.get("theme").is_none() {
+            cfg["theme"] = Value::String(theme);
+        }
+        let state = serde_json::json!({ "code": self.code, "mermaid": serde_json::to_string_pretty(&cfg).unwrap_or_default(), "autoSync": true, "updateDiagram": true });
+        format!("https://mermaid.live/edit#base64:{}", base64::engine::general_purpose::STANDARD.encode(state.to_string()))
+    }
+
+    fn ink_link(&self, kind: &str) -> String {
+        use base64::Engine;
+        format!("https://mermaid.ink/{kind}/{}", base64::engine::general_purpose::URL_SAFE.encode(self.code.as_bytes()))
+    }
+
+    fn note(&mut self, m: impl Into<String>) {
+        self.status = Some((m.into(), false));
+        self.status_at = None;
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let dark = p.dark;
-        let look = Look { dark, bg: [p.bg.r(), p.bg.g(), p.bg.b()] };
+        let look = Look { dark, bg: [p.bg.r(), p.bg.g(), p.bg.b()], theme: self.theme.clone(), config: self.config.clone(), transparent: false };
         // Results from the worker.
         if let Some(j) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
             if j.seq == self.seq {
                 self.rx = None;
+                self.render_ms = j.ms;
                 match j.result {
-                    Ok((svg, img, natural)) => {
+                    Ok((svg, img, natural, bg)) => {
                         self.svg = svg;
+                        self.svg_bg = bg;
                         self.natural = natural;
                         self.tex = Some(ctx.load_texture("mermaid", img, egui::TextureOptions::LINEAR));
                         self.error = None;
+                        // A good diagram is worth a version, at most one a minute while typing.
+                        if self.last_snap.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                            self.snapshot(false);
+                        }
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -307,37 +646,79 @@ impl Mermaid {
         if let Some((kind, path)) = self.dialog.as_ref().and_then(|r| r.try_recv().ok()) {
             self.dialog = None;
             if let Some(path) = path {
-                self.dialog_done(kind, path, look);
+                self.dialog_done(kind, path);
             }
         }
-        if self.look != Some(look) {
-            self.look = Some(look);
+        if self.look.as_ref() != Some(&look) {
+            self.look = Some(look.clone());
             self.changed_at = Some(Instant::now() - Duration::from_secs(1));
         }
-        if let Some(t) = self.changed_at {
-            let wait = Duration::from_millis(250).saturating_sub(t.elapsed());
-            if wait.is_zero() {
-                self.changed_at = None;
-                self.tex_scale = (self.zoom * ppp).clamp(0.25, 4.0);
-                self.render(&ctx, look, self.tex_scale);
+        let mut render_now = std::mem::take(&mut self.force) || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+        if let Some(t0) = self.changed_at {
+            if self.manual && !render_now && self.tex.is_some() {
+                // Waits for "Vẽ".
             } else {
-                ctx.request_repaint_after(wait);
+                let wait = Duration::from_millis(250).saturating_sub(t0.elapsed());
+                if wait.is_zero() || render_now {
+                    render_now = true;
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
             }
         }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+        if render_now {
+            self.changed_at = None;
+            self.tex_scale = (self.zoom * ppp).clamp(0.25, 4.0);
+            self.render(&ctx, &look, self.tex_scale);
+        }
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             match self.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.ask("save", format!("{}.mmd", self.base_name())),
             }
         }
+        if self.present && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.present = false;
+        }
 
-        // Toolbar
-        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
+        self.toolbar(ui, p, &ctx);
+        let line = ui.cursor().min.y;
+        ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, p.border));
+
+        // Editor | preview
+        let avail = ui.available_rect_before_wrap();
+        let ed_w = if self.present { 0.0 } else { (avail.width() * self.split).round() };
+        let ed_rect = egui::Rect::from_min_size(avail.min, egui::vec2(ed_w, avail.height()));
+        let split_rect = egui::Rect::from_min_size(egui::pos2(avail.min.x + ed_w - 3.0, avail.min.y), egui::vec2(7.0, avail.height()));
+        let pv_rect = egui::Rect::from_min_max(egui::pos2(avail.min.x + ed_w + 1.0, avail.min.y), avail.max);
+        ui.allocate_rect(avail, egui::Sense::hover());
+
+        if !self.present {
+            self.side_ui(ui, p, ed_rect);
+            // Splitter: 1 px line, wider grab area.
+            let sr = ui.interact(split_rect, ui.make_persistent_id("mm-split"), egui::Sense::drag());
+            let active = sr.hovered() || sr.dragged();
+            ui.painter().vline(split_rect.center().x, split_rect.y_range(), egui::Stroke::new(if active { 2.0 } else { 1.0 }, if active { p.accent } else { p.border }));
+            if active {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if let Some(pos) = sr.interact_pointer_pos().filter(|_| sr.dragged()) {
+                self.split = ((pos.x - avail.min.x) / avail.width()).clamp(0.15, 0.8);
+            }
+            if sr.drag_stopped() {
+                self.persist();
+            }
+        }
+        self.preview_ui(ui, p, &ctx, pv_rect, ppp);
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new("◇").size(18.0).color(p.accent));
-                ui.label(RichText::new("Mermaid").strong().size(16.0).color(p.fg));
+                ui.label(RichText::new("Mermaid").family(crate::theme::semibold()).size(16.0).color(p.fg));
                 let title = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.mmd".into());
                 let chip = egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -351,70 +732,204 @@ impl Mermaid {
                 if let Some(pth) = &self.path {
                     chip.response.on_hover_text(pth.display().to_string());
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 let mut pick = None;
-                ui.menu_button(RichText::new("✨ Templates ▾"), |ui| {
-                    ui.set_min_width(160.0);
-                    for (k, c) in TEMPLATES {
-                        if ui.button(k).clicked() {
-                            pick = Some(c);
-                            ui.close();
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let tpl = kit::tb_btn(ui, p, "mermaid", t("Mẫu"), true);
+                egui::Popup::menu(&tpl).show(|ui| {
+                    ui.set_min_width(330.0);
+                    egui::Grid::new("mm-tpl").num_columns(2).spacing([6.0, 2.0]).show(ui, |ui| {
+                        for (i, (k, c)) in TEMPLATES.iter().enumerate() {
+                            if ui.add_sized([160.0, 24.0], egui::Button::new(*k).frame(false)).clicked() {
+                                pick = Some(*c);
+                                ui.close();
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
                         }
-                    }
+                    });
                 });
                 if let Some(c) = pick {
                     self.set_code(c, true);
                 }
-                ui.separator();
-                if ui.button("🗋 New").clicked() {
+                kit::tb_sep(ui, p);
+                if kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
                     self.set_code("flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n", true);
                 }
-                if ui.button("🗁 Open…").clicked() {
+                if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
                 }
-                if ui.button("💾 Save").on_hover_text("Ctrl+S").clicked() {
+                if kit::tb_btn(ui, p, "save", t("Lưu"), true).on_hover_text("Ctrl+S").clicked() {
                     match self.path.clone() {
                         Some(p) => self.save_to(p),
                         None => self.ask("save", format!("{}.mmd", self.base_name())),
                     }
                 }
-                if ui.button("Save as…").clicked() {
+                if kit::tb_btn(ui, p, "save", t("Lưu thành"), true).clicked() {
                     self.ask("save", format!("{}.mmd", self.base_name()));
+                }
+                kit::tb_sep(ui, p);
+                // Theme
+                let cur = THEMES.iter().find(|x| x.0 == self.theme).map_or("Theo app", |x| x.1);
+                let th = kit::tb_btn(ui, p, "sun", &format!("Theme: {}", t(cur)), true);
+                egui::Popup::menu(&th).show(|ui| {
+                    ui.set_min_width(170.0);
+                    for (k, l) in THEMES {
+                        if ui.selectable_label(self.theme == k, t(l)).clicked() {
+                            self.theme = k.to_string();
+                            self.persist();
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(t("%%{init}%% trong code được ưu tiên hơn.")).size(11.5).color(p.fg3));
+                });
+                // Auto render on/off; with it off, "Vẽ" (Ctrl+Enter) draws.
+                let auto = !self.manual;
+                let ar = ui.add(egui::Button::selectable(auto, RichText::new(format!("{} {}", if auto { "☑" } else { "☐" }, t("Tự vẽ"))).size(12.0)));
+                if ar.on_hover_text(t("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)")).clicked() {
+                    self.manual = !self.manual;
+                    self.persist();
+                }
+                if self.manual {
+                    let pending = self.changed_at.is_some();
+                    if kit::tb_btn(ui, p, "play", t("Vẽ"), true).on_hover_text("Ctrl+Enter").clicked() {
+                        self.force = true;
+                    }
+                    if pending {
+                        ui.label(RichText::new("●").size(10.0).color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(t("Có thay đổi chưa vẽ"));
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let has = !self.svg.is_empty();
-                    if ui.add_enabled(has, egui::Button::new(RichText::new("⬇ Export PNG").strong().color(Color32::WHITE)).fill(p.accent).corner_radius(6)).clicked() {
-                        self.ask("png", format!("{}.png", self.base_name()));
+                    if kit::tb_btn(ui, p, "external", if self.present { t("Thoát") } else { t("Toàn màn") }, true).on_hover_text(t("Chỉ xem sơ đồ (Esc để thoát)")).clicked() {
+                        self.present = !self.present;
+                        self.fit = true;
+                        self.pan = egui::Vec2::ZERO;
                     }
-                    if ui.add_enabled(has, egui::Button::new("Export SVG")).clicked() {
-                        self.ask("svg", format!("{}.svg", self.base_name()));
+                    if let Some((_, page)) = kind_of(&self.code) {
+                        if kit::tb_btn(ui, p, "info", t("Tài liệu"), true).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
+                        }
                     }
-                    if ui.add_enabled(has, egui::Button::new("🗐 Copy SVG")).clicked() {
-                        ctx.copy_text(self.svg.clone());
-                        self.status = Some(("SVG copied to the clipboard".into(), false));
-                    }
+                    kit::tb_sep(ui, p);
+                    let share = kit::tb_btn(ui, p, "link", t("Chia sẻ"), true);
+                    egui::Popup::menu(&share).show(|ui| {
+                        ui.set_min_width(250.0);
+                        if ui.button(t("Copy link mermaid.live")).clicked() {
+                            ctx.copy_text(self.live_link());
+                            self.note(t("Đã copy link mermaid.live"));
+                            ui.close();
+                        }
+                        if ui.button(t("Mở trên mermaid.live")).on_hover_text(t("Mở trình duyệt với nội dung sơ đồ này")).clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(self.live_link()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(t("Copy link ảnh PNG (mermaid.ink)")).clicked() {
+                            ctx.copy_text(self.ink_link("img"));
+                            self.note(t("Đã copy link ảnh"));
+                            ui.close();
+                        }
+                        if ui.button(t("Copy link ảnh SVG (mermaid.ink)")).clicked() {
+                            ctx.copy_text(self.ink_link("svg"));
+                            self.note(t("Đã copy link ảnh"));
+                            ui.close();
+                        }
+                        if ui.button(t("Copy Markdown")).on_hover_text("```mermaid … ```").clicked() {
+                            ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
+                            self.note(t("Đã copy Markdown"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
+                    });
+                    let ex = kit::tb_btn(ui, p, "export", t("Xuất"), has);
+                    egui::Popup::menu(&ex).show(|ui| {
+                        ui.set_min_width(230.0);
+                        ui.horizontal(|ui| {
+                            ui.label(t("Cỡ PNG"));
+                            for s in [1.0f32, 2.0, 3.0, 4.0] {
+                                if ui.selectable_label(self.png_scale == s, format!("{s}×")).clicked() {
+                                    self.png_scale = s;
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.transparent, t("Nền trong suốt"));
+                        ui.label(RichText::new(format!("{} × {} px", (self.natural.x * self.png_scale).round(), (self.natural.y * self.png_scale).round())).size(11.5).color(p.fg3));
+                        ui.separator();
+                        if ui.button(t("Xuất PNG…")).clicked() {
+                            self.ask("png", format!("{}.png", self.base_name()));
+                            ui.close();
+                        }
+                        if ui.button(t("Xuất SVG…")).clicked() {
+                            self.ask("svg", format!("{}.svg", self.base_name()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(t("Copy ảnh PNG")).clicked() {
+                            match raster(&self.svg, self.png_scale, self.export_bg()) {
+                                Ok((img, _)) => {
+                                    ctx.copy_image(img);
+                                    self.note(t("Đã copy ảnh vào clipboard"));
+                                }
+                                Err(e) => self.status = Some((e, true)),
+                            }
+                            ui.close();
+                        }
+                        if ui.button(t("Copy mã SVG")).clicked() {
+                            ctx.copy_text(self.svg.clone());
+                            self.note(t("Đã copy SVG vào clipboard"));
+                            ui.close();
+                        }
+                    });
                 });
             });
         });
-        let line = ui.cursor().min.y;
-        ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, p.border));
+    }
 
-        // Editor | preview
-        let avail = ui.available_rect_before_wrap();
-        let ed_w = (avail.width() * self.split).round();
-        let ed_rect = egui::Rect::from_min_size(avail.min, egui::vec2(ed_w, avail.height()));
-        let split_rect = egui::Rect::from_min_size(egui::pos2(avail.min.x + ed_w - 3.0, avail.min.y), egui::vec2(7.0, avail.height()));
-        let pv_rect = egui::Rect::from_min_max(egui::pos2(avail.min.x + ed_w + 1.0, avail.min.y), avail.max);
-        ui.allocate_rect(avail, egui::Sense::hover());
+    fn side_ui(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect) {
+        ui.painter().rect_filled(rect, 0.0, p.bg);
+        let mut side = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        let ui = &mut side;
+        let n_hist = self.history.len();
+        let hist_label = format!("{} ({n_hist})", t("Lịch sử"));
+        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.set_width(rect.width() - 16.0);
+            ui.push_id("mm-side", |ui| {
+                kit::tabs(ui, p, &mut self.side, &[(Side::Code, "Code"), (Side::Config, "Config"), (Side::History, &hist_label)]);
+            });
+        });
+        let body = ui.available_rect_before_wrap();
+        let status_h = 24.0;
+        let main = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, body.max.y - status_h));
+        let mut m = ui.new_child(egui::UiBuilder::new().max_rect(main));
+        match self.side {
+            Side::Code => self.code_ui(&mut m, p, main),
+            Side::Config => self.config_ui(&mut m, p),
+            Side::History => self.history_ui(&mut m, p),
+        }
+        // Status line: type, lines, render time.
+        let sr = egui::Rect::from_min_max(egui::pos2(body.min.x, body.max.y - status_h), body.max);
+        ui.painter().rect_filled(sr, 0.0, p.bg2);
+        ui.painter().hline(sr.x_range(), sr.top(), egui::Stroke::new(1.0, p.border));
+        let kind = kind_of(&self.code).map_or("?", |k| k.0);
+        let lines = self.code.lines().count();
+        let left = format!("{kind} · {lines} {} · {} {}", t("dòng"), self.code.chars().count(), t("ký tự"));
+        ui.painter().text(sr.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, left, egui::FontId::proportional(11.5), p.fg3);
+        let right = if self.error.is_some() { t("Lỗi cú pháp").to_string() } else if self.svg.is_empty() { String::new() } else { format!("{} {} ms", t("Vẽ trong"), self.render_ms) };
+        ui.painter().text(sr.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.5), if self.error.is_some() { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.fg3 });
+    }
 
-        // Editor: line numbers + highlighted text, no wrapping.
-        ui.painter().rect_filled(ed_rect, 0.0, p.bg);
-        let mut ed = ui.new_child(egui::UiBuilder::new().max_rect(ed_rect));
+    fn code_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ed_rect: egui::Rect) {
         let font = egui::FontId::monospace(13.0);
-        let row_h = ed.fonts_mut(|f| f.row_height(&font));
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let lines = self.code.lines().count().max(1) + usize::from(self.code.ends_with('\n'));
         let gutter_w = 14.0 + 8.0 * lines.to_string().len().max(2) as f32;
-        egui::ScrollArea::both().id_salt("mm-code").auto_shrink(false).show(&mut ed, |ui| {
+        let err_line = self.error.as_deref().and_then(error_line);
+        let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
+        egui::ScrollArea::both().id_salt("mm-code").auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (g, _) = ui.allocate_exact_size(egui::vec2(gutter_w, (lines as f32 * row_h + 20.0).max(ed_rect.height())), egui::Sense::hover());
@@ -424,22 +939,72 @@ impl Mermaid {
                     job.wrap.max_width = f32::INFINITY;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let out = (
-                    egui::TextEdit::multiline(&mut self.code)
-                        .font(egui::TextStyle::Monospace)
-                        .code_editor()
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 })
-                        .desired_width((ed_rect.width() - gutter_w - 14.0).max(100.0))
-                        .min_size(egui::vec2(0.0, ed_rect.height()))
-                        .lock_focus(true)
-                        .layouter(&mut layouter)
-                )
+                let id = ui.make_persistent_id("mm-editor");
+                let mut out = egui::TextEdit::multiline(&mut self.code)
+                    .id(id)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 })
+                    .desired_width((ed_rect.width() - gutter_w - 14.0).max(100.0))
+                    .min_size(egui::vec2(0.0, ed_rect.height()))
+                    .lock_focus(true)
+                    .layouter(&mut layouter)
                     .show(ui);
+                // Ctrl+/ comments or uncomments the selected lines with %%.
+                if out.response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash)) {
+                    if let Some(range) = out.cursor_range {
+                        let [a, b] = range.sorted_cursors();
+                        let (a, b): (usize, usize) = (a.index.into(), b.index.into());
+                        let mut starts = vec![];
+                        let mut pos = 0usize;
+                        for (i, l) in self.code.split_inclusive('\n').enumerate() {
+                            let n = l.chars().count();
+                            if pos + n > a || (i == 0 && n == 0) {
+                                if pos > b && !(pos == b && a == b) {
+                                    break;
+                                }
+                                starts.push(pos);
+                            }
+                            pos += n;
+                        }
+                        let chars: Vec<char> = self.code.chars().collect();
+                        let all_commented = starts.iter().all(|&s| chars[s..].iter().take_while(|c| **c == ' ').count() + s < chars.len() && chars[s + chars[s..].iter().take_while(|c| **c == ' ').count()..].starts_with(&['%', '%']));
+                        let mut out_s = String::new();
+                        let mut i = 0;
+                        while i < chars.len() {
+                            if starts.contains(&i) {
+                                let ws = chars[i..].iter().take_while(|c| **c == ' ').count();
+                                out_s.extend(&chars[i..i + ws]);
+                                i += ws;
+                                if all_commented {
+                                    i += 2;
+                                    if chars.get(i) == Some(&' ') {
+                                        i += 1;
+                                    }
+                                } else {
+                                    out_s.push_str("%% ");
+                                }
+                                continue;
+                            }
+                            out_s.push(chars[i]);
+                            i += 1;
+                        }
+                        self.code = out_s;
+                        self.dirty = true;
+                        self.changed_at = Some(Instant::now());
+                        out.response.mark_changed();
+                    }
+                }
                 let cur_row = out.cursor_range.map(|c| out.galley.layout_from_cursor(c.primary).row);
                 for (i, row) in out.galley.rows.iter().enumerate() {
                     let y = out.galley_pos.y + row.rect().center().y;
-                    let c = if Some(i) == cur_row { p.fg } else { p.fg3 };
+                    let is_err = err_line == Some(i + 1);
+                    if is_err {
+                        let band = egui::Rect::from_min_max(egui::pos2(g.min.x, out.galley_pos.y + row.rect().top()), egui::pos2(ed_rect.max.x, out.galley_pos.y + row.rect().bottom()));
+                        ui.painter().rect_filled(band, 0.0, red.gamma_multiply(0.12));
+                    }
+                    let c = if is_err { red } else if Some(i) == cur_row { p.fg } else { p.fg3 };
                     ui.painter().text(egui::pos2(g.max.x - 10.0, y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), egui::FontId::monospace(11.5), c);
                 }
                 if out.response.changed() {
@@ -449,21 +1014,130 @@ impl Mermaid {
                 }
             });
         });
+    }
 
-        // Splitter: 1 px line, wider grab area.
-        let sr = ui.interact(split_rect, ui.make_persistent_id("mm-split"), egui::Sense::drag());
-        let active = sr.hovered() || sr.dragged();
-        ui.painter().vline(split_rect.center().x, split_rect.y_range(), egui::Stroke::new(if active { 2.0 } else { 1.0 }, if active { p.accent } else { p.border }));
-        if active {
-            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        if let Some(pos) = sr.interact_pointer_pos().filter(|_| sr.dragged()) {
-            self.split = ((pos.x - avail.min.x) / avail.width()).clamp(0.15, 0.8);
-        }
-        if sr.drag_stopped() {
-            self.persist();
-        }
+    fn config_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.label(RichText::new(t("Cấu hình Mermaid (JSON), giống tab Config của mermaid.live.")).size(12.0).color(p.fg2));
+            ui.label(RichText::new(t("Hỗ trợ: theme, themeVariables (primaryColor, lineColor, textColor, background, fontSize…), nodeSpacing, rankSpacing.")).size(11.5).color(p.fg3));
+            ui.add_space(6.0);
+            let valid = self.config.trim().is_empty() || loose_json(&self.config).is_some();
+            if !valid {
+                ui.label(RichText::new(t("⚠ JSON không hợp lệ: đang bỏ qua cấu hình")).size(12.0).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+            }
+            ui.horizontal(|ui| {
+                for (label, cfg) in [
+                    ("Trống", DEFAULT_CONFIG),
+                    ("Default", "{\n  \"theme\": \"default\"\n}\n"),
+                    ("Dark", "{\n  \"theme\": \"dark\"\n}\n"),
+                    ("Màu riêng", "{\n  \"theme\": \"base\",\n  \"themeVariables\": {\n    \"primaryColor\": \"#e8f0fe\",\n    \"primaryBorderColor\": \"#1a73e8\",\n    \"primaryTextColor\": \"#0b2a5b\",\n    \"lineColor\": \"#1a73e8\",\n    \"fontSize\": \"15px\"\n  }\n}\n"),
+                    ("Giãn rộng", "{\n  \"theme\": \"default\",\n  \"flowchart\": {\n    \"nodeSpacing\": 80,\n    \"rankSpacing\": 90\n  }\n}\n"),
+                ] {
+                    if ui.add(egui::Button::new(RichText::new(t(label)).size(12.0)).corner_radius(10)).clicked() {
+                        self.config = cfg.to_string();
+                        self.persist();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                let mut job = json_job(buf.as_str(), p);
+                job.wrap.max_width = wrap;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if valid { p.border } else { Color32::from_rgb(0xcf, 0x22, 0x2e) })).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("mm-config").show(ui, |ui| {
+                    if ui.add(egui::TextEdit::multiline(&mut self.config).font(egui::TextStyle::Monospace).code_editor().frame(egui::Frame::NONE).desired_rows(16).desired_width(f32::INFINITY).layouter(&mut lay)).changed() {
+                        self.persist();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(t("Thứ tự ưu tiên: %%{init: {...}}%% trong code → Theme trên thanh công cụ → \"theme\" ở đây. Để Theme = \"Theo app\" thì \"theme\" ở đây mới có tác dụng.")).size(11.5).color(p.fg3));
+        });
+    }
 
+    fn history_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut restore = None;
+        let mut remove = None;
+        let mut pin = None;
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary(t("Lưu phiên bản"), p)).on_hover_text(t("Ghim nội dung hiện tại vào lịch sử")).clicked() {
+                    self.snapshot(true);
+                    self.note(t("Đã lưu phiên bản"));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.history.is_empty() && ui.small_button(t("Xoá hết (trừ đã ghim)")).clicked() {
+                        self.history.retain(|s| s.pinned);
+                        self.save_history();
+                    }
+                });
+            });
+            ui.label(RichText::new(t("Tự lưu khi sơ đồ vẽ được (tối đa 1 lần/phút), khi mở file, đổi mẫu hoặc lưu.")).size(11.5).color(p.fg3));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("mm-hist").auto_shrink(false).show(ui, |ui| {
+                if self.history.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new(t("Chưa có phiên bản nào.")).color(p.fg3)));
+                }
+                for (i, s) in self.history.iter().enumerate().rev() {
+                    let current = s.code == self.code;
+                    let w = ui.available_width();
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 50.0), egui::Sense::click());
+                    if current {
+                        ui.painter().rect_filled(r, 6.0, kit::accent_bg(p));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 6.0, p.bg3);
+                    }
+                    let kind = kind_of(&s.code).map_or("?", |k| k.0);
+                    let first = s.code.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("%%")).nth(1).unwrap_or("");
+                    let first: String = if first.chars().count() > 46 { first.chars().take(45).chain(['…']).collect() } else { first.to_string() };
+                    ui.painter().text(r.left_top() + egui::vec2(10.0, 14.0), egui::Align2::LEFT_CENTER, format!("{}{kind}", if s.pinned { "📌 " } else { "" }), egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+                    ui.painter().text(r.right_top() + egui::vec2(-10.0, 14.0), egui::Align2::RIGHT_CENTER, format!("{} · {} {}", ago(s.at), s.code.lines().count(), t("dòng")), egui::FontId::proportional(11.5), p.fg3);
+                    ui.painter().text(r.left_top() + egui::vec2(10.0, 34.0), egui::Align2::LEFT_CENTER, first, egui::FontId::monospace(11.5), p.fg2);
+                    let resp = resp.on_hover_text(s.code.lines().take(12).collect::<Vec<_>>().join("\n"));
+                    if resp.clicked() && !current {
+                        restore = Some(s.code.clone());
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(t("Khôi phục")).clicked() {
+                            restore = Some(s.code.clone());
+                            ui.close();
+                        }
+                        if ui.button(if s.pinned { t("Bỏ ghim") } else { t("Ghim") }).clicked() {
+                            pin = Some(i);
+                            ui.close();
+                        }
+                        if ui.button(t("Copy nội dung")).clicked() {
+                            ui.ctx().copy_text(s.code.clone());
+                            ui.close();
+                        }
+                        if ui.button(t("Xoá")).clicked() {
+                            remove = Some(i);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(c) = restore {
+            self.set_code(&c, false);
+            self.dirty = true;
+            self.note(t("Đã khôi phục phiên bản (bản trước đó vẫn nằm trong lịch sử)"));
+        }
+        if let Some(i) = pin {
+            self.history[i].pinned = !self.history[i].pinned;
+            self.save_history();
+        }
+        if let Some(i) = remove {
+            self.history.remove(i);
+            self.save_history();
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, pv_rect: egui::Rect, ppp: f32) {
+        let dark = p.dark;
         // Preview: dotted canvas, diagram on a card.
         let canvas = if dark { p.bg2 } else { p.panel };
         let painter = ui.painter_at(pv_rect);
@@ -483,7 +1157,7 @@ impl Mermaid {
         }
         let resp = ui.interact(pv_rect, ui.make_persistent_id("mm-preview"), egui::Sense::click_and_drag());
         if self.fit && self.natural.x > 0.0 {
-            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(0.1, 1.0);
+            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(0.1, if self.present { 3.0 } else { 1.0 });
         }
         if resp.hovered() {
             let (scroll, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
@@ -504,10 +1178,29 @@ impl Mermaid {
             self.fit = true;
             self.pan = egui::Vec2::ZERO;
         }
+        resp.context_menu(|ui| {
+            if ui.button(t("Copy ảnh PNG")).clicked() {
+                if let Ok((img, _)) = raster(&self.svg, self.png_scale, self.export_bg()) {
+                    ui.ctx().copy_image(img);
+                    self.note(t("Đã copy ảnh vào clipboard"));
+                }
+                ui.close();
+            }
+            if ui.button(t("Copy mã SVG")).clicked() {
+                ui.ctx().copy_text(self.svg.clone());
+                self.note(t("Đã copy SVG vào clipboard"));
+                ui.close();
+            }
+            if ui.button(t("Vừa khung")).clicked() {
+                self.fit = true;
+                self.pan = egui::Vec2::ZERO;
+                ui.close();
+            }
+        });
         // Keep the pixels sharp at the current zoom.
         let want = (self.zoom * ppp).clamp(0.25, 4.0);
         if self.rx.is_none() && self.changed_at.is_none() && !(0.9..=1.12).contains(&(want / self.tex_scale)) {
-            self.reraster(&ctx, look, want);
+            self.reraster(ctx, want);
         }
         if let Some(tex) = &self.tex {
             let size = self.natural * self.zoom;
@@ -515,11 +1208,11 @@ impl Mermaid {
             let card = rect.expand(14.0);
             let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 28 }) };
             painter.add(shadow.as_shape(card, 10));
-            let bg = p.bg;
-            painter.rect(card, 10, bg, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            let [r, g, b, _] = self.svg_bg;
+            painter.rect(card, 10, Color32::from_rgb(r, g, b), egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
             painter.image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         } else if self.error.is_none() {
-            painter.text(pv_rect.center(), egui::Align2::CENTER_CENTER, "Drawing…", egui::FontId::proportional(14.0), p.fg2);
+            painter.text(pv_rect.center(), egui::Align2::CENTER_CENTER, t("Đang vẽ…"), egui::FontId::proportional(14.0), p.fg2);
         }
 
         // Floating zoom bar, bottom right.
@@ -535,21 +1228,21 @@ impl Mermaid {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let flat = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).frame(false).min_size(egui::vec2(28.0, 26.0));
-                    if ui.add(flat("−")).on_hover_text("Zoom out (Ctrl+wheel)").clicked() {
+                    if ui.add(flat("−")).on_hover_text(t("Thu nhỏ (Ctrl+lăn chuột)")).clicked() {
                         self.zoom = (self.zoom / 1.2).max(0.1);
                         self.fit = false;
                     }
                     ui.add_sized([46.0, 26.0], egui::Label::new(RichText::new(format!("{}%", (self.zoom * 100.0).round())).size(12.5).color(p.fg2)));
-                    if ui.add(flat("+")).on_hover_text("Zoom in (Ctrl+wheel)").clicked() {
+                    if ui.add(flat("+")).on_hover_text(t("Phóng to (Ctrl+lăn chuột)")).clicked() {
                         self.zoom = (self.zoom * 1.2).min(4.0);
                         self.fit = false;
                     }
                     ui.separator();
-                    if ui.add(egui::Button::selectable(self.fit, RichText::new("Fit").size(12.5))).on_hover_text("Fit to the window (double-click the canvas)").clicked() {
+                    if ui.add(egui::Button::selectable(self.fit, RichText::new(t("Vừa")).size(12.5))).on_hover_text(t("Vừa khung (nhấp đúp vào vùng vẽ)")).clicked() {
                         self.fit = true;
                         self.pan = egui::Vec2::ZERO;
                     }
-                    if ui.add(egui::Button::new(RichText::new("1:1").size(12.5)).frame(false)).on_hover_text("Actual size").clicked() {
+                    if ui.add(egui::Button::new(RichText::new("1:1").size(12.5)).frame(false)).on_hover_text(t("Kích thước thật")).clicked() {
                         self.zoom = 1.0;
                         self.fit = false;
                         self.pan = egui::Vec2::ZERO;
@@ -557,22 +1250,35 @@ impl Mermaid {
                 });
             });
 
-        // Error banner (the last good diagram stays visible).
-        if let Some(e) = &self.error {
-            let r = egui::Rect::from_min_max(egui::pos2(pv_rect.min.x + 14.0, pv_rect.min.y + 14.0), egui::pos2(pv_rect.max.x - 14.0, pv_rect.min.y + 60.0));
+        // Error banner (the last good diagram stays visible); click for the full text.
+        if let Some(e) = self.error.clone() {
+            let full = self.error_open;
+            let h = if full { 150.0 } else { 46.0 };
+            let r = egui::Rect::from_min_max(egui::pos2(pv_rect.min.x + 14.0, pv_rect.min.y + 14.0), egui::pos2(pv_rect.max.x - 14.0, pv_rect.min.y + 14.0 + h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             let (fill, stroke, text) = if dark {
                 (Color32::from_rgb(0x3d, 0x1d, 0x20), Color32::from_rgb(0x8e, 0x2f, 0x35), Color32::from_rgb(0xff, 0xa1, 0x98))
             } else {
                 (Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0xf5, 0xb5, 0xb0), Color32::from_rgb(0x82, 0x07, 0x1e))
             };
-            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
+            let fr = egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
                 ui.set_width(r.width() - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("⚠").color(text));
-                    ui.label(RichText::new(e.lines().next().unwrap_or(e)).monospace().size(12.0).color(text));
+                    if let Some(l) = error_line(&e) {
+                        ui.label(RichText::new(crate::i18n::tf(format!("Dòng {l}"))).family(crate::theme::semibold()).color(text));
+                    }
+                    ui.add(egui::Label::new(RichText::new(e.lines().next().unwrap_or(&e)).monospace().size(12.0).color(text)).truncate());
                 });
+                if full {
+                    egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&e).monospace().size(11.5).color(text)).wrap());
+                    });
+                }
             });
+            if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() {
+                self.error_open = !self.error_open;
+            }
         }
 
         // Status toast, bottom left, gone after 4 s.
@@ -595,6 +1301,52 @@ impl Mermaid {
     }
 }
 
+/// JSON with colored keys, strings and numbers (Config tab).
+fn json_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
+    let font = egui::FontId::monospace(12.5);
+    let (key, string, number) = if p.dark {
+        (Color32::from_rgb(0x9c, 0xdc, 0xfe), Color32::from_rgb(0xce, 0x91, 0x78), Color32::from_rgb(0xb5, 0xce, 0xa8))
+    } else {
+        (Color32::from_rgb(0x04, 0x51, 0xa5), Color32::from_rgb(0xa3, 0x15, 0x15), Color32::from_rgb(0x09, 0x86, 0x58))
+    };
+    let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
+    let mut job = egui::text::LayoutJob::default();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let st = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            let mut k = i;
+            while k < b.len() && b[k] == b' ' {
+                k += 1;
+            }
+            job.append(&s[st..i], 0.0, fmt(if k < b.len() && b[k] == b':' { key } else { string }));
+        } else if b[i].is_ascii_digit() {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                i += 1;
+            }
+            job.append(&s[st..i], 0.0, fmt(number));
+        } else {
+            let st = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' && !b[i].is_ascii_digit() {
+                i += 1;
+            }
+            while i < b.len() && !s.is_char_boundary(i) {
+                i += 1;
+            }
+            job.append(&s[st..i], 0.0, fmt(p.fg));
+        }
+    }
+    job
+}
+
 /// Mermaid syntax colors: keywords, arrows, |labels| and strings, %% comments, brackets.
 fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
     let font = egui::FontId::monospace(13.0);
@@ -603,8 +1355,9 @@ fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
     } else {
         (Color32::from_rgb(0xaf, 0x00, 0xdb), Color32::from_rgb(0x00, 0x70, 0xc1), Color32::from_rgb(0xa3, 0x15, 0x15), Color32::from_rgb(0x00, 0x80, 0x00), Color32::from_rgb(0x79, 0x5e, 0x26))
     };
-    const KEYWORDS: [&str; 30] = [
+    const KEYWORDS: [&str; 56] = [
         "flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram-v2", "stateDiagram", "erDiagram", "gantt", "pie", "mindmap", "gitGraph", "timeline", "journey", "subgraph", "end", "participant", "actor", "autonumber", "class", "section", "title", "dateFormat", "loop", "alt", "else", "opt", "note", "commit", "branch", "checkout",
+        "merge", "par", "critical", "break", "requirementDiagram", "requirement", "element", "C4Context", "C4Container", "C4Component", "Person", "System", "Rel", "quadrantChart", "xychart-beta", "sankey-beta", "block-beta", "packet-beta", "kanban", "architecture-beta", "radar-beta", "treemap-beta", "service", "group", "columns", "direction",
     ];
     let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
     let mut job = egui::text::LayoutJob::default();
@@ -657,3 +1410,41 @@ fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
     job
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look(theme: &str, config: &str) -> Look {
+        Look { dark: false, bg: [255, 255, 255], theme: theme.into(), config: config.into(), transparent: false }
+    }
+
+    #[test]
+    fn every_template_renders() {
+        let mut bad = vec![];
+        for (name, code) in TEMPLATES {
+            if let Err(e) = to_svg(code, &look("auto", "")) {
+                bad.push(format!("{name}: {e}"));
+            }
+            assert!(kind_of(code).is_some(), "no kind for {name}");
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn config_and_init_pick_the_theme() {
+        let o = options("flowchart LR\nA-->B", &look("forest", ""));
+        assert_eq!(o.theme.primary_color, mermaid_rs_renderer::Theme::forest().primary_color);
+        let o = options("%%{init: {'theme': 'dark', 'themeVariables': {'primaryColor': '#ff0000'}}}%%\nflowchart LR\nA-->B", &look("auto", ""));
+        assert_eq!(o.theme.primary_color, "#ff0000");
+        assert_eq!(o.theme.background, mermaid_rs_renderer::Theme::dark().background);
+        let o = options("flowchart LR\nA-->B", &look("default", "{\"flowchart\": {\"nodeSpacing\": 99}}"));
+        assert_eq!(o.layout.node_spacing, 99.0);
+    }
+
+    #[test]
+    fn error_lines() {
+        assert_eq!(error_line("unexpected token '-->' at 3:5; expected node"), Some(3));
+        assert_eq!(error_line("unclosed subgraph opened at line 7"), Some(7));
+        assert_eq!(error_line("no line here"), None);
+    }
+}

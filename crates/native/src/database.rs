@@ -2,6 +2,7 @@
 //! with saved connections, a database/object tree, table data (filter, sort, pages), structure
 //! and DDL, and SQL query tabs with result grids. Same connection profiles as the Strata app.
 
+use crate::kit;
 use crate::backend::{self, Pending};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 
 const KINDS: [&str; 6] = ["mysql", "postgres", "sqlite", "mongodb", "redis", "elasticsearch"];
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -25,6 +26,20 @@ fn enc(s: &str) -> String {
 
 fn red() -> Color32 {
     Color32::from_rgb(0xcf, 0x22, 0x2e)
+}
+
+/// The short engine name shown before a connection, like Strata's coloured badges.
+fn kind_abbr(kind: &str) -> &'static str {
+    match kind {
+        "mysql" | "mariadb" => "My",
+        "postgres" => "Pg",
+        "sqlite" => "Lite",
+        "mongodb" => "Mg",
+        "redis" => "Rd",
+        "elasticsearch" | "opensearch" => "Es",
+        "mssql" | "sqlserver" => "Ms",
+        _ => "Db",
+    }
 }
 
 fn kind_color(kind: &str) -> Color32 {
@@ -69,7 +84,7 @@ enum TabKind {
         view: TableView,
         page: u64,
         filter: String,
-        sort: Option<(String, bool)>,
+        sort: Vec<(String, bool)>,
         data: Option<Value>,
         data_req: Option<Pending>,
         structure: Option<Value>,
@@ -77,6 +92,8 @@ enum TabKind {
         ddl: Option<String>,
         ddl_req: Option<Pending>,
     },
+    /// Elasticvue-style cluster view of an Elasticsearch connection.
+    Elastic(Box<crate::elastic::EsView>),
     Query {
         db: Option<String>,
         sql: String,
@@ -88,9 +105,256 @@ enum TabKind {
 
 struct Tab {
     conn: String,
+    /// The connection's engine (mysql, postgres…), for quoting in the filter builder.
+    engine: String,
+    /// Navicat-style filter and sort builders of a table's Data view.
+    nav: NavUi,
     title: String,
     kind: TabKind,
     error: Option<String>,
+    /// Pending edits of a table's rows.
+    edit: Edit,
+    /// An export / save running, and the last message.
+    job: Option<(&'static str, Pending)>,
+    note: Option<(String, bool)>,
+}
+
+/// One condition of the filter builder (Navicat's Filter Wizard): `[x] AND column operator value`.
+#[derive(Clone, Default)]
+pub(crate) struct Cond {
+    on: bool,
+    /// Joined to the previous condition with OR instead of AND.
+    or: bool,
+    col: String,
+    op: usize,
+    a: String,
+    b: String,
+}
+
+/// Operators of the filter builder: (label, how many values it takes).
+const OPS: &[(&str, u8)] = &[
+    ("=", 1),
+    ("<>", 1),
+    ("<", 1),
+    ("<=", 1),
+    (">", 1),
+    (">=", 1),
+    ("contains", 1),
+    ("does not contain", 1),
+    ("begins with", 1),
+    ("ends with", 1),
+    ("is null", 0),
+    ("is not null", 0),
+    ("is empty", 0),
+    ("is not empty", 0),
+    ("is between", 2),
+    ("is not between", 2),
+    ("is in list", 1),
+    ("is not in list", 1),
+];
+
+#[derive(Default)]
+struct NavUi {
+    show_filter: bool,
+    show_sort: bool,
+    /// Edit the WHERE clause as SQL instead of the builder.
+    raw: bool,
+    conds: Vec<Cond>,
+    /// Sort rows being edited (applied with Apply).
+    sorts: Vec<(String, bool)>,
+}
+
+fn is_sql(engine: &str) -> bool {
+    matches!(engine, "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql" | "sqlserver" | "")
+}
+
+fn quote_ident(engine: &str, name: &str) -> String {
+    match engine {
+        "mysql" | "mariadb" => format!("`{}`", name.replace('`', "``")),
+        "mssql" | "sqlserver" => format!("[{}]", name.replace(']', "]]")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// A literal: numbers as they are, everything else quoted.
+fn quote_val(v: &str) -> String {
+    let t = v.trim();
+    if !t.is_empty() && t.parse::<f64>().is_ok() && !t.starts_with('0') || t == "0" {
+        t.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', "''"))
+    }
+}
+
+fn like(v: &str, pre: &str, post: &str) -> String {
+    format!("'{pre}{}{post}'", v.replace('\'', "''"))
+}
+
+/// The WHERE clause for the enabled conditions.
+fn build_where(engine: &str, conds: &[Cond]) -> String {
+    let mut out = String::new();
+    for c in conds.iter().filter(|c| c.on && !c.col.is_empty()) {
+        let col = quote_ident(engine, &c.col);
+        let list = || c.a.split(',').map(|x| quote_val(x.trim())).collect::<Vec<_>>().join(", ");
+        let e = match c.op {
+            0 => format!("{col} = {}", quote_val(&c.a)),
+            1 => format!("{col} <> {}", quote_val(&c.a)),
+            2 => format!("{col} < {}", quote_val(&c.a)),
+            3 => format!("{col} <= {}", quote_val(&c.a)),
+            4 => format!("{col} > {}", quote_val(&c.a)),
+            5 => format!("{col} >= {}", quote_val(&c.a)),
+            6 => format!("{col} LIKE {}", like(&c.a, "%", "%")),
+            7 => format!("{col} NOT LIKE {}", like(&c.a, "%", "%")),
+            8 => format!("{col} LIKE {}", like(&c.a, "", "%")),
+            9 => format!("{col} LIKE {}", like(&c.a, "%", "")),
+            10 => format!("{col} IS NULL"),
+            11 => format!("{col} IS NOT NULL"),
+            12 => format!("{col} = ''"),
+            13 => format!("{col} <> ''"),
+            14 => format!("{col} BETWEEN {} AND {}", quote_val(&c.a), quote_val(&c.b)),
+            15 => format!("{col} NOT BETWEEN {} AND {}", quote_val(&c.a), quote_val(&c.b)),
+            16 => format!("{col} IN ({})", list()),
+            _ => format!("{col} NOT IN ({})", list()),
+        };
+        if !out.is_empty() {
+            out.push_str(if c.or { " OR " } else { " AND " });
+        }
+        out.push_str(&e);
+    }
+    out
+}
+
+/// What the grid asks for: sort by a column (shift = add to the sort), or a quick filter.
+#[derive(Default)]
+pub(crate) struct GridOut {
+    sort: Option<(String, bool, bool)>,
+    filter: Option<Cond>,
+}
+
+/// Unsaved changes in a table's Data view.
+#[derive(Default)]
+pub(crate) struct Edit {
+    /// (row, column) -> new value, for rows loaded from the table.
+    cells: HashMap<(usize, usize), Value>,
+    deletes: std::collections::BTreeSet<usize>,
+    /// New rows; `None` = leave the column to its default.
+    inserts: Vec<Vec<Option<Value>>>,
+    /// The cell being typed in: (row, column, text, focus requested).
+    editing: Option<(usize, usize, String, bool)>,
+    preview: Option<Vec<String>>,
+}
+
+impl Edit {
+    fn count(&self) -> usize {
+        let rows: std::collections::BTreeSet<usize> = self.cells.keys().map(|k| k.0).filter(|r| !self.deletes.contains(r)).collect();
+        rows.len() + self.deletes.len() + self.inserts.len()
+    }
+    fn clear(&mut self) {
+        *self = Edit::default();
+    }
+}
+
+/// Primary key columns: from the data page, else from the table structure.
+fn pk_of(data: Option<&Value>, structure: Option<&Value>) -> Vec<String> {
+    let from = |v: Option<&Value>| -> Vec<String> { v.and_then(|d| d["primary_key"].as_array()).map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let pk = from(data);
+    if !pk.is_empty() {
+        return pk;
+    }
+    structure
+        .and_then(|s| s["columns"].as_array())
+        .map(|a| a.iter().filter(|c| c["primary_key"].as_bool().unwrap_or(false)).filter_map(|c| c["name"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn cell_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Typed text back to a JSON value, guided by the column type and the old value.
+fn parse_val(text: &str, ty: &str, old: Option<&Value>) -> Value {
+    let t = ty.to_lowercase();
+    let numeric = ["int", "serial", "numeric", "decimal", "float", "double", "real", "number", "money"].iter().any(|k| t.contains(k)) || matches!(old, Some(Value::Number(_)));
+    if numeric {
+        if let Ok(i) = text.trim().parse::<i64>() {
+            return json!(i);
+        }
+        if let Some(n) = text.trim().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+            return Value::Number(n);
+        }
+    }
+    if t.contains("bool") || matches!(old, Some(Value::Bool(_))) {
+        match text.trim().to_lowercase().as_str() {
+            "true" | "1" | "t" | "yes" => return json!(true),
+            "false" | "0" | "f" | "no" => return json!(false),
+            _ => {}
+        }
+    }
+    Value::String(text.to_string())
+}
+
+/// The change list the engine applies (`/changes`): updates and deletes keyed by the primary key.
+fn build_changes(rs: &Value, pk: &[String], e: &Edit) -> Vec<Value> {
+    let cols: Vec<String> = rs["columns"].as_array().map(|a| a.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+    let rows = rs["rows"].as_array().cloned().unwrap_or_default();
+    let key = |r: usize| -> serde_json::Map<String, Value> { pk.iter().filter_map(|k| cols.iter().position(|c| c == k).map(|i| (k.clone(), rows[r][i].clone()))).collect() };
+    let mut out = vec![];
+    let mut by_row: std::collections::BTreeMap<usize, serde_json::Map<String, Value>> = Default::default();
+    for ((r, c), v) in &e.cells {
+        if !e.deletes.contains(r) && *r < rows.len() {
+            by_row.entry(*r).or_default().insert(cols[*c].clone(), v.clone());
+        }
+    }
+    for (r, values) in by_row {
+        out.push(json!({ "op": "update", "key": key(r), "values": values }));
+    }
+    for r in &e.deletes {
+        if *r < rows.len() {
+            out.push(json!({ "op": "delete", "key": key(*r) }));
+        }
+    }
+    for row in &e.inserts {
+        let values: serde_json::Map<String, Value> = row.iter().enumerate().filter_map(|(i, v)| v.clone().map(|v| (cols[i].clone(), v))).collect();
+        out.push(json!({ "op": "insert", "values": values }));
+    }
+    out
+}
+
+const EXPORTS: [(&str, &str, &str); 6] = [("CSV", "csv", "csv"), ("JSON", "json", "json"), ("SQL INSERTs", "sql", "sql"), ("Excel", "xlsx", "xlsx"), ("Markdown", "md", "md"), ("TSV", "tsv", "tsv")];
+
+/// Asks where to save, then fetches the export and writes it there.
+fn start_export(ctx: &egui::Context, name: &str, ext: &str, method: &'static str, path: String, body: Option<Value>) -> Option<Pending> {
+    // Test switch DEVSUITE_NATIVE_EXPORT_TO=<folder>: skip the dialog.
+    let file = match std::env::var_os("DEVSUITE_NATIVE_EXPORT_TO") {
+        Some(dir) => std::path::PathBuf::from(dir).join(format!("{name}.{ext}")),
+        None => rfd::FileDialog::new().set_title("Export").set_file_name(format!("{name}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file()?,
+    };
+    Some(backend::spawn(ctx, async move {
+        let bytes = backend::call_raw(method, &path, body).await?;
+        std::fs::write(&file, &bytes).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+        Ok(json!({ "path": file.display().to_string(), "bytes": bytes.len() }))
+    }))
+}
+
+fn job_poll(t: &mut Tab) -> Option<(&'static str, Value)> {
+    let (kind, r) = t.job.as_ref().and_then(|(k, p)| p.poll().map(|r| (*k, r)))?;
+    t.job = None;
+    match r {
+        Ok(v) => {
+            if kind == "export" {
+                t.note = Some((format!("Exported {} bytes to {}", v["bytes"], v["path"].as_str().unwrap_or("")), false));
+            }
+            Some((kind, v))
+        }
+        Err(e) => {
+            t.note = Some((e, true));
+            None
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -163,8 +427,11 @@ impl Database {
             self.active = i;
             return;
         }
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
         let mut t = Tab {
             conn: conn.to_string(),
+            engine,
+            nav: NavUi::default(),
             title: name.clone(),
             kind: TabKind::Table {
                 db: db.to_string(),
@@ -173,7 +440,7 @@ impl Database {
                 view: TableView::Data,
                 page: 0,
                 filter: String::new(),
-                sort: None,
+                sort: Vec::new(),
                 data: None,
                 data_req: None,
                 structure: None,
@@ -182,20 +449,64 @@ impl Database {
                 ddl_req: None,
             },
             error: None,
+            edit: Edit::default(),
+            job: None,
+            note: None,
         };
+        // Test switch DEVSUITE_NATIVE_DB_FILTER=<column>: opens the filter and sort builders with a sample condition.
+        if let Ok(c) = std::env::var("DEVSUITE_NATIVE_DB_FILTER") {
+            t.nav.show_filter = true;
+            t.nav.show_sort = true;
+            t.nav.conds.push(Cond { on: true, col: c.clone(), op: 6, a: "Lê".into(), ..Default::default() });
+            t.nav.conds.push(Cond { on: true, or: true, col: c.clone(), op: 10, ..Default::default() });
+            t.nav.sorts.push((c, true));
+        }
         load_data(ctx, &mut t);
+        // The primary key comes from the table's structure; load it now so rows can be edited.
+        if let TabKind::Table { db, schema, name, structure_req, .. } = &mut t.kind {
+            let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
+            *structure_req = Some(backend::get(ctx, &format!("strata:/connections/{}/describe?{q}", enc(conn))));
+        }
         self.tabs.push(t);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Opens (or focuses) the cluster view of an Elasticsearch connection.
+    fn open_cluster(&mut self, ctx: &egui::Context, conn: &str) {
+        if let Some(i) = self.tabs.iter().position(|t| t.conn == conn && matches!(t.kind, TabKind::Elastic(_))) {
+            self.active = i;
+            return;
+        }
+        let name = self.conn(conn).and_then(|c| c["name"].as_str()).unwrap_or("Elasticsearch").to_string();
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        self.tabs.push(Tab {
+            conn: conn.to_string(),
+            engine,
+            nav: NavUi::default(),
+            title: name,
+            kind: TabKind::Elastic(Box::new(crate::elastic::EsView::new(ctx, conn))),
+            error: None,
+            edit: Edit::default(),
+            job: None,
+            note: None,
+        });
         self.active = self.tabs.len() - 1;
     }
 
     fn new_query(&mut self, conn: &str, db: Option<String>) {
         let n = self.tabs.iter().filter(|t| matches!(t.kind, TabKind::Query { .. })).count() + 1;
         let cname = self.conn(conn).and_then(|c| c["name"].as_str()).unwrap_or("").to_string();
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
         self.tabs.push(Tab {
             conn: conn.to_string(),
+            engine,
+            nav: NavUi::default(),
             title: format!("Query {n} · {cname}"),
             kind: TabKind::Query { db, sql: String::new(), results: None, req: None, result_idx: 0 },
             error: None,
+            edit: Edit::default(),
+            job: None,
+            note: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -207,6 +518,15 @@ impl Database {
                 Ok(v) => {
                     self.conns = v.as_array().cloned().unwrap_or_default();
                     let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
+                    // Test switch DEVSUITE_NATIVE_ES=<view>: opens the cluster view of the first Elasticsearch connection.
+                    if let Ok(view) = std::env::var("DEVSUITE_NATIVE_ES") {
+                        if let Some(id) = self.conns.iter().find(|c| c["kind"] == "elasticsearch").and_then(|c| c["id"].as_str()).map(str::to_string) {
+                            self.open_cluster(ctx, &id);
+                            if let Some(TabKind::Elastic(v)) = self.tabs.last_mut().map(|t| &mut t.kind) {
+                                v.set_view(&view);
+                            }
+                        }
+                    }
                     if let (Some(demo), Some(id)) = (self.demo.take(), first) {
                         let (target, sql) = match demo.split_once(';') {
                             Some((a, b)) => (a.to_string(), Some(b.to_string())),
@@ -285,6 +605,8 @@ impl Database {
                         }
                     }
                 }
+                // Polls its own requests while drawn.
+                TabKind::Elastic(_) => {}
             }
             if let Some(e) = err {
                 t.error = Some(e);
@@ -312,8 +634,39 @@ impl Database {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // Strata keeps its own look, as in the WebView app.
+        let sp = crate::theme::strata(p);
+        let p = &sp;
+        *ui.visuals_mut() = crate::theme::visuals(p);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        // Strata's top bar: product name, + Connection, New query, search.
+        let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
+        let mut new_conn = false;
+        let mut new_query = false;
+        egui::Panel::top("db-header").frame(egui::Frame::NONE).show(ui, |ui| {
+            kit::app_header(ui, p, "database", "Strata DB Studio", Color32::from_rgb(0x4f, 0x8c, 0xff), |ui| {
+                new_conn = kit::flat_btn(ui, p, "plus", "Connection").clicked();
+                new_query = first.is_some() && kit::flat_btn(ui, p, "file", "New query").clicked();
+                let w = (ui.available_width() * 0.5).min(420.0);
+                ui.add_space(((ui.available_width() - w) / 2.0 - 60.0).max(8.0));
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search tables, collections, keys…").desired_width(w));
+            });
+        });
+        if new_conn {
+            self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
+        }
+        if new_query {
+            if let Some(c) = first {
+                self.new_query(&c, None);
+            }
+        }
+        egui::Panel::bottom("db-status").frame(egui::Frame::NONE).show(ui, |ui| {
+            let left = vec![format!("{} connection(s)", self.conns.len())];
+            let right = vec![format!("{} open", self.tabs.len()), "Strata DB Studio".to_string()];
+            kit::status_bar(ui, p, &left, &right);
+        });
         egui::Panel::left("db-tree").resizable(true).default_size(270.0).frame(egui::Frame::new().fill(p.panel).inner_margin(8)).show(ui, |ui| self.tree_ui(ui, p, &ctx));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             if self.form.is_some() {
@@ -325,29 +678,48 @@ impl Database {
     }
 
     fn tree_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        // Like Strata's sidebar: filter box, then add and refresh buttons.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Connections").strong().size(15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("+ New").clicked() {
+                if kit::icon_btn(ui, p, "refresh", "Reload connections").clicked() {
+                    self.conns_req = Some(backend::get(ctx, "strata:/connections"));
+                }
+                if kit::icon_btn(ui, p, "plus", "New connection").clicked() {
                     self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
                 }
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter objects…").desired_width(f32::INFINITY));
             });
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("🔍  Filter tables…").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(red()));
         }
         let f = self.filter.to_lowercase();
         let mut actions: Vec<TreeAct> = vec![];
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for c in &self.conns {
+            // Connections grouped like Strata's tree: an uppercase group name, then its connections.
+            let mut conns: Vec<&Value> = self.conns.iter().collect();
+            conns.sort_by_key(|c| c["group"].as_str().unwrap_or("").to_lowercase());
+            let mut last_group: Option<String> = None;
+            for c in conns {
                 let id = c["id"].as_str().unwrap_or("").to_string();
                 let kind = c["kind"].as_str().unwrap_or("");
                 let node = self.nodes.get(&id);
-                let head = egui::CollapsingHeader::new(RichText::new(format!("● {}", c["name"].as_str().unwrap_or(""))).color(kind_color(kind)).strong())
+                let group = c["group"].as_str().unwrap_or("").trim().to_string();
+                if last_group.as_ref() != Some(&group) {
+                    if !group.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(group.to_uppercase()).size(11.5).color(p.fg2));
+                    }
+                    last_group = Some(group);
+                }
+                let head = egui::CollapsingHeader::new(conn_title(kind, c["name"].as_str().unwrap_or(""), p))
                     .id_salt(&id)
                     .default_open(false)
                     .show(ui, |ui| {
+                        if matches!(kind, "elasticsearch" | "opensearch") && kit::tree_row(ui, p, "server", "Cluster overview", "", true, false).on_hover_text("Health, nodes, indices, search and REST console (like Elasticvue)").clicked() {
+                            actions.push(TreeAct::Cluster(id.clone()));
+                        }
                         let Some(node) = node else {
                             ui.spinner();
                             return;
@@ -367,7 +739,7 @@ impl Database {
                         for d in dbs {
                             let db = d["name"].as_str().unwrap_or("").to_string();
                             let dn = node.db_nodes.get(&db);
-                            let r = egui::CollapsingHeader::new(RichText::new(format!("🗄 {db}"))).id_salt((&id, &db)).show(ui, |ui| {
+                            let r = egui::CollapsingHeader::new(RichText::new(db.clone())).id_salt((&id, &db)).show(ui, |ui| {
                                 let Some(dn) = dn else {
                                     ui.spinner();
                                     return;
@@ -381,29 +753,54 @@ impl Database {
                                     }
                                     return;
                                 };
+                                // Grouped like Navicat: Tables, Views, Functions… each with a count.
                                 let mut shown = 0;
-                                for o in objs {
-                                    let name = o["name"].as_str().unwrap_or("");
-                                    if !f.is_empty() && !name.to_lowercase().contains(&f) {
+                                let groups: [(&str, &str, &[&str]); 4] = [
+                                    ("Tables", "table", &["table", "base table", ""]),
+                                    ("Views", "eye", &["view", "materialized view"]),
+                                    ("Functions", "code", &["function", "procedure"]),
+                                    ("Collections", "file", &["collection", "index", "key"]),
+                                ];
+                                let known: Vec<&str> = groups.iter().flat_map(|g| g.2.iter().copied()).collect();
+                                for (gi, (gname, icon, kinds)) in groups.iter().enumerate() {
+                                    let list: Vec<&Value> = objs
+                                        .iter()
+                                        .filter(|o| {
+                                            let k = o["kind"].as_str().unwrap_or("table").to_lowercase();
+                                            kinds.contains(&k.as_str()) || (gi == 0 && !known.contains(&k.as_str()))
+                                        })
+                                        .filter(|o| f.is_empty() || o["name"].as_str().unwrap_or("").to_lowercase().contains(&f))
+                                        .collect();
+                                    if list.is_empty() {
                                         continue;
                                     }
-                                    shown += 1;
-                                    let kind = o["kind"].as_str().unwrap_or("table");
-                                    let icon = match kind {
-                                        "view" => "👁",
-                                        "function" | "procedure" => "ƒ",
-                                        "collection" => "▤",
-                                        _ => "▦",
-                                    };
-                                    let label = match o["schema"].as_str() {
-                                        Some(s) if !s.is_empty() && s != "public" => format!("{icon} {s}.{name}"),
-                                        _ => format!("{icon} {name}"),
-                                    };
-                                    let r = ui.selectable_label(false, label);
-                                    let r = if let Some(rows) = o["rows"].as_u64() { r.on_hover_text(format!("{kind} · ~{rows} rows")) } else { r };
-                                    if r.clicked() {
-                                        actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
-                                    }
+                                    shown += list.len();
+                                    egui::CollapsingHeader::new(RichText::new(format!("{gname}  {}", list.len())).size(12.5).color(p.fg2)).id_salt((&id, &db, gname)).default_open(gi == 0 || !f.is_empty()).show(ui, |ui| {
+                                        for o in list {
+                                            let name = o["name"].as_str().unwrap_or("");
+                                            let kind = o["kind"].as_str().unwrap_or("table");
+                                            let label = match o["schema"].as_str() {
+                                                Some(s) if !s.is_empty() && s != "public" => format!("{s}.{name}"),
+                                                _ => name.to_string(),
+                                            };
+                                            let rows = o["rows"].as_u64().map(short_count).unwrap_or_default();
+                                            let r = kit::tree_row(ui, p, icon, &label, &rows, false, false);
+                                            let r = if let Some(n) = o["rows"].as_u64() { r.on_hover_text(format!("{kind} · ~{n} rows · double-click or Enter to open")) } else { r };
+                                            if r.clicked() {
+                                                actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
+                                            }
+                                            r.context_menu(|ui| {
+                                                if ui.button("Open table").clicked() {
+                                                    actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Copy name").clicked() {
+                                                    ui.ctx().copy_text(name.to_string());
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                    });
                                 }
                                 if shown == 0 {
                                     ui.label(RichText::new("No objects").size(12.0).color(p.fg3));
@@ -424,6 +821,16 @@ impl Database {
                             });
                         }
                     });
+                // Coloured bar on the left and a green dot once connected, as in Strata.
+                {
+                    let r = head.header_response.rect;
+                    let bar = egui::Rect::from_min_size(egui::pos2(r.left() - 4.0, r.top() + 3.0), egui::vec2(2.5, r.height() - 6.0));
+                    let col = c["color"].as_str().and_then(|h| Color32::from_hex(h).ok()).unwrap_or_else(|| kind_color(kind));
+                    ui.painter().rect_filled(bar, 1.0, col);
+                    if node.is_some_and(|n| n.dbs.is_some()) {
+                        ui.painter().circle_filled(egui::pos2(ui.max_rect().right() - 10.0, r.center().y), 3.5, Color32::from_rgb(0x22, 0xbf, 0x5c));
+                    }
+                }
                 if head.header_response.clicked() && node.is_none_or(|n| n.dbs.is_none() && n.req.is_none()) {
                     actions.push(TreeAct::LoadDbs(id.clone()));
                 }
@@ -460,6 +867,7 @@ impl Database {
                 TreeAct::LoadDbs(id) => self.load_dbs(ctx, &id),
                 TreeAct::LoadObjects(id, db) => self.load_objects(ctx, &id, &db),
                 TreeAct::OpenTable(id, db, o) => self.open_table(ctx, &id, &db, &o),
+                TreeAct::Cluster(id) => self.open_cluster(ctx, &id),
                 TreeAct::Query(id, db) => self.new_query(&id, db),
                 TreeAct::Edit(c) => self.form = Some(form_from(&c)),
                 TreeAct::Close(id) => {
@@ -479,15 +887,46 @@ impl Database {
 
     fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         if self.tabs.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() / 2.0 - 40.0);
-                ui.label(RichText::new("Open a table from the tree, or right-click a connection → New query.").color(p.fg2));
-                if let Some(c) = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string) {
-                    if ui.button("New query").clicked() {
-                        self.new_query(&c, None);
+            let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
+            let mut new_conn = false;
+            let mut new_query = false;
+            kit::empty_state(ui, p, "database", welcome_title(p), "MySQL, PostgreSQL, SQLite, MongoDB, Redis and Elasticsearch. Open a table from the tree, or start a query.", |ui| {
+                ui.horizontal(|ui| {
+                    let w = 290.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    new_conn = ui.add(kit::primary("+  New connection", p)).clicked();
+                    new_query = ui.add_enabled(first.is_some(), egui::Button::new("New query")).clicked();
+                });
+                ui.add_space(22.0);
+                ui.horizontal(|ui| {
+                    let cards = [
+                        ("Query editor", "Run the selection with Ctrl+Enter, several result tabs, export results."),
+                        ("Data grid", "Edit cells, add, duplicate and delete rows, preview the SQL, export CSV / JSON / SQL / Excel."),
+                        ("Structure", "Columns, keys and indexes of each table, and its DDL."),
+                    ];
+                    let w = 3.0 * 210.0 + 2.0 * 12.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    for (t, d) in cards {
+                        egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(14).show(ui, |ui| {
+                            ui.set_width(182.0);
+                            ui.set_min_height(76.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(t).family(crate::theme::semibold()));
+                                ui.label(RichText::new(d).size(12.0).color(p.fg3));
+                            });
+                        });
+                        ui.add_space(4.0);
                     }
-                }
+                });
             });
+            if new_conn {
+                self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
+            }
+            if new_query {
+                if let Some(c) = first {
+                    self.new_query(&c, None);
+                }
+            }
             return;
         }
         let mut close = None;
@@ -497,7 +936,11 @@ impl Database {
                 ui.horizontal(|ui| {
                     for (i, t) in self.tabs.iter().enumerate() {
                         let on = i == self.active;
-                        let icon = if matches!(t.kind, TabKind::Query { .. }) { "⌨" } else { "▦" };
+                        let icon = match t.kind {
+                            TabKind::Query { .. } => "⌨",
+                            TabKind::Elastic(_) => "◉",
+                            _ => "▦",
+                        };
                         let b = ui.add(egui::Button::new(format!("{icon} {}", t.title)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }));
                         if b.clicked() {
                             self.active = i;
@@ -518,6 +961,7 @@ impl Database {
             return;
         }
         let i = self.active.min(self.tabs.len() - 1);
+        let mut es_open: Option<(String, String, String)> = None;
         let tab = &mut self.tabs[i];
         egui::Frame::new().inner_margin(10).show(ui, |ui| {
             if let Some(e) = tab.error.clone() {
@@ -528,12 +972,19 @@ impl Database {
                     }
                 });
             }
-            if matches!(tab.kind, TabKind::Table { .. }) {
+            if let TabKind::Elastic(v) = &mut tab.kind {
+                if let Some(crate::elastic::EsAct::OpenIndex(db, index)) = v.ui(ui, p, ctx) {
+                    es_open = Some((tab.conn.clone(), db, index));
+                }
+            } else if matches!(tab.kind, TabKind::Table { .. }) {
                 table_tab_ui(ui, p, ctx, tab);
             } else {
                 query_tab_ui(ui, p, ctx, tab);
             }
         });
+        if let Some((conn, db, index)) = es_open {
+            self.open_table(ctx, &conn, &db, &json!({ "name": index, "kind": "index" }));
+        }
     }
 
     fn form_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
@@ -543,7 +994,7 @@ impl Database {
         let mut test = false;
         let mut cancel = false;
         egui::Frame::new().inner_margin(20).show(ui, |ui| {
-            ui.label(RichText::new(if f.raw["id"].as_str().unwrap_or("").is_empty() { "New connection" } else { "Edit connection" }).strong().size(18.0));
+            ui.label(RichText::new(if f.raw["id"].as_str().unwrap_or("").is_empty() { "New connection" } else { "Edit connection" }).family(crate::theme::semibold()).size(18.0));
             ui.add_space(8.0);
             egui::Grid::new("db-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 let w = 340.0;
@@ -634,6 +1085,7 @@ enum TreeAct {
     LoadDbs(String),
     LoadObjects(String, String),
     OpenTable(String, String, Value),
+    Cluster(String),
     Query(String, Option<String>),
     Edit(Value),
     Close(String),
@@ -686,7 +1138,7 @@ fn table_ref(db: &str, schema: &Option<String>, name: &str) -> Value {
 fn load_data(ctx: &egui::Context, t: &mut Tab) {
     let conn = t.conn.clone();
     if let TabKind::Table { db, schema, name, page, filter, sort, data_req, .. } = &mut t.kind {
-        let sort: Vec<Value> = sort.iter().map(|(c, d)| json!({ "column": c, "desc": d })).collect();
+        let sort: Vec<Value> = sort.iter().map(|(c, d)| json!({ "column": c, "desc": d })).collect::<Vec<_>>();
         *data_req = Some(backend::post(
             ctx,
             &format!("strata:/connections/{}/data", enc(&conn)),
@@ -699,14 +1151,26 @@ fn load_data(ctx: &egui::Context, t: &mut Tab) {
 fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) {
     let mut reload = false;
     let conn = t.conn.clone();
+    if let Some((kind, v)) = job_poll(t) {
+        match kind {
+            "save" => {
+                t.note = Some((format!("Saved — {} row(s) affected", v["affected"]), false));
+                t.edit.clear();
+                load_data(ctx, t);
+            }
+            "preview" => t.edit.preview = Some(v["statements"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    let busy = t.job.is_some();
+    let (edit, note, job, nav) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav);
+    let engine = t.engine.clone();
     let TabKind::Table { db, schema, name, view, page, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{db} › {name}")).strong().size(15.0));
+        ui.label(RichText::new(format!("{db} › {name}")).family(crate::theme::semibold()).size(15.0));
         ui.add_space(10.0);
         let before = *view;
-        ui.selectable_value(view, TableView::Data, "Data");
-        ui.selectable_value(view, TableView::Structure, "Structure");
-        ui.selectable_value(view, TableView::Ddl, "DDL");
+        kit::tabs(ui, p, view, &[(TableView::Data, "Data"), (TableView::Structure, "Structure"), (TableView::Ddl, "DDL")]);
         let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
         if *view != before {
             if *view == TableView::Structure && structure.is_none() {
@@ -720,52 +1184,369 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     ui.add_space(4.0);
     match *view {
         TableView::Data => {
+            // Test switch DEVSUITE_NATIVE_DB_EDIT=mark|preview|save: makes sample edits once the data is in.
+            static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if let (Ok(mode), Some(d), true) = (std::env::var("DEVSUITE_NATIVE_DB_EDIT"), data.as_ref(), structure.is_some()) {
+                if !DEMO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let n = d["result"]["columns"].as_array().map_or(0, Vec::len);
+                    edit.cells.insert((0, 1), json!("Nguyễn Văn A (đã sửa)"));
+                    edit.cells.insert((1, 3), json!("Hải Phòng"));
+                    if mode != "save" {
+                        edit.deletes.insert(2);
+                    }
+                    let mut r = vec![None; n];
+                    r[1] = Some(json!("Khách mới"));
+                    r[2] = Some(json!("new@example.test"));
+                    r[3] = Some(json!("Vũng Tàu"));
+                    edit.inserts.push(r);
+                    let pk = pk_of(data.as_ref(), structure.as_ref());
+                    let body = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
+                    match mode.as_str() {
+                        m if m.starts_with("export=") => {
+                            let fmt = &m[7..];
+                            let q = format!("db={}&schema={}&name={}&format={fmt}&filter=", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
+                            *job = start_export(ctx, name, fmt, "GET", format!("strata:/connections/{}/export?{q}", enc(&conn)), None).map(|p| ("export", p));
+                        }
+                        "save" => *job = Some(("save", backend::post(ctx, &format!("strata:/connections/{}/changes", enc(&conn)), body))),
+                        "preview" => *job = Some(("preview", backend::post(ctx, &format!("strata:/connections/{}/changes/preview", enc(&conn)), body))),
+                        _ => {}
+                    }
+                }
+            }
+            let pending = edit.count();
+            let pk = pk_of(data.as_ref(), structure.as_ref());
+            let pk_known = !pk.is_empty() || structure.is_some();
+            let col_list: Vec<(String, String)> = data
+                .as_ref()
+                .and_then(|d| d["result"]["columns"].as_array())
+                .map(|a| a.iter().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c["type_name"].as_str().unwrap_or("").to_string())).collect())
+                .unwrap_or_default();
+            let ncols = col_list.len();
+            let sql = is_sql(&engine);
+            let n_filters = nav.conds.iter().filter(|c| c.on).count();
+            // Toolbar (Navicat's data toolbar): filter, sort, add row, export, then pending edits.
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(filter).hint_text("WHERE …  (e.g. id > 10)").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 330.0));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    *page = 0;
-                    reload = true;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let flabel = if filter.trim().is_empty() { "Filter".to_string() } else { format!("Filter ({})", n_filters.max(1)) };
+                if toggle_btn(ui, p, "filter", &flabel, nav.show_filter).on_hover_text("Filter Wizard (Ctrl+F)").clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
+                    nav.show_filter = !nav.show_filter;
+                    if nav.show_filter && nav.conds.is_empty() && !filter.trim().is_empty() {
+                        nav.raw = true;
+                    }
                 }
-                if ui.button("Apply").clicked() {
-                    *page = 0;
-                    reload = true;
+                let slabel = if sort.is_empty() { "Sort".to_string() } else { format!("Sort ({})", sort.len()) };
+                if toggle_btn(ui, p, "collapse", &slabel, nav.show_sort).on_hover_text("Sort on several columns").clicked() {
+                    nav.show_sort = !nav.show_sort;
+                    if nav.show_sort {
+                        nav.sorts = sort.clone();
+                    }
                 }
-                let total = data.as_ref().and_then(|d| d["total"].as_u64());
-                let pages = total.map(|t| t.div_ceil(200).max(1));
-                if ui.add_enabled(*page > 0, egui::Button::new("‹")).clicked() {
-                    *page -= 1;
-                    reload = true;
+                kit::tb_sep(ui, p);
+                if ui.add_enabled_ui(ncols > 0 && !busy, |ui| kit::flat_btn(ui, p, "plus", "Row")).inner.on_hover_text("Add a new row").clicked() {
+                    edit.inserts.push(vec![None; ncols]);
                 }
-                ui.label(format!("Page {}{}", *page + 1, pages.map(|p| format!(" / {p}")).unwrap_or_default()));
-                if ui.add_enabled(pages.is_none_or(|p| *page + 1 < p), egui::Button::new("›")).clicked() {
-                    *page += 1;
-                    reload = true;
+                ui.add_enabled_ui(!busy, |ui| {
+                    let b = kit::flat_btn(ui, p, "export", "Export");
+                    egui::Popup::menu(&b).show(|ui| {
+                        ui.label(RichText::new(if filter.trim().is_empty() { "Whole table" } else { "Rows matching the filter" }).size(11.5).color(p.fg3));
+                        for (label, fmt, ext) in EXPORTS {
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                let q = format!("db={}&schema={}&name={}&format={fmt}&filter={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name), enc(filter.trim()));
+                                if let Some(pend) = start_export(ctx, name, ext, "GET", format!("strata:/connections/{}/export?{q}", enc(&conn)), None) {
+                                    *job = Some(("export", pend));
+                                }
+                            }
+                        }
+                    });
+                });
+                if pk.is_empty() && pk_known && ncols > 0 {
+                    ui.label(RichText::new("No primary key: rows can be added, not edited").size(12.0).color(p.fg3));
                 }
-                if ui.button("↻").clicked() {
-                    reload = true;
+                if pending > 0 {
+                    kit::tb_sep(ui, p);
+                    ui.label(RichText::new(format!("{pending} unsaved change(s)")).family(crate::theme::semibold()).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+                    let body = data.as_ref().map(|d| json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) }));
+                    if ui.add_enabled(!busy, egui::Button::new("Preview SQL")).clicked() {
+                        if let Some(b) = body.clone() {
+                            *job = Some(("preview", backend::post(ctx, &format!("strata:/connections/{}/changes/preview", enc(&conn)), b)));
+                        }
+                    }
+                    if ui.add_enabled(!busy, kit::primary("Save", p)).on_hover_text("Ctrl+S").clicked() || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
+                        if let Some(b) = body {
+                            *job = Some(("save", backend::post(ctx, &format!("strata:/connections/{}/changes", enc(&conn)), b)));
+                        }
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Discard")).clicked() {
+                        edit.clear();
+                    }
                 }
-                if let Some(t) = total {
-                    ui.label(RichText::new(format!("{t} rows")).color(p.fg3));
+                if busy {
+                    ui.spinner();
+                }
+                if let Some((m, e)) = note.as_ref() {
+                    ui.label(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 }));
                 }
             });
-            if data_req.is_some() {
-                ui.spinner();
-            }
-            if let Some(d) = data.clone() {
-                let r = &d["result"];
-                if let Some(st) = r["statement"].as_str() {
-                    ui.label(RichText::new(st).monospace().size(11.5).color(p.fg3));
+            // Filter Wizard
+            if nav.show_filter {
+                let mut apply = false;
+                let mut clear = false;
+                egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if nav.raw || !sql {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("WHERE").monospace().color(p.accent));
+                            let r = ui.add(egui::TextEdit::singleline(filter).hint_text("id > 10 AND status = 'active'").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 10.0));
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                apply = true;
+                            }
+                        });
+                    } else {
+                        if nav.conds.is_empty() {
+                            ui.label(RichText::new("No conditions. Add one, or right-click a cell → Filter.").size(12.0).color(p.fg3));
+                        }
+                        let mut remove = None;
+                        for (k, c) in nav.conds.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut c.on, "");
+                                if k == 0 {
+                                    ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new("WHERE").monospace().color(p.accent)));
+                                } else {
+                                    egui::ComboBox::from_id_salt(("f-join", k)).width(50.0).selected_text(if c.or { "OR" } else { "AND" }).show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut c.or, false, "AND");
+                                        ui.selectable_value(&mut c.or, true, "OR");
+                                    });
+                                }
+                                egui::ComboBox::from_id_salt(("f-col", k)).width(170.0).selected_text(if c.col.is_empty() { "<column>" } else { c.col.as_str() }).height(360.0).show_ui(ui, |ui| {
+                                    for (n, ty) in &col_list {
+                                        ui.selectable_value(&mut c.col, n.clone(), n).on_hover_text(ty);
+                                    }
+                                });
+                                egui::ComboBox::from_id_salt(("f-op", k)).width(120.0).selected_text(OPS[c.op].0).height(420.0).show_ui(ui, |ui| {
+                                    for (i, (label, _)) in OPS.iter().enumerate() {
+                                        ui.selectable_value(&mut c.op, i, *label);
+                                    }
+                                });
+                                let n = OPS[c.op].1;
+                                let hint = if c.op >= 16 { "a, b, c" } else { "value" };
+                                if n >= 1 {
+                                    let r = ui.add(egui::TextEdit::singleline(&mut c.a).hint_text(hint).desired_width(if n == 2 { 120.0 } else { 240.0 }));
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        apply = true;
+                                    }
+                                }
+                                if n == 2 {
+                                    ui.label(RichText::new("and").color(p.fg3));
+                                    ui.add(egui::TextEdit::singleline(&mut c.b).hint_text("value").desired_width(120.0));
+                                }
+                                if kit::icon_btn(ui, p, "x", "Remove").clicked() {
+                                    remove = Some(k);
+                                }
+                            });
+                        }
+                        if let Some(k) = remove {
+                            nav.conds.remove(k);
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if sql && !nav.raw && kit::flat_btn(ui, p, "plus", "Add condition").clicked() {
+                            nav.conds.push(Cond { on: true, col: col_list.first().map(|c| c.0.clone()).unwrap_or_default(), ..Default::default() });
+                        }
+                        if kit::btn(ui, p, "check", "Apply").on_hover_text("Ctrl+R").clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+                            apply = true;
+                        }
+                        if kit::btn(ui, p, "x", "Clear").clicked() {
+                            clear = true;
+                        }
+                        if sql {
+                            let mut raw = nav.raw;
+                            if ui.checkbox(&mut raw, "Edit as SQL").changed() {
+                                if raw && !nav.conds.is_empty() {
+                                    *filter = build_where(&engine, &nav.conds);
+                                }
+                                nav.raw = raw;
+                            }
+                        }
+                        if sql && !nav.raw {
+                            let w = build_where(&engine, &nav.conds);
+                            if !w.is_empty() {
+                                ui.label(RichText::new(format!("WHERE {w}")).monospace().size(11.5).color(p.fg3));
+                            }
+                        }
+                    });
+                });
+                if clear {
+                    nav.conds.clear();
+                    filter.clear();
+                    apply = true;
                 }
-                let mut clicked_col = None;
-                grid_ui(ui, p, r, ("table", name.as_str()), sort.as_ref(), &mut clicked_col);
-                if let Some(c) = clicked_col {
-                    *sort = match sort.take() {
-                        Some((s, false)) if s == c => Some((c, true)),
-                        Some((s, true)) if s == c => None,
-                        _ => Some((c, false)),
-                    };
+                if apply && pending == 0 {
+                    if sql && !nav.raw {
+                        *filter = build_where(&engine, &nav.conds);
+                    }
+                    *page = 0;
                     reload = true;
                 }
+            }
+            // Sort builder
+            if nav.show_sort {
+                let mut apply = false;
+                egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut remove = None;
+                    let n = nav.sorts.len();
+                    let mut swap = None;
+                    for (k, (col, desc)) in nav.sorts.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new(if k == 0 { "ORDER BY" } else { "then" }).monospace().color(p.accent)));
+                            egui::ComboBox::from_id_salt(("s-col", k)).width(170.0).selected_text(col.as_str()).height(360.0).show_ui(ui, |ui| {
+                                for (c, _) in &col_list {
+                                    ui.selectable_value(col, c.clone(), c);
+                                }
+                            });
+                            egui::ComboBox::from_id_salt(("s-dir", k)).width(80.0).selected_text(if *desc { "DESC" } else { "ASC" }).show_ui(ui, |ui| {
+                                ui.selectable_value(desc, false, "ASC");
+                                ui.selectable_value(desc, true, "DESC");
+                            });
+                            if k > 0 && kit::icon_btn(ui, p, "push", "Move up").clicked() {
+                                swap = Some(k);
+                            }
+                            if k + 1 < n && kit::icon_btn(ui, p, "pull", "Move down").clicked() {
+                                swap = Some(k + 1);
+                            }
+                            if kit::icon_btn(ui, p, "x", "Remove").clicked() {
+                                remove = Some(k);
+                            }
+                        });
+                    }
+                    if let Some(k) = swap {
+                        nav.sorts.swap(k - 1, k);
+                    }
+                    if let Some(k) = remove {
+                        nav.sorts.remove(k);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if kit::flat_btn(ui, p, "plus", "Add sort").clicked() {
+                            let next = col_list.iter().find(|c| !nav.sorts.iter().any(|s| s.0 == c.0)).map(|c| c.0.clone()).unwrap_or_default();
+                            nav.sorts.push((next, false));
+                        }
+                        if kit::btn(ui, p, "check", "Apply").clicked() {
+                            apply = true;
+                        }
+                        if kit::btn(ui, p, "x", "Clear").clicked() {
+                            nav.sorts.clear();
+                            apply = true;
+                        }
+                    });
+                });
+                if apply && pending == 0 {
+                    *sort = nav.sorts.iter().filter(|s| !s.0.is_empty()).cloned().collect();
+                    *page = 0;
+                    reload = true;
+                }
+            }
+            if data_req.is_some() && data.is_none() {
+                ui.spinner();
+            }
+            let total = data.as_ref().and_then(|d| d["total"].as_u64());
+            let pages = total.map(|t| t.div_ceil(200).max(1));
+            if let Some(d) = data.clone() {
+                let r = &d["result"];
+                let mut out = GridOut::default();
+                let foot = 30.0;
+                let h = (ui.available_height() - foot).max(80.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+                    grid_ui(ui, p, r, ("table", name.as_str()), sort, &mut out, Some((edit, !pk.is_empty())));
+                });
+                if pending == 0 {
+                    if let Some((c, desc, add)) = out.sort {
+                        if add {
+                            match sort.iter_mut().find(|s| s.0 == c) {
+                                Some(s) => s.1 = desc,
+                                None => sort.push((c, desc)),
+                            }
+                        } else if sort.len() == 1 && sort[0].0 == c && sort[0].1 && desc {
+                            sort.clear();
+                        } else if sort.len() == 1 && sort[0].0 == c && sort[0].1 && !desc {
+                            // third click on the same column: back to unsorted
+                            sort.clear();
+                        } else {
+                            *sort = vec![(c, desc)];
+                        }
+                        nav.sorts = sort.clone();
+                        reload = true;
+                    }
+                    if let Some(cond) = out.filter {
+                        let instant = cond.op >= 10 && cond.op <= 13 || !cond.a.is_empty();
+                        nav.raw = false;
+                        nav.show_filter = true;
+                        nav.conds.push(cond);
+                        if instant && sql {
+                            *filter = build_where(&engine, &nav.conds);
+                            *page = 0;
+                            reload = true;
+                        }
+                    }
+                }
+                // Bottom bar (Navicat): row actions, the statement, then paging and the count.
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+                ui.horizontal(|ui| {
+                    ui.set_height(foot - 2.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if kit::icon_btn(ui, p, "plus", "Add row").clicked() && ncols > 0 && !busy {
+                        edit.inserts.push(vec![None; ncols]);
+                    }
+                    if kit::icon_btn(ui, p, "check", "Apply changes (Ctrl+S)").clicked() && pending > 0 && !busy {
+                        if let Some(d) = data.as_ref() {
+                            let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
+                            *job = Some(("save", backend::post(ctx, &format!("strata:/connections/{}/changes", enc(&conn)), b)));
+                        }
+                    }
+                    if kit::icon_btn(ui, p, "x", "Discard changes").clicked() {
+                        edit.clear();
+                    }
+                    if kit::icon_btn(ui, p, "refresh", "Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                        reload = true;
+                    }
+                    if data_req.is_some() {
+                        ui.spinner();
+                    }
+                    ui.add_space(8.0);
+                    let st = r["statement"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if let Some(t) = total {
+                            ui.label(RichText::new(format!("{t} records")).size(12.0).color(p.fg2));
+                            ui.add_space(10.0);
+                        }
+                        let last = pages.map(|x| x - 1);
+                        let can_next = pages.is_none_or(|x| *page + 1 < x);
+                        if kit::icon_btn(ui, p, "last", "Last page").clicked() && can_next {
+                            if let Some(l) = last {
+                                *page = l;
+                                reload = true;
+                            }
+                        }
+                        if kit::icon_btn(ui, p, "chevron-right", "Next page").clicked() && can_next {
+                            *page += 1;
+                            reload = true;
+                        }
+                        ui.label(RichText::new(format!("{}{}", *page + 1, pages.map(|x| format!(" / {x}")).unwrap_or_default())).size(12.0));
+                        if kit::icon_btn(ui, p, "chevron-left", "Previous page").clicked() && *page > 0 {
+                            *page -= 1;
+                            reload = true;
+                        }
+                        if kit::icon_btn(ui, p, "first", "First page").clicked() && *page > 0 {
+                            *page = 0;
+                            reload = true;
+                        }
+                        ui.add(egui::Label::new(RichText::new(st).monospace().size(11.0).color(p.fg3)).truncate());
+                    });
+                });
             }
         }
         TableView::Structure => {
@@ -787,7 +1568,31 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
         }
     }
+    if let Some(list) = t.edit.preview.clone() {
+        let m = egui::Modal::new(egui::Id::NULL.with("db-preview")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.label(RichText::new("SQL to run on Save").family(crate::theme::semibold()).size(16.0));
+            ui.add_space(8.0);
+            let joined: String = list.iter().map(|x| format!("{};", x.trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n");
+            let mut text = joined.clone();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(true));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(joined.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button("Close").clicked()).inner
+            })
+            .inner
+        });
+        if m.inner || m.should_close() {
+            t.edit.preview = None;
+        }
+    }
     if reload {
+        t.edit.clear();
         load_data(ctx, t);
     }
 }
@@ -795,7 +1600,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
 fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
     let cols = s["columns"].as_array().cloned().unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.label(RichText::new("Columns").strong());
+        ui.label(RichText::new("Columns").family(crate::theme::semibold()));
         TableBuilder::new(ui)
             .id_salt("structure-cols")
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -809,7 +1614,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
             .header(26.0, |mut h| {
                 for t in ["", "Name", "Type", "Null", "Default", "Extra / comment"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).strong().color(p.fg2));
+                        ui.label(RichText::new(t).family(crate::theme::semibold()).color(p.fg2));
                     });
                 }
             })
@@ -822,7 +1627,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
                         }
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(c["name"].as_str().unwrap_or("")).strong());
+                        ui.label(RichText::new(c["name"].as_str().unwrap_or("")).family(crate::theme::semibold()));
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(c["data_type"].as_str().unwrap_or("")).monospace());
@@ -842,7 +1647,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
         ui.add_space(10.0);
         let idx = s["indexes"].as_array().cloned().unwrap_or_default();
         if !idx.is_empty() {
-            ui.label(RichText::new("Indexes").strong());
+            ui.label(RichText::new("Indexes").family(crate::theme::semibold()));
             for i in idx {
                 let cols: Vec<String> = i["columns"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let tag = if i["primary"].as_bool().unwrap_or(false) { "PRIMARY" } else if i["unique"].as_bool().unwrap_or(false) { "UNIQUE" } else { "INDEX" };
@@ -852,7 +1657,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
         let fks = s["foreign_keys"].as_array().cloned().unwrap_or_default();
         if !fks.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new("Foreign keys").strong());
+            ui.label(RichText::new("Foreign keys").family(crate::theme::semibold()));
             for f in fks {
                 ui.label(RichText::new(f.to_string()).monospace().size(12.0).color(p.fg2));
             }
@@ -863,12 +1668,44 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
 fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) {
     let conn = t.conn.clone();
     let mut run: Option<String> = None;
+    job_poll(t);
     let TabKind::Query { db, sql, results, req, result_idx } = &mut t.kind else { return };
     ui.horizontal(|ui| {
         let can = req.is_none() && !sql.trim().is_empty();
-        if ui.add_enabled(can, egui::Button::new(RichText::new("▶ Run").color(Color32::WHITE)).fill(p.accent)).on_hover_text("Ctrl+Enter").clicked() {
+        if ui.add_enabled(can, kit::primary("▶  Run", p)).on_hover_text("Ctrl+Enter").clicked() {
             run = Some(sql.clone());
         }
+        let hist = ui.add(egui::Button::new("History")).on_hover_text("Queries you ran (newest first)");
+        egui::Popup::menu(&hist).show(|ui| {
+            ui.set_max_width(520.0);
+            let list = history_list();
+            if list.is_empty() {
+                ui.label(RichText::new("No queries yet").color(p.fg3));
+            }
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                for h in list.iter().rev().take(100) {
+                    let q = h["sql"].as_str().unwrap_or("");
+                    let one: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let short: String = one.chars().take(70).collect();
+                    let when = h["at"].as_str().unwrap_or("");
+                    let b = ui.add(egui::Button::new(RichText::new(format!("{short}{}", if one.chars().count() > 70 { "…" } else { "" })).monospace().size(12.0)).right_text(RichText::new(when).size(11.0).color(p.fg3)));
+                    if b.on_hover_text(q).clicked() {
+                        *sql = q.to_string();
+                        if let Some(d) = h["db"].as_str() {
+                            *db = Some(d.to_string());
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            if !list.is_empty() {
+                ui.separator();
+                if ui.button("Clear history").clicked() {
+                    history_clear();
+                    ui.close();
+                }
+            }
+        });
         ui.label(RichText::new("Database:").color(p.fg2));
         let mut d = db.clone().unwrap_or_default();
         ui.add(egui::TextEdit::singleline(&mut d).hint_text("default").desired_width(160.0));
@@ -878,6 +1715,26 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         }
         if let Some(r) = results {
             ui.label(RichText::new(format!("{} ms", r["elapsed_ms"])).color(p.fg3));
+            let set = r["results"].as_array().and_then(|a| a.get((*result_idx).min(a.len().saturating_sub(1)))).cloned();
+            if let Some(set) = set.filter(|s| s["columns"].as_array().is_some_and(|c| !c.is_empty())) {
+                ui.add_enabled_ui(t.job.is_none(), |ui| {
+                    ui.menu_button("Export ▾", |ui| {
+                        for (label, fmt, ext) in EXPORTS {
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                let cols: Vec<Value> = set["columns"].as_array().map(|a| a.iter().map(|c| c["name"].clone()).collect()).unwrap_or_default();
+                                let body = json!({ "columns": cols, "rows": set["rows"], "format": fmt, "name": "result" });
+                                if let Some(pend) = start_export(ctx, "result", ext, "POST", "strata:/export/rows".into(), Some(body)) {
+                                    t.job = Some(("export", pend));
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if let Some((m, e)) = t.note.as_ref() {
+            ui.label(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 }));
         }
     });
     let editor_h = (ui.available_height() * 0.38).max(120.0);
@@ -900,6 +1757,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         run = Some(sel.unwrap_or_else(|| sql.clone()));
     }
     if let Some(q) = run.filter(|q| !q.trim().is_empty()) {
+        history_push(&conn, db.as_deref(), &q);
         *req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&conn)), json!({ "db": db, "query": q, "max_rows": 5000 })));
         t.error = None;
         return;
@@ -924,18 +1782,23 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         if set["truncated"].as_bool().unwrap_or(false) {
             ui.label(RichText::new("Showing the first 5000 rows.").size(12.0).color(p.fg3));
         }
-        let mut none = None;
-        grid_ui(ui, p, set, ("query", "q"), None, &mut none);
+        grid_ui(ui, p, set, ("query", "q"), &[], &mut GridOut::default(), None);
     }
 }
 
-/// Result grid: column headers (click to sort when `sort` applies), NULL shown dimmed, copy cell on right-click.
-fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: Option<&(String, bool)>, clicked_col: &mut Option<String>) {
+/// Result grid: column headers (click to sort when `sort` applies), NULL shown dimmed, copy cell on
+/// right-click. With `edit`, cells are edited by double-click and rows can be added and deleted
+/// (`keyed`: the table has a primary key, so existing rows can change).
+pub(crate) fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: &[(String, bool)], out: &mut GridOut, mut edit: Option<(&mut Edit, bool)>) {
     let cols: Vec<String> = rs["columns"].as_array().map(|a| a.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+    let types: Vec<String> = rs["columns"].as_array().map(|a| a.iter().map(|c| c["type_name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
     let rows = rs["rows"].as_array().cloned().unwrap_or_default();
     if cols.is_empty() {
         return;
     }
+    let n_ins = edit.as_ref().map_or(0, |e| e.0.inserts.len());
+    let warn = Color32::from_rgb(0xd2, 0x99, 0x22);
+    let mut commit: Option<(usize, usize, Value)> = None;
     egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
         let mut tb = TableBuilder::new(ui).id_salt(("grid", id)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
         for _ in &cols {
@@ -945,44 +1808,195 @@ fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: O
             h.col(|ui| {
                 ui.label(RichText::new("#").color(p.fg3));
             });
-            for c in &cols {
+            for (ci, c) in cols.iter().enumerate() {
                 h.col(|ui| {
-                    let arrow = match sort {
-                        Some((s, d)) if s == c => if *d { " ▼" } else { " ▲" },
-                        _ => "",
+                    let pos = sort.iter().position(|(s, _)| s == c);
+                    let arrow = match pos {
+                        Some(k) => {
+                            let a = if sort[k].1 { " ▼" } else { " ▲" };
+                            if sort.len() > 1 { format!("{a}{}", k + 1) } else { a.to_string() }
+                        }
+                        None => String::new(),
                     };
-                    if ui.add(egui::Label::new(RichText::new(format!("{c}{arrow}")).strong().color(p.fg2)).sense(egui::Sense::click())).clicked() {
-                        *clicked_col = Some(c.clone());
+                    let r = ui.add(egui::Label::new(RichText::new(format!("{c}{arrow}")).family(crate::theme::semibold()).color(if pos.is_some() { p.accent } else { p.fg2 })).sense(egui::Sense::click()));
+                    let r = if types[ci].is_empty() { r.on_hover_text("Click: sort · Shift+click: add to the sort") } else { r.on_hover_text(format!("{} · Click: sort · Shift+click: add to the sort", types[ci])) };
+                    if r.clicked() {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        let desc = pos.is_some_and(|k| !sort[k].1);
+                        out.sort = Some((c.clone(), desc, shift));
                     }
+                    r.context_menu(|ui| {
+                        if ui.button("Sort ascending").clicked() {
+                            out.sort = Some((c.clone(), false, false));
+                            ui.close();
+                        }
+                        if ui.button("Sort descending").clicked() {
+                            out.sort = Some((c.clone(), true, false));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Filter on this column…").clicked() {
+                            out.filter = Some(Cond { on: true, col: c.clone(), op: 0, ..Default::default() });
+                            ui.close();
+                        }
+                        if ui.button("Copy name").clicked() {
+                            ui.ctx().copy_text(c.clone());
+                            ui.close();
+                        }
+                    });
                 });
             }
         })
         .body(|body| {
-            body.rows(24.0, rows.len(), |mut row| {
+            body.rows(24.0, rows.len() + n_ins, |mut row| {
                 let i = row.index();
-                let r = &rows[i];
+                let ins = i.checked_sub(rows.len());
+                let deleted = edit.as_ref().is_some_and(|e| e.0.deletes.contains(&i));
                 row.col(|ui| {
-                    ui.label(RichText::new((i + 1).to_string()).size(11.5).color(p.fg3));
+                    let (t, c) = match (ins, deleted) {
+                        (Some(_), _) => ("+".to_string(), Color32::from_rgb(0x2e, 0xa0, 0x43)),
+                        (None, true) => ("×".to_string(), red()),
+                        _ => ((i + 1).to_string(), p.fg3),
+                    };
+                    ui.label(RichText::new(t).size(11.5).color(c));
                 });
-                for (ci, _) in cols.iter().enumerate() {
+                for ci in 0..cols.len() {
                     row.col(|ui| {
-                        let v = &r[ci];
-                        let (text, dim) = match v {
-                            Value::Null => ("NULL".to_string(), true),
-                            Value::String(s) => (s.replace('\n', " ⏎ "), false),
-                            other => (other.to_string(), false),
+                        let orig = ins.map_or(rows[i][ci].clone(), |_| Value::Null);
+                        let (v, changed, default) = match (&edit, ins) {
+                            (Some((e, _)), Some(k)) => match &e.inserts[k][ci] {
+                                Some(v) => (v.clone(), true, false),
+                                None => (Value::Null, false, true),
+                            },
+                            (Some((e, _)), None) => match e.cells.get(&(i, ci)) {
+                                Some(v) => (v.clone(), true, false),
+                                None => (orig.clone(), false, false),
+                            },
+                            _ => (orig.clone(), false, false),
                         };
-                        let resp = ui.add(egui::Label::new(if dim { RichText::new(&text).italics().color(p.fg3) } else { RichText::new(&text).monospace() }).truncate().sense(egui::Sense::click()));
+                        let can_edit = edit.as_ref().is_some_and(|e| ins.is_some() || e.1) && !deleted;
+                        // Typing in this cell?
+                        if let Some((e, _)) = edit.as_mut() {
+                            if let Some((er, ec, text, focused)) = e.editing.as_mut() {
+                                if *er == i && *ec == ci {
+                                    let r = ui.add(egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                                    if !*focused {
+                                        r.request_focus();
+                                        *focused = true;
+                                    }
+                                    if ui.input(|x| x.key_pressed(egui::Key::Escape)) {
+                                        e.editing = None;
+                                    } else if r.lost_focus() {
+                                        commit = Some((i, ci, parse_val(text, &types[ci], Some(&orig))));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if changed || deleted {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, if deleted { red().gamma_multiply(0.14) } else { warn.gamma_multiply(0.18) });
+                        }
+                        let (text, dim) = match (&v, default) {
+                            (_, true) => ("(default)".to_string(), true),
+                            (Value::Null, _) => ("NULL".to_string(), true),
+                            (Value::String(s), _) => (s.replace('\n', " ⏎ "), false),
+                            (other, _) => (other.to_string(), false),
+                        };
+                        let mut rt = if dim { RichText::new(&text).italics().color(p.fg3) } else { RichText::new(&text).monospace() };
+                        if deleted {
+                            rt = rt.strikethrough();
+                        }
+                        let resp = ui.add(egui::Label::new(rt).truncate().sense(egui::Sense::click()));
+                        if can_edit && resp.double_clicked() {
+                            if let Some((e, _)) = edit.as_mut() {
+                                e.editing = Some((i, ci, cell_text(&v), false));
+                            }
+                        }
                         resp.context_menu(|ui| {
+                            if let Some((e, keyed)) = edit.as_mut() {
+                                if can_edit {
+                                    if ui.button("Edit").clicked() {
+                                        e.editing = Some((i, ci, cell_text(&v), false));
+                                        ui.close();
+                                    }
+                                    if ui.button("Set NULL").clicked() {
+                                        commit = Some((i, ci, Value::Null));
+                                        ui.close();
+                                    }
+                                    if changed && ui.button("Revert cell").clicked() {
+                                        match ins {
+                                            Some(k) => e.inserts[k][ci] = None,
+                                            None => {
+                                                e.cells.remove(&(i, ci));
+                                            }
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                match ins {
+                                    Some(k) => {
+                                        if ui.button("Remove new row").clicked() {
+                                            e.inserts.remove(k);
+                                            e.editing = None;
+                                            ui.close();
+                                        }
+                                    }
+                                    None => {
+                                        if ui.button("Duplicate as new row").clicked() {
+                                            let mut r: Vec<Option<Value>> = rows[i].as_array().cloned().unwrap_or_default().into_iter().map(Some).collect();
+                                            r.resize(cols.len(), None);
+                                            for (c, v) in e.cells.iter().filter(|(k, _)| k.0 == i) {
+                                                r[c.1] = Some(v.clone());
+                                            }
+                                            e.inserts.push(r);
+                                            ui.close();
+                                        }
+                                        if *keyed {
+                                            if deleted {
+                                                if ui.button("Undo delete").clicked() {
+                                                    e.deletes.remove(&i);
+                                                    ui.close();
+                                                }
+                                            } else if ui.button("Delete row").clicked() {
+                                                e.deletes.insert(i);
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                            }
                             if ui.button("Copy value").clicked() {
-                                ui.ctx().copy_text(match v {
-                                    Value::String(s) => s.clone(),
-                                    other => other.to_string(),
-                                });
+                                ui.ctx().copy_text(cell_text(&v));
                                 ui.close();
                             }
-                            if ui.button("Copy row as JSON").clicked() {
-                                ui.ctx().copy_text(r.to_string());
+                            if ins.is_none() {
+                                let col = cols[ci].clone();
+                                let quick = |op: usize, a: String| Cond { on: true, col: col.clone(), op, a, ..Default::default() };
+                                ui.menu_button("Filter", |ui| {
+                                    if v.is_null() {
+                                        if ui.button(format!("{} is null", cols[ci])).clicked() {
+                                            out.filter = Some(quick(10, String::new()));
+                                            ui.close();
+                                        }
+                                        if ui.button(format!("{} is not null", cols[ci])).clicked() {
+                                            out.filter = Some(quick(11, String::new()));
+                                            ui.close();
+                                        }
+                                    } else {
+                                        let t = cell_text(&v);
+                                        let short: String = if t.chars().count() > 30 { t.chars().take(29).chain(['…']).collect() } else { t.clone() };
+                                        for (op, label) in [(0usize, "="), (1, "<>"), (4, ">"), (2, "<"), (6, "contains")] {
+                                            if ui.button(format!("{} {label} {short}", cols[ci])).clicked() {
+                                                out.filter = Some(quick(op, t.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if ins.is_none() && ui.button("Copy row as JSON").clicked() {
+                                ui.ctx().copy_text(rows[i].to_string());
                                 ui.close();
                             }
                         });
@@ -991,4 +2005,114 @@ fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: O
             });
         });
     });
+    if let (Some((i, ci, v)), Some((e, _))) = (commit, edit) {
+        e.editing = None;
+        match i.checked_sub(rows.len()) {
+            Some(k) => {
+                if let Some(r) = e.inserts.get_mut(k) {
+                    r[ci] = Some(v);
+                }
+            }
+            None => {
+                if rows[i][ci] == v {
+                    e.cells.remove(&(i, ci));
+                } else {
+                    e.cells.insert((i, ci), v);
+                }
+            }
+        }
+    }
+}
+
+/// "[My] Name": the engine badge in its colour, like Strata's tree.
+fn conn_title(kind: &str, name: &str, p: &Palette) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let badge = TextFormat { font_id: egui::FontId::proportional(10.5), color: Color32::WHITE, background: kind_color(kind), ..Default::default() };
+    job.append(&format!(" {} ", kind_abbr(kind)), 0.0, badge);
+    job.append(name, 7.0, TextFormat { font_id: egui::FontId::new(13.0, crate::theme::semibold()), color: p.fg, ..Default::default() });
+    job
+}
+
+// ---------- query history ----------
+
+static HISTORY: std::sync::Mutex<Option<Vec<Value>>> = std::sync::Mutex::new(None);
+
+fn history_path() -> std::path::PathBuf {
+    dirs::config_dir().unwrap_or_default().join("DevSuite").join("native-db-history.json")
+}
+
+fn with_history<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
+    let mut g = HISTORY.lock().unwrap();
+    let list = g.get_or_insert_with(|| std::fs::read_to_string(history_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+    f(list)
+}
+
+fn history_save(list: &[Value]) {
+    let path = history_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(path, serde_json::to_string(list).unwrap_or_default());
+}
+
+fn history_list() -> Vec<Value> {
+    with_history(|l| l.clone())
+}
+
+/// Remembers a query that was run (the last 300; running one again moves it to the top).
+fn history_push(conn: &str, db: Option<&str>, sql: &str) {
+    let sql = sql.trim().to_string();
+    let at = chrono::Local::now().format("%d/%m %H:%M").to_string();
+    with_history(|l| {
+        l.retain(|h| h["sql"].as_str() != Some(sql.as_str()));
+        l.push(json!({ "sql": sql, "conn": conn, "db": db, "at": at }));
+        if l.len() > 300 {
+            let n = l.len() - 300;
+            l.drain(..n);
+        }
+        history_save(l);
+    });
+}
+
+fn history_clear() {
+    with_history(|l| {
+        l.clear();
+        history_save(l);
+    });
+}
+
+/// "Welcome to Strata DB Studio" with the product name in Strata's purple-blue.
+fn welcome_title(p: &Palette) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let font = egui::FontId::new(30.0, crate::theme::bold());
+    job.append("Welcome to ", 0.0, TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
+    job.append("Strata ", 0.0, TextFormat { font_id: font.clone(), color: Color32::from_rgb(0x8b, 0x5c, 0xf6), ..Default::default() });
+    job.append("DB Studio", 0.0, TextFormat { font_id: font, color: Color32::from_rgb(0x4f, 0xa8, 0xff), ..Default::default() });
+    job
+}
+
+/// A flat toolbar button that stays highlighted while its panel is open.
+fn toggle_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, on: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 36.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+    let (h, d) = kit::anim(ui, &resp);
+    if on {
+        ui.painter().rect_filled(rect, 6.0, kit::accent_bg(p));
+    } else if h > 0.0 || d > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h.max(d)));
+    }
+    let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, h) };
+    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), egui::vec2(15.0, 15.0)), icon, 15.0, if on { p.accent } else { kit::mix(p.fg2, p.accent, h) });
+    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+    resp
+}
+
+/// 441146 → "441K", like Navicat's row counts.
+fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{}K", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
 }
