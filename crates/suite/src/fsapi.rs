@@ -1,4 +1,10 @@
 //! File system API used by Code (VS Code-like editor) and Notepad.
+//!
+//! The editor may open any folder on the user's disks, so there is no root to confine paths to.
+//! Every path from a client still goes through [`safe_path`]: it must be an absolute local path,
+//! never a network (UNC) or device path (`\\server\share`, `\\?\`, `\\.\`), which could make the
+//! machine authenticate to a remote server or open a device, and never a reserved DOS device name
+//! or an NTFS alternate data stream. All file system work runs on the blocking thread pool.
 
 use crate::{err, AppState};
 use axum::{
@@ -11,11 +17,21 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 const MAX_READ: u64 = 50 * 1024 * 1024;
+/// Files bigger than this are skipped by "search in folder".
+const MAX_SEARCH_FILE: u64 = 4 * 1024 * 1024;
+/// Most entries one folder listing returns.
+const MAX_LIST: usize = 50_000;
+/// Most files "/fs/files" returns, whatever the client asks for.
+const MAX_FILES: usize = 200_000;
+/// Longest search pattern and the compiled regex size limit.
+const MAX_PATTERN: usize = 4096;
+const REGEX_SIZE_LIMIT: usize = 8 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,6 +49,81 @@ pub fn routes() -> Router<AppState> {
         .route("/fs/replace", post(replace))
 }
 
+// ---------- path checks ----------
+
+const RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Windows rules on a path string (platform independent so it can be tested anywhere).
+fn windows_problem(p: &str) -> Option<&'static str> {
+    let b = p.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return Some("network and device paths are not allowed");
+    }
+    if p.starts_with("\\??\\") {
+        return Some("network and device paths are not allowed");
+    }
+    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) {
+        return Some("path must be absolute (C:\\…)");
+    }
+    for comp in p[3..].split(['\\', '/']) {
+        if comp.contains(':') {
+            return Some("alternate data streams are not allowed");
+        }
+        if comp.contains(['<', '>', '"', '|', '?', '*']) || comp.chars().any(|c| (c as u32) < 32) {
+            return Some("invalid character in path");
+        }
+        // "CON", "con.txt", "NUL .log" all open the device, whatever the folder.
+        let stem = comp.split('.').next().unwrap_or("").trim_end_matches(' ');
+        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+            return Some("reserved device name in path");
+        }
+    }
+    None
+}
+
+/// Checks a path sent by a client before any file system call. See the module docs.
+pub(crate) fn safe_path(p: &str) -> Result<PathBuf, String> {
+    if p.is_empty() {
+        return Err("empty path".into());
+    }
+    if p.len() > 32_767 || p.contains('\0') {
+        return Err("bad path".into());
+    }
+    if cfg!(windows) {
+        if let Some(why) = windows_problem(p) {
+            return Err(why.into());
+        }
+    } else if !Path::new(p).is_absolute() {
+        return Err("path must be absolute".into());
+    }
+    Ok(PathBuf::from(p))
+}
+
+/// Runs file system work on the blocking pool so a slow disk or network drive never stalls the
+/// async workers.
+async fn blocking<F>(f: F) -> Response
+where
+    F: FnOnce() -> Response + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "file task failed"))
+}
+
+/// Reads at most `max` bytes of a regular file. Err(None) = too large.
+fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, Option<std::io::Error>> {
+    let f = std::fs::File::open(path).map_err(Some)?;
+    let mut buf = Vec::new();
+    // +1 so a file that grew past the limit since `metadata` is noticed.
+    f.take(max + 1).read_to_end(&mut buf).map_err(Some)?;
+    if buf.len() as u64 > max {
+        return Err(None);
+    }
+    Ok(buf)
+}
+
 #[derive(Deserialize)]
 struct PathQ {
     path: String,
@@ -42,53 +133,75 @@ fn mtime(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-async fn roots() -> Json<serde_json::Value> {
-    let mut drives = vec![];
-    if cfg!(windows) {
-        for c in b'A'..=b'Z' {
-            let d = format!("{}:\\", c as char);
-            if Path::new(&d).exists() {
-                drives.push(d);
+async fn roots() -> Response {
+    blocking(|| {
+        let mut drives = vec![];
+        if cfg!(windows) {
+            for c in b'A'..=b'Z' {
+                let d = format!("{}:\\", c as char);
+                if Path::new(&d).exists() {
+                    drives.push(d);
+                }
             }
+        } else {
+            drives.push("/".to_string());
         }
-    } else {
-        drives.push("/".to_string());
-    }
-    Json(json!({ "home": dirs::home_dir(), "drives": drives, "sep": std::path::MAIN_SEPARATOR.to_string() }))
+        Json(json!({ "home": dirs::home_dir(), "drives": drives, "sep": std::path::MAIN_SEPARATOR.to_string() })).into_response()
+    })
+    .await
 }
 
 async fn list(Query(q): Query<PathQ>) -> Response {
-    let rd = match std::fs::read_dir(&q.path) {
-        Ok(r) => r,
+    let path = match safe_path(&q.path) {
+        Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let mut out = vec![];
-    for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else { continue };
-        let meta = e.metadata().ok();
-        let dir = ft.is_dir() || (ft.is_symlink() && e.path().is_dir());
-        out.push(json!({
-            "name": e.file_name().to_string_lossy(),
-            "path": e.path(),
-            "dir": dir,
-            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
-            "mtime": meta.as_ref().map(mtime).unwrap_or(0),
-        }));
-    }
-    out.sort_by(|a, b| {
-        let (ad, bd) = (a["dir"].as_bool().unwrap(), b["dir"].as_bool().unwrap());
-        bd.cmp(&ad).then_with(|| {
-            a["name"].as_str().unwrap().to_lowercase().cmp(&b["name"].as_str().unwrap().to_lowercase())
-        })
-    });
-    Json(json!({ "path": q.path, "entries": out })).into_response()
+    blocking(move || {
+        let rd = match std::fs::read_dir(&path) {
+            Ok(r) => r,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e),
+        };
+        let mut out = vec![];
+        let mut truncated = false;
+        for e in rd.flatten() {
+            if out.len() >= MAX_LIST {
+                truncated = true;
+                break;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            let meta = e.metadata().ok();
+            let dir = ft.is_dir() || (ft.is_symlink() && e.path().is_dir());
+            out.push((
+                dir,
+                e.file_name().to_string_lossy().into_owned(),
+                json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "path": e.path(),
+                    "dir": dir,
+                    "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    "mtime": meta.as_ref().map(mtime).unwrap_or(0),
+                }),
+            ));
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        let entries: Vec<_> = out.into_iter().map(|(_, _, v)| v).collect();
+        let mut body = json!({ "path": q.path, "entries": entries });
+        if truncated {
+            body["truncated"] = json!(true);
+        }
+        Json(body).into_response()
+    })
+    .await
 }
 
 async fn stat(Query(q): Query<PathQ>) -> Response {
-    match std::fs::metadata(&q.path) {
+    // A refused path reads as "does not exist", keeping the response shape the UI expects.
+    let Ok(path) = safe_path(&q.path) else { return Json(json!({ "exists": false })).into_response() };
+    blocking(move || match std::fs::metadata(&path) {
         Ok(m) => Json(json!({ "exists": true, "dir": m.is_dir(), "size": m.len(), "mtime": mtime(&m) })).into_response(),
         Err(_) => Json(json!({ "exists": false })).into_response(),
-    }
+    })
+    .await
 }
 
 /// Decodes text, remembering the encoding so it can be written back the same way.
@@ -168,24 +281,41 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-async fn read(Query(q): Query<PathQ>) -> Response {
-    let meta = match std::fs::metadata(&q.path) {
-        Ok(m) => m,
-        Err(e) => return err(StatusCode::NOT_FOUND, e),
-    };
-    if meta.len() > MAX_READ {
-        return err(StatusCode::PAYLOAD_TOO_LARGE, format!("file is larger than {} MB", MAX_READ / 1024 / 1024));
+/// Metadata of a path that must be a regular file no bigger than MAX_READ.
+fn readable_file(path: &Path) -> Result<std::fs::Metadata, Response> {
+    let meta = std::fs::metadata(path).map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    if !meta.is_file() {
+        return Err(err(StatusCode::BAD_REQUEST, "not a file"));
     }
-    let bytes = match std::fs::read(&q.path) {
-        Ok(b) => b,
+    if meta.len() > MAX_READ {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, format!("file is larger than {} MB", MAX_READ / 1024 / 1024)));
+    }
+    Ok(meta)
+}
+
+async fn read(Query(q): Query<PathQ>) -> Response {
+    let path = match safe_path(&q.path) {
+        Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let Some((content, encoding)) = decode(&bytes) else {
-        return Json(json!({ "binary": true, "size": meta.len() })).into_response();
-    };
-    let eol = if content.contains("\r\n") { "CRLF" } else { "LF" };
-    Json(json!({ "content": content, "encoding": encoding, "eol": eol, "size": meta.len(), "mtime": mtime(&meta) }))
-        .into_response()
+    blocking(move || {
+        let meta = match readable_file(&path) {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+        let bytes = match read_capped(&path, MAX_READ) {
+            Ok(b) => b,
+            Err(None) => return err(StatusCode::PAYLOAD_TOO_LARGE, format!("file is larger than {} MB", MAX_READ / 1024 / 1024)),
+            Err(Some(e)) => return err(StatusCode::BAD_REQUEST, e),
+        };
+        let size = bytes.len() as u64;
+        let Some((content, encoding)) = decode(&bytes) else {
+            return Json(json!({ "binary": true, "size": size })).into_response();
+        };
+        let eol = if content.contains("\r\n") { "CRLF" } else { "LF" };
+        Json(json!({ "content": content, "encoding": encoding, "eol": eol, "size": size, "mtime": mtime(&meta) })).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -197,17 +327,27 @@ struct WriteReq {
 }
 
 async fn write(Json(r): Json<WriteReq>) -> Response {
-    let bytes = encode(&r.content, r.encoding.as_deref().unwrap_or("utf-8"));
-    if let Some(parent) = Path::new(&r.path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(&r.path, bytes) {
-        Ok(()) => {
-            let m = std::fs::metadata(&r.path).ok();
-            Json(json!({ "ok": true, "mtime": m.as_ref().map(mtime) })).into_response()
+    let path = match safe_path(&r.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    blocking(move || {
+        let bytes = encode(&r.content, r.encoding.as_deref().unwrap_or("utf-8"));
+        if path.is_dir() {
+            return err(StatusCode::BAD_REQUEST, "is a folder");
         }
-        Err(e) => err(StatusCode::BAD_REQUEST, e),
-    }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                let m = std::fs::metadata(&path).ok();
+                Json(json!({ "ok": true, "mtime": m.as_ref().map(mtime) })).into_response()
+            }
+            Err(e) => err(StatusCode::BAD_REQUEST, e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -218,19 +358,28 @@ struct CreateReq {
 }
 
 async fn create(Json(r): Json<CreateReq>) -> Response {
-    let p = Path::new(&r.path);
-    if p.exists() {
-        return err(StatusCode::CONFLICT, "already exists");
-    }
-    let res = if r.dir {
-        std::fs::create_dir_all(p)
-    } else {
-        p.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(p, b""))
+    let p = match safe_path(&r.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    match res {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, e),
-    }
+    blocking(move || {
+        if p.exists() {
+            return err(StatusCode::CONFLICT, "already exists");
+        }
+        let res = if r.dir {
+            std::fs::create_dir_all(&p)
+        } else {
+            p.parent().map(std::fs::create_dir_all).transpose().and_then(|_| {
+                // create_new: never truncate a file that appeared since the check above.
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map(|_| ())
+            })
+        };
+        match res {
+            Ok(()) => Json(json!({ "ok": true })).into_response(),
+            Err(e) => err(StatusCode::BAD_REQUEST, e),
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -240,22 +389,75 @@ struct RenameReq {
 }
 
 async fn rename(Json(r): Json<RenameReq>) -> Response {
-    if Path::new(&r.to).exists() {
-        return err(StatusCode::CONFLICT, "target already exists");
+    let (from, to) = match (safe_path(&r.from), safe_path(&r.to)) {
+        (Ok(f), Ok(t)) => (f, t),
+        (Err(e), _) | (_, Err(e)) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    if is_protected(&from) {
+        return err(StatusCode::BAD_REQUEST, "cannot move a drive root or the home folder");
     }
-    match std::fs::rename(&r.from, &r.to) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    blocking(move || {
+        if to.exists() {
+            return err(StatusCode::CONFLICT, "target already exists");
+        }
+        match std::fs::rename(&from, &to) {
+            Ok(()) => Json(json!({ "ok": true })).into_response(),
+            Err(e) => err(StatusCode::BAD_REQUEST, e),
+        }
+    })
+    .await
+}
+
+/// Drive roots ("C:\", "/") and the user's home folder are never deleted or moved.
+fn is_protected(p: &Path) -> bool {
+    let p = lexical(p);
+    if p.parent().is_none() {
+        return true;
     }
+    let same = |a: &Path, b: &Path| {
+        let (a, b) = (a.to_string_lossy().replace('/', "\\"), b.to_string_lossy().replace('/', "\\"));
+        if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
+    };
+    dirs::home_dir().is_some_and(|h| same(&lexical(&h), &p))
+}
+
+/// Resolves "." and ".." without touching the disk ("C:\x\.." is "C:\").
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 async fn delete(Json(r): Json<PathQ>) -> Response {
-    let p = Path::new(&r.path);
-    let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-    match res {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    let p = match safe_path(&r.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    if is_protected(&p) {
+        return err(StatusCode::BAD_REQUEST, "cannot delete a drive root or the home folder");
     }
+    blocking(move || {
+        // symlink_metadata: a link to a folder is removed as a link, its target is left alone.
+        let res = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+            Ok(_) => std::fs::remove_file(&p).or_else(|e| if p.is_dir() { std::fs::remove_dir(&p) } else { Err(e) }),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(()) => Json(json!({ "ok": true })).into_response(),
+            Err(e) => err(StatusCode::BAD_REQUEST, e),
+        }
+    })
+    .await
 }
 
 fn walker(root: &Path) -> ignore::Walk {
@@ -264,6 +466,7 @@ fn walker(root: &Path) -> ignore::Walk {
         .git_ignore(true)
         .git_global(false)
         .require_git(false)
+        .follow_links(false)
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
             !(n == ".git" || n == "node_modules" || n == "target")
@@ -279,8 +482,11 @@ struct FilesQ {
 }
 
 async fn files(Query(q): Query<FilesQ>) -> Response {
-    let limit = q.limit.unwrap_or(30000);
-    let root = PathBuf::from(&q.root);
+    let limit = q.limit.unwrap_or(30000).clamp(1, MAX_FILES);
+    let root = match safe_path(&q.root) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let res = tokio::task::spawn_blocking(move || {
         let mut out = vec![];
         for e in walker(&root).flatten() {
@@ -301,27 +507,49 @@ async fn files(Query(q): Query<FilesQ>) -> Response {
 }
 
 /// Raw bytes with a guessed content type (image preview in Code).
+///
+/// These are the user's files, served from the suite's own origin: an HTML or SVG file opened here
+/// must not run scripts there (it could read the session token), hence the sandbox CSP.
 async fn raw(Query(q): Query<PathQ>) -> Response {
-    match std::fs::metadata(&q.path) {
-        Ok(m) if m.len() > MAX_READ => return err(StatusCode::PAYLOAD_TOO_LARGE, "file too large"),
-        Err(e) => return err(StatusCode::NOT_FOUND, e),
-        _ => {}
-    }
-    match std::fs::read(&q.path) {
-        Ok(b) => {
-            let mime = mime_guess::from_path(&q.path).first_or_octet_stream();
-            ([(axum::http::header::CONTENT_TYPE, mime.as_ref().to_string())], b).into_response()
+    let path = match safe_path(&q.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    blocking(move || {
+        if let Err(r) = readable_file(&path) {
+            return r;
         }
-        Err(e) => err(StatusCode::BAD_REQUEST, e),
-    }
+        match read_capped(&path, MAX_READ) {
+            Ok(b) => {
+                let mime = mime_guess::from_path(&path).first_or_octet_stream();
+                (
+                    [
+                        (axum::http::header::CONTENT_TYPE, mime.as_ref().to_string()),
+                        (axum::http::header::CONTENT_SECURITY_POLICY, RAW_CSP.to_string()),
+                        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    ],
+                    b,
+                )
+                    .into_response()
+            }
+            Err(None) => err(StatusCode::PAYLOAD_TOO_LARGE, "file too large"),
+            Err(Some(e)) => err(StatusCode::BAD_REQUEST, e),
+        }
+    })
+    .await
 }
 
-fn build_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, regex::Error> {
+const RAW_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
+
+fn build_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, String> {
+    if q.len() > MAX_PATTERN {
+        return Err("search text is too long".into());
+    }
     let mut pat = if regex { q.to_string() } else { regex::escape(q) };
     if word {
-        pat = format!(r"\b{pat}\b");
+        pat = format!(r"\b(?:{pat})\b");
     }
-    regex::RegexBuilder::new(&pat).case_insensitive(!case).build()
+    regex::RegexBuilder::new(&pat).case_insensitive(!case).size_limit(REGEX_SIZE_LIMIT).build().map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -340,6 +568,9 @@ struct ReplaceReq {
 
 /// Replace in files: rewrites each listed text file, keeping its encoding. Returns the count.
 async fn replace(Json(r): Json<ReplaceReq>) -> Response {
+    if r.q.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "empty search text");
+    }
     let re = match build_regex(&r.q, r.regex, r.case, r.word) {
         Ok(re) => re,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
@@ -347,7 +578,12 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let (mut files, mut count, mut errors) = (0usize, 0usize, vec![]);
         for p in &r.paths {
-            let Ok(bytes) = std::fs::read(p) else { errors.push(p.clone()); continue };
+            let Ok(path) = safe_path(p) else { errors.push(p.clone()); continue };
+            if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+                errors.push(p.clone());
+                continue;
+            }
+            let Ok(bytes) = read_capped(&path, MAX_READ) else { errors.push(p.clone()); continue };
             let Some((text, enc)) = decode(&bytes) else { continue };
             let n = re.find_iter(&text).count();
             if n == 0 {
@@ -355,7 +591,7 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
             }
             // Literal replacement unless regex mode (where $1 group references are allowed).
             let out = if r.regex { re.replace_all(&text, r.replacement.as_str()) } else { re.replace_all(&text, regex::NoExpand(&r.replacement)) };
-            if std::fs::write(p, encode(&out, enc)).is_ok() {
+            if std::fs::write(&path, encode(&out, enc)).is_ok() {
                 files += 1;
                 count += n;
             } else {
@@ -365,7 +601,7 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
         json!({ "files": files, "count": count, "errors": errors })
     })
     .await
-    .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+    .unwrap_or_else(|_| json!({ "error": "replace task failed" }));
     Json(res).into_response()
 }
 
@@ -386,7 +622,10 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let root = PathBuf::from(&q.root);
+    let root = match safe_path(&q.root) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let res = tokio::task::spawn_blocking(move || {
         let mut out = vec![];
         let mut total = 0usize;
@@ -394,10 +633,10 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
-            if e.metadata().map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(true) {
+            if e.metadata().map(|m| m.len() > MAX_SEARCH_FILE).unwrap_or(true) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(e.path()) else { continue };
+            let Ok(bytes) = read_capped(e.path(), MAX_SEARCH_FILE) else { continue };
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 continue;
             }
@@ -425,4 +664,116 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
     .await
     .unwrap_or_default();
     Json(json!({ "results": res.0, "total": res.1 })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_refused() {
+        for bad in [
+            r"\\server\share\x.txt",
+            r"//server/share/x.txt",
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\PhysicalDrive0",
+            r"\\?\UNC\server\share",
+            r"\??\C:\x",
+            r"\/server/share",
+            r"relative\file.txt",
+            r"C:file.txt",
+            r"\Windows\win.ini",
+            r"C:\x\file.txt:secret",
+            r"C:\x\file.txt::$DATA",
+            r"C:\x\CON",
+            r"C:\x\con.txt",
+            r"C:\x\NUL .log",
+            r"C:\x\com1",
+            r"C:\x\LPT9.c",
+            r"C:\x\CONIN$",
+            r"C:\x\a*b",
+            r"C:\x\a?b",
+            "C:\\x\\a\u{1}b",
+        ] {
+            assert!(windows_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn windows_paths_allowed() {
+        for ok in [r"C:\Users\me\project\main.rs", "D:/src/app/index.ts", r"C:\", r"C:\x\console.log", r"C:\x\..\y\a.txt", r"C:\x\com10", r"C:\x\nulled.rs", r"C:\Users\me\Tài liệu\ghi chú.md"] {
+            assert_eq!(windows_problem(ok), None, "{ok}");
+        }
+    }
+
+    #[test]
+    fn safe_path_basics() {
+        assert!(safe_path("").is_err());
+        assert!(safe_path("a\0b").is_err());
+        assert!(safe_path(&"a".repeat(40_000)).is_err());
+        let abs = if cfg!(windows) { r"C:\x\y.txt" } else { "/x/y.txt" };
+        assert_eq!(safe_path(abs).unwrap(), PathBuf::from(abs));
+        assert!(safe_path("y.txt").is_err());
+    }
+
+    #[test]
+    fn protected_paths() {
+        if cfg!(windows) {
+            assert!(is_protected(Path::new(r"C:\")));
+            assert!(is_protected(Path::new("C:/")));
+            assert!(is_protected(Path::new(r"C:\x\..")));
+            assert!(is_protected(Path::new(r"C:\x\y\..\..\.")));
+            assert!(!is_protected(Path::new(r"C:\x")));
+        } else {
+            assert!(is_protected(Path::new("/")));
+            assert!(is_protected(Path::new("/tmp/..")));
+            assert!(!is_protected(Path::new("/tmp/x")));
+        }
+        if let Some(h) = dirs::home_dir() {
+            assert!(is_protected(&h));
+            assert!(!is_protected(&h.join("project")));
+        }
+    }
+
+    #[test]
+    fn capped_reads() {
+        let dir = std::env::temp_dir().join(format!("devsuite-fsapi-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"0123456789").unwrap();
+        assert_eq!(read_capped(&f, 10).unwrap(), b"0123456789");
+        assert!(matches!(read_capped(&f, 9), Err(None)));
+        assert!(matches!(read_capped(&dir.join("missing"), 9), Err(Some(_))));
+        assert!(readable_file(&dir).is_err(), "a folder is not a readable file");
+        assert!(readable_file(&f).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_limits() {
+        assert!(build_regex(&"a".repeat(MAX_PATTERN + 1), false, false, false).is_err());
+        assert!(build_regex("a{1000}{1000}", true, false, false).is_err(), "huge regex is refused, not compiled");
+        assert!(build_regex("(", true, false, false).is_err());
+        // Whole-word wraps alternations as a group.
+        let re = build_regex("ab|cd", true, true, true).unwrap();
+        assert!(re.is_match("x cd y"));
+        assert!(!re.is_match("abc"));
+    }
+
+    #[test]
+    fn decode_roundtrip() {
+        for enc in ["utf-8", "utf-8-bom", "utf-16le", "utf-16be"] {
+            let bytes = encode("xin chào\r\n", enc);
+            assert_eq!(decode(&bytes), Some(("xin chào\r\n".to_string(), enc)));
+        }
+        assert_eq!(decode(b"a\0b"), None);
+        assert_eq!(base64_decode("aGk="), b"hi");
+        assert_eq!(base64_decode("!!"), b"");
+    }
+
+    #[test]
+    fn raw_csp_sandboxes_scripts() {
+        assert!(RAW_CSP.contains("sandbox"));
+        assert!(RAW_CSP.contains("default-src 'none'"));
+    }
 }

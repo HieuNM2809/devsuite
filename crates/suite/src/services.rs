@@ -38,6 +38,11 @@ impl Services {
         let save_dialog: Option<strata_server::SaveDialog> =
             dialog.map(|d| std::sync::Arc::new(move |name: String| d("save", &name)) as strata_server::SaveDialog);
         // ---- Strata (database client) -------------------------------------------------
+        // Strata listens on a real loopback port even when the suite itself runs without a token
+        // (the native app calls the suite in-process). A tokenless database server on a port any
+        // web page can scan for would expose saved connections, so it always gets one; the UI
+        // reaches it through strata_url(), which carries the token.
+        let token = strata_token(token);
         let strata_state = strata_server::build_state(&strata_server::ServerOptions {
             data_dir: None, // share connection profiles with the standalone Strata app
             token: token.clone(),
@@ -113,34 +118,46 @@ impl Drop for Services {
     }
 }
 
-/// Minimal HTTP/1.1 POST to the local Relay server. Returns (status, set-cookie relay_sid, body).
-async fn relay_post(port: u16, path: &str, body: &str) -> anyhow::Result<(u16, Option<String>, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-    let req = format!(
-        "POST {path} HTTP/1.1
-Host: 127.0.0.1:{port}
-Content-Type: application/json
-X-Relay: 1
-Content-Length: {}
-Connection: close
+/// The token Strata's loopback server is started with: the suite's, or a fresh random one.
+fn strata_token(token: Option<String>) -> Option<String> {
+    Some(token.filter(|t| !t.is_empty()).unwrap_or_else(crate::random_token))
+}
 
-{body}",
+/// Most bytes read back from the local Relay server for one sign-in request.
+const MAX_RELAY_RESPONSE: u64 = 1024 * 1024;
+
+/// The raw HTTP/1.1 request `relay_post` sends. Line ends are explicit CRLF (as HTTP requires),
+/// not whatever line ends the source file was checked out with.
+fn relay_request(port: u16, path: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Relay: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    );
-    s.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, rest) = text.split_once("
+    )
+}
 
-").unwrap_or((&text, ""));
+/// Status, relay_sid cookie and body of a raw HTTP response (CRLF or bare LF line ends).
+fn parse_relay_response(text: &str) -> (u16, Option<String>, String) {
+    let (head, rest) = text.split_once("\r\n\r\n").or_else(|| text.split_once("\n\n")).unwrap_or((text, ""));
     let status = head.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
     let sid = head.lines().filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).find_map(|l| {
         let v = l.split_once(':')?.1.trim();
-        v.strip_prefix("relay_sid=").map(|t| t.split(';').next().unwrap_or("").to_string()).filter(|t| !t.is_empty())
+        v.strip_prefix("relay_sid=").map(|t| t.split(';').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty())
     });
-    Ok((status, sid, rest.to_string()))
+    (status, sid, rest.to_string())
+}
+
+/// Minimal HTTP/1.1 POST to the local Relay server. Returns (status, set-cookie relay_sid, body).
+async fn relay_post(port: u16, path: &str, body: &str) -> anyhow::Result<(u16, Option<String>, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        s.write_all(relay_request(port, path, body).as_bytes()).await?;
+        let mut buf = Vec::new();
+        s.take(MAX_RELAY_RESPONSE).read_to_end(&mut buf).await?;
+        anyhow::Ok(parse_relay_response(&String::from_utf8_lossy(&buf)))
+    };
+    // A Relay that accepts but never answers must not hold up DevSuite's start.
+    tokio::time::timeout(std::time::Duration::from_secs(15), fut).await.map_err(|_| anyhow::anyhow!("api client did not answer"))?
 }
 
 /// Signs DevSuite in to Relay with its own built-in account, creating it on first run, so the
@@ -199,8 +216,14 @@ async fn start_relay(data_dir: &Path) -> anyhow::Result<(u16, tokio::process::Ch
     let root = data_dir.join("relay");
     let public = root.join("public");
     let seed = root.join("seed");
-    extract::<RelayPublic>(&public)?;
-    extract::<RelaySeed>(&seed)?;
+    {
+        let (public, seed) = (public.clone(), seed.clone());
+        tokio::task::spawn_blocking(move || {
+            extract::<RelayPublic>(&public)?;
+            extract::<RelaySeed>(&seed)
+        })
+        .await??;
+    }
     if !public.join("index.html").is_file() {
         anyhow::bail!("relay UI was not embedded at build time");
     }
@@ -288,5 +311,38 @@ mod job {
                 CloseHandle(p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strata_always_gets_a_token() {
+        assert_eq!(strata_token(Some("abc".into())).as_deref(), Some("abc"));
+        let t = strata_token(None).unwrap();
+        assert_eq!(t.len(), 48);
+        assert_ne!(strata_token(None).unwrap(), t);
+        assert!(!strata_token(Some(String::new())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn relay_request_uses_crlf() {
+        let r = relay_request(5000, "/api/login", "{}");
+        assert!(r.starts_with("POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n"));
+        assert!(r.ends_with("Connection: close\r\n\r\n{}"));
+        assert!(!r.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn relay_response_parsing() {
+        let crlf = "HTTP/1.1 200 OK\r\nSet-Cookie: relay_sid=abc123; HttpOnly; Path=/\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        assert_eq!(parse_relay_response(crlf), (200, Some("abc123".into()), "{\"ok\":true}".into()));
+        let lf = "HTTP/1.1 401 Unauthorized\nset-cookie: other=1\n\n{}";
+        assert_eq!(parse_relay_response(lf), (401, None, "{}".into()));
+        assert_eq!(parse_relay_response(""), (0, None, String::new()));
+        assert_eq!(parse_relay_response("garbage"), (0, None, String::new()));
+        assert_eq!(parse_relay_response("HTTP/1.1 200 OK\r\nSet-Cookie: relay_sid=; Path=/\r\n\r\n").1, None);
     }
 }
