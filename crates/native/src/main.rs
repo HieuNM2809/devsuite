@@ -33,6 +33,7 @@ mod vietkey;
 mod vnengine;
 #[allow(dead_code)] mod tb_env;
 #[allow(dead_code)] mod tb_json;
+#[allow(dead_code)] mod tb_calc;
 #[allow(dead_code)] mod tb_snippets;
 #[allow(dead_code)] mod tb_encode;
 #[allow(dead_code)] mod tb_color;
