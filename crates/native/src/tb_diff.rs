@@ -1,0 +1,1878 @@
+//! Toolbox page "So sánh văn bản": two texts side by side or as one unified list, with word or
+//! character highlights inside changed lines, options to ignore whitespace / case / blank lines,
+//! next / previous change, a minimap and a patch (unified diff) to copy or save.
+//!
+//! The diff runs on a worker thread (Myers, linear space, after dropping lines found on one side
+//! only) and the views draw only the rows on screen, so 20 000-line files stay smooth.
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+
+pub use engine::{Diff, Kind, Opts};
+
+// =============================================================================================
+// The diff engine: std only, no egui, so it can be tested on its own.
+
+pub mod engine {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::ops::Range;
+
+    /// What the comparison ignores.
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+    pub struct Opts {
+        /// Every whitespace character (like `diff -w`).
+        pub ws: bool,
+        /// Upper / lower case.
+        pub case: bool,
+        /// Lines that are empty or only whitespace.
+        pub blank: bool,
+    }
+
+    /// The kind of a side-by-side row.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Kind {
+        /// The same line on both sides (under the options).
+        Same,
+        /// A blank line the options leave out (one side or both).
+        Ign,
+        /// Only on the left.
+        Del,
+        /// Only on the right.
+        Ins,
+        /// Changed: a left line paired with a right line.
+        Mod,
+    }
+
+    impl Kind {
+        pub fn change(self) -> bool {
+            matches!(self, Kind::Del | Kind::Ins | Kind::Mod)
+        }
+    }
+
+    /// One row of the side-by-side view: a left line, a right line or both (0-based indices).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Row {
+        pub kind: Kind,
+        pub l: Option<u32>,
+        pub r: Option<u32>,
+    }
+
+    /// One line of the unified view / patch: `b' '`, `b'-'` or `b'+'`.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct ULine {
+        pub sign: u8,
+        pub l: Option<u32>,
+        pub r: Option<u32>,
+        /// The side-by-side row it comes from (for the word highlights).
+        pub row: u32,
+        /// A real change (ignored blank lines are not).
+        pub change: bool,
+    }
+
+    /// A finished comparison.
+    #[derive(Default, Debug)]
+    pub struct Diff {
+        pub left: Vec<String>,
+        pub right: Vec<String>,
+        /// Whether each text ends with a newline.
+        pub left_nl: bool,
+        pub right_nl: bool,
+        pub rows: Vec<Row>,
+        pub ulines: Vec<ULine>,
+        /// The changes: runs of changed rows / changed unified lines (one to one).
+        pub blocks: Vec<Range<u32>>,
+        pub ublocks: Vec<Range<u32>>,
+        /// Lines added (right side) and removed (left side).
+        pub added: usize,
+        pub removed: usize,
+        pub opts: Opts,
+    }
+
+    /// Splits a text into lines without their endings (`\n` or `\r\n`); also says whether the
+    /// text ends with a newline. A leading BOM is dropped.
+    pub fn split_lines(s: &str) -> (Vec<String>, bool) {
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+        if s.is_empty() {
+            return (Vec::new(), true);
+        }
+        let nl = s.ends_with('\n');
+        let body = if nl { &s[..s.len() - 1] } else { s };
+        (body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect(), nl)
+    }
+
+    pub fn is_blank(l: &str) -> bool {
+        l.trim().is_empty()
+    }
+
+    /// The text a line is compared by.
+    fn key_text(l: &str, o: Opts) -> Cow<'_, str> {
+        let mut s = Cow::Borrowed(l);
+        if o.ws && l.chars().any(char::is_whitespace) {
+            s = Cow::Owned(l.chars().filter(|c| !c.is_whitespace()).collect());
+        }
+        if o.case {
+            s = Cow::Owned(s.to_lowercase());
+        }
+        s
+    }
+
+    /// A line left out of the matching.
+    const SKIP: u32 = u32::MAX;
+
+    /// Interns strings into small ids so the diff compares integers.
+    #[derive(Default)]
+    struct Interner(HashMap<String, u32>);
+
+    impl Interner {
+        fn id(&mut self, s: Cow<'_, str>) -> u32 {
+            if let Some(&v) = self.0.get(s.as_ref()) {
+                return v;
+            }
+            let v = self.0.len() as u32;
+            self.0.insert(s.into_owned(), v);
+            v
+        }
+    }
+
+    /// Compares two texts.
+    pub fn diff_texts(a: &str, b: &str, o: Opts) -> Diff {
+        let (left, left_nl) = split_lines(a);
+        let (right, right_nl) = split_lines(b);
+        diff_lines(left, left_nl, right, right_nl, o)
+    }
+
+    /// Compares two lists of lines.
+    pub fn diff_lines(left: Vec<String>, left_nl: bool, right: Vec<String>, right_nl: bool, o: Opts) -> Diff {
+        let mut ids = Interner::default();
+        let mut key = |l: &String| if o.blank && is_blank(l) { SKIP } else { ids.id(key_text(l, o)) };
+        let ka: Vec<u32> = left.iter().map(&mut key).collect();
+        let kb: Vec<u32> = right.iter().map(&mut key).collect();
+        let pairs = match_seq(&ka, &kb);
+
+        let (n, m) = (left.len(), right.len());
+        let mut rows = Vec::with_capacity(n.max(m) + 16);
+        let (mut i, mut j) = (0usize, 0usize);
+        for &(pa, pb) in pairs.iter().chain(std::iter::once(&(n, m))) {
+            gap(&left, &right, i..pa, j..pb, o.blank, &mut rows);
+            if pa < n && pb < m {
+                rows.push(Row { kind: Kind::Same, l: Some(pa as u32), r: Some(pb as u32) });
+            }
+            i = pa + 1;
+            j = pb + 1;
+        }
+
+        let blocks = runs(rows.len(), |k| rows[k].kind.change());
+        let mut added = 0;
+        let mut removed = 0;
+        for r in rows.iter().filter(|r| r.kind.change()) {
+            added += r.r.is_some() as usize;
+            removed += r.l.is_some() as usize;
+        }
+        let ulines = unify(&rows);
+        let ublocks = runs(ulines.len(), |k| ulines[k].change);
+        Diff { left, right, left_nl, right_nl, rows, ulines, blocks, ublocks, added, removed, opts: o }
+    }
+
+    /// The rows between two matched lines: changed lines paired in order, ignored blank lines
+    /// kept apart so they never pair with a real line.
+    fn gap(left: &[String], right: &[String], a: Range<usize>, b: Range<usize>, blank: bool, rows: &mut Vec<Row>) {
+        let (mut i, mut j) = (a.start, b.start);
+        while i < a.end || j < b.end {
+            let lb = blank && i < a.end && is_blank(&left[i]);
+            let rb = blank && j < b.end && is_blank(&right[j]);
+            let (kind, l, r) = if lb && rb {
+                (Kind::Ign, Some(i), Some(j))
+            } else if lb {
+                (Kind::Ign, Some(i), None)
+            } else if rb {
+                (Kind::Ign, None, Some(j))
+            } else if i < a.end && j < b.end {
+                (Kind::Mod, Some(i), Some(j))
+            } else if i < a.end {
+                (Kind::Del, Some(i), None)
+            } else {
+                (Kind::Ins, None, Some(j))
+            };
+            i += l.is_some() as usize;
+            j += r.is_some() as usize;
+            rows.push(Row { kind, l: l.map(|x| x as u32), r: r.map(|x| x as u32) });
+        }
+    }
+
+    /// Maximal runs of indices where `f` holds.
+    fn runs(n: usize, f: impl Fn(usize) -> bool) -> Vec<Range<u32>> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < n {
+            if f(k) {
+                let s = k;
+                while k < n && f(k) {
+                    k += 1;
+                }
+                out.push(s as u32..k as u32);
+            } else {
+                k += 1;
+            }
+        }
+        out
+    }
+
+    /// The unified lines: each run of changed rows as its removed lines, then its added lines.
+    fn unify(rows: &[Row]) -> Vec<ULine> {
+        let mut out = Vec::with_capacity(rows.len() + rows.len() / 4);
+        let mut k = 0;
+        while k < rows.len() {
+            let r = rows[k];
+            if r.kind.change() {
+                let s = k;
+                while k < rows.len() && rows[k].kind.change() {
+                    k += 1;
+                }
+                for (q, row) in rows[s..k].iter().enumerate() {
+                    if let Some(l) = row.l {
+                        out.push(ULine { sign: b'-', l: Some(l), r: None, row: (s + q) as u32, change: true });
+                    }
+                }
+                for (q, row) in rows[s..k].iter().enumerate() {
+                    if let Some(x) = row.r {
+                        out.push(ULine { sign: b'+', l: None, r: Some(x), row: (s + q) as u32, change: true });
+                    }
+                }
+                continue;
+            }
+            let sign = match (r.l, r.r) {
+                (Some(_), Some(_)) => b' ',
+                (Some(_), None) => b'-',
+                _ => b'+',
+            };
+            out.push(ULine { sign, l: r.l, r: r.r, row: k as u32, change: false });
+            k += 1;
+        }
+        out
+    }
+
+    /// The matched pairs (a longest common subsequence, in order) of two id sequences. Ids found
+    /// on one side only (and `SKIP`) are dropped first: they can never match, and dropping them
+    /// keeps Myers fast on files that are mostly different.
+    pub fn match_seq(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
+        let top = a.iter().chain(b).filter(|&&x| x != SKIP).max().map_or(0, |&x| x as usize + 1);
+        let mut in_a = vec![false; top];
+        let mut in_b = vec![false; top];
+        a.iter().filter(|&&x| x != SKIP).for_each(|&x| in_a[x as usize] = true);
+        b.iter().filter(|&&x| x != SKIP).for_each(|&x| in_b[x as usize] = true);
+        let ai: Vec<usize> = (0..a.len()).filter(|&i| a[i] != SKIP && in_b[a[i] as usize]).collect();
+        let bi: Vec<usize> = (0..b.len()).filter(|&j| b[j] != SKIP && in_a[b[j] as usize]).collect();
+        let ak: Vec<u32> = ai.iter().map(|&i| a[i]).collect();
+        let bk: Vec<u32> = bi.iter().map(|&j| b[j]).collect();
+        myers(&ak, &bk).into_iter().map(|(x, y)| (ai[x], bi[y])).collect()
+    }
+
+    /// The `V` array of Myers' algorithm, indexed by diagonal k (may be negative).
+    struct V {
+        off: isize,
+        v: Vec<isize>,
+    }
+
+    impl V {
+        fn new(d_max: usize) -> V {
+            V { off: d_max as isize + 1, v: vec![0; 2 * d_max + 3] }
+        }
+        fn get(&self, k: isize) -> isize {
+            self.v[(k + self.off) as usize]
+        }
+        fn set(&mut self, k: isize, x: isize) {
+            self.v[(k + self.off) as usize] = x;
+        }
+    }
+
+    /// How many steps one comparison may take before the rest of a block is shown as removed
+    /// and added lines instead (keeps pathological inputs bounded).
+    const WORK: u64 = 80_000_000;
+
+    /// Myers' O((N+M)D) diff in linear space (divide and conquer on the middle snake). Returns
+    /// the matched pairs in order.
+    pub fn myers(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
+        let d_max = (a.len() + b.len()).div_ceil(2) + 1;
+        let mut vf = V::new(d_max);
+        let mut vb = V::new(d_max);
+        let mut out = Vec::new();
+        let mut work = WORK;
+        conquer(a, 0..a.len(), b, 0..b.len(), &mut vf, &mut vb, &mut work, &mut out);
+        out
+    }
+
+    fn prefix(a: &[u32], b: &[u32]) -> usize {
+        a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    }
+
+    fn suffix(a: &[u32], b: &[u32]) -> usize {
+        a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conquer(a: &[u32], mut ar: Range<usize>, b: &[u32], mut br: Range<usize>, vf: &mut V, vb: &mut V, work: &mut u64, out: &mut Vec<(usize, usize)>) {
+        let p = prefix(&a[ar.clone()], &b[br.clone()]);
+        out.extend((0..p).map(|i| (ar.start + i, br.start + i)));
+        ar.start += p;
+        br.start += p;
+        let s = suffix(&a[ar.clone()], &b[br.clone()]);
+        ar.end -= s;
+        br.end -= s;
+        if !ar.is_empty() && !br.is_empty() {
+            if let Some((x, y)) = middle_snake(&a[ar.clone()], &b[br.clone()], vf, vb, work) {
+                let whole = x == ar.len() && y == br.len();
+                if (x > 0 || y > 0) && !whole {
+                    conquer(a, ar.start..ar.start + x, b, br.start..br.start + y, vf, vb, work, out);
+                    conquer(a, ar.start + x..ar.end, b, br.start + y..br.end, vf, vb, work, out);
+                }
+            }
+        }
+        out.extend((0..s).map(|i| (ar.end + i, br.end + i)));
+    }
+
+    /// The start of the middle snake of the shortest edit script, or None when the work budget
+    /// runs out.
+    fn middle_snake(a: &[u32], b: &[u32], vf: &mut V, vb: &mut V, work: &mut u64) -> Option<(usize, usize)> {
+        let n = a.len() as isize;
+        let m = b.len() as isize;
+        let delta = n - m;
+        let odd = delta & 1 == 1;
+        vf.set(1, 0);
+        vb.set(1, 0);
+        let d_max = (n + m + 1) / 2 + 1;
+        let ok = |x: isize, y: isize| (0..=n).contains(&x) && (0..=m).contains(&y);
+        // Past this many edits the search stops and splits at the forward path that got
+        // furthest (like GNU diff's "too expensive" heuristic): not always minimal, but bounded.
+        let too_expensive = (((n + m) as f64).sqrt() as isize * 4).max(1024);
+        for d in 0..d_max {
+            if *work == 0 {
+                return None;
+            }
+            if d > too_expensive {
+                let mut best: Option<(isize, isize, isize)> = None;
+                let mut k = d - 1;
+                while k >= -(d - 1) {
+                    let x = vf.get(k).min(n);
+                    let y = x - k;
+                    if ok(x, y) && (x, y) != (0, 0) && (x, y) != (n, m) && best.is_none_or(|b| x + y > b.0) {
+                        best = Some((x + y, x, y));
+                    }
+                    k -= 2;
+                }
+                return best.map(|(_, x, y)| (x as usize, y as usize));
+            }
+            *work = work.saturating_sub(2 * d as u64 + 2);
+            // Forward.
+            let mut k = d;
+            while k >= -d {
+                let mut x = if k == -d || (k != d && vf.get(k - 1) < vf.get(k + 1)) { vf.get(k + 1) } else { vf.get(k - 1) + 1 };
+                let y = x - k;
+                let (x0, y0) = (x, y);
+                if x < n && y < m && y >= 0 && x >= 0 {
+                    let adv = prefix(&a[x as usize..], &b[y as usize..]);
+                    *work = work.saturating_sub(adv as u64);
+                    x += adv as isize;
+                }
+                vf.set(k, x);
+                if odd && (k - delta).abs() < d && x + vb.get(-(k - delta)) >= n {
+                    return ok(x0, y0).then_some((x0 as usize, y0 as usize));
+                }
+                k -= 2;
+            }
+            // Backward.
+            let mut k = d;
+            while k >= -d {
+                let mut x = if k == -d || (k != d && vb.get(k - 1) < vb.get(k + 1)) { vb.get(k + 1) } else { vb.get(k - 1) + 1 };
+                let mut y = x - k;
+                if x < n && y < m && y >= 0 && x >= 0 {
+                    let adv = suffix(&a[..(n - x) as usize], &b[..(m - y) as usize]);
+                    *work = work.saturating_sub(adv as u64);
+                    x += adv as isize;
+                    y += adv as isize;
+                }
+                vb.set(k, x);
+                if !odd && (k - delta).abs() <= d && x + vf.get(-(k - delta)) >= n {
+                    return ok(n - x, m - y).then_some(((n - x) as usize, (m - y) as usize));
+                }
+                k -= 2;
+            }
+        }
+        None
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Word / character highlights inside a changed line.
+
+    /// The tokens of a line (byte ranges): every character, or words (letters, digits, `_`),
+    /// runs of whitespace and single other characters.
+    pub fn tokens(s: &str, chars: bool) -> Vec<Range<usize>> {
+        let class = |c: char| if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 };
+        let mut out: Vec<Range<usize>> = Vec::new();
+        let mut prev = 0u8;
+        for (i, c) in s.char_indices() {
+            let k = class(c);
+            let e = i + c.len_utf8();
+            match out.last_mut() {
+                Some(last) if !chars && k != 0 && k == prev => last.end = e,
+                _ => out.push(i..e),
+            }
+            prev = k;
+        }
+        out
+    }
+
+    /// Too many tokens: the whole line counts as changed.
+    const MAX_TOKENS: usize = 6000;
+
+    /// The changed byte ranges of two paired lines (left, right).
+    pub fn intra(a: &str, b: &str, chars: bool, o: Opts) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let ta = tokens(a, chars);
+        let tb = tokens(b, chars);
+        let whole = |s: &str| if s.is_empty() { Vec::new() } else { vec![0..s.len()] };
+        if ta.len() + tb.len() > MAX_TOKENS {
+            return (whole(a), whole(b));
+        }
+        let mut ids = Interner::default();
+        let mut key = |s: &str| {
+            if o.ws && is_blank(s) {
+                ids.id(Cow::Borrowed(""))
+            } else if o.case {
+                ids.id(Cow::Owned(s.to_lowercase()))
+            } else {
+                ids.id(Cow::Borrowed(s))
+            }
+        };
+        let ka: Vec<u32> = ta.iter().map(|r| key(&a[r.clone()])).collect();
+        let kb: Vec<u32> = tb.iter().map(|r| key(&b[r.clone()])).collect();
+        let pairs = myers(&ka, &kb);
+        let mut ma = vec![false; ta.len()];
+        let mut mb = vec![false; tb.len()];
+        for (x, y) in pairs {
+            ma[x] = true;
+            mb[y] = true;
+        }
+        (spans(a, &ta, &ma, o.ws), spans(b, &tb, &mb, o.ws))
+    }
+
+    /// Joins the unmatched tokens into ranges; a single whitespace token between two changed
+    /// tokens joins them ("brown fox" → one range).
+    fn spans(s: &str, toks: &[Range<usize>], matched: &[bool], ws: bool) -> Vec<Range<usize>> {
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (i, r) in toks.iter().enumerate() {
+            if matched[i] {
+                continue;
+            }
+            if ws && is_blank(&s[r.clone()]) {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                let between = &s[last.end..r.start];
+                if last.end == r.start || (i >= 2 && !between.is_empty() && is_blank(between) && toks[i - 1].start == last.end) {
+                    last.end = r.end;
+                    continue;
+                }
+            }
+            out.push(r.clone());
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Unified patch.
+
+    fn hunk_range(start: usize, count: usize) -> String {
+        if count == 1 { start.to_string() } else { format!("{start},{count}") }
+    }
+
+    /// The patch (unified diff, `ctx` lines of context). Empty when nothing changed. Context
+    /// lines carry the left text; ignored blank lines on one side are written as real `-` / `+`
+    /// lines so the patch still applies, but they never start a hunk.
+    pub fn unified(d: &Diff, a_name: &str, b_name: &str, ctx: usize) -> String {
+        let u = &d.ulines;
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for c in (0..u.len()).filter(|&k| u[k].change) {
+            if let Some(g) = groups.last_mut() {
+                if c - g.1 - 1 <= 2 * ctx {
+                    g.1 = c;
+                    continue;
+                }
+            }
+            groups.push((c, c));
+        }
+        if groups.is_empty() {
+            return String::new();
+        }
+        let mut ob = vec![0usize; u.len() + 1];
+        let mut nb = vec![0usize; u.len() + 1];
+        for (k, l) in u.iter().enumerate() {
+            ob[k + 1] = ob[k] + (l.sign != b'+') as usize;
+            nb[k + 1] = nb[k] + (l.sign != b'-') as usize;
+        }
+        let mut out = format!("--- {a_name}\n+++ {b_name}\n");
+        let last_l = d.left.len().checked_sub(1).map(|x| x as u32);
+        let last_r = d.right.len().checked_sub(1).map(|x| x as u32);
+        for (f, l) in groups {
+            let s = f.saturating_sub(ctx);
+            let e = (l + ctx + 1).min(u.len());
+            let (oc, nc) = (ob[e] - ob[s], nb[e] - nb[s]);
+            let os = if oc == 0 { ob[s] } else { ob[s] + 1 };
+            let ns = if nc == 0 { nb[s] } else { nb[s] + 1 };
+            out.push_str(&format!("@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc)));
+            for line in &u[s..e] {
+                let text = match line.sign {
+                    b'+' => &d.right[line.r.unwrap_or(0) as usize],
+                    _ => &d.left[line.l.unwrap_or(0) as usize],
+                };
+                out.push(line.sign as char);
+                out.push_str(text);
+                out.push('\n');
+                let eof = match line.sign {
+                    b'+' => line.r == last_r && !d.right_nl,
+                    _ => line.l == last_l && !d.left_nl,
+                };
+                if eof {
+                    out.push_str("\\ No newline at end of file\n");
+                }
+            }
+        }
+        out
+    }
+}
+
+// =============================================================================================
+// The page.
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+enum View {
+    #[default]
+    Input,
+    Side,
+    Unified,
+}
+
+/// One text: what is in its editor and where it came from.
+#[derive(Default)]
+struct Side {
+    text: String,
+    /// File name (or empty when typed / pasted).
+    name: String,
+    path: Option<PathBuf>,
+    /// Byte offsets of the line starts (for the large-text preview).
+    starts: Vec<usize>,
+    /// Edit a large text anyway (otherwise it shows as a read-only preview).
+    force_edit: bool,
+}
+
+impl Side {
+    fn reindex(&mut self) {
+        self.starts.clear();
+        if !self.text.is_empty() {
+            self.starts.push(0);
+            self.starts.extend(self.text.bytes().enumerate().filter(|(_, c)| *c == b'\n').map(|(i, _)| i + 1).filter(|&i| i < self.text.len()));
+        }
+    }
+    fn set(&mut self, text: String, name: String, path: Option<PathBuf>) {
+        self.text = text;
+        self.name = name;
+        self.path = path;
+        self.force_edit = false;
+        self.reindex();
+    }
+    fn lines(&self) -> usize {
+        self.starts.len()
+    }
+    fn big(&self) -> bool {
+        !self.force_edit && (self.lines() > BIG_LINES || self.text.len() > BIG_BYTES)
+    }
+    fn line(&self, i: usize) -> &str {
+        let s = self.starts[i];
+        let e = self.starts.get(i + 1).copied().unwrap_or(self.text.len());
+        self.text[s..e].trim_end_matches(['\n', '\r'])
+    }
+}
+
+/// A shown row: an item (side-by-side row or unified line) or a fold of unchanged items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Disp {
+    Item(u32),
+    Fold(u32, u32),
+}
+
+/// The rows a view shows, plus what the minimap and the navigation need.
+#[derive(Default)]
+struct Layout {
+    disp: Vec<Disp>,
+    /// (display index, 1 removed / 2 added / 3 changed) of every changed row.
+    marks: Vec<(u32, u8)>,
+    /// The display index of each change's first row.
+    starts: Vec<u32>,
+    expanded: HashSet<u32>,
+}
+
+/// Saved between runs (native-tb-diff.json).
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved {
+    view: View,
+    ws: bool,
+    case: bool,
+    blank: bool,
+    chars: bool,
+    fold: bool,
+}
+
+const ROW_H: f32 = 19.0;
+const CTX: usize = 3;
+const BIG_LINES: usize = 4000;
+const BIG_BYTES: usize = 600_000;
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Debounce after typing before the comparison runs again.
+const DEBOUNCE: f64 = 0.35;
+const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
+
+struct Job {
+    gen: u64,
+    rx: mpsc::Receiver<Diff>,
+}
+
+pub struct State {
+    left: Side,
+    right: Side,
+    view: View,
+    opts: Opts,
+    chars: bool,
+    fold: bool,
+    /// Bumped on every change of the texts or the options.
+    gen: u64,
+    /// When the texts were last typed into (debounce).
+    edited_at: Option<f64>,
+    job: Option<Job>,
+    diff: Option<Arc<Diff>>,
+    diff_gen: u64,
+    side_lay: Layout,
+    uni_lay: Layout,
+    /// The current change (navigation).
+    cur: Option<usize>,
+    scroll_to: Option<f32>,
+    /// Scroll offset and height of the last drawn view.
+    off: f32,
+    view_h: f32,
+    hscroll: f32,
+    max_w: f32,
+    /// Word / character ranges of changed rows on screen.
+    intra: std::collections::HashMap<u32, (Vec<Range<usize>>, Vec<Range<usize>>)>,
+    /// Waiting for the clipboard text for one side (right?, since).
+    paste_into: Option<(bool, f64)>,
+    /// The editors' rects (file drop target).
+    ed_rects: [Rect; 2],
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let s = load_saved();
+        State {
+            left: Side::default(),
+            right: Side::default(),
+            view: s.view,
+            opts: Opts { ws: s.ws, case: s.case, blank: s.blank },
+            chars: s.chars,
+            fold: s.fold,
+            gen: 0,
+            edited_at: None,
+            job: None,
+            diff: None,
+            diff_gen: u64::MAX,
+            side_lay: Layout::default(),
+            uni_lay: Layout::default(),
+            cur: None,
+            scroll_to: None,
+            off: 0.0,
+            view_h: 400.0,
+            hscroll: 0.0,
+            max_w: 0.0,
+            intra: Default::default(),
+            paste_into: None,
+            ed_rects: [Rect::NOTHING; 2],
+        }
+    }
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-diff.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+/// Reads a text file for comparing (UTF-8, invalid bytes replaced; binary files refused).
+fn read_text(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_FILE {
+        return Err(t("Tệp quá lớn (tối đa 64 MB)").to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Err(t("Đây là tệp nhị phân, không so sánh được").to_string());
+    }
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s))
+}
+
+/// Builds a view's shown rows: every item, or with unchanged runs folded beyond `CTX` lines.
+fn build_layout(n: usize, change: impl Fn(usize) -> Option<u8>, fold: bool, expanded: HashSet<u32>) -> Layout {
+    let mut keep = vec![!fold; n];
+    if fold {
+        for i in (0..n).filter(|&i| change(i).is_some()) {
+            keep[i.saturating_sub(CTX)..(i + CTX + 1).min(n)].iter_mut().for_each(|k| *k = true);
+        }
+    }
+    let mut lay = Layout { expanded, ..Default::default() };
+    let mut i = 0;
+    let mut prev_change = false;
+    while i < n {
+        if !keep[i] {
+            let s = i;
+            while i < n && !keep[i] {
+                i += 1;
+            }
+            if i - s >= 4 && !lay.expanded.contains(&(s as u32)) {
+                lay.disp.push(Disp::Fold(s as u32, i as u32));
+            } else {
+                lay.disp.extend((s..i).map(|x| Disp::Item(x as u32)));
+            }
+            prev_change = false;
+            continue;
+        }
+        let at = lay.disp.len() as u32;
+        match change(i) {
+            Some(c) => {
+                lay.marks.push((at, c));
+                if !prev_change {
+                    lay.starts.push(at);
+                }
+                prev_change = true;
+            }
+            None => prev_change = false,
+        }
+        lay.disp.push(Disp::Item(i as u32));
+        i += 1;
+    }
+    lay
+}
+
+/// A toggle chip 30 px tall: a small check box and a label.
+fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: &mut bool) -> bool {
+    let font = FontId::proportional(12.5);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 38.0, 30.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let fill = if *on { kit::accent_bg(p) } else { kit::mix(p.bg2, p.bg3, h) };
+    let stroke = if *on { p.accent.gamma_multiply(0.6) } else { kit::mix(crate::theme::border2(p), p.accent, h * 0.7) };
+    ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let bx = Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(13.0));
+    if *on {
+        ui.painter().rect_filled(bx, 3.0, p.accent);
+        crate::icons::paint(ui, bx, "check", 11.0, Color32::WHITE);
+    } else {
+        ui.painter().rect_stroke(bx, 3.0, Stroke::new(1.2, p.fg3), egui::StrokeKind::Inside);
+    }
+    ui.painter().text(egui::pos2(rect.left() + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, if *on { p.fg } else { p.fg2 });
+    if resp.has_focus() && resp.focused_via().is_some() {
+        ui.painter().rect_stroke(rect, 7.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+    }
+    let resp = resp.on_hover_text(tip);
+    if resp.clicked() {
+        *on = !*on;
+        return true;
+    }
+    false
+}
+
+/// A line as a layout job: tabs as four spaces, `spans` on a coloured background.
+fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32) -> egui::text::LayoutJob {
+    // Very long lines are cut for drawing.
+    let mut text = text;
+    if text.len() > 4000 {
+        let mut e = 4000;
+        while !text.is_char_boundary(e) {
+            e -= 1;
+        }
+        text = &text[..e];
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let normal = egui::TextFormat { font_id: font.clone(), color: fg, ..Default::default() };
+    let marked = egui::TextFormat { font_id: font.clone(), color: fg, background: hl, ..Default::default() };
+    let mut add = |s: &str, f: &egui::TextFormat| {
+        if !s.is_empty() {
+            job.append(&s.replace('\t', "    "), 0.0, f.clone());
+        }
+    };
+    let mut pos = 0;
+    for r in spans {
+        let (s, e) = (r.start.min(text.len()), r.end.min(text.len()));
+        if s < pos || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        add(&text[pos..s], &normal);
+        add(&text[s..e], &marked);
+        pos = e;
+    }
+    add(&text[pos..], &normal);
+    job
+}
+
+/// Line background and word highlight colours for removed (red) or added (green) text.
+fn tints(p: &Palette, c: Color32) -> (Color32, Color32) {
+    (c.gamma_multiply(if p.dark { 0.17 } else { 0.11 }), c.gamma_multiply(if p.dark { 0.45 } else { 0.30 }))
+}
+
+impl State {
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        self.take_paste(&ctx, now);
+        self.take_drops(&ctx);
+        self.poll(&ctx, now);
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.toolbar(ui, p);
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+
+        if self.view != View::Input && ctx.input(|i| i.key_pressed(egui::Key::F7)) {
+            let back = ctx.input(|i| i.modifiers.shift);
+            self.go(if back { -1 } else { 1 });
+        }
+
+        // The status bar first (bottom), then the body in the rest.
+        let full = ui.available_rect_before_wrap();
+        let sb_h = 24.0;
+        let body = Rect::from_min_max(full.min, egui::pos2(full.max.x, (full.max.y - sb_h).max(full.min.y)));
+        let sb = Rect::from_min_max(egui::pos2(full.min.x, body.max.y), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            match self.view {
+                View::Input => self.editors(ui, p),
+                View::Side | View::Unified => self.compare(ui, p),
+            }
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(sb), |ui| self.status(ui, p));
+        ui.advance_cursor_after_rect(full);
+    }
+
+    // ---------- state changes ----------
+
+    fn touch(&mut self) {
+        self.gen += 1;
+        self.edited_at = None;
+    }
+
+    fn touch_typed(&mut self, now: f64) {
+        self.gen += 1;
+        self.edited_at = Some(now);
+    }
+
+    fn save(&self) {
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.chars, fold: self.fold };
+        if let Ok(t) = serde_json::to_string(&s) {
+            let _ = std::fs::write(saved_path(), t);
+        }
+    }
+
+    fn side_mut(&mut self, right: bool) -> &mut Side {
+        if right { &mut self.right } else { &mut self.left }
+    }
+
+    fn open_into(&mut self, ctx: &egui::Context, right: bool, path: PathBuf) {
+        match read_text(&path) {
+            Ok(text) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.side_mut(right).set(text, name, Some(path));
+                self.touch();
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
+        }
+    }
+
+    fn pick(&mut self, ctx: &egui::Context, right: bool) {
+        let title = if right { t("Mở tệp bên phải") } else { t("Mở tệp bên trái") };
+        if let Some(path) = rfd::FileDialog::new().set_title(title).pick_file() {
+            self.open_into(ctx, right, path);
+        }
+    }
+
+    fn pick_two(&mut self, ctx: &egui::Context) {
+        if let Some(files) = rfd::FileDialog::new().set_title(t("Chọn hai tệp để so sánh")).pick_files() {
+            let mut it = files.into_iter();
+            if let Some(a) = it.next() {
+                self.open_into(ctx, false, a);
+            }
+            if let Some(b) = it.next() {
+                self.open_into(ctx, true, b);
+            }
+        }
+    }
+
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.left, &mut self.right);
+        self.touch();
+    }
+
+    /// Clipboard text asked for with the "Dán" button arrives as a paste event.
+    fn take_paste(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((right, since)) = self.paste_into else { return };
+        let got = ctx.input_mut(|i| {
+            let mut got = None;
+            i.events.retain(|e| match e {
+                egui::Event::Paste(s) if got.is_none() => {
+                    got = Some(s.clone());
+                    false
+                }
+                _ => true,
+            });
+            got
+        });
+        if let Some(s) = got {
+            self.paste_into = None;
+            self.side_mut(right).set(s, String::new(), None);
+            self.touch();
+        } else if now - since > 1.5 {
+            self.paste_into = None;
+            kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có văn bản"));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Files dropped on the window: two fill both sides; one goes to the editor under the
+    /// pointer, else the empty side, else the right.
+    fn take_drops(&mut self, ctx: &egui::Context) {
+        let (files, pos) = ctx.input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(), i.pointer.latest_pos()));
+        match files.len() {
+            0 => {}
+            1 => {
+                let right = if pos.is_some_and(|p| self.ed_rects[0].contains(p)) {
+                    false
+                } else if pos.is_some_and(|p| self.ed_rects[1].contains(p)) {
+                    true
+                } else {
+                    !self.left.text.is_empty()
+                };
+                self.open_into(ctx, right, files[0].clone());
+            }
+            _ => {
+                self.open_into(ctx, false, files[0].clone());
+                self.open_into(ctx, true, files[1].clone());
+            }
+        }
+    }
+
+    /// Starts / collects the worker.
+    fn poll(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(job) = &self.job {
+            match job.rx.try_recv() {
+                Ok(d) => {
+                    let gen = job.gen;
+                    self.job = None;
+                    self.set_diff(Arc::new(d), gen);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+            }
+        }
+        if self.job.is_some() || self.diff_gen == self.gen {
+            return;
+        }
+        if let Some(at) = self.edited_at {
+            let wait = at + DEBOUNCE - now;
+            if wait > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                return;
+            }
+        }
+        let (a, b, o) = (self.left.text.clone(), self.right.text.clone(), self.opts);
+        let (tx, rx) = mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let d = engine::diff_texts(&a, &b, o);
+            let _ = tx.send(d);
+            c.request_repaint();
+        });
+        self.job = Some(Job { gen: self.gen, rx });
+    }
+
+    fn set_diff(&mut self, d: Arc<Diff>, gen: u64) {
+        let same_shape = self.diff.as_ref().is_some_and(|o| o.rows.len() == d.rows.len());
+        self.diff = Some(d);
+        self.diff_gen = gen;
+        self.intra.clear();
+        if !same_shape {
+            self.side_lay.expanded.clear();
+            self.uni_lay.expanded.clear();
+        }
+        self.cur = self.cur.filter(|&c| c < self.diff.as_ref().map_or(0, |d| d.blocks.len()));
+        self.relayout();
+    }
+
+    fn relayout(&mut self) {
+        let Some(d) = self.diff.clone() else { return };
+        let code = |k: Kind| match k {
+            Kind::Del => Some(1),
+            Kind::Ins => Some(2),
+            Kind::Mod => Some(3),
+            _ => None,
+        };
+        self.side_lay = build_layout(d.rows.len(), |i| code(d.rows[i].kind), self.fold, std::mem::take(&mut self.side_lay.expanded));
+        self.uni_lay = build_layout(d.ulines.len(), |i| d.ulines[i].change.then_some(if d.ulines[i].sign == b'-' { 1 } else { 2 }), self.fold, std::mem::take(&mut self.uni_lay.expanded));
+    }
+
+    fn lay(&self) -> &Layout {
+        if self.view == View::Unified { &self.uni_lay } else { &self.side_lay }
+    }
+
+    /// Moves to the next (`dir` 1) or previous (-1) change.
+    fn go(&mut self, dir: i32) {
+        if self.view == View::Input {
+            self.view = View::Side;
+        }
+        let starts = self.lay().starts.clone();
+        let nb = starts.len();
+        if nb == 0 {
+            return;
+        }
+        let top = (self.off / ROW_H) as u32;
+        let next = match self.cur {
+            Some(c) if dir > 0 => (c + 1) % nb,
+            Some(c) => (c + nb - 1) % nb,
+            None if dir > 0 => starts.iter().position(|&s| s >= top).unwrap_or(0),
+            None => starts.iter().rposition(|&s| s < top).unwrap_or(nb - 1),
+        };
+        self.cur = Some(next);
+        self.scroll_to = Some((starts[next] as f32 * ROW_H - self.view_h * 0.3).max(0.0));
+    }
+
+    // ---------- toolbar / status ----------
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let before = self.view;
+                kit::seg(ui, p, &mut self.view, &[(View::Input, t("Nhập")), (View::Side, t("Song song")), (View::Unified, t("Hợp nhất"))]);
+                if self.view != before {
+                    self.scroll_to = Some(0.0);
+                    self.cur = None;
+                    self.save();
+                }
+                kit::tb_sep(ui, p);
+                let mut o = self.opts;
+                let mut ch = chip(ui, p, t("Khoảng trắng"), t("Bỏ qua khác biệt về khoảng trắng"), &mut o.ws);
+                ch |= chip(ui, p, t("Hoa/thường"), t("Bỏ qua khác biệt chữ hoa, chữ thường"), &mut o.case);
+                ch |= chip(ui, p, t("Dòng trống"), t("Bỏ qua dòng trống"), &mut o.blank);
+                if ch {
+                    self.opts = o;
+                    self.touch();
+                    self.save();
+                }
+                if self.view != View::Input {
+                    kit::tb_sep(ui, p);
+                    let mut chars = self.chars;
+                    if kit::seg(ui, p, &mut chars, &[(false, t("Theo từ")), (true, t("Theo ký tự"))]) {
+                        self.chars = chars;
+                        self.intra.clear();
+                        self.save();
+                    }
+                    if chip(ui, p, t("Thu gọn"), t("Ẩn các đoạn giống nhau dài, chỉ giữ 3 dòng quanh mỗi thay đổi"), &mut self.fold) {
+                        self.cur = None;
+                        self.relayout();
+                        self.save();
+                    }
+                }
+                kit::tb_sep(ui, p);
+                let nb = self.diff.as_ref().map_or(0, |d| d.blocks.len());
+                if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).clicked() {
+                    self.go(-1);
+                }
+                let counter = match self.cur {
+                    Some(c) if nb > 0 => format!("{} / {}", c + 1, nb),
+                    _ => format!("– / {nb}"),
+                };
+                let (r, _) = ui.allocate_exact_size(Vec2::new(58.0, 30.0), Sense::hover());
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, counter, FontId::proportional(12.5), if nb > 0 { p.fg } else { p.fg3 });
+                if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
+                    self.go(1);
+                }
+                kit::tb_sep(ui, p);
+                if kit::btn(ui, p, "swap", t("Đổi bên")).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
+                    self.swap();
+                }
+                let ready = self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) && self.diff_gen == self.gen;
+                let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "copy", t("Sao chép patch"))).inner;
+                if r.on_hover_text(t("Sao chép unified diff (định dạng patch)")).clicked() {
+                    let patch = self.patch();
+                    ctx.copy_text(patch);
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
+                }
+                let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "save", "")).inner;
+                if r.on_hover_text(t("Lưu patch ra tệp…")).clicked() {
+                    self.save_patch(&ctx);
+                }
+            });
+        });
+    }
+
+    fn patch_names(&self) -> (String, String) {
+        let name = |s: &Side, d: &str| if s.name.is_empty() { d.to_string() } else { s.name.clone() };
+        (format!("a/{}", name(&self.left, "left")), format!("b/{}", name(&self.right, "right")))
+    }
+
+    fn patch(&self) -> String {
+        let Some(d) = &self.diff else { return String::new() };
+        let (a, b) = self.patch_names();
+        engine::unified(d, &a, &b, CTX)
+    }
+
+    fn save_patch(&self, ctx: &egui::Context) {
+        let stem = if self.right.name.is_empty() { "changes".to_string() } else { self.right.name.clone() };
+        if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu patch")).set_file_name(format!("{stem}.patch")).save_file() {
+            match std::fs::write(&path, self.patch()) {
+                Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
+                Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
+            }
+        }
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        if let Some(d) = &self.diff {
+            left.push(format!("+{}  −{}", d.added, d.removed));
+            left.push(tf(format!("{} thay đổi", d.blocks.len())));
+            if d.blocks.is_empty() && !(d.left.is_empty() && d.right.is_empty()) {
+                left.push(t("Giống nhau").to_string());
+            }
+        }
+        left.push(tf(format!("Trái {} dòng · Phải {} dòng", self.left.lines(), self.right.lines())));
+        if self.job.is_some() || self.diff_gen != self.gen {
+            right.push(t("Đang so sánh…").to_string());
+        } else if self.view != View::Input {
+            right.push(t("F7 / Shift+F7: thay đổi kế tiếp / trước").to_string());
+        }
+        kit::status_bar(ui, p, &left, &right);
+        ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, p.border));
+        // The added / removed counts in colour over the first item.
+        if let Some(d) = &self.diff {
+            let r = ui.min_rect();
+            let font = FontId::proportional(11.5);
+            let plus = format!("+{}", d.added);
+            let x = r.left() + 10.0;
+            let y = r.center().y;
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(plus.clone(), font.clone(), p.fg).size().x);
+            let cover = ui.fonts_mut(|f| f.layout_no_wrap(format!("+{}  −{}", d.added, d.removed), font.clone(), p.fg).size().x);
+            ui.painter().rect_filled(Rect::from_min_max(egui::pos2(x, r.top() + 3.0), egui::pos2(x + cover + 1.0, r.bottom() - 3.0)), 0.0, p.panel);
+            ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, &plus, font.clone(), crate::theme::readable(GREEN, p.panel, p.fg, 3.0));
+            let minus_x = x + w + ui.fonts_mut(|f| f.layout_no_wrap("  ".into(), font.clone(), p.fg).size().x);
+            ui.painter().text(egui::pos2(minus_x, y), egui::Align2::LEFT_CENTER, format!("−{}", d.removed), font, crate::theme::readable(RED, p.panel, p.fg, 3.0));
+        }
+    }
+
+    // ---------- input view ----------
+
+    fn editors(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let r = ui.available_rect_before_wrap().shrink(10.0);
+        let stacked = r.width() < 640.0;
+        let (a, b) = if stacked {
+            let h = (r.height() - 10.0) / 2.0;
+            (Rect::from_min_size(r.min, Vec2::new(r.width(), h)), Rect::from_min_size(egui::pos2(r.left(), r.top() + h + 10.0), Vec2::new(r.width(), h)))
+        } else {
+            let w = (r.width() - 10.0) / 2.0;
+            (Rect::from_min_size(r.min, Vec2::new(w, r.height())), Rect::from_min_size(egui::pos2(r.left() + w + 10.0, r.top()), Vec2::new(w, r.height())))
+        };
+        self.ed_rects = [a, b];
+        ui.scope_builder(egui::UiBuilder::new().max_rect(a), |ui| self.editor(ui, p, false));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(b), |ui| self.editor(ui, p, true));
+    }
+
+    fn editor(&mut self, ui: &mut egui::Ui, p: &Palette, right: bool) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        let full = ui.max_rect();
+        // Header.
+        let mut open = false;
+        let mut paste = false;
+        let mut clear = false;
+        let mut edit_big = false;
+        ui.horizontal(|ui| {
+            ui.set_height(30.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let side = if right { &self.right } else { &self.left };
+            let title = if right { t("Văn bản mới (phải)") } else { t("Văn bản gốc (trái)") };
+            ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clear = kit::icon_btn(ui, p, "x", t("Xoá")).clicked();
+                paste = kit::btn(ui, p, "", t("Dán")).on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
+                open = kit::btn(ui, p, "folder", t("Mở tệp…")).clicked();
+                let info = if side.text.is_empty() { String::new() } else { tf(format!("{} dòng", side.lines())) };
+                let room = (ui.available_width() - 8.0).max(0.0);
+                let label = if side.name.is_empty() { info } else { format!("{} · {}", side.name, info) };
+                let label = kit::elide(ui, &label, room, 12.0);
+                let r = ui.label(RichText::new(label).size(12.0).color(p.fg3));
+                if let Some(path) = &side.path {
+                    r.on_hover_text(path.display().to_string());
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let body = Rect::from_min_max(egui::pos2(full.left(), ui.cursor().top()), full.max);
+        let hovered_drop = ctx.input(|i| !i.raw.hovered_files.is_empty()) && ui.rect_contains_pointer(body);
+        let stroke = if hovered_drop { Stroke::new(2.0, p.accent) } else { Stroke::new(1.0, p.border) };
+        let mut changed = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            egui::Frame::new().fill(p.bg).stroke(stroke).corner_radius(7).inner_margin(egui::Margin::same(1)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                let side = if right { &mut self.right } else { &mut self.left };
+                if side.big() {
+                    egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(tf(format!("Văn bản lớn ({} dòng): đang xem ở chế độ chỉ đọc cho mượt.", side.lines()))).size(12.0).color(p.fg2));
+                            if ui.link(t("Vẫn sửa")).clicked() {
+                                edit_big = true;
+                            }
+                        });
+                    });
+                    let font = FontId::monospace(12.5);
+                    egui::ScrollArea::both().id_salt(("tbdiff-preview", right)).auto_shrink([false; 2]).show_rows(ui, ROW_H, side.lines(), |ui, range| {
+                        for i in range {
+                            let line = side.line(i).replace('\t', "    ");
+                            ui.add(egui::Label::new(RichText::new(line).font(font.clone()).color(p.fg)).extend());
+                        }
+                    });
+                } else {
+                    egui::ScrollArea::both().id_salt(("tbdiff-edit", right)).auto_shrink([false; 2]).show(ui, |ui| {
+                        let hint = t("Gõ, dán (Ctrl+V) hoặc thả tệp vào đây");
+                        let size = ui.available_size();
+                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).code_editor().frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
+                        if r.changed() {
+                            side.reindex();
+                            changed = true;
+                        }
+                    });
+                }
+            });
+        });
+        ui.advance_cursor_after_rect(body);
+        if changed {
+            self.touch_typed(now);
+        }
+        if edit_big {
+            self.side_mut(right).force_edit = true;
+        }
+        if open {
+            self.pick(&ctx, right);
+        }
+        if paste {
+            self.paste_into = Some((right, now));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ctx.request_repaint();
+        }
+        if clear {
+            self.side_mut(right).set(String::new(), String::new(), None);
+            self.touch();
+        }
+    }
+
+    // ---------- compare views ----------
+
+    fn compare(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if self.left.text.is_empty() && self.right.text.is_empty() {
+            let mut go_input = false;
+            let mut open = false;
+            kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Nhập, mở hai tệp, hoặc thả hai tệp vào cửa sổ."), |ui| {
+                ui.horizontal(|ui| {
+                    let w = 260.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    go_input = kit::btn(ui, p, "edit", t("Nhập văn bản")).clicked();
+                    open = kit::btn(ui, p, "folder", t("Mở hai tệp…")).clicked();
+                });
+            });
+            if go_input {
+                self.view = View::Input;
+            }
+            if open {
+                self.pick_two(&ctx);
+            }
+            return;
+        }
+        let Some(d) = self.diff.clone() else {
+            kit::loading(ui, p, t("Đang so sánh…"));
+            return;
+        };
+        if d.blocks.is_empty() {
+            egui::Frame::new().fill(GREEN.gamma_multiply(if p.dark { 0.14 } else { 0.09 })).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    crate::icons::paint(ui, r, "ok", 15.0, GREEN);
+                    let any = d.opts.ws || d.opts.case || d.opts.blank;
+                    let msg = if any { t("Hai văn bản giống nhau (theo các tuỳ chọn bỏ qua đang bật).") } else { t("Hai văn bản giống hệt nhau.") };
+                    ui.label(RichText::new(msg).color(p.fg));
+                });
+            });
+        }
+        let uni = self.view == View::Unified;
+        let full = ui.available_rect_before_wrap();
+        let mm_w = 12.0;
+        let main = Rect::from_min_max(full.min, egui::pos2(full.max.x - mm_w - 4.0, full.max.y));
+        let mm = Rect::from_min_max(egui::pos2(full.max.x - mm_w - 2.0, full.min.y + 2.0), egui::pos2(full.max.x - 2.0, full.max.y - 2.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            if !uni {
+                self.side_header(ui, p, main.width());
+            }
+            self.rows(ui, p, &d, uni);
+        });
+        self.minimap(ui, p, mm);
+        ui.advance_cursor_after_rect(full);
+    }
+
+    fn side_header(&self, ui: &mut egui::Ui, p: &Palette, w: f32) {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, p.bg2);
+        ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let half = r.width() / 2.0;
+        let font = FontId::proportional(12.0);
+        for (k, s) in [&self.left, &self.right].into_iter().enumerate() {
+            let x = r.left() + half * k as f32 + 10.0;
+            let fallback = if k == 0 { t("Văn bản gốc (trái)") } else { t("Văn bản mới (phải)") };
+            let name = if s.name.is_empty() { fallback.to_string() } else { s.name.clone() };
+            let name = kit::elide(ui, &name, half - 20.0, 12.0);
+            ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, name, font.clone(), p.fg2);
+        }
+        ui.painter().vline(r.left() + half, r.y_range(), Stroke::new(1.0, p.border));
+    }
+
+    fn rows(&mut self, ui: &mut egui::Ui, p: &Palette, d: &Arc<Diff>, uni: bool) {
+        let n = self.lay().disp.len();
+        let mut sa = egui::ScrollArea::vertical().id_salt(("tbdiff-rows", uni)).auto_shrink([false; 2]);
+        if let Some(y) = self.scroll_to.take() {
+            sa = sa.vertical_scroll_offset(y.max(0.0));
+        }
+        let font = FontId::monospace(12.5);
+        let num_font = FontId::monospace(11.0);
+        let digits = d.left.len().max(d.right.len()).max(1).to_string().len() as f32;
+        let gw = digits * 7.0 + 14.0;
+        let mut fold_click: Option<u32> = None;
+        let mut max_w = 0.0f32;
+        let cur_block = self.cur.and_then(|c| if uni { d.ublocks.get(c).cloned() } else { d.blocks.get(c).cloned() });
+        let hscroll = self.hscroll;
+        let out = sa.show_rows(ui, ROW_H, n, |ui, range| {
+            let w = ui.available_width();
+            for di in range {
+                let item = self.lay().disp[di];
+                match item {
+                    Disp::Fold(s, e) => {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+                        let hov = resp.hovered();
+                        ui.painter().rect_filled(r, 0.0, if hov { p.bg3 } else { p.bg2 });
+                        let msg = tf(format!("⋯ {} dòng giống nhau, bấm để hiện", e - s));
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(11.5), if hov { p.fg } else { p.fg3 });
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            fold_click = Some(s);
+                        }
+                    }
+                    Disp::Item(i) => {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
+                        let w_line = if uni { self.paint_uline(ui, p, d, i, r, gw, &font, &num_font, hscroll) } else { self.paint_row(ui, p, d, i, r, gw, &font, &num_font, hscroll) };
+                        max_w = max_w.max(w_line);
+                        if cur_block.as_ref().is_some_and(|b| b.contains(&i)) {
+                            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 0.0, p.accent);
+                        }
+                    }
+                }
+            }
+        });
+        self.off = out.state.clamped_offset().y;
+        self.view_h = out.inner_rect.height();
+        // Horizontal scroll (Shift + wheel, touchpad) shared by both sides.
+        let text_w = if uni { out.inner_rect.width() - 2.0 * gw - 20.0 } else { out.inner_rect.width() / 2.0 - gw - 12.0 };
+        self.max_w = max_w;
+        if ui.rect_contains_pointer(out.inner_rect) {
+            let dx = ui.input(|i| i.smooth_scroll_delta.x);
+            if dx != 0.0 {
+                self.hscroll -= dx;
+            }
+        }
+        self.hscroll = self.hscroll.clamp(0.0, (self.max_w - text_w + 24.0).max(0.0));
+        if self.max_w <= text_w {
+            self.hscroll = 0.0;
+        }
+        if let Some(s) = fold_click {
+            if uni { self.uni_lay.expanded.insert(s) } else { self.side_lay.expanded.insert(s) };
+            self.relayout();
+        }
+    }
+
+    /// The word / character ranges of a changed row (cached while on screen).
+    fn intra_of(&mut self, d: &Diff, row: u32) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        if let Some(v) = self.intra.get(&row) {
+            return v.clone();
+        }
+        let r = d.rows[row as usize];
+        let v = match (r.kind, r.l, r.r) {
+            (Kind::Mod, Some(l), Some(x)) => engine::intra(&d.left[l as usize], &d.right[x as usize], self.chars, d.opts),
+            _ => (Vec::new(), Vec::new()),
+        };
+        if self.intra.len() > 4000 {
+            self.intra.clear();
+        }
+        self.intra.insert(row, v.clone());
+        v
+    }
+
+    /// Paints one half (gutter + text) of a row; returns the text width.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text(ui: &egui::Ui, p: &Palette, r: Rect, num: Option<u32>, text: &str, spans: &[Range<usize>], bg: Option<(Color32, Color32)>, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32) -> f32 {
+        let painter = ui.painter();
+        if let Some((line_bg, _)) = bg {
+            painter.rect_filled(r, 0.0, line_bg);
+        }
+        let g = Rect::from_min_size(r.min, Vec2::new(gw, r.height()));
+        if let Some(n) = num {
+            painter.text(egui::pos2(g.right() - 6.0, g.center().y), egui::Align2::RIGHT_CENTER, (n + 1).to_string(), num_font.clone(), p.fg3);
+        }
+        let tr = Rect::from_min_max(egui::pos2(g.right() + 4.0, r.top()), r.max);
+        let hl = bg.map_or(Color32::TRANSPARENT, |b| b.1);
+        let galley = painter.layout_job(line_job(text, if bg.is_some() { spans } else { &[] }, font, p.fg, hl));
+        let w = galley.size().x;
+        let pos = egui::pos2(tr.left() + 4.0 - hscroll, tr.center().y - galley.size().y / 2.0);
+        painter.with_clip_rect(tr.intersect(painter.clip_rect())).galley(pos, galley, p.fg);
+        w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row(&mut self, ui: &egui::Ui, p: &Palette, d: &Diff, i: u32, r: Rect, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32) -> f32 {
+        let row = d.rows[i as usize];
+        let half = (r.width() / 2.0).floor();
+        let lr = Rect::from_min_size(r.min, Vec2::new(half, r.height()));
+        let rr = Rect::from_min_max(egui::pos2(r.left() + half + 1.0, r.top()), r.max);
+        let (sl, sr) = if row.kind == Kind::Mod { self.intra_of(d, i) } else { (Vec::new(), Vec::new()) };
+        let red = tints(p, RED);
+        let green = tints(p, GREEN);
+        let (bl, br) = match row.kind {
+            Kind::Del => (Some(red), None),
+            Kind::Ins => (None, Some(green)),
+            Kind::Mod => (Some(red), Some(green)),
+            _ => (None, None),
+        };
+        let mut w = 0.0f32;
+        for (rect, line, lines, spans, bg) in [(lr, row.l, &d.left, &sl, bl), (rr, row.r, &d.right, &sr, br)] {
+            match line {
+                Some(n) => {
+                    let text = &lines[n as usize];
+                    let faint = row.kind == Kind::Ign;
+                    let tw = Self::paint_text(ui, p, rect, Some(n), text, spans, bg, gw, font, num_font, hscroll);
+                    if faint {
+                        ui.painter().rect_filled(rect, 0.0, p.bg.gamma_multiply(0.35));
+                    }
+                    w = w.max(tw);
+                }
+                None => {
+                    // The missing side: a quiet hatched filler.
+                    ui.painter().rect_filled(rect, 0.0, p.bg2);
+                    if row.kind.change() {
+                        let c = p.border.gamma_multiply(0.6);
+                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.painter().clip_rect()));
+                        let mut x = rect.left() - rect.height();
+                        while x < rect.right() {
+                            painter.line_segment([egui::pos2(x, rect.bottom()), egui::pos2(x + rect.height(), rect.top())], Stroke::new(1.0, c));
+                            x += 8.0;
+                        }
+                    }
+                }
+            }
+        }
+        ui.painter().vline(r.left() + half + 0.5, r.y_range(), Stroke::new(1.0, p.border));
+        w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_uline(&mut self, ui: &egui::Ui, p: &Palette, d: &Diff, i: u32, r: Rect, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32) -> f32 {
+        let u = d.ulines[i as usize];
+        let (ref_spans, text) = match u.sign {
+            b'+' => {
+                let s = if u.change { self.intra_of(d, u.row).1 } else { Vec::new() };
+                (s, &d.right[u.r.unwrap_or(0) as usize])
+            }
+            _ => {
+                let s = if u.change && u.sign == b'-' { self.intra_of(d, u.row).0 } else { Vec::new() };
+                (s, &d.left[u.l.unwrap_or(0) as usize])
+            }
+        };
+        let bg = match (u.sign, u.change) {
+            (b'-', true) => Some(tints(p, RED)),
+            (b'+', true) => Some(tints(p, GREEN)),
+            _ => None,
+        };
+        if let Some((line_bg, _)) = bg {
+            ui.painter().rect_filled(r, 0.0, line_bg);
+        }
+        // Old and new line numbers, then the sign.
+        let g1 = Rect::from_min_size(r.min, Vec2::new(gw, r.height()));
+        if let Some(n) = u.l {
+            ui.painter().text(egui::pos2(g1.right() - 6.0, g1.center().y), egui::Align2::RIGHT_CENTER, (n + 1).to_string(), num_font.clone(), p.fg3);
+        }
+        let g2 = g1.translate(Vec2::new(gw, 0.0));
+        if let Some(n) = u.r {
+            ui.painter().text(egui::pos2(g2.right() - 6.0, g2.center().y), egui::Align2::RIGHT_CENTER, (n + 1).to_string(), num_font.clone(), p.fg3);
+        }
+        let sign_c = match (u.sign, u.change) {
+            (b'-', true) => crate::theme::readable(RED, p.bg, p.fg, 3.0),
+            (b'+', true) => crate::theme::readable(GREEN, p.bg, p.fg, 3.0),
+            _ => p.fg3,
+        };
+        ui.painter().text(egui::pos2(g2.right() + 8.0, r.center().y), egui::Align2::CENTER_CENTER, (u.sign as char).to_string(), font.clone(), sign_c);
+        let tr = Rect::from_min_max(egui::pos2(g2.right() + 10.0, r.top()), r.max);
+        let tw = Self::paint_text(ui, p, tr, None, text, &ref_spans, bg.map(|b| (Color32::TRANSPARENT, b.1)), 6.0, font, num_font, hscroll);
+        if !u.change && u.sign != b' ' {
+            ui.painter().rect_filled(r, 0.0, p.bg.gamma_multiply(0.35));
+        }
+        tw
+    }
+
+    fn minimap(&mut self, ui: &mut egui::Ui, p: &Palette, mm: Rect) {
+        let resp = ui.interact(mm, ui.scope_id().with("tbdiff-minimap"), Sense::click_and_drag());
+        let painter = ui.painter();
+        painter.rect_filled(mm, 4.0, p.bg2);
+        let lay = self.lay();
+        let n = lay.disp.len().max(1) as f32;
+        let h = mm.height();
+        let mut last: Option<(i32, u8)> = None;
+        for &(i, c) in &lay.marks {
+            let y = mm.top() + i as f32 / n * h;
+            let key = (y as i32, c);
+            if last == Some(key) {
+                continue;
+            }
+            last = Some(key);
+            let col = match c {
+                1 => RED,
+                2 => GREEN,
+                _ => Color32::from_rgb(0xd2, 0x99, 0x22),
+            };
+            painter.rect_filled(Rect::from_min_size(egui::pos2(mm.left() + 2.0, y), Vec2::new(mm.width() - 4.0, (h / n).max(2.0))), 1.0, col);
+        }
+        if let Some(c) = self.cur.and_then(|c| lay.starts.get(c)) {
+            let y = mm.top() + *c as f32 / n * h;
+            painter.hline(mm.x_range(), y, Stroke::new(2.0, p.accent));
+        }
+        let content = n * ROW_H;
+        if content > self.view_h {
+            let y0 = mm.top() + self.off / content * h;
+            let vh = (self.view_h / content * h).max(6.0);
+            let vr = Rect::from_min_size(egui::pos2(mm.left(), y0), Vec2::new(mm.width(), vh));
+            painter.rect(vr, 3.0, p.fg.gamma_multiply(0.08), Stroke::new(1.0, p.fg3.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        }
+        let resp = resp.on_hover_text(t("Bản đồ thay đổi: bấm hoặc kéo để cuộn"));
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.y - mm.top()) / h).clamp(0.0, 1.0);
+                self.scroll_to = Some((frac * content - self.view_h / 2.0).max(0.0));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+// =============================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::engine::*;
+    use super::{build_layout, Disp};
+    use std::collections::HashSet;
+
+    fn lcs_len(a: &[u32], b: &[u32]) -> usize {
+        let (n, m) = (a.len(), b.len());
+        let mut t = vec![0usize; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                t[i * (m + 1) + j] = if a[i] == b[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+            }
+        }
+        t[0]
+    }
+
+    fn check_pairs(a: &[u32], b: &[u32], pairs: &[(usize, usize)]) {
+        for w in pairs.windows(2) {
+            assert!(w[0].0 < w[1].0 && w[0].1 < w[1].1, "pairs must increase: {pairs:?}");
+        }
+        for &(x, y) in pairs {
+            assert_eq!(a[x], b[y]);
+        }
+    }
+
+    fn ids(s: &str) -> Vec<u32> {
+        s.bytes().map(|c| c as u32).collect()
+    }
+
+    fn d(a: &str, b: &str) -> Diff {
+        diff_texts(a, b, Opts::default())
+    }
+
+    fn kinds(d: &Diff) -> String {
+        d.rows.iter().map(|r| match r.kind {
+            Kind::Same => '=',
+            Kind::Ign => '~',
+            Kind::Del => '-',
+            Kind::Ins => '+',
+            Kind::Mod => '*',
+        }).collect()
+    }
+
+    #[test]
+    fn myers_classic_abcabba() {
+        let (a, b) = (ids("ABCABBA"), ids("CBABAC"));
+        let p = myers(&a, &b);
+        check_pairs(&a, &b, &p);
+        assert_eq!(p.len(), 4); // edit distance 5
+    }
+
+    #[test]
+    fn myers_is_optimal_on_random_inputs() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |k: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % k
+        };
+        for _ in 0..600 {
+            let n = rnd(30) as usize;
+            let m = rnd(30) as usize;
+            let alpha = 1 + rnd(5);
+            let a: Vec<u32> = (0..n).map(|_| rnd(alpha) as u32).collect();
+            let b: Vec<u32> = (0..m).map(|_| rnd(alpha) as u32).collect();
+            let p = myers(&a, &b);
+            check_pairs(&a, &b, &p);
+            assert_eq!(p.len(), lcs_len(&a, &b), "a={a:?} b={b:?}");
+            let q = match_seq(&a, &b);
+            check_pairs(&a, &b, &q);
+            assert_eq!(q.len(), lcs_len(&a, &b), "match_seq a={a:?} b={b:?}");
+        }
+    }
+
+    #[test]
+    fn edge_cases() {
+        assert!(myers(&[], &[]).is_empty());
+        assert!(myers(&[1, 2], &[]).is_empty());
+        assert!(myers(&[], &[1]).is_empty());
+        assert_eq!(myers(&[1, 2, 3], &[1, 2, 3]).len(), 3);
+        assert!(myers(&[1, 2, 3], &[4, 5]).is_empty());
+        let x = d("", "");
+        assert!(x.rows.is_empty() && x.blocks.is_empty());
+        let x = d("", "a\nb\n");
+        assert_eq!(kinds(&x), "++");
+        assert_eq!((x.added, x.removed), (2, 0));
+        let x = d("a\nb\n", "");
+        assert_eq!(kinds(&x), "--");
+    }
+
+    #[test]
+    fn line_rows_pair_changes() {
+        let x = d("a\nb\nc\nd\n", "a\nB\nc\nd\ne\n");
+        assert_eq!(kinds(&x), "=*==+");
+        assert_eq!(x.blocks, vec![1..2, 4..5]);
+        assert_eq!((x.added, x.removed), (2, 1));
+        // Two removed lines and one added line in one block.
+        let x = d("1\nx\ny\n2\n", "1\nz\n2\n");
+        assert_eq!(kinds(&x), "=*-=");
+        assert_eq!(x.blocks.len(), 1);
+    }
+
+    #[test]
+    fn crlf_and_bom_are_line_endings_only() {
+        let x = d("\u{feff}a\r\nb\r\n", "a\nb\n");
+        assert!(x.blocks.is_empty());
+        let (l, nl) = split_lines("a\nb");
+        assert_eq!(l, vec!["a", "b"]);
+        assert!(!nl);
+        assert_eq!(split_lines("\n").0, vec![""]);
+    }
+
+    #[test]
+    fn option_ignore_whitespace() {
+        let a = "fn main() {\n    x = 1;\n}\n";
+        let b = "fn main(){\n\tx  =  1;\n}\n";
+        assert_eq!(d(a, b).blocks.len(), 1);
+        let x = diff_texts(a, b, Opts { ws: true, ..Default::default() });
+        assert!(x.blocks.is_empty());
+        assert_eq!(kinds(&x), "===");
+    }
+
+    #[test]
+    fn option_ignore_case() {
+        let x = diff_texts("Hello\nWORLD\n", "hello\nworld\n", Opts { case: true, ..Default::default() });
+        assert!(x.blocks.is_empty());
+        let x = diff_texts("Hello\nWORLD\n", "hello\nworld\n", Opts::default());
+        assert_eq!(kinds(&x), "**");
+    }
+
+    #[test]
+    fn option_ignore_blank_lines() {
+        let a = "a\n\nb\nc\n";
+        let b = "a\nb\n\n\nc\n";
+        assert!(!d(a, b).blocks.is_empty());
+        let x = diff_texts(a, b, Opts { blank: true, ..Default::default() });
+        assert!(x.blocks.is_empty(), "{:?}", x.rows);
+        assert_eq!(kinds(&x), "=~=~~=");
+        assert_eq!((x.added, x.removed), (0, 0));
+        // A real change next to blank lines is still found, and blanks never pair with it.
+        let x = diff_texts("a\n\nb\n", "a\nB\n\n", Opts { blank: true, ..Default::default() });
+        assert_eq!(x.blocks.len(), 1);
+        assert_eq!(x.rows.iter().filter(|r| r.kind == Kind::Mod).count(), 1);
+    }
+
+    #[test]
+    fn unified_patch_format() {
+        let a = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n";
+        let b = "1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n";
+        let x = d(a, b);
+        let patch = unified(&x, "a/f.txt", "b/f.txt", 3);
+        let want = "--- a/f.txt\n+++ b/f.txt\n@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n@@ -13,3 +13,4 @@\n 13\n 14\n 15\n+16\n";
+        assert_eq!(patch, want);
+        // Changes close together share a hunk.
+        let x = d("a\nb\nc\nd\ne\n", "A\nb\nc\nd\nE\n");
+        let patch = unified(&x, "a", "b", 3);
+        assert_eq!(patch.matches("@@ -").count(), 1);
+        assert!(patch.contains("@@ -1,5 +1,5 @@\n-a\n+A\n b\n c\n d\n-e\n+E\n"));
+        // Nothing changed: no patch.
+        assert_eq!(unified(&d("x\n", "x\n"), "a", "b", 3), "");
+    }
+
+    #[test]
+    fn unified_patch_empty_side_and_no_newline() {
+        let x = d("", "a\nb\n");
+        assert_eq!(unified(&x, "a", "b", 3), "--- a\n+++ b\n@@ -0,0 +1,2 @@\n+a\n+b\n");
+        let x = d("a\nb", "a\nc");
+        assert_eq!(unified(&x, "a", "b", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n");
+        let x = d("only\n", "");
+        assert_eq!(unified(&x, "a", "b", 3), "--- a\n+++ b\n@@ -1 +0,0 @@\n-only\n");
+    }
+
+    #[test]
+    fn unified_lines_order_removed_before_added() {
+        let x = d("k\nx\ny\nk2\n", "k\nX\nY\nk2\n");
+        let signs: String = x.ulines.iter().map(|u| u.sign as char).collect();
+        assert_eq!(signs, " --++ ");
+        assert_eq!(x.ublocks.len(), x.blocks.len());
+    }
+
+    #[test]
+    fn word_level_highlights() {
+        let a = "the quick brown fox";
+        let b = "the quick red fox";
+        let (l, r) = intra(a, b, false, Opts::default());
+        assert_eq!(l.iter().map(|x| &a[x.clone()]).collect::<Vec<_>>(), vec!["brown"]);
+        assert_eq!(r.iter().map(|x| &b[x.clone()]).collect::<Vec<_>>(), vec!["red"]);
+        // Two neighbouring changed words join into one range.
+        let a = "let a = old value;";
+        let b = "let a = new thing;";
+        let (l, r) = intra(a, b, false, Opts::default());
+        assert_eq!(l.iter().map(|x| &a[x.clone()]).collect::<Vec<_>>(), vec!["old value"]);
+        assert_eq!(r.iter().map(|x| &b[x.clone()]).collect::<Vec<_>>(), vec!["new thing"]);
+    }
+
+    #[test]
+    fn char_level_highlights_and_options() {
+        let (l, r) = intra("color", "colour", true, Opts::default());
+        assert!(l.is_empty());
+        assert_eq!(r, vec![4..5]);
+        // Case and whitespace options also apply inside a line.
+        let (l, r) = intra("Foo  bar baz", "foo bar qux", false, Opts { ws: true, case: true, blank: false });
+        assert_eq!(l, vec![9..12]);
+        assert_eq!(r, vec![8..11]);
+        // Unicode: ranges stay on char boundaries.
+        let a = "Tiếng Việt có dấu";
+        let b = "Tiếng Viet có dấu";
+        let (l, r) = intra(a, b, true, Opts::default());
+        assert_eq!(&a[l[0].clone()], "ệ");
+        assert_eq!(&b[r[0].clone()], "e");
+    }
+
+    #[test]
+    fn tokens_split_words_spaces_and_punctuation() {
+        let s = "a_b  c,(d)";
+        let t: Vec<&str> = tokens(s, false).into_iter().map(|r| &s[r]).collect();
+        assert_eq!(t, vec!["a_b", "  ", "c", ",", "(", "d", ")"]);
+    }
+
+    #[test]
+    fn large_inputs_stay_fast_and_correct() {
+        let a: String = (0..20_000).map(|i| format!("line {i} some text here\n")).collect();
+        let mut b_lines: Vec<String> = (0..20_000).map(|i| format!("line {i} some text here")).collect();
+        for k in (0..20_000).step_by(997) {
+            b_lines[k] = format!("changed {k}");
+        }
+        b_lines.insert(5000, "inserted".into());
+        let b = b_lines.join("\n") + "\n";
+        let t0 = std::time::Instant::now();
+        let x = d(&a, &b);
+        assert!(t0.elapsed().as_secs_f32() < 5.0);
+        assert_eq!(x.blocks.len(), 22);
+        assert_eq!(x.added, 22);
+        assert_eq!(x.removed, 21);
+        // Completely different files are handled by dropping unique lines.
+        let c: String = (0..20_000).map(|i| format!("other {i}\n")).collect();
+        let x = d(&a, &c);
+        assert_eq!(x.blocks.len(), 1);
+        assert_eq!((x.added, x.removed), (20_000, 20_000));
+        // Shuffled shared lines (the expensive case): bounded, still a valid matching that
+        // keeps many lines.
+        let a: Vec<u32> = (0..20_000).map(|i| i % 500).collect();
+        let b: Vec<u32> = (0..20_000).map(|i| (i * 7919) % 500).collect();
+        let t0 = std::time::Instant::now();
+        let p = match_seq(&a, &b);
+        assert!(t0.elapsed().as_secs_f32() < 10.0);
+        check_pairs(&a, &b, &p);
+        assert!(p.len() > 1000, "only {} matched", p.len());
+    }
+
+    #[test]
+    fn layout_folds_long_unchanged_runs() {
+        let change = |i: usize| (i == 10).then_some(3u8);
+        let lay = build_layout(30, change, true, HashSet::new());
+        assert_eq!(lay.disp[0], Disp::Fold(0, 7));
+        assert_eq!(lay.disp[1], Disp::Item(7));
+        assert_eq!(*lay.disp.last().unwrap(), Disp::Fold(14, 30));
+        assert_eq!(lay.starts, vec![4]);
+        assert_eq!(lay.marks, vec![(4, 3)]);
+        let lay = build_layout(30, change, true, [0u32].into_iter().collect());
+        assert_eq!(lay.disp[0], Disp::Item(0));
+        let lay = build_layout(30, change, false, HashSet::new());
+        assert_eq!(lay.disp.len(), 30);
+        assert_eq!(lay.starts, vec![10]);
+    }
+}
