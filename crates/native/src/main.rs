@@ -47,6 +47,7 @@ mod vnengine;
 mod toolbox;
 #[allow(dead_code)] mod tb_logview;
 #[allow(dead_code)] mod tb_text;
+#[allow(dead_code)] mod tb_timer;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};

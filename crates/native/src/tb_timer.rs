@@ -1,0 +1,1232 @@
+//! Toolbox page "Hẹn giờ": a stopwatch with laps (lap time, split and the change against the lap
+//! before), any number of labelled countdown timers (presets or a typed length such as "90s",
+//! "1h 5m", "1:30") and a Pomodoro timer (work / short / long break, cycles, today's count).
+//!
+//! All clocks are `Instant`-based, so they keep running while the page is hidden. The host calls
+//! [`State::tick`] every frame (whatever page is shown) so a timer that ends while hidden still
+//! raises its toast, beeps and flashes the taskbar; `tick` only asks for a repaint at the next
+//! deadline, never a busy loop. Settings and today's Pomodoro count go to native-tb-timer.json.
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const ZERO: Duration = Duration::ZERO;
+/// The longest timer one can set: 99 hours.
+const MAX_SECS: f64 = 99.0 * 3600.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+enum Page {
+    #[default]
+    Stopwatch,
+    Countdown,
+    Pomodoro,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Phase {
+    #[default]
+    Work,
+    Short,
+    Long,
+}
+
+/// What the page keeps between runs (native-tb-timer.json).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    page: Page,
+    work_min: u32,
+    short_min: u32,
+    long_min: u32,
+    /// Work sessions before a long break.
+    cycles: u32,
+    /// Start the next Pomodoro phase by itself.
+    auto_next: bool,
+    sound: bool,
+    flash: bool,
+    /// The day `today_done` counts (YYYY-MM-DD, local time).
+    today: String,
+    today_done: u32,
+    /// The last length typed for a new countdown.
+    last_len: String,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new() }
+    }
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-timer.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).map(clean).unwrap_or_default()
+}
+
+fn store_saved(s: &Saved) {
+    // A screenshot run never writes the user's settings.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(saved_path(), t);
+    }
+}
+
+/// Keeps loaded settings in range (a hand-edited file).
+fn clean(mut s: Saved) -> Saved {
+    s.work_min = s.work_min.clamp(1, 180);
+    s.short_min = s.short_min.clamp(1, 60);
+    s.long_min = s.long_min.clamp(1, 120);
+    s.cycles = s.cycles.clamp(1, 12);
+    s
+}
+
+fn today_key() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Starts a new day's count when the date changed.
+fn roll_day(s: &mut Saved, today: &str) {
+    if s.today != today {
+        s.today = today.to_string();
+        s.today_done = 0;
+    }
+}
+
+// ---------- time math ----------
+
+/// A clock that can be paused: the time banked so far plus the running stretch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Run {
+    acc: Duration,
+    since: Option<Instant>,
+}
+
+impl Run {
+    fn running(&self) -> bool {
+        self.since.is_some()
+    }
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.acc + self.since.map_or(ZERO, |s| now.saturating_duration_since(s))
+    }
+    fn start(&mut self, now: Instant) {
+        if self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+    fn pause(&mut self, now: Instant) {
+        if let Some(s) = self.since.take() {
+            self.acc += now.saturating_duration_since(s);
+        }
+    }
+    fn toggle(&mut self, now: Instant) {
+        if self.running() { self.pause(now) } else { self.start(now) }
+    }
+    /// Stops the clock at exactly `at` (a timer that reached its end).
+    fn stop_at(&mut self, at: Duration) {
+        self.since = None;
+        self.acc = at;
+    }
+}
+
+/// A unit word after a number: its length in seconds.
+fn unit_secs(u: &str) -> Option<f64> {
+    Some(match u {
+        "h" | "hr" | "hrs" | "hour" | "hours" | "g" | "giờ" | "gio" | "tiếng" | "tieng" => 3600.0,
+        "m" | "min" | "mins" | "minute" | "minutes" | "p" | "ph" | "phút" | "phut" => 60.0,
+        "s" | "sec" | "secs" | "second" | "seconds" | "giây" | "giay" => 1.0,
+        _ => return None,
+    })
+}
+
+/// Reads a length: "90s", "1h 5m", "1h5m30s", "2m30" (30 s), "1.5h", "25" (minutes), "1:30"
+/// (m:s), "1:02:03" (h:m:s), also Vietnamese units ("5 phút", "1 giờ 30"). None when it cannot
+/// be read, is zero or is longer than 99 hours.
+fn parse_duration(text: &str) -> Option<Duration> {
+    let s = text.trim().to_lowercase().replace(',', ".");
+    if s.is_empty() {
+        return None;
+    }
+    let secs: f64 = if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').map(str::trim).collect();
+        if parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let n: Vec<f64> = parts.iter().map(|p| p.parse::<f64>().unwrap_or(0.0)).collect();
+        match n.as_slice() {
+            [m, s] if *s < 60.0 => m * 60.0 + s,
+            [h, m, s] if *m < 60.0 && *s < 60.0 => h * 3600.0 + m * 60.0 + s,
+            _ => return None,
+        }
+    } else if let Ok(v) = s.parse::<f64>() {
+        v * 60.0
+    } else {
+        let mut total = 0.0;
+        let mut last_unit: Option<f64> = None;
+        let mut rest = s.as_str();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            let nlen = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+            if nlen == 0 {
+                return None;
+            }
+            let v: f64 = rest[..nlen].parse().ok()?;
+            rest = rest[nlen..].trim_start();
+            let ulen = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+            let unit = if ulen == 0 {
+                // A bare trailing number takes the next smaller unit: "2m30" is 2 min 30 s.
+                if !rest.is_empty() {
+                    return None;
+                }
+                match last_unit {
+                    Some(u) if u > 1.0 => u / 60.0,
+                    _ => return None,
+                }
+            } else {
+                unit_secs(&rest[..ulen])?
+            };
+            rest = &rest[ulen..];
+            total += v * unit;
+            last_unit = Some(unit);
+        }
+        total
+    };
+    if !secs.is_finite() || secs <= 0.0 || secs > MAX_SECS {
+        return None;
+    }
+    let ms = (secs * 1000.0).round() as u64;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Whole seconds as "MM:SS", or "H:MM:SS" from an hour up.
+fn fmt_hms(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+}
+
+/// A countdown shows the seconds rounded up: 0.3 s left reads 00:01, it reads 00:00 only at the end.
+fn ceil_secs(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
+}
+
+/// Stopwatch time with hundredths: "MM:SS.cc", or "H:MM:SS.cc".
+fn fmt_sw(d: Duration) -> String {
+    let cs = d.as_millis() / 10;
+    format!("{}.{:02}", fmt_hms((cs / 100) as u64), cs % 100)
+}
+
+/// A signed lap difference: "+0.52", "−1.30", "+1:02.31".
+fn fmt_delta(ms: i64) -> String {
+    let sign = if ms < 0 { '−' } else { '+' };
+    let a = ms.unsigned_abs();
+    let cs = a / 10;
+    if a < 60_000 { format!("{sign}{}.{:02}", cs / 100, cs % 100) } else { format!("{sign}{}", fmt_sw(Duration::from_millis(a))) }
+}
+
+/// A length in a few letters: "25m", "1m 30s", "1h 5m", "45s".
+fn short_len(d: Duration) -> String {
+    let secs = d.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut out = Vec::new();
+    if h > 0 {
+        out.push(format!("{h}h"));
+    }
+    if m > 0 {
+        out.push(format!("{m}m"));
+    }
+    if s > 0 || out.is_empty() {
+        out.push(format!("{s}s"));
+    }
+    out.join(" ")
+}
+
+/// How long until a countdown showing `rem` (rounded up) changes its digits.
+fn until_tick(rem: Duration) -> Duration {
+    let n = rem.subsec_nanos();
+    if n == 0 { Duration::from_secs(1) } else { Duration::from_nanos(n as u64) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LapRow {
+    n: usize,
+    lap: Duration,
+    split: Duration,
+    /// This lap minus the one before, in ms (none for the first).
+    delta: Option<i64>,
+}
+
+/// The lap table from the splits (total time at each lap press), oldest first.
+fn lap_rows(splits: &[Duration]) -> Vec<LapRow> {
+    let mut prev_split = ZERO;
+    let mut prev_lap: Option<Duration> = None;
+    splits
+        .iter()
+        .enumerate()
+        .map(|(i, &split)| {
+            let lap = split.saturating_sub(prev_split);
+            let delta = prev_lap.map(|p| lap.as_millis() as i64 - p.as_millis() as i64);
+            prev_split = split;
+            prev_lap = Some(lap);
+            LapRow { n: i + 1, lap, split, delta }
+        })
+        .collect()
+}
+
+/// The fastest and slowest lap numbers, once there are two laps that differ.
+fn best_worst(rows: &[LapRow]) -> Option<(usize, usize)> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let best = rows.iter().min_by_key(|r| r.lap)?;
+    let worst = rows.iter().max_by_key(|r| r.lap)?;
+    (best.lap != worst.lap).then_some((best.n, worst.n))
+}
+
+/// The laps as tab-separated text with a header line.
+fn laps_text(rows: &[LapRow]) -> String {
+    let mut out = format!("#\t{}\t{}\t{}\n", t("Vòng"), t("Tổng"), t("Chênh lệch"));
+    for r in rows {
+        out.push_str(&format!("{}\t{}\t{}\t{}\n", r.n, fmt_sw(r.lap), fmt_sw(r.split), r.delta.map(fmt_delta).unwrap_or_default()));
+    }
+    out
+}
+
+/// The Pomodoro phase after `phase` ends, and the work sessions done in the current set.
+fn after(phase: Phase, set_done: u32, cycles: u32) -> (Phase, u32) {
+    match phase {
+        Phase::Work => {
+            let n = set_done + 1;
+            if n >= cycles.max(1) { (Phase::Long, n) } else { (Phase::Short, n) }
+        }
+        Phase::Short => (Phase::Work, set_done),
+        Phase::Long => (Phase::Work, 0),
+    }
+}
+
+fn phase_len(s: &Saved, ph: Phase) -> Duration {
+    Duration::from_secs(60 * u64::from(match ph {
+        Phase::Work => s.work_min,
+        Phase::Short => s.short_min,
+        Phase::Long => s.long_min,
+    }))
+}
+
+// ---------- state ----------
+
+struct Timer {
+    id: u64,
+    label: String,
+    total: Duration,
+    run: Run,
+    done: bool,
+}
+
+impl Timer {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.total.saturating_sub(self.run.elapsed(now))
+    }
+    fn name(&self) -> String {
+        if self.label.trim().is_empty() { short_len(self.total) } else { self.label.trim().to_string() }
+    }
+}
+
+#[derive(Default)]
+struct Pomo {
+    phase: Phase,
+    run: Run,
+    set_done: u32,
+}
+
+pub struct State {
+    loaded: bool,
+    s: Saved,
+    last_saved: Option<Saved>,
+    dirty_at: Option<Instant>,
+    // stopwatch
+    sw: Run,
+    splits: Vec<Duration>,
+    // countdowns
+    timers: Vec<Timer>,
+    next_id: u64,
+    new_label: String,
+    new_len: String,
+    // pomodoro
+    pomo: Pomo,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            loaded: false,
+            s: Saved::default(),
+            last_saved: None,
+            dirty_at: None,
+            sw: Run::default(),
+            splits: Vec::new(),
+            timers: Vec::new(),
+            next_id: 1,
+            new_label: String::new(),
+            new_len: String::new(),
+            pomo: Pomo::default(),
+        }
+    }
+}
+
+// ---------- alerts ----------
+
+/// The app's own top-level window (UI thread only): the active window, else the first visible
+/// unowned window of this thread. Never a window found by title.
+#[cfg(windows)]
+fn own_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindow, IsWindowVisible, GW_OWNER};
+    use windows_core::BOOL;
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
+                *(lp.0 as *mut isize) = h.0 as isize;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let w = GetActiveWindow();
+        if !w.0.is_null() {
+            return Some(w);
+        }
+        let mut found = 0isize;
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut found as *mut isize as isize));
+        (found != 0).then_some(HWND(found as *mut _))
+    }
+}
+
+/// Flashes the window caption and taskbar button until the user comes back to the app.
+fn flash_window(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = own_window() {
+            use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG};
+            let fi = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG, uCount: 6, dwTimeout: 0 };
+            unsafe {
+                let _ = FlashWindowEx(&fi);
+            }
+            return;
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+}
+
+/// The system "exclamation" sound (asynchronous, no sound file).
+fn beep() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows::Win32::UI::WindowsAndMessaging::MB_ICONEXCLAMATION;
+        unsafe {
+            let _ = MessageBeep(MB_ICONEXCLAMATION);
+        }
+    }
+}
+
+impl State {
+    fn ensure_loaded(&mut self) {
+        if !self.loaded {
+            self.loaded = true;
+            self.s = load_saved();
+            self.last_saved = Some(self.s.clone());
+            if self.s.last_len.is_empty() {
+                self.s.last_len = "5m".into();
+            }
+            self.new_len = self.s.last_len.clone();
+        }
+    }
+
+    fn alert(&self, ctx: &egui::Context, text: String) {
+        kit::toast(ctx, kit::Kind::Ok, text);
+        if self.s.sound {
+            beep();
+        }
+        if self.s.flash {
+            flash_window(ctx);
+        }
+    }
+
+    fn running_timers(&self) -> usize {
+        self.timers.iter().filter(|x| x.run.running()).count()
+    }
+
+    fn pomo_remaining(&self, now: Instant) -> Duration {
+        phase_len(&self.s, self.pomo.phase).saturating_sub(self.pomo.run.elapsed(now))
+    }
+
+    /// Ends what has reached its time and asks for a repaint at the next deadline. The host calls
+    /// this every frame, whatever page is shown; `ui` calls it too, so calling both is fine.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.ensure_loaded();
+        let now = Instant::now();
+        let mut msgs = Vec::new();
+        for x in &mut self.timers {
+            if x.run.running() && x.remaining(now).is_zero() {
+                x.run.stop_at(x.total);
+                x.done = true;
+                msgs.push(tf(format!("Hết giờ: {}", x.name())));
+            }
+        }
+        if self.pomo.run.running() && self.pomo_remaining(now).is_zero() {
+            let ended = self.pomo.phase;
+            if ended == Phase::Work {
+                roll_day(&mut self.s, &today_key());
+                self.s.today_done += 1;
+            }
+            let (next, done) = after(ended, self.pomo.set_done, self.s.cycles);
+            self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
+            if self.s.auto_next {
+                self.pomo.run.start(now);
+            }
+            msgs.push(match ended {
+                Phase::Work => tf(format!("Xong một phiên tập trung (hôm nay: {}) — nghỉ một chút nhé", self.s.today_done)),
+                _ => t("Hết giờ nghỉ — quay lại làm việc thôi").to_string(),
+            });
+        }
+        // One alert sound / flash per frame, every message as its own toast.
+        if let Some(last) = msgs.pop() {
+            for m in msgs {
+                kit::toast(ctx, kit::Kind::Ok, m);
+            }
+            self.alert(ctx, last);
+        }
+        // Wake up at the next deadline (nothing is asked when nothing runs).
+        let mut next: Option<Duration> = None;
+        let mut want = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        for x in self.timers.iter().filter(|x| x.run.running()) {
+            want(x.remaining(now));
+        }
+        if self.pomo.run.running() {
+            want(self.pomo_remaining(now));
+        }
+        if let Some(d) = next {
+            ctx.request_repaint_after(d + Duration::from_millis(2));
+        }
+        self.persist(ctx);
+    }
+
+    fn persist(&mut self, ctx: &egui::Context) {
+        if self.last_saved.as_ref() == Some(&self.s) {
+            self.dirty_at = None;
+            return;
+        }
+        let at = *self.dirty_at.get_or_insert_with(Instant::now);
+        if at.elapsed() > Duration::from_millis(700) {
+            store_saved(&self.s);
+            self.last_saved = Some(self.s.clone());
+            self.dirty_at = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(750));
+        }
+    }
+
+    // ---------- the page ----------
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+        let now = Instant::now();
+        ui.spacing_mut().interact_size.y = 30.0;
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                kit::seg(ui, p, &mut self.s.page, &[(Page::Stopwatch, t("Bấm giờ")), (Page::Countdown, t("Đếm ngược")), (Page::Pomodoro, "Pomodoro")]);
+                ui.add_space(4.0);
+                // What runs on the other pages.
+                if self.s.page != Page::Stopwatch && self.sw.running() {
+                    status_chip(ui, p, "timer", &fmt_hms(self.sw.elapsed(now).as_secs()), t("Đồng hồ bấm giờ đang chạy"));
+                }
+                let n = self.running_timers();
+                if self.s.page != Page::Countdown && n > 0 {
+                    let soonest = self.timers.iter().filter(|x| x.run.running()).map(|x| x.remaining(now)).min().unwrap_or(ZERO);
+                    status_chip(ui, p, "bell", &format!("{} · {}", n, fmt_hms(ceil_secs(soonest))), t("Hẹn giờ đang chạy · cái sắp hết nhất"));
+                }
+                if self.s.page != Page::Pomodoro && self.pomo.run.running() {
+                    status_chip(ui, p, "history", &fmt_hms(ceil_secs(self.pomo_remaining(now))), t("Pomodoro đang chạy"));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
+                        self.s.flash = !self.s.flash;
+                    }
+                    if kit::icon_btn_on(ui, p, "bell", t("Phát tiếng bíp khi hết giờ"), self.s.sound).clicked() {
+                        self.s.sound = !self.s.sound;
+                    }
+                });
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        egui::ScrollArea::vertical().id_salt("tb-timer-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match self.s.page {
+                    Page::Stopwatch => self.stopwatch_ui(ui, p),
+                    Page::Countdown => self.countdown_ui(ui, p),
+                    Page::Pomodoro => self.pomodoro_ui(ui, p),
+                }
+            });
+        });
+        // Keep the shown digits moving, only while something runs.
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        let mut want = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        if self.s.page == Page::Stopwatch && self.sw.running() {
+            want(Duration::from_millis(33));
+        } else if self.sw.running() {
+            want(Duration::from_secs(1) - Duration::from_nanos(self.sw.elapsed(now).subsec_nanos() as u64));
+        }
+        for x in self.timers.iter().filter(|x| x.run.running()) {
+            want(until_tick(x.remaining(now)));
+        }
+        if self.pomo.run.running() {
+            want(until_tick(self.pomo_remaining(now)));
+        }
+        if let Some(d) = next {
+            ctx.request_repaint_after(d + Duration::from_millis(5));
+        }
+        self.persist(&ctx);
+    }
+
+    // ---- stopwatch ----
+
+    fn lap(&mut self, now: Instant) {
+        if self.sw.running() {
+            self.splits.push(self.sw.elapsed(now));
+        }
+    }
+
+    fn stopwatch_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        if !ctx.text_edit_focused() {
+            let (sp, l, r) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::L), i.consume_key(Modifiers::NONE, Key::R)));
+            if sp {
+                self.sw.toggle(now);
+            }
+            if l {
+                self.lap(now);
+            }
+            if r && !self.sw.running() {
+                self.sw = Run::default();
+                self.splits.clear();
+            }
+        }
+        let el = self.sw.elapsed(now);
+        let rows = lap_rows(&self.splits);
+        card(ui, p, |ui| {
+            ui.add_space(8.0);
+            let size = (ui.available_width() / 6.2).clamp(30.0, 72.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(fmt_sw(el)).monospace().size(size).color(if self.sw.running() || el.is_zero() { p.fg } else { p.fg2 }));
+                let cur = el.saturating_sub(self.splits.last().copied().unwrap_or(ZERO));
+                let sub = if self.splits.is_empty() { t("Chưa có vòng nào").to_string() } else { tf(format!("Vòng {} · {}", self.splits.len() + 1, fmt_sw(cur))) };
+                ui.label(RichText::new(sub).monospace().size(14.0).color(p.fg3));
+            });
+            ui.add_space(12.0);
+            centered(ui, "sw-btns", |ui| {
+                let label = if self.sw.running() { t("Tạm dừng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
+                if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
+                    self.sw.toggle(Instant::now());
+                }
+                if ui.add_enabled_ui(self.sw.running(), |ui| kit::btn(ui, p, "pin", t("Ghi vòng"))).inner.on_hover_text(t("Phím L")).clicked() {
+                    self.lap(Instant::now());
+                }
+                if ui.add_enabled_ui(!self.sw.running() && !el.is_zero(), |ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).inner.on_hover_text(t("Phím R (khi đã tạm dừng)")).clicked() {
+                    self.sw = Run::default();
+                    self.splits.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(t("Space: bắt đầu / tạm dừng · L: ghi vòng · R: đặt lại")).size(11.5).color(p.fg3)));
+        });
+        card(ui, p, |ui| {
+            head(ui, p, &tf(format!("Các vòng ({})", rows.len())), |ui| {
+                if !rows.is_empty() && kit::btn(ui, p, "copy", t("Chép")).on_hover_text(t("Chép bảng vòng (phân tách bằng tab)")).clicked() {
+                    ctx.copy_text(laps_text(&rows));
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã chép vào bộ nhớ tạm"));
+                }
+            });
+            if rows.is_empty() {
+                ui.label(RichText::new(t("Bấm \"Ghi vòng\" (hoặc phím L) khi đồng hồ chạy để lưu thời gian từng vòng.")).color(p.fg2));
+                return;
+            }
+            let bw = best_worst(&rows);
+            let w = ui.available_width();
+            let c0 = 44.0;
+            let c = ((w - c0) / 3.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                cell(ui, c0, RichText::new("#").size(11.5).color(p.fg3));
+                cell(ui, c, RichText::new(t("Vòng")).size(11.5).color(p.fg3));
+                cell(ui, c, RichText::new(t("Tổng")).size(11.5).color(p.fg3));
+                cell(ui, c, RichText::new(t("Chênh lệch")).size(11.5).color(p.fg3));
+            });
+            let line = ui.cursor().top();
+            ui.painter().hline(ui.min_rect().x_range(), line, Stroke::new(1.0, p.border));
+            egui::ScrollArea::vertical().id_salt("tb-timer-laps").max_height(360.0).auto_shrink([false, true]).show_rows(ui, 26.0, rows.len(), |ui, range| {
+                for i in range {
+                    let r = rows[rows.len() - 1 - i];
+                    let tag = match bw {
+                        Some((b, _)) if b == r.n => Some((green(p), t("nhanh nhất"))),
+                        Some((_, wo)) if wo == r.n => Some((red(p), t("chậm nhất"))),
+                        _ => None,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.set_min_height(26.0);
+                        cell(ui, c0, RichText::new(r.n.to_string()).monospace().color(p.fg3));
+                        let lap = RichText::new(fmt_sw(r.lap)).monospace().color(tag.map_or(p.fg, |x| x.0));
+                        let resp = cell(ui, c, lap);
+                        if let Some((_, tip)) = tag {
+                            resp.on_hover_text(tip);
+                        }
+                        cell(ui, c, RichText::new(fmt_sw(r.split)).monospace().color(p.fg2));
+                        let (d, col) = match r.delta {
+                            Some(ms) if ms > 0 => (fmt_delta(ms), red(p)),
+                            Some(ms) if ms < 0 => (fmt_delta(ms), green(p)),
+                            Some(ms) => (fmt_delta(ms), p.fg3),
+                            None => ("—".into(), p.fg3),
+                        };
+                        cell(ui, c, RichText::new(d).monospace().color(col));
+                    });
+                }
+            });
+        });
+    }
+
+    // ---- countdowns ----
+
+    fn add_timer(&mut self, label: String, len: Duration, start: bool) {
+        let mut run = Run::default();
+        if start {
+            run.start(Instant::now());
+        }
+        self.timers.push(Timer { id: self.next_id, label, total: len, run, done: false });
+        self.next_id += 1;
+    }
+
+    fn countdown_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let parsed = parse_duration(&self.new_len);
+        card(ui, p, |ui| {
+            head(ui, p, t("Hẹn giờ mới"), |_| {});
+            let narrow = ui.available_width() < 520.0;
+            let mut submit = false;
+            let mut row = |ui: &mut egui::Ui, w_label: f32, w_len: f32| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_label).hint_text(t("Nhãn (tuỳ chọn)")).desired_width(w_label).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.new_len).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, 1:30")).desired_width(w_len).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút"));
+                if ui.add_enabled(parsed.is_some(), kit::primary(t("Thêm và chạy"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                    submit = true;
+                }
+            };
+            if narrow {
+                let w = ui.available_width();
+                ui.horizontal_wrapped(|ui| row(ui, w - 16.0, (w - 140.0).max(80.0)));
+            } else {
+                ui.horizontal(|ui| {
+                    let w = ui.available_width() - 130.0;
+                    row(ui, (w * 0.55).max(80.0), (w * 0.45 - 16.0).max(80.0));
+                });
+            }
+            ui.add_space(2.0);
+            match (parsed, self.new_len.trim().is_empty()) {
+                (Some(d), _) => {
+                    ui.label(RichText::new(format!("= {}", fmt_hms(ceil_secs(d)))).monospace().size(12.5).color(p.fg2));
+                }
+                (None, false) => {
+                    ui.label(RichText::new(t("Không đọc được thời lượng (tối đa 99 giờ)")).size(12.5).color(red(p)));
+                }
+                (None, true) => {}
+            }
+            if let (true, Some(d)) = (submit, parsed) {
+                let label = std::mem::take(&mut self.new_label).trim().to_string();
+                self.s.last_len = self.new_len.trim().to_string();
+                self.add_timer(label, d, true);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(t("Nhanh:")).color(p.fg2));
+                for m in [1u64, 5, 10, 25] {
+                    if kit::btn(ui, p, "timer", &tf(format!("{m} phút"))).on_hover_text(t("Thêm một hẹn giờ và chạy ngay")).clicked() {
+                        let label = std::mem::take(&mut self.new_label).trim().to_string();
+                        self.add_timer(label, Duration::from_secs(m * 60), true);
+                    }
+                }
+            });
+        });
+        if self.timers.is_empty() {
+            kit::empty_state(ui, p, "timer", RichText::new(t("Chưa có hẹn giờ nào")).size(15.0).color(p.fg), t("Chọn một mức có sẵn hoặc gõ thời lượng, có thể chạy nhiều hẹn giờ cùng lúc."), |_| {});
+            return;
+        }
+        let done = self.timers.iter().filter(|x| x.done).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tf(format!("{} hẹn giờ · {} đang chạy", self.timers.len(), self.running_timers()))).color(p.fg2));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if done > 0 && kit::btn(ui, p, "trash", t("Xoá cái đã xong")).clicked() {
+                    self.timers.retain(|x| !x.done);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let now = Instant::now();
+        let mut remove = None;
+        for x in &mut self.timers {
+            let rem = x.remaining(now);
+            let stroke = if x.done { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.border) };
+            egui::Frame::new().fill(if x.done { kit::accent_bg(p) } else { p.bg2 }).stroke(stroke).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.push_id(x.id, |ui| {
+                    ui.horizontal(|ui| {
+                        crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
+                        let w = (ui.available_width() - 40.0).max(60.0);
+                        ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).font(egui::FontId::new(14.0, crate::theme::semibold())));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if kit::icon_btn(ui, p, "trash", t("Xoá hẹn giờ")).clicked() {
+                                remove = Some(x.id);
+                            }
+                        });
+                    });
+                    let size = (ui.available_width() / 7.0).clamp(28.0, 46.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let col = if x.done { p.accent } else if x.run.running() { p.fg } else { p.fg2 };
+                        ui.label(RichText::new(fmt_hms(ceil_secs(rem))).monospace().size(size).color(col));
+                        ui.add_space(8.0);
+                        if x.done {
+                            ui.label(RichText::new(t("Hết giờ!")).family(crate::theme::semibold()).size(15.0).color(p.accent));
+                            ui.add_space(8.0);
+                        }
+                        ui.allocate_ui_with_layout(Vec2::new(0.0, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
+                            if x.done {
+                                if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                                    x.run = Run::default();
+                                    x.done = false;
+                                    x.run.start(Instant::now());
+                                }
+                                if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
+                                    x.run = Run::default();
+                                    x.done = false;
+                                }
+                            } else {
+                                let (icon, tip) = if x.run.running() { ("pause", t("Tạm dừng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
+                                if kit::btn(ui, p, icon, "").on_hover_text(tip).clicked() {
+                                    x.run.toggle(Instant::now());
+                                }
+                                if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đặt lại")).clicked() {
+                                    let was = x.run.running();
+                                    x.run = Run::default();
+                                    if was {
+                                        x.run.start(Instant::now());
+                                    }
+                                }
+                            }
+                            if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút")).clicked() {
+                                x.total += Duration::from_secs(60);
+                                if x.done {
+                                    x.done = false;
+                                    x.run.start(Instant::now());
+                                }
+                            }
+                        });
+                    });
+                    let frac = if x.total.is_zero() { 0.0 } else { 1.0 - rem.as_secs_f32() / x.total.as_secs_f32() };
+                    progress(ui, p, frac, if x.done { p.accent } else if x.run.running() { p.accent } else { p.fg3 });
+                });
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(id) = remove {
+            self.timers.retain(|x| x.id != id);
+            ctx.request_repaint();
+        }
+    }
+
+    // ---- pomodoro ----
+
+    fn pomodoro_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        if !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+            self.pomo.run.toggle(now);
+        }
+        roll_day(&mut self.s, &today_key());
+        let len = phase_len(&self.s, self.pomo.phase);
+        let el = self.pomo.run.elapsed(now);
+        let rem = len.saturating_sub(el);
+        let col = phase_color(p, self.pomo.phase);
+        card(ui, p, |ui| {
+            // Which phase, as three chips.
+            centered(ui, "pomo-phases", |ui| {
+                for (ph, name) in [(Phase::Work, t("Tập trung")), (Phase::Short, t("Nghỉ ngắn")), (Phase::Long, t("Nghỉ dài"))] {
+                    let on = ph == self.pomo.phase;
+                    let c = phase_color(p, ph);
+                    egui::Frame::new().fill(if on { c.gamma_multiply(if p.dark { 0.25 } else { 0.14 }) } else { Color32::TRANSPARENT }).corner_radius(12).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                        ui.label(RichText::new(name).size(12.5).family(crate::theme::semibold()).color(if on { c } else { p.fg3 }));
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            // The ring: what is left of this phase, the digits in the middle.
+            let d = (ui.available_width() - 20.0).clamp(150.0, 240.0);
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(d), egui::Sense::hover());
+                let c = rect.center();
+                let r = d / 2.0 - 8.0;
+                ui.painter().circle_stroke(c, r, Stroke::new(8.0, p.bg3));
+                let frac = if len.is_zero() { 0.0 } else { rem.as_secs_f32() / len.as_secs_f32() };
+                if frac > 0.0 {
+                    let n = ((96.0 * frac).ceil() as usize).max(2);
+                    let pts: Vec<egui::Pos2> = (0..=n)
+                        .map(|i| {
+                            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * i as f32 / n as f32;
+                            c + r * Vec2::new(a.cos(), a.sin())
+                        })
+                        .collect();
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(8.0, col)));
+                }
+                ui.painter().text(c - Vec2::new(0.0, 6.0), egui::Align2::CENTER_CENTER, fmt_hms(ceil_secs(rem)), egui::FontId::monospace(d / 5.2), if self.pomo.run.running() { p.fg } else { p.fg2 });
+                let sub = tf(format!("Phiên {}/{}", (self.pomo.set_done + u32::from(self.pomo.phase == Phase::Work)).min(self.s.cycles), self.s.cycles));
+                ui.painter().text(c + Vec2::new(0.0, d / 7.0), egui::Align2::CENTER_CENTER, sub, egui::FontId::proportional(12.5), p.fg3);
+            });
+            ui.add_space(6.0);
+            // Cycle dots: work sessions done in this set.
+            centered(ui, "pomo-dots", |ui| {
+                let n = self.s.cycles as usize;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(n as f32 * 16.0, 12.0), egui::Sense::hover());
+                for i in 0..n {
+                    let ctr = egui::pos2(rect.left() + 8.0 + i as f32 * 16.0, rect.center().y);
+                    if (i as u32) < self.pomo.set_done {
+                        ui.painter().circle_filled(ctr, 4.5, phase_color(p, Phase::Work));
+                    } else {
+                        ui.painter().circle_stroke(ctr, 4.0, Stroke::new(1.2, p.fg3));
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            centered(ui, "pomo-btns", |ui| {
+                let label = if self.pomo.run.running() { t("Tạm dừng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
+                if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
+                    self.pomo.run.toggle(Instant::now());
+                }
+                if kit::btn(ui, p, "arrow-right", t("Bỏ qua")).on_hover_text(t("Sang phần tiếp theo, không tính phiên này")).clicked() {
+                    let (next, done) = after(self.pomo.phase, self.pomo.set_done, self.s.cycles);
+                    // Skipping work does not count it as done.
+                    let done = if self.pomo.phase == Phase::Work { self.pomo.set_done.max(done.saturating_sub(1)) } else { done };
+                    let was = self.pomo.run.running();
+                    self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
+                    if was {
+                        self.pomo.run.start(Instant::now());
+                    }
+                }
+                if ui.add_enabled_ui(!el.is_zero() || self.pomo.set_done > 0 || self.pomo.phase != Phase::Work, |ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).inner.on_hover_text(t("Về phiên tập trung đầu tiên")).clicked() {
+                    self.pomo = Pomo::default();
+                }
+            });
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(tf(format!("Hôm nay đã xong {} phiên tập trung", self.s.today_done))).color(p.fg2));
+            });
+        });
+        card(ui, p, |ui| {
+            head(ui, p, t("Cài đặt"), |_| {});
+            let running = self.pomo.run.running();
+            egui::Grid::new("tb-timer-pomo-set").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                for (label, v, max) in [(t("Tập trung (phút)"), &mut self.s.work_min, 180u32), (t("Nghỉ ngắn (phút)"), &mut self.s.short_min, 60), (t("Nghỉ dài (phút)"), &mut self.s.long_min, 120)] {
+                    ui.label(RichText::new(label).color(p.fg2));
+                    ui.add_sized([90.0, 30.0], egui::DragValue::new(v).range(1..=max).speed(0.2));
+                    ui.end_row();
+                }
+                ui.label(RichText::new(t("Số phiên trước nghỉ dài")).color(p.fg2));
+                ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.s.cycles).range(1..=12).speed(0.1));
+                ui.end_row();
+                ui.label(RichText::new(t("Tự chạy phần tiếp theo")).color(p.fg2));
+                kit::seg(ui, p, &mut self.s.auto_next, &[(false, t("Tắt")), (true, t("Bật"))]);
+                ui.end_row();
+            });
+            if running {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("Đổi độ dài khi đang chạy sẽ áp dụng ngay cho phần hiện tại.")).size(11.5).color(p.fg3));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if kit::btn(ui, p, "refresh", t("Về mặc định 25 / 5 / 15")).clicked() {
+                    let d = Saved::default();
+                    self.s.work_min = d.work_min;
+                    self.s.short_min = d.short_min;
+                    self.s.long_min = d.long_min;
+                    self.s.cycles = d.cycles;
+                }
+            });
+        });
+    }
+}
+
+// ---------- small widgets ----------
+
+fn green(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0x3f, 0xb9, 0x50) } else { Color32::from_rgb(0x1a, 0x7f, 0x37) }
+}
+
+fn red(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xf8, 0x51, 0x49) } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }
+}
+
+fn phase_color(p: &Palette, ph: Phase) -> Color32 {
+    match ph {
+        Phase::Work => red(p),
+        Phase::Short => green(p),
+        Phase::Long => p.accent,
+    }
+}
+
+/// A bordered card filling the width.
+fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(10.0);
+}
+
+/// A card title with actions on the right.
+fn head(ui: &mut egui::Ui, p: &Palette, title: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg));
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+    ui.add_space(4.0);
+}
+
+/// A text that takes exactly `w` and cuts with "…" (full text on hover).
+fn cell(ui: &mut egui::Ui, w: f32, text: RichText) -> egui::Response {
+    ui.allocate_ui_with_layout(Vec2::new(w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(w);
+        ui.add(egui::Label::new(text).truncate())
+    })
+    .inner
+}
+
+/// A row centred in the available width (its width is measured on the frame before).
+fn centered(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let key = ui.scope_id().with(("tb-timer-center", id));
+    let w: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+        let start = ui.cursor().left();
+        add(ui);
+        let used = ui.min_rect().right() - start;
+        if (used - w).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(key, used));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// A thin rounded progress bar.
+fn progress(ui: &mut egui::Ui, p: &Palette, frac: f32, col: Color32) {
+    ui.add_space(6.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, p.bg3);
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let r = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
+        ui.painter().rect_filled(r, 2.0, col);
+    }
+}
+
+/// A small pill in the toolbar for what runs on another page.
+fn status_chip(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, tip: &str) {
+    egui::Frame::new().fill(p.bg3).corner_radius(10).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        crate::icons::show(ui, icon, 12.0, p.accent);
+        ui.label(RichText::new(text).monospace().size(12.0).color(p.fg));
+    })
+    .response
+    .on_hover_text(tip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: &str) -> Option<f64> {
+        parse_duration(s).map(|d| d.as_secs_f64())
+    }
+
+    #[test]
+    fn parses_units() {
+        assert_eq!(secs("90s"), Some(90.0));
+        assert_eq!(secs("1h 5m"), Some(3900.0));
+        assert_eq!(secs("1h5m30s"), Some(3930.0));
+        assert_eq!(secs("2m30"), Some(150.0));
+        assert_eq!(secs("1h 30"), Some(5400.0));
+        assert_eq!(secs("1h 2m 3"), Some(3723.0));
+        assert_eq!(secs("1.5h"), Some(5400.0));
+        assert_eq!(secs("1,5 h"), Some(5400.0));
+        assert_eq!(secs("  25 min "), Some(1500.0));
+        assert_eq!(secs("2 Hours 3 Minutes"), Some(7380.0));
+        assert_eq!(secs("5 phút"), Some(300.0));
+        assert_eq!(secs("1 giờ 30 phút 15 giây"), Some(5415.0));
+        assert_eq!(secs("1 tiếng"), Some(3600.0));
+        assert_eq!(secs("0.5s"), Some(0.5));
+    }
+
+    #[test]
+    fn parses_bare_and_colon_forms() {
+        assert_eq!(secs("25"), Some(1500.0));
+        assert_eq!(secs("0.5"), Some(30.0));
+        assert_eq!(secs("1:30"), Some(90.0));
+        assert_eq!(secs("90:00"), Some(5400.0));
+        assert_eq!(secs("1:02:03"), Some(3723.0));
+        assert_eq!(secs("0:00:05"), Some(5.0));
+    }
+
+    #[test]
+    fn rejects_bad_lengths() {
+        for s in ["", "   ", "abc", "5x", "1:", ":30", "1:60", "1:60:00", "1:2:3:4", "0", "0s", "0:00", "-5m", "100h", "1m 30s 5", "5 5", "m5", "1.2.3m", "1:3a"] {
+            assert_eq!(parse_duration(s), None, "{s:?}");
+        }
+        assert!(parse_duration("99h").is_some());
+    }
+
+    #[test]
+    fn formats_times() {
+        assert_eq!(fmt_hms(0), "00:00");
+        assert_eq!(fmt_hms(65), "01:05");
+        assert_eq!(fmt_hms(3599), "59:59");
+        assert_eq!(fmt_hms(3600), "1:00:00");
+        assert_eq!(fmt_hms(36_000 + 61), "10:01:01");
+        assert_eq!(fmt_sw(Duration::from_millis(0)), "00:00.00");
+        assert_eq!(fmt_sw(Duration::from_millis(61_239)), "01:01.23");
+        assert_eq!(fmt_sw(Duration::from_millis(3_723_456)), "1:02:03.45");
+        assert_eq!(fmt_delta(520), "+0.52");
+        assert_eq!(fmt_delta(-1305), "−1.30");
+        assert_eq!(fmt_delta(0), "+0.00");
+        assert_eq!(fmt_delta(62_310), "+01:02.31");
+        assert_eq!(short_len(Duration::from_secs(1500)), "25m");
+        assert_eq!(short_len(Duration::from_secs(90)), "1m 30s");
+        assert_eq!(short_len(Duration::from_secs(3900)), "1h 5m");
+        assert_eq!(short_len(Duration::from_millis(400)), "0s");
+    }
+
+    #[test]
+    fn countdown_rounds_up_and_ticks_on_seconds() {
+        assert_eq!(ceil_secs(Duration::from_millis(300)), 1);
+        assert_eq!(ceil_secs(Duration::from_secs(5)), 5);
+        assert_eq!(ceil_secs(Duration::from_millis(5001)), 6);
+        assert_eq!(ceil_secs(ZERO), 0);
+        assert_eq!(until_tick(Duration::from_millis(4250)), Duration::from_millis(250));
+        assert_eq!(until_tick(Duration::from_secs(4)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn run_pauses_and_resumes() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let mut r = Run::default();
+        assert_eq!(r.elapsed(s(5)), ZERO);
+        r.start(s(0));
+        r.start(s(3)); // a second start changes nothing
+        assert_eq!(r.elapsed(s(4)), Duration::from_secs(4));
+        r.pause(s(10));
+        assert!(!r.running());
+        assert_eq!(r.elapsed(s(50)), Duration::from_secs(10));
+        r.toggle(s(60));
+        assert_eq!(r.elapsed(s(65)), Duration::from_secs(15));
+        // A clock read before its start (clock skew) never goes negative.
+        assert_eq!(r.elapsed(s(59)), Duration::from_secs(10));
+        r.stop_at(Duration::from_secs(12));
+        assert_eq!(r.elapsed(s(100)), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn timer_remaining_and_name() {
+        let t0 = Instant::now();
+        let mut x = Timer { id: 1, label: "  ".into(), total: Duration::from_secs(90), run: Run::default(), done: false };
+        assert_eq!(x.name(), "1m 30s");
+        x.run.start(t0);
+        assert_eq!(x.remaining(t0 + Duration::from_secs(30)), Duration::from_secs(60));
+        assert_eq!(x.remaining(t0 + Duration::from_secs(200)), ZERO);
+        x.label = " Trà ".into();
+        assert_eq!(x.name(), "Trà");
+    }
+
+    #[test]
+    fn laps_have_splits_and_deltas() {
+        let ms = Duration::from_millis;
+        let rows = lap_rows(&[ms(10_000), ms(22_000), ms(31_500)]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], LapRow { n: 1, lap: ms(10_000), split: ms(10_000), delta: None });
+        assert_eq!(rows[1], LapRow { n: 2, lap: ms(12_000), split: ms(22_000), delta: Some(2000) });
+        assert_eq!(rows[2], LapRow { n: 3, lap: ms(9_500), split: ms(31_500), delta: Some(-2500) });
+        assert_eq!(best_worst(&rows), Some((3, 2)));
+        assert_eq!(best_worst(&rows[..1]), None);
+        assert_eq!(best_worst(&lap_rows(&[ms(5), ms(10)])), None);
+        let text = laps_text(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1], "1\t00:10.00\t00:10.00\t");
+        assert_eq!(lines[3], "3\t00:09.50\t00:31.50\t−2.50");
+    }
+
+    #[test]
+    fn pomodoro_cycle() {
+        let mut ph = Phase::Work;
+        let mut done = 0;
+        let mut seq = Vec::new();
+        for _ in 0..9 {
+            (ph, done) = after(ph, done, 4);
+            seq.push(ph);
+        }
+        use Phase::*;
+        assert_eq!(seq, vec![Short, Work, Short, Work, Short, Work, Long, Work, Short]);
+        assert_eq!(after(Work, 0, 1), (Long, 1));
+        assert_eq!(after(Work, 0, 0), (Long, 1));
+        let s = Saved::default();
+        assert_eq!(phase_len(&s, Work), Duration::from_secs(1500));
+        assert_eq!(phase_len(&s, Short), Duration::from_secs(300));
+        assert_eq!(phase_len(&s, Long), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn day_rolls_over() {
+        let mut s = Saved { today: "2026-12-11".into(), today_done: 7, ..Saved::default() };
+        roll_day(&mut s, "2026-12-11");
+        assert_eq!(s.today_done, 7);
+        roll_day(&mut s, "2026-12-12");
+        assert_eq!((s.today.as_str(), s.today_done), ("2026-12-12", 0));
+    }
+
+    #[test]
+    fn saved_round_trip_and_clean() {
+        let s = Saved { page: Page::Pomodoro, work_min: 50, auto_next: true, today: "2026-12-12".into(), today_done: 3, ..Saved::default() };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let old: Saved = serde_json::from_str(r#"{"work_min":0,"cycles":99}"#).unwrap();
+        let c = clean(old);
+        assert_eq!((c.work_min, c.cycles, c.short_min), (1, 12, 5));
+    }
+}
