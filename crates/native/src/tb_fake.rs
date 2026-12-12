@@ -7,7 +7,7 @@
 
 use crate::i18n::{t, tf};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // ======================================================================================
 // RNG
@@ -1237,22 +1237,55 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(data_path()).ok().and_then(|t| parse_saved(&t)).unwrap_or_default()
 }
 
-fn store_saved(s: &Saved) {
+/// Order of saves: a write overtaken by a newer one is dropped, and writes never overlap.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes through a temp file of its own (pid + counter), then renames it over `path`.
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().map(|x| x.to_os_string()).unwrap_or_default();
+    name.push(format!(".{}-{}.tmp", std::process::id(), n));
+    let tmp = path.with_file_name(name);
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Writes save number `seq` unless a newer one has already been written.
+/// Returns whether it wrote.
+fn write_in_order(path: &std::path::Path, text: &str, seq: u64) -> bool {
+    let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last {
+        return false;
+    }
+    *last = seq;
+    write_atomic(path, text).is_ok()
+}
+
+/// Saves the settings: on a thread while the tool is open, synchronously (`wait`) when it closes
+/// so the write finishes before the app exits.
+fn store_saved(s: &Saved, wait: bool) {
     // A screenshot run never writes the user's settings.
     if shot() {
         return;
     }
     let Ok(text) = serde_json::to_string_pretty(s) else { return };
     let path = data_path();
-    std::thread::spawn(move || {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    });
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    if wait {
+        write_in_order(&path, &text, seq);
+    } else {
+        std::thread::spawn(move || {
+            write_in_order(&path, &text, seq);
+        });
+    }
 }
 
 // ======================================================================================
@@ -1340,7 +1373,7 @@ impl Drop for State {
             j.cancel.store(true, Ordering::Relaxed);
         }
         if self.loaded && self.last_saved.as_ref() != Some(&self.saved) {
-            store_saved(&self.saved);
+            store_saved(&self.saved, true);
         }
     }
 }
@@ -1426,7 +1459,8 @@ impl State {
                     self.save_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.save_rx = None,
-                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+                // The save thread wakes the UI when it is done.
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -1456,7 +1490,7 @@ impl State {
         }
         let at = *self.dirty_at.get_or_insert(now);
         if now - at > 0.8 {
-            store_saved(&self.saved);
+            store_saved(&self.saved, false);
             self.last_saved = Some(self.saved.clone());
             self.dirty_at = None;
         } else {
@@ -1477,7 +1511,7 @@ impl State {
         }
     }
 
-    fn save_file(&mut self) {
+    fn save_file(&mut self, ctx: &egui::Context) {
         let Some(o) = self.out.clone() else { return };
         if self.save_rx.is_some() {
             return;
@@ -1490,10 +1524,12 @@ impl State {
         let title = t("Lưu dữ liệu mẫu");
         let (tx, rx) = mpsc::channel();
         self.save_rx = Some(rx);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let ext = o.format.ext();
             let Some(path) = rfd::FileDialog::new().set_title(title).set_file_name(&name).add_filter(ext.to_uppercase(), &[ext]).add_filter("All files", &["*"]).save_file() else {
                 let _ = tx.send(Err(String::new()));
+                ctx.request_repaint();
                 return;
             };
             let r = (|| -> std::io::Result<()> {
@@ -1506,6 +1542,7 @@ impl State {
                 f.flush()
             })();
             let _ = tx.send(r.map(|_| path).map_err(|e| e.to_string()));
+            ctx.request_repaint();
         });
     }
 
@@ -1837,7 +1874,7 @@ impl State {
                     let has = self.out.is_some();
                     let saving = self.save_rx.is_some();
                     if ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", t("Lưu tệp…"))).inner.on_hover_text(t("Lưu toàn bộ kết quả ra tệp")).clicked() {
-                        self.save_file();
+                        self.save_file(&ctx);
                     }
                     if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", t("Sao chép"))).inner.on_hover_text(t("Chép toàn bộ kết quả vào bộ nhớ tạm")).clicked() {
                         self.copy(&ctx);
@@ -2396,6 +2433,33 @@ mod tests {
         let cols = vec![Column::new("column", Kind::Int), Column::new("column_2", Kind::Int)];
         assert_eq!(free_name(&cols, "column"), "column_3");
         assert_eq!(free_name(&cols, "other"), "other");
+    }
+
+    #[test]
+    fn settings_writes_keep_order_and_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-fake-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("native-tb-fake.json");
+        // Newer save first, then an older one that arrives late: the older is dropped.
+        let base = SAVE_SEQ.fetch_add(2, Ordering::SeqCst) + 1;
+        assert!(write_in_order(&path, "new", base + 1));
+        assert!(!write_in_order(&path, "old", base));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        // Many writers at once: the file ends with the newest, whole.
+        let first = SAVE_SEQ.fetch_add(16, Ordering::SeqCst) + 1;
+        let hs: Vec<_> = (0..16u64)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || write_in_order(&path, &format!("save {}", first + i), first + i))
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("save {}", first + 15));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "temp files left: {:?}", left);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
