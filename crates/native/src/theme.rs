@@ -585,15 +585,45 @@ pub fn auto_fix(t: &CustomTheme) -> CustomTheme {
     t
 }
 
-static CUSTOM: std::sync::Mutex<Option<Vec<CustomTheme>>> = std::sync::Mutex::new(None);
+// ---------------------------------------------------------------------------------------------
+// The theme file. Written atomically (temp file + rename). A file that does not parse is copied to
+// `native-themes.json.bad-<ms>` and the store refuses to write until the user reloads it (after
+// fixing it) or chooses to overwrite it, so a broken file never silently erases every theme.
+
+/// The saved custom themes and the state of native-themes.json.
+#[derive(Default)]
+struct Store {
+    themes: Vec<CustomTheme>,
+    /// What went wrong reading the file, for the editor's banner.
+    error: Option<String>,
+    /// The file is unreadable: nothing is written until `reload_store` or `overwrite_bad_store`.
+    blocked: bool,
+}
+
+static STORE: std::sync::Mutex<Option<Store>> = std::sync::Mutex::new(None);
 
 fn themes_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-themes.json")
 }
 
+/// Where the store reads and writes: none in tests (they start empty and never touch the disk).
+fn store_path() -> Option<std::path::PathBuf> {
+    (!cfg!(test)).then(themes_path)
+}
+
+/// Whether the store may write files (not in tests, not in screenshot mode).
+fn may_write() -> bool {
+    !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none()
+}
+
 /// Reads a theme file: `{"themes": [...]}` (native-themes.json), a list, or a single exported
 /// theme. Entries without a name or with a bad colour are skipped.
 pub fn parse_themes(s: &str) -> Result<Vec<CustomTheme>, String> {
+    parse_themes_counted(s).map(|(v, _)| v)
+}
+
+/// `parse_themes`, plus how many entries were skipped as invalid.
+fn parse_themes_counted(s: &str) -> Result<(Vec<CustomTheme>, usize), String> {
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum File {
@@ -605,12 +635,16 @@ pub fn parse_themes(s: &str) -> Result<Vec<CustomTheme>, String> {
     let values = match file {
         File::Wrapped { themes } => themes,
         File::List(v) => v,
-        File::One(v) => vec![v],
+        File::One(v) if v.is_object() => vec![v],
+        File::One(_) => return Err("not a theme file".into()),
     };
-    Ok(values.into_iter().filter_map(|v| serde_json::from_value::<CustomTheme>(v).ok()).filter(CustomTheme::valid).map(|mut t| {
+    let total = values.len();
+    let list: Vec<CustomTheme> = values.into_iter().filter_map(|v| serde_json::from_value::<CustomTheme>(v).ok()).filter(CustomTheme::valid).map(|mut t| {
         t.name = t.name.trim().to_string();
         t
-    }).collect())
+    }).collect();
+    let skipped = total - list.len();
+    Ok((list, skipped))
 }
 
 /// The JSON of native-themes.json (also what an export writes, with one theme).
@@ -618,27 +652,142 @@ pub fn themes_json(themes: &[CustomTheme]) -> String {
     serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "themes": themes })).unwrap_or_default()
 }
 
-fn with_custom<R>(f: impl FnOnce(&mut Vec<CustomTheme>) -> R) -> R {
-    let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
-    let list = g.get_or_insert_with(|| {
-        if cfg!(test) {
-            return Vec::new();
-        }
-        std::fs::read_to_string(themes_path()).ok().and_then(|s| parse_themes(&s).ok()).unwrap_or_default()
-    });
-    f(list)
+/// Writes `data` to `path` through a temp file in the same folder and a rename, so a crash or a
+/// full disk leaves either the old file or the new one, never half of one.
+pub fn write_atomic(path: &std::path::Path, data: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map_err(|e| e.to_string())
 }
 
-/// Writes native-themes.json (never in tests or in screenshot mode).
-fn persist(list: &[CustomTheme]) -> Result<(), String> {
-    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
-        return Ok(());
+/// Copies a broken theme file to `<name>.bad-<ms>` next to it; returns the copy's path.
+fn backup_bad(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
+    Ok(bak)
+}
+
+/// Reads the theme file at `path`. A missing or blank file is an empty store; a file that does not
+/// parse (or cannot be read) blocks writing and, when `write` and `backup` allow, is copied aside.
+/// Entries skipped as invalid in a file that does parse are kept in a copy too, with a warning.
+fn load_store(path: &std::path::Path, write: bool, backup: bool) -> Store {
+    use crate::i18n::tf;
+    let keep = |what: String| -> String {
+        if !(write && backup) {
+            return what;
+        }
+        match backup_bad(path) {
+            Ok(b) => tf(format!("{what}. Bản gốc được giữ ở {}", b.display())),
+            Err(e) => tf(format!("{what}. Không tạo được bản sao: {e}")),
+        }
+    };
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Store::default(),
+        Err(e) => return Store { themes: Vec::new(), error: Some(tf(format!("Không đọc được {}: {e}", path.display()))), blocked: true },
+    };
+    if s.trim().is_empty() {
+        return Store::default();
     }
-    let path = themes_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    match parse_themes_counted(&s) {
+        Ok((themes, 0)) => Store { themes, error: None, blocked: false },
+        Ok((themes, n)) => Store { themes, error: Some(keep(tf(format!("Bỏ qua {n} giao diện hỏng trong {}", path.display())))), blocked: false },
+        Err(e) => Store { themes: Vec::new(), error: Some(keep(tf(format!("File giao diện {} bị hỏng ({e})", path.display())))), blocked: true },
     }
-    std::fs::write(&path, themes_json(list)).map_err(|e| e.to_string())
+}
+
+impl Store {
+    /// Applies `f` to a copy of the list, writes it (to `path`, when given) and only then keeps it,
+    /// so memory never runs ahead of the file. Refused while the file is blocked.
+    fn update<R>(&mut self, path: Option<&std::path::Path>, f: impl FnOnce(&mut Vec<CustomTheme>) -> Result<R, String>) -> Result<R, String> {
+        if self.blocked {
+            return Err(crate::i18n::t("File giao diện đang bị hỏng: hãy đọc lại hoặc chọn ghi đè trước khi lưu").to_string());
+        }
+        let mut list = self.themes.clone();
+        let r = f(&mut list)?;
+        if let Some(path) = path {
+            write_atomic(path, &themes_json(&list))?;
+        }
+        self.themes = list;
+        Ok(r)
+    }
+
+    /// Reads the file again: themes in memory that the file lacks are merged in (and written).
+    fn reload(&mut self, path: &std::path::Path, write: bool) -> Result<usize, String> {
+        let fresh = load_store(path, write, !self.blocked);
+        if fresh.blocked {
+            self.error = fresh.error.clone();
+            self.blocked = true;
+            return Err(fresh.error.unwrap_or_default());
+        }
+        let mut themes = fresh.themes;
+        let missing: Vec<CustomTheme> = self.themes.iter().filter(|t| !themes.iter().any(|x| x.name == t.name)).cloned().collect();
+        let merged = missing.len();
+        themes.extend(missing);
+        if merged > 0 && write {
+            write_atomic(path, &themes_json(&themes))?;
+        }
+        self.themes = themes;
+        self.error = fresh.error;
+        self.blocked = false;
+        Ok(merged)
+    }
+}
+
+fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = g.get_or_insert_with(|| match store_path() {
+        Some(p) => load_store(&p, may_write(), true),
+        None => Store::default(),
+    });
+    f(store)
+}
+
+fn with_custom<R>(f: impl FnOnce(&mut Vec<CustomTheme>) -> R) -> R {
+    with_store(|s| f(&mut s.themes))
+}
+
+/// Changes the saved list through `Store::update` and native-themes.json.
+fn update_custom<R>(f: impl FnOnce(&mut Vec<CustomTheme>) -> Result<R, String>) -> Result<R, String> {
+    let path = store_path().filter(|_| may_write());
+    with_store(|s| s.update(path.as_deref(), f))
+}
+
+/// The problem with native-themes.json, if any, and whether saving is blocked because of it.
+pub fn store_status() -> (Option<String>, bool) {
+    with_store(|s| (s.error.clone(), s.blocked))
+}
+
+/// Reads native-themes.json again (after the user fixed it). Returns how many themes from memory
+/// were merged into it.
+pub fn reload_store() -> Result<usize, String> {
+    let Some(path) = store_path() else { return Ok(0) };
+    let write = may_write();
+    with_store(|s| s.reload(&path, write))
+}
+
+/// Lets the next save replace a broken native-themes.json (its copy `.bad-<ms>` stays).
+pub fn overwrite_bad_store() {
+    with_store(|s| {
+        s.blocked = false;
+        s.error = None;
+    });
 }
 
 fn find_custom(name: &str) -> Option<CustomTheme> {
@@ -655,31 +804,146 @@ pub fn all_themes() -> Vec<Palette> {
     PRESETS.iter().copied().chain(custom_themes().into_iter().map(|(_, p)| p)).collect()
 }
 
-/// Saves a custom theme, replacing one with the same name. Returns its palette.
-pub fn save_custom(t: &CustomTheme) -> Result<Palette, String> {
+/// `want` (trimmed, at most 40 characters) or, when taken, `want (2)`, `want (3)`…
+pub fn unique_name(want: &str, taken: &[&str]) -> String {
+    let base: String = want.trim().chars().take(34).collect();
+    let full: String = want.trim().chars().take(40).collect();
+    if !taken.contains(&full.as_str()) {
+        return full;
+    }
+    (2..).map(|i| format!("{base} ({i})")).find(|n| !taken.contains(&n.as_str())).unwrap_or(full)
+}
+
+fn names(l: &[CustomTheme]) -> Vec<&str> {
+    l.iter().map(|t| t.name.as_str()).collect()
+}
+
+fn invalid() -> String {
+    crate::i18n::t("Tên hoặc màu không hợp lệ").to_string()
+}
+
+/// Adds or replaces (same name) a theme in a list.
+fn op_save(l: &mut Vec<CustomTheme>, t: &CustomTheme) -> Result<CustomTheme, String> {
     if !t.valid() {
-        return Err(crate::i18n::t("Tên hoặc màu không hợp lệ").to_string());
+        return Err(invalid());
     }
     let mut t = t.clone();
     t.name = t.name.trim().to_string();
-    let list = with_custom(|l| {
-        match l.iter_mut().find(|x| x.name == t.name) {
-            Some(x) => *x = t.clone(),
-            None => l.push(t.clone()),
+    match l.iter_mut().find(|x| x.name == t.name) {
+        Some(x) => *x = t.clone(),
+        None => l.push(t.clone()),
+    }
+    Ok(t)
+}
+
+/// Renames a theme in place; the new name must be free.
+fn op_rename(l: &mut [CustomTheme], old: &str, new: &str) -> Result<CustomTheme, String> {
+    use crate::i18n::tf;
+    let new = new.trim();
+    let i = l.iter().position(|t| t.name == old).ok_or_else(|| tf(format!("Không có giao diện {old}")))?;
+    if new != old && l.iter().any(|t| t.name == new) {
+        return Err(tf(format!("Đã có giao diện tên {new}")));
+    }
+    let mut t = l[i].clone();
+    t.name = new.to_string();
+    if !t.valid() {
+        return Err(invalid());
+    }
+    l[i] = t.clone();
+    Ok(t)
+}
+
+/// Copies a theme under a free name, right after the original.
+fn op_duplicate(l: &mut Vec<CustomTheme>, name: &str, copy_word: &str) -> Result<CustomTheme, String> {
+    let i = l.iter().position(|t| t.name == name).ok_or_else(|| crate::i18n::tf(format!("Không có giao diện {name}")))?;
+    let mut t = l[i].clone();
+    t.name = unique_name(&format!("{name} {copy_word}"), &names(l));
+    l.insert(i + 1, t.clone());
+    Ok(t)
+}
+
+/// Adds imported themes: one equal to a saved theme is skipped, one whose name is taken by a
+/// different theme gets a free name. Returns the themes added (with their final names).
+fn op_import(l: &mut Vec<CustomTheme>, incoming: &[CustomTheme]) -> Vec<CustomTheme> {
+    let mut added = Vec::new();
+    for t in incoming.iter().filter(|t| t.valid()) {
+        let mut t = t.clone();
+        t.name = t.name.trim().to_string();
+        if l.iter().any(|x| x.name == t.name && x.colors() == t.colors()) {
+            continue;
         }
-        l.clone()
-    });
-    persist(&list)?;
+        t.name = unique_name(&t.name, &names(l));
+        l.push(t.clone());
+        added.push(t);
+    }
+    added
+}
+
+/// Saves a custom theme, replacing one with the same name. Returns its palette.
+pub fn save_custom(t: &CustomTheme) -> Result<Palette, String> {
+    let t = update_custom(|l| op_save(l, t))?;
     Ok(palette_of(&t))
 }
 
 /// Deletes a custom theme by name.
 pub fn delete_custom(name: &str) -> Result<(), String> {
-    let list = with_custom(|l| {
+    update_custom(|l| {
         l.retain(|t| t.name != name);
-        l.clone()
-    });
-    persist(&list)
+        Ok(())
+    })
+}
+
+/// Renames a custom theme. Returns its palette under the new id.
+pub fn rename_custom(old: &str, new: &str) -> Result<Palette, String> {
+    let t = update_custom(|l| op_rename(l, old, new))?;
+    Ok(palette_of(&t))
+}
+
+/// Saves a copy of a custom theme ("<name> (bản sao)"). Returns the copy.
+pub fn duplicate_custom(name: &str) -> Result<CustomTheme, String> {
+    let word = crate::i18n::t("(bản sao)").to_string();
+    update_custom(|l| op_duplicate(l, name, &word))
+}
+
+/// Saves imported themes (see `op_import`). Returns the ones added.
+pub fn import_custom(list: &[CustomTheme]) -> Result<Vec<CustomTheme>, String> {
+    update_custom(|l| Ok(op_import(l, list)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Contrast suggestions.
+
+/// For a failing check, one colour change that makes it pass: the slot (0 bg, 1 surface, 2 text,
+/// 3 border, 4 accent) and its new colour, the smallest 5 % step toward black / white that works.
+/// Text moves first; the surface or background only when the text cannot go further.
+pub fn suggest(t: &CustomTheme, key: &str) -> Option<(usize, Color32)> {
+    let c = t.colors()?;
+    let check = CHECKS.iter().find(|k| k.key == key)?;
+    let p = preview_palette(t);
+    let ext = if p.dark { Color32::WHITE } else { Color32::BLACK };
+    let other = if p.dark { Color32::BLACK } else { Color32::WHITE };
+    let cands: &[(usize, Color32)] = match key {
+        "fg-bg" | "fg-sel" | "fg2-bg" | "fg3-bg" | "disabled-bg" => &[(2, ext), (0, other)],
+        "fg-bg2" | "fg-bg3" | "fg-panel" | "fg2-bg2" => &[(2, ext), (1, other)],
+        "accent-bg" | "sel-bg" => &[(4, ext), (4, other)],
+        "white-accent" => &[(4, Color32::BLACK)],
+        "border-bg" => &[(3, ext), (3, other)],
+        _ => &[],
+    };
+    for &(slot, target) in cands {
+        for i in 1..=20 {
+            let col = mix(c[slot], target, i as f32 * 0.05);
+            let mut cc = c;
+            cc[slot] = col;
+            let mut tt = t.clone();
+            tt.set_colors(cc);
+            let (a, b) = (check.pair)(&preview_palette(&tt));
+            if contrast(a, b) >= check.min {
+                return Some((slot, col));
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -691,7 +955,14 @@ pub struct ThemeEditor {
     theme: CustomTheme,
     hex: [String; 5],
     sample: String,
+    /// A saved theme waiting for "Xoá" to be confirmed.
+    confirm_delete: Option<String>,
+    /// A saved theme being renamed, and the name being typed.
+    renaming: Option<(String, String)>,
 }
+
+/// Names of the five colour slots, in `CustomTheme::colors` order.
+const SLOTS: [&str; 5] = ["Nền", "Bề mặt", "Chữ", "Viền", "Màu nhấn"];
 
 impl ThemeEditor {
     /// Starts from a palette (the current one, a preset or a custom theme).
@@ -700,7 +971,13 @@ impl ThemeEditor {
             Some(n) => n.to_string(),
             None => crate::i18n::t("Giao diện của tôi").to_string(),
         };
-        let mut e = ThemeEditor { theme: CustomTheme::from_palette(&name, current), hex: Default::default(), sample: crate::i18n::t("Ô nhập mẫu").to_string() };
+        let mut e = ThemeEditor {
+            theme: CustomTheme::from_palette(&name, current),
+            hex: Default::default(),
+            sample: crate::i18n::t("Ô nhập mẫu").to_string(),
+            confirm_delete: None,
+            renaming: None,
+        };
         e.sync_hex();
         e
     }
@@ -720,19 +997,111 @@ impl ThemeEditor {
         self.sync_hex();
     }
 
-    /// Draws the editor. Returns the saved palette when the user presses "Lưu và dùng": the shell
-    /// then sets its preset to `palette.id` (and clears its own custom bg / accent).
+    fn edit_saved(&mut self, t: &CustomTheme) {
+        self.theme = t.clone();
+        self.sync_hex();
+    }
+
+    /// The preset this theme was based on, when it is a known one.
+    fn base_preset(&self) -> Option<Palette> {
+        PRESETS.iter().find(|p| p.id == self.theme.base).copied()
+    }
+
+    /// Puts back the colours of the preset the theme was based on, keeping its name.
+    fn reset_to_base(&mut self) {
+        if let Some(b) = self.base_preset() {
+            let name = self.theme.name.clone();
+            self.theme = CustomTheme::from_palette(&name, &b);
+            self.theme.name = name;
+            self.sync_hex();
+        }
+    }
+
+    fn set_slot(&mut self, slot: usize, c: Color32) {
+        if let Some(mut cs) = self.theme.colors() {
+            cs[slot] = c;
+            self.theme.set_colors(cs);
+            self.sync_hex();
+        }
+    }
+
+    /// Draws the editor. Returns a palette for the shell to switch to: the saved one when the user
+    /// presses "Lưu và dùng", the renamed one when the theme in use is renamed, and the preset it
+    /// came from when the theme in use is deleted. The shell sets its preset to `palette.id`.
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Palette> {
+        use crate::i18n::t;
+        let mut out = None;
+        self.store_banner(ui, p);
+        self.top_row(ui, p);
+        ui.add_space(8.0);
+
+        let preview = preview_palette(&self.theme);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(270.0);
+                caption(ui, p, t("MÀU"));
+                self.color_rows(ui, &preview);
+                ui.add_space(8.0);
+                caption(ui, p, t("ĐỘ TƯƠNG PHẢN"));
+                self.contrast_ui(ui, p, &preview);
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                caption(ui, p, t("XEM TRƯỚC"));
+                preview_card(ui, &preview, &mut self.sample);
+            });
+        });
+
+        ui.add_space(10.0);
+        self.actions(ui, p, &preview, &mut out);
+        ui.add_space(10.0);
+        ui.separator();
+        self.saved_list(ui, p, &mut out);
+        out
+    }
+
+    /// The red banner shown while native-themes.json could not be read.
+    fn store_banner(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use crate::i18n::t;
+        use crate::kit;
+        let (err, blocked) = store_status();
+        let Some(err) = err else { return };
+        let bad = warn_color(p);
+        egui::Frame::new().fill(bad.gamma_multiply(if p.dark { 0.16 } else { 0.08 })).stroke(Stroke::new(1.0, bad.gamma_multiply(0.6))).corner_radius(8).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(format!("⚠ {err}")).color(p.fg));
+            if blocked {
+                ui.label(egui::RichText::new(t("Chưa ghi gì vào file này để không mất giao diện đã lưu. Sửa file rồi đọc lại, hoặc ghi đè (bản sao vẫn được giữ).")).size(12.0).color(p.fg2));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                if kit::btn(ui, p, "", t("Đọc lại")).on_hover_text(t("Đọc lại file giao diện, gộp với các giao diện đang có")).clicked() {
+                    match reload_store() {
+                        Ok(_) => kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã đọc lại file giao diện")),
+                        Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
+                    }
+                }
+                if blocked {
+                    if kit::btn(ui, p, "", t("Ghi đè khi lưu")).on_hover_text(t("Lần lưu tới sẽ thay file hỏng (bản sao .bad vẫn còn)")).clicked() {
+                        overwrite_bad_store();
+                    }
+                } else if kit::btn(ui, p, "", t("Ẩn")).clicked() {
+                    overwrite_bad_store();
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    /// Start from…, the name, and the reset to the base preset.
+    fn top_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use crate::i18n::{t, tf};
         use crate::kit;
-        let mut out = None;
-        let label = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).size(11.0).family(semibold()).color(p.fg3));
-
-        // Start from a preset or a saved theme.
         ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             ui.label(t("Bắt đầu từ"));
-            egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn…")).width(190.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn…")).width(170.0).show_ui(ui, |ui| {
                 for pal in all_themes() {
                     let text = if pal.id.starts_with(CUSTOM_PREFIX) { format!("★ {}", pal.label) } else { pal.label.to_string() };
                     if ui.selectable_label(false, text).clicked() {
@@ -740,154 +1109,384 @@ impl ThemeEditor {
                     }
                 }
             });
+            ui.add_space(6.0);
             ui.label(t("Tên"));
-            ui.add_sized([180.0, 30.0], egui::TextEdit::singleline(&mut self.theme.name).char_limit(40).align(egui::Align2::LEFT_CENTER));
+            ui.add_sized([170.0, 30.0], egui::TextEdit::singleline(&mut self.theme.name).char_limit(40).align(egui::Align2::LEFT_CENTER));
+            let base = self.base_preset();
+            let tip = match base {
+                Some(b) => tf(format!("Đặt lại năm màu theo giao diện gốc {}", b.label)),
+                None => t("Không rõ giao diện gốc").to_string(),
+            };
+            let resp = ui.add_enabled_ui(base.is_some(), |ui| kit::btn(ui, p, "", t("Về gốc"))).inner.on_hover_text(tip);
+            if resp.clicked() {
+                self.reset_to_base();
+            }
         });
-        ui.add_space(6.0);
+    }
 
-        let preview = preview_palette(&self.theme);
-        let issues = contrast_issues(&preview);
-        ui.horizontal_top(|ui| {
-            // Colour pickers.
-            ui.vertical(|ui| {
-                ui.set_width(250.0);
-                label(ui, t("MÀU"));
-                let names = [t("Nền"), t("Bề mặt"), t("Chữ"), t("Viền"), t("Màu nhấn")];
-                let mut colors = self.theme.colors().unwrap_or([preview.bg, preview.bg2, preview.fg, preview.border, preview.accent]);
-                let mut changed = false;
-                for (i, name) in names.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(30.0);
-                        let mut rgb = [colors[i].r(), colors[i].g(), colors[i].b()];
-                        if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
-                            colors[i] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            self.hex[i] = to_hex(colors[i]);
-                            changed = true;
+    /// One row per colour: swatch picker, hex field, name.
+    fn color_rows(&mut self, ui: &mut egui::Ui, preview: &Palette) {
+        let mut colors = self.theme.colors().unwrap_or([preview.bg, preview.bg2, preview.fg, preview.border, preview.accent]);
+        let mut changed = false;
+        for i in 0..SLOTS.len() {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                let mut rgb = [colors[i].r(), colors[i].g(), colors[i].b()];
+                ui.spacing_mut().interact_size = egui::vec2(40.0, 26.0);
+                if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+                    colors[i] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    self.hex[i] = to_hex(colors[i]);
+                    changed = true;
+                }
+                let r = ui.add_sized([86.0, 30.0], egui::TextEdit::singleline(&mut self.hex[i]).font(egui::TextStyle::Monospace).char_limit(7).align(egui::Align2::LEFT_CENTER));
+                if r.changed() {
+                    if let Some(c) = parse_hex(&self.hex[i]) {
+                        colors[i] = c;
+                        changed = true;
+                    }
+                }
+                if r.lost_focus() {
+                    self.hex[i] = to_hex(colors[i]);
+                }
+                ui.label(crate::i18n::t(SLOTS[i]));
+            });
+        }
+        if changed {
+            self.theme.set_colors(colors);
+        }
+    }
+
+    /// The three headline ratios, then each failing check with a one-click suggestion.
+    fn contrast_ui(&mut self, ui: &mut egui::Ui, p: &Palette, preview: &Palette) {
+        use crate::i18n::{t, tf};
+        use crate::kit;
+        let headline = [("fg-bg", t("Chữ / nền")), ("fg-panel", t("Chữ / thanh công cụ")), ("accent-bg", t("Màu nhấn / nền"))];
+        for (key, name) in headline {
+            let Some(c) = CHECKS.iter().find(|c| c.key == key) else { continue };
+            let (a, b) = (c.pair)(preview);
+            let r = contrast(a, b);
+            ui.horizontal(|ui| {
+                ui.set_min_height(22.0);
+                ui.label(egui::RichText::new(name).color(p.fg2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    grade_chip(ui, p, r, c.min);
+                    ui.label(egui::RichText::new(format!("{r:.2}:1")).monospace().color(p.fg));
+                });
+            });
+        }
+        ui.add_space(4.0);
+        let issues = contrast_issues(preview);
+        if issues.is_empty() {
+            ui.label(egui::RichText::new(format!("✓ {}", t("Mọi cặp màu đều đủ tương phản (WCAG)"))).color(ok_color(p)));
+            return;
+        }
+        let mut apply = None;
+        for (c, r) in &issues {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.label(egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).size(12.0).color(warn_color(p)));
+                if let Some((slot, col)) = suggest(&self.theme, c.key) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tip = tf(format!("Đổi {} thành {}", t(SLOTS[slot]).to_lowercase(), to_hex(col)));
+                        if kit::btn(ui, p, "", &to_hex(col)).on_hover_text(tip).clicked() {
+                            apply = Some((slot, col));
                         }
-                        let r = ui.add_sized([84.0, 26.0], egui::TextEdit::singleline(&mut self.hex[i]).font(egui::TextStyle::Monospace).char_limit(7).align(egui::Align2::LEFT_CENTER));
-                        if r.changed() {
-                            if let Some(c) = parse_hex(&self.hex[i]) {
-                                colors[i] = c;
-                                changed = true;
-                            }
-                        }
-                        if r.lost_focus() {
-                            self.hex[i] = to_hex(colors[i]);
-                        }
-                        ui.label(*name);
+                        let (sw, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        ui.painter().rect(sw, 3.0, col, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                     });
                 }
-                if changed {
-                    self.theme.set_colors(colors);
-                }
             });
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                label(ui, t("XEM TRƯỚC"));
-                preview_card(ui, &preview, &mut self.sample);
-            });
-        });
-
-        // Contrast warnings.
-        ui.add_space(6.0);
-        label(ui, t("ĐỘ TƯƠNG PHẢN"));
-        let (ok_c, bad_c) = (readable(hex(0x1f8a5b), p.bg, p.fg, 4.5), readable(if p.dark { hex(0xff7b72) } else { hex(0xd1242f) }, p.bg, p.fg, 4.5));
-        if issues.is_empty() {
-            ui.label(egui::RichText::new(format!("✓ {}", t("Mọi cặp màu đều đủ tương phản (WCAG)"))).color(ok_c));
-        } else {
-            for (c, r) in &issues {
-                ui.label(egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).color(bad_c));
-            }
         }
+        if let Some((slot, col)) = apply {
+            self.set_slot(slot, col);
+        }
+    }
 
-        // Actions.
-        ui.add_space(8.0);
+    /// Auto-fix, save, import, export.
+    fn actions(&mut self, ui: &mut egui::Ui, p: &Palette, preview: &Palette, out: &mut Option<Palette>) {
+        use crate::i18n::{t, tf};
+        use crate::kit;
+        let has_issues = !contrast_issues(preview).is_empty();
         ui.horizontal(|ui| {
-            if ui.add_enabled(!issues.is_empty(), kit::primary(t("Tự sửa tương phản"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Chỉnh nhẹ chữ, nền và màu nhấn cho đến khi đủ tương phản")).clicked() {
-                self.theme = auto_fix(&self.theme);
-                self.sync_hex();
-            }
+            ui.set_min_height(30.0);
             let save = kit::primary(t("Lưu và dùng"), p).min_size(egui::vec2(0.0, 30.0));
             if ui.add_enabled(self.theme.valid(), save).clicked() {
                 match save_custom(&self.theme) {
                     Ok(pal) => {
                         kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã lưu giao diện {}", self.theme.name.trim())));
-                        out = Some(pal);
+                        *out = Some(pal);
                     }
                     Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
                 }
             }
+            let fix = ui.add_enabled_ui(has_issues, |ui| kit::btn(ui, p, "", t("Tự sửa tương phản"))).inner;
+            if fix.on_hover_text(t("Chỉnh nhẹ chữ, nền và màu nhấn cho đến khi đủ tương phản")).clicked() {
+                self.theme = auto_fix(&self.theme);
+                self.sync_hex();
+            }
+            ui.add_space(8.0);
             if kit::btn(ui, p, "", t("Nhập…")).on_hover_text(t("Nhập giao diện từ file JSON")).clicked() {
-                if let Some(path) = rfd::FileDialog::new().set_title(t("Nhập giao diện")).add_filter("JSON", &["json"]).pick_file() {
-                    match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| parse_themes(&s)) {
-                        Ok(list) if !list.is_empty() => {
-                            let n = list.len();
-                            let mut err = None;
-                            for th in &list {
-                                if let Err(e) = save_custom(th) {
-                                    err = Some(e);
-                                }
-                            }
-                            self.theme = list[0].clone();
-                            self.sync_hex();
-                            match err {
-                                Some(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
-                                None => kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã nhập {n} giao diện"))),
-                            }
-                        }
-                        Ok(_) => kit::toast(ui.ctx(), kit::Kind::Error, t("File không có giao diện hợp lệ")),
+                let ctx = ui.ctx().clone();
+                self.import(&ctx);
+            }
+            let export = ui.add_enabled_ui(self.theme.valid(), |ui| kit::btn(ui, p, "", t("Xuất…"))).inner;
+            if export.on_hover_text(t("Lưu giao diện này ra file JSON")).clicked() {
+                let file = format!("{}.devsuite-theme.json", safe_file_name(&self.theme.name));
+                if let Some(path) = rfd::FileDialog::new().set_title(t("Xuất giao diện")).set_file_name(file).add_filter("JSON", &["json"]).save_file() {
+                    match write_atomic(&path, &themes_json(std::slice::from_ref(&self.theme))) {
+                        Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã xuất {}", path.display()))),
                         Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
                     }
                 }
             }
-            if kit::btn(ui, p, "", t("Xuất…")).on_hover_text(t("Lưu giao diện này ra file JSON")).clicked() && self.theme.valid() {
-                let file = format!("{}.devsuite-theme.json", self.theme.name.trim().replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
-                if let Some(path) = rfd::FileDialog::new().set_title(t("Xuất giao diện")).set_file_name(file).add_filter("JSON", &["json"]).save_file() {
-                    match std::fs::write(&path, themes_json(std::slice::from_ref(&self.theme))) {
-                        Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã xuất {}", path.display()))),
-                        Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e.to_string()),
-                    }
-                }
+        });
+    }
+
+    fn import(&mut self, ctx: &egui::Context) {
+        use crate::i18n::{t, tf};
+        use crate::kit;
+        let Some(path) = rfd::FileDialog::new().set_title(t("Nhập giao diện")).add_filter("JSON", &["json"]).pick_file() else { return };
+        let list = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| parse_themes(&s)) {
+            Ok(l) if !l.is_empty() => l,
+            Ok(_) => return kit::toast(ctx, kit::Kind::Error, t("File không có giao diện hợp lệ")),
+            Err(e) => return kit::toast(ctx, kit::Kind::Error, e),
+        };
+        match import_custom(&list) {
+            Ok(added) if added.is_empty() => {
+                self.edit_saved(&list[0]);
+                kit::toast(ctx, kit::Kind::Info, t("Các giao diện này đã có sẵn"));
             }
-            let saved = find_custom(self.theme.name.trim()).is_some();
-            if saved && kit::btn(ui, p, "", t("Xoá")).on_hover_text(t("Xoá giao diện tuỳ chỉnh này")).clicked() {
-                match delete_custom(self.theme.name.trim()) {
-                    Ok(()) => kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá giao diện {}", self.theme.name.trim()))),
-                    Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
-                }
+            Ok(added) => {
+                self.edit_saved(&added[0]);
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} giao diện", added.len())));
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+        }
+    }
+
+    /// The saved custom themes: edit, duplicate, rename (inline) and delete (with confirmation).
+    fn saved_list(&mut self, ui: &mut egui::Ui, p: &Palette, out: &mut Option<Palette>) {
+        use crate::i18n::{t, tf};
+        use crate::kit;
+        let saved = with_custom(|l| l.clone());
+        ui.horizontal(|ui| {
+            caption(ui, p, t("GIAO DIỆN ĐÃ LƯU"));
+            kit::badge(ui, p, &saved.len().to_string());
+        });
+        if saved.is_empty() {
+            ui.label(egui::RichText::new(t("Chưa có giao diện tuỳ chỉnh. Chỉnh màu rồi bấm “Lưu và dùng”.")).size(12.0).color(p.fg3));
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("theme-editor-saved").max_height(168.0).auto_shrink([false, true]).show(ui, |ui| {
+            for th in &saved {
+                let editing = th.name == self.theme.name.trim();
+                let fill = if editing { kit::accent_bg(p) } else { Color32::TRANSPARENT };
+                egui::Frame::new().fill(fill).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        swatches(ui, p, th);
+                        if let Some((old, new)) = self.renaming.as_mut().filter(|(o, _)| *o == th.name) {
+                            let r = ui.add_sized([180.0, 30.0], egui::TextEdit::singleline(new).char_limit(40).align(egui::Align2::LEFT_CENTER));
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let (old, new) = (old.clone(), new.clone());
+                            if enter || ui.add(kit::primary(t("Đổi tên"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                match rename_custom(&old, &new) {
+                                    Ok(pal) => {
+                                        if self.theme.name.trim() == old {
+                                            self.theme.name = pal.label.to_string();
+                                        }
+                                        if p.id == format!("{CUSTOM_PREFIX}{old}") {
+                                            *out = Some(pal);
+                                        }
+                                        self.renaming = None;
+                                    }
+                                    Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
+                                }
+                            }
+                            if kit::btn(ui, p, "", t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.renaming = None;
+                            }
+                            return;
+                        }
+                        if self.confirm_delete.as_deref() == Some(th.name.as_str()) {
+                            ui.label(egui::RichText::new(tf(format!("Xoá {}? Không hoàn tác được.", th.name))).color(warn_color(p)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                                    self.confirm_delete = None;
+                                }
+                                let del = egui::Button::new(egui::RichText::new(t("Xoá")).color(Color32::WHITE)).fill(danger_fill()).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
+                                if ui.add(del).clicked() {
+                                    self.confirm_delete = None;
+                                    match delete_custom(&th.name) {
+                                        Ok(()) => {
+                                            kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá giao diện {}", th.name)));
+                                            if p.id == th.id() {
+                                                *out = Some(preset(&th.base));
+                                            }
+                                        }
+                                        Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        let label = egui::RichText::new(kit::elide(ui, &th.name, 170.0, 13.0)).color(p.fg);
+                        let label = if p.id == th.id() { label.family(semibold()) } else { label };
+                        ui.label(label).on_hover_text(&th.name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if kit::btn(ui, p, "", t("Xoá")).clicked() {
+                                self.confirm_delete = Some(th.name.clone());
+                                self.renaming = None;
+                            }
+                            if kit::btn(ui, p, "", t("Đổi tên")).clicked() {
+                                self.renaming = Some((th.name.clone(), th.name.clone()));
+                                self.confirm_delete = None;
+                            }
+                            if kit::btn(ui, p, "", t("Nhân bản")).clicked() {
+                                match duplicate_custom(&th.name) {
+                                    Ok(c) => kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã tạo {}", c.name))),
+                                    Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
+                                }
+                            }
+                            if kit::btn(ui, p, "", t("Sửa")).clicked() {
+                                self.edit_saved(th);
+                            }
+                        });
+                    });
+                });
             }
         });
-        out
     }
 }
 
-/// A small mock of the app in the edited colours: text levels, a link, a selected row, a field,
-/// a button and a primary button on a surface.
+/// A small grey caps heading.
+fn caption(ui: &mut egui::Ui, p: &Palette, s: &str) {
+    ui.label(egui::RichText::new(s).size(11.0).family(semibold()).color(p.fg3));
+}
+
+fn ok_color(p: &Palette) -> Color32 {
+    readable(hex(0x1f8a5b), p.bg, p.fg, 4.5)
+}
+
+fn warn_color(p: &Palette) -> Color32 {
+    readable(if p.dark { hex(0xff7b72) } else { hex(0xd1242f) }, p.bg, p.fg, 4.5)
+}
+
+/// A red that holds white text (the confirm-delete button).
+fn danger_fill() -> Color32 {
+    readable(hex(0xd1242f), Color32::WHITE, Color32::BLACK, 4.5)
+}
+
+/// "AAA", "AA" or "Thấp" for a ratio against the check's minimum.
+fn grade(r: f32, min: f32) -> &'static str {
+    if r >= 7.0 && min >= 4.5 || r >= 4.5 && min < 4.5 {
+        "AAA"
+    } else if r >= min {
+        "AA"
+    } else {
+        "Thấp"
+    }
+}
+
+fn grade_chip(ui: &mut egui::Ui, p: &Palette, r: f32, min: f32) {
+    let g = grade(r, min);
+    let c = if r >= min { ok_color(p) } else { warn_color(p) };
+    egui::Frame::new().fill(c.gamma_multiply(if p.dark { 0.2 } else { 0.12 })).corner_radius(9).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
+        ui.label(egui::RichText::new(crate::i18n::t(g)).size(11.0).family(semibold()).color(c));
+    });
+}
+
+/// The five colours of a saved theme as small overlapping dots.
+fn swatches(ui: &mut egui::Ui, p: &Palette, t: &CustomTheme) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(62.0, 16.0), egui::Sense::hover());
+    if let Some(cs) = t.colors() {
+        for (i, c) in cs.iter().enumerate() {
+            let center = egui::pos2(r.left() + 8.0 + i as f32 * 11.5, r.center().y);
+            ui.painter().circle(center, 7.5, *c, Stroke::new(1.0, border2(p)));
+        }
+    }
+}
+
+/// A theme name made safe for a file name.
+fn safe_file_name(name: &str) -> String {
+    let s: String = name.trim().chars().map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect();
+    if s.is_empty() { "theme".into() } else { s }
+}
+
+/// A small mock of the app in the edited colours: a toolbar on the panel, text levels and a link,
+/// a field and buttons, a table with a selected row, and a highlighted code block.
 fn preview_card(ui: &mut egui::Ui, pp: &Palette, sample: &mut String) {
     use crate::i18n::t;
+    use crate::kit;
     ui.scope(|ui| {
         ui.style_mut().visuals = visuals(pp);
-        egui::Frame::new().fill(pp.bg).stroke(Stroke::new(1.0, pp.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-            ui.set_width(300.0);
-            ui.label(egui::RichText::new(t("Tiêu đề")).family(semibold()).size(15.0).color(pp.fg));
-            ui.label(egui::RichText::new(t("Chữ phụ: mô tả ngắn")).color(pp.fg2));
-            ui.label(egui::RichText::new(t("Gợi ý: chữ mờ nhất")).size(11.0).color(pp.fg3));
-            ui.add_enabled(false, egui::Label::new(t("Chữ bị vô hiệu")));
-            let _ = ui.link(t("Một liên kết"));
-            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 5.0, pp.sel);
-            ui.painter().text(egui::pos2(r.left() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, t("Dòng đang chọn"), egui::FontId::proportional(13.0), pp.fg);
-            ui.add_space(4.0);
-            egui::Frame::new().fill(pp.bg2).stroke(Stroke::new(1.0, pp.border)).corner_radius(8).inner_margin(8).show(ui, |ui| {
+        egui::Frame::new().fill(pp.bg).stroke(Stroke::new(1.0, pp.border)).corner_radius(10).show(ui, |ui| {
+            ui.set_width(320.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // Toolbar strip.
+            egui::Frame::new().fill(pp.panel).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add_sized([ui.available_width(), 26.0], egui::TextEdit::singleline(sample).align(egui::Align2::LEFT_CENTER));
                 ui.horizontal(|ui| {
-                    let _ = crate::kit::btn(ui, pp, "", t("Nút"));
-                    let _ = ui.add(crate::kit::primary(t("Nút chính"), pp).min_size(egui::vec2(0.0, 30.0)));
-                    let _ = ui.add(egui::Button::new(egui::RichText::new(t("Bề mặt")).color(pp.fg2)).fill(pp.panel).stroke(Stroke::new(1.0, border2(pp))).min_size(egui::vec2(0.0, 30.0)));
+                    ui.label(egui::RichText::new(t("Tiêu đề")).family(semibold()).size(14.0).color(pp.fg));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let _ = ui.add(kit::primary(t("Nút chính"), pp).min_size(egui::vec2(0.0, 30.0)));
+                        let _ = kit::btn(ui, pp, "", t("Nút"));
+                    });
                 });
             });
+            let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(line, 0.0, pp.border);
+            egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 12 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(t("Chữ phụ: mô tả ngắn")).color(pp.fg2));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t("Gợi ý: chữ mờ nhất")).size(11.0).color(pp.fg3));
+                    ui.add_enabled(false, egui::Label::new(t("Chữ bị vô hiệu")));
+                    let _ = ui.link(t("Một liên kết"));
+                });
+                ui.add_sized([ui.available_width(), 30.0], egui::TextEdit::singleline(sample).align(egui::Align2::LEFT_CENTER));
+                preview_table(ui, pp);
+                preview_code(ui, pp);
+            });
         });
+    });
+}
+
+/// A three-column table on the surface: a header, plain rows and one selected row.
+fn preview_table(ui: &mut egui::Ui, pp: &Palette) {
+    use crate::i18n::t;
+    let w = ui.available_width();
+    let rows: [[&str; 3]; 4] = [[t("Tên"), t("Trạng thái"), t("Cỡ")], ["orders", t("Sẵn sàng"), "12 MB"], ["users", t("Đang chạy"), "3 MB"], ["logs", t("Lỗi"), "820 KB"]];
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 24.0 * rows.len() as f32), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect(rect, 6.0, pp.bg2, Stroke::new(1.0, pp.border), egui::StrokeKind::Inside);
+    let cols = [10.0, w * 0.45, w * 0.76];
+    for (i, row) in rows.iter().enumerate() {
+        let r = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 24.0 * i as f32), egui::vec2(w, 24.0));
+        if i == 0 {
+            painter.rect_filled(r.shrink(1.0), CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, pp.bg3);
+        } else if i == 2 {
+            painter.rect_filled(r.shrink2(egui::vec2(3.0, 1.0)), 4.0, pp.sel);
+        }
+        if i > 0 {
+            painter.hline(r.left() + 1.0..=r.right() - 1.0, r.top(), Stroke::new(1.0, pp.border));
+        }
+        for (j, cell) in row.iter().enumerate() {
+            let (font, color) = if i == 0 { (egui::FontId::new(11.5, semibold()), pp.fg2) } else if j == 0 { (egui::FontId::monospace(12.0), pp.fg) } else { (egui::FontId::proportional(12.5), if i == 3 && j == 1 { pp.accent } else { pp.fg2 }) };
+            let color = if i == 2 { pp.fg } else { color };
+            painter.text(egui::pos2(r.left() + cols[j], r.center().y), egui::Align2::LEFT_CENTER, *cell, font, color);
+        }
+    }
+}
+
+/// A few lines of Rust highlighted with the app's code colours, on the surface.
+fn preview_code(ui: &mut egui::Ui, pp: &Palette) {
+    let code = "// tổng các đơn hàng\nfn total(items: &[Order]) -> u64 {\n    items.iter().map(|o| o.price * 2).sum()\n}\nlet msg = \"xin chào\";";
+    let colors = crate::syntax::Colors::new(pp.dark, pp.fg);
+    let job = crate::syntax::job(code, crate::syntax::Lang::Rust, &colors, &egui::FontId::monospace(12.0));
+    egui::Frame::new().fill(pp.bg2).stroke(Stroke::new(1.0, pp.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(job).extend());
     });
 }
 
@@ -911,7 +1510,7 @@ pub fn editor_window(ctx: &egui::Context, open: &mut bool, current: &Palette) ->
         return None;
     }
     let mut out = None;
-    egui::Window::new(crate::i18n::t("Tuỳ chỉnh giao diện")).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false).default_width(600.0).show(ctx, |ui| {
+    egui::Window::new(crate::i18n::t("Tuỳ chỉnh giao diện")).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false).default_width(640.0).show(ctx, |ui| {
         out = editor_ui(ui, current);
     });
     if !*open {
@@ -1146,5 +1745,224 @@ mod tests {
         assert!(r.b() > r.r() && r.b() > r.g(), "{r:?} is no longer blue");
         // Nothing to reach: falls back to the target colour.
         assert_eq!(readable(hex(0x808080), hex(0x808080), hex(0x808080), 4.5), hex(0x808080));
+    }
+
+    /// A fresh empty folder under the system temp dir for one test.
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("devsuite-theme-test-{tag}-{}-{ms}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn bad_copies(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("native-themes.json.bad-")).collect()
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("sub").join("native-themes.json");
+        write_atomic(&path, "one").unwrap();
+        write_atomic(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        let files: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_or_blank_file_is_an_empty_store() {
+        let dir = temp_dir("missing");
+        let path = dir.join("native-themes.json");
+        let s = load_store(&path, true, true);
+        assert!(s.themes.is_empty() && s.error.is_none() && !s.blocked);
+        std::fs::write(&path, "  \n").unwrap();
+        let s = load_store(&path, true, true);
+        assert!(s.themes.is_empty() && !s.blocked);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_kept_and_never_overwritten() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("native-themes.json");
+        let a = theme("Ocean", 0x0f1b2d, 0x16243a, 0xe6edf5, 0x2a3a55, 0x3fa7ff);
+        let broken = format!("{}\n,,garbage", themes_json(std::slice::from_ref(&a)));
+        std::fs::write(&path, &broken).unwrap();
+
+        let mut s = load_store(&path, true, true);
+        assert!(s.blocked && s.themes.is_empty());
+        assert!(s.error.as_deref().unwrap_or("").contains(".bad-"), "{:?}", s.error);
+        let copies = bad_copies(&dir);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), broken);
+
+        // Saving is refused and the broken file is untouched.
+        let b = theme("Sand", 0xfbf6ec, 0xf1e9d8, 0x2b2620, 0xdccfb5, 0xb5571d);
+        assert!(s.update(Some(&path), |l| op_save(l, &b)).is_err());
+        assert!(s.themes.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        // Reloading a still-broken file stays blocked and makes no second copy.
+        assert!(s.reload(&path, true).is_err());
+        assert!(s.blocked);
+        assert_eq!(bad_copies(&dir).len(), 1);
+
+        // The user fixes the file: reload reads it and unblocks.
+        std::fs::write(&path, themes_json(std::slice::from_ref(&a))).unwrap();
+        assert_eq!(s.reload(&path, true).unwrap(), 0);
+        assert!(!s.blocked && s.error.is_none());
+        assert_eq!(s.themes, vec![a.clone()]);
+        s.update(Some(&path), |l| op_save(l, &b)).unwrap();
+        assert_eq!(parse_themes(&std::fs::read_to_string(&path).unwrap()).unwrap(), vec![a.clone(), b.clone()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overwrite_after_corruption_writes_only_when_unblocked() {
+        let dir = temp_dir("overwrite");
+        let path = dir.join("native-themes.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let mut s = load_store(&path, true, true);
+        assert!(s.blocked);
+        // What `overwrite_bad_store` does.
+        s.blocked = false;
+        s.error = None;
+        let b = theme("Sand", 0xfbf6ec, 0xf1e9d8, 0x2b2620, 0xdccfb5, 0xb5571d);
+        s.update(Some(&path), |l| op_save(l, &b)).unwrap();
+        assert_eq!(parse_themes(&std::fs::read_to_string(&path).unwrap()).unwrap(), vec![b]);
+        assert_eq!(std::fs::read_to_string(&bad_copies(&dir)[0]).unwrap(), "{not json");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skipped_entries_are_backed_up_without_blocking() {
+        let dir = temp_dir("partial");
+        let path = dir.join("native-themes.json");
+        let s = r##"{"themes":[{"name":"Ok","bg":"#fff","surface":"#eee","text":"#111","border":"#ccc","accent":"#06c"},{"name":"Bad","bg":"nope"}]}"##;
+        std::fs::write(&path, s).unwrap();
+        let st = load_store(&path, true, true);
+        assert!(!st.blocked);
+        assert_eq!(st.themes.len(), 1);
+        assert!(st.error.is_some());
+        assert_eq!(bad_copies(&dir).len(), 1);
+        // Screenshot / read-only mode: no copy is written.
+        let dir2 = temp_dir("partial-ro");
+        let path2 = dir2.join("native-themes.json");
+        std::fs::write(&path2, "[1, 2").unwrap();
+        let st = load_store(&path2, false, true);
+        assert!(st.blocked);
+        assert!(bad_copies(&dir2).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn non_theme_json_is_an_error() {
+        assert!(parse_themes("42").is_err());
+        assert!(parse_themes("\"x\"").is_err());
+        assert_eq!(parse_themes_counted(r#"{"themes": []}"#).unwrap().0.len(), 0);
+    }
+
+    #[test]
+    fn reload_merges_themes_missing_from_the_file() {
+        let dir = temp_dir("merge");
+        let path = dir.join("native-themes.json");
+        let a = theme("A", 0x101418, 0x181e24, 0xe8eaed, 0x2c343c, 0x5aa9ff);
+        let b = theme("B", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x2f6fe4);
+        std::fs::write(&path, themes_json(std::slice::from_ref(&a))).unwrap();
+        let mut s = Store { themes: vec![b.clone()], error: None, blocked: false };
+        assert_eq!(s.reload(&path, true).unwrap(), 1);
+        assert_eq!(s.themes, vec![a.clone(), b.clone()]);
+        assert_eq!(parse_themes(&std::fs::read_to_string(&path).unwrap()).unwrap(), vec![a, b]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unique_names() {
+        assert_eq!(unique_name(" X ", &[]), "X");
+        assert_eq!(unique_name("X", &["X"]), "X (2)");
+        assert_eq!(unique_name("X", &["X", "X (2)"]), "X (3)");
+        let long = "a".repeat(50);
+        let n = unique_name(&long, &[]);
+        assert_eq!(n.chars().count(), 40);
+        let n2 = unique_name(&long, &[n.as_str()]);
+        assert!(n2.chars().count() <= 40 && n2.ends_with("(2)"), "{n2}");
+    }
+
+    #[test]
+    fn list_operations() {
+        let a = theme("A", 0x101418, 0x181e24, 0xe8eaed, 0x2c343c, 0x5aa9ff);
+        let b = theme("B", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x2f6fe4);
+        let mut l = vec![a.clone(), b.clone()];
+        // Duplicate goes right after the original, under a free name.
+        let c = op_duplicate(&mut l, "A", "(copy)").unwrap();
+        assert_eq!(c.name, "A (copy)");
+        assert_eq!(names(&l), vec!["A", "A (copy)", "B"]);
+        let c2 = op_duplicate(&mut l, "A", "(copy)").unwrap();
+        assert_eq!(c2.name, "A (copy) (2)");
+        assert!(op_duplicate(&mut l, "Nope", "(copy)").is_err());
+        // Rename keeps the position; taken or empty names are refused.
+        let r = op_rename(&mut l, "B", " Bee ").unwrap();
+        assert_eq!(r.name, "Bee");
+        assert_eq!(l.last().unwrap().name, "Bee");
+        assert_eq!(l.last().unwrap().colors(), b.colors());
+        assert!(op_rename(&mut l, "Bee", "A").is_err());
+        assert!(op_rename(&mut l, "Bee", "  ").is_err());
+        assert!(op_rename(&mut l, "Bee", "Bee").is_ok());
+        // Import: identical themes are skipped, name clashes get a free name.
+        let mut a_changed = a.clone();
+        a_changed.accent = "#ff8800".into();
+        let new = theme("New", 0x000000, 0x111111, 0xeeeeee, 0x333333, 0x4f8cff);
+        let added = op_import(&mut l, &[a.clone(), a_changed, new]);
+        let added: Vec<&str> = added.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(added, vec!["A (2)", "New"]);
+        assert_eq!(l.iter().find(|t| t.name == "A").unwrap().accent, a.accent);
+    }
+
+    #[test]
+    fn suggestions_fix_the_check_they_are_for() {
+        let cases = [
+            theme("Muddy", 0x808080, 0x858585, 0x9a9a9a, 0x828282, 0x8a8a8a),
+            theme("Lemon", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0xffe14d),
+            theme("Navy", 0x0b1020, 0x2a3350, 0x3a4560, 0x0c1122, 0x0000ff),
+            theme("Pale", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x8fb8ff),
+            theme("Faint", 0xffffff, 0xf3f4f6, 0x9a9a9a, 0xfafafa, 0x2f6fe4),
+        ];
+        let mut tried = 0;
+        for t in &cases {
+            for (c, _) in contrast_issues(&preview_palette(t)) {
+                let (slot, col) = suggest(t, c.key).unwrap_or_else(|| panic!("{}: no suggestion for {}", t.name, c.key));
+                let mut cs = t.colors().unwrap();
+                cs[slot] = col;
+                let mut f = t.clone();
+                f.set_colors(cs);
+                let (a, b) = (c.pair)(&preview_palette(&f));
+                assert!(contrast(a, b) >= c.min, "{}: {} still {:.2}", t.name, c.key, contrast(a, b));
+                tried += 1;
+            }
+        }
+        assert!(tried >= 8, "{tried}");
+        // The Lemon accent is fixed by darkening the accent, not by touching the text.
+        let (slot, _) = suggest(&cases[1], "accent-bg").unwrap();
+        assert_eq!(slot, 4);
+        // Nothing to suggest for an unknown key.
+        assert!(suggest(&cases[0], "nope").is_none());
+    }
+
+    #[test]
+    fn grades() {
+        assert_eq!(grade(7.5, 4.5), "AAA");
+        assert_eq!(grade(5.0, 4.5), "AA");
+        assert_eq!(grade(4.0, 4.5), "Thấp");
+        assert_eq!(grade(4.6, 3.0), "AAA");
+        assert_eq!(grade(3.2, 3.0), "AA");
+    }
+
+    #[test]
+    fn safe_file_names() {
+        assert_eq!(safe_file_name(" a/b:c "), "a_b_c");
+        assert_eq!(safe_file_name("  "), "theme");
     }
 }
