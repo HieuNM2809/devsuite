@@ -1,0 +1,3507 @@
+//! Toolbox page "JSON": an editor that validates as you type (errors with line and column and a
+//! jump to them), Format / Minify / Sort keys / Escape / Unescape, a collapsible tree with path
+//! and value copy, a JSONPath-style query box, JSON ⇄ CSV, TypeScript and Rust (serde) code
+//! generation and stats.
+//!
+//! The parser below is its own: it keeps keys in the order they were written (serde_json would
+//! sort them without `preserve_order`), keeps numbers as written (no precision loss) and reports
+//! where an error is. Parsing and every derived view run on worker threads, so a 5 MB input does
+//! not stall the UI; very large inputs are shown in a virtual read-only viewer.
+
+// ---- LOGIC START (pure, no egui: unit tested) ----
+
+use std::fmt::Write as _;
+
+/// A parsed JSON value. Objects keep their keys in source order; numbers keep their text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<Value>),
+    Obj(Vec<(String, Value)>),
+}
+
+/// Containers nested deeper than this are refused (keeps the recursive code within its stack).
+pub const MAX_DEPTH: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ErrKind {
+    Empty,
+    Eof,
+    Unexpected(char),
+    ExpectValue,
+    ExpectColon,
+    ExpectCommaOrBrace,
+    ExpectCommaOrBracket,
+    ExpectKey,
+    TrailingComma,
+    BadNumber,
+    BadEscape,
+    BadUnicode,
+    ControlChar,
+    Unterminated,
+    Trailing,
+    TooDeep,
+}
+
+/// A parse error: what went wrong and where (byte offset, 1-based line and column in chars).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParseError {
+    pub kind: ErrKind,
+    pub offset: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl ParseError {
+    pub fn message(&self) -> String {
+        use crate::i18n::t;
+        match self.kind {
+            ErrKind::Empty => t("Chưa có nội dung").to_string(),
+            ErrKind::Eof => t("JSON kết thúc đột ngột (thiếu dấu đóng?)").to_string(),
+            ErrKind::Unexpected(c) => format!("{} '{}'", t("Ký tự không mong đợi"), c.escape_debug()),
+            ErrKind::ExpectValue => t("Cần một giá trị (chuỗi, số, true, false, null, đối tượng hoặc mảng)").to_string(),
+            ErrKind::ExpectColon => t("Thiếu dấu ':' sau khoá").to_string(),
+            ErrKind::ExpectCommaOrBrace => t("Thiếu dấu ',' hoặc '}'").to_string(),
+            ErrKind::ExpectCommaOrBracket => t("Thiếu dấu ',' hoặc ']'").to_string(),
+            ErrKind::ExpectKey => t("Cần một khoá trong dấu nháy kép").to_string(),
+            ErrKind::TrailingComma => t("Dấu phẩy thừa ở cuối").to_string(),
+            ErrKind::BadNumber => t("Số không hợp lệ").to_string(),
+            ErrKind::BadEscape => t("Chuỗi thoát (\\) không hợp lệ").to_string(),
+            ErrKind::BadUnicode => t("Mã \\u không hợp lệ (cần 4 chữ số hex)").to_string(),
+            ErrKind::ControlChar => t("Ký tự điều khiển trong chuỗi (cần thoát, vd. \\t)").to_string(),
+            ErrKind::Unterminated => t("Chuỗi chưa đóng dấu nháy kép").to_string(),
+            ErrKind::Trailing => t("Còn nội dung sau giá trị JSON").to_string(),
+            ErrKind::TooDeep => t("Lồng quá sâu").to_string(),
+        }
+    }
+
+    /// "Dòng 3, cột 14: …"
+    pub fn describe(&self) -> String {
+        format!("{} {}, {} {}: {}", crate::i18n::t("Dòng"), self.line, crate::i18n::t("cột"), self.col, self.message())
+    }
+}
+
+/// 1-based line and column (in chars) of a byte offset.
+pub fn line_col(s: &str, offset: usize) -> (usize, usize) {
+    let mut off = offset.min(s.len());
+    while !s.is_char_boundary(off) {
+        off -= 1;
+    }
+    let before = &s.as_bytes()[..off];
+    let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+    let start = before.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    (line, s[start..off].chars().count() + 1)
+}
+
+struct Parser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn err(&self, kind: ErrKind, at: usize) -> ParseError {
+        let (line, col) = line_col(self.s, at);
+        ParseError { kind, offset: at, line, col }
+    }
+
+    fn ws(&mut self) {
+        while let Some(c) = self.b.get(self.i) {
+            if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn here(&self) -> char {
+        self.s[self.i..].chars().next().unwrap_or(' ')
+    }
+
+    fn value(&mut self) -> Result<Value, ParseError> {
+        self.ws();
+        match self.peek() {
+            None => Err(self.err(ErrKind::Eof, self.i)),
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => Ok(Value::Str(self.string()?)),
+            Some(b't') => self.literal("true", Value::Bool(true)),
+            Some(b'f') => self.literal("false", Value::Bool(false)),
+            Some(b'n') => self.literal("null", Value::Null),
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
+            Some(b'}' | b']' | b',' | b':') => Err(self.err(ErrKind::ExpectValue, self.i)),
+            Some(_) => Err(self.err(ErrKind::Unexpected(self.here()), self.i)),
+        }
+    }
+
+    fn literal(&mut self, word: &str, v: Value) -> Result<Value, ParseError> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(v)
+        } else {
+            Err(self.err(ErrKind::ExpectValue, self.i))
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.err(ErrKind::TooDeep, self.i));
+        }
+        self.i += 1;
+        Ok(())
+    }
+
+    fn object(&mut self) -> Result<Value, ParseError> {
+        self.enter()?;
+        let mut fields = Vec::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(Value::Obj(fields));
+        }
+        loop {
+            self.ws();
+            match self.peek() {
+                Some(b'"') => {}
+                None => return Err(self.err(ErrKind::Eof, self.i)),
+                Some(b'}') if !fields.is_empty() => return Err(self.err(ErrKind::TrailingComma, self.i)),
+                Some(_) => return Err(self.err(ErrKind::ExpectKey, self.i)),
+            }
+            let k = self.string()?;
+            self.ws();
+            match self.peek() {
+                Some(b':') => self.i += 1,
+                None => return Err(self.err(ErrKind::Eof, self.i)),
+                Some(_) => return Err(self.err(ErrKind::ExpectColon, self.i)),
+            }
+            let v = self.value()?;
+            fields.push((k, v));
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                None => return Err(self.err(ErrKind::Eof, self.i)),
+                Some(_) => return Err(self.err(ErrKind::ExpectCommaOrBrace, self.i)),
+            }
+        }
+        self.depth -= 1;
+        Ok(Value::Obj(fields))
+    }
+
+    fn array(&mut self) -> Result<Value, ParseError> {
+        self.enter()?;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(Value::Arr(items));
+        }
+        loop {
+            self.ws();
+            if self.peek() == Some(b']') && !items.is_empty() {
+                return Err(self.err(ErrKind::TrailingComma, self.i));
+            }
+            items.push(self.value()?);
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                None => return Err(self.err(ErrKind::Eof, self.i)),
+                Some(_) => return Err(self.err(ErrKind::ExpectCommaOrBracket, self.i)),
+            }
+        }
+        self.depth -= 1;
+        Ok(Value::Arr(items))
+    }
+
+    fn hex4(&mut self) -> Result<u32, ParseError> {
+        let at = self.i;
+        let h = self.s.get(self.i..self.i + 4).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
+        match h {
+            Some(h) => {
+                self.i += 4;
+                Ok(u32::from_str_radix(h, 16).unwrap_or(0xfffd))
+            }
+            None => Err(self.err(ErrKind::BadUnicode, at)),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        let start = self.i;
+        self.i += 1;
+        let mut out = String::new();
+        let mut run = self.i;
+        loop {
+            match self.peek() {
+                None => return Err(self.err(ErrKind::Unterminated, start)),
+                Some(b'"') => {
+                    out.push_str(&self.s[run..self.i]);
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    out.push_str(&self.s[run..self.i]);
+                    let esc = self.i;
+                    self.i += 1;
+                    let c = match self.peek() {
+                        None => return Err(self.err(ErrKind::Unterminated, start)),
+                        Some(b'"') => '"',
+                        Some(b'\\') => '\\',
+                        Some(b'/') => '/',
+                        Some(b'b') => '\u{8}',
+                        Some(b'f') => '\u{c}',
+                        Some(b'n') => '\n',
+                        Some(b'r') => '\r',
+                        Some(b't') => '\t',
+                        Some(b'u') => {
+                            self.i += 1;
+                            let mut u = self.hex4()?;
+                            if (0xd800..0xdc00).contains(&u) && self.s[self.i..].starts_with("\\u") {
+                                let save = self.i;
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if (0xdc00..0xe000).contains(&lo) {
+                                    u = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
+                                } else {
+                                    self.i = save;
+                                }
+                            }
+                            self.i -= 1;
+                            char::from_u32(u).unwrap_or('\u{fffd}')
+                        }
+                        Some(_) => return Err(self.err(ErrKind::BadEscape, esc)),
+                    };
+                    out.push(c);
+                    self.i += 1;
+                    run = self.i;
+                }
+                Some(b'\n' | b'\r') => return Err(self.err(ErrKind::Unterminated, self.i)),
+                Some(c) if c < 0x20 => return Err(self.err(ErrKind::ControlChar, self.i)),
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let a = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        self.i - a
+    }
+
+    fn number(&mut self) -> Result<Value, ParseError> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(self.err(ErrKind::BadNumber, start));
+                }
+            }
+            Some(c) if c.is_ascii_digit() => {
+                self.digits();
+            }
+            _ => return Err(self.err(ErrKind::BadNumber, start)),
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if self.digits() == 0 {
+                return Err(self.err(ErrKind::BadNumber, start));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.err(ErrKind::BadNumber, start));
+            }
+        }
+        Ok(Value::Num(self.s[start..self.i].to_string()))
+    }
+}
+
+/// Parses a whole JSON text (a leading BOM is allowed).
+pub fn parse(s: &str) -> Result<Value, ParseError> {
+    let mut p = Parser { s, b: s.as_bytes(), i: 0, depth: 0 };
+    if s.starts_with('\u{feff}') {
+        p.i = 3;
+    }
+    p.ws();
+    if p.i >= s.len() {
+        return Err(p.err(ErrKind::Empty, p.i));
+    }
+    let v = p.value()?;
+    p.ws();
+    if p.i < s.len() {
+        return Err(p.err(ErrKind::Trailing, p.i));
+    }
+    Ok(v)
+}
+
+// ---------- writing ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Indent {
+    Two,
+    Four,
+    Tab,
+    Min,
+}
+
+pub fn write_str(out: &mut String, s: &str) {
+    out.push('"');
+    let mut run = 0;
+    for (i, c) in s.char_indices() {
+        let esc = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\u{8}' => "\\b",
+            '\u{c}' => "\\f",
+            c if (c as u32) < 0x20 => "",
+            _ => continue,
+        };
+        out.push_str(&s[run..i]);
+        if esc.is_empty() {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push_str(esc);
+        }
+        run = i + c.len_utf8();
+    }
+    out.push_str(&s[run..]);
+    out.push('"');
+}
+
+fn pad(out: &mut String, ind: Indent, level: usize) {
+    out.push('\n');
+    let unit = match ind {
+        Indent::Two => "  ",
+        Indent::Four => "    ",
+        Indent::Tab => "\t",
+        Indent::Min => "",
+    };
+    for _ in 0..level {
+        out.push_str(unit);
+    }
+}
+
+fn write_val(out: &mut String, v: &Value, ind: Indent, level: usize) {
+    let pretty = ind != Indent::Min;
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Num(n) => out.push_str(n),
+        Value::Str(s) => write_str(out, s),
+        Value::Arr(a) if a.is_empty() => out.push_str("[]"),
+        Value::Obj(o) if o.is_empty() => out.push_str("{}"),
+        Value::Arr(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if pretty {
+                    pad(out, ind, level + 1);
+                }
+                write_val(out, x, ind, level + 1);
+            }
+            if pretty {
+                pad(out, ind, level);
+            }
+            out.push(']');
+        }
+        Value::Obj(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if pretty {
+                    pad(out, ind, level + 1);
+                }
+                write_str(out, k);
+                out.push_str(if pretty { ": " } else { ":" });
+                write_val(out, x, ind, level + 1);
+            }
+            if pretty {
+                pad(out, ind, level);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// The value as JSON text, pretty with the given indent or minified.
+pub fn to_text(v: &Value, ind: Indent) -> String {
+    let mut out = String::new();
+    write_val(&mut out, v, ind, 0);
+    out
+}
+
+/// Sorts every object's keys (stable, by code point), all the way down.
+pub fn sort_keys(v: &mut Value) {
+    match v {
+        Value::Arr(a) => a.iter_mut().for_each(sort_keys),
+        Value::Obj(o) => {
+            o.sort_by(|a, b| a.0.cmp(&b.0));
+            o.iter_mut().for_each(|(_, x)| sort_keys(x));
+        }
+        _ => {}
+    }
+}
+
+/// The text as one JSON string literal ("a\"b\n…").
+pub fn escape_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    write_str(&mut out, text);
+    out
+}
+
+/// The content of a JSON string literal. Text without the surrounding quotes is accepted too.
+pub fn unescape_string(text: &str) -> Result<String, ParseError> {
+    let t = text.trim();
+    let wrapped;
+    let src = if t.starts_with('"') {
+        t
+    } else {
+        wrapped = format!("\"{t}\"");
+        &wrapped
+    };
+    match parse(src) {
+        Ok(Value::Str(s)) => Ok(s),
+        Ok(_) => Err(ParseError { kind: ErrKind::ExpectValue, offset: 0, line: 1, col: 1 }),
+        Err(e) => Err(e),
+    }
+}
+
+/// A short one-line preview of a value, cut near `max` chars.
+pub fn preview(v: &Value, max: usize) -> String {
+    let mut out = String::new();
+    preview_into(&mut out, v, max);
+    if out.len() > max {
+        let mut cut = max;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
+}
+
+fn preview_into(out: &mut String, v: &Value, max: usize) {
+    if out.len() > max {
+        return;
+    }
+    match v {
+        Value::Arr(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if out.len() > max {
+                    return;
+                }
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                preview_into(out, x, max);
+            }
+            out.push(']');
+        }
+        Value::Obj(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if out.len() > max {
+                    return;
+                }
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_str(out, k);
+                out.push_str(": ");
+                preview_into(out, x, max);
+            }
+            out.push('}');
+        }
+        Value::Str(s) if s.len() > max => {
+            let mut cut = max;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            write_str(out, &s[..cut]);
+        }
+        _ => write_val(out, v, Indent::Min, 0),
+    }
+}
+
+// ---------- paths ----------
+
+fn is_ident(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_' || f == '$') && c.all(|x| x.is_alphanumeric() || x == '_' || x == '$')
+}
+
+/// The path step of a key: `.name`, or `['odd key']` when it is not a plain name.
+pub fn key_step(k: &str) -> String {
+    if is_ident(k) {
+        format!(".{k}")
+    } else {
+        format!("['{}']", k.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+}
+
+/// The child at each step (array index or object entry index).
+pub fn resolve<'a>(root: &'a Value, steps: &[u32]) -> Option<&'a Value> {
+    let mut v = root;
+    for &s in steps {
+        v = match v {
+            Value::Arr(a) => a.get(s as usize)?,
+            Value::Obj(o) => &o.get(s as usize)?.1,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+/// The `$.a[0].b` path of a node given by steps.
+pub fn path_of(root: &Value, steps: &[u32]) -> String {
+    let mut out = String::from("$");
+    let mut v = root;
+    for &s in steps {
+        match v {
+            Value::Arr(a) => {
+                let _ = write!(out, "[{s}]");
+                match a.get(s as usize) {
+                    Some(x) => v = x,
+                    None => break,
+                }
+            }
+            Value::Obj(o) => match o.get(s as usize) {
+                Some((k, x)) => {
+                    out.push_str(&key_step(k));
+                    v = x;
+                }
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The visible rows of the tree (each the steps to its node), pre-order. `open` tells whether a
+/// container shows its children; stops after `cap` rows.
+pub fn flatten(root: &Value, open: &dyn Fn(&[u32]) -> bool, cap: usize) -> Vec<Box<[u32]>> {
+    let mut rows = Vec::new();
+    // (node, steps, next child)
+    let mut stack: Vec<(&Value, Vec<u32>, usize)> = vec![(root, vec![], 0)];
+    rows.push(Vec::new().into_boxed_slice());
+    if !open(&[]) {
+        return rows;
+    }
+    while let Some((v, steps, next)) = stack.last_mut() {
+        let len = match v {
+            Value::Arr(a) => a.len(),
+            Value::Obj(o) => o.len(),
+            _ => 0,
+        };
+        if *next >= len {
+            stack.pop();
+            continue;
+        }
+        let i = *next;
+        *next += 1;
+        let child = match v {
+            Value::Arr(a) => &a[i],
+            Value::Obj(o) => &o[i].1,
+            _ => unreachable!(),
+        };
+        let mut s = steps.clone();
+        s.push(i as u32);
+        if rows.len() >= cap {
+            break;
+        }
+        rows.push(s.clone().into_boxed_slice());
+        let container = matches!(child, Value::Arr(a) if !a.is_empty()) || matches!(child, Value::Obj(o) if !o.is_empty());
+        if container && open(&s) {
+            stack.push((child, s, 0));
+        }
+    }
+    rows
+}
+
+// ---------- query (JSONPath subset) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Lit {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Sel {
+    Name(String),
+    Index(i64),
+    Wild,
+    Slice(Option<i64>, Option<i64>),
+    /// `?(@.a.b)` or `?(@.a op literal)`: a relative path and an optional comparison.
+    Filter(Vec<Sel>, Option<(Op, Lit)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Seg {
+    desc: bool,
+    sels: Vec<Sel>,
+}
+
+struct QParser<'a> {
+    c: Vec<char>,
+    i: usize,
+    _s: &'a str,
+}
+
+fn qerr(msg: &str, at: usize) -> String {
+    format!("{} ({} {})", msg, crate::i18n::t("vị trí"), at + 1)
+}
+
+impl QParser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+    fn eat(&mut self, ch: char) -> bool {
+        if self.peek() == Some(ch) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn ws(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.i += 1;
+        }
+    }
+    fn name(&mut self) -> String {
+        let a = self.i;
+        while self.peek().is_some_and(|c| !matches!(c, '.' | '[' | ']' | '(' | ')' | ',' | ' ' | '=' | '!' | '<' | '>' | '&' | '|')) {
+            self.i += 1;
+        }
+        self.c[a..self.i].iter().collect()
+    }
+    fn int(&mut self) -> Option<i64> {
+        let a = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+        }
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        let t: String = self.c[a..self.i].iter().collect();
+        if t.is_empty() || t == "-" {
+            self.i = a;
+            return None;
+        }
+        t.parse().ok()
+    }
+    fn quoted(&mut self) -> Result<String, String> {
+        let q = self.peek().unwrap_or('\'');
+        let at = self.i;
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(qerr(crate::i18n::t("Chuỗi chưa đóng"), at)),
+                Some('\\') => {
+                    self.i += 1;
+                    match self.peek() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some(c) => out.push(c),
+                        None => return Err(qerr(crate::i18n::t("Chuỗi chưa đóng"), at)),
+                    }
+                    self.i += 1;
+                }
+                Some(c) if c == q => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(c) => {
+                    out.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+
+    /// Steps after `@` in a filter: `.a`, `['a']`, `[0]`.
+    fn rel_path(&mut self) -> Result<Vec<Sel>, String> {
+        let mut out = vec![];
+        loop {
+            if self.eat('.') {
+                let n = self.name();
+                if n.is_empty() {
+                    return Err(qerr(crate::i18n::t("Thiếu tên khoá"), self.i));
+                }
+                out.push(Sel::Name(n));
+            } else if self.peek() == Some('[') {
+                self.i += 1;
+                self.ws();
+                if matches!(self.peek(), Some('\'' | '"')) {
+                    out.push(Sel::Name(self.quoted()?));
+                } else if let Some(n) = self.int() {
+                    out.push(Sel::Index(n));
+                } else {
+                    return Err(qerr(crate::i18n::t("Bộ chọn không hợp lệ"), self.i));
+                }
+                self.ws();
+                if !self.eat(']') {
+                    return Err(qerr(crate::i18n::t("Thiếu ']'"), self.i));
+                }
+            } else {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn literal(&mut self) -> Result<Lit, String> {
+        self.ws();
+        match self.peek() {
+            Some('\'' | '"') => Ok(Lit::Str(self.quoted()?)),
+            _ => {
+                let a = self.i;
+                while self.peek().is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '+' | '.' | '_')) {
+                    self.i += 1;
+                }
+                let t: String = self.c[a..self.i].iter().collect();
+                match t.as_str() {
+                    "null" => Ok(Lit::Null),
+                    "true" => Ok(Lit::Bool(true)),
+                    "false" => Ok(Lit::Bool(false)),
+                    _ => t.parse::<f64>().map(Lit::Num).map_err(|_| qerr(crate::i18n::t("Giá trị so sánh không hợp lệ"), a)),
+                }
+            }
+        }
+    }
+
+    fn filter(&mut self) -> Result<Sel, String> {
+        // after '?'
+        self.ws();
+        let paren = self.eat('(');
+        self.ws();
+        if !self.eat('@') {
+            return Err(qerr(crate::i18n::t("Bộ lọc cần bắt đầu bằng @"), self.i));
+        }
+        let path = self.rel_path()?;
+        self.ws();
+        let ops = [("==", Op::Eq), ("!=", Op::Ne), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt), ("=", Op::Eq)];
+        let mut cmp = None;
+        for (t, op) in ops {
+            let tc: Vec<char> = t.chars().collect();
+            if self.c[self.i..].starts_with(&tc) {
+                self.i += tc.len();
+                cmp = Some((op, self.literal()?));
+                break;
+            }
+        }
+        self.ws();
+        if paren && !self.eat(')') {
+            return Err(qerr(crate::i18n::t("Thiếu ')'"), self.i));
+        }
+        Ok(Sel::Filter(path, cmp))
+    }
+
+    fn bracket(&mut self) -> Result<Vec<Sel>, String> {
+        // after '['
+        let mut sels = vec![];
+        loop {
+            self.ws();
+            match self.peek() {
+                Some('*') => {
+                    self.i += 1;
+                    sels.push(Sel::Wild);
+                }
+                Some('\'' | '"') => sels.push(Sel::Name(self.quoted()?)),
+                Some('?') => {
+                    self.i += 1;
+                    sels.push(self.filter()?);
+                }
+                Some(_) => {
+                    let a = self.int();
+                    self.ws();
+                    if self.eat(':') {
+                        self.ws();
+                        let b = self.int();
+                        sels.push(Sel::Slice(a, b));
+                    } else if let Some(n) = a {
+                        sels.push(Sel::Index(n));
+                    } else {
+                        return Err(qerr(crate::i18n::t("Bộ chọn không hợp lệ"), self.i));
+                    }
+                }
+                None => return Err(qerr(crate::i18n::t("Thiếu ']'"), self.i)),
+            }
+            self.ws();
+            if self.eat(',') {
+                continue;
+            }
+            if self.eat(']') {
+                return Ok(sels);
+            }
+            return Err(qerr(crate::i18n::t("Thiếu ']'"), self.i));
+        }
+    }
+
+    fn parse(&mut self) -> Result<Vec<Seg>, String> {
+        let mut segs = vec![];
+        self.ws();
+        if !self.eat('$') {
+            // "a.b" or ".a" without the "$": read as "$.a.b".
+            if self.peek().is_some_and(|c| c != '.' && c != '[') {
+                let n = self.name();
+                if n.is_empty() {
+                    return Err(qerr(crate::i18n::t("Truy vấn cần bắt đầu bằng $"), self.i));
+                }
+                segs.push(Seg { desc: false, sels: vec![if n == "*" { Sel::Wild } else { Sel::Name(n) }] });
+            }
+        }
+        loop {
+            self.ws();
+            match self.peek() {
+                None => return Ok(segs),
+                Some('.') => {
+                    self.i += 1;
+                    let desc = self.eat('.');
+                    if desc && self.peek() == Some('[') {
+                        self.i += 1;
+                        segs.push(Seg { desc, sels: self.bracket()? });
+                        continue;
+                    }
+                    if self.eat('*') {
+                        segs.push(Seg { desc, sels: vec![Sel::Wild] });
+                        continue;
+                    }
+                    let n = self.name();
+                    if n.is_empty() {
+                        return Err(qerr(crate::i18n::t("Thiếu tên khoá"), self.i));
+                    }
+                    segs.push(Seg { desc, sels: vec![Sel::Name(n)] });
+                }
+                Some('[') => {
+                    self.i += 1;
+                    segs.push(Seg { desc: false, sels: self.bracket()? });
+                }
+                Some(c) => return Err(qerr(&format!("{} '{c}'", crate::i18n::t("Ký tự không mong đợi")), self.i)),
+            }
+        }
+    }
+}
+
+fn num_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Num(n) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+fn test_filter(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
+    let mut cur = v;
+    for s in path {
+        let next = match (s, cur) {
+            (Sel::Name(k), Value::Obj(o)) => o.iter().find(|(x, _)| x == k).map(|e| &e.1),
+            (Sel::Index(i), Value::Arr(a)) => {
+                let i = if *i < 0 { a.len() as i64 + i } else { *i };
+                usize::try_from(i).ok().and_then(|i| a.get(i))
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) => cur = n,
+            None => return false,
+        }
+    }
+    let Some((op, lit)) = cmp else { return true };
+    let ord = match (cur, lit) {
+        (Value::Null, Lit::Null) => Some(std::cmp::Ordering::Equal),
+        (Value::Bool(a), Lit::Bool(b)) => Some(a.cmp(b)),
+        (Value::Num(_), Lit::Num(b)) => num_of(cur).and_then(|a| a.partial_cmp(b)),
+        (Value::Str(a), Lit::Str(b)) => Some(a.as_str().cmp(b.as_str())),
+        _ => None,
+    };
+    match ord {
+        None => *op == Op::Ne,
+        Some(o) => match op {
+            Op::Eq => o.is_eq(),
+            Op::Ne => o.is_ne(),
+            Op::Lt => o.is_lt(),
+            Op::Le => o.is_le(),
+            Op::Gt => o.is_gt(),
+            Op::Ge => o.is_ge(),
+        },
+    }
+}
+
+/// The most results a query returns (the rest is reported as cut).
+pub const QUERY_CAP: usize = 50_000;
+
+fn apply(v: &Value, steps: &[u32], sel: &Sel, out: &mut Vec<Vec<u32>>) {
+    let push = |out: &mut Vec<Vec<u32>>, i: usize| {
+        let mut s = steps.to_vec();
+        s.push(i as u32);
+        out.push(s);
+    };
+    match (sel, v) {
+        (Sel::Name(k), Value::Obj(o)) => {
+            if let Some(i) = o.iter().position(|(x, _)| x == k) {
+                push(out, i);
+            }
+        }
+        (Sel::Wild, Value::Arr(a)) => (0..a.len()).for_each(|i| push(out, i)),
+        (Sel::Wild, Value::Obj(o)) => (0..o.len()).for_each(|i| push(out, i)),
+        (Sel::Index(i), Value::Arr(a)) => {
+            let i = if *i < 0 { a.len() as i64 + i } else { *i };
+            if i >= 0 && (i as usize) < a.len() {
+                push(out, i as usize);
+            }
+        }
+        (Sel::Slice(s, e), Value::Arr(a)) => {
+            let n = a.len() as i64;
+            let norm = |x: i64| if x < 0 { (n + x).max(0) } else { x.min(n) };
+            let s = s.map_or(0, norm);
+            let e = e.map_or(n, norm);
+            (s..e.max(s)).for_each(|i| push(out, i as usize));
+        }
+        (Sel::Filter(path, cmp), Value::Arr(a)) => {
+            for (i, x) in a.iter().enumerate() {
+                if test_filter(x, path, cmp) {
+                    push(out, i);
+                }
+            }
+        }
+        (Sel::Filter(path, cmp), Value::Obj(o)) => {
+            for (i, (_, x)) in o.iter().enumerate() {
+                if test_filter(x, path, cmp) {
+                    push(out, i);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs a JSONPath-style query (`$.a[*].b`, `..id`, `$.a[0:2]`, `$.a[?(@.n > 1)]`). Gives the
+/// steps of each match (see `resolve` / `path_of`) and whether the list was cut at QUERY_CAP.
+pub fn query(root: &Value, q: &str) -> Result<(Vec<Vec<u32>>, bool), String> {
+    let segs = QParser { c: q.chars().collect(), i: 0, _s: q }.parse()?;
+    let mut nodes: Vec<Vec<u32>> = vec![vec![]];
+    let mut cut = false;
+    for seg in &segs {
+        let mut next = Vec::new();
+        for steps in &nodes {
+            let Some(v) = resolve(root, steps) else { continue };
+            if seg.desc {
+                // The node and all its descendants, pre-order.
+                let mut stack: Vec<(&Value, Vec<u32>)> = vec![(v, steps.clone())];
+                while let Some((n, s)) = stack.pop() {
+                    for sel in &seg.sels {
+                        apply(n, &s, sel, &mut next);
+                    }
+                    if next.len() > QUERY_CAP {
+                        break;
+                    }
+                    let kids: Vec<&Value> = match n {
+                        Value::Arr(a) => a.iter().collect(),
+                        Value::Obj(o) => o.iter().map(|e| &e.1).collect(),
+                        _ => vec![],
+                    };
+                    for (i, k) in kids.into_iter().enumerate().rev() {
+                        let mut c = s.clone();
+                        c.push(i as u32);
+                        stack.push((k, c));
+                    }
+                }
+            } else {
+                for sel in &seg.sels {
+                    apply(v, steps, sel, &mut next);
+                }
+            }
+            if next.len() > QUERY_CAP {
+                break;
+            }
+        }
+        if next.len() > QUERY_CAP {
+            next.truncate(QUERY_CAP);
+            cut = true;
+        }
+        nodes = next;
+    }
+    Ok((nodes, cut))
+}
+
+// ---------- CSV ----------
+
+fn csv_cell(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Num(n) => n.clone(),
+        Value::Str(s) => s.clone(),
+        _ => to_text(v, Indent::Min),
+    }
+}
+
+fn csv_quote(s: &str, delim: char) -> String {
+    if s.contains(delim) || s.contains(['"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn flat_into(prefix: &str, v: &Value, flatten: bool, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::Obj(o) if flatten && !o.is_empty() => {
+            for (k, x) in o {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flat_into(&key, x, flatten, out);
+            }
+        }
+        _ => out.push((prefix.to_string(), csv_cell(v))),
+    }
+}
+
+/// JSON → CSV: an array of objects (or one object) becomes a header row and a row each; the
+/// columns are every key in first-seen order. Nested objects become `a.b` columns when
+/// `flatten`, arrays stay JSON text. Gives (csv, rows, columns).
+pub fn to_csv(v: &Value, delim: char, flatten: bool) -> Result<(String, usize, usize), String> {
+    let items: Vec<&Value> = match v {
+        Value::Arr(a) => a.iter().collect(),
+        Value::Obj(_) => vec![v],
+        _ => return Err(crate::i18n::t("Cần một mảng đối tượng (hoặc một đối tượng) để chuyển sang CSV").to_string()),
+    };
+    let mut cols: Vec<String> = vec![];
+    let mut index: std::collections::HashMap<String, usize> = Default::default();
+    let mut rows: Vec<Vec<(usize, String)>> = vec![];
+    for it in &items {
+        let mut cells = vec![];
+        match it {
+            Value::Obj(o) => o.iter().for_each(|(k, x)| flat_into(k, x, flatten, &mut cells)),
+            Value::Arr(a) => a.iter().enumerate().for_each(|(i, x)| cells.push((i.to_string(), csv_cell(x)))),
+            _ => cells.push(("value".to_string(), csv_cell(it))),
+        }
+        let row = cells
+            .into_iter()
+            .map(|(k, c)| {
+                let i = *index.entry(k.clone()).or_insert_with(|| {
+                    cols.push(k);
+                    cols.len() - 1
+                });
+                (i, c)
+            })
+            .collect();
+        rows.push(row);
+    }
+    let mut out = String::new();
+    out.push_str(&cols.iter().map(|c| csv_quote(c, delim)).collect::<Vec<_>>().join(&delim.to_string()));
+    out.push('\n');
+    let mut line = vec![String::new(); cols.len()];
+    for r in &rows {
+        line.iter_mut().for_each(String::clear);
+        for (i, c) in r {
+            line[*i] = csv_quote(c, delim);
+        }
+        out.push_str(&line.join(&delim.to_string()));
+        out.push('\n');
+    }
+    Ok((out, rows.len(), cols.len()))
+}
+
+/// The delimiter a CSV text most likely uses: the most frequent of , ; tab | in its first line.
+pub fn detect_delim(text: &str) -> char {
+    let first = text.lines().next().unwrap_or("");
+    let mut best = (',', 0);
+    for d in [',', ';', '\t', '|'] {
+        let mut n = 0;
+        let mut q = false;
+        for c in first.chars() {
+            if c == '"' {
+                q = !q;
+            } else if c == d && !q {
+                n += 1;
+            }
+        }
+        if n > best.1 {
+            best = (d, n);
+        }
+    }
+    best.0
+}
+
+/// RFC 4180 records (quoted fields may hold the delimiter, quotes and newlines).
+pub fn csv_records(text: &str, delim: char) -> Vec<Vec<String>> {
+    let mut recs = vec![];
+    let mut rec = vec![];
+    let mut field = String::new();
+    let mut q = false;
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        any = true;
+        if q {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    q = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' && field.is_empty() {
+            q = true;
+        } else if c == delim {
+            rec.push(std::mem::take(&mut field));
+        } else if c == '\n' || c == '\r' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            rec.push(std::mem::take(&mut field));
+            recs.push(std::mem::take(&mut rec));
+            any = false;
+        } else {
+            field.push(c);
+        }
+    }
+    if any {
+        rec.push(field);
+        recs.push(rec);
+    }
+    recs.retain(|r| !(r.len() == 1 && r[0].is_empty()));
+    recs
+}
+
+fn infer_cell(s: &str) -> Value {
+    match s {
+        "" | "null" => Value::Null,
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => {
+            let first = s.as_bytes()[0];
+            if first == b'-' || first.is_ascii_digit() || ((first == b'{' || first == b'[') && s.len() > 1) {
+                if let Ok(v) = parse(s) {
+                    return v;
+                }
+            }
+            Value::Str(s.to_string())
+        }
+    }
+}
+
+fn insert_path(obj: &mut Vec<(String, Value)>, parts: &[&str], v: Value) {
+    let (head, rest) = (parts[0], &parts[1..]);
+    if rest.is_empty() {
+        obj.push((head.to_string(), v));
+        return;
+    }
+    match obj.iter().position(|(k, _)| k == head) {
+        Some(i) => match &mut obj[i].1 {
+            Value::Obj(inner) => insert_path(inner, rest, v),
+            _ => obj.push((parts.join("."), v)),
+        },
+        None => {
+            let mut inner = vec![];
+            insert_path(&mut inner, rest, v);
+            obj.push((head.to_string(), Value::Obj(inner)));
+        }
+    }
+}
+
+/// CSV → JSON: an array with an object per row, keyed by the header row. Cells are typed
+/// (empty → null, numbers, true/false, JSON objects/arrays); `a.b` headers become nested
+/// objects when `unflatten`. `delim` None detects it.
+pub fn from_csv(text: &str, delim: Option<char>, unflatten: bool) -> Result<Value, String> {
+    let d = delim.unwrap_or_else(|| detect_delim(text));
+    let recs = csv_records(text, d);
+    let Some((head, body)) = recs.split_first() else { return Err(crate::i18n::t("CSV trống").to_string()) };
+    let mut rows = vec![];
+    for r in body {
+        let mut obj = vec![];
+        for (i, cell) in r.iter().enumerate() {
+            let name = head.get(i).cloned().unwrap_or_else(|| format!("column{}", i + 1));
+            let v = infer_cell(cell);
+            if unflatten && name.contains('.') && !name.starts_with('.') && !name.ends_with('.') {
+                let parts: Vec<&str> = name.split('.').collect();
+                insert_path(&mut obj, &parts, v);
+            } else {
+                obj.push((name, v));
+            }
+        }
+        for name in head.iter().skip(r.len()) {
+            obj.push((name.clone(), Value::Null));
+        }
+        rows.push(Value::Obj(obj));
+    }
+    Ok(Value::Arr(rows))
+}
+
+// ---------- code generation ----------
+
+#[derive(Clone, Debug, PartialEq)]
+enum K {
+    Unknown,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Arr(Box<Ty>),
+    /// (key, type, optional)
+    Obj(Vec<(String, Ty, bool)>),
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Ty {
+    k: K,
+    null: bool,
+}
+
+fn infer(v: &Value) -> Ty {
+    let k = match v {
+        Value::Null => return Ty { k: K::Unknown, null: true },
+        Value::Bool(_) => K::Bool,
+        Value::Num(n) => {
+            if !n.contains(['.', 'e', 'E']) && n.parse::<i64>().is_ok() {
+                K::Int
+            } else {
+                K::Float
+            }
+        }
+        Value::Str(_) => K::Str,
+        Value::Arr(a) => K::Arr(Box::new(a.iter().map(infer).fold(Ty { k: K::Unknown, null: false }, merge))),
+        Value::Obj(o) => {
+            let mut fields: Vec<(String, Ty, bool)> = vec![];
+            for (k, x) in o {
+                if !fields.iter().any(|f| f.0 == *k) {
+                    fields.push((k.clone(), infer(x), false));
+                }
+            }
+            K::Obj(fields)
+        }
+    };
+    Ty { k, null: false }
+}
+
+fn merge(a: Ty, b: Ty) -> Ty {
+    let null = a.null || b.null;
+    let k = match (a.k, b.k) {
+        (K::Unknown, x) | (x, K::Unknown) => x,
+        (K::Int, K::Float) | (K::Float, K::Int) => K::Float,
+        (K::Arr(x), K::Arr(y)) => K::Arr(Box::new(merge(*x, *y))),
+        (K::Obj(x), K::Obj(y)) => {
+            let mut out: Vec<(String, Ty, bool)> = vec![];
+            for (k, t, o) in x.iter().cloned() {
+                match y.iter().find(|f| f.0 == k) {
+                    Some((_, t2, o2)) => out.push((k, merge(t, t2.clone()), o || *o2)),
+                    None => out.push((k, t, true)),
+                }
+            }
+            for (k, t, _) in y {
+                if !x.iter().any(|f| f.0 == k) {
+                    out.push((k, t, true));
+                }
+            }
+            K::Obj(out)
+        }
+        (x, y) if x == y => x,
+        _ => K::Any,
+    };
+    Ty { k, null }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Lang {
+    TypeScript,
+    Rust,
+}
+
+/// "user_info" / "user-info" / "userInfo" → "UserInfo".
+fn pascal(s: &str) -> String {
+    let mut out = String::new();
+    let mut up = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if up {
+                out.extend(c.to_uppercase());
+                up = false;
+            } else {
+                out.push(c);
+            }
+        } else {
+            up = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Item");
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, 'T');
+    }
+    out
+}
+
+/// A plural name as its singular, for the item type of an array ("categories" → "category").
+fn singular(s: &str) -> String {
+    let l = s.to_lowercase();
+    if l.ends_with("ies") && s.len() > 3 {
+        format!("{}y", &s[..s.len() - 3])
+    } else if ["sses", "xes", "ches", "shes", "zes"].iter().any(|e| l.ends_with(e)) {
+        s[..s.len() - 2].to_string()
+    } else if l.ends_with('s') && !l.ends_with("ss") && s.len() > 1 {
+        s[..s.len() - 1].to_string()
+    } else {
+        format!("{s}Item")
+    }
+}
+
+/// "firstName" / "first-name" / "First Name" → "first_name".
+fn snake(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() {
+                let prev_lower = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+                let prev_upper = i > 0 && chars[i - 1].is_uppercase();
+                if !out.is_empty() && !out.ends_with('_') && (prev_lower || (prev_upper && next_lower)) {
+                    out.push('_');
+                }
+                out.extend(c.to_lowercase());
+            } else {
+                out.push(c);
+            }
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("field");
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert_str(0, "f_");
+    }
+    out
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final",
+    "gen", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+];
+
+struct Gen {
+    lang: Lang,
+    defs: Vec<(String, String)>,
+    /// Shapes already given a name, so identical objects share one type.
+    seen: Vec<(Vec<(String, Ty, bool)>, String)>,
+}
+
+impl Gen {
+    fn unique(&self, base: String) -> String {
+        if !self.defs.iter().any(|d| d.0 == base) {
+            return base;
+        }
+        (2..).map(|n| format!("{base}{n}")).find(|n| !self.defs.iter().any(|d| d.0 == *n)).unwrap_or(base)
+    }
+
+    fn obj(&mut self, fields: &[(String, Ty, bool)], hint: &str) -> String {
+        if let Some((_, n)) = self.seen.iter().find(|(f, _)| f == fields) {
+            return n.clone();
+        }
+        let name = self.unique(pascal(hint));
+        let idx = self.defs.len();
+        self.defs.push((name.clone(), String::new()));
+        self.seen.push((fields.to_vec(), name.clone()));
+        let mut body = String::new();
+        match self.lang {
+            Lang::TypeScript => {
+                let _ = writeln!(body, "export interface {name} {{");
+                for (k, t, opt) in fields {
+                    let ty = self.ts(t, k);
+                    let key = if is_ts_ident(k) { k.clone() } else { escape_string(k) };
+                    let _ = writeln!(body, "  {key}{}: {ty};", if *opt { "?" } else { "" });
+                }
+                body.push('}');
+            }
+            Lang::Rust => {
+                let _ = writeln!(body, "#[derive(Debug, Clone, Serialize, Deserialize)]");
+                let _ = writeln!(body, "pub struct {name} {{");
+                let mut used: Vec<String> = vec![];
+                for (k, t, opt) in fields {
+                    let mut f = snake(k);
+                    if used.contains(&f) {
+                        f = (2..).map(|n| format!("{f}_{n}")).find(|n| !used.contains(n)).unwrap_or(f);
+                    }
+                    used.push(f.clone());
+                    let ident = if RUST_KEYWORDS.contains(&f.as_str()) {
+                        format!("r#{f}")
+                    } else if matches!(f.as_str(), "self" | "super" | "crate") {
+                        format!("{f}_")
+                    } else {
+                        f.clone()
+                    };
+                    let field_name = ident.trim_start_matches("r#");
+                    let mut ty = self.rs(t, k);
+                    let is_value = ty == "serde_json::Value";
+                    if *opt && !is_value && !ty.starts_with("Option<") {
+                        ty = format!("Option<{ty}>");
+                    }
+                    let mut attrs = vec![];
+                    if field_name != k {
+                        attrs.push(format!("rename = {}", escape_string(k)));
+                    }
+                    if *opt {
+                        attrs.push("default".to_string());
+                        if !is_value {
+                            attrs.push("skip_serializing_if = \"Option::is_none\"".to_string());
+                        }
+                    }
+                    if !attrs.is_empty() {
+                        let _ = writeln!(body, "    #[serde({})]", attrs.join(", "));
+                    }
+                    let _ = writeln!(body, "    pub {ident}: {ty},");
+                }
+                body.push('}');
+            }
+        }
+        self.defs[idx].1 = body;
+        name
+    }
+
+    fn ts(&mut self, t: &Ty, hint: &str) -> String {
+        let base = match &t.k {
+            K::Unknown if t.null => return "null".to_string(),
+            K::Unknown | K::Any => "unknown".to_string(),
+            K::Bool => "boolean".to_string(),
+            K::Int | K::Float => "number".to_string(),
+            K::Str => "string".to_string(),
+            K::Arr(e) => {
+                let inner = self.ts(e, &singular(hint));
+                if inner.contains(' ') { format!("({inner})[]") } else { format!("{inner}[]") }
+            }
+            K::Obj(f) => self.obj(f, hint),
+        };
+        if t.null && base != "unknown" { format!("{base} | null") } else { base }
+    }
+
+    fn rs(&mut self, t: &Ty, hint: &str) -> String {
+        let base = match &t.k {
+            K::Unknown | K::Any => return "serde_json::Value".to_string(),
+            K::Bool => "bool".to_string(),
+            K::Int => "i64".to_string(),
+            K::Float => "f64".to_string(),
+            K::Str => "String".to_string(),
+            K::Arr(e) => format!("Vec<{}>", self.rs(e, &singular(hint))),
+            K::Obj(f) => self.obj(f, hint),
+        };
+        if t.null { format!("Option<{base}>") } else { base }
+    }
+}
+
+fn is_ts_ident(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_' || f == '$') && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '$')
+}
+
+/// TypeScript interfaces or Rust serde structs for the value's shape. Array items are merged:
+/// keys missing in some items become optional, null makes a type nullable.
+pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
+    let root = if root.trim().is_empty() { "Root".to_string() } else { pascal(root) };
+    let ty = infer(v);
+    let mut g = Gen { lang, defs: vec![], seen: vec![] };
+    let mut head = String::new();
+    match &ty.k {
+        K::Obj(f) if !ty.null => {
+            g.obj(f, &root);
+        }
+        _ => {
+            let item_hint = format!("{root}Item");
+            let t = match lang {
+                Lang::TypeScript => {
+                    let inner = match &ty.k {
+                        K::Arr(e) => {
+                            let i = g.ts(e, &item_hint);
+                            let i = if i.contains(' ') { format!("({i})[]") } else { format!("{i}[]") };
+                            if ty.null { format!("{i} | null") } else { i }
+                        }
+                        _ => g.ts(&ty, &item_hint),
+                    };
+                    format!("export type {root} = {inner};")
+                }
+                Lang::Rust => {
+                    let inner = match &ty.k {
+                        K::Arr(e) => {
+                            let i = format!("Vec<{}>", g.rs(e, &item_hint));
+                            if ty.null { format!("Option<{i}>") } else { i }
+                        }
+                        _ => g.rs(&ty, &item_hint),
+                    };
+                    format!("pub type {root} = {inner};")
+                }
+            };
+            head = t;
+        }
+    }
+    let mut parts: Vec<String> = vec![];
+    if lang == Lang::Rust {
+        parts.push("use serde::{Deserialize, Serialize};".to_string());
+    }
+    if !head.is_empty() {
+        parts.push(head);
+    }
+    parts.extend(g.defs.into_iter().map(|d| d.1));
+    parts.join("\n\n") + "\n"
+}
+
+// ---------- stats ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub objects: usize,
+    pub arrays: usize,
+    pub keys: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub bools: usize,
+    pub nulls: usize,
+    /// Levels of nested containers (a scalar is 0, `{}` is 1, `{"a":[]}` is 2).
+    pub depth: usize,
+}
+
+pub fn stats(v: &Value) -> Stats {
+    let mut s = Stats::default();
+    let mut stack = vec![(v, 0usize)];
+    while let Some((v, d)) = stack.pop() {
+        match v {
+            Value::Null => s.nulls += 1,
+            Value::Bool(_) => s.bools += 1,
+            Value::Num(_) => s.numbers += 1,
+            Value::Str(_) => s.strings += 1,
+            Value::Arr(a) => {
+                s.arrays += 1;
+                s.depth = s.depth.max(d + 1);
+                stack.extend(a.iter().map(|x| (x, d + 1)));
+            }
+            Value::Obj(o) => {
+                s.objects += 1;
+                s.keys += o.len();
+                s.depth = s.depth.max(d + 1);
+                stack.extend(o.iter().map(|x| (&x.1, d + 1)));
+            }
+        }
+    }
+    s
+}
+
+/// "1.2 KB", "3.4 MB".
+pub fn human_bytes(n: usize) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", n as f64 / 1024.0 / 1024.0)
+    }
+}
+
+/// Byte offset where each line starts.
+pub fn line_starts(s: &str) -> Vec<usize> {
+    let mut v = vec![0];
+    v.extend(s.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
+    v
+}
+
+/// What a run of JSON text is, for syntax colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tok {
+    Key,
+    Str,
+    Num,
+    Lit,
+    Punct,
+    Plain,
+}
+
+/// Splits (possibly broken) JSON text into coloured runs: (start byte, kind), each run up to the
+/// next one's start. Whitespace joins the run before it; every start is a char boundary.
+pub fn tokens(s: &str) -> Vec<(usize, Tok)> {
+    let b = s.as_bytes();
+    let mut runs: Vec<(usize, Tok)> = vec![];
+    let mut i = 0usize;
+    while i < b.len() {
+        let (end, tok) = match b[i] {
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let j = (j + usize::from(j < b.len() && b[j] == b'"')).min(b.len());
+                let mut k = j;
+                while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\r') {
+                    k += 1;
+                }
+                (j, if b.get(k) == Some(&b':') { Tok::Key } else { Tok::Str })
+            }
+            b'-' | b'0'..=b'9' => {
+                let mut j = i + 1;
+                while j < b.len() && matches!(b[j], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                    j += 1;
+                }
+                (j, Tok::Num)
+            }
+            b'a'..=b'z' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                (j, if matches!(&s[i..j], "true" | "false" | "null") { Tok::Lit } else { Tok::Plain })
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => (i + 1, Tok::Punct),
+            b' ' | b'\t' | b'\n' | b'\r' => (i + 1, runs.last().map_or(Tok::Plain, |r| r.1)),
+            _ => (i + 1, Tok::Plain),
+        };
+        // An escape before a multi-byte char can stop inside it: move on to the char's end.
+        let mut end = end.min(b.len());
+        while end < b.len() && !s.is_char_boundary(end) {
+            end += 1;
+        }
+        if runs.last().is_none_or(|r| r.1 != tok) {
+            runs.push((i, tok));
+        }
+        i = end;
+    }
+    runs
+}
+
+// ---- LOGIC END ----
+
+// ---- UI ----
+
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+/// Inputs above this are shown in a virtual read-only viewer instead of the editor.
+const LARGE: usize = 512 * 1024;
+/// Outputs (CSV) above this are shown in the virtual viewer too.
+const OUT_LARGE: usize = 200 * 1024;
+/// The most rows the tree lists.
+const TREE_CAP: usize = 200_000;
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MONO: f32 = 13.0;
+
+const SAMPLE: &str = r#"{
+  "store": "DevSuite Books",
+  "open": true,
+  "rating": 4.7,
+  "address": { "city": "Hà Nội", "street": "12 Tràng Tiền", "zip": "100000" },
+  "books": [
+    { "id": 1, "title": "Rust in Action", "price": 39.5, "tags": ["rust", "systems"], "author": { "name": "Tim McNamara" } },
+    { "id": 2, "title": "Designing Data-Intensive Applications", "price": 45, "tags": ["data"], "author": { "name": "Martin Kleppmann" }, "inStock": false },
+    { "id": 3, "title": "The Pragmatic Programmer", "price": 32.99, "tags": [], "author": { "name": "Dave Thomas" }, "inStock": true, "note": null }
+  ]
+}
+"#;
+
+fn spawn<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    // A big stack: the parser and writer recurse once per nesting level (up to MAX_DEPTH).
+    let _ = std::thread::Builder::new().name("tb-json".into()).stack_size(32 << 20).spawn(move || {
+        let _ = tx.send(f());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// A result computed on a worker thread for a key; the last finished one stays readable while a
+/// newer one is computed.
+struct Bg<K, T> {
+    done: Option<(K, T)>,
+    pending: Option<(K, mpsc::Receiver<T>)>,
+}
+
+impl<K, T> Default for Bg<K, T> {
+    fn default() -> Self {
+        Self { done: None, pending: None }
+    }
+}
+
+impl<K: PartialEq + Clone, T: Send + 'static> Bg<K, T> {
+    /// Takes a finished result in; true when one arrived.
+    fn poll(&mut self) -> bool {
+        let Some((k, rx)) = &self.pending else { return false };
+        match rx.try_recv() {
+            Ok(v) => {
+                let k = k.clone();
+                self.pending = None;
+                self.done = Some((k, v));
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+    fn has(&self, key: &K) -> bool {
+        self.done.as_ref().is_some_and(|d| d.0 == *key) || self.pending.as_ref().is_some_and(|d| d.0 == *key)
+    }
+    fn start(&mut self, ctx: &egui::Context, key: K, f: impl FnOnce() -> T + Send + 'static) {
+        self.pending = Some((key, spawn(ctx, f)));
+    }
+    fn get(&self) -> Option<&T> {
+        self.done.as_ref().map(|d| &d.1)
+    }
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum View {
+    Tree,
+    Query,
+    Csv,
+    Code,
+    Stats,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum CsvDir {
+    ToCsv,
+    FromCsv,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum Delim {
+    Auto,
+    Comma,
+    Semi,
+    Tab,
+}
+
+impl Delim {
+    fn ch(self) -> Option<char> {
+        match self {
+            Delim::Auto => None,
+            Delim::Comma => Some(','),
+            Delim::Semi => Some(';'),
+            Delim::Tab => Some('\t'),
+        }
+    }
+}
+
+/// What the page keeps between runs (native-tb-json.json).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    indent: Indent,
+    view: View,
+    lang: Lang,
+    root: String,
+    flatten: bool,
+    out_delim: Delim,
+    in_delim: Delim,
+    csv_dir: CsvDir,
+    split: f32,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { indent: Indent::Two, view: View::Tree, lang: Lang::TypeScript, root: "Root".into(), flatten: true, out_delim: Delim::Comma, in_delim: Delim::Auto, csv_dir: CsvDir::ToCsv, split: 0.5 }
+    }
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-json.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+/// A parse of one version of the input.
+struct Parsed {
+    doc: Result<Arc<Value>, ParseError>,
+    stats: Stats,
+    min_len: usize,
+    ms: f64,
+}
+
+fn parse_job(text: String) -> Parsed {
+    let t0 = Instant::now();
+    match parse(&text) {
+        Ok(v) => {
+            let stats = stats(&v);
+            let min_len = to_text(&v, Indent::Min).len();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // The text is dropped here, off the UI thread.
+            Parsed { doc: Ok(Arc::new(v)), stats, min_len, ms }
+        }
+        Err(e) => Parsed { doc: Err(e), stats: Stats::default(), min_len: 0, ms: t0.elapsed().as_secs_f64() * 1000.0 },
+    }
+}
+
+/// The last input that parsed: the views on the right show it.
+#[derive(Clone)]
+struct Good {
+    gen: u64,
+    doc: Arc<Value>,
+    stats: Stats,
+    min_len: usize,
+    ms: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Format,
+    Minify,
+    Sort,
+    Escape,
+    Unescape,
+    FromCsv,
+}
+
+type Rows = Arc<Vec<Box<[u32]>>>;
+type QueryOut = Result<(Arc<Vec<Vec<u32>>>, bool), String>;
+
+struct Tree {
+    /// Containers shallower than this are open unless toggled.
+    auto: usize,
+    toggled: HashSet<Vec<u32>>,
+    ver: u64,
+    rows: Bg<(u64, u64), Rows>,
+    sel: Option<Vec<u32>>,
+    /// Scroll the selected row into view once the rows are current.
+    reveal: bool,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Tree { auto: 2, toggled: HashSet::new(), ver: 0, rows: Bg::default(), sel: None, reveal: false }
+    }
+}
+
+impl Tree {
+    fn is_open(&self, s: &[u32]) -> bool {
+        (s.len() < self.auto) != self.toggled.contains(s)
+    }
+    fn toggle(&mut self, s: &[u32]) {
+        if !self.toggled.remove(s) {
+            self.toggled.insert(s.to_vec());
+        }
+        self.ver += 1;
+    }
+    fn set_all(&mut self, open: bool) {
+        self.auto = if open { usize::MAX } else { 1 };
+        self.toggled.clear();
+        self.ver += 1;
+    }
+}
+
+pub struct State {
+    input: String,
+    /// Bumped on every change of the input.
+    gen: u64,
+    /// When the input was last typed in; None parses at once.
+    edited: Option<Instant>,
+    parse: Bg<u64, Parsed>,
+    good: Option<Good>,
+    lines: (u64, Arc<Vec<usize>>),
+    line_count: (u64, usize),
+    s: Saved,
+    saved: Saved,
+    undo: Option<String>,
+    action: Bg<u64, (&'static str, Result<String, String>)>,
+    seq: u64,
+    jump: Option<usize>,
+    force_edit: bool,
+    big_goto: Option<usize>,
+    hl: Option<(String, bool, Arc<egui::Galley>)>,
+    tree: Tree,
+    q_text: String,
+    q_res: Bg<(u64, String), QueryOut>,
+    csv_out: Bg<(u64, char, bool), Result<(Arc<String>, usize, usize, Arc<Vec<usize>>), String>>,
+    csv_in: String,
+    code_out: Bg<(u64, Lang, String), Arc<String>>,
+    /// A file being read: (into the CSV box, text).
+    open_file: Bg<u64, (bool, Result<String, String>)>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let s = load_saved();
+        State {
+            input: String::new(),
+            gen: 0,
+            edited: None,
+            parse: Bg::default(),
+            good: None,
+            lines: (u64::MAX, Arc::new(vec![0])),
+            line_count: (u64::MAX, 1),
+            saved: s.clone(),
+            s,
+            undo: None,
+            action: Bg::default(),
+            seq: 0,
+            jump: None,
+            force_edit: false,
+            big_goto: None,
+            hl: None,
+            tree: Tree::default(),
+            q_text: String::new(),
+            q_res: Bg::default(),
+            csv_out: Bg::default(),
+            csv_in: String::new(),
+            code_out: Bg::default(),
+            open_file: Bg::default(),
+        }
+    }
+}
+
+/// Key, string, number and literal colours.
+fn syn(p: &Palette) -> [Color32; 4] {
+    if p.dark {
+        [Color32::from_rgb(0x7c, 0xc4, 0xfa), Color32::from_rgb(0x9f, 0xd4, 0x9a), Color32::from_rgb(0xf2, 0xb2, 0x77), Color32::from_rgb(0xd5, 0xa6, 0xf7)]
+    } else {
+        [Color32::from_rgb(0x0b, 0x5c, 0xad), Color32::from_rgb(0x1a, 0x7f, 0x37), Color32::from_rgb(0xb3, 0x59, 0x00), Color32::from_rgb(0x82, 0x50, 0xdf)]
+    }
+}
+
+fn red(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xf8, 0x71, 0x6c) } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }
+}
+
+/// JSON syntax colours for the editor (tolerant of broken input).
+fn highlight(s: &str, p: &Palette) -> egui::text::LayoutJob {
+    let font = egui::FontId::monospace(MONO);
+    let [key, string, num, lit] = syn(p);
+    let mut job = egui::text::LayoutJob::default();
+    let runs = tokens(s);
+    for (n, (a, tok)) in runs.iter().enumerate() {
+        let z = runs.get(n + 1).map_or(s.len(), |r| r.0);
+        let c = match tok {
+            Tok::Key => key,
+            Tok::Str => string,
+            Tok::Num => num,
+            Tok::Lit => lit,
+            Tok::Punct => p.fg2,
+            Tok::Plain => p.fg,
+        };
+        job.append(&s[*a..z], 0.0, egui::TextFormat::simple(font.clone(), c));
+    }
+    job
+}
+
+fn copy(ctx: &egui::Context, text: String, what: &'static str) {
+    ctx.copy_text(text);
+    kit::toast(ctx, kit::Kind::Ok, what);
+}
+
+/// The text a "copy value" gives: a string's own text, anything else as JSON.
+fn value_text(v: &Value, ind: Indent) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        _ => to_text(v, ind),
+    }
+}
+
+fn kind_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Num(_) => t("số"),
+        Value::Str(_) => t("chuỗi"),
+        Value::Arr(_) => t("mảng"),
+        Value::Obj(_) => t("đối tượng"),
+    }
+}
+
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A small icon button painted at `rect` (row actions).
+fn row_icon(ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, id: egui::Id, icon: &str, tip: &str) -> bool {
+    let r = ui.interact(rect, id, Sense::click());
+    let bg = if r.hovered() { crate::theme::bg4(p) } else { p.bg3 };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    icons::paint(ui, rect.shrink(4.0), icon, 14.0, if r.hovered() { p.fg } else { p.fg2 });
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r.on_hover_text(tip).clicked()
+}
+
+/// A virtual read-only text view (line numbers, only the visible lines laid out): for inputs
+/// and outputs too big for a text editor. Returns the view's response (click focuses it).
+fn viewer(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, starts: &[usize], err_line: Option<usize>, goto: Option<usize>) -> egui::Response {
+    let font = egui::FontId::monospace(MONO);
+    let row_h = ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0;
+    let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+    let n = starts.len();
+    let gutter = 18.0 + cw * n.to_string().len().max(2) as f32;
+    let outer = ui.available_rect_before_wrap();
+    // Registered before the scroll area, so its scroll bars stay on top of it.
+    let resp = ui.interact(outer, ui.scope_id().with((id, "focus")), Sense::click());
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut sa = egui::ScrollArea::both().id_salt(id).auto_shrink(false);
+    if let Some(l) = goto {
+        sa = sa.vertical_scroll_offset(((l as f32 - 5.0) * row_h).max(0.0));
+    }
+    const CUT: usize = 4000;
+    let red = red(p);
+    sa.show_rows(ui, row_h, n, |ui, range| {
+        let lines: Vec<(usize, &str, usize)> = range
+            .map(|l| {
+                let a = starts[l];
+                let z = starts.get(l + 1).map_or(text.len(), |e| e.saturating_sub(1)).max(a);
+                let line = text[a..z].trim_end_matches('\r');
+                let mut cut = line.len().min(CUT);
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                (l, &line[..cut], line.len() - cut)
+            })
+            .collect();
+        let widest = lines.iter().map(|x| x.1.chars().count() + if x.2 > 0 { 16 } else { 0 }).max().unwrap_or(0);
+        let w = (gutter + 16.0 + widest as f32 * cw).max(ui.available_width());
+        for (l, line, rest) in lines {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+            if err_line == Some(l + 1) {
+                ui.painter().rect_filled(r, 0.0, red.gamma_multiply(0.14));
+            }
+            let g = egui::Rect::from_min_size(r.min, Vec2::new(gutter, row_h));
+            ui.painter().rect_filled(g, 0.0, p.bg2);
+            ui.painter().text(egui::pos2(g.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, (l + 1).to_string(), font.clone(), if err_line == Some(l + 1) { red } else { p.fg3 });
+            let x = g.right() + 8.0;
+            let gal = ui.painter().layout_no_wrap(line.to_string(), font.clone(), p.fg);
+            let tw = gal.size().x;
+            ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, p.fg);
+            if rest > 0 {
+                ui.painter().text(egui::pos2(x + tw + 6.0, r.center().y), egui::Align2::LEFT_CENTER, tf(format!("… (+{} ký tự)", group(rest))), egui::FontId::proportional(11.5), p.fg3);
+            }
+        }
+    });
+    resp
+}
+
+/// A read-only output: a selectable text box, or the virtual viewer when it is big.
+fn out_view(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, starts: Option<&[usize]>) {
+    if let (true, Some(st)) = (text.len() > OUT_LARGE, starts) {
+        egui::Frame::new().stroke(Stroke::new(1.0, p.border)).corner_radius(6).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            viewer(ui, p, id, text, st, None, None);
+        });
+        return;
+    }
+    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+        let size = ui.available_size();
+        egui::ScrollArea::both().id_salt(id).auto_shrink(false).max_height(size.y).show(ui, |ui| {
+            let mut s: &str = text;
+            ui.add(egui::TextEdit::multiline(&mut s).font(egui::FontId::monospace(MONO)).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(Vec2::new(size.x - 8.0, size.y - 8.0)));
+        });
+    });
+}
+
+impl State {
+    fn bump(&mut self, immediate: bool) {
+        self.gen += 1;
+        self.edited = if immediate { None } else { Some(Instant::now()) };
+    }
+
+    fn set_input(&mut self, s: String, keep_undo: bool) {
+        let old = std::mem::replace(&mut self.input, s);
+        if keep_undo && !old.trim().is_empty() {
+            self.undo = Some(old);
+        }
+        self.force_edit = false;
+        self.bump(true);
+    }
+
+    /// The parse of the current input, when it is done.
+    fn cur(&self) -> Option<&Parsed> {
+        self.parse.done.as_ref().filter(|d| d.0 == self.gen).map(|d| &d.1)
+    }
+
+    fn cur_error(&self) -> Option<ParseError> {
+        self.cur().and_then(|c| c.doc.as_ref().err()).filter(|e| e.kind != ErrKind::Empty).cloned()
+    }
+
+    fn checking(&self) -> bool {
+        !self.input.trim().is_empty() && self.cur().is_none()
+    }
+
+    fn line_count(&mut self) -> usize {
+        if self.line_count.0 != self.gen {
+            self.line_count = (self.gen, self.input.bytes().filter(|b| *b == b'\n').count() + 1);
+        }
+        self.line_count.1
+    }
+
+    /// Takes in finished work and starts the parse once typing has paused.
+    fn pump(&mut self, ctx: &egui::Context) {
+        if self.parse.poll() {
+            if let Some((g, pr)) = &self.parse.done {
+                match &pr.doc {
+                    Ok(d) => self.good = Some(Good { gen: *g, doc: d.clone(), stats: pr.stats.clone(), min_len: pr.min_len, ms: pr.ms }),
+                    Err(e) if e.kind == ErrKind::Empty => self.good = None,
+                    Err(_) => {}
+                }
+            }
+        }
+        if self.action.poll() {
+            if let Some((_, (label, res))) = self.action.done.take() {
+                match res {
+                    Ok(s) => {
+                        if self.s.view == View::Csv && self.s.csv_dir == CsvDir::FromCsv && label == t("Đã chuyển CSV sang JSON") {
+                            self.s.view = View::Tree;
+                        }
+                        self.set_input(s, true);
+                        kit::toast(ctx, kit::Kind::Ok, label);
+                    }
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+                }
+            }
+        }
+        if self.open_file.poll() {
+            if let Some((_, (to_csv, res))) = self.open_file.done.take() {
+                match res {
+                    Ok(s) if to_csv => self.csv_in = s,
+                    Ok(s) => self.set_input(s, true),
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+                }
+            }
+        }
+        if !self.parse.has(&self.gen) {
+            let n = self.input.len();
+            let delay = Duration::from_millis(if n < 64 * 1024 { 150 } else if n < 1024 * 1024 { 300 } else { 600 });
+            let waited = self.edited.map(|t| t.elapsed());
+            match waited {
+                Some(w) if w < delay => ctx.request_repaint_after(delay - w),
+                _ => {
+                    if self.input.trim().is_empty() {
+                        self.parse.pending = None;
+                        self.parse.done = Some((self.gen, Parsed { doc: Err(ParseError { kind: ErrKind::Empty, offset: 0, line: 1, col: 1 }), stats: Stats::default(), min_len: 0, ms: 0.0 }));
+                        self.good = None;
+                    } else {
+                        let text = self.input.clone();
+                        self.parse.start(ctx, self.gen, move || parse_job(text));
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, ctx: &egui::Context, act: Act) {
+        if self.action.busy() {
+            return;
+        }
+        let text = if act == Act::FromCsv { self.csv_in.clone() } else { self.input.clone() };
+        if text.trim().is_empty() {
+            return;
+        }
+        let (indent, flatten, delim) = (self.s.indent, self.s.flatten, self.s.in_delim.ch());
+        self.seq += 1;
+        self.action.start(ctx, self.seq, move || match act {
+            Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
+            Act::Minify => (t("Đã rút gọn"), parse(&text).map(|v| to_text(&v, Indent::Min)).map_err(|e| e.describe())),
+            Act::Sort => {
+                let compact = !text.trim().contains('\n');
+                let r = parse(&text).map(|mut v| {
+                    sort_keys(&mut v);
+                    to_text(&v, if compact { Indent::Min } else { indent })
+                });
+                (t("Đã sắp xếp khoá"), r.map_err(|e| e.describe()))
+            }
+            Act::Escape => (t("Đã chuyển thành chuỗi JSON"), Ok(escape_string(&text))),
+            Act::Unescape => (t("Đã lấy nội dung chuỗi"), unescape_string(&text).map_err(|e| e.describe())),
+            Act::FromCsv => (t("Đã chuyển CSV sang JSON"), from_csv(&text, delim, flatten).map(|v| to_text(&v, indent))),
+        });
+    }
+
+    fn open(&mut self, ctx: &egui::Context, to_csv: bool) {
+        let mut d = rfd::FileDialog::new().set_title(t("Mở tệp"));
+        d = if to_csv { d.add_filter("CSV", &["csv", "tsv", "txt"]) } else { d.add_filter("JSON", &["json", "geojson", "txt", "log"]) };
+        let Some(path) = d.add_filter(t("Mọi tệp"), &["*"]).pick_file() else { return };
+        self.seq += 1;
+        self.open_file.start(ctx, self.seq, move || {
+            let res = (|| {
+                let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                if len > MAX_FILE {
+                    return Err(tf(format!("Tệp quá lớn ({}), tối đa 64 MB", human_bytes(len as usize))));
+                }
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let s = String::from_utf8(bytes).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string())?;
+                Ok(s.trim_start_matches('\u{feff}').to_string())
+            })();
+            (to_csv, res)
+        });
+    }
+
+    fn save_as(ctx: &egui::Context, text: &str, name: &str, ext: &str) {
+        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu tệp")).set_file_name(name).add_filter(ext.to_uppercase(), &[ext]).save_file() else { return };
+        match std::fs::write(&path, text) {
+            Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, e.to_string()),
+        }
+    }
+
+    fn persist(&mut self, ui: &egui::Ui) {
+        if self.s == self.saved || ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.saved = self.s.clone();
+        // A screenshot run never writes the user's settings.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        if let Ok(t) = serde_json::to_string(&self.saved) {
+            let _ = std::fs::write(saved_path(), t);
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        self.pump(&ctx);
+        let m = egui::Modifiers::SHIFT | egui::Modifiers::ALT;
+        let key_act = ui.input_mut(|i| {
+            if i.consume_key(m, egui::Key::F) {
+                Some(Act::Format)
+            } else if i.consume_key(m, egui::Key::M) {
+                Some(Act::Minify)
+            } else {
+                None
+            }
+        });
+        if let Some(a) = key_act {
+            self.run(&ctx, a);
+        }
+        self.toolbar(ui, p);
+
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        ui.painter().rect_filled(full, 0.0, p.bg);
+        ui.painter().hline(full.x_range(), full.top(), Stroke::new(1.0, p.border));
+        let wide = full.width() >= 760.0;
+        let (a, b, split_rect) = if wide {
+            let x = (full.left() + full.width() * self.s.split).clamp(full.left() + 300.0, full.right() - 340.0);
+            (
+                egui::Rect::from_min_max(full.min + Vec2::new(0.0, 1.0), egui::pos2(x - 3.0, full.max.y)),
+                egui::Rect::from_min_max(egui::pos2(x + 3.0, full.min.y + 1.0), full.max),
+                egui::Rect::from_x_y_ranges(x - 3.0..=x + 3.0, full.y_range()),
+            )
+        } else {
+            let y = full.top() + (full.height() * 0.45).max(160.0).min(full.height() - 120.0);
+            (
+                egui::Rect::from_min_max(full.min + Vec2::new(0.0, 1.0), egui::pos2(full.max.x, y - 3.0)),
+                egui::Rect::from_min_max(egui::pos2(full.min.x, y + 3.0), full.max),
+                egui::Rect::from_x_y_ranges(full.x_range(), y - 3.0..=y + 3.0),
+            )
+        };
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(a).id_salt("tbj-left").layout(egui::Layout::top_down(egui::Align::Min)));
+        left.set_clip_rect(a);
+        self.editor_ui(&mut left, p);
+        let inner = b.shrink2(Vec2::new(12.0, 8.0));
+        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("tbj-right").layout(egui::Layout::top_down(egui::Align::Min)));
+        right.set_clip_rect(b);
+        self.view_ui(&mut right, p);
+
+        // The splitter between the editor and the views.
+        let r = ui.interact(split_rect, ui.scope_id().with("tbj-split"), Sense::drag());
+        let hot = r.hovered() || r.dragged();
+        if hot {
+            ctx.set_cursor_icon(if wide { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        }
+        if wide {
+            if let (true, Some(pos)) = (r.dragged(), r.interact_pointer_pos()) {
+                self.s.split = ((pos.x - full.left()) / full.width()).clamp(0.25, 0.75);
+            }
+            ui.painter().vline(split_rect.center().x, full.y_range(), Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
+        } else {
+            ui.painter().hline(full.x_range(), split_rect.center().y, Stroke::new(1.0, p.border));
+        }
+        self.persist(ui);
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let mut act = None;
+        let mut open = false;
+        let has = !self.input.trim().is_empty();
+        let busy = self.action.busy();
+        let valid = self.cur().is_some_and(|c| c.doc.is_ok());
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.add_enabled_ui(has && !busy, |ui| {
+                    if kit::btn(ui, p, "brackets", t("Định dạng")).on_hover_text(t("Định dạng lại với thụt lề đã chọn (Shift+Alt+F)")).clicked() {
+                        act = Some(Act::Format);
+                    }
+                });
+                if kit::seg(ui, p, &mut self.s.indent, &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]) && valid && !busy {
+                    act = Some(Act::Format);
+                }
+                ui.add_enabled_ui(has && !busy, |ui| {
+                    if kit::btn(ui, p, "collapse", t("Rút gọn")).on_hover_text(t("Bỏ mọi khoảng trắng (Shift+Alt+M)")).clicked() {
+                        act = Some(Act::Minify);
+                    }
+                    if kit::btn(ui, p, "filter", t("Sắp xếp khoá")).on_hover_text(t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái")).clicked() {
+                        act = Some(Act::Sort);
+                    }
+                    kit::tb_sep(ui, p);
+                    if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).clicked() {
+                        act = Some(Act::Escape);
+                    }
+                    if kit::btn(ui, p, "", "Unescape").on_hover_text(t("Lấy nội dung của một chuỗi JSON (bỏ dấu nháy và ký tự thoát)")).clicked() {
+                        act = Some(Act::Unescape);
+                    }
+                });
+                kit::tb_sep(ui, p);
+                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                    open = true;
+                }
+                ui.add_enabled_ui(has, |ui| {
+                    if kit::btn(ui, p, "save", t("Lưu…")).clicked() {
+                        Self::save_as(&ctx, &self.input, "data.json", "json");
+                    }
+                    if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        copy(&ctx, self.input.clone(), t("Đã sao chép JSON"));
+                    }
+                    if kit::btn(ui, p, "trash", t("Xoá")).clicked() {
+                        let old = std::mem::take(&mut self.input);
+                        self.undo = Some(old);
+                        self.force_edit = false;
+                        self.bump(true);
+                    }
+                });
+                if self.undo.is_some() && !busy && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Trả lại nội dung trước thao tác vừa rồi")).clicked() {
+                    if let Some(u) = self.undo.take() {
+                        self.input = u;
+                        self.force_edit = false;
+                        self.bump(true);
+                    }
+                }
+                if busy || self.open_file.busy() {
+                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                }
+            });
+        });
+        if let Some(a) = act {
+            self.run(&ctx, a);
+        }
+        if open {
+            self.open(&ctx, false);
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let rect = ui.max_rect();
+        let bar_h = 30.0;
+        let ed = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - bar_h));
+        let bar = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - bar_h), rect.max);
+        let err = self.cur_error();
+        let err_line = err.as_ref().map(|e| e.line);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ed).id_salt("tbj-ed").layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(ed);
+        if self.input.len() > LARGE && !self.force_edit {
+            self.big_ui(&mut child, p, err_line);
+        } else {
+            self.text_ui(&mut child, p, err_line);
+        }
+        self.status_ui(ui, p, bar, err);
+    }
+
+    fn text_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err_line: Option<usize>) {
+        let ed_rect = ui.max_rect();
+        let font = egui::FontId::monospace(MONO);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let n_lines = self.line_count();
+        let gutter_w = 20.0 + cw * n_lines.to_string().len().max(2) as f32;
+        let id = ui.make_persistent_id("tbj-editor");
+        let mut jump_ci = None;
+        if let Some(off) = self.jump.take() {
+            let off = off.min(self.input.len());
+            let mut o = off;
+            while !self.input.is_char_boundary(o) {
+                o -= 1;
+            }
+            let ci = self.input[..o].chars().count();
+            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ci))));
+            st.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+            jump_ci = Some(ci);
+            self.big_goto = None;
+        }
+        let mut hl = self.hl.take();
+        let pal = *p;
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| -> Arc<egui::Galley> {
+            let s = buf.as_str();
+            if let Some((txt, dark, g)) = &hl {
+                if *dark == pal.dark && txt == s {
+                    return g.clone();
+                }
+            }
+            let mut job = highlight(s, &pal);
+            job.wrap.max_width = f32::INFINITY;
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            hl = Some((s.to_string(), pal.dark, g.clone()));
+            g
+        };
+        let red = red(p);
+        let mut changed = false;
+        let input = &mut self.input;
+        egui::ScrollArea::both().id_salt("tbj-ed-scroll").auto_shrink(false).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (g, _) = ui.allocate_exact_size(Vec2::new(gutter_w, (n_lines as f32 * row_h + 20.0).max(ed_rect.height())), Sense::hover());
+                ui.painter().rect_filled(g, 0.0, p.bg2);
+                let out = egui::TextEdit::multiline(input)
+                    .id(id)
+                    .font(font.clone())
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin { left: 10, right: 12, top: 8, bottom: 8 })
+                    .hint_text(t("Dán hoặc gõ JSON vào đây…"))
+                    .desired_width((ed_rect.width() - gutter_w - 14.0).max(100.0))
+                    .min_size(Vec2::new(0.0, ed_rect.height()))
+                    .lock_focus(true)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                changed = out.response.changed();
+                let top = out.galley_pos.y;
+                let clip = ui.clip_rect();
+                let first = ((clip.top() - top) / row_h).floor().max(0.0) as usize;
+                let last = ((((clip.bottom() - top) / row_h).ceil().max(0.0)) as usize + 1).min(n_lines);
+                let cur = out.cursor_range.filter(|_| out.response.has_focus()).map(|c| out.galley.layout_from_cursor(c.primary).row);
+                if let Some(c) = cur {
+                    let y = top + c as f32 * row_h;
+                    ui.painter().rect_filled(egui::Rect::from_x_y_ranges(g.left()..=g.right(), y..=y + row_h), 0.0, crate::theme::bg4(p));
+                }
+                for l in first..last {
+                    let y = top + l as f32 * row_h;
+                    let color = if err_line == Some(l + 1) {
+                        red
+                    } else if cur == Some(l) {
+                        p.fg
+                    } else {
+                        p.fg3
+                    };
+                    ui.painter().text(egui::pos2(g.right() - 9.0, y + row_h / 2.0), egui::Align2::RIGHT_CENTER, (l + 1).to_string(), egui::FontId::monospace(12.0), color);
+                }
+                if let Some(l) = err_line.filter(|l| *l >= 1) {
+                    let y = top + (l - 1) as f32 * row_h;
+                    let band = egui::Rect::from_x_y_ranges(g.left()..=clip.right().max(g.right()), y..=y + row_h);
+                    ui.painter().rect_filled(band, 0.0, red.gamma_multiply(0.12));
+                    ui.painter().rect_filled(egui::Rect::from_x_y_ranges(g.left()..=g.left() + 3.0, y..=y + row_h), 0.0, red);
+                }
+                if let Some(ci) = jump_ci {
+                    let r = out.galley.pos_from_cursor(egui::text::CCursor::new(ci)).translate(out.galley_pos.to_vec2());
+                    ui.scroll_to_rect(r.expand2(Vec2::new(gutter_w + 40.0, 3.0 * row_h)), None);
+                }
+            });
+        });
+        self.hl = hl;
+        if changed {
+            self.bump(false);
+        }
+    }
+
+    fn big_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err_line: Option<usize>) {
+        self.hl = None;
+        self.jump = None;
+        if self.lines.0 != self.gen {
+            self.lines = (self.gen, Arc::new(line_starts(&self.input)));
+        }
+        let mut edit = false;
+        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, "info", 15.0, p.accent);
+                ui.label(RichText::new(tf(format!("Nội dung lớn ({}): chỉ xem để giữ mượt. Dán (Ctrl+V) vào đây để thay thế.", human_bytes(self.input.len())))).size(12.0).color(p.fg2));
+                if ui.add(egui::Label::new(RichText::new(t("Vẫn chỉnh sửa")).size(12.0).color(p.accent)).sense(Sense::click())).on_hover_text(t("Mở trong trình soạn thảo (có thể chậm)")).clicked() {
+                    edit = true;
+                }
+            });
+        });
+        let goto = self.big_goto.take();
+        let lines = self.lines.1.clone();
+        let resp = viewer(ui, p, "tbj-big", &self.input, &lines, err_line, goto);
+        if resp.clicked() {
+            resp.request_focus();
+        }
+        if resp.has_focus() || resp.hovered() {
+            let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
+            if let Some(s) = pasted {
+                self.set_input(s, true);
+            }
+        }
+        if edit {
+            self.force_edit = true;
+        }
+    }
+
+    fn status_ui(&mut self, ui: &mut egui::Ui, p: &Palette, bar: egui::Rect, err: Option<ParseError>) {
+        ui.painter().rect_filled(bar, 0.0, p.panel);
+        ui.painter().hline(bar.x_range(), bar.top(), Stroke::new(1.0, p.border));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(10.0, 0.0))).id_salt("tbj-status").layout(egui::Layout::left_to_right(egui::Align::Center)));
+        c.set_clip_rect(bar);
+        c.spacing_mut().item_spacing.x = 6.0;
+        let small = |s: String, col: Color32| RichText::new(s).size(12.0).color(col);
+        if self.input.trim().is_empty() {
+            icons::show(&mut c, "info", 14.0, p.fg3);
+            c.label(small(t("Dán JSON, mở tệp hoặc dùng dữ liệu mẫu").into(), p.fg3));
+        } else if self.checking() {
+            c.add(egui::Spinner::new().size(13.0).color(p.accent));
+            c.label(small(t("Đang kiểm tra…").into(), p.fg2));
+        } else if let Some(e) = err {
+            let red = red(p);
+            icons::show(&mut c, "alert", 14.0, red);
+            let room = (c.available_width() - 70.0).max(40.0);
+            let text = kit::elide(&c, &e.describe(), room, 12.0);
+            c.label(small(text, red)).on_hover_text(e.describe());
+            if c.add(egui::Label::new(small(t("Đi tới").into(), p.accent).underline()).sense(Sense::click())).on_hover_text(t("Đưa con trỏ tới chỗ lỗi")).clicked() {
+                self.jump = Some(e.offset);
+                self.big_goto = Some(e.line.saturating_sub(1));
+            }
+        } else if self.good.is_some() {
+            let n = self.line_count();
+            let Some(g) = &self.good else { return };
+            icons::show(&mut c, "ok", 14.0, kit::GREEN);
+            c.label(small(t("JSON hợp lệ").into(), p.fg));
+            let info = format!("· {} · {} · {} {} · {} {}", kind_name(&g.doc), human_bytes(self.input.len()), group(n), t("dòng"), group(g.stats.keys), t("khoá"));
+            c.label(small(kit::elide(&c, &info, c.available_width(), 12.0), p.fg3));
+        }
+    }
+
+    fn view_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::ScrollArea::horizontal().id_salt("tbj-tabs").auto_shrink([false, true]).show(ui, |ui| {
+            kit::tabs(ui, p, &mut self.s.view, &[(View::Tree, t("Cây")), (View::Query, t("Truy vấn")), (View::Csv, "CSV"), (View::Code, t("Sinh mã")), (View::Stats, t("Thống kê"))]);
+        });
+        ui.add_space(8.0);
+        if self.s.view == View::Csv {
+            self.csv_ui(ui, p);
+            return;
+        }
+        let Some(g) = self.good.clone() else {
+            self.no_doc(ui, p);
+            return;
+        };
+        self.stale_note(ui, p);
+        match self.s.view {
+            View::Tree => self.tree_ui(ui, p, &g),
+            View::Query => self.query_ui(ui, p, &g),
+            View::Code => self.code_ui(ui, p, &g),
+            View::Stats => self.stats_ui(ui, p, &g),
+            View::Csv => {}
+        }
+    }
+
+    fn no_doc(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.checking() {
+            kit::loading(ui, p, t("Đang phân tích JSON…"));
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let (mut sample, mut open) = (false, false);
+        let invalid = self.cur_error().is_some();
+        let (title, help) = if invalid {
+            (t("JSON chưa hợp lệ"), t("Sửa lỗi ở thanh dưới ô soạn thảo (bấm \"Đi tới\" để nhảy tới chỗ lỗi)."))
+        } else {
+            (t("Chưa có JSON"), t("Dán JSON vào ô soạn thảo, mở một tệp hoặc thử dữ liệu mẫu."))
+        };
+        kit::empty_state(ui, p, "brackets", RichText::new(title).size(15.0).color(p.fg), help, |ui| {
+            if !invalid {
+                ui.horizontal(|ui| {
+                    let w = 260.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    if ui.add_sized([120.0, 30.0], kit::primary(t("Dùng ví dụ"), p)).clicked() {
+                        sample = true;
+                    }
+                    if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                        open = true;
+                    }
+                });
+            }
+        });
+        if sample {
+            self.set_input(SAMPLE.to_string(), true);
+        }
+        if open {
+            self.open(&ctx, false);
+        }
+    }
+
+    /// A note when the input has an error and the views show the last version that parsed.
+    fn stale_note(&self, ui: &mut egui::Ui, p: &Palette) {
+        if self.cur_error().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, "alert", 14.0, red(p));
+                ui.label(RichText::new(t("JSON đang có lỗi: đang hiển thị bản hợp lệ gần nhất.")).size(12.0).color(p.fg2));
+            });
+            ui.add_space(4.0);
+        }
+    }
+
+    // ---------- tree ----------
+
+    fn tree_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let ctx = ui.ctx().clone();
+        let doc = &g.doc;
+        let key = (g.gen, self.tree.ver);
+        self.tree.rows.poll();
+        if !self.tree.rows.has(&key) {
+            let (d, auto, tog) = (doc.clone(), self.tree.auto, self.tree.toggled.clone());
+            self.tree.rows.start(&ctx, key, move || Arc::new(flatten(&d, &|s: &[u32]| (s.len() < auto) != tog.contains(s), TREE_CAP)));
+        }
+        let ind = self.s.indent;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if kit::btn(ui, p, "chevron-down", t("Mở tất cả")).clicked() {
+                self.tree.set_all(true);
+            }
+            if kit::btn(ui, p, "collapse", t("Thu gọn")).clicked() {
+                self.tree.set_all(false);
+            }
+            if let Some(sel) = self.tree.sel.clone() {
+                if let Some(v) = resolve(doc, &sel) {
+                    let path = path_of(doc, &sel);
+                    if kit::btn(ui, p, "copy", t("Đường dẫn")).on_hover_text(path.clone()).clicked() {
+                        copy(&ctx, path.clone(), t("Đã sao chép đường dẫn"));
+                    }
+                    if kit::btn(ui, p, "copy", t("Giá trị")).clicked() {
+                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                    }
+                    let room = ui.available_width().max(60.0);
+                    ui.label(RichText::new(kit::elide(ui, &path, room, 12.5)).monospace().color(p.fg2)).on_hover_text(path);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let Some(rows) = self.tree.rows.get().cloned() else {
+            kit::loading(ui, p, t("Đang dựng cây…"));
+            return;
+        };
+        let current = self.tree.rows.done.as_ref().is_some_and(|d| d.0 == key);
+        if rows.len() >= TREE_CAP {
+            ui.label(RichText::new(tf(format!("Chỉ hiện {} dòng đầu: thu gọn bớt hoặc dùng Truy vấn.", group(TREE_CAP)))).size(12.0).color(p.fg3));
+        }
+
+        // Keyboard: arrows move and open/close, Ctrl+C copies the value.
+        let sel_idx = self.tree.sel.as_ref().and_then(|s| rows.iter().position(|r| **r == s[..]));
+        let mut scroll_to = None;
+        if current && !ctx.egui_wants_keyboard_input() && (ui.ui_contains_pointer() || sel_idx.is_some()) {
+            let (up, down, lf, rt, cp, enter) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            let n = rows.len();
+            let mut go = |i: usize, s: &mut Option<Vec<u32>>| {
+                *s = Some(rows[i].to_vec());
+                scroll_to = Some(i);
+            };
+            match sel_idx {
+                None if (up || down) && n > 0 => go(0, &mut self.tree.sel),
+                Some(i) => {
+                    if up && i > 0 {
+                        go(i - 1, &mut self.tree.sel);
+                    } else if down && i + 1 < n {
+                        go(i + 1, &mut self.tree.sel);
+                    } else if rt || lf || enter {
+                        let s = rows[i].clone();
+                        let container = resolve(doc, &s).is_some_and(|v| matches!(v, Value::Arr(a) if !a.is_empty()) || matches!(v, Value::Obj(o) if !o.is_empty()));
+                        let open = self.tree.is_open(&s);
+                        if container && (enter || (rt && !open) || (lf && open)) {
+                            self.tree.toggle(&s);
+                        } else if rt && container && open && i + 1 < n {
+                            go(i + 1, &mut self.tree.sel);
+                        } else if lf && !s.is_empty() {
+                            let parent = &s[..s.len() - 1];
+                            if let Some(pi) = rows.iter().position(|r| **r == *parent) {
+                                go(pi, &mut self.tree.sel);
+                            }
+                        }
+                    } else if cp {
+                        if let Some(v) = resolve(doc, &rows[i]) {
+                            copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if self.tree.reveal && current {
+            self.tree.reveal = false;
+            scroll_to = self.tree.sel.as_ref().and_then(|s| rows.iter().position(|r| **r == s[..]));
+        }
+
+        let row_h = 24.0;
+        let font = egui::FontId::monospace(12.5);
+        let [kc, sc, nc, lc] = syn(p);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut sa = egui::ScrollArea::both().id_salt("tbj-tree").auto_shrink(false);
+        let view_h = ui.available_height();
+        let mut pending_toggle = None;
+        let mut pending_query = None;
+        if let Some(i) = scroll_to {
+            let off = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::NULL.with("tbj-tree-off"))).unwrap_or(0.0);
+            let y = i as f32 * row_h;
+            if y < off || y + row_h > off + view_h - 16.0 {
+                sa = sa.vertical_scroll_offset((y - view_h / 2.0).max(0.0));
+            }
+        }
+        let out = sa.show_rows(ui, row_h, rows.len(), |ui, range| {
+            let w = ui.available_width().max(260.0);
+            for i in range {
+                let steps = &rows[i];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                let Some(v) = resolve(doc, steps) else { continue };
+                let sel = self.tree.sel.as_deref() == Some(&steps[..]);
+                let hovered = ui.rect_contains_pointer(rect);
+                if sel {
+                    ui.painter().rect_filled(rect, 4.0, p.sel.gamma_multiply(if p.dark { 0.55 } else { 1.0 }));
+                } else if hovered {
+                    ui.painter().rect_filled(rect, 4.0, p.bg2);
+                }
+                let depth = steps.len();
+                let x0 = rect.left() + 6.0 + depth as f32 * 14.0;
+                let len = match v {
+                    Value::Arr(a) => Some(a.len()),
+                    Value::Obj(o) => Some(o.len()),
+                    _ => None,
+                };
+                let open = self.tree.is_open(steps);
+                let chev = egui::Rect::from_center_size(egui::pos2(x0 + 7.0, rect.center().y), Vec2::splat(14.0));
+                if len.is_some_and(|n| n > 0) {
+                    icons::paint(ui, chev, if open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
+                }
+                let mut x = x0 + 18.0;
+                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                // The key (object entry), index (array item) or "$" (root).
+                let (label, lcol) = if depth == 0 {
+                    ("$".to_string(), p.fg3)
+                } else {
+                    match resolve(doc, &steps[..depth - 1]) {
+                        Some(Value::Obj(o)) => (o.get(steps[depth - 1] as usize).map_or(String::new(), |e| e.0.clone()), kc),
+                        _ => (steps[depth - 1].to_string(), p.fg3),
+                    }
+                };
+                let label = if label.chars().count() > 80 { format!("{}…", label.chars().take(80).collect::<String>()) } else { label };
+                let gl = painter.layout_no_wrap(label, font.clone(), lcol);
+                let lw = gl.size().x;
+                painter.galley(egui::pos2(x, rect.center().y - gl.size().y / 2.0), gl, lcol);
+                x += lw;
+                painter.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, ": ", font.clone(), p.fg3);
+                x += 14.0;
+                match (v, len) {
+                    (Value::Arr(_), Some(n)) | (Value::Obj(_), Some(n)) => {
+                        let is_arr = matches!(v, Value::Arr(_));
+                        let tag = if is_arr { format!("[{n}]") } else { format!("{{{n}}}") };
+                        let gt = painter.layout_no_wrap(tag, font.clone(), p.fg2);
+                        let tw = gt.size().x;
+                        painter.galley(egui::pos2(x, rect.center().y - gt.size().y / 2.0), gt, p.fg2);
+                        if !open || n == 0 {
+                            painter.text(egui::pos2(x + tw + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, preview(v, 160), egui::FontId::monospace(11.5), p.fg3);
+                        }
+                    }
+                    _ => {
+                        let col = match v {
+                            Value::Str(_) => sc,
+                            Value::Num(_) => nc,
+                            _ => lc,
+                        };
+                        painter.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, preview(v, 300), font.clone(), col);
+                    }
+                }
+                // Row actions on hover.
+                if hovered {
+                    let vis_right = rect.right().min(ui.clip_rect().right());
+                    let b2 = egui::Rect::from_center_size(egui::pos2(vis_right - 16.0, rect.center().y), Vec2::splat(22.0));
+                    let b1 = b2.translate(Vec2::new(-26.0, 0.0));
+                    let rid = ui.scope_id().with(("tbj-row", i));
+                    if row_icon(ui, p, b1, rid.with(1), "link", t("Sao chép đường dẫn")) {
+                        copy(&ctx, path_of(doc, steps), t("Đã sao chép đường dẫn"));
+                    }
+                    if row_icon(ui, p, b2, rid.with(2), "copy", t("Sao chép giá trị")) {
+                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                    }
+                }
+                let on_chev = resp.interact_pointer_pos().is_some_and(|pos| pos.x < x0 + 16.0);
+                if resp.clicked() {
+                    self.tree.sel = Some(steps.to_vec());
+                    if on_chev && len.is_some_and(|n| n > 0) {
+                        pending_toggle = Some(steps.to_vec());
+                    }
+                }
+                if resp.double_clicked() && len.is_some_and(|n| n > 0) && !on_chev {
+                    pending_toggle = Some(steps.to_vec());
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép đường dẫn")).clicked() {
+                        copy(&ctx, path_of(doc, steps), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép giá trị")).clicked() {
+                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép giá trị (rút gọn)")).clicked() {
+                        copy(&ctx, to_text(v, Indent::Min), t("Đã sao chép giá trị"));
+                        ui.close();
+                    }
+                    if depth > 0 {
+                        if let Some(Value::Obj(o)) = resolve(doc, &steps[..depth - 1]) {
+                            if let Some(k) = o.get(steps[depth - 1] as usize) {
+                                if ui.button(t("Sao chép khoá")).clicked() {
+                                    copy(&ctx, k.0.clone(), t("Đã sao chép khoá"));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t("Truy vấn đường dẫn này")).clicked() {
+                        pending_query = Some(path_of(doc, steps));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("tbj-tree-off"), out.state.clamped_offset().y));
+        if let Some(s) = pending_toggle {
+            self.tree.toggle(&s);
+        }
+        if let Some(q) = pending_query {
+            self.q_text = q;
+            self.s.view = View::Query;
+        }
+        if !current {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Selects a node in the tree, opening its ancestors, and shows the tree.
+    fn reveal(&mut self, steps: &[u32]) {
+        for i in 0..steps.len() {
+            if !self.tree.is_open(&steps[..i]) {
+                self.tree.toggle(&steps[..i]);
+            }
+        }
+        self.tree.ver += 1;
+        self.tree.sel = Some(steps.to_vec());
+        self.tree.reveal = true;
+        self.s.view = View::Tree;
+    }
+
+    // ---------- query ----------
+
+    fn query_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let ctx = ui.ctx().clone();
+        let doc = &g.doc;
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                icons::show(ui, "search", 15.0, p.fg3);
+                ui.add(egui::TextEdit::singleline(&mut self.q_text).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("$.books[*].title").desired_width(ui.available_width() - 4.0));
+            });
+        });
+        ui.add_space(6.0);
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
+            for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$..tags[*]"] {
+                if ui.add(egui::Label::new(RichText::new(ex).monospace().size(12.0).color(p.accent)).sense(Sense::click())).clicked() {
+                    pick = Some(ex);
+                }
+            }
+        });
+        if let Some(ex) = pick {
+            self.q_text = ex.to_string();
+        }
+        ui.add_space(6.0);
+        let q = self.q_text.trim().to_string();
+        if q.is_empty() {
+            ui.label(RichText::new(t("Cú pháp: $ gốc · .khoá hoặc ['khoá'] · [0] [-1] [0:2] · [*] .* tất cả con · ..khoá tìm ở mọi cấp · [?(@.giá > 10)] lọc (==, !=, <, <=, >, >=)")).size(12.0).color(p.fg2));
+            return;
+        }
+        let key = (g.gen, q.clone());
+        self.q_res.poll();
+        if !self.q_res.has(&key) {
+            let d = doc.clone();
+            self.q_res.start(&ctx, key.clone(), move || query(&d, &q).map(|(h, cut)| (Arc::new(h), cut)));
+        }
+        let busy = self.q_res.busy();
+        let Some(res) = self.q_res.get().cloned() else {
+            kit::loading(ui, p, t("Đang truy vấn…"));
+            return;
+        };
+        let hits = match res {
+            Err(e) => {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "alert", 14.0, red(p));
+                    ui.label(RichText::new(e).size(12.5).color(red(p)));
+                });
+                return;
+            }
+            Ok(h) => h,
+        };
+        let (hits, cut) = hits;
+        let ind = self.s.indent;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let mut n = tf(format!("{} kết quả", group(hits.len())));
+            if cut {
+                n.push_str(&tf(format!(" (đã cắt ở {})", group(QUERY_CAP))));
+            }
+            ui.label(RichText::new(n).strong());
+            if busy {
+                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+            }
+            if !hits.is_empty() {
+                if kit::btn(ui, p, "copy", t("Sao chép giá trị")).on_hover_text(t("Mọi kết quả, dạng một mảng JSON")).clicked() {
+                    let arr = Value::Arr(hits.iter().filter_map(|s| resolve(doc, s).cloned()).collect());
+                    copy(&ctx, to_text(&arr, ind), t("Đã sao chép kết quả"));
+                }
+                if kit::btn(ui, p, "link", t("Sao chép đường dẫn")).clicked() {
+                    copy(&ctx, hits.iter().map(|s| path_of(doc, s)).collect::<Vec<_>>().join("\n"), t("Đã sao chép đường dẫn"));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if hits.is_empty() {
+            ui.label(RichText::new(t("Không có nút nào khớp.")).color(p.fg3));
+            return;
+        }
+        let row_h = 26.0;
+        let [_, sc, nc, lc] = syn(p);
+        let mut reveal = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("tbj-hits").auto_shrink(false).show_rows(ui, row_h, hits.len(), |ui, range| {
+            let w = ui.available_width();
+            for i in range {
+                let steps = &hits[i];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                let Some(v) = resolve(doc, steps) else { continue };
+                let hovered = ui.rect_contains_pointer(rect);
+                if hovered {
+                    ui.painter().rect_filled(rect, 4.0, p.bg2);
+                }
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+                let path = path_of(doc, steps);
+                let pw = (w * 0.42).max(120.0);
+                let pt = kit::elide_with(&path, pw - 12.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::monospace(12.0), p.fg).size().x));
+                ui.painter().text(egui::pos2(rect.left() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, pt, egui::FontId::monospace(12.0), p.fg2);
+                let col = match v {
+                    Value::Str(_) => sc,
+                    Value::Num(_) => nc,
+                    Value::Bool(_) | Value::Null => lc,
+                    _ => p.fg,
+                };
+                let painter = ui.painter().with_clip_rect(egui::Rect::from_x_y_ranges(rect.left() + pw..=rect.right() - if hovered { 60.0 } else { 4.0 }, rect.y_range()));
+                painter.text(egui::pos2(rect.left() + pw, rect.center().y), egui::Align2::LEFT_CENTER, preview(v, 300), egui::FontId::monospace(12.5), col);
+                if hovered {
+                    let b2 = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(22.0));
+                    let b1 = b2.translate(Vec2::new(-26.0, 0.0));
+                    let rid = ui.scope_id().with(("tbj-hit", i));
+                    if row_icon(ui, p, b1, rid.with(1), "link", t("Sao chép đường dẫn")) {
+                        copy(&ctx, path.clone(), t("Đã sao chép đường dẫn"));
+                    }
+                    if row_icon(ui, p, b2, rid.with(2), "copy", t("Sao chép giá trị")) {
+                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                    }
+                }
+                if resp.on_hover_text(t("Bấm để xem trong cây")).clicked() && !hovered_icon(ui, rect) {
+                    reveal = Some(steps.clone());
+                }
+            }
+        });
+        if let Some(s) = reveal {
+            self.reveal(&s);
+        }
+    }
+
+    // ---------- CSV ----------
+
+    fn csv_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            kit::seg(ui, p, &mut self.s.csv_dir, &[(CsvDir::ToCsv, "JSON → CSV"), (CsvDir::FromCsv, "CSV → JSON")]);
+            ui.label(RichText::new(t("Dấu phân cách")).size(12.0).color(p.fg2));
+            if self.s.csv_dir == CsvDir::ToCsv {
+                kit::seg(ui, p, &mut self.s.out_delim, &[(Delim::Comma, ","), (Delim::Semi, ";"), (Delim::Tab, "Tab")]);
+            } else {
+                kit::seg(ui, p, &mut self.s.in_delim, &[(Delim::Auto, t("Tự động")), (Delim::Comma, ","), (Delim::Semi, ";"), (Delim::Tab, "Tab")]);
+            }
+            let label = if self.s.csv_dir == CsvDir::ToCsv { t("Tách đối tượng lồng thành cột a.b") } else { t("Gộp cột a.b thành đối tượng lồng") };
+            ui.checkbox(&mut self.s.flatten, RichText::new(label).size(12.5));
+        });
+        ui.add_space(8.0);
+        if self.s.csv_dir == CsvDir::FromCsv {
+            let mut convert = false;
+            let mut open = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_enabled_ui(!self.csv_in.trim().is_empty() && !self.action.busy(), |ui| {
+                    if ui.add_sized([150.0, 30.0], kit::primary(t("Chuyển sang JSON"), p)).on_hover_text(t("Kết quả thay cho nội dung ô soạn thảo (có thể hoàn tác)")).clicked() {
+                        convert = true;
+                    }
+                });
+                if kit::btn(ui, p, "folder", t("Mở tệp CSV…")).clicked() {
+                    open = true;
+                }
+                if !self.csv_in.is_empty() && kit::btn(ui, p, "trash", t("Xoá")).clicked() {
+                    self.csv_in.clear();
+                }
+            });
+            ui.add_space(6.0);
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+                let size = ui.available_size();
+                egui::ScrollArea::both().id_salt("tbj-csv-in").auto_shrink(false).max_height(size.y).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.csv_in)
+                            .font(egui::FontId::monospace(MONO))
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .hint_text(t("Dán CSV vào đây (dòng đầu là tiêu đề cột)…"))
+                            .desired_width(f32::INFINITY)
+                            .min_size(Vec2::new(size.x - 8.0, size.y - 8.0)),
+                    );
+                });
+            });
+            if convert {
+                self.run(&ctx, Act::FromCsv);
+            }
+            if open {
+                self.open(&ctx, true);
+            }
+            return;
+        }
+        let Some(g) = self.good.clone() else {
+            self.no_doc(ui, p);
+            return;
+        };
+        self.stale_note(ui, p);
+        let delim = self.s.out_delim.ch().unwrap_or(',');
+        let key = (g.gen, delim, self.s.flatten);
+        self.csv_out.poll();
+        if !self.csv_out.has(&key) {
+            let (d, flatten) = (g.doc.clone(), self.s.flatten);
+            self.csv_out.start(&ctx, key, move || {
+                to_csv(&d, delim, flatten).map(|(s, r, c)| {
+                    let st = line_starts(&s);
+                    (Arc::new(s), r, c, Arc::new(st))
+                })
+            });
+        }
+        let Some(res) = self.csv_out.get().cloned() else {
+            kit::loading(ui, p, t("Đang chuyển sang CSV…"));
+            return;
+        };
+        match res {
+            Err(e) => {
+                kit::empty_state(ui, p, "table", RichText::new(t("Không chuyển được sang CSV")).size(15.0).color(p.fg), &e, |_| {});
+            }
+            Ok((csv, rows, cols, starts)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(tf(format!("{} dòng × {} cột", group(rows), group(cols)))).strong());
+                    if self.csv_out.busy() {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    }
+                    if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        copy(&ctx, csv.to_string(), t("Đã sao chép CSV"));
+                    }
+                    if kit::btn(ui, p, "save", t("Lưu .csv…")).clicked() {
+                        Self::save_as(&ctx, &csv, "data.csv", "csv");
+                    }
+                });
+                ui.add_space(6.0);
+                out_view(ui, p, "tbj-csv-out", &csv, Some(&starts));
+            }
+        }
+    }
+
+    // ---------- code ----------
+
+    fn code_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            kit::seg(ui, p, &mut self.s.lang, &[(Lang::TypeScript, "TypeScript"), (Lang::Rust, "Rust (serde)")]);
+            ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                ui.set_height(28.0);
+                ui.add(egui::TextEdit::singleline(&mut self.s.root).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
+            });
+        });
+        let key = (g.gen, self.s.lang, self.s.root.trim().to_string());
+        self.code_out.poll();
+        if !self.code_out.has(&key) {
+            let (d, lang, root) = (g.doc.clone(), self.s.lang, key.2.clone());
+            self.code_out.start(&ctx, key, move || Arc::new(codegen(&d, lang, &root)));
+        }
+        ui.add_space(6.0);
+        let Some(code) = self.code_out.get().cloned() else {
+            kit::loading(ui, p, t("Đang sinh mã…"));
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if kit::btn(ui, p, "copy", t("Sao chép mã")).clicked() {
+                copy(&ctx, code.to_string(), t("Đã sao chép mã"));
+            }
+            let note = if self.s.lang == Lang::Rust { t("Cần serde (derive) và serde_json khi có kiểu Value.") } else { t("Khoá thiếu ở vài phần tử mảng thành trường tuỳ chọn (?).") };
+            ui.label(RichText::new(note).size(12.0).color(p.fg3));
+        });
+        ui.add_space(6.0);
+        out_view(ui, p, "tbj-code-out", &code, None);
+    }
+
+    // ---------- stats ----------
+
+    fn stats_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let s = &g.stats;
+        let lines = self.line_count();
+        let size = self.input.len();
+        let cards: Vec<(String, &str)> = vec![
+            (human_bytes(size), t("Kích thước")),
+            (human_bytes(g.min_len), t("Khi rút gọn")),
+            (group(lines), t("Dòng")),
+            (kind_name(&g.doc).to_string(), t("Kiểu gốc")),
+            (group(s.depth), t("Độ sâu")),
+            (group(s.keys), t("Khoá")),
+            (group(s.objects), t("Đối tượng")),
+            (group(s.arrays), t("Mảng")),
+            (group(s.strings), t("Chuỗi")),
+            (group(s.numbers), t("Số")),
+            (group(s.bools), "Boolean"),
+            (group(s.nulls), "Null"),
+            (format!("{:.1} ms", g.ms), t("Thời gian phân tích")),
+        ];
+        egui::ScrollArea::vertical().id_salt("tbj-stats").auto_shrink(false).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                let w = ((ui.available_width() - 30.0) / 4.0).clamp(120.0, 180.0);
+                for (v, label) in &cards {
+                    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.set_width(w - 24.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(v).family(crate::theme::semibold()).size(18.0).color(p.fg));
+                            ui.label(RichText::new(*label).size(12.0).color(p.fg2));
+                        });
+                    });
+                }
+            });
+            if size > 0 && g.min_len > 0 && g.min_len < size {
+                ui.add_space(12.0);
+                let pct = 100.0 - g.min_len as f64 * 100.0 / size as f64;
+                ui.label(RichText::new(tf(format!("Rút gọn sẽ bớt {:.0}% ({}).", pct, human_bytes(size - g.min_len)))).color(p.fg2));
+            }
+        });
+    }
+}
+
+/// True when the pointer is over a row's action buttons (the last 60 px of the row).
+fn hovered_icon(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    ui.ctx().pointer_interact_pos().is_some_and(|pos| pos.x > rect.right() - 60.0 && rect.contains(pos))
+}
+
+// ---- TESTS ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Value {
+        parse(s).unwrap_or_else(|e| panic!("{s}: {e:?}"))
+    }
+
+    #[test]
+    fn keeps_key_order_and_number_text() {
+        let v = p(r#"{"z": 1, "a": 2.50, "m": 12345678901234567890123}"#);
+        assert_eq!(to_text(&v, Indent::Min), r#"{"z":1,"a":2.50,"m":12345678901234567890123}"#);
+    }
+
+    #[test]
+    fn formats_with_each_indent() {
+        let v = p(r#"{"a":[1,{"b":null}],"c":{},"d":[]}"#);
+        assert_eq!(to_text(&v, Indent::Two), "{\n  \"a\": [\n    1,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": {},\n  \"d\": []\n}");
+        assert_eq!(to_text(&v, Indent::Four), "{\n    \"a\": [\n        1,\n        {\n            \"b\": null\n        }\n    ],\n    \"c\": {},\n    \"d\": []\n}");
+        assert!(to_text(&v, Indent::Tab).starts_with("{\n\t\"a\": [\n\t\t1,"));
+        assert_eq!(to_text(&v, Indent::Min), r#"{"a":[1,{"b":null}],"c":{},"d":[]}"#);
+        // Round trip.
+        assert_eq!(p(&to_text(&v, Indent::Two)), v);
+    }
+
+    #[test]
+    fn strings_escape_and_unicode() {
+        let v = p(r#""a\"b\\c\n\u00e9\ud83d\ude00\/""#);
+        assert_eq!(v, Value::Str("a\"b\\c\né😀/".into()));
+        assert_eq!(to_text(&v, Indent::Min), r#""a\"b\\c\né😀/""#);
+        assert_eq!(to_text(&Value::Str("\u{1}".into()), Indent::Min), r#""\u0001""#);
+        assert_eq!(p("\u{feff}[1]"), Value::Arr(vec![Value::Num("1".into())]));
+    }
+
+    #[test]
+    fn sorts_keys_deeply() {
+        let mut v = p(r#"{"b":{"y":1,"x":2},"a":[{"d":1,"c":2}]}"#);
+        sort_keys(&mut v);
+        assert_eq!(to_text(&v, Indent::Min), r#"{"a":[{"c":2,"d":1}],"b":{"x":2,"y":1}}"#);
+    }
+
+    #[test]
+    fn escape_unescape() {
+        let s = "say \"hi\"\n\tok";
+        let e = escape_string(s);
+        assert_eq!(e, r#""say \"hi\"\n\tok""#);
+        assert_eq!(unescape_string(&e).unwrap(), s);
+        assert_eq!(unescape_string(r#"a\nb"#).unwrap(), "a\nb");
+        assert!(unescape_string(r#""bad \q""#).is_err());
+    }
+
+    fn err(s: &str) -> ParseError {
+        parse(s).expect_err(s)
+    }
+
+    #[test]
+    fn errors_have_positions() {
+        let e = err("{\n  \"a\": 1\n  \"b\": 2\n}");
+        assert_eq!((e.kind, e.line, e.col), (ErrKind::ExpectCommaOrBrace, 3, 3));
+        let e = err("[1, 2,]");
+        assert_eq!((e.kind, e.line, e.col), (ErrKind::TrailingComma, 1, 7));
+        let e = err("{\"a\" 1}");
+        assert_eq!((e.kind, e.col), (ErrKind::ExpectColon, 6));
+        let e = err("{'a': 1}");
+        assert_eq!((e.kind, e.col), (ErrKind::ExpectKey, 2));
+        let e = err("[01]");
+        assert_eq!((e.kind, e.col), (ErrKind::BadNumber, 2));
+        let e = err("[1.]");
+        assert_eq!(e.kind, ErrKind::BadNumber);
+        let e = err("{\"a\": [1, 2");
+        assert_eq!((e.kind, e.offset), (ErrKind::Eof, 11));
+        let e = err("\"abc");
+        assert_eq!((e.kind, e.col), (ErrKind::Unterminated, 1));
+        let e = err("[\"a\nb\"]");
+        assert_eq!((e.kind, e.line, e.col), (ErrKind::Unterminated, 1, 4));
+        let e = err("[\"\\x\"]");
+        assert_eq!((e.kind, e.col), (ErrKind::BadEscape, 3));
+        let e = err("[\"\\u12g4\"]");
+        assert_eq!(e.kind, ErrKind::BadUnicode);
+        let e = err("{} x");
+        assert_eq!((e.kind, e.col), (ErrKind::Trailing, 4));
+        let e = err("   ");
+        assert_eq!(e.kind, ErrKind::Empty);
+        let e = err("[tru]");
+        assert_eq!((e.kind, e.col), (ErrKind::ExpectValue, 2));
+        // Columns count chars, not bytes.
+        let e = err("{\"é\": x}");
+        assert_eq!((e.kind, e.col), (ErrKind::Unexpected('x'), 7));
+        let deep = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
+        assert_eq!(err(&deep).kind, ErrKind::TooDeep);
+        assert!(parse(&("[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH))).is_ok());
+        assert!(e.describe().contains("7"));
+    }
+
+    fn q(doc: &Value, query_text: &str) -> Vec<String> {
+        let (hits, _) = query(doc, query_text).unwrap_or_else(|e| panic!("{query_text}: {e}"));
+        hits.iter().map(|s| format!("{}={}", path_of(doc, s), to_text(resolve(doc, s).unwrap(), Indent::Min))).collect()
+    }
+
+    #[test]
+    fn path_queries() {
+        let d = p(r#"{"store":{"book":[{"id":1,"title":"A","price":8},{"id":2,"title":"B","price":12.5,"tags":["x"]}],"odd key":{"id":3}},"id":0}"#);
+        assert_eq!(q(&d, "$.store.book[*].id"), vec!["$.store.book[0].id=1", "$.store.book[1].id=2"]);
+        assert_eq!(q(&d, "..id"), vec!["$.id=0", "$.store.book[0].id=1", "$.store.book[1].id=2", "$['odd key'].id=3"].into_iter().map(|s| s.replace("$['odd key']", "$.store['odd key']")).collect::<Vec<_>>());
+        assert_eq!(q(&d, "$.store.book[-1].title"), vec![r#"$.store.book[1].title="B""#]);
+        assert_eq!(q(&d, "$.store.book[0:1].title"), vec![r#"$.store.book[0].title="A""#]);
+        assert_eq!(q(&d, "$.store['odd key'].id"), vec!["$.store['odd key'].id=3"]);
+        assert_eq!(q(&d, r#"$.store["book"][0]['id','price']"#), vec!["$.store.book[0].id=1", "$.store.book[0].price=8"]);
+        assert_eq!(q(&d, "$.store.book[?(@.price > 10)].title"), vec![r#"$.store.book[1].title="B""#]);
+        assert_eq!(q(&d, "$.store.book[?(@.title == 'A')].id"), vec!["$.store.book[0].id=1"]);
+        assert_eq!(q(&d, "$.store.book[?(@.tags)].id"), vec!["$.store.book[1].id=2"]);
+        assert_eq!(q(&d, "store.book[1].id"), vec!["$.store.book[1].id=2"]);
+        assert_eq!(q(&d, "$"), vec![format!("$={}", to_text(&d, Indent::Min))]);
+        assert_eq!(q(&d, "$.nope"), Vec::<String>::new());
+        assert_eq!(q(&d, "$..tags[0]"), vec![r#"$.store.book[1].tags[0]="x""#]);
+        assert!(query(&d, "$.store[").is_err());
+        assert!(query(&d, "$.a[?(@.x > )]").is_err());
+    }
+
+    #[test]
+    fn paths_and_tree_rows() {
+        let d = p(r#"{"a":[{"b":1}],"c d":2,"it's":3}"#);
+        assert_eq!(path_of(&d, &[0, 0, 0]), "$.a[0].b");
+        assert_eq!(path_of(&d, &[1]), "$['c d']");
+        assert_eq!(path_of(&d, &[2]), r"$['it\'s']");
+        // Root and its children open, nothing deeper.
+        let rows = flatten(&d, &|s: &[u32]| s.is_empty(), 1000);
+        assert_eq!(rows.len(), 4);
+        let all = flatten(&d, &|_: &[u32]| true, 1000);
+        assert_eq!(all.iter().map(|r| path_of(&d, r)).collect::<Vec<_>>(), vec!["$", "$.a", "$.a[0]", "$.a[0].b", "$['c d']", r"$['it\'s']"]);
+        assert_eq!(flatten(&d, &|_: &[u32]| true, 3).len(), 3);
+    }
+
+    #[test]
+    fn csv_round_trip() {
+        let d = p(r#"[{"id":1,"name":"Ann, B","tags":["x","y"],"addr":{"city":"HN","zip":"100"}},{"id":2,"note":"say \"hi\"","name":null}]"#);
+        let (csv, rows, cols) = to_csv(&d, ',', true).unwrap();
+        assert_eq!((rows, cols), (2, 6));
+        assert_eq!(csv, "id,name,tags,addr.city,addr.zip,note\n1,\"Ann, B\",\"[\"\"x\"\",\"\"y\"\"]\",HN,100,\n2,,,,,\"say \"\"hi\"\"\"\n");
+        let back = from_csv(&csv, None, true).unwrap();
+        assert_eq!(
+            to_text(&back, Indent::Min),
+            r#"[{"id":1,"name":"Ann, B","tags":["x","y"],"addr":{"city":"HN","zip":100},"note":null},{"id":2,"name":null,"tags":null,"addr":{"city":null,"zip":null},"note":"say \"hi\""}]"#
+        );
+        let (csv2, _, _) = to_csv(&d, ';', false).unwrap();
+        assert!(csv2.starts_with("id;name;tags;addr;note\n1;Ann, B;"), "{csv2}");
+        assert!(to_csv(&p("3"), ',', true).is_err());
+        assert_eq!(to_csv(&p("[1,\"a\"]"), ',', true).unwrap().0, "value\n1\na\n");
+    }
+
+    #[test]
+    fn csv_parsing() {
+        assert_eq!(detect_delim("a;b;c\n1;2;3"), ';');
+        assert_eq!(detect_delim("a\tb\n"), '\t');
+        assert_eq!(csv_records("a,\"b\nc\",d\r\n1,2,3\n\n", ','), vec![vec!["a", "b\nc", "d"], vec!["1", "2", "3"]]);
+        let v = from_csv("n,code,flag,obj\n1.5,007,true,\"{\"\"k\"\":1}\"\n", None, false).unwrap();
+        assert_eq!(to_text(&v, Indent::Min), r#"[{"n":1.5,"code":"007","flag":true,"obj":{"k":1}}]"#);
+        assert!(from_csv("", None, true).is_err());
+    }
+
+    #[test]
+    fn typescript_codegen() {
+        let d = p(r#"{"id":1,"userName":"a","score":1.5,"tags":["x"],"first-name":null,"items":[{"sku":"a","qty":1},{"sku":"b","price":2.5}],"meta":{}}"#);
+        let ts = codegen(&d, Lang::TypeScript, "Order");
+        assert_eq!(
+            ts,
+            "export interface Order {\n  id: number;\n  userName: string;\n  score: number;\n  tags: string[];\n  \"first-name\": null;\n  items: Item[];\n  meta: Meta;\n}\n\nexport interface Item {\n  sku: string;\n  qty?: number;\n  price?: number;\n}\n\nexport interface Meta {\n}\n"
+        );
+        let arr = codegen(&p(r#"[{"a":1},{"a":null}]"#), Lang::TypeScript, "");
+        assert_eq!(arr, "export type Root = RootItem[];\n\nexport interface RootItem {\n  a: number | null;\n}\n");
+        assert_eq!(codegen(&p("[1, \"a\"]"), Lang::TypeScript, "X"), "export type X = unknown[];\n");
+    }
+
+    #[test]
+    fn rust_codegen() {
+        let d = p(r#"{"id":1,"userName":"a","type":"t","big":1e3,"tags":["x"],"items":[{"sku":"a"},{"sku":"b","price":2}],"any":[1,"a"],"n":null}"#);
+        let rs = codegen(&d, Lang::Rust, "root");
+        assert_eq!(
+            rs,
+            "use serde::{Deserialize, Serialize};\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct Root {\n    pub id: i64,\n    #[serde(rename = \"userName\")]\n    pub user_name: String,\n    pub r#type: String,\n    pub big: f64,\n    pub tags: Vec<String>,\n    pub items: Vec<Item>,\n    pub any: Vec<serde_json::Value>,\n    pub n: serde_json::Value,\n}\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct Item {\n    pub sku: String,\n    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n    pub price: Option<i64>,\n}\n"
+        );
+        assert_eq!(snake("HTTPServer2Name"), "http_server2_name");
+        assert_eq!(snake("first-name"), "first_name");
+        assert_eq!(snake("1st"), "f_1st");
+        assert_eq!(singular("categories"), "category");
+        assert_eq!(singular("boxes"), "box");
+        assert_eq!(singular("data"), "dataItem");
+        assert_eq!(codegen(&p("[[1]]"), Lang::Rust, "Grid"), "use serde::{Deserialize, Serialize};\n\npub type Grid = Vec<Vec<i64>>;\n");
+    }
+
+    #[test]
+    fn syntax_runs() {
+        let s = "{\"k\" : \"v\\é\", \"n\": -1.5e3, \"t\": true, x é}";
+        let runs = tokens(s);
+        // Every run starts on a char boundary and the runs cover the text in order.
+        assert!(runs.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(runs.iter().all(|r| s.is_char_boundary(r.0)));
+        let kinds: Vec<(&str, Tok)> = runs.iter().enumerate().map(|(n, (a, k))| (&s[*a..runs.get(n + 1).map_or(s.len(), |r| r.0)], *k)).collect();
+        assert_eq!(kinds[0], ("{", Tok::Punct));
+        assert_eq!(kinds[1], ("\"k\" ", Tok::Key));
+        assert!(kinds.contains(&("\"v\\é\"", Tok::Str)));
+        assert!(kinds.contains(&("-1.5e3", Tok::Num)));
+        assert!(kinds.contains(&("true", Tok::Lit)));
+        assert_eq!(tokens("\"ab\\"), vec![(0, Tok::Str)]);
+        assert_eq!(tokens(""), vec![]);
+    }
+
+    #[test]
+    fn stats_and_helpers() {
+        let s = stats(&p(r#"{"a":[1,"x",true,null,{"b":[]}],"c":2}"#));
+        assert_eq!(s, Stats { objects: 2, arrays: 2, keys: 3, strings: 1, numbers: 2, bools: 1, nulls: 1, depth: 4 });
+        assert_eq!(stats(&p("1")).depth, 0);
+        assert_eq!(line_col("ab\ncé\nx", 6), (2, 3));
+        assert_eq!(line_starts("a\nb\n"), vec![0, 2, 4]);
+        assert_eq!(human_bytes(2048), "2.0 KB");
+        assert_eq!(preview(&p(r#"{"a":[1,2,3]}"#), 100), r#"{"a": [1, 2, 3]}"#);
+        assert!(preview(&p(r#"["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]"#), 10).ends_with('…'));
+    }
+}
