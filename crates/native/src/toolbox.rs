@@ -82,6 +82,7 @@ pages! {
     Image,    tb_image,    "image",    "image",    "Ảnh",                 "Xem, đổi cỡ, cắt, đổi định dạng, data URI, SVG", Design;
     Qr,       tb_qr,       "qr",       "qr",       "Mã QR",               "Tạo mã QR cho văn bản, Wi-Fi, danh bạ", Design;
     Timer,    tb_timer,    "timer",    "timer",    "Hẹn giờ",             "Bấm giờ, đếm ngược, Pomodoro", Notes;
+    Cheat,    tb_cheat,    "cheat",    "help",     "Tra cứu nhanh",       "Git, Docker, SQL, Regex, HTTP, Vim, kubectl…", Notes;
     Notes,    tb_notes,    "notes",    "note",     "Ghi chú",             "Ghi chú Markdown và việc cần làm",          Notes;
     Snippets, tb_snippets, "snippets", "snippet",  "Đoạn mã",             "Kho đoạn mã, lệnh hay dùng",                Notes;
 }
