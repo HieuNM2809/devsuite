@@ -1198,44 +1198,32 @@ impl App {
         self.git.get_or_insert_with(|| git::Git::new(ctx));
         self.database.get_or_insert_with(|| database::Database::new(ctx));
         self.api.get_or_insert_with(|| api::Api::new(ctx));
-        let mut items: Vec<Item> = self
-            .settings
-            .visible()
+        // Every tool in sidebar order with its Ctrl+number (hidden ones last, with no key); a check
+        // marks the tools on screen.
+        let vis = self.settings.visible();
+        let on_screen = [Some(self.settings.tool), self.split_tool()];
+        let mut items: Vec<Item> = vis
             .iter()
             .chain(self.settings.hidden.iter())
             .enumerate()
-            .map(|(i, tl)| Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.label())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, if i < 10 { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() }, format!("tool:{}", tl.label())).group("Công cụ"))
+            .map(|(i, tl)| {
+                let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
+                // Found by either name, whatever the language.
+                let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", _ => "" };
+                Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other}", tl.label())).current(on_screen.contains(&Some(*tl)))
+            })
             .collect();
-        if let Some(db) = &self.database {
-            for (id, name, kind, group) in db.palette_conns() {
-                let desc = if group.is_empty() { kind } else { format!("{kind} · {group}") };
-                items.push(Item::new("database", name, desc, "", format!("db:{id}")).group("Kết nối DB"));
-            }
-        }
-        if let Some(api) = &self.api {
-            for (id, name, desc) in api.palette_requests() {
-                items.push(Item::new("api", name, desc, "", format!("api:{id}")).group("API request"));
-            }
-        }
-        if let Some(c) = &self.code {
-            for d in c.recent_dirs() {
-                let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string());
-                items.push(Item::new("folder", name, d.display().to_string(), "", format!("dir:{}", d.display())).group("Thư mục gần đây"));
-            }
-        }
-        if let Some(g) = &self.git {
-            for r in g.recent_repos() {
-                let name = std::path::Path::new(&r).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
-                items.push(Item::new("git", name, r.clone(), "", format!("repo:{r}")).group("Repository gần đây"));
-            }
-        }
-        for n in mermaid::Mermaid::template_names() {
-            items.push(Item::new("mermaid", crate::i18n::tf(format!("Mermaid: {n}")), "", "", format!("mmd:{n}")).group("Mẫu Mermaid"));
-        }
         let cmd = |icon: &'static str, title: &str, key: &str, id: &str| Item::new(icon, title.to_string(), "", key.to_string(), id.to_string()).group("Lệnh");
         items.push(cmd("folder", t("Code: Mở thư mục…"), "", "code:open"));
         items.push(cmd("git", t("Git: Mở repository…"), "", "git:open"));
         items.push(cmd("terminal", t("Terminal: Tab mới"), "", "term:new"));
+        // Gõ Việt: Vietnamese / English typing (its own hotkey works in every app).
+        if vietkey::running() {
+            let hot = if vietkey::config().hotkey == vietkey::Hotkey::CtrlShift { "Ctrl+Shift" } else { "Alt+Z" };
+            items.push(cmd("vietkey", t("Gõ Việt: bật/tắt tiếng Việt"), hot, "vk:toggle").kw("Vietkey telex vni").switch(vietkey::is_on()));
+        } else {
+            items.push(cmd("vietkey", t("Gõ Việt: chạy bộ gõ"), "", "vk:start").kw("Vietkey telex vni"));
+        }
         items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
@@ -1247,19 +1235,64 @@ impl App {
             items.push(cmd("swap", t("Chia đôi: đổi chỗ hai bên"), "", "split:swap"));
             items.push(cmd("x", t("Chia đôi: đóng"), "Ctrl+\\", "split:close"));
         }
+        if let Some(c) = &self.code {
+            for d in c.recent_dirs() {
+                let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string());
+                items.push(Item::new("folder", name, d.display().to_string(), "", format!("dir:{}", d.display())).group("Thư mục gần đây"));
+            }
+        }
+        for f in palette::code_files() {
+            let name = f.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
+            let dir = f.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            items.push(Item::new("file", name, dir, "", format!("file:{}", f.display())).group("Tệp đang mở trong Code"));
+        }
+        if let Some(g) = &self.git {
+            for r in g.recent_repos() {
+                let name = std::path::Path::new(&r).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
+                items.push(Item::new("git", name, r.clone(), "", format!("repo:{r}")).group("Repository gần đây"));
+            }
+        }
+        if let Some(db) = &self.database {
+            for (id, name, kind, group) in db.palette_conns() {
+                let desc = if group.is_empty() { kind } else { format!("{kind} · {group}") };
+                items.push(Item::new("database", name, desc, "", format!("db:{id}")).group("Kết nối DB"));
+            }
+        }
+        if let Some(api) = &self.api {
+            for (id, name, desc) in api.palette_requests() {
+                items.push(Item::new("api", name, desc, "", format!("api:{id}")).group("API request"));
+            }
+        }
+        for n in mermaid::Mermaid::template_names() {
+            items.push(Item::new("mermaid", crate::i18n::tf(format!("Mermaid: {n}")), "", "", format!("mmd:{n}")).group("Mẫu Mermaid"));
+        }
+        let dark = self.palette.dark;
+        items.push(Item::new(if dark { "sun" } else { "moon" }, if dark { t("Chuyển sang giao diện sáng") } else { t("Chuyển sang giao diện tối") }, "", "", "app:lightdark").group("Giao diện").kw("theme light dark sáng tối"));
         for (id, l) in [("compact", "Thanh bên: chỉ icon"), ("normal", "Thanh bên: icon + chữ"), ("wide", "Thanh bên: rộng")] {
-            items.push(Item::new("settings", t(l), if self.settings.sidebar == id { "current" } else { "" }, "", format!("side:{id}")).group("Giao diện"));
+            items.push(Item::new("settings", t(l), "", "", format!("side:{id}")).group("Giao diện").kw("sidebar").current(self.settings.sidebar == id));
         }
         for (id, l) in [("compact", "Mật độ: gọn"), ("normal", "Mật độ: vừa"), ("comfy", "Mật độ: thoáng")] {
-            items.push(Item::new("settings", t(l), if self.settings.density == id { "current" } else { "" }, "", format!("density:{id}")).group("Giao diện"));
+            items.push(Item::new("settings", t(l), "", "", format!("density:{id}")).group("Giao diện").kw("density").current(self.settings.density == id));
         }
         for s in [90, 100, 110, 125] {
-            items.push(Item::new("settings", crate::i18n::tf(format!("Cỡ chữ: {}%", s)), if (self.settings.ui_scale * 100.0).round() as i32 == s { "current" } else { "" }, "", format!("scale:{s}")).group("Giao diện"));
+            items.push(Item::new("settings", crate::i18n::tf(format!("Cỡ chữ: {}%", s)), "", "", format!("scale:{s}")).group("Giao diện").kw("zoom text size").current((self.settings.ui_scale * 100.0).round() as i32 == s));
         }
-        items.push(Item::new("eye", t("Bật/tắt tương phản cao"), if self.settings.contrast { "on" } else { "off" }, "", "contrast").group("Giao diện"));
-        items.push(Item::new("sun", t("Bật/tắt sáng/tối theo Windows"), if self.settings.follow_system { "on" } else { "off" }, "", "follow").group("Giao diện"));
-        items.push(Item::new("settings", if self.settings.lang == "en" { "Ngôn ngữ: Tiếng Việt" } else { "Language: English" }, "", "", "lang").group("Giao diện"));
+        items.push(Item::new("eye", t("Bật/tắt tương phản cao"), "", "", "contrast").group("Giao diện").kw("contrast").switch(self.settings.contrast));
+        items.push(Item::new("sun", t("Bật/tắt sáng/tối theo Windows"), "", "", "follow").group("Giao diện").kw("system theme").switch(self.settings.follow_system));
+        items.push(Item::new("settings", if self.settings.lang == "en" { "Ngôn ngữ: Tiếng Việt" } else { "Language: English" }, "", "", "lang").group("Giao diện").kw("language ngôn ngữ english tiếng việt"));
         items.extend(palette::theme_items(&self.settings.preset));
+        // Settings with no entry above (the rest of the settings menu).
+        let set = |icon: &'static str, title: &str, id: &str| Item::new(icon, title.to_string(), "", "", id.to_string()).group("Cài đặt").kw("settings");
+        items.push(set("palette", t("Dùng màu nhấn của Windows"), "set:sysaccent").switch(self.settings.system_accent));
+        items.push(set("palette", t("Dùng nền chung cho mọi tool"), "set:shared").switch(!self.settings.product_colors));
+        if self.settings.bg.is_some() || self.settings.accent.is_some() {
+            items.push(set("palette", t("Bỏ màu tuỳ chỉnh"), "set:nocolor"));
+        }
+        items.push(Item::new("settings", t("Khôi phục thứ tự mặc định"), t("Thanh bên"), "", "set:order").group("Cài đặt").kw("settings sidebar"));
+        if secure::hello_state() == Some(true) {
+            items.push(set("lock", t("Khoá khi mở DevSuite"), "set:lockstart").switch(self.settings.lock_on_start));
+        }
+        items.push(set("cloud", t("Tự sao lưu khi thoát (mỗi ngày một lần)"), "set:autobackup").switch(self.settings.backup_auto));
         items
     }
 
@@ -1287,6 +1320,8 @@ impl App {
             actions.push(Action::OpenInCode(PathBuf::from(d)));
         } else if let Some(r) = id.strip_prefix("repo:") {
             actions.push(Action::OpenInGit(PathBuf::from(r)));
+        } else if let Some(f) = id.strip_prefix("file:") {
+            actions.push(Action::OpenInCode(PathBuf::from(f)));
         } else if let Some(n) = id.strip_prefix("mmd:") {
             self.mermaid.get_or_insert_with(mermaid::Mermaid::new).use_template(n);
             self.select(Tool::Mermaid);
@@ -1329,9 +1364,45 @@ impl App {
                     }
                 }
                 "term:new" => actions.push(Action::OpenTerminal(dirs::home_dir().unwrap_or_default())),
+                "vk:toggle" => vietkey::toggle(),
+                // With another input method running, its tab says which one and what to do.
+                "vk:start" => {
+                    if vietkey::other_ime().is_some() {
+                        self.select(Tool::Vietkey);
+                    } else {
+                        vietkey::start(ctx);
+                    }
+                }
+                "app:lightdark" => {
+                    // The last preset of the other kind picked here, else White / Dark; following
+                    // Windows would undo the switch.
+                    let dark = !self.palette.dark;
+                    let last = self.palette_ui.recent.iter().filter_map(|r| r.strip_prefix("theme:")).map(theme::by_id).find(|p| p.dark == dark);
+                    self.settings.preset = last.map_or(if dark { "dark" } else { "white" }, |p| p.id).into();
+                    self.settings.bg = None;
+                    self.settings.follow_system = false;
+                }
+                "set:sysaccent" => {
+                    self.settings.system_accent = !self.settings.system_accent;
+                    self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
+                }
+                "set:shared" => {
+                    self.settings.product_colors = !self.settings.product_colors;
+                    theme::set_product_colors(self.settings.product_colors);
+                }
+                "set:nocolor" => {
+                    self.settings.bg = None;
+                    self.settings.accent = None;
+                }
+                "set:order" => {
+                    self.settings.order = Tool::ALL.to_vec();
+                    self.settings.hidden.clear();
+                }
+                "set:lockstart" => self.settings.lock_on_start = !self.settings.lock_on_start,
+                "set:autobackup" => self.settings.backup_auto = !self.settings.backup_auto,
                 _ => {}
             }
-            if matches!(id, "contrast" | "follow" | "lang") {
+            if matches!(id, "contrast" | "follow" | "lang" | "app:lightdark" | "set:sysaccent" | "set:shared" | "set:nocolor") {
                 self.reapply(ctx);
                 self.save_settings();
             }
