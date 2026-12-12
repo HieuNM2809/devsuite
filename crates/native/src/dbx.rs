@@ -417,8 +417,8 @@ pub enum CopyAs {
     Markdown,
 }
 
-/// The "Copy as" menu of the result grid.
-pub const COPY_AS: [(CopyAs, &str); 5] = [(CopyAs::Tsv, "TSV with header"), (CopyAs::Csv, "CSV"), (CopyAs::Json, "JSON"), (CopyAs::Insert, "SQL INSERT"), (CopyAs::Markdown, "Markdown table")];
+/// The "Copy as" menu of the result grid (labels are Vietnamese source texts for `i18n::t`).
+pub const COPY_AS: [(CopyAs, &str); 5] = [(CopyAs::Tsv, "TSV kèm tiêu đề"), (CopyAs::Csv, "CSV"), (CopyAs::Json, "JSON"), (CopyAs::Insert, "SQL INSERT"), (CopyAs::Markdown, "Bảng Markdown")];
 
 fn ident(engine: &str, s: &str) -> String {
     match engine {
@@ -599,7 +599,7 @@ pub fn verb(sql: &str) -> String {
 pub fn set_label(i: usize, set: &Value) -> String {
     match (set["_n"].as_u64(), set["_sql"].as_str()) {
         (Some(n), Some(sql)) => format!("{n}. {}", verb(sql)),
-        _ => format!("Result {}", i + 1),
+        _ => crate::i18n::tf(format!("Kết quả {}", i + 1)),
     }
 }
 
@@ -1485,6 +1485,92 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
     out
 }
 
+// ---------- tree search ----------
+
+/// Where `needle` first appears in `hay`, ignoring case, as a char range `[start, end)` of `hay`.
+/// An empty (or blank) needle finds nothing.
+pub fn find_hit(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let low = |c: char| c.to_lowercase().collect::<String>();
+    let n: Vec<String> = needle.trim().chars().map(low).collect();
+    let h: Vec<String> = hay.chars().map(low).collect();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()] == n[..]).map(|i| (i, i + n.len()))
+}
+
+/// Byte range of a char range of `s` (for text layout sections).
+pub fn byte_range(s: &str, (a, b): (usize, usize)) -> std::ops::Range<usize> {
+    let at = |k: usize| s.char_indices().nth(k).map_or(s.len(), |(i, _)| i);
+    at(a)..at(b)
+}
+
+/// Whether a tree node matches the search: `Some(true)` when its name or something under it does,
+/// `Some(false)` when nothing does and its children are known (loaded), `None` when they are not
+/// loaded yet (it may hold a match, so it stays shown). `children`: each child's own answer.
+pub fn tree_match(self_hit: bool, children: Option<&[Option<bool>]>) -> Option<bool> {
+    if self_hit || children.is_some_and(|c| c.contains(&Some(true))) {
+        return Some(true);
+    }
+    match children {
+        Some(c) if c.iter().all(|x| *x == Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+// ---------- scripts for the editor ----------
+
+/// `schema.name` (when there is a schema), each part quoted for `engine`.
+pub fn qualified(engine: &str, schema: Option<&str>, name: &str) -> String {
+    match schema.filter(|s| !s.is_empty()) {
+        Some(s) => format!("{}.{}", ident(engine, s), ident(engine, name)),
+        None => ident(engine, name),
+    }
+}
+
+/// A SELECT of a table's columns (all of them with `*` when they are not known), first 100 rows.
+pub fn script_select(engine: &str, schema: Option<&str>, name: &str, cols: &[String]) -> String {
+    let list = if cols.is_empty() { "*".to_string() } else { cols.iter().map(|c| ident(engine, c)).collect::<Vec<_>>().join(",\n  ") };
+    let t = qualified(engine, schema, name);
+    if matches!(engine, "mssql" | "sqlserver") {
+        format!("SELECT TOP 100\n  {list}\nFROM {t};\n")
+    } else {
+        format!("SELECT\n  {list}\nFROM {t}\nLIMIT 100;\n")
+    }
+}
+
+/// An INSERT template: every column with a NULL to replace and its type in a comment. Only text
+/// for the editor; nothing runs until the user runs it.
+pub fn script_insert(engine: &str, schema: Option<&str>, name: &str, cols: &[(String, String)]) -> String {
+    let t = qualified(engine, schema, name);
+    if cols.is_empty() {
+        return format!("INSERT INTO {t}\nVALUES ();\n");
+    }
+    let names = cols.iter().map(|(c, _)| format!("  {}", ident(engine, c))).collect::<Vec<_>>().join(",\n");
+    let n = cols.len();
+    let vals = cols
+        .iter()
+        .enumerate()
+        .map(|(i, (c, ty))| {
+            let comma = if i + 1 < n { "," } else { "" };
+            let what = if ty.is_empty() { c.clone() } else { format!("{c} {ty}") };
+            format!("  NULL{comma} -- {}", what.replace('\n', " "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("INSERT INTO {t} (\n{names}\n) VALUES (\n{vals}\n);\n")
+}
+
+/// A table's DDL as a script: trimmed, ending with `;`.
+pub fn script_ddl(ddl: &str) -> String {
+    let d = ddl.trim().trim_end_matches(';').trim_end();
+    if d.is_empty() {
+        String::new()
+    } else {
+        format!("{d};\n")
+    }
+}
+
 // ---------- import ----------
 
 /// A file read for import: column names and rows of JSON values.
@@ -1546,7 +1632,7 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
         "xlsx" | "xls" | "xlsm" | "ods" => {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             let sheets = strata_core::export::parse_spreadsheet(bytes).map_err(|e| e.to_string())?;
-            let s = sheets.into_iter().next().ok_or("empty workbook")?;
+            let s = sheets.into_iter().next().ok_or(crate::i18n::t("File bảng tính không có trang nào"))?;
             Ok(Sheet { columns: s.columns, rows: s.rows })
         }
         "json" | "jsonl" | "ndjson" => {
@@ -1835,7 +1921,7 @@ mod tests {
         s.take(&json!({ "results": [] }));
         assert!(s.done());
         assert_eq!(s.sets.len(), 2);
-        assert_eq!(set_label(0, &json!({})), "Result 1");
+        assert_eq!(set_label(0, &json!({})), "Kết quả 1");
         assert_eq!(verb("-- note\n  with x as (select 1) select * from x"), "WITH");
         let mut one = json!({ "results": [{ "columns": [] }, { "columns": [], "_sql": "keep" }] });
         tag_sets(&mut one, " call p() ");
@@ -1903,6 +1989,47 @@ mod tests {
         assert!(!saved_remove(&mut l, "a", "Users"));
         assert_eq!(saved_list(&l, "b").len(), 1);
         assert_eq!(default_name("select\n  1"), "select 1");
+    }
+
+    #[test]
+    fn tree_search() {
+        assert_eq!(find_hit("Khách_Hàng", "HÀNG"), Some((6, 10)));
+        assert_eq!(find_hit("orders", "  ord "), Some((0, 3)));
+        assert_eq!(find_hit("orders", ""), None);
+        assert_eq!(find_hit("ab", "abc"), None);
+        assert_eq!(find_hit("users", "x"), None);
+        let s = "Đơn hàng";
+        let r = byte_range(s, find_hit(s, "hàng").unwrap());
+        assert_eq!(&s[r], "hàng");
+        assert_eq!(byte_range("ab", (1, 5)), 1..2);
+        // A hit on the node itself or below it: shown (and opened).
+        assert_eq!(tree_match(true, None), Some(true));
+        assert_eq!(tree_match(false, Some(&[None, Some(true)])), Some(true));
+        // Everything below is known and nothing matches: hidden.
+        assert_eq!(tree_match(false, Some(&[Some(false), Some(false)])), Some(false));
+        assert_eq!(tree_match(false, Some(&[])), Some(false));
+        // Not loaded yet (or partly): it may hold a match, so it stays.
+        assert_eq!(tree_match(false, None), None);
+        assert_eq!(tree_match(false, Some(&[Some(false), None])), None);
+    }
+
+    #[test]
+    fn scripts() {
+        let cols = vec!["id".to_string(), "name".to_string()];
+        assert_eq!(script_select("mysql", None, "users", &cols), "SELECT\n  `id`,\n  `name`\nFROM `users`\nLIMIT 100;\n");
+        assert_eq!(script_select("postgres", Some("public"), "Users", &[]), "SELECT\n  *\nFROM \"public\".\"Users\"\nLIMIT 100;\n");
+        assert_eq!(script_select("mssql", Some("dbo"), "t", &[]), "SELECT TOP 100\n  *\nFROM [dbo].[t];\n");
+        assert_eq!(qualified("sqlite", Some(""), "a\"b"), "\"a\"\"b\"");
+        let typed = vec![("id".to_string(), "int".to_string()), ("note".to_string(), String::new())];
+        let ins = script_insert("postgres", None, "t", &typed);
+        assert_eq!(ins, "INSERT INTO \"t\" (\n  \"id\",\n  \"note\"\n) VALUES (\n  NULL, -- id int\n  NULL -- note\n);\n");
+        // One statement, an INSERT: it goes through the same write checks as any typed query.
+        assert_eq!(statements(&ins, "postgres").len(), 1);
+        assert!(is_write(&ins, "postgres"));
+        assert!(dangers(&ins, "postgres").is_empty());
+        assert_eq!(script_insert("mysql", None, "t", &[]), "INSERT INTO `t`\nVALUES ();\n");
+        assert_eq!(script_ddl("  CREATE TABLE t (a int);; \n"), "CREATE TABLE t (a int);\n");
+        assert_eq!(script_ddl("  "), "");
     }
 
     #[test]

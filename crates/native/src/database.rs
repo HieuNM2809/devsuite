@@ -138,6 +138,8 @@ struct QueryX {
     failed: Option<(usize, usize, String)>,
     /// Name box of the saved queries popup.
     save_name: String,
+    /// When the running statement was sent (egui time), for the elapsed time.
+    started: Option<f64>,
 }
 
 type ResultView = ((usize, Vec<(String, bool)>, String, u64), Value);
@@ -211,6 +213,7 @@ struct Guard {
 }
 
 struct ErView {
+    conn: String,
     db: String,
     req: Option<Pending>,
     all: Vec<Value>,
@@ -269,7 +272,7 @@ pub(crate) struct Cond {
     b: String,
 }
 
-/// Operators of the filter builder: (label, how many values it takes).
+/// Operators of the filter builder: (label, a Vietnamese source text for `i18n::t`, how many values it takes).
 const OPS: &[(&str, u8)] = &[
     ("=", 1),
     ("<>", 1),
@@ -277,18 +280,18 @@ const OPS: &[(&str, u8)] = &[
     ("<=", 1),
     (">", 1),
     (">=", 1),
-    ("contains", 1),
-    ("does not contain", 1),
-    ("begins with", 1),
-    ("ends with", 1),
-    ("is null", 0),
-    ("is not null", 0),
-    ("is empty", 0),
-    ("is not empty", 0),
-    ("is between", 2),
-    ("is not between", 2),
-    ("is in list", 1),
-    ("is not in list", 1),
+    ("chứa", 1),
+    ("không chứa", 1),
+    ("bắt đầu bằng", 1),
+    ("kết thúc bằng", 1),
+    ("là null", 0),
+    ("không null", 0),
+    ("rỗng", 0),
+    ("không rỗng", 0),
+    ("nằm giữa", 2),
+    ("không nằm giữa", 2),
+    ("trong danh sách", 1),
+    ("không trong danh sách", 1),
 ];
 
 #[derive(Default)]
@@ -462,18 +465,18 @@ fn build_changes(rs: &Value, pk: &[String], e: &Edit) -> Vec<Value> {
     out
 }
 
-const EXPORTS: [(&str, &str, &str); 6] = [("CSV", "csv", "csv"), ("JSON", "json", "json"), ("SQL INSERTs", "sql", "sql"), ("Excel", "xlsx", "xlsx"), ("Markdown", "md", "md"), ("TSV", "tsv", "tsv")];
+const EXPORTS: [(&str, &str, &str); 6] = [("CSV", "csv", "csv"), ("JSON", "json", "json"), ("SQL INSERT", "sql", "sql"), ("Excel", "xlsx", "xlsx"), ("Markdown", "md", "md"), ("TSV", "tsv", "tsv")];
 
 /// Asks where to save, then fetches the export and writes it there.
 fn start_export(ctx: &egui::Context, name: &str, ext: &str, method: &'static str, path: String, body: Option<Value>) -> Option<Pending> {
     // Test switch DEVSUITE_NATIVE_EXPORT_TO=<folder>: skip the dialog.
     let file = match std::env::var_os("DEVSUITE_NATIVE_EXPORT_TO") {
         Some(dir) => std::path::PathBuf::from(dir).join(format!("{name}.{ext}")),
-        None => rfd::FileDialog::new().set_title("Export").set_file_name(format!("{name}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file()?,
+        None => rfd::FileDialog::new().set_title(crate::i18n::t("Xuất dữ liệu")).set_file_name(format!("{name}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file()?,
     };
     Some(backend::spawn(ctx, async move {
         let bytes = backend::call_raw(method, &path, body).await?;
-        std::fs::write(&file, &bytes).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+        std::fs::write(&file, &bytes).map_err(|e| crate::i18n::tf(format!("Không ghi được {}: {e}", file.display())))?;
         Ok(json!({ "path": file.display().to_string(), "bytes": bytes.len() }))
     }))
 }
@@ -548,7 +551,7 @@ fn job_poll(t: &mut Tab) -> Option<(&'static str, Value)> {
     match r {
         Ok(v) => {
             if kind == "export" {
-                t.note = Some((format!("Exported {} bytes to {}", v["bytes"], v["path"].as_str().unwrap_or("")), false));
+                t.note = Some((crate::i18n::tf(format!("Đã xuất {} byte vào {}", v["bytes"], v["path"].as_str().unwrap_or(""))), false));
             }
             Some((kind, v))
         }
@@ -574,7 +577,8 @@ struct Form {
     group: String,
     /// dev / staging / prod (kept by DevSuite, per connection id).
     env: String,
-    test: Option<String>,
+    /// The last test: (message, failed).
+    test: Option<(String, bool)>,
 }
 
 pub struct Database {
@@ -592,6 +596,12 @@ pub struct Database {
     demo: Option<String>,
     /// Dumps running without a tab; a toast says when each is written.
     bg: Vec<Pending>,
+    /// The tree search as last drawn (a change opens the nodes holding a match).
+    tree_q: String,
+    /// Scripts being made for the editor.
+    scripts: Vec<ScriptReq>,
+    /// A connection to delete once confirmed: (id, name).
+    confirm_del: Option<(String, String)>,
 }
 
 impl Database {
@@ -608,6 +618,9 @@ impl Database {
             filter: String::new(),
             demo: std::env::var("DEVSUITE_NATIVE_DB_OPEN").ok(),
             bg: vec![],
+            tree_q: String::new(),
+            scripts: vec![],
+            confirm_del: None,
         }
     }
 
@@ -710,7 +723,7 @@ impl Database {
             conn: conn.to_string(),
             engine,
             nav: NavUi::default(),
-            title: format!("Query {n} · {cname}"),
+            title: crate::i18n::tf(format!("Truy vấn {n} · {cname}")),
             kind: TabKind::Query { db, sql: String::new(), results: None, req: None, result_idx: 0, x: Box::default() },
             error: None,
             edit: Edit::default(),
@@ -758,6 +771,25 @@ impl Database {
             }
             None => true,
         });
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scripts).into_iter().map(|s| {
+            let r = s.req.poll();
+            (s, r)
+        }).partition(|(_, r)| r.is_some());
+        self.scripts = waiting.into_iter().map(|(s, _)| s).collect();
+        for (s, r) in ready {
+            match r {
+                Some(Ok(v)) => {
+                    let text = script_text(s.kind, &s.engine, s.schema.as_deref(), &s.name, &v);
+                    if text.trim().is_empty() {
+                        kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Không lấy được DDL của bảng này"));
+                    } else {
+                        self.open_sql(&s.conn, Some(s.db.clone()), text);
+                    }
+                }
+                Some(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
+                None => {}
+            }
+        }
         if let Some(r) = self.conns_req.as_ref().and_then(Pending::poll) {
             self.conns_req = None;
             match r {
@@ -916,12 +948,12 @@ impl Database {
                 }
                 (false, Ok(v)) => {
                     if let Some(f) = self.form.as_mut() {
-                        f.test = Some(format!("Connected: {} ({} ms)", v["server"]["version"].as_str().unwrap_or(""), v["elapsed_ms"]));
+                        f.test = Some((crate::i18n::tf(format!("Đã kết nối: {} ({} ms)", v["server"]["version"].as_str().unwrap_or(""), v["elapsed_ms"])), false));
                     }
                 }
                 (_, Err(e)) => {
                     if let Some(f) = self.form.as_mut() {
-                        f.test = Some(format!("Failed: {e}"));
+                        f.test = Some((crate::i18n::tf(format!("Lỗi kết nối: {e}")), true));
                     }
                 }
             }
@@ -942,11 +974,11 @@ impl Database {
         let mut new_query = false;
         egui::Panel::top("db-header").frame(egui::Frame::NONE).show(ui, |ui| {
             kit::app_header(ui, p, "database", "Strata DB Studio", Color32::from_rgb(0x4f, 0x8c, 0xff), |ui| {
-                new_conn = kit::btn(ui, p, "plus", "Connection").on_hover_text("New connection").clicked();
-                new_query = first.is_some() && kit::btn(ui, p, "file", "New query").on_hover_text("Query tab on the first connection").clicked();
+                new_conn = kit::btn(ui, p, "plus", crate::i18n::t("Kết nối")).on_hover_text(crate::i18n::t("Kết nối mới")).clicked();
+                new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).on_hover_text(crate::i18n::t("Tab truy vấn trên kết nối đầu tiên")).clicked();
                 let w = (ui.available_width() * 0.5).min(420.0);
                 ui.add_space(((ui.available_width() - w) / 2.0 - 60.0).max(8.0));
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search tables, collections, keys…").desired_width(w));
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(crate::i18n::t("Tìm kết nối, database, bảng…")).desired_width(w));
             });
         });
         if new_conn {
@@ -958,7 +990,13 @@ impl Database {
             }
         }
         egui::Panel::bottom("db-status").frame(egui::Frame::NONE).show(ui, |ui| {
-            let mut left = vec![plural(self.conns.len() as u64, "connection", "connections")];
+            let mut left = vec![crate::i18n::tf(format!("{} kết nối", self.conns.len()))];
+            if !self.bg.is_empty() {
+                left.push(crate::i18n::tf(format!("Đang dump {} database…", self.bg.len())));
+            }
+            if !self.scripts.is_empty() {
+                left.push(crate::i18n::t("Đang tạo script…").to_string());
+            }
             // The active tab: its connection (and environment), and a query running.
             if let Some(t) = self.tabs.get(self.active) {
                 let name = self.conn(&t.conn).and_then(|c| c["name"].as_str()).unwrap_or("").to_string();
@@ -974,7 +1012,7 @@ impl Database {
                     }
                 }
             }
-            let right = vec![format!("{} open", self.tabs.len()), "Strata DB Studio".to_string()];
+            let right = vec![crate::i18n::tf(format!("{} tab đang mở", self.tabs.len())), "Strata DB Studio".to_string()];
             kit::status_bar(ui, p, &left, &right);
         });
         egui::Panel::left("db-tree").resizable(true).default_size(270.0).frame(egui::Frame::new().fill(p.panel).inner_margin(8)).show(ui, |ui| self.tree_ui(ui, p, &ctx));
@@ -985,36 +1023,78 @@ impl Database {
             }
             self.tabs_ui(ui, p, &ctx);
         });
+        self.confirm_delete_ui(&ctx, p);
     }
 
     fn tree_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
-        // Like Strata's sidebar: filter box, then add and refresh buttons.
+        // Like Strata's sidebar: search box, then add and refresh buttons.
+        let search_id = egui::Id::NULL.with("db-tree-search");
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+            ctx.memory_mut(|m| m.request_focus(search_id));
+        }
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "refresh", "").on_hover_text("Reload connections").clicked() {
+                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại danh sách kết nối")).clicked() {
                     self.conns_req = Some(backend::get(ctx, "strata:/connections"));
                 }
-                if kit::btn(ui, p, "plus", "").on_hover_text("New connection").clicked() {
+                if kit::btn(ui, p, "plus", "").on_hover_text(crate::i18n::t("Kết nối mới")).clicked() {
                     self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter objects…").desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(crate::i18n::t("Tìm trong cây (Ctrl+P)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(6, 7)));
+                // Esc clears the search.
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.filter.clear();
+                }
+                r.on_hover_text(crate::i18n::t("Tìm kết nối, database và bảng đã tải; Esc xoá"));
             });
         });
         ui.add_space(4.0);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(err_col(p)));
         }
-        let f = self.filter.to_lowercase();
+        let f = self.filter.trim().to_lowercase();
+        // The search changed: open the nodes that hold a match (once, so they can still be closed).
+        let fresh = f != self.tree_q;
+        if fresh {
+            self.tree_q = f.clone();
+        }
+        let searching = !f.is_empty();
+        let hit = |name: &str| searching && crate::dbx::find_hit(name, &f).is_some();
+        let obj_label = |o: &Value| -> String {
+            let name = o["name"].as_str().unwrap_or("");
+            match o["schema"].as_str() {
+                Some(s) if !s.is_empty() && s != "public" => format!("{s}.{name}"),
+                _ => name.to_string(),
+            }
+        };
+        // A database: its name or a loaded object matches (None: objects not loaded).
+        let db_match = |node: &ConnNode, db: &str| -> Option<bool> {
+            let objs = node.db_nodes.get(db).and_then(|d| d.objects.as_ref()).map(|os| os.iter().map(|o| Some(hit(&obj_label(o)))).collect::<Vec<_>>());
+            crate::dbx::tree_match(hit(db), objs.as_deref())
+        };
         let mut actions: Vec<TreeAct> = vec![];
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.conns.is_empty() && self.conns_req.is_some() {
+                kit::skeleton(ui, p, 4);
+                return;
+            }
             // Connections grouped like Strata's tree: an uppercase group name, then its connections.
             let mut conns: Vec<&Value> = self.conns.iter().collect();
             conns.sort_by_key(|c| c["group"].as_str().unwrap_or("").to_lowercase());
             let mut last_group: Option<String> = None;
+            let mut shown_conns = 0;
             for c in conns {
                 let id = c["id"].as_str().unwrap_or("").to_string();
                 let kind = c["kind"].as_str().unwrap_or("");
+                let cname = c["name"].as_str().unwrap_or("");
                 let node = self.nodes.get(&id);
+                // Hidden while searching when everything under it is loaded and nothing matches.
+                let below: Option<Vec<Option<bool>>> = node.and_then(|n| n.dbs.as_ref().map(|dbs| dbs.iter().map(|d| db_match(n, d["name"].as_str().unwrap_or(""))).collect()));
+                if searching && crate::dbx::tree_match(hit(cname), below.as_deref()) == Some(false) {
+                    continue;
+                }
+                let open_conn = (fresh && searching && below.as_ref().is_some_and(|b| b.contains(&Some(true)))).then_some(true);
+                shown_conns += 1;
                 let group = c["group"].as_str().unwrap_or("").trim().to_string();
                 if last_group.as_ref() != Some(&group) {
                     if !group.is_empty() {
@@ -1023,11 +1103,12 @@ impl Database {
                     }
                     last_group = Some(group);
                 }
-                let head = egui::CollapsingHeader::new(conn_title(kind, c["name"].as_str().unwrap_or(""), p))
+                let head = egui::CollapsingHeader::new(conn_title(kind, cname, p, &f))
                     .id_salt(&id)
                     .default_open(false)
+                    .open(open_conn)
                     .show(ui, |ui| {
-                        if matches!(kind, "elasticsearch" | "opensearch") && kit::tree_row(ui, p, "server", "Cluster overview", "", true, false).on_hover_text("Health, nodes, indices, search and REST console (like Elasticvue)").clicked() {
+                        if matches!(kind, "elasticsearch" | "opensearch") && kit::tree_row(ui, p, "server", crate::i18n::t("Tổng quan cluster"), "", true, false).on_hover_text(crate::i18n::t("Sức khoẻ, node, index, tìm kiếm và REST console (như Elasticvue)")).clicked() {
                             actions.push(TreeAct::Cluster(id.clone()));
                         }
                         let Some(node) = node else {
@@ -1036,42 +1117,54 @@ impl Database {
                         };
                         if let Some(e) = &node.error {
                             ui.label(RichText::new(e).size(12.0).color(err_col(p)));
-                            if ui.small_button("Retry").clicked() {
+                            if ui.small_button(crate::i18n::t("Thử lại")).clicked() {
                                 actions.push(TreeAct::LoadDbs(id.clone()));
                             }
                         }
                         let Some(dbs) = &node.dbs else {
-                            if node.error.is_none() {
-                                ui.spinner();
+                            if node.req.is_some() && tree_wait(ui, p) {
+                                actions.push(TreeAct::CancelDbs(id.clone()));
                             }
                             return;
                         };
                         for d in dbs {
                             let db = d["name"].as_str().unwrap_or("").to_string();
+                            let state = db_match(node, &db);
+                            if searching && state == Some(false) {
+                                continue;
+                            }
                             let dn = node.db_nodes.get(&db);
-                            let r = egui::CollapsingHeader::new(RichText::new(db.clone())).id_salt((&id, &db)).show(ui, |ui| {
+                            let obj_hit = dn.and_then(|x| x.objects.as_ref()).is_some_and(|os| os.iter().any(|o| hit(&obj_label(o))));
+                            let mut job = egui::text::LayoutJob::default();
+                            hl_append(&mut job, &db, &f, egui::text::TextFormat { font_id: egui::FontId::proportional(13.0), color: p.fg, ..Default::default() }, p);
+                            let r = egui::CollapsingHeader::new(job).id_salt((&id, &db)).open((fresh && obj_hit).then_some(true)).show(ui, |ui| {
                                 let Some(dn) = dn else {
-                                    ui.spinner();
+                                    kit::skeleton(ui, p, 2);
                                     return;
                                 };
                                 if let Some(e) = &dn.error {
                                     ui.label(RichText::new(e).size(12.0).color(err_col(p)));
+                                    if ui.small_button(crate::i18n::t("Thử lại")).clicked() {
+                                        actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
+                                    }
                                 }
                                 let Some(objs) = &dn.objects else {
-                                    if dn.error.is_none() {
-                                        ui.spinner();
+                                    if dn.req.is_some() && tree_wait(ui, p) {
+                                        actions.push(TreeAct::CancelObjects(id.clone(), db.clone()));
                                     }
                                     return;
                                 };
                                 // Grouped like Navicat: Tables, Views, Functions… each with a count.
                                 let mut shown = 0;
                                 let groups: [(&str, &str, &[&str]); 4] = [
-                                    ("Tables", "table", &["table", "base table", ""]),
-                                    ("Views", "eye", &["view", "materialized view"]),
-                                    ("Functions", "code", &["function", "procedure"]),
-                                    ("Collections", "file", &["collection", "index", "key"]),
+                                    ("Bảng", "table", &["table", "base table", ""]),
+                                    ("Khung nhìn", "eye", &["view", "materialized view"]),
+                                    ("Hàm", "code", &["function", "procedure"]),
+                                    ("Tập hợp", "file", &["collection", "index", "key"]),
                                 ];
                                 let known: Vec<&str> = groups.iter().flat_map(|g| g.2.iter().copied()).collect();
+                                // A name alone matching shows every object; else only the matching ones.
+                                let all = !searching || hit(&db) && !obj_hit;
                                 for (gi, (gname, icon, kinds)) in groups.iter().enumerate() {
                                     let list: Vec<&Value> = objs
                                         .iter()
@@ -1079,35 +1172,55 @@ impl Database {
                                             let k = o["kind"].as_str().unwrap_or("table").to_lowercase();
                                             kinds.contains(&k.as_str()) || (gi == 0 && !known.contains(&k.as_str()))
                                         })
-                                        .filter(|o| f.is_empty() || o["name"].as_str().unwrap_or("").to_lowercase().contains(&f))
+                                        .filter(|o| all || hit(&obj_label(o)))
                                         .collect();
                                     if list.is_empty() {
                                         continue;
                                     }
                                     shown += list.len();
-                                    egui::CollapsingHeader::new(RichText::new(format!("{gname}  {}", list.len())).size(12.5).color(p.fg2)).id_salt((&id, &db, gname)).default_open(gi == 0 || !f.is_empty()).show(ui, |ui| {
+                                    let title = format!("{}  {}", crate::i18n::t(gname), list.len());
+                                    egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(p.fg2)).id_salt((&id, &db, gname)).default_open(gi == 0 || searching).open((fresh && searching).then_some(true)).show(ui, |ui| {
                                         for o in list {
                                             let name = o["name"].as_str().unwrap_or("");
-                                            let kind = o["kind"].as_str().unwrap_or("table");
-                                            let label = match o["schema"].as_str() {
-                                                Some(s) if !s.is_empty() && s != "public" => format!("{s}.{name}"),
-                                                _ => name.to_string(),
-                                            };
+                                            let okind = o["kind"].as_str().unwrap_or("table");
+                                            let label = obj_label(o);
                                             let rows = o["rows"].as_u64().map(short_count).unwrap_or_default();
-                                            let r = kit::tree_row(ui, p, icon, &label, &rows, false, false);
-                                            let r = if let Some(n) = o["rows"].as_u64() { r.on_hover_text(format!("{kind} · ~{n} rows · double-click or Enter to open")) } else { r };
+                                            let r = hl_row(ui, p, icon, &label, &rows, &f);
+                                            let r = match o["rows"].as_u64() {
+                                                Some(n) => r.on_hover_text(crate::i18n::tf(format!("{okind} · ~{n} dòng · bấm để mở"))),
+                                                None => r,
+                                            };
                                             if r.clicked() {
                                                 actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
                                             }
                                             r.context_menu(|ui| {
-                                                if ui.button("Open table").clicked() {
+                                                if ui.button(crate::i18n::t("Mở bảng")).clicked() {
                                                     actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
                                                     ui.close();
                                                 }
-                                                if ui.button("Copy name").clicked() {
+                                                if is_sql(kind) && ui.button(crate::i18n::t("Xem cấu trúc")).clicked() {
+                                                    actions.push(TreeAct::Structure(id.clone(), db.clone(), o.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui.button(crate::i18n::t("Làm mới")).on_hover_text(crate::i18n::t("Tải lại danh sách đối tượng của database")).clicked() {
+                                                    actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui.button(crate::i18n::t("Chép tên")).clicked() {
                                                     ui.ctx().copy_text(name.to_string());
                                                     ui.close();
                                                 }
+                                                if is_sql(kind) {
+                                                    // Text for a new query tab only: nothing runs until the user runs it.
+                                                    ui.separator();
+                                                    for (sk, label) in [(Script::Select, "Script SELECT ra editor"), (Script::Insert, "Script INSERT ra editor"), (Script::Create, "Script CREATE ra editor")] {
+                                                        if ui.button(crate::i18n::t(label)).on_hover_text(crate::i18n::t("Mở trong tab truy vấn mới, chưa chạy")).clicked() {
+                                                            actions.push(TreeAct::Script(id.clone(), db.clone(), o.clone(), sk));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                }
+                                                ui.separator();
                                                 if ui.button(crate::i18n::t("Nhập từ CSV / JSON / Excel…")).clicked() {
                                                     actions.push(TreeAct::Import(id.clone(), db.clone(), o.clone()));
                                                     ui.close();
@@ -1117,19 +1230,23 @@ impl Database {
                                     });
                                 }
                                 if shown == 0 {
-                                    ui.label(RichText::new("No objects").size(12.0).color(p.fg3));
+                                    ui.label(RichText::new(crate::i18n::t("Không có đối tượng")).size(12.0).color(p.fg3));
                                 }
                             });
                             if r.header_response.clicked() && dn.is_none_or(|x| x.objects.is_none() && x.req.is_none()) {
                                 actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                             }
                             r.header_response.context_menu(|ui| {
-                                if ui.button("New query here").clicked() {
+                                if ui.button(crate::i18n::t("Truy vấn mới ở đây")).clicked() {
                                     actions.push(TreeAct::Query(id.clone(), Some(db.clone())));
                                     ui.close();
                                 }
-                                if ui.button("Refresh").clicked() {
+                                if ui.button(crate::i18n::t("Làm mới")).clicked() {
                                     actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(crate::i18n::t("Chép tên")).clicked() {
+                                    ui.ctx().copy_text(db.clone());
                                     ui.close();
                                 }
                                 if is_sql(kind) {
@@ -1172,15 +1289,19 @@ impl Database {
                     actions.push(TreeAct::LoadDbs(id.clone()));
                 }
                 head.header_response.context_menu(|ui| {
-                    if ui.button("New query").clicked() {
+                    if ui.button(crate::i18n::t("Truy vấn mới")).clicked() {
                         actions.push(TreeAct::Query(id.clone(), None));
                         ui.close();
                     }
-                    if ui.button("Refresh").clicked() {
+                    if ui.button(crate::i18n::t("Làm mới")).clicked() {
                         actions.push(TreeAct::LoadDbs(id.clone()));
                         ui.close();
                     }
-                    if ui.button("Edit connection").clicked() {
+                    if ui.button(crate::i18n::t("Chép tên")).clicked() {
+                        ui.ctx().copy_text(cname.to_string());
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Sửa kết nối")).clicked() {
                         actions.push(TreeAct::Edit(c.clone()));
                         ui.close();
                     }
@@ -1193,26 +1314,50 @@ impl Database {
                             }
                         }
                     });
-                    if ui.button("Close connection").clicked() {
+                    if ui.button(crate::i18n::t("Đóng kết nối")).clicked() {
                         actions.push(TreeAct::Close(id.clone()));
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Delete connection").clicked() {
-                        actions.push(TreeAct::Delete(id.clone()));
+                    if ui.button(RichText::new(crate::i18n::t("Xoá kết nối…")).color(err_col(p))).clicked() {
+                        actions.push(TreeAct::Delete(id.clone(), cname.to_string()));
                         ui.close();
                     }
                 });
             }
             if self.conns.is_empty() && self.conns_req.is_none() {
-                ui.label(RichText::new("No connections yet.").color(p.fg2));
+                ui.label(RichText::new(crate::i18n::t("Chưa có kết nối nào.")).color(p.fg2));
+            } else if searching && shown_conns == 0 {
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::i18n::t("Không có gì khớp.")).color(p.fg2));
+                ui.label(RichText::new(crate::i18n::t("Chỉ tìm trong các database và bảng đã mở ra.")).size(12.0).color(p.fg3));
             }
         });
         for a in actions {
             match a {
                 TreeAct::LoadDbs(id) => self.load_dbs(ctx, &id),
                 TreeAct::LoadObjects(id, db) => self.load_objects(ctx, &id, &db),
+                TreeAct::CancelDbs(id) => {
+                    if let Some(n) = self.nodes.get_mut(&id) {
+                        n.req = None;
+                        n.error = Some(crate::i18n::t("Đã huỷ").to_string());
+                    }
+                }
+                TreeAct::CancelObjects(id, db) => {
+                    if let Some(d) = self.nodes.get_mut(&id).and_then(|n| n.db_nodes.get_mut(&db)) {
+                        d.req = None;
+                        d.error = Some(crate::i18n::t("Đã huỷ").to_string());
+                    }
+                }
                 TreeAct::OpenTable(id, db, o) => self.open_table(ctx, &id, &db, &o),
+                TreeAct::Structure(id, db, o) => {
+                    self.open_table(ctx, &id, &db, &o);
+                    if let Some(TabKind::Table { view, .. }) = self.tabs.get_mut(self.active).map(|t| &mut t.kind) {
+                        // The structure was asked for when the table opened.
+                        *view = TableView::Structure;
+                    }
+                }
+                TreeAct::Script(id, db, o, kind) => self.script_to_editor(ctx, &id, &db, &o, kind),
                 TreeAct::Cluster(id) => self.open_cluster(ctx, &id),
                 TreeAct::Query(id, db) => self.new_query(&id, db),
                 TreeAct::Edit(c) => self.form = Some(form_from(&c)),
@@ -1230,14 +1375,63 @@ impl Database {
                     let _ = backend::post(ctx, &format!("strata:/connections/{}/close", enc(&id)), json!({}));
                     self.nodes.remove(&id);
                 }
-                TreeAct::Delete(id) => {
-                    let _ = backend::call(ctx, "DELETE", &format!("strata:/connections/{}", enc(&id)), None);
-                    self.nodes.remove(&id);
-                    self.tabs.retain(|t| t.conn != id);
-                    self.active = self.active.min(self.tabs.len().saturating_sub(1));
-                    self.conns.retain(|c| c["id"] != id.as_str());
-                }
+                TreeAct::Delete(id, name) => self.confirm_del = Some((id, name)),
             }
+        }
+    }
+
+    /// Asks for what a script needs (columns, or the DDL); it opens in a new query tab when it comes.
+    fn script_to_editor(&mut self, ctx: &egui::Context, conn: &str, db: &str, o: &Value, kind: Script) {
+        let name = o["name"].as_str().unwrap_or("").to_string();
+        let schema = o["schema"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(&name));
+        let what = if matches!(kind, Script::Create) { "ddl" } else { "describe" };
+        let req = backend::get(ctx, &format!("strata:/connections/{}/{what}?{q}", enc(conn)));
+        self.scripts.push(ScriptReq { kind, conn: conn.to_string(), db: db.to_string(), schema, name, engine, req });
+    }
+
+    /// A new query tab on `conn` with `sql` in the editor (not run).
+    fn open_sql(&mut self, conn: &str, db: Option<String>, sql: String) {
+        self.new_query(conn, db);
+        if let Some(TabKind::Query { sql: s, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
+            *s = sql;
+        }
+    }
+
+    /// Asks before a saved connection is removed (the profile only: no database is touched).
+    fn confirm_delete_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((id, name)) = self.confirm_del.clone() else { return };
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("db-del-conn")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(crate::i18n::t("Xoá kết nối?")).family(crate::theme::semibold()).size(16.0));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Xoá “{name}” khỏi danh sách kết nối? Dữ liệu trong database không bị đụng tới."))).color(p.fg2)).wrap());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá kết nối")).color(Color32::WHITE)).fill(red()).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    answer = Some(true);
+                }
+                if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.confirm_del = None;
+                let _ = backend::call(ctx, "DELETE", &format!("strata:/connections/{}", enc(&id)), None);
+                self.nodes.remove(&id);
+                self.tabs.retain(|t| t.conn != id);
+                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                self.conns.retain(|c| c["id"] != id.as_str());
+            }
+            Some(false) => self.confirm_del = None,
+            None => {}
         }
     }
 
@@ -1246,19 +1440,19 @@ impl Database {
             let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
             let mut new_conn = false;
             let mut new_query = false;
-            kit::empty_state(ui, p, "database", welcome_title(p), "MySQL, PostgreSQL, SQLite, MongoDB, Redis and Elasticsearch. Open a table from the tree, or start a query.", |ui| {
+            kit::empty_state(ui, p, "database", welcome_title(p), crate::i18n::t("MySQL, PostgreSQL, SQLite, MongoDB, Redis và Elasticsearch. Mở một bảng từ cây bên trái, hoặc bắt đầu một truy vấn."), |ui| {
                 ui.horizontal(|ui| {
                     let w = 290.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    new_conn = ui.add(kit::primary("+  New connection", p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
-                    new_query = first.is_some() && kit::btn(ui, p, "file", "New query").clicked();
+                    new_conn = ui.add(kit::primary(format!("+  {}", crate::i18n::t("Kết nối mới")), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
+                    new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).clicked();
                 });
                 ui.add_space(22.0);
                 ui.horizontal(|ui| {
                     let cards = [
-                        ("Query editor", "Ctrl+Enter runs the statement at the cursor, Ctrl+Shift+Enter the whole script."),
-                        ("Data grid", "Edit cells, add and delete rows, copy cells as CSV / JSON / INSERT, export the table."),
-                        ("Structure", "Columns, keys and indexes of each table, and its DDL."),
+                        ("Trình soạn truy vấn", "Ctrl+Enter chạy câu lệnh tại con trỏ, Ctrl+Shift+Enter chạy cả script."),
+                        ("Lưới dữ liệu", "Sửa ô, thêm và xoá dòng, chép ô dạng CSV / JSON / INSERT, xuất bảng. Ctrl+C chép, Ctrl+Shift+C chép kèm tiêu đề, F2 sửa ô."),
+                        ("Cấu trúc", "Cột, khoá và index của từng bảng, cùng DDL."),
                     ];
                     let w = 3.0 * 210.0 + 2.0 * 12.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
@@ -1267,9 +1461,9 @@ impl Database {
                             ui.set_width(182.0);
                             ui.set_min_height(76.0);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(t).family(crate::theme::semibold()));
+                                ui.label(RichText::new(crate::i18n::t(t)).family(crate::theme::semibold()));
                                 // fg2: fg3 is too faint on the grey card.
-                                ui.label(RichText::new(d).size(12.0).color(p.fg2));
+                                ui.label(RichText::new(crate::i18n::t(d)).size(12.0).color(p.fg2));
                             });
                         });
                         ui.add_space(4.0);
@@ -1384,10 +1578,7 @@ impl Database {
             self.open_table(ctx, &conn, &db, &json!({ "name": index, "kind": "index" }));
         }
         if let Some((conn, db, sql)) = open_sql {
-            self.new_query(&conn, Some(db));
-            if let Some(TabKind::Query { sql: s, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
-                *s = sql;
-            }
+            self.open_sql(&conn, Some(db), sql);
         }
     }
 
@@ -1402,7 +1593,7 @@ impl Database {
             engine,
             nav: NavUi::default(),
             title: format!("ER · {db}"),
-            kind: TabKind::Er(Box::new(ErView { db: db.to_string(), all: vec![], filter: String::new(), shown: 0, req: Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(conn), enc(db)))), tables: 0, text: String::new(), tex: None, drawn: None, zoom: 1.0, fit: true, error: None })),
+            kind: TabKind::Er(Box::new(ErView { conn: conn.to_string(), db: db.to_string(), all: vec![], filter: String::new(), shown: 0, req: Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(conn), enc(db)))), tables: 0, text: String::new(), tex: None, drawn: None, zoom: 1.0, fit: true, error: None })),
             error: None,
             edit: Edit::default(),
             job: None,
@@ -1458,19 +1649,21 @@ impl Database {
 
     fn form_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let busy = self.form_req.is_some();
+        let busy_kind = self.form_req.as_ref().map(|(s, _)| (*s, ()));
+        let mut stop_test = false;
         let f = self.form.as_mut().unwrap();
         let mut save = false;
         let mut test = false;
         let mut cancel = false;
         egui::Frame::new().inner_margin(20).show(ui, |ui| {
-            ui.label(RichText::new(if f.raw["id"].as_str().unwrap_or("").is_empty() { "New connection" } else { "Edit connection" }).family(crate::theme::semibold()).size(18.0));
+            ui.label(RichText::new(if f.raw["id"].as_str().unwrap_or("").is_empty() { crate::i18n::t("Kết nối mới") } else { crate::i18n::t("Sửa kết nối") }).family(crate::theme::semibold()).size(18.0));
             ui.add_space(8.0);
             egui::Grid::new("db-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                 let w = 340.0;
-                ui.label("Name");
+                ui.label(crate::i18n::t("Tên"));
                 ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(w));
                 ui.end_row();
-                ui.label("Type");
+                ui.label(crate::i18n::t("Loại"));
                 let before = f.kind.clone();
                 egui::ComboBox::from_id_salt("db-kind").selected_text(&f.kind).show_ui(ui, |ui| {
                     for k in KINDS {
@@ -1490,32 +1683,32 @@ impl Database {
                 }
                 ui.end_row();
                 if f.kind == "sqlite" {
-                    ui.label("File");
+                    ui.label(crate::i18n::t("Tệp"));
                     ui.add(egui::TextEdit::singleline(&mut f.file).hint_text("D:\\data\\app.db").desired_width(w));
                     ui.end_row();
                 } else {
-                    ui.label("Host");
+                    ui.label(crate::i18n::t("Máy chủ"));
                     ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(w));
                     ui.end_row();
-                    ui.label("Port");
+                    ui.label(crate::i18n::t("Cổng"));
                     ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(90.0));
                     ui.end_row();
-                    ui.label("User");
+                    ui.label(crate::i18n::t("Người dùng"));
                     ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(w));
                     ui.end_row();
-                    ui.label("Password");
+                    ui.label(crate::i18n::t("Mật khẩu"));
                     let saved = f.raw["has_password"].as_bool().unwrap_or(false);
-                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).hint_text(if saved { "saved (leave empty to keep)" } else { "" }).desired_width(w));
+                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).hint_text(if saved { crate::i18n::t("đã lưu (để trống để giữ nguyên)") } else { "" }).desired_width(w));
                     ui.end_row();
                     ui.label("Database");
-                    ui.add(egui::TextEdit::singleline(&mut f.database).hint_text("optional").desired_width(w));
+                    ui.add(egui::TextEdit::singleline(&mut f.database).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
                     ui.end_row();
                     ui.label("TLS");
-                    ui.checkbox(&mut f.tls, "Use TLS/SSL");
+                    ui.checkbox(&mut f.tls, crate::i18n::t("Dùng TLS/SSL"));
                     ui.end_row();
                 }
-                ui.label("Group");
-                ui.add(egui::TextEdit::singleline(&mut f.group).hint_text("optional").desired_width(w));
+                ui.label(crate::i18n::t("Nhóm"));
+                ui.add(egui::TextEdit::singleline(&mut f.group).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
                 ui.end_row();
                 ui.label(crate::i18n::t("Môi trường"));
                 ui.horizontal(|ui| {
@@ -1530,26 +1723,35 @@ impl Database {
                 });
                 ui.end_row();
             });
-            ui.label(RichText::new("SSH tunnel and extra options are kept as set in the Strata app.").size(12.0).color(p.fg3));
+            ui.label(RichText::new(crate::i18n::t("SSH tunnel và các tuỳ chọn khác giữ nguyên như đã đặt trong app Strata.")).size(12.0).color(p.fg3));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(p.accent)).clicked() {
+                if ui.add_enabled(!busy, kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                     save = true;
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Test")).clicked() {
+                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "check", crate::i18n::t("Kiểm tra"))).inner.clicked() && !busy {
                     test = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                     cancel = true;
                 }
-                if busy {
-                    ui.spinner();
+                if let Some((saving, _)) = busy_kind {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    ui.label(RichText::new(if saving { crate::i18n::t("Đang lưu…") } else { crate::i18n::t("Đang kiểm tra kết nối…") }).color(p.fg2));
+                    // A test only reads: stop waiting for it.
+                    if !saving && ui.link(crate::i18n::t("Dừng kiểm tra")).clicked() {
+                        stop_test = true;
+                    }
                 }
             });
-            if let Some(t) = &f.test {
-                ui.label(RichText::new(t).color(if t.starts_with("Failed") { err_col(p) } else { Color32::from_rgb(0x2e, 0xa0, 0x43) }));
+            if let Some((t, failed)) = &f.test {
+                ui.add(egui::Label::new(RichText::new(t).color(if *failed { err_col(p) } else { Color32::from_rgb(0x2e, 0xa0, 0x43) })).wrap());
             }
         });
+        if stop_test {
+            self.form_req = None;
+            f.test = Some((crate::i18n::t("Đã dừng kiểm tra").to_string(), true));
+        }
         if cancel {
             self.form = None;
             return;
@@ -1565,7 +1767,13 @@ impl Database {
 enum TreeAct {
     LoadDbs(String),
     LoadObjects(String, String),
+    /// Stop waiting for a connection's databases / a database's objects.
+    CancelDbs(String),
+    CancelObjects(String, String),
     OpenTable(String, String, Value),
+    /// Opens a table on its Structure view.
+    Structure(String, String, Value),
+    Script(String, String, Value, Script),
     Cluster(String),
     Query(String, Option<String>),
     Edit(Value),
@@ -1575,7 +1783,99 @@ enum TreeAct {
     Import(String, String, Value),
     Dump(String, String, bool),
     Close(String),
-    Delete(String),
+    /// (id, name): asks first.
+    Delete(String, String),
+}
+
+/// A script of a table put in a new query tab (from the tree's menu).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Script {
+    Select,
+    Insert,
+    Create,
+}
+
+/// A script waiting for the columns (/describe) or the DDL (/ddl) it is made from.
+struct ScriptReq {
+    kind: Script,
+    conn: String,
+    db: String,
+    schema: Option<String>,
+    name: String,
+    engine: String,
+    req: Pending,
+}
+
+/// The text of a script from the /describe (SELECT, INSERT) or /ddl (CREATE) answer.
+fn script_text(kind: Script, engine: &str, schema: Option<&str>, name: &str, v: &Value) -> String {
+    let cols: Vec<(String, String)> = v["columns"].as_array().map(|a| a.iter().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c["data_type"].as_str().unwrap_or("").to_string())).filter(|c| !c.0.is_empty()).collect()).unwrap_or_default();
+    match kind {
+        Script::Select => crate::dbx::script_select(engine, schema, name, &cols.into_iter().map(|c| c.0).collect::<Vec<_>>()),
+        Script::Insert => crate::dbx::script_insert(engine, schema, name, &cols),
+        Script::Create => crate::dbx::script_ddl(v["ddl"].as_str().unwrap_or("")),
+    }
+}
+
+/// The highlight behind the part of a name that matches the tree search.
+fn hl_color(p: &Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgba_unmultiplied(0xe3, 0xb3, 0x41, 80)
+    } else {
+        Color32::from_rgba_unmultiplied(0xf5, 0xc5, 0x18, 120)
+    }
+}
+
+/// Appends the text with the part matching the search highlighted.
+fn hl_append(job: &mut egui::text::LayoutJob, text: &str, q: &str, fmt: egui::text::TextFormat, p: &Palette) {
+    match crate::dbx::find_hit(text, q) {
+        Some(h) => {
+            let r = crate::dbx::byte_range(text, h);
+            job.append(&text[..r.start], 0.0, fmt.clone());
+            job.append(&text[r.clone()], 0.0, egui::text::TextFormat { background: hl_color(p), color: p.fg, ..fmt.clone() });
+            job.append(&text[r.end..], 0.0, fmt);
+        }
+        None => job.append(text, 0.0, fmt),
+    }
+}
+
+/// A tree row (as kit::tree_row) whose name shows the search match.
+fn hl_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, q: &str) -> egui::Response {
+    let r = kit::tree_row(ui, p, icon, "", "", false, false);
+    let mut job = egui::text::LayoutJob::default();
+    hl_append(&mut job, text, q, egui::text::TextFormat { font_id: egui::FontId::proportional(13.0), color: p.fg, ..Default::default() }, p);
+    let g = ui.painter().layout_job(job);
+    let pos = egui::pos2(r.rect.left() + 32.0, r.rect.center().y - g.size().y / 2.0);
+    let w = g.size().x;
+    ui.painter().galley(pos, g, p.fg);
+    if !extra.is_empty() {
+        ui.painter().text(egui::pos2(pos.x + w + 8.0, r.rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), p.fg3);
+    }
+    r
+}
+
+/// A loading row of the tree: spinner, text and a Cancel link. True when Cancel is clicked.
+fn tree_wait(ui: &mut egui::Ui, p: &Palette) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+        ui.label(RichText::new(crate::i18n::t("Đang tải…")).size(12.0).color(p.fg2));
+        ui.link(RichText::new(crate::i18n::t("Huỷ")).size(12.0)).on_hover_text(crate::i18n::t("Ngừng chờ; bấm lại vào mục để tải lại")).clicked()
+    })
+    .inner
+}
+
+/// A long operation in the main area: kit's loading card, then a Cancel button when it can stop.
+/// True when Cancel is clicked.
+fn wait_ui(ui: &mut egui::Ui, p: &Palette, text: &str, cancel: Option<&str>) -> bool {
+    kit::loading(ui, p, text);
+    let mut stop = false;
+    if let Some(tip) = cancel {
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            stop = kit::btn(ui, p, "x", crate::i18n::t("Huỷ")).on_hover_text(tip).clicked();
+        });
+    }
+    stop
 }
 
 fn form_from(c: &Value) -> Form {
@@ -1641,7 +1941,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     if let Some((kind, v)) = job_poll(t) {
         match kind {
             "save" => {
-                t.note = Some((format!("Saved — {} row(s) affected", v["affected"]), false));
+                t.note = Some((crate::i18n::tf(format!("Đã lưu — {} dòng bị ảnh hưởng", v["affected"])), false));
                 t.edit.clear();
                 load_data(ctx, t);
             }
@@ -1657,7 +1957,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         ui.label(RichText::new(format!("{db} › {name}")).family(crate::theme::semibold()).size(15.0));
         ui.add_space(10.0);
         let before = *view;
-        kit::tabs(ui, p, view, &[(TableView::Data, "Data"), (TableView::Structure, "Structure"), (TableView::Ddl, "DDL")]);
+        kit::tabs(ui, p, view, &[(TableView::Data, crate::i18n::t("Dữ liệu")), (TableView::Structure, crate::i18n::t("Cấu trúc")), (TableView::Ddl, "DDL")]);
         let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
         if *view != before {
             if *view == TableView::Structure && structure.is_none() {
@@ -1711,31 +2011,35 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             let ncols = col_list.len();
             let sql = is_sql(&engine);
             let n_filters = nav.conds.iter().filter(|c| c.on).count();
+            let where_id = egui::Id::NULL.with(("db-where", conn.as_str(), name.as_str()));
             // Toolbar (Navicat's data toolbar): filter, sort, add row, export, then pending edits.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let flabel = if filter.trim().is_empty() { "Filter".to_string() } else { format!("Filter ({})", n_filters.max(1)) };
-                if toggle_btn(ui, p, "filter", &flabel, nav.show_filter).on_hover_text("Filter Wizard (Ctrl+F)").clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
+                let flabel = if filter.trim().is_empty() { crate::i18n::t("Lọc").to_string() } else { crate::i18n::tf(format!("Lọc ({})", n_filters.max(1))) };
+                if toggle_btn(ui, p, "filter", &flabel, nav.show_filter).on_hover_text(crate::i18n::t("Trình lọc (Ctrl+F)")).clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
                     nav.show_filter = !nav.show_filter;
                     if nav.show_filter && nav.conds.is_empty() && !filter.trim().is_empty() {
                         nav.raw = true;
                     }
+                    if nav.show_filter && (nav.raw || !sql) {
+                        ui.ctx().memory_mut(|m| m.request_focus(where_id));
+                    }
                 }
-                let slabel = if sort.is_empty() { "Sort".to_string() } else { format!("Sort ({})", sort.len()) };
-                if toggle_btn(ui, p, "collapse", &slabel, nav.show_sort).on_hover_text("Sort on several columns").clicked() {
+                let slabel = if sort.is_empty() { crate::i18n::t("Sắp xếp").to_string() } else { crate::i18n::tf(format!("Sắp xếp ({})", sort.len())) };
+                if toggle_btn(ui, p, "collapse", &slabel, nav.show_sort).on_hover_text(crate::i18n::t("Sắp xếp theo nhiều cột")).clicked() {
                     nav.show_sort = !nav.show_sort;
                     if nav.show_sort {
                         nav.sorts = sort.clone();
                     }
                 }
                 kit::tb_sep(ui, p);
-                if ui.add_enabled_ui(ncols > 0 && !busy, |ui| kit::flat_btn(ui, p, "plus", "Row")).inner.on_hover_text("Add a new row").clicked() {
+                if ui.add_enabled_ui(ncols > 0 && !busy, |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).inner.on_hover_text(crate::i18n::t("Thêm dòng mới")).clicked() {
                     edit.inserts.push(vec![None; ncols]);
                 }
                 ui.add_enabled_ui(!busy, |ui| {
-                    let b = kit::flat_btn(ui, p, "export", "Export");
+                    let b = kit::flat_btn(ui, p, "export", crate::i18n::t("Xuất"));
                     egui::Popup::menu(&b).show(|ui| {
-                        ui.label(RichText::new(if filter.trim().is_empty() { "Whole table" } else { "Rows matching the filter" }).size(11.5).color(p.fg3));
+                        ui.label(RichText::new(if filter.trim().is_empty() { crate::i18n::t("Cả bảng") } else { crate::i18n::t("Các dòng khớp bộ lọc") }).size(11.5).color(p.fg3));
                         for (label, fmt, ext) in EXPORTS {
                             if ui.button(label).clicked() {
                                 ui.close();
@@ -1748,31 +2052,41 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     });
                 });
                 if pk.is_empty() && pk_known && ncols > 0 {
-                    ui.label(RichText::new("No primary key: rows can be added, not edited").size(12.0).color(p.fg3));
+                    ui.label(RichText::new(crate::i18n::t("Không có khoá chính: chỉ thêm được dòng, không sửa được")).size(12.0).color(p.fg3));
                 }
                 if pending > 0 {
                     kit::tb_sep(ui, p);
-                    ui.label(RichText::new(format!("{pending} unsaved change(s)")).family(crate::theme::semibold()).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+                    ui.label(RichText::new(crate::i18n::tf(format!("{pending} thay đổi chưa lưu"))).family(crate::theme::semibold()).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
                     let body = data.as_ref().map(|d| json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) }));
-                    if ui.add_enabled(!busy, egui::Button::new("Preview SQL")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Xem SQL"))).clicked() {
                         if let Some(b) = body.clone() {
                             *job = Some(("preview", backend::post(ctx, &format!("strata:/connections/{}/changes/preview", enc(&conn)), b)));
                         }
                     }
-                    if ui.add_enabled(!busy, kit::primary("Save", p)).on_hover_text("Ctrl+S").clicked() || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
+                    if ui.add_enabled(!busy, kit::primary(crate::i18n::t("Lưu"), p)).on_hover_text("Ctrl+S").clicked() || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
                         if let Some(b) = body {
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Discard")).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Bỏ thay đổi"))).clicked() {
                         edit.clear();
                     }
                 }
-                if busy {
-                    ui.spinner();
+                if let Some((kind, _)) = job.as_ref() {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    let what = match *kind {
+                        "export" => crate::i18n::t("Đang xuất…"),
+                        "save" => crate::i18n::t("Đang lưu…"),
+                        _ => crate::i18n::t("Đang tạo SQL…"),
+                    };
+                    ui.label(RichText::new(what).size(12.0).color(p.fg2));
+                    // Only the preview (a read) can be left; a save or a file being written goes on.
+                    if *kind == "preview" && kit::icon_btn(ui, p, "x", crate::i18n::t("Ngừng chờ")).clicked() {
+                        *job = None;
+                    }
                 }
                 if let Some((m, e)) = note.as_ref() {
-                    ui.label(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 }));
+                    ui.label(RichText::new(m).size(12.0).color(if *e { err_col(p) } else { p.fg2 }));
                 }
             });
             // Filter Wizard
@@ -1784,14 +2098,14 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     if nav.raw || !sql {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("WHERE").monospace().color(p.accent));
-                            let r = ui.add(egui::TextEdit::singleline(filter).hint_text("id > 10 AND status = 'active'").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 10.0));
+                            let r = ui.add(egui::TextEdit::singleline(filter).id(where_id).hint_text("id > 10 AND status = 'active'").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 10.0));
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 apply = true;
                             }
                         });
                     } else {
                         if nav.conds.is_empty() {
-                            ui.label(RichText::new("No conditions. Add one, or right-click a cell → Filter.").size(12.0).color(p.fg3));
+                            ui.label(RichText::new(crate::i18n::t("Chưa có điều kiện. Thêm một điều kiện, hoặc bấm chuột phải vào ô → Lọc.")).size(12.0).color(p.fg3));
                         }
                         let mut remove = None;
                         for (k, c) in nav.conds.iter_mut().enumerate() {
@@ -1805,18 +2119,18 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                         ui.selectable_value(&mut c.or, true, "OR");
                                     });
                                 }
-                                egui::ComboBox::from_id_salt(("f-col", k)).width(170.0).selected_text(if c.col.is_empty() { "<column>" } else { c.col.as_str() }).height(360.0).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt(("f-col", k)).width(170.0).selected_text(if c.col.is_empty() { crate::i18n::t("<cột>") } else { c.col.as_str() }).height(360.0).show_ui(ui, |ui| {
                                     for (n, ty) in &col_list {
                                         ui.selectable_value(&mut c.col, n.clone(), n).on_hover_text(ty);
                                     }
                                 });
-                                egui::ComboBox::from_id_salt(("f-op", k)).width(120.0).selected_text(OPS[c.op].0).height(420.0).show_ui(ui, |ui| {
+                                egui::ComboBox::from_id_salt(("f-op", k)).width(120.0).selected_text(crate::i18n::t(OPS[c.op].0)).height(420.0).show_ui(ui, |ui| {
                                     for (i, (label, _)) in OPS.iter().enumerate() {
-                                        ui.selectable_value(&mut c.op, i, *label);
+                                        ui.selectable_value(&mut c.op, i, crate::i18n::t(label));
                                     }
                                 });
                                 let n = OPS[c.op].1;
-                                let hint = if c.op >= 16 { "a, b, c" } else { "value" };
+                                let hint = if c.op >= 16 { "a, b, c" } else { crate::i18n::t("giá trị") };
                                 if n >= 1 {
                                     let r = ui.add(egui::TextEdit::singleline(&mut c.a).hint_text(hint).desired_width(if n == 2 { 120.0 } else { 240.0 }));
                                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1824,10 +2138,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                     }
                                 }
                                 if n == 2 {
-                                    ui.label(RichText::new("and").color(p.fg3));
-                                    ui.add(egui::TextEdit::singleline(&mut c.b).hint_text("value").desired_width(120.0));
+                                    ui.label(RichText::new(crate::i18n::t("và")).color(p.fg3));
+                                    ui.add(egui::TextEdit::singleline(&mut c.b).hint_text(crate::i18n::t("giá trị")).desired_width(120.0));
                                 }
-                                if kit::icon_btn(ui, p, "x", "Remove").clicked() {
+                                if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ điều kiện")).clicked() {
                                     remove = Some(k);
                                 }
                             });
@@ -1839,18 +2153,18 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if sql && !nav.raw && kit::flat_btn(ui, p, "plus", "Add condition").clicked() {
+                        if sql && !nav.raw && kit::flat_btn(ui, p, "plus", crate::i18n::t("Thêm điều kiện")).clicked() {
                             nav.conds.push(Cond { on: true, col: col_list.first().map(|c| c.0.clone()).unwrap_or_default(), ..Default::default() });
                         }
-                        if kit::btn(ui, p, "check", "Apply").on_hover_text("Ctrl+R").clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+                        if kit::btn(ui, p, "check", crate::i18n::t("Áp dụng")).on_hover_text("Ctrl+R / Enter").clicked() || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
                             apply = true;
                         }
-                        if kit::btn(ui, p, "x", "Clear").clicked() {
+                        if kit::btn(ui, p, "x", crate::i18n::t("Xoá hết")).clicked() {
                             clear = true;
                         }
                         if sql {
                             let mut raw = nav.raw;
-                            if ui.checkbox(&mut raw, "Edit as SQL").changed() {
+                            if ui.checkbox(&mut raw, crate::i18n::t("Sửa dạng SQL")).changed() {
                                 if raw && !nav.conds.is_empty() {
                                     *filter = build_where(&engine, &nav.conds);
                                 }
@@ -1888,7 +2202,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     let mut swap = None;
                     for (k, (col, desc)) in nav.sorts.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new(if k == 0 { "ORDER BY" } else { "then" }).monospace().color(p.accent)));
+                            ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new(if k == 0 { "ORDER BY" } else { crate::i18n::t("rồi") }).monospace().color(p.accent)));
                             egui::ComboBox::from_id_salt(("s-col", k)).width(170.0).selected_text(col.as_str()).height(360.0).show_ui(ui, |ui| {
                                 for (c, _) in &col_list {
                                     ui.selectable_value(col, c.clone(), c);
@@ -1898,13 +2212,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                 ui.selectable_value(desc, false, "ASC");
                                 ui.selectable_value(desc, true, "DESC");
                             });
-                            if k > 0 && kit::icon_btn(ui, p, "push", "Move up").clicked() {
+                            if k > 0 && kit::icon_btn(ui, p, "push", crate::i18n::t("Lên trên")).clicked() {
                                 swap = Some(k);
                             }
-                            if k + 1 < n && kit::icon_btn(ui, p, "pull", "Move down").clicked() {
+                            if k + 1 < n && kit::icon_btn(ui, p, "pull", crate::i18n::t("Xuống dưới")).clicked() {
                                 swap = Some(k + 1);
                             }
-                            if kit::icon_btn(ui, p, "x", "Remove").clicked() {
+                            if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ cột sắp xếp")).clicked() {
                                 remove = Some(k);
                             }
                         });
@@ -1917,14 +2231,14 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if kit::flat_btn(ui, p, "plus", "Add sort").clicked() {
+                        if kit::flat_btn(ui, p, "plus", crate::i18n::t("Thêm sắp xếp")).clicked() {
                             let next = col_list.iter().find(|c| !nav.sorts.iter().any(|s| s.0 == c.0)).map(|c| c.0.clone()).unwrap_or_default();
                             nav.sorts.push((next, false));
                         }
-                        if kit::btn(ui, p, "check", "Apply").clicked() {
+                        if kit::btn(ui, p, "check", crate::i18n::t("Áp dụng")).clicked() {
                             apply = true;
                         }
-                        if kit::btn(ui, p, "x", "Clear").clicked() {
+                        if kit::btn(ui, p, "x", crate::i18n::t("Xoá hết")).clicked() {
                             nav.sorts.clear();
                             apply = true;
                         }
@@ -1937,7 +2251,12 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 }
             }
             if data_req.is_some() && data.is_none() {
-                ui.spinner();
+                if wait_ui(ui, p, crate::i18n::t("Đang tải dữ liệu bảng…"), Some(crate::i18n::t("Ngừng chờ; Làm mới (F5) để tải lại"))) {
+                    *data_req = None;
+                    *note = Some((crate::i18n::t("Đã huỷ tải dữ liệu").to_string(), true));
+                }
+            } else if data_req.is_none() && data.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                reload = true;
             }
             let total = data.as_ref().and_then(|d| d["total"].as_u64());
             let pages = total.map(|t| t.div_ceil(200).max(1));
@@ -1977,50 +2296,53 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 ui.horizontal(|ui| {
                     ui.set_height(foot - 2.0);
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if kit::icon_btn(ui, p, "plus", "Add row").clicked() && ncols > 0 && !busy {
+                    if kit::icon_btn(ui, p, "plus", crate::i18n::t("Thêm dòng")).clicked() && ncols > 0 && !busy {
                         edit.inserts.push(vec![None; ncols]);
                     }
-                    if kit::icon_btn(ui, p, "check", "Apply changes (Ctrl+S)").clicked() && pending > 0 && !busy {
+                    if kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)")).clicked() && pending > 0 && !busy {
                         if let Some(d) = data.as_ref() {
                             let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
-                    if kit::icon_btn(ui, p, "x", "Discard changes").clicked() {
+                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi")).clicked() {
                         edit.clear();
                     }
-                    if kit::icon_btn(ui, p, "refresh", "Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                    if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
                         reload = true;
                     }
                     if data_req.is_some() {
-                        ui.spinner();
+                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                        if kit::icon_btn(ui, p, "x", crate::i18n::t("Ngừng tải")).clicked() {
+                            *data_req = None;
+                        }
                     }
                     ui.add_space(8.0);
                     let st = r["statement"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if let Some(t) = total {
-                            ui.label(RichText::new(format!("{t} records")).size(12.0).color(p.fg2));
+                            ui.label(RichText::new(crate::i18n::tf(format!("{t} bản ghi"))).size(12.0).color(p.fg2));
                             ui.add_space(10.0);
                         }
                         let last = pages.map(|x| x - 1);
                         let can_next = pages.is_none_or(|x| *page + 1 < x);
-                        if kit::icon_btn(ui, p, "last", "Last page").clicked() && can_next {
+                        if kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối")).clicked() && can_next {
                             if let Some(l) = last {
                                 *page = l;
                                 reload = true;
                             }
                         }
-                        if kit::icon_btn(ui, p, "chevron-right", "Next page").clicked() && can_next {
+                        if kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau")).clicked() && can_next {
                             *page += 1;
                             reload = true;
                         }
                         ui.label(RichText::new(format!("{}{}", *page + 1, pages.map(|x| format!(" / {x}")).unwrap_or_default())).size(12.0));
-                        if kit::icon_btn(ui, p, "chevron-left", "Previous page").clicked() && *page > 0 {
+                        if kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước")).clicked() && *page > 0 {
                             *page -= 1;
                             reload = true;
                         }
-                        if kit::icon_btn(ui, p, "first", "First page").clicked() && *page > 0 {
+                        if kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu")).clicked() && *page > 0 {
                             *page = 0;
                             reload = true;
                         }
@@ -2030,16 +2352,26 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
         }
         TableView::Structure => {
-            if structure_req.is_some() {
-                ui.spinner();
+            if structure_req.is_some() && structure.is_none() && wait_ui(ui, p, crate::i18n::t("Đang đọc cấu trúc bảng…"), Some(crate::i18n::t("Ngừng chờ"))) {
+                *structure_req = None;
+                *note = Some((crate::i18n::t("Đã huỷ").to_string(), true));
+            }
+            if structure_req.is_none() && structure.is_none() && kit::btn(ui, p, "refresh", crate::i18n::t("Tải cấu trúc")).clicked() {
+                let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
+                *structure_req = Some(backend::get(ctx, &format!("strata:/connections/{}/describe?{q}", enc(&conn))));
             }
             if let Some(s) = structure.clone() {
                 structure_ui(ui, p, &s);
             }
         }
         TableView::Ddl => {
-            if ddl_req.is_some() {
-                ui.spinner();
+            if ddl_req.is_some() && wait_ui(ui, p, crate::i18n::t("Đang lấy DDL…"), Some(crate::i18n::t("Ngừng chờ"))) {
+                *ddl_req = None;
+                *note = Some((crate::i18n::t("Đã huỷ").to_string(), true));
+            }
+            if ddl_req.is_none() && ddl.is_none() && kit::btn(ui, p, "refresh", crate::i18n::t("Tải DDL")).clicked() {
+                let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
+                *ddl_req = Some(backend::get(ctx, &format!("strata:/connections/{}/ddl?{q}", enc(&conn))));
             }
             if let Some(d) = ddl.as_mut() {
                 egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
@@ -2051,7 +2383,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     if let Some(list) = t.edit.preview.clone() {
         let m = egui::Modal::new(egui::Id::NULL.with("db-preview")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(640.0);
-            ui.label(RichText::new("SQL to run on Save").family(crate::theme::semibold()).size(16.0));
+            ui.label(RichText::new(crate::i18n::t("SQL sẽ chạy khi Lưu")).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             let joined: String = list.iter().map(|x| format!("{};", x.trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n");
             let mut text = joined.clone();
@@ -2060,10 +2392,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
+                if ui.button(crate::i18n::t("Chép")).clicked() {
                     ui.ctx().copy_text(joined.clone());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button("Close").clicked()).inner
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button(crate::i18n::t("Đóng")).clicked()).inner
             })
             .inner
         });
@@ -2080,7 +2412,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
 fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
     let cols = s["columns"].as_array().cloned().unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.label(RichText::new("Columns").family(crate::theme::semibold()));
+        ui.label(RichText::new(crate::i18n::t("Cột")).family(crate::theme::semibold()));
         TableBuilder::new(ui)
             .id_salt("structure-cols")
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -2092,9 +2424,9 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
             .column(Column::exact(160.0))
             .column(Column::remainder())
             .header(26.0, |mut h| {
-                for t in ["", "Name", "Type", "Null", "Default", "Extra / comment"] {
+                for t in ["", "Tên", "Kiểu", "Null", "Mặc định", "Thêm / ghi chú"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).family(crate::theme::semibold()).color(p.fg2));
+                        ui.label(RichText::new(crate::i18n::t(t)).family(crate::theme::semibold()).color(p.fg2));
                     });
                 }
             })
@@ -2113,7 +2445,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
                         ui.label(RichText::new(c["data_type"].as_str().unwrap_or("")).monospace());
                     });
                     row.col(|ui| {
-                        ui.label(if c["nullable"].as_bool().unwrap_or(false) { "YES" } else { "NO" });
+                        ui.label(if c["nullable"].as_bool().unwrap_or(false) { crate::i18n::t("Có") } else { crate::i18n::t("Không") });
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(c["default"].as_str().unwrap_or("")).monospace().color(p.fg2));
@@ -2127,7 +2459,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
         ui.add_space(10.0);
         let idx = s["indexes"].as_array().cloned().unwrap_or_default();
         if !idx.is_empty() {
-            ui.label(RichText::new("Indexes").family(crate::theme::semibold()));
+            ui.label(RichText::new(crate::i18n::t("Chỉ mục")).family(crate::theme::semibold()));
             for i in idx {
                 let cols: Vec<String> = i["columns"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let tag = if i["primary"].as_bool().unwrap_or(false) { "PRIMARY" } else if i["unique"].as_bool().unwrap_or(false) { "UNIQUE" } else { "INDEX" };
@@ -2137,7 +2469,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
         let fks = s["foreign_keys"].as_array().cloned().unwrap_or_default();
         if !fks.is_empty() {
             ui.add_space(10.0);
-            ui.label(RichText::new("Foreign keys").family(crate::theme::semibold()));
+            ui.label(RichText::new(crate::i18n::t("Khoá ngoại")).family(crate::theme::semibold()));
             for f in fks {
                 ui.label(RichText::new(f.to_string()).monospace().size(12.0).color(p.fg2));
             }
@@ -2172,16 +2504,24 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         x.plan = Some(r.and_then(|v| v["results"].as_array().and_then(|a| a.first()).and_then(|s| crate::dbx::parse_plan(&engine, s)).ok_or_else(|| crate::i18n::t("Không đọc được kế hoạch thực thi").to_string())));
     }
     let amber = Color32::from_rgb(0xd2, 0x99, 0x22);
+    // Time the run from when its request is first seen.
+    if req.is_some() {
+        x.started.get_or_insert(ui.input(|i| i.time));
+    } else {
+        x.started = None;
+    }
+    let running_write = x.ran.as_ref().is_some_and(|(_, q)| crate::dbx::is_write(q, &engine));
+    let mut cancel_run = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let can = req.is_none() && !sql.trim().is_empty();
         if prod {
             ui.label(RichText::new(" PROD ").family(crate::theme::bold()).size(11.0).color(Color32::WHITE).background_color(crate::dbx::env_color("prod").unwrap_or(Color32::RED))).on_hover_text(crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận"));
         }
-        if ui.add_enabled(can, kit::primary("▶  Run", p).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Run the selection, or the statement at the cursor (Ctrl+Enter)").clicked() {
+        if ui.add_enabled(can, kit::primary(format!("▶  {}", crate::i18n::t("Chạy")), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Chạy đoạn đang chọn, hoặc câu lệnh tại con trỏ (Ctrl+Enter)")).clicked() {
             run = Some(false);
         }
-        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "play", "Run all")).inner.on_hover_text(crate::i18n::t("Chạy cả script, từng câu lệnh một: mỗi câu một tab kết quả, dừng ở lỗi đầu tiên (Ctrl+Shift+Enter)")).clicked() && can {
+        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "play", crate::i18n::t("Chạy tất cả"))).inner.on_hover_text(crate::i18n::t("Chạy cả script, từng câu lệnh một: mỗi câu một tab kết quả, dừng ở lỗi đầu tiên (Ctrl+Shift+Enter)")).clicked() && can {
             run = Some(true);
         }
         // A script running: which statement, and a way to stop after it.
@@ -2191,25 +2531,25 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 b.stop();
             }
         }
-        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled_ui(can && x.plan_req.is_none(), |ui| kit::btn(ui, p, "table", "Explain")).inner.on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() && can && x.plan_req.is_none() {
+        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled_ui(can && x.plan_req.is_none(), |ui| kit::btn(ui, p, "table", crate::i18n::t("Kế hoạch"))).inner.on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() && can && x.plan_req.is_none() {
             explain = true;
         }
-        if is_sql(&engine) && ui.add_enabled_ui(!sql.trim().is_empty(), |ui| kit::btn(ui, p, "brackets", "Format")).inner.on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
+        if is_sql(&engine) && ui.add_enabled_ui(!sql.trim().is_empty(), |ui| kit::btn(ui, p, "brackets", crate::i18n::t("Định dạng"))).inner.on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
             *sql = crate::dbx::format_sql(sql);
         }
         kit::tb_sep(ui, p);
-        let hist = kit::btn(ui, p, "history", "History").on_hover_text(crate::i18n::t("Truy vấn đã chạy: ghim ★ để giữ ở trên cùng"));
+        let hist = kit::btn(ui, p, "history", crate::i18n::t("Lịch sử")).on_hover_text(crate::i18n::t("Truy vấn đã chạy: ghim ★ để giữ ở trên cùng"));
         // Clicks inside (the search box) keep it open.
         egui::Popup::menu(&hist).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_max_width(560.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut x.hist_q).hint_text("Search history…").desired_width(300.0));
-                ui.checkbox(&mut x.hist_all, "All connections");
+                ui.add(egui::TextEdit::singleline(&mut x.hist_q).hint_text(crate::i18n::t("Tìm trong lịch sử…")).desired_width(300.0));
+                ui.checkbox(&mut x.hist_all, crate::i18n::t("Mọi kết nối"));
             });
             let all = history_list();
             let list = crate::dbx::history_view(&all, &conn, x.hist_all, &x.hist_q);
             if list.is_empty() {
-                ui.label(RichText::new(if all.is_empty() { "No queries yet" } else { "Nothing matches" }).color(p.fg3));
+                ui.label(RichText::new(if all.is_empty() { crate::i18n::t("Chưa có truy vấn nào") } else { crate::i18n::t("Không có truy vấn nào khớp") }).color(p.fg3));
             }
             let mut pin = None;
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
@@ -2241,7 +2581,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
             if !all.is_empty() {
                 ui.separator();
-                if ui.button("Clear history").on_hover_text(crate::i18n::t("Giữ lại các truy vấn đã ghim")).clicked() {
+                if ui.button(crate::i18n::t("Xoá lịch sử")).on_hover_text(crate::i18n::t("Giữ lại các truy vấn đã ghim")).clicked() {
                     history_clear();
                     ui.close();
                 }
@@ -2298,16 +2638,20 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         kit::tb_sep(ui, p);
         ui.label(RichText::new("Database:").color(p.fg2));
         let mut d = db.clone().unwrap_or_default();
-        ui.add(egui::TextEdit::singleline(&mut d).hint_text("default").desired_width(160.0).min_size(egui::vec2(0.0, 26.0)));
+        ui.add(egui::TextEdit::singleline(&mut d).hint_text(crate::i18n::t("mặc định")).desired_width(160.0).min_size(egui::vec2(0.0, 26.0)));
         *db = if d.trim().is_empty() { None } else { Some(d) };
-        if req.is_some() {
-            ui.spinner();
+        if req.is_some() && x.batch.is_none() {
+            ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+            // A read can be left; a write cannot be taken back once sent, so it is waited for.
+            if !running_write && kit::btn(ui, p, "x", crate::i18n::t("Huỷ")).on_hover_text(crate::i18n::t("Ngừng chờ kết quả; server có thể vẫn chạy xong câu lệnh")).clicked() {
+                cancel_run = true;
+            }
         }
         if let Some(r) = results {
             let set = r["results"].as_array().and_then(|a| a.get((*result_idx).min(a.len().saturating_sub(1)))).cloned();
             if let Some(set) = set.filter(|s| s["columns"].as_array().is_some_and(|c| !c.is_empty())) {
                 ui.add_enabled_ui(t.job.is_none(), |ui| {
-                    let b = kit::btn(ui, p, "export", "Export").on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
+                    let b = kit::btn(ui, p, "export", crate::i18n::t("Xuất")).on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
                     egui::Popup::menu(&b).show(|ui| {
                         let cols: Vec<String> = set["columns"].as_array().map(|a| a.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
                         let table = set["_sql"].as_str().and_then(crate::dbx::first_table).unwrap_or_else(|| "result".to_string());
@@ -2334,6 +2678,11 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             ui.label(RichText::new(m).size(12.0).color(if *e { err_col(p) } else { p.fg2 }));
         }
     });
+    if cancel_run {
+        *req = None;
+        x.started = None;
+        t.note = Some((crate::i18n::t("Đã ngừng chờ kết quả").to_string(), false));
+    }
     let editor_h = (ui.available_height() * 0.38).max(120.0);
     x.complete.keys(ctx, te_id, sql);
     // Painted under the text once its layout is known: the current statement's bar, the error line.
@@ -2505,7 +2854,25 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     }
     if x.plan_req.is_some() {
         ui.add_space(6.0);
-        kit::loading(ui, p, &crate::i18n::t("Đang lấy kế hoạch thực thi…"));
+        if wait_ui(ui, p, crate::i18n::t("Đang lấy kế hoạch thực thi…"), Some(crate::i18n::t("Ngừng chờ kế hoạch thực thi"))) {
+            x.plan_req = None;
+        }
+        return;
+    }
+    // A single statement running: the loading card (old results would look current).
+    if req.is_some() && x.batch.is_none() {
+        ui.add_space(6.0);
+        let secs = x.started.map_or(0.0, |s| ui.input(|i| i.time) - s);
+        let text = crate::i18n::tf(format!("Đang chạy truy vấn… {secs:.1} s"));
+        let tip = (!running_write).then_some(crate::i18n::t("Ngừng chờ kết quả; server có thể vẫn chạy xong câu lệnh"));
+        if wait_ui(ui, p, &text, tip) {
+            *req = None;
+            x.started = None;
+            t.note = Some((crate::i18n::t("Đã ngừng chờ kết quả").to_string(), false));
+        }
+        if running_write {
+            ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::t("Lệnh ghi đã gửi: chờ server trả lời, không huỷ giữa chừng được.")).size(12.0).color(p.fg3)));
+        }
         return;
     }
     if let Some(plan) = &x.plan {
@@ -2558,20 +2925,28 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             ui.label(RichText::new(m).color(p.fg2));
         }
         if let Some(a) = set["affected"].as_u64() {
-            ui.label(RichText::new(plural(a, "row affected", "rows affected")).color(p.fg2));
+            ui.label(RichText::new(crate::i18n::tf(format!("{a} dòng bị ảnh hưởng"))).color(p.fg2));
         }
         if !cols.is_empty() {
-            let n = if shown_n == total { plural(total as u64, "row", "rows") } else { format!("{shown_n} of {total} rows") };
+            let n = if shown_n == total { crate::i18n::tf(format!("{total} dòng")) } else { crate::i18n::tf(format!("{shown_n} / {total} dòng")) };
             ui.label(RichText::new(n).color(p.fg2));
         }
         ui.label(RichText::new(format!("{} ms", res["elapsed_ms"])).color(p.fg3));
         if set["truncated"].as_bool().unwrap_or(false) {
-            ui.label(RichText::new("Showing the first 5000 rows.").size(12.0).color(p.fg3));
+            ui.label(RichText::new(crate::i18n::t("Chỉ hiện 5000 dòng đầu.")).size(12.0).color(p.fg3));
         }
         if !cols.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut x.find).hint_text("Filter rows…").desired_width(200.0).min_size(egui::vec2(0.0, 26.0)));
-                if !x.sort.is_empty() && kit::flat_btn(ui, p, "x", "Clear sort").clicked() {
+                let find_id = egui::Id::NULL.with(("db-find", gid.as_str()));
+                // Ctrl+F: to the filter box; Esc in it clears it.
+                if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
+                    ui.ctx().memory_mut(|m| m.request_focus(find_id));
+                }
+                let r = ui.add(egui::TextEdit::singleline(&mut x.find).id(find_id).hint_text(crate::i18n::t("Lọc dòng… (Ctrl+F)")).desired_width(200.0).min_size(egui::vec2(0.0, 30.0)));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    x.find.clear();
+                }
+                if !x.sort.is_empty() && kit::flat_btn(ui, p, "x", crate::i18n::t("Bỏ sắp xếp")).clicked() {
                     x.sort.clear();
                 }
             });
@@ -2670,11 +3045,6 @@ fn sort_click(sort: &mut Vec<(String, bool)>, c: String, desc: bool, add: bool) 
     }
 }
 
-/// "1 row", "3 rows".
-fn plural(n: u64, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
 /// Selection, keyboard focus and value viewer of a result grid, kept in egui memory.
 #[derive(Clone, Default)]
 struct GridSel {
@@ -2754,6 +3124,18 @@ fn shown_value(rows: &[Value], e: Option<&Edit>, i: usize, ci: usize) -> Value {
     }
 }
 
+/// What a copy key asks for: Ctrl+C (egui's Copy event) is `Some(false)`, plain TSV; Ctrl+Shift+C
+/// (no Copy event, a C key with Ctrl and Shift) is `Some(true)`, TSV with the column names.
+fn copy_kind(copy_event: bool, cmd: bool, shift: bool, c_key: bool) -> Option<bool> {
+    if cmd && shift && (c_key || copy_event) {
+        Some(true)
+    } else if copy_event {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// A cell can be typed in: an editable grid, a new row or a keyed table, not a deleted row.
 fn editable(edit: &Option<(&mut Edit, bool)>, loaded: usize, r: usize) -> bool {
     edit.as_ref().is_some_and(|(e, keyed)| (r >= loaded || *keyed) && !e.deletes.contains(&r))
@@ -2779,9 +3161,10 @@ pub(crate) fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &st
 
 /// Result grid: column headers (click to sort when `sort` applies), NULL shown dimmed. Cells are
 /// selected by click, Shift+click, the row number or the keyboard (arrows, Tab, Home / End, Page
-/// keys, Ctrl+A), copied with Ctrl+C or as CSV / JSON / INSERT / Markdown, and shown in a viewer
-/// (long text, JSON) with Shift+Enter or a double-click. With `edit`, cells are edited by
-/// double-click, Enter or F2 and rows can be added and deleted (`keyed`: the table has a primary
+/// keys, Ctrl+A; Esc drops it), copied with Ctrl+C (TSV), Ctrl+Shift+C (TSV with the column names)
+/// or as CSV / JSON / INSERT / Markdown, and shown in a viewer (long text, JSON) with Shift+Enter
+/// or a double-click. With `edit`, cells are edited by double-click, Enter or F2 (Esc cancels the
+/// edit) and rows can be added and deleted (`keyed`: the table has a primary
 /// key, so existing rows can change). `copy`: (table, engine) for copied INSERTs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: &[(String, bool)], out: &mut GridOut, mut edit: Option<(&mut Edit, bool)>, copy: (&str, &str)) {
@@ -2828,7 +3211,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             let (r0, r1, _, _) = s.bounds();
             del_rows = Some((r0, r1));
         }
-        let (mv, extend, copy_key, edit_key, view_key, all) = ui.input(|i| {
+        let (mv, extend, copy_key, edit_key, view_key, all, esc) = ui.input(|i| {
             use egui::Key;
             let (sh, cmd) = (i.modifiers.shift, i.modifiers.command);
             let k = |key: Key| i.key_pressed(key);
@@ -2852,19 +3235,25 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             } else {
                 None
             };
-            (mv, sh && !tab, i.events.iter().any(|e| matches!(e, egui::Event::Copy)), k(Key::F2) || k(Key::Enter) && !sh, k(Key::Enter) && sh, cmd && k(Key::A))
+            let copy = copy_kind(i.events.iter().any(|e| matches!(e, egui::Event::Copy)), cmd, sh, k(Key::C));
+            (mv, sh && !tab, copy, k(Key::F2) || k(Key::Enter) && !sh, k(Key::Enter) && sh, cmd && k(Key::A), k(Key::Escape))
         });
         if let Some(to) = mv {
             s.set(to, extend);
             s.reveal = true;
+        }
+        // Esc: drop the selection.
+        if esc {
+            s.on = false;
         }
         if all {
             s.anchor = (0, 0);
             s.cur = last;
             s.on = true;
         }
-        if copy_key {
-            copy_req = Some(None);
+        // Ctrl+C: TSV (one cell as it is); Ctrl+Shift+C: TSV with the column names.
+        if let Some(header) = copy_key {
+            copy_req = Some(header.then_some(crate::dbx::CopyAs::Tsv));
         }
         if edit_key && s.on {
             if editable(&edit, rows.len(), s.cur.0) {
@@ -2919,20 +3308,20 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             col_sel = Some((ci, false));
                             ui.close();
                         }
-                        if ui.button("Sort ascending").clicked() {
+                        if ui.button(crate::i18n::t("Sắp xếp tăng dần")).clicked() {
                             out.sort = Some((c.clone(), false, false));
                             ui.close();
                         }
-                        if ui.button("Sort descending").clicked() {
+                        if ui.button(crate::i18n::t("Sắp xếp giảm dần")).clicked() {
                             out.sort = Some((c.clone(), true, false));
                             ui.close();
                         }
                         ui.separator();
-                        if filterable && ui.button("Filter on this column…").clicked() {
+                        if filterable && ui.button(crate::i18n::t("Lọc theo cột này…")).clicked() {
                             out.filter = Some(Cond { on: true, col: c.clone(), op: 0, ..Default::default() });
                             ui.close();
                         }
-                        if ui.button("Copy name").clicked() {
+                        if ui.button(crate::i18n::t("Chép tên cột")).clicked() {
                             ui.ctx().copy_text(c.clone());
                             ui.close();
                         }
@@ -3021,7 +3410,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             }
                         }
                         let (text, dim) = match (&v, default) {
-                            (_, true) => ("(default)".to_string(), true),
+                            (_, true) => (crate::i18n::t("(mặc định)").to_string(), true),
                             (Value::Null, _) => ("NULL".to_string(), true),
                             (Value::String(s), _) => (s.replace('\n', " ⏎ "), false),
                             (other, _) => (other.to_string(), false),
@@ -3059,19 +3448,19 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         resp.context_menu(|ui| {
                             if let Some((e, keyed)) = edit.as_mut() {
                                 if can_edit {
-                                    if ui.button("Edit").clicked() {
+                                    if ui.add(egui::Button::new(crate::i18n::t("Sửa")).shortcut_text("F2")).clicked() {
                                         e.editing = Some((i, ci, cell_text(&v), false));
                                         ui.close();
                                     }
-                                    if ui.add(egui::Button::new("Edit in viewer…").shortcut_text("Shift+Enter")).clicked() {
+                                    if ui.add(egui::Button::new(crate::i18n::t("Sửa trong trình xem…")).shortcut_text("Shift+Enter")).clicked() {
                                         view_req = Some((i, ci));
                                         ui.close();
                                     }
-                                    if ui.button("Set NULL").clicked() {
+                                    if ui.button(crate::i18n::t("Đặt NULL")).clicked() {
                                         commit = Some((i, ci, Value::Null));
                                         ui.close();
                                     }
-                                    if changed && ui.button("Revert cell").clicked() {
+                                    if changed && ui.button(crate::i18n::t("Hoàn lại ô")).clicked() {
                                         match ins {
                                             Some(k) => e.inserts[k][ci] = None,
                                             None => {
@@ -3083,14 +3472,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 }
                                 match ins {
                                     Some(k) => {
-                                        if ui.button("Remove new row").clicked() {
+                                        if ui.button(crate::i18n::t("Bỏ dòng mới")).clicked() {
                                             e.inserts.remove(k);
                                             e.editing = None;
                                             ui.close();
                                         }
                                     }
                                     None => {
-                                        if ui.button("Duplicate as new row").clicked() {
+                                        if ui.button(crate::i18n::t("Nhân bản thành dòng mới")).clicked() {
                                             let mut r: Vec<Option<Value>> = rows[i].as_array().cloned().unwrap_or_default().into_iter().map(Some).collect();
                                             r.resize(cols.len(), None);
                                             for (c, v) in e.cells.iter().filter(|(k, _)| k.0 == i) {
@@ -3107,11 +3496,11 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                                     ui.close();
                                                 }
                                             } else if deleted {
-                                                if ui.add(egui::Button::new("Undo delete").shortcut_text("Del")).clicked() {
+                                                if ui.add(egui::Button::new(crate::i18n::t("Bỏ xoá")).shortcut_text("Del")).clicked() {
                                                     e.deletes.remove(&i);
                                                     ui.close();
                                                 }
-                                            } else if ui.add(egui::Button::new("Delete row").shortcut_text("Del")).clicked() {
+                                            } else if ui.add(egui::Button::new(crate::i18n::t("Xoá dòng")).shortcut_text("Del")).clicked() {
                                                 e.deletes.insert(i);
                                                 ui.close();
                                             }
@@ -3120,44 +3509,48 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 }
                                 ui.separator();
                             }
-                            if ui.add(egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+                            if ui.add(egui::Button::new(crate::i18n::t("Chép")).shortcut_text("Ctrl+C")).clicked() {
                                 copy_req = Some(None);
                                 ui.close();
                             }
-                            ui.menu_button("Copy as", |ui| {
+                            if ui.add(egui::Button::new(crate::i18n::t("Chép kèm tiêu đề")).shortcut_text("Ctrl+Shift+C")).clicked() {
+                                copy_req = Some(Some(crate::dbx::CopyAs::Tsv));
+                                ui.close();
+                            }
+                            ui.menu_button(crate::i18n::t("Chép dạng"), |ui| {
                                 for (f, label) in crate::dbx::COPY_AS {
-                                    if ui.button(label).clicked() {
+                                    if ui.button(crate::i18n::t(label)).clicked() {
                                         copy_req = Some(Some(f));
                                         ui.close();
                                     }
                                 }
                             });
-                            if ui.button("Copy value").clicked() {
+                            if ui.button(crate::i18n::t("Chép giá trị")).clicked() {
                                 ui.ctx().copy_text(cell_text(&v));
                                 ui.close();
                             }
-                            if !can_edit && ui.add(egui::Button::new("View value…").shortcut_text("Shift+Enter")).clicked() {
+                            if !can_edit && ui.add(egui::Button::new(crate::i18n::t("Xem giá trị…")).shortcut_text("Shift+Enter")).clicked() {
                                 view_req = Some((i, ci));
                                 ui.close();
                             }
                             if ins.is_none() && filterable {
                                 let col = cols[ci].clone();
                                 let quick = |op: usize, a: String| Cond { on: true, col: col.clone(), op, a, ..Default::default() };
-                                ui.menu_button("Filter", |ui| {
+                                ui.menu_button(crate::i18n::t("Lọc"), |ui| {
                                     if v.is_null() {
-                                        if ui.button(format!("{} is null", cols[ci])).clicked() {
+                                        if ui.button(crate::i18n::tf(format!("{} là null", cols[ci]))).clicked() {
                                             out.filter = Some(quick(10, String::new()));
                                             ui.close();
                                         }
-                                        if ui.button(format!("{} is not null", cols[ci])).clicked() {
+                                        if ui.button(crate::i18n::tf(format!("{} không null", cols[ci]))).clicked() {
                                             out.filter = Some(quick(11, String::new()));
                                             ui.close();
                                         }
                                     } else {
                                         let t = cell_text(&v);
                                         let short: String = if t.chars().count() > 30 { t.chars().take(29).chain(['…']).collect() } else { t.clone() };
-                                        for (op, label) in [(0usize, "="), (1, "<>"), (4, ">"), (2, "<"), (6, "contains")] {
-                                            if ui.button(format!("{} {label} {short}", cols[ci])).clicked() {
+                                        for (op, label) in [(0usize, "="), (1, "<>"), (4, ">"), (2, "<"), (6, "chứa")] {
+                                            if ui.button(format!("{} {} {short}", cols[ci], crate::i18n::t(label))).clicked() {
                                                 out.filter = Some(quick(op, t.clone()));
                                                 ui.close();
                                             }
@@ -3165,7 +3558,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                     }
                                 });
                             }
-                            if ins.is_none() && ui.button("Copy row as JSON").clicked() {
+                            if ins.is_none() && ui.button(crate::i18n::t("Chép dòng dạng JSON")).clicked() {
                                 ui.ctx().copy_text(rows[i].to_string());
                                 ui.close();
                             }
@@ -3212,7 +3605,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             ui.set_width(720.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&cols[c]).family(crate::theme::semibold()).size(15.0));
-                let what = if ty.is_empty() { format!("row {}", r + 1) } else { format!("{ty} · row {}", r + 1) };
+                let what = if ty.is_empty() { crate::i18n::tf(format!("dòng {}", r + 1)) } else { format!("{ty} · {}", crate::i18n::tf(format!("dòng {}", r + 1))) };
                 ui.label(RichText::new(what).size(12.0).color(p.fg3));
                 if is_null {
                     ui.label(RichText::new("NULL").italics().color(p.fg3));
@@ -3231,36 +3624,36 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             ui.add_space(8.0);
             let count = {
                 let b = if can { &text } else { &shown };
-                format!("{} characters, {} lines", b.chars().count(), b.lines().count().max(1))
+                crate::i18n::tf(format!("{} ký tự, {} dòng", b.chars().count(), b.lines().count().max(1)))
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(count).size(11.5).color(p.fg3));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui.button(crate::i18n::t("Đóng")).clicked() {
                         keep = false;
                     }
                     if can {
-                        if ui.add(kit::primary("Apply", p)).on_hover_text("Puts the value in the cell; Save writes it to the table").clicked() {
+                        if ui.add(kit::primary(crate::i18n::t("Áp dụng"), p)).on_hover_text(crate::i18n::t("Đưa giá trị vào ô; Lưu mới ghi vào bảng")).clicked() {
                             commit = Some((r, c, parse_val(&text, &ty, Some(&loaded))));
                             keep = false;
                         }
-                        if ui.button("Set NULL").clicked() {
+                        if ui.button(crate::i18n::t("Đặt NULL")).clicked() {
                             commit = Some((r, c, Value::Null));
                             keep = false;
                         }
                     }
-                    if ui.button("Copy").clicked() {
+                    if ui.button(crate::i18n::t("Chép")).clicked() {
                         ui.ctx().copy_text(if can { text.clone() } else { shown.clone() });
                     }
                     if let Some(j) = &json {
                         if can {
-                            if ui.button("Format JSON").clicked() {
+                            if ui.button(crate::i18n::t("Định dạng JSON")).clicked() {
                                 if let Ok(t) = serde_json::to_string_pretty(j) {
                                     text = t;
                                 }
                             }
                         } else {
-                            ui.checkbox(&mut s.raw, "Raw");
+                            ui.checkbox(&mut s.raw, crate::i18n::t("Thô"));
                         }
                     }
                 });
@@ -3299,7 +3692,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
 }
 
 /// "[My] Name": the engine badge in its colour, like Strata's tree.
-fn conn_title(kind: &str, name: &str, p: &Palette) -> egui::text::LayoutJob {
+fn conn_title(kind: &str, name: &str, p: &Palette, q: &str) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     // Monospace and padded to 4 letters, so every badge has the same width and the names line up.
@@ -3307,7 +3700,8 @@ fn conn_title(kind: &str, name: &str, p: &Palette) -> egui::text::LayoutJob {
     let abbr = kind_abbr(kind);
     let pad = 4usize.saturating_sub(abbr.chars().count());
     job.append(&format!(" {}{abbr}{} ", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)), 0.0, badge);
-    job.append(name, 7.0, TextFormat { font_id: egui::FontId::new(13.0, crate::theme::semibold()), color: p.fg, ..Default::default() });
+    job.append(" ", 3.0, TextFormat { font_id: egui::FontId::new(13.0, crate::theme::semibold()), color: p.fg, ..Default::default() });
+    hl_append(&mut job, name, q, TextFormat { font_id: egui::FontId::new(13.0, crate::theme::semibold()), color: p.fg, ..Default::default() }, p);
     job
 }
 
@@ -3368,7 +3762,7 @@ fn welcome_title(p: &Palette) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     let font = egui::FontId::new(30.0, crate::theme::bold());
-    job.append("Welcome to ", 0.0, TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
+    job.append(crate::i18n::t("Chào mừng đến với "), 0.0, TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
     job.append("Strata ", 0.0, TextFormat { font_id: font.clone(), color: Color32::from_rgb(0x8b, 0x5c, 0xf6), ..Default::default() });
     job.append("DB Studio", 0.0, TextFormat { font_id: font, color: Color32::from_rgb(0x4f, 0xa8, 0xff), ..Default::default() });
     job
@@ -3437,11 +3831,11 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
         if v.shown < v.tables {
             ui.label(RichText::new(format!("{} {}/{}", crate::i18n::t("đang vẽ"), v.shown, v.tables)).size(12.0).color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(crate::i18n::t("Sơ đồ chỉ vẽ tối đa 40 bảng: gõ tên để chọn bảng (kèm các bảng nối khoá ngoại)"));
         }
-        if kit::icon_btn(ui, p, "minus", "Zoom −").clicked() {
+        if kit::icon_btn(ui, p, "minus", crate::i18n::t("Thu nhỏ")).clicked() {
             v.zoom = (v.zoom / 1.25).max(0.2);
         }
         ui.label(RichText::new(format!("{:.0}%", v.zoom * 100.0)).color(p.fg2));
-        if kit::icon_btn(ui, p, "plus", "Zoom +").clicked() {
+        if kit::icon_btn(ui, p, "plus", crate::i18n::t("Phóng to")).clicked() {
             v.zoom = (v.zoom * 1.25).min(4.0);
         }
         if ui.button("100%").clicked() {
@@ -3462,12 +3856,19 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
         }
     });
     ui.add_space(6.0);
-    if let Some(e) = &v.error {
+    if let Some(e) = v.error.clone() {
         ui.label(RichText::new(e).color(err_col(p)));
+        if !v.conn.is_empty() && kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked() {
+            v.error = None;
+            v.req = Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&v.conn), enc(&v.db))));
+        }
         return;
     }
     if v.req.is_some() {
-        kit::loading(ui, p, &crate::i18n::t("Đang đọc cấu trúc database…"));
+        if wait_ui(ui, p, crate::i18n::t("Đang đọc cấu trúc database…"), Some(crate::i18n::t("Ngừng chờ"))) {
+            v.req = None;
+            v.error = Some(crate::i18n::t("Đã huỷ").to_string());
+        }
         return;
     }
     if v.tables == 0 {
@@ -3584,10 +3985,15 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
         if ui.button("⇅").on_hover_text(crate::i18n::t("Đổi nguồn và đích")).clicked() {
             std::mem::swap(&mut v.src, &mut v.dst);
         }
-        if v.src_req.is_some() || v.dst_req.is_some() {
-            ui.spinner();
-        }
     });
+    if v.src_req.is_some() || v.dst_req.is_some() {
+        if wait_ui(ui, p, crate::i18n::t("Đang đọc hai schema…"), Some(crate::i18n::t("Ngừng chờ"))) {
+            v.src_req = None;
+            v.dst_req = None;
+            v.error = Some(crate::i18n::t("Đã huỷ").to_string());
+        }
+        return None;
+    }
     if let Some(e) = &v.error {
         ui.label(RichText::new(e).color(err_col(p)));
     }
@@ -3674,6 +4080,37 @@ mod tests {
         assert_eq!(apply_delete(&mut n, 0, 3, 2, false), 2);
         assert!(n.deletes.is_empty());
         assert_eq!(n.inserts, vec![vec![Some(json!("c"))]]);
+    }
+
+    #[test]
+    fn copy_keys() {
+        // Ctrl+C arrives as egui's Copy event: plain TSV.
+        assert_eq!(copy_kind(true, true, false, false), Some(false));
+        // Ctrl+Shift+C is no Copy event, only the C key: TSV with the header.
+        assert_eq!(copy_kind(false, true, true, true), Some(true));
+        assert_eq!(copy_kind(true, true, true, false), Some(true));
+        // C alone, Shift+C, or nothing: no copy.
+        assert_eq!(copy_kind(false, false, false, true), None);
+        assert_eq!(copy_kind(false, false, true, true), None);
+        assert_eq!(copy_kind(false, true, false, false), None);
+        // What each copies: one cell as it is, or with its column name.
+        let mut s = GridSel::default();
+        s.set((0, 1), false);
+        let rows = vec![json!([1, "Hà Nội"])];
+        let cols = vec!["id".to_string(), "city".to_string()];
+        assert_eq!(sel_text(&s, &rows, None, &cols, 1, None, "t", ""), "Hà Nội");
+        assert_eq!(sel_text(&s, &rows, None, &cols, 1, Some(crate::dbx::CopyAs::Tsv), "t", ""), "city\nHà Nội");
+    }
+
+    #[test]
+    fn scripts_from_answers() {
+        let desc = json!({ "columns": [{ "name": "id", "data_type": "int" }, { "name": "", "data_type": "x" }, { "name": "ten", "data_type": "text" }] });
+        assert_eq!(script_text(Script::Select, "mysql", None, "kh", &desc), "SELECT\n  `id`,\n  `ten`\nFROM `kh`\nLIMIT 100;\n");
+        assert!(script_text(Script::Insert, "postgres", Some("app"), "kh", &desc).starts_with("INSERT INTO \"app\".\"kh\" (\n  \"id\",\n  \"ten\"\n)"));
+        assert_eq!(script_text(Script::Create, "sqlite", None, "kh", &json!({ "ddl": "CREATE TABLE kh (id int)" })), "CREATE TABLE kh (id int);\n");
+        assert_eq!(script_text(Script::Create, "sqlite", None, "kh", &json!({})), "");
+        // Columns unknown: SELECT *.
+        assert!(script_text(Script::Select, "sqlite", None, "kh", &json!({})).contains("  *\n"));
     }
 
     #[test]
