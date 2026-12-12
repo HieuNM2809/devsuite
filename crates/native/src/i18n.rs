@@ -29,6 +29,11 @@ pub fn tf(s: String) -> String {
     if !english() {
         return s;
     }
+    english_of(s)
+}
+
+/// The English of a text built at run time: its own entry, else the first template that matches.
+fn english_of(s: String) -> String {
     if let Some(e) = dict().get(s.as_str()) {
         return e.to_string();
     }
@@ -85,22 +90,31 @@ fn templates() -> &'static Vec<(regex::Regex, Vec<String>, &'static str)> {
             let mut pat = String::from("^");
             let mut names = Vec::new();
             let mut last = 0;
+            let mut fixed = 0;
             for m in ph.captures_iter(vi) {
                 let all = m.get(0).unwrap();
                 pat.push_str(&regex::escape(&vi[last..all.start()]));
                 pat.push_str("(.*?)");
                 names.push(m.get(1).map_or("", |x| x.as_str()).to_string());
+                fixed += all.start() - last;
                 last = all.end();
+            }
+            // A key whose braces are not placeholders only matches itself, and `tf` looks that up first.
+            if names.is_empty() {
+                continue;
             }
             pat.push_str(&regex::escape(&vi[last..]));
             pat.push('$');
+            fixed += vi.len() - last;
             if let Ok(re) = regex::RegexBuilder::new(&pat).dot_matches_new_line(true).build() {
-                v.push((re, names, *en));
+                v.push((fixed, *vi, (re, names, *en)));
             }
         }
-        // Longer templates first, so a specific one wins over a short generic one.
-        v.sort_by_key(|x| std::cmp::Reverse(x.0.as_str().len()));
-        v
+        // Most fixed text first, so a specific template wins over a generic one ("Lưu lỗi: {e}" over
+        // "{label} lỗi: {text}"); the pattern's length would favour the one with more placeholders.
+        // The key settles ties: the map has no order of its own.
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        v.into_iter().map(|x| x.2).collect()
     })
 }
 
@@ -128,6 +142,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Giao diện: {}", "Theme: {}"),
             ("{label} lỗi: {text}", "{label} failed: {text}"),
             ("{label} lỗi: {e}", "{label} failed: {e}"),
+            ("{label}: xong", "{label}: done"),
             ("Không phải git repository: {}", "Not a git repository: {}"),
             ("Clone thất bại: {e}", "Clone failed: {e}"),
             ("Đóng", "Close"),
@@ -195,6 +210,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Reset branch hiện tại về đây…", "Reset current branch to here…"),
             ("Rebase branch hiện tại lên đây…", "Rebase current onto here…"),
             ("Rebase branch hiện tại lên {}?", "Rebase the current branch onto {}?"),
+            ("Thả lên một commit khác để cherry-pick, rebase hoặc merge", "Drop on another commit to cherry-pick, rebase or merge"),
+            ("Cherry-pick {} vào {head}", "Cherry-pick {} onto {head}"),
+            ("Cherry-pick {} \"{}\" vào {head}?", "Cherry-pick {} \"{}\" onto {head}?"),
+            ("Rebase {head} lên {dst_label}", "Rebase {head} onto {dst_label}"),
+            ("Rebase {head} lên {dst_label}? Các commit của {head} sẽ được viết lại.", "Rebase {head} onto {dst_label}? The commits of {head} will be rewritten."),
+            ("Rebase {b} lên {dst_label}", "Rebase {b} onto {dst_label}"),
+            ("Rebase {b} lên {dst_label}? Git sẽ checkout {b} trước.", "Rebase {b} onto {dst_label}? Git checks out {b} first."),
+            ("Merge {b} vào {head}", "Merge {b} into {head}"),
+            ("Merge {b} vào {head}?", "Merge {b} into {head}?"),
+            ("Merge {} vào {head}", "Merge {} into {head}"),
+            ("Merge {} vào {head}?", "Merge {} into {head}?"),
             ("Lịch sử file", "File history"),
             ("Copy đường dẫn", "Copy path"),
             ("Bỏ stage tất cả", "Unstage all"),
@@ -206,6 +232,25 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dùng theirs", "Use theirs"),
             ("Đánh dấu đã giải quyết", "Mark resolved"),
             ("Đã giải quyết", "Resolved"),
+            ("Gộp…", "Merge…"),
+            ("Mở trình gộp 3 bên", "Open the 3-way merge tool"),
+            ("Gộp 3 bên", "3-way merge"),
+            ("{done}/{total} xung đột đã chọn", "{done}/{total} conflicts picked"),
+            ("Lưu & đánh dấu đã giải quyết", "Save & mark resolved"),
+            ("Kết quả vẫn còn dấu xung đột <<<<<<< / >>>>>>>", "The result still has conflict markers <<<<<<< / >>>>>>>"),
+            ("Lấy hết của họ", "Take all theirs"),
+            ("Lấy hết của mình", "Take all ours"),
+            ("Xung đột", "Conflicts"),
+            ("Kết quả", "Result"),
+            ("Đã sửa tay — chọn lại ở tab Xung đột sẽ ghi đè", "Edited by hand — picking again in the Conflicts tab overwrites it"),
+            ("⋯ {} dòng giống nhau", "⋯ {} unchanged lines"),
+            ("Xung đột {n}", "Conflict {n}"),
+            ("Của mình", "Ours"),
+            ("Của họ", "Theirs"),
+            ("Cả hai", "Both"),
+            ("Cả hai (họ trước)", "Both (theirs first)"),
+            ("Bản gốc (base)", "Original (base)"),
+            ("(trống)", "(empty)"),
             ("Huỷ thay đổi…", "Discard changes…"),
             ("Huỷ thay đổi trong {path}? Không thể hoàn tác.", "Discard your changes to {path}? This cannot be undone."),
             ("Huỷ thay đổi", "Discard"),
@@ -256,6 +301,20 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xoá màn hình và lịch sử cuộn", "Clear the screen and scrollback"),
             ("Tìm trong output (Ctrl+Shift+F)", "Find in output (Ctrl+Shift+F)"),
             ("Không có terminal nào đang mở. Bấm + để mở.", "All terminals are closed. Press + to open one."),
+            ("Chia màn hình (Alt+Shift+D)", "Split pane (Alt+Shift+D)"),
+            ("Chia dọc — cạnh nhau", "Split vertically — side by side"),
+            ("Chia ngang — trên dưới", "Split horizontally — top and bottom"),
+            ("Bỏ chia", "Remove split"),
+            ("Sửa…", "Edit…"),
+            ("Thêm kết nối SSH…", "Add SSH connection…"),
+            ("Sửa kết nối SSH", "Edit SSH connection"),
+            ("Kết nối SSH mới", "New SSH connection"),
+            ("Máy", "Host"),
+            ("File khoá", "Key file"),
+            ("tuỳ chọn, vd. ~/.ssh/id_ed25519", "optional, e.g. ~/.ssh/id_ed25519"),
+            ("Chọn…", "Browse…"),
+            ("Mật khẩu (nếu có) bạn gõ trong terminal khi ssh hỏi — DevSuite không lưu mật khẩu.", "Type the password (if any) in the terminal when ssh asks — DevSuite does not store it."),
+            ("Lưu & kết nối", "Save & connect"),
             ("Thêm server", "Add a server"),
             ("Chưa có server nào. Bấm + để thêm server SSH.", "No servers yet. Add one to see its CPU, memory, disks and services."),
             ("Chọn hoặc thêm một server.", "Pick or add a server."),
@@ -378,6 +437,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("View: Bật/tắt Sidebar", "View: Toggle Sidebar"),
             ("View: Tìm trong thư mục", "View: Search in Folder"),
             ("View: Bật/tắt Word Wrap", "View: Toggle Word Wrap"),
+            ("View: Bật/tắt Minimap", "View: Toggle Minimap"),
             ("View: Tăng cỡ chữ", "View: Bigger Editor Font"),
             ("View: Giảm cỡ chữ", "View: Smaller Editor Font"),
             ("Editor: Đi tới dòng…", "Editor: Go to Line…"),
@@ -398,6 +458,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lưu lỗi: {e}", "Save failed: {e}"),
             ("{total} kết quả trong {} file{}", "{total} results in {} files{}"),
             (" (đã giới hạn)", " (limit reached)"),
+            // code.rs fills the last {} with " (đã giới hạn)" as it is: this longer template takes the whole text.
+            ("{total} kết quả trong {} file (đã giới hạn)", "{total} results in {} files (limit reached)"),
             ("Không có thay đổi.", "No changes."),
             ("Không có khác biệt.", "No differences."),
             ("Đã commit", "Committed"),
@@ -459,6 +521,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tên (có thể gồm thư mục con, vd: src/app.js)", "name, or path/with/folders"),
             ("Xoá vĩnh viễn \"{}\"{}?", "Permanently delete \"{}\"{}?"),
             (" và toàn bộ nội dung", " and everything in it"),
+            // The same for " và toàn bộ nội dung" in the delete question.
+            ("Xoá vĩnh viễn \"{}\" và toàn bộ nội dung?", "Permanently delete \"{}\" and everything in it?"),
             ("Không thể hoàn tác.", "This cannot be undone."),
             ("Lưu thay đổi của \"{name}\"?", "Save the changes to \"{name}\"?"),
             ("Thay đổi sẽ mất nếu không lưu.", "Your changes are lost if you don't save them."),
@@ -470,6 +534,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã có file hoặc thư mục trùng tên", "A file or folder with that name already exists"),
             ("Chọn một commit để xem thay đổi", "Select a commit to see its changes"),
             ("Thay đổi chưa commit", "Uncommitted changes"),
+            // The backend names the first row of the commit graph.
+            ("Thay đổi chưa commit ({n})", "Uncommitted changes ({n})"),
             ("Tất cả commit", "All commits"),
             ("Review thay đổi (working tree hoặc branch) trước khi merge vào branch đích: file, vấn đề tự phát hiện, commit", "Review changes (working tree or a branch) before merging into the target branch: files, detected issues, commits"),
             ("So sánh branch", "Compare branches"),
@@ -494,13 +560,38 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đang phân tích thay đổi…", "Analysing changes…"),
             ("Vấn đề ({})", "Issues ({})"),
             ("Không có khác biệt giữa {} và {}.", "No differences between {} and {}."),
+            // A review error written by the backend.
+            ("Không tìm được điểm chung giữa {base} và {tip}: {err}", "No common ancestor of {base} and {tip}: {err}"),
             ("Đã xem", "Viewed"),
             ("Không phát hiện vấn đề nào trong các dòng được thêm.", "No issues found in the added lines."),
             ("Chưa có commit nào (chỉ có thay đổi chưa commit).", "No commits yet (only uncommitted changes)."),
             ("Xem commit trong đồ thị", "Show the commit in the graph"),
             ("File trước", "Previous file"),
+            ("File sau", "Next file"),
             ("Không có gì để review.", "Nothing to review."),
             ("\nVấn đề:\n", "\nIssues:\n"),
+            // Review findings written by the backend (crates/suite, gitx.rs); the Git tab shows them through tf.
+            ("Còn dấu xung đột merge", "Merge conflict marker left in"),
+            ("Khoá riêng tư (private key) trong mã nguồn", "Private key in the source"),
+            ("Có vẻ là AWS access key", "Looks like an AWS access key"),
+            ("Có vẻ là token/API key thật (GitHub, Slack, Google, Stripe…)", "Looks like a real token/API key (GitHub, Slack, Google, Stripe…)"),
+            ("Mật khẩu / secret viết cứng trong code", "Hard-coded password / secret"),
+            ("Câu lệnh debugger", "debugger statement"),
+            ("console.log còn sót", "Leftover console.log"),
+            ("Test bị focus (.only) — các test khác sẽ không chạy", "Focused test (.only) — the other tests will not run"),
+            ("dbg!() còn sót", "Leftover dbg!()"),
+            ("todo!() / unimplemented!() sẽ panic khi chạy", "todo!() / unimplemented!() panics at run time"),
+            ("unwrap()/expect() có thể panic — cân nhắc xử lý lỗi", "unwrap()/expect() can panic — consider handling the error"),
+            ("Hàm debug PHP còn sót", "Leftover PHP debug call"),
+            ("breakpoint()/pdb còn sót", "Leftover breakpoint()/pdb"),
+            ("System.out.println — nên dùng logger", "System.out.println — use a logger"),
+            ("fmt.Println — nên dùng logger", "fmt.Println — use a logger"),
+            ("SELECT * — nên liệt kê cột cụ thể", "SELECT * — list the columns you need"),
+            ("eval() nguy hiểm", "eval() is dangerous"),
+            ("TODO / FIXME mới thêm", "New TODO / FIXME"),
+            ("File bí mật (.env / khoá) không nên commit", "Secret file (.env / key): do not commit it"),
+            ("Dòng dài hơn 200 ký tự", "Line longer than 200 characters"),
+            ("Khoảng trắng thừa cuối dòng", "Trailing whitespace"),
             ("Gắn lại", "Re-dock"),
             ("Lịch", "Calendar"),
             ("Mở {label} ({cmd}) trong tab mới", "Open {label} ({cmd}) in a new tab"),
@@ -578,6 +669,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chữ", "Text"),
             ("Không kết nối được server", "Can't reach the server"),
             ("Kiểm tra địa chỉ, cổng và server SSH có đang chạy.", "Check the address, the port and that the SSH server is running."),
+            // Errors written by the backend's SSH code (crates/suite, linux.rs); the Linux tab shows them through tf.
+            ("Không kết nối được {target}: {err}", "Can't connect to {target}: {err}"),
+            ("Hết thời gian kết nối tới {target}", "Timed out connecting to {target}"),
+            ("Host key của {target} đã THAY ĐỔI (hiện tại {key}). Có thể bị tấn công MITM hoặc server được cài lại. Xoá dòng của host trong {file} nếu bạn chắc chắn.", "The host key of {target} has CHANGED (now {key}). This may be a man-in-the-middle attack, or the server was reinstalled. Remove the host's line from {file} if you are sure."),
+            ("Không tìm thấy private key", "No private key found"),
+            ("Không đọc được key {path}: {err}", "Can't read the key {path}: {err}"),
+            ("Chưa lưu mật khẩu cho host này", "No password saved for this host"),
+            ("Đăng nhập SSH thất bại cho {user}", "SSH sign-in failed for {user}"),
+            ("Không tìm thấy host", "Host not found"),
+            ("Lệnh chạy quá {} giây", "The command ran for more than {} seconds"),
             ("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy.", "{o} is running. Two input methods at once mark every word twice — quit {o} (right-click its tray icon → Exit) and this one starts by itself."),
             ("Gõ Việt cũng đang chạy: hãy dừng một trong hai.", "This one is running too: stop one of them."),
             ("Gỡ hook bàn phím và biểu tượng khay", "Removes the keyboard hook and the tray icon"),
@@ -733,6 +834,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thông báo", "Notifications"),
             ("Xoá hết", "Clear all"),
             ("Chưa có thông báo", "No notifications yet"),
+            ("Đã lưu request vào Relay", "Request saved to Relay"),
+            ("Không kết nối được tới localhost:9200", "Can't connect to localhost:9200"),
             ("Kết quả lưu, gửi, lỗi… của các công cụ sẽ nằm ở đây.", "Saves, sends, errors… from every tool show up here."),
             ("Đang đọc repository…", "Reading the repository…"),
             ("Gọn", "Compact"),
@@ -858,4 +961,248 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Sơ đồ chỉ vẽ tối đa 40 bảng: gõ tên để chọn bảng (kèm các bảng nối khoá ngoại)", "The diagram draws at most 40 tables: type names to pick tables (with the tables their foreign keys link)"),
         ])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Texts that read the same in both languages (product names): they need no entry.
+    const SAME: &[&str] = &["Mermaid: {n}"];
+
+    #[derive(PartialEq)]
+    enum Tok {
+        Id(String),
+        Str(String),
+        P(char),
+    }
+
+    /// A plain Rust lexer: identifiers, string literals (escapes resolved) and punctuation.
+    /// Comments, char literals and the quote of a lifetime are dropped.
+    fn lex(src: &str) -> Vec<Tok> {
+        let c: Vec<char> = src.chars().collect();
+        let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            let ch = c[i];
+            if ch == '/' && at(i + 1) == '/' {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            } else if ch == '/' && at(i + 1) == '*' {
+                // Block comments nest.
+                let mut depth = 0;
+                while i < c.len() {
+                    if c[i] == '/' && at(i + 1) == '*' {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && at(i + 1) == '/' {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if ch == '"' {
+                let mut s = String::new();
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                        match at(i) {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            '0' => s.push('\0'),
+                            'x' => {
+                                let hex: String = c[(i + 1).min(c.len())..(i + 3).min(c.len())].iter().collect();
+                                s.push(u8::from_str_radix(&hex, 16).map_or('?', char::from));
+                                i += 2;
+                            }
+                            'u' => {
+                                // \u{1F600}
+                                let end = (i..c.len()).find(|&j| c[j] == '}').unwrap_or(c.len());
+                                let hex: String = c[(i + 2).min(end)..end].iter().filter(|x| **x != '_').collect();
+                                s.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+                                i = end;
+                            }
+                            '\r' | '\n' => {
+                                // A backslash at the end of a line joins the next line, without its indent.
+                                while at(i + 1).is_whitespace() {
+                                    i += 1;
+                                }
+                            }
+                            other => s.push(other),
+                        }
+                    } else {
+                        s.push(c[i]);
+                    }
+                    i += 1;
+                }
+                i += 1;
+                out.push(Tok::Str(s));
+            } else if ch == '\'' {
+                if at(i + 1) == '\\' {
+                    // '\n', '\'', '\u{…}'
+                    i += 3;
+                    while i < c.len() && c[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else if at(i + 2) == '\'' {
+                    i += 3; // 'x': a quote inside must not open a string
+                } else {
+                    i += 1; // a lifetime
+                }
+            } else if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                let id: String = c[start..i].iter().collect();
+                let mut open = i;
+                while at(open) == '#' {
+                    open += 1;
+                }
+                if (id == "r" || id == "br") && at(open) == '"' {
+                    // Raw string: no escapes, ends at the quote followed by the same number of #.
+                    let hashes = open - i;
+                    let mut end = open + 1;
+                    while end < c.len() && !(c[end] == '"' && (1..=hashes).all(|h| at(end + h) == '#')) {
+                        end += 1;
+                    }
+                    out.push(Tok::Str(c[open + 1..end].iter().collect()));
+                    i = end + 1 + hashes;
+                } else {
+                    out.push(Tok::Id(id));
+                }
+            } else {
+                if !ch.is_whitespace() {
+                    out.push(Tok::P(ch));
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// (file, text) of every `t("…")` and of every `tf(format!("…"))` in src/*.rs; test code is left out.
+    fn ui_texts() -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let (mut ts, mut tfs) = (Vec::new(), Vec::new());
+        let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "rs")).collect();
+        files.sort();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let src = std::fs::read_to_string(&path).unwrap();
+            // A bare `t(` is this module's only where the file imports it: vnengine's tests have a `t` of their own.
+            let bare = ["use crate::i18n::t;", "use crate::i18n::{", "= crate::i18n::t;"].iter().any(|x| src.contains(x));
+            let toks = lex(&src);
+            let id = |i: usize, s: &str| matches!(toks.get(i), Some(Tok::Id(x)) if x == s);
+            let p = |i: usize, ch: char| toks.get(i) == Some(&Tok::P(ch));
+            let mut i = 0;
+            while i < toks.len() {
+                if p(i, '#') && p(i + 1, '[') && id(i + 2, "cfg") && p(i + 3, '(') && id(i + 4, "test") && p(i + 5, ')') && p(i + 6, ']') {
+                    // Skip the item under #[cfg(test)]: up to its `;`, or to the end of its `{ … }`.
+                    while i < toks.len() && !p(i, '{') && !p(i, ';') {
+                        i += 1;
+                    }
+                    let mut depth = 0;
+                    while i < toks.len() {
+                        depth += p(i, '{') as i32 - p(i, '}') as i32;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let qualified = i >= 3 && id(i - 3, "i18n") && p(i - 2, ':') && p(i - 1, ':');
+                let own = qualified || (bare && !(i >= 1 && (p(i - 1, '.') || p(i - 1, ':') || id(i - 1, "fn"))));
+                if own && p(i + 1, '(') {
+                    if let (true, Some(Tok::Str(s))) = (id(i, "t"), toks.get(i + 2)) {
+                        ts.push((name.clone(), s.clone()));
+                    }
+                    if let (true, Some(Tok::Str(s))) = (id(i, "tf") && id(i + 2, "format") && p(i + 3, '!') && p(i + 4, '('), toks.get(i + 5)) {
+                        tfs.push((name.clone(), s.clone()));
+                    }
+                }
+                i += 1;
+            }
+        }
+        (ts, tfs)
+    }
+
+    /// A `format!` literal as its text is at run time, with a mark where each value goes.
+    fn sample(fmt: &str) -> String {
+        let c: Vec<char> = fmt.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < c.len() {
+            if (c[i] == '{' || c[i] == '}') && c.get(i + 1) == Some(&c[i]) {
+                out.push(c[i]); // {{ and }} stand for one brace
+                i += 2;
+            } else if c[i] == '{' {
+                while i < c.len() && c[i] != '}' {
+                    i += 1;
+                }
+                out.push('\u{1}');
+                i += 1;
+            } else {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_t_literal_has_an_entry() {
+        let (ts, _) = ui_texts();
+        assert!(ts.len() > 300, "the scanner found only {} t(\"…\") calls", ts.len());
+        let missing: Vec<String> = ts.iter().filter(|(_, s)| !dict().contains_key(s.as_str()) && !SAME.contains(&s.as_str())).map(|(f, s)| format!("{f}: {s:?}")).collect();
+        assert!(missing.is_empty(), "t(\"…\") with no English in the i18n table:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn every_tf_format_has_an_entry_or_a_template() {
+        let (_, tfs) = ui_texts();
+        assert!(tfs.len() > 50, "the scanner found only {} tf(format!(\"…\")) calls", tfs.len());
+        let known = |s: &str| {
+            let text = sample(s);
+            SAME.contains(&s) || dict().contains_key(text.as_str()) || templates().iter().any(|(re, _, _)| re.is_match(&text))
+        };
+        let missing: Vec<String> = tfs.iter().filter(|(_, s)| !known(s)).map(|(f, s)| format!("{f}: {s:?}")).collect();
+        assert!(missing.is_empty(), "tf(format!(\"…\")) with no entry and no template in the i18n table:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn table_has_no_duplicate_keys() {
+        // HashMap::from keeps the last of two equal keys and says nothing, so the keys are read from the source.
+        let toks = lex(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/i18n.rs")).unwrap());
+        let mut i = toks.windows(3).position(|w| w[0] == Tok::Id("from".into()) && w[1] == Tok::P('(') && w[2] == Tok::P('[')).expect("the table") + 3;
+        let (mut seen, mut twice) = (std::collections::HashSet::new(), Vec::new());
+        while let (Some(Tok::P('(')), Some(Tok::Str(k)), Some(Tok::P(',')), Some(Tok::Str(_)), Some(Tok::P(')'))) = (toks.get(i), toks.get(i + 1), toks.get(i + 2), toks.get(i + 3), toks.get(i + 4)) {
+            if !seen.insert(k.as_str()) {
+                twice.push(k.as_str());
+            }
+            i += 6; // the pair and its comma
+        }
+        assert!(seen.len() == dict().len(), "read {} keys from the source, the table has {}", seen.len(), dict().len());
+        assert!(twice.is_empty(), "keys more than once in the i18n table:\n{}", twice.join("\n"));
+    }
+
+    #[test]
+    fn a_specific_template_wins_and_backend_texts_translate() {
+        assert_eq!(english_of("Lưu lỗi: disk full".into()), "Save failed: disk full");
+        assert_eq!(english_of("Commit lỗi: nothing to commit".into()), "Commit failed: nothing to commit");
+        assert_eq!(english_of("Không kết nối được 127.0.0.1:2222: refused (os error 10061)".into()), "Can't connect to 127.0.0.1:2222: refused (os error 10061)");
+        assert_eq!(english_of("Thay đổi chưa commit (15)".into()), "Uncommitted changes (15)");
+        assert_eq!(english_of("12 kết quả trong 3 file (đã giới hạn)".into()), "12 results in 3 files (limit reached)");
+        assert_eq!(english_of("Rebase main lên topic? Các commit của main sẽ được viết lại.".into()), "Rebase main onto topic? The commits of main will be rewritten.");
+        assert_eq!(english_of("SSH connection lost".into()), "SSH connection lost");
+    }
 }
