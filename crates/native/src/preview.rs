@@ -5,11 +5,15 @@
 use crate::syntax::{self, Lang};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use eframe::egui::text::{LayoutJob, TextFormat};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 type Decoded = Result<(egui::ColorImage, egui::Vec2), String>;
 
@@ -50,6 +54,14 @@ impl Images {
         None
     }
 
+    /// The natural size of a decoded image, without starting a decode.
+    fn peek(&self, key: u64) -> Option<egui::Vec2> {
+        match self.done.get(&key) {
+            Some(Ok((_, size))) => Some(*size),
+            _ => None,
+        }
+    }
+
     /// Drops cached textures (theme change, many files).
     pub fn trim(&mut self) {
         if self.done.len() > 64 {
@@ -80,209 +92,883 @@ pub fn load_image(path: &Path) -> Decoded {
 
 // ------------------------------------------------------------------ Markdown
 
-#[derive(Clone, Default)]
+/// Inline text in one style.
+#[derive(Clone, Default, Debug, PartialEq)]
 struct Run {
     text: String,
     strong: bool,
     italic: bool,
     strike: bool,
     code: bool,
+    /// Small raised text: footnote references, `<sup>` and `<sub>`.
+    sup: bool,
     link: Option<String>,
     image: Option<String>,
+    /// `<img width>`, in points.
+    width: Option<f32>,
 }
 
+impl Run {
+    /// True when text in `o`'s style can be appended to this run.
+    fn same_style(&self, o: &Run) -> bool {
+        self.image.is_none() && o.image.is_none() && (self.strong, self.italic, self.strike, self.code, self.sup) == (o.strong, o.italic, o.strike, o.code, o.sup) && self.link == o.link
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Item {
+    /// `Some(done)` in a task list.
+    task: Option<bool>,
+    blocks: Vec<Block>,
+}
+
+#[derive(Debug, PartialEq)]
 enum Block {
-    Heading(u8, Vec<Run>),
+    Heading { level: u8, runs: Vec<Run>, slug: String },
     Para(Vec<Run>),
-    Code(String, String),
-    Quote(Vec<Block>),
-    List(Option<u64>, Vec<(Option<bool>, Vec<Block>)>),
+    Code { lang: String, text: String },
+    /// `kind` is set for GitHub alerts (`> [!NOTE]` …).
+    Quote { kind: Option<BlockQuoteKind>, blocks: Vec<Block> },
+    /// `loose`: items were separated by blank lines, so they get paragraph spacing.
+    List { start: Option<u64>, loose: bool, items: Vec<Item> },
     Rule,
-    Table(Vec<Vec<Run>>, Vec<Vec<Vec<Run>>>),
+    Table { align: Vec<Alignment>, head: Vec<Vec<Run>>, rows: Vec<Vec<Vec<Run>>> },
+    /// HTML `align="center"` or `<center>`.
+    Center(Vec<Block>),
+    /// HTML `<details>` with its `<summary>`.
+    Details { summary: Vec<Run>, open: bool, blocks: Vec<Block> },
+    /// Footnote definitions by label, in the order they are first referenced (number = index + 1).
+    Footnotes(Vec<(String, Vec<Block>)>),
 }
 
 enum Frame {
     Root(Vec<Block>),
-    Quote(Vec<Block>),
-    List(Option<u64>, Vec<(Option<bool>, Vec<Block>)>),
+    Quote(Option<BlockQuoteKind>, Vec<Block>),
+    List(Option<u64>, bool, Vec<Item>),
     Item(Option<bool>, Vec<Block>),
+    Note(String, Vec<Block>),
+    Center(Vec<Block>),
+    Details(Vec<Run>, bool, Vec<Block>),
 }
 
 impl Frame {
     fn blocks(&mut self) -> Option<&mut Vec<Block>> {
         match self {
-            Frame::Root(b) | Frame::Quote(b) | Frame::Item(_, b) => Some(b),
+            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) => Some(b),
             Frame::List(..) => None,
         }
     }
-}
 
-fn push(stack: &mut [Frame], b: Block) {
-    if let Some(v) = stack.last_mut().and_then(Frame::blocks) {
-        v.push(b);
+    /// Frames opened by raw HTML rather than by Markdown.
+    fn is_html(&self) -> bool {
+        matches!(self, Frame::Center(_) | Frame::Details(..))
     }
 }
 
-fn flush(stack: &mut [Frame], runs: &mut Vec<Run>) {
-    if runs.iter().any(|r| !r.text.trim().is_empty() || r.image.is_some()) {
-        push(stack, Block::Para(std::mem::take(runs)));
-    }
-    runs.clear();
+#[derive(Default)]
+struct Table {
+    align: Vec<Alignment>,
+    head: Vec<Vec<Run>>,
+    rows: Vec<Vec<Vec<Run>>>,
+    row: Vec<Vec<Run>>,
 }
 
-fn parse(text: &str) -> Vec<Block> {
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut stack = vec![Frame::Root(vec![])];
-    let mut runs: Vec<Run> = vec![];
-    let mut style = Run::default();
-    let mut code: Option<(String, String)> = None;
-    let mut image: Option<(String, String)> = None;
-    // table: head, rows, current row, in head
-    let mut table: Option<(Vec<Vec<Run>>, Vec<Vec<Vec<Run>>>, Vec<Vec<Run>>)> = None;
-    for ev in Parser::new_ext(text, opts) {
+/// An open HTML element; it may span Markdown blocks (`<div align="center">` … `</div>`).
+struct Open {
+    name: String,
+    /// Stack length when it opened: the index of its frame, if it has one.
+    depth: usize,
+    frame: bool,
+    heading: Option<u8>,
+}
+
+/// pulldown-cmark events folded into blocks.
+#[derive(Default)]
+struct Parse {
+    stack: Vec<Frame>,
+    runs: Vec<Run>,
+    style: Run,
+    code: Option<(String, String)>,
+    image: Option<(String, String)>,
+    table: Option<Table>,
+    html: Vec<Open>,
+    html_buf: Option<String>,
+    pre: Option<String>,
+    skip: Option<String>,
+    in_summary: bool,
+    notes: Vec<(String, Vec<Block>)>,
+    refs: Vec<String>,
+    slugs: HashMap<String, usize>,
+}
+
+const HTML_CONTAINERS: &[&str] = &["p", "div", "center", "details", "section", "article", "header", "footer", "main", "nav", "aside", "figure", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"];
+const HTML_BREAKS: &[&str] = &["ul", "ol", "li", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "figcaption"];
+
+impl Parse {
+    fn push(&mut self, b: Block) {
+        if let Some(v) = self.stack.last_mut().and_then(Frame::blocks) {
+            v.push(b);
+        }
+    }
+
+    /// The runs collected so far, bare URLs linked, outer white space trimmed.
+    fn take_runs(&mut self) -> Vec<Run> {
+        trim_runs(autolink(std::mem::take(&mut self.runs)))
+    }
+
+    fn flush(&mut self) {
+        let runs = self.take_runs();
+        if !runs.is_empty() {
+            self.push(Block::Para(runs));
+        }
+    }
+
+    fn text(&mut self, t: &str) {
+        if let Some((_, c)) = self.code.as_mut() {
+            c.push_str(t);
+        } else if let Some((_, alt)) = self.image.as_mut() {
+            alt.push_str(t);
+        } else {
+            // pulldown-cmark splits text at delimiters: join pieces in the same style.
+            let same = self.runs.last().is_some_and(|l| l.same_style(&self.style));
+            if same {
+                if let Some(l) = self.runs.last_mut() {
+                    l.text.push_str(t);
+                }
+            } else {
+                self.runs.push(Run { text: t.to_string(), ..self.style.clone() });
+            }
+        }
+    }
+
+    /// GitHub's heading anchor: lowercase, spaces to `-`, punctuation dropped, `-1`… on repeats.
+    fn slug(&mut self, runs: &[Run]) -> String {
+        let text: String = runs.iter().filter(|r| r.image.is_none()).map(|r| r.text.as_str()).collect();
+        let base: String = text.trim().to_lowercase().chars().filter_map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { Some(c) } else if c.is_whitespace() { Some('-') } else { None }).collect();
+        let n = self.slugs.entry(base.clone()).or_insert(0);
+        let slug = if *n == 0 { base } else { format!("{base}-{n}") };
+        *n += 1;
+        slug
+    }
+
+    fn event(&mut self, ev: Event<'_>) {
+        // Raw HTML lines are collected and read when the block ends.
+        if self.html_buf.is_some() {
+            match &ev {
+                Event::Html(h) | Event::Text(h) => {
+                    if let Some(buf) = self.html_buf.as_mut() {
+                        buf.push_str(h);
+                    }
+                    return;
+                }
+                Event::End(TagEnd::HtmlBlock) => {
+                    let s = self.html_buf.take().unwrap_or_default();
+                    self.html_block(&s);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match ev {
-            Event::Start(t) => match t {
-                Tag::Paragraph | Tag::Heading { .. } => flush(&mut stack, &mut runs),
-                Tag::BlockQuote(_) => {
-                    flush(&mut stack, &mut runs);
-                    stack.push(Frame::Quote(vec![]));
-                }
-                Tag::CodeBlock(kind) => {
-                    flush(&mut stack, &mut runs);
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(l) => l.split([' ', ',', '{']).next().unwrap_or("").to_string(),
-                        CodeBlockKind::Indented => String::new(),
-                    };
-                    code = Some((lang, String::new()));
-                }
-                Tag::List(start) => {
-                    flush(&mut stack, &mut runs);
-                    stack.push(Frame::List(start, vec![]));
-                }
-                Tag::Item => stack.push(Frame::Item(None, vec![])),
-                Tag::Table(_) => table = Some((vec![], vec![], vec![])),
-                Tag::TableHead | Tag::TableRow => {
-                    if let Some(t) = table.as_mut() {
-                        t.2.clear();
-                    }
-                }
-                Tag::TableCell => runs.clear(),
-                Tag::Emphasis => style.italic = true,
-                Tag::Strong => style.strong = true,
-                Tag::Strikethrough => style.strike = true,
-                Tag::Link { dest_url, .. } => style.link = Some(dest_url.to_string()),
-                Tag::Image { dest_url, .. } => image = Some((dest_url.to_string(), String::new())),
-                _ => {}
-            },
-            Event::End(t) => match t {
-                TagEnd::Paragraph => flush(&mut stack, &mut runs),
-                TagEnd::Heading(level) => {
-                    let l = match level {
-                        HeadingLevel::H1 => 1,
-                        HeadingLevel::H2 => 2,
-                        HeadingLevel::H3 => 3,
-                        HeadingLevel::H4 => 4,
-                        HeadingLevel::H5 => 5,
-                        HeadingLevel::H6 => 6,
-                    };
-                    push(&mut stack, Block::Heading(l, std::mem::take(&mut runs)));
-                }
-                TagEnd::BlockQuote(_) => {
-                    flush(&mut stack, &mut runs);
-                    if let Some(Frame::Quote(b)) = stack.pop() {
-                        push(&mut stack, Block::Quote(b));
-                    }
-                }
-                TagEnd::CodeBlock => {
-                    if let Some((lang, text)) = code.take() {
-                        push(&mut stack, Block::Code(lang, text));
-                    }
-                }
-                TagEnd::Item => {
-                    flush(&mut stack, &mut runs);
-                    if let Some(Frame::Item(task, b)) = stack.pop() {
-                        if let Some(Frame::List(_, items)) = stack.last_mut() {
-                            items.push((task, b));
-                        }
-                    }
-                }
-                TagEnd::List(_) => {
-                    if let Some(Frame::List(start, items)) = stack.pop() {
-                        push(&mut stack, Block::List(start, items));
-                    }
-                }
-                TagEnd::TableCell => {
-                    if let Some(t) = table.as_mut() {
-                        t.2.push(std::mem::take(&mut runs));
-                    }
-                }
-                TagEnd::TableHead => {
-                    if let Some(t) = table.as_mut() {
-                        t.0 = std::mem::take(&mut t.2);
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(t) = table.as_mut() {
-                        let row = std::mem::take(&mut t.2);
-                        t.1.push(row);
-                    }
-                }
-                TagEnd::Table => {
-                    if let Some((h, rows, _)) = table.take() {
-                        push(&mut stack, Block::Table(h, rows));
-                    }
-                }
-                TagEnd::Emphasis => style.italic = false,
-                TagEnd::Strong => style.strong = false,
-                TagEnd::Strikethrough => style.strike = false,
-                TagEnd::Link => style.link = None,
-                TagEnd::Image => {
-                    if let Some((url, alt)) = image.take() {
-                        runs.push(Run { text: alt, image: Some(url), ..Default::default() });
-                    }
-                }
-                _ => {}
-            },
-            Event::Text(t) => {
-                if let Some((_, c)) = code.as_mut() {
-                    c.push_str(&t);
-                } else if let Some((_, alt)) = image.as_mut() {
+            Event::Start(t) => self.start(t),
+            Event::End(t) => self.end(t),
+            Event::Text(t) => self.text(&t),
+            Event::Code(t) => {
+                if let Some((_, alt)) = self.image.as_mut() {
                     alt.push_str(&t);
                 } else {
-                    runs.push(Run { text: t.to_string(), ..style.clone() });
+                    self.runs.push(Run { text: t.to_string(), code: true, ..self.style.clone() });
                 }
             }
-            Event::Code(t) => runs.push(Run { text: t.to_string(), code: true, ..style.clone() }),
-            Event::SoftBreak => runs.push(Run { text: " ".into(), ..style.clone() }),
-            Event::HardBreak => runs.push(Run { text: "\n".into(), ..style.clone() }),
+            Event::SoftBreak => self.text(" "),
+            Event::HardBreak => self.text("\n"),
             Event::Rule => {
-                flush(&mut stack, &mut runs);
-                push(&mut stack, Block::Rule);
+                self.flush();
+                self.push(Block::Rule);
             }
             Event::TaskListMarker(done) => {
-                if let Some(Frame::Item(task, _)) = stack.last_mut() {
+                if let Some(Frame::Item(task, _)) = self.stack.last_mut() {
                     *task = Some(done);
                 }
             }
-            Event::Html(h) | Event::InlineHtml(h) => {
-                let h = h.trim();
-                if !h.starts_with("<!--") && !h.is_empty() {
-                    runs.push(Run { text: h.to_string(), code: true, ..Default::default() });
+            Event::FootnoteReference(label) => {
+                let key = label.to_lowercase();
+                let n = match self.refs.iter().position(|r| *r == key) {
+                    Some(i) => i + 1,
+                    None => {
+                        self.refs.push(key.clone());
+                        self.refs.len()
+                    }
+                };
+                self.runs.push(Run { text: n.to_string(), sup: true, link: Some(format!("#fn-{key}")), ..Default::default() });
+            }
+            Event::InlineHtml(h) => self.html(&h, false),
+            Event::Html(h) => self.html_block(&h),
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, t: Tag<'_>) {
+        match t {
+            Tag::Paragraph => {
+                self.flush();
+                self.style = Run::default();
+                // A paragraph straight inside a list item: the list is loose.
+                let n = self.stack.len();
+                if n >= 2 && matches!(self.stack[n - 1], Frame::Item(..)) {
+                    if let Frame::List(_, loose, _) = &mut self.stack[n - 2] {
+                        *loose = true;
+                    }
+                }
+            }
+            Tag::Heading { .. } => {
+                self.flush();
+                self.style = Run::default();
+            }
+            Tag::BlockQuote(kind) => {
+                self.flush();
+                self.stack.push(Frame::Quote(kind, vec![]));
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(l) => l.split([' ', ',', '{']).next().unwrap_or("").to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((lang, String::new()));
+            }
+            Tag::HtmlBlock => {
+                self.flush();
+                self.html_buf = Some(String::new());
+            }
+            Tag::List(start) => {
+                self.flush();
+                self.stack.push(Frame::List(start, false, vec![]));
+            }
+            Tag::Item => {
+                self.flush();
+                self.style = Run::default();
+                self.stack.push(Frame::Item(None, vec![]));
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush();
+                self.stack.push(Frame::Note(label.to_lowercase(), vec![]));
+            }
+            Tag::Table(align) => {
+                self.flush();
+                self.table = Some(Table { align, ..Default::default() });
+            }
+            Tag::TableHead | Tag::TableRow => {
+                if let Some(t) = self.table.as_mut() {
+                    t.row.clear();
+                }
+            }
+            Tag::TableCell => {
+                self.runs.clear();
+                self.style = Run::default();
+            }
+            Tag::Emphasis => self.style.italic = true,
+            Tag::Strong => self.style.strong = true,
+            Tag::Strikethrough => self.style.strike = true,
+            Tag::Link { dest_url, .. } => self.style.link = Some(dest_url.to_string()),
+            Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, t: TagEnd) {
+        match t {
+            TagEnd::Paragraph => self.flush(),
+            TagEnd::Heading(level) => {
+                let runs = self.take_runs();
+                let slug = self.slug(&runs);
+                self.push(Block::Heading { level: level as u8, runs, slug });
+            }
+            TagEnd::BlockQuote(_) => {
+                self.close_md();
+                if let Some(Frame::Quote(kind, blocks)) = self.pop_if(|f| matches!(f, Frame::Quote(..))) {
+                    self.push(Block::Quote { kind, blocks });
+                }
+            }
+            TagEnd::CodeBlock => {
+                if let Some((lang, text)) = self.code.take() {
+                    self.push(Block::Code { lang, text });
+                }
+            }
+            TagEnd::Item => {
+                self.close_md();
+                if let Some(Frame::Item(task, blocks)) = self.pop_if(|f| matches!(f, Frame::Item(..))) {
+                    if let Some(Frame::List(_, _, items)) = self.stack.last_mut() {
+                        items.push(Item { task, blocks });
+                    }
+                }
+            }
+            TagEnd::List(_) => {
+                self.close_md();
+                if let Some(Frame::List(start, loose, items)) = self.pop_if(|f| matches!(f, Frame::List(..))) {
+                    self.push(Block::List { start, loose, items });
+                }
+            }
+            TagEnd::FootnoteDefinition => {
+                self.close_md();
+                if let Some(Frame::Note(label, blocks)) = self.pop_if(|f| matches!(f, Frame::Note(..))) {
+                    self.notes.push((label, blocks));
+                }
+            }
+            TagEnd::TableCell => {
+                let runs = self.take_runs();
+                if let Some(t) = self.table.as_mut() {
+                    t.row.push(runs);
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(t) = self.table.as_mut() {
+                    t.head = std::mem::take(&mut t.row);
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(t) = self.table.as_mut() {
+                    let row = std::mem::take(&mut t.row);
+                    t.rows.push(row);
+                }
+            }
+            TagEnd::Table => {
+                if let Some(t) = self.table.take() {
+                    self.push(Block::Table { align: t.align, head: t.head, rows: t.rows });
+                }
+            }
+            TagEnd::Emphasis => self.style.italic = false,
+            TagEnd::Strong => self.style.strong = false,
+            TagEnd::Strikethrough => self.style.strike = false,
+            TagEnd::Link => self.style.link = None,
+            TagEnd::Image => {
+                if let Some((url, alt)) = self.image.take() {
+                    self.runs.push(Run { text: alt, image: Some(url), link: self.style.link.clone(), ..Default::default() });
                 }
             }
             _ => {}
         }
     }
-    flush(&mut stack, &mut runs);
-    while stack.len() > 1 {
-        let f = stack.pop().unwrap();
-        if let Frame::Quote(b) | Frame::Item(_, b) = f {
-            push(&mut stack, Block::Quote(b));
+
+    fn pop_if(&mut self, f: impl Fn(&Frame) -> bool) -> Option<Frame> {
+        if self.stack.len() > 1 && self.stack.last().is_some_and(f) {
+            self.stack.pop()
+        } else {
+            None
         }
     }
-    match stack.pop() {
-        Some(Frame::Root(b)) => b,
-        _ => vec![],
+
+    /// Index of the innermost Markdown frame.
+    fn md_top(&self) -> usize {
+        self.stack.iter().rposition(|f| !f.is_html()).unwrap_or(0)
+    }
+
+    /// A Markdown container ends: close the HTML elements left open inside it.
+    fn close_md(&mut self) {
+        self.flush();
+        let m = self.md_top();
+        while self.html.last().is_some_and(|o| o.depth > m) {
+            if let Some(o) = self.html.pop() {
+                self.close_open(o);
+            }
+        }
+    }
+
+    fn html(&mut self, s: &str, block: bool) {
+        for tok in html_tokens(s) {
+            match tok {
+                Tok::Text(t) => self.html_text(t),
+                Tok::Tag(t) => self.html_tag(t, block),
+            }
+        }
+    }
+
+    /// A raw HTML block, like GitHub shows it: known tags are followed, other tags dropped, text kept.
+    fn html_block(&mut self, s: &str) {
+        self.html(s, true);
+        if self.in_summary {
+            self.end_summary();
+        }
+        if let Some(t) = self.pre.take() {
+            self.push(Block::Code { lang: String::new(), text: t.trim_matches('\n').to_string() });
+        }
+        self.skip = None;
+        self.flush();
+        self.style = Run::default();
+    }
+
+    fn html_text(&mut self, t: &str) {
+        if self.skip.is_some() {
+            return;
+        }
+        let t = decode_entities(t);
+        if let Some(pre) = self.pre.as_mut() {
+            pre.push_str(&t);
+            return;
+        }
+        // HTML folds runs of white space into one space (but keeps &nbsp;).
+        let mut s = String::with_capacity(t.len());
+        for c in t.chars() {
+            if c.is_ascii_whitespace() {
+                if !s.ends_with(' ') {
+                    s.push(' ');
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        self.text(&s);
+    }
+
+    fn html_tag(&mut self, inner: &str, block: bool) {
+        let (name, closing, rest) = split_tag(inner);
+        let name = name.as_str();
+        if let Some(s) = &self.skip {
+            if closing && name == s.as_str() {
+                self.skip = None;
+            }
+            return;
+        }
+        if self.pre.is_some() {
+            if closing && name == "pre" {
+                if let Some(t) = self.pre.take() {
+                    self.push(Block::Code { lang: String::new(), text: t.trim_matches('\n').to_string() });
+                }
+            }
+            return;
+        }
+        let level = heading_level(name);
+        match name {
+            "script" | "style" | "title" | "head" | "template" if !closing => self.skip = Some(name.to_string()),
+            "br" => self.text("\n"),
+            "img" if !closing => self.html_img(rest),
+            "a" => self.style.link = if closing { None } else { attr(rest, "href") },
+            "b" | "strong" => self.style.strong = !closing,
+            "i" | "em" | "cite" => self.style.italic = !closing,
+            "s" | "del" | "strike" => self.style.strike = !closing,
+            "code" | "kbd" | "tt" | "samp" => self.style.code = !closing,
+            "sup" | "sub" => self.style.sup = !closing,
+            _ if !block => {}
+            _ if level.is_some() && self.in_summary => self.style.strong = !closing,
+            "hr" => {
+                self.flush();
+                self.push(Block::Rule);
+            }
+            "pre" if !closing => {
+                self.flush();
+                self.pre = Some(String::new());
+            }
+            "summary" if closing => self.end_summary(),
+            "summary" => {
+                self.flush();
+                self.in_summary = true;
+            }
+            _ if HTML_CONTAINERS.contains(&name) => {
+                if closing {
+                    self.html_close(name);
+                } else {
+                    self.html_open(name, rest, level);
+                }
+            }
+            _ if HTML_BREAKS.contains(&name) => {
+                self.flush();
+                if name == "li" && !closing {
+                    self.text("• ");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn html_img(&mut self, rest: &str) {
+        let at = attrs(rest);
+        let get = |k: &str| at.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let Some(src) = get("src") else { return };
+        let width = get("width").filter(|w| !w.contains('%')).and_then(|w| w.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f32>().ok()).filter(|w| *w > 0.0);
+        self.runs.push(Run { text: get("alt").unwrap_or_default(), image: Some(src), width, link: self.style.link.clone(), ..Default::default() });
+    }
+
+    fn html_open(&mut self, name: &str, rest: &str, heading: Option<u8>) {
+        self.flush();
+        let center = name == "center" || attr(rest, "align").is_some_and(|v| v.eq_ignore_ascii_case("center"));
+        let depth = self.stack.len();
+        let frame = if name == "details" {
+            self.stack.push(Frame::Details(vec![], attr(rest, "open").is_some(), vec![]));
+            true
+        } else if center {
+            self.stack.push(Frame::Center(vec![]));
+            true
+        } else {
+            false
+        };
+        self.html.push(Open { name: name.to_string(), depth, frame, heading });
+    }
+
+    fn html_close(&mut self, name: &str) {
+        // Only elements opened inside the current Markdown container can close here.
+        let m = self.md_top();
+        match self.html.iter().rposition(|o| o.name == name && o.depth > m) {
+            Some(k) => {
+                while self.html.len() > k {
+                    if let Some(o) = self.html.pop() {
+                        self.close_open(o);
+                    }
+                }
+            }
+            None => self.flush(),
+        }
+    }
+
+    fn close_open(&mut self, o: Open) {
+        match o.heading {
+            Some(level) => {
+                let runs = self.take_runs();
+                if !runs.is_empty() {
+                    let slug = self.slug(&runs);
+                    self.push(Block::Heading { level, runs, slug });
+                }
+            }
+            None => self.flush(),
+        }
+        if o.frame && self.stack.len() > o.depth && self.stack.last().is_some_and(Frame::is_html) {
+            match self.stack.pop() {
+                Some(Frame::Center(b)) if !b.is_empty() => self.push(Block::Center(b)),
+                Some(Frame::Details(summary, open, blocks)) => self.push(Block::Details { summary, open, blocks }),
+                _ => {}
+            }
+        }
+    }
+
+    fn end_summary(&mut self) {
+        self.in_summary = false;
+        let runs = self.take_runs();
+        if let Some(Frame::Details(summary, _, _)) = self.stack.last_mut() {
+            *summary = runs;
+        } else if !runs.is_empty() {
+            self.push(Block::Para(runs));
+        }
+    }
+
+    fn finish(mut self) -> Vec<Block> {
+        if let Some(s) = self.html_buf.take() {
+            self.html_block(&s);
+        }
+        self.flush();
+        while let Some(o) = self.html.pop() {
+            self.close_open(o);
+        }
+        // pulldown-cmark balances its events, so this only folds in strays.
+        while self.stack.len() > 1 {
+            let b = match self.stack.pop() {
+                Some(Frame::Quote(kind, blocks)) => Block::Quote { kind, blocks },
+                Some(Frame::List(start, loose, items)) => Block::List { start, loose, items },
+                Some(Frame::Item(task, blocks)) => Block::List { start: None, loose: false, items: vec![Item { task, blocks }] },
+                Some(Frame::Center(b)) => Block::Center(b),
+                Some(Frame::Details(summary, open, blocks)) => Block::Details { summary, open, blocks },
+                Some(Frame::Note(label, blocks)) => {
+                    self.notes.push((label, blocks));
+                    continue;
+                }
+                Some(Frame::Root(_)) | None => break,
+            };
+            self.push(b);
+        }
+        // Footnotes go last, numbered by first reference; unreferenced ones are dropped, like GitHub.
+        let mut notes = vec![];
+        for r in std::mem::take(&mut self.refs) {
+            if let Some(i) = self.notes.iter().position(|(l, _)| *l == r) {
+                notes.push(self.notes.remove(i));
+            }
+        }
+        if !notes.is_empty() {
+            self.push(Block::Footnotes(notes));
+        }
+        match self.stack.pop() {
+            Some(Frame::Root(b)) => b,
+            _ => vec![],
+        }
+    }
+}
+
+fn parse(text: &str) -> Vec<Block> {
+    let mut p = Parse { stack: vec![Frame::Root(vec![])], ..Default::default() };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = match front_matter(text) {
+        Some((yaml, rest)) => {
+            p.push(Block::Code { lang: "yaml".into(), text: yaml.to_string() });
+            rest
+        }
+        None => text,
+    };
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM;
+    for ev in Parser::new_ext(body, opts) {
+        p.event(ev);
+    }
+    p.finish()
+}
+
+/// YAML front matter (`---` … `---` at the very top) and the text after it. Done here because
+/// pulldown-cmark's metadata option also catches `---` pairs in the middle of a document.
+fn front_matter(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut pos = 0;
+    for line in rest.split_inclusive('\n') {
+        let l = line.trim_end();
+        if pos == 0 && (l.is_empty() || l == "---") {
+            return None;
+        }
+        if pos > 0 && (l == "---" || l == "...") {
+            return Some((&rest[..pos], &rest[pos + line.len()..]));
+        }
+        pos += line.len();
+    }
+    None
+}
+
+/// Drops blank runs at both ends and trims the outer white space of the text left.
+fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
+    let blank = |r: &Run| r.image.is_none() && !r.code && r.text.trim().is_empty();
+    while runs.first().is_some_and(blank) {
+        runs.remove(0);
+    }
+    while runs.last().is_some_and(blank) {
+        runs.pop();
+    }
+    if let Some(r) = runs.first_mut().filter(|r| r.image.is_none() && !r.code) {
+        r.text = r.text.trim_start().to_string();
+    }
+    if let Some(r) = runs.last_mut().filter(|r| r.image.is_none() && !r.code) {
+        r.text = r.text.trim_end().to_string();
+    }
+    runs
+}
+
+/// Bare `http(s)://` and `www.` URLs in text become links, like GitHub's autolinks.
+fn autolink(runs: Vec<Run>) -> Vec<Run> {
+    let mut out = Vec::with_capacity(runs.len());
+    for r in runs {
+        if r.link.is_some() || r.code || r.image.is_some() || !(r.text.contains("http://") || r.text.contains("https://") || r.text.contains("www.")) {
+            out.push(r);
+            continue;
+        }
+        let t = r.text.as_str();
+        let (mut last, mut i) = (0, 0);
+        while i < t.len() {
+            let rest = &t[i..];
+            let starts = rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.");
+            let edge = t[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "*_~(\"'".contains(c));
+            if starts && edge {
+                let end = rest.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(rest.len());
+                let mut url = &rest[..end];
+                loop {
+                    let n = url.len();
+                    url = url.trim_end_matches(['?', '!', '.', ',', ':', ';', '*', '_', '~', '\'', '"']);
+                    if url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+                        url = &url[..url.len() - 1];
+                    }
+                    if url.len() == n {
+                        break;
+                    }
+                }
+                let domain = url.trim_start_matches("https://").trim_start_matches("http://").split(['/', '?', '#']).next().unwrap_or("");
+                if domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') {
+                    if i > last {
+                        out.push(Run { text: t[last..i].to_string(), ..r.clone() });
+                    }
+                    let href = if url.starts_with("www.") { format!("http://{url}") } else { url.to_string() };
+                    out.push(Run { text: url.to_string(), link: Some(href), ..r.clone() });
+                    i += url.len();
+                    last = i;
+                    continue;
+                }
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        if last == 0 {
+            out.push(r);
+        } else if last < t.len() {
+            let tail = t[last..].to_string();
+            out.push(Run { text: tail, ..r });
+        }
+    }
+    out
+}
+
+enum Tok<'a> {
+    Text(&'a str),
+    /// What is between `<` and `>`.
+    Tag(&'a str),
+}
+
+/// Splits raw HTML into text and tags; comments and `<!…>` are dropped.
+fn html_tokens(s: &str) -> Vec<Tok<'_>> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'<' {
+            if s[i..].starts_with("<!--") {
+                i = s[i + 4..].find("-->").map_or(b.len(), |k| i + 4 + k + 3);
+                continue;
+            }
+            let next = b.get(i + 1).copied().unwrap_or(b' ');
+            if next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?' {
+                let (mut q, mut j) = (0u8, i + 1);
+                while j < b.len() {
+                    let c = b[j];
+                    if q != 0 {
+                        if c == q {
+                            q = 0;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        q = c;
+                    } else if c == b'>' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < b.len() {
+                    if next.is_ascii_alphabetic() || next == b'/' {
+                        out.push(Tok::Tag(&s[i + 1..j]));
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let j = s[i..].char_indices().skip(1).find(|&(_, c)| c == '<').map_or(s.len(), |(k, _)| i + k);
+        out.push(Tok::Text(&s[i..j]));
+        i = j;
+    }
+    out
+}
+
+/// Tag name (lowercase), whether it closes, and the attribute text.
+fn split_tag(inner: &str) -> (String, bool, &str) {
+    let (closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, inner),
+    };
+    let n = rest.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(rest.len());
+    (rest[..n].to_ascii_lowercase(), closing, &rest[n..])
+}
+
+/// Attributes as (lowercase name, decoded value); a bare attribute has an empty value.
+fn attrs(s: &str) -> Vec<(String, String)> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() || b[i] == b'/' {
+            i += 1;
+            continue;
+        }
+        let st = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
+        if i == st {
+            i += 1;
+            continue;
+        }
+        let name = s[st..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val = String::new();
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                let vs = i + 1;
+                i = vs;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                val = decode_entities(&s[vs..i]);
+                i += 1;
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = decode_entities(s[vs..i].trim_end_matches('/'));
+            }
+        }
+        out.push((name, val));
+    }
+    out
+}
+
+fn attr(s: &str, key: &str) -> Option<String> {
+    attrs(s).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let end = tail.char_indices().take(12).find(|&(_, c)| c == ';').map(|(k, _)| k);
+        match end.and_then(|e| entity(&tail[1..e]).map(|c| (c, e))) {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &tail[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entity(name: &str) -> Option<char> {
+    if let Some(num) = name.strip_prefix('#') {
+        let n = match num.strip_prefix(['x', 'X']) {
+            Some(h) => u32::from_str_radix(h, 16).ok()?,
+            None => num.parse().ok()?,
+        };
+        return char::from_u32(n);
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "mdash" => '—',
+        "ndash" => '–',
+        "hellip" => '…',
+        "middot" => '·',
+        "bull" => '•',
+        "rarr" => '→',
+        "larr" => '←',
+        "times" => '×',
+        "deg" => '°',
+        "laquo" => '«',
+        "raquo" => '»',
+        _ => return None,
+    })
+}
+
+fn heading_level(name: &str) -> Option<u8> {
+    match name.as_bytes() {
+        [b'h', d @ b'1'..=b'6'] => Some(d - b'0'),
+        _ => None,
     }
 }
 
@@ -299,10 +985,77 @@ pub struct Env<'a> {
     pub size: f32,
 }
 
-/// Draws Markdown `text`.
+/// Drawing state handed down the block tree.
+#[derive(Clone, Copy)]
+struct Cx {
+    fg: Color32,
+    size: f32,
+    /// List nesting, for bullet and number styles.
+    depth: usize,
+    center: bool,
+    /// Inside a tight list item: blocks sit close together.
+    tight: bool,
+}
+
+/// A parsed document, and the heights its top-level blocks had at `geom` (width, font size).
+struct Doc {
+    key: u64,
+    blocks: Rc<Vec<Block>>,
+    heights: Vec<f32>,
+    geom: [f32; 2],
+}
+
+thread_local! {
+    // Parsed documents, most recent last: parsing runs once per text, not every frame.
+    static DOCS: RefCell<Vec<Doc>> = const { RefCell::new(Vec::new()) };
+    // Highlighted code blocks, by text, language, theme and size.
+    static CODE_JOBS: RefCell<HashMap<u64, Arc<LayoutJob>>> = RefCell::new(HashMap::new());
+}
+
+/// Draws Markdown `text` as a column of readable width, centred in the scroll area.
 pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
-    let blocks = parse(text);
-    blocks_ui(ui, &blocks, env, 0);
+    let size = env.size;
+    let key = key_of(text);
+    // Centre in the scroll area's width, whatever margins the caller left.
+    let clip = ui.clip_rect();
+    let area = ui.stack().iter().find(|s| s.kind() == Some(egui::UiKind::ScrollArea)).map_or(ui.max_rect(), |s| s.max_rect);
+    let (l, r) = (area.left().max(clip.left()), area.right().min(clip.right()));
+    let w = (r - l - 48.0).min((size * 62.0).round()).max(160.0).round();
+    let left = ((l + r - w) / 2.0).round();
+    let geom = [w, size];
+    let (blocks, mut heights) = DOCS.with_borrow_mut(|docs| {
+        let mut doc = match docs.iter().position(|d| d.key == key) {
+            Some(i) => docs.remove(i),
+            None => Doc { key, blocks: Rc::new(parse(text)), heights: vec![], geom },
+        };
+        let heights = if doc.geom == geom { std::mem::take(&mut doc.heights) } else { vec![] };
+        let blocks = doc.blocks.clone();
+        docs.push(doc);
+        if docs.len() > 8 {
+            docs.remove(0);
+        }
+        (blocks, heights)
+    });
+    heights.resize(blocks.len(), 0.0);
+    let top = ui.cursor().top();
+    let rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, ui.available_height().max(1.0)));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        let cx = Cx { fg: env.p.fg, size, depth: 0, center: false, tight: false };
+        blocks_ui(ui, &blocks, env, cx, Some(&mut heights));
+    });
+    DOCS.with_borrow_mut(|docs| {
+        if let Some(d) = docs.iter_mut().find(|d| d.key == key) {
+            d.heights = heights;
+            d.geom = geom;
+        }
+    });
+    // An anchor clicked in an earlier pass matched nothing: forget it.
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    if ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).is_some_and(|(_, at)| at < pass) {
+        ctx.data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
+    }
 }
 
 /// Draws a Mermaid diagram (a .mmd preview).
@@ -310,88 +1063,681 @@ pub fn mermaid(ui: &mut egui::Ui, code: &str, env: &mut Env) {
     diagram_ui(ui, code, env);
 }
 
-fn blocks_ui(ui: &mut egui::Ui, blocks: &[Block], env: &mut Env, depth: usize) {
-    let p = env.p;
+/// `heights` (top level only): last frame's block heights, so blocks far off screen are skipped.
+fn blocks_ui(ui: &mut egui::Ui, blocks: &[Block], env: &mut Env, cx: Cx, mut heights: Option<&mut Vec<f32>>) {
+    // While a link is scrolling to an anchor, draw everything so the target is found.
+    let cull = heights.is_some() && pending_anchor(ui.ctx()).is_none();
+    let view = ui.clip_rect().expand2(egui::vec2(0.0, 300.0));
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
-            ui.add_space(env.size * 0.6);
+            ui.add_space(gap(&blocks[i - 1], b, cx));
         }
-        match b {
-            Block::Heading(l, runs) => {
-                let size = env.size * [2.0, 1.55, 1.3, 1.12, 1.0, 0.92][(*l as usize - 1).min(5)];
-                if i > 0 {
-                    ui.add_space(env.size * 0.5);
+        let top = ui.cursor().top();
+        match heights.as_deref_mut() {
+            Some(hs) => {
+                if cull && hs[i] > 0.0 && (top > view.bottom() || top + hs[i] < view.top()) {
+                    ui.add_space(hs[i]);
+                    continue;
                 }
-                runs_ui(ui, runs, env, size, true);
-                if *l <= 2 {
-                    ui.add_space(2.0);
-                    let r = ui.available_rect_before_wrap();
-                    ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1.0, p.border));
-                    ui.add_space(4.0);
-                }
+                block_ui(ui, b, i, env, cx);
+                hs[i] = ui.cursor().top() - top;
             }
-            Block::Para(runs) => runs_ui(ui, runs, env, env.size, false),
-            Block::Code(lang, code) if lang.eq_ignore_ascii_case("mermaid") => diagram_ui(ui, code, env),
-            Block::Code(lang, code) => {
-                let l = lang_of(lang);
-                egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::horizontal().id_salt(key_of((code, i, depth))).show(ui, |ui| {
-                        let text = code.trim_end_matches('\n');
-                        let font = egui::FontId::monospace(env.size * 0.9);
-                        let job = syntax::job(text, l, &syntax::Colors::new(p.dark, p.fg), &font);
-                        ui.add(egui::Label::new(job).extend());
-                    });
-                });
+            None => block_ui(ui, b, i, env, cx),
+        }
+    }
+}
+
+/// Space between two blocks, after GitHub's margins (1em, 1.5em before headings and rules).
+fn gap(prev: &Block, cur: &Block, cx: Cx) -> f32 {
+    let k = if cx.tight {
+        0.15
+    } else {
+        match (prev, cur) {
+            (_, Block::Footnotes(_)) => 2.0,
+            (_, Block::Heading { .. }) | (Block::Rule, _) | (_, Block::Rule) => 1.5,
+            _ => 1.0,
+        }
+    };
+    (cx.size * k).round()
+}
+
+fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
+    let p = env.p;
+    let lh = (cx.size * 1.5).round();
+    let side = if cx.center { 0.5 } else { 0.0 };
+    match b {
+        Block::Heading { level, runs, slug } => heading_ui(ui, *level, runs, slug, env, cx),
+        Block::Para(runs) => inline_ui(ui, runs, env, cx, lh, false, side),
+        Block::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") => diagram_ui(ui, text, env),
+        Block::Code { lang, text } => code_ui(ui, lang, text, env, cx, key_of(("code", text, lang, i, cx.depth))),
+        Block::Quote { kind, blocks } => quote_ui(ui, *kind, blocks, env, cx),
+        Block::List { start, loose, items } => list_ui(ui, *start, *loose, items, env, cx),
+        Block::Rule => {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), (cx.size * 0.25).round()), egui::Sense::hover());
+            ui.painter().rect_filled(r, 2.0, p.border);
+        }
+        Block::Table { align, head, rows } => {
+            let names: Vec<&str> = head.iter().flatten().map(|r| r.text.as_str()).collect();
+            table_ui(ui, align, head, rows, env, cx, key_of(("table", names, rows.len(), i, cx.depth)));
+        }
+        Block::Center(inner) => blocks_ui(ui, inner, env, Cx { center: true, tight: false, ..cx }, None),
+        Block::Details { summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx),
+        Block::Footnotes(notes) => footnotes_ui(ui, notes, env, cx),
+    }
+}
+
+/// Runs as wrapping text. `align` (0 left, 0.5 centre, 1 right) applies to the lines that fit.
+fn inline_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, cx: Cx, lh: f32, strong: bool, align: f32) {
+    if align <= 0.0 {
+        row_ui(ui, runs, env, cx, lh, strong, 0.0);
+        return;
+    }
+    for line in split_lines(runs) {
+        if line.is_empty() {
+            ui.add_space(lh);
+            continue;
+        }
+        let w = runs_width(ui, &line, env, cx, lh, strong);
+        let room = ui.available_width();
+        row_ui(ui, &line, env, cx, lh, strong, if w < room { ((room - w) * align).floor() } else { 0.0 });
+    }
+}
+
+fn row_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, cx: Cx, lh: f32, strong: bool, pad: f32) {
+    // A wrapped layout's first row is at least `interact_size.y` tall: make it one text line.
+    let old = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = lh;
+    ui.horizontal_wrapped(|ui| {
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        for r in runs {
+            run_ui(ui, r, env, cx, lh, strong);
+        }
+    });
+    ui.spacing_mut().interact_size.y = old;
+}
+
+/// Runs cut at line breaks (for aligned text, aligned line by line).
+fn split_lines(runs: &[Run]) -> Vec<Vec<Run>> {
+    let mut lines = vec![vec![]];
+    for r in runs {
+        if r.image.is_some() || !r.text.contains('\n') {
+            if let Some(l) = lines.last_mut() {
+                l.push(r.clone());
             }
-            Block::Quote(inner) => {
-                let r = egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 0, top: 2, bottom: 2 }).show(ui, |ui| {
-                    ui.visuals_mut().override_text_color = Some(p.fg2);
-                    blocks_ui(ui, inner, env, depth + 1);
-                });
-                let rr = r.response.rect;
-                ui.painter().vline(rr.left() + 3.0, rr.y_range(), egui::Stroke::new(3.0, p.border));
+            continue;
+        }
+        for (k, part) in r.text.split('\n').enumerate() {
+            if k > 0 {
+                lines.push(vec![]);
             }
-            Block::List(start, items) => {
-                for (k, (task, item)) in items.iter().enumerate() {
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(6.0 + depth as f32 * 2.0);
-                        let marker = match (task, start) {
-                            (Some(true), _) => "☑".to_string(),
-                            (Some(false), _) => "☐".to_string(),
-                            (None, Some(n)) => format!("{}.", n + k as u64),
-                            (None, None) => ["•", "◦", "▪"][depth.min(2)].to_string(),
-                        };
-                        ui.add_sized(egui::vec2(env.size * 1.6, env.size * 1.3), egui::Label::new(RichText::new(marker).size(env.size).color(if task.is_some() { p.accent } else { p.fg2 })));
-                        ui.vertical(|ui| blocks_ui(ui, item, env, depth + 1));
-                    });
-                }
-            }
-            Block::Rule => {
-                let r = ui.available_rect_before_wrap();
-                ui.painter().hline(r.x_range(), r.top() + 4.0, egui::Stroke::new(1.0, p.border));
-                ui.add_space(8.0);
-            }
-            Block::Table(head, rows) => {
-                egui::Frame::new().stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
-                    egui::ScrollArea::horizontal().id_salt(key_of(("tbl", i, depth, rows.len()))).show(ui, |ui| {
-                        egui::Grid::new(key_of(("grid", i, depth, head.len()))).striped(false).spacing(egui::vec2(18.0, 6.0)).show(ui, |ui| {
-                            for c in head {
-                                cell_ui(ui, c, env, env.size, true);
-                            }
-                            ui.end_row();
-                            for row in rows {
-                                for c in row {
-                                    cell_ui(ui, c, env, env.size, false);
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
-                });
+            if let Some(l) = lines.last_mut().filter(|_| !part.is_empty()) {
+                l.push(Run { text: part.to_string(), ..r.clone() });
             }
         }
     }
+    lines
+}
+
+fn run_ui(ui: &mut egui::Ui, r: &Run, env: &mut Env, cx: Cx, lh: f32, strong: bool) {
+    if let Some(url) = &r.image {
+        image_ui(ui, url, r, env, cx);
+        return;
+    }
+    let job = run_job(r, &r.text, env.p, cx, lh, strong);
+    let Some(url) = &r.link else {
+        ui.add(egui::Label::new(job));
+        return;
+    };
+    let mut resp = ui.add(egui::Link::new(job));
+    if !url.starts_with('#') {
+        resp = resp.on_hover_text(url.as_str());
+    }
+    // A footnote's "↩" scrolls back to its reference.
+    if let Some(label) = url.strip_prefix("#fn-") {
+        reveal(ui, &format!("fnref-{label}"), resp.rect, egui::Align::Center);
+    }
+    if resp.clicked() {
+        follow(ui, url, env);
+    }
+}
+
+fn inline_code_bg(p: &Palette) -> Color32 {
+    crate::theme::mix(p.bg, p.fg, if p.dark { 0.1 } else { 0.07 })
+}
+
+/// One run as a layout job: a single font, colour and decoration.
+fn run_job(r: &Run, text: &str, p: &Palette, cx: Cx, lh: f32, strong: bool) -> LayoutJob {
+    let color = if r.link.is_some() { p.accent } else { cx.fg };
+    let mut f = TextFormat { color, italics: r.italic, line_height: Some(lh), valign: egui::Align::Center, ..Default::default() };
+    if r.code {
+        f.font_id = egui::FontId::monospace((cx.size * 0.87 * 10.0).round() / 10.0);
+        f.background = inline_code_bg(p);
+        // Side margins take layout room, so the pill never covers its neighbours.
+        f.background_margin = egui::Margin { left: 4, right: 4, top: 1, bottom: 1 };
+        f.background_corner_radius = egui::CornerRadius::same(4);
+        f.expand_bg = 0.0;
+    } else {
+        let family = if r.strong || strong { crate::theme::semibold() } else { egui::FontFamily::Proportional };
+        f.font_id = egui::FontId::new(if r.sup { (cx.size * 0.75).round() } else { cx.size }, family);
+    }
+    if r.sup {
+        // Without a line height the text keeps to the top of the row: raised.
+        f.line_height = None;
+        f.valign = egui::Align::TOP;
+    }
+    if r.strike {
+        f.strikethrough = egui::Stroke::new(1.0, color);
+    }
+    LayoutJob::single_section(text.to_string(), f)
+}
+
+/// Width of runs laid out without wrapping (widest line), images at their drawn size.
+fn runs_width(ui: &egui::Ui, runs: &[Run], env: &Env, cx: Cx, lh: f32, strong: bool) -> f32 {
+    let (mut widest, mut line) = (0.0f32, 0.0f32);
+    for r in runs {
+        if let Some(url) = &r.image {
+            line += image_width(ui, r, url, env, cx);
+            continue;
+        }
+        for (k, part) in r.text.split('\n').enumerate() {
+            if k > 0 {
+                widest = widest.max(line);
+                line = 0.0;
+            }
+            if !part.is_empty() {
+                let job = run_job(r, part, env.p, cx, lh, strong);
+                line += ui.fonts_mut(|f| f.layout_job(job)).size().x;
+            }
+        }
+    }
+    widest.max(line)
+}
+
+fn heading_ui(ui: &mut egui::Ui, level: u8, runs: &[Run], slug: &str, env: &mut Env, cx: Cx) {
+    let p = env.p;
+    let k = [2.0, 1.5, 1.25, 1.0, 0.875, 0.85][(level.clamp(1, 6) - 1) as usize];
+    let size = (cx.size * k).round();
+    let hx = Cx { size, fg: if level >= 6 { p.fg2 } else { cx.fg }, ..cx };
+    let top = ui.cursor().top();
+    inline_ui(ui, runs, env, hx, (size * 1.25).round(), true, if cx.center { 0.5 } else { 0.0 });
+    if level <= 2 {
+        ui.add_space((size * 0.3).round());
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, crate::theme::mix(p.bg, p.border, 0.75)));
+    }
+    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+    reveal(ui, slug, rect.expand(8.0), egui::Align::TOP);
+}
+
+fn code_ui(ui: &mut egui::Ui, lang: &str, code: &str, env: &mut Env, cx: Cx, salt: u64) {
+    let p = env.p;
+    let size = (cx.size * 0.87 * 10.0).round() / 10.0;
+    let text = code.trim_end_matches('\n');
+    let job = code_job(text, lang, p, size, (size * 1.45).round());
+    let r = egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // Long lines scroll sideways instead of wrapping.
+        egui::ScrollArea::horizontal().id_salt(("md-code", salt)).show(ui, |ui| {
+            ui.add(egui::Label::new(job).extend());
+        });
+    });
+    copy_button(ui, r.response.rect, text, salt, p);
+}
+
+fn code_job(text: &str, lang: &str, p: &Palette, size: f32, lh: f32) -> Arc<LayoutJob> {
+    let key = key_of((text, lang, p.dark, p.fg.to_array(), size.to_bits()));
+    CODE_JOBS.with_borrow_mut(|jobs| {
+        if let Some(j) = jobs.get(&key) {
+            return j.clone();
+        }
+        if jobs.len() > 256 {
+            jobs.clear();
+        }
+        let font = egui::FontId::monospace(size);
+        let mut job = match lang.to_ascii_lowercase().as_str() {
+            "diff" | "patch" => diff_job(text, p, &font),
+            _ => syntax::job(text, lang_of(lang), &syntax::Colors::new(p.dark, p.fg), &font),
+        };
+        for s in &mut job.sections {
+            s.format.line_height = Some(lh);
+        }
+        let job = Arc::new(job);
+        jobs.insert(key, job.clone());
+        job
+    })
+}
+
+/// ```diff blocks: added lines green, removed red, hunk headers blue (as on GitHub).
+fn diff_job(text: &str, p: &Palette, font: &egui::FontId) -> LayoutJob {
+    let rgb = |l: u32, d: u32| {
+        let v = if p.dark { d } else { l };
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    };
+    let (add, del, hunk) = (rgb(0x116329, 0x3fb950), rgb(0x82071e, 0xf85149), rgb(0x0550ae, 0x79c0ff));
+    let mut job = LayoutJob::default();
+    for line in text.split_inclusive('\n') {
+        let color = if line.starts_with("+++") || line.starts_with("---") {
+            p.fg2
+        } else if line.starts_with('+') {
+            add
+        } else if line.starts_with('-') {
+            del
+        } else if line.starts_with("@@") {
+            hunk
+        } else {
+            p.fg
+        };
+        job.append(line, 0.0, TextFormat::simple(font.clone(), color));
+    }
+    job
+}
+
+/// A copy button in the top-right corner of a code block, shown on hover.
+fn copy_button(ui: &mut egui::Ui, frame: egui::Rect, text: &str, salt: u64, p: &Palette) {
+    let id = egui::Id::NULL.with(("md-copy", salt));
+    let now = ui.input(|i| i.time);
+    let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 1.5);
+    if !copied && !ui.rect_contains_pointer(frame) {
+        return;
+    }
+    let r = egui::Rect::from_min_size(egui::pos2(frame.right() - 34.0, frame.top() + 6.0), egui::vec2(28.0, 28.0));
+    // `interact`, not `allocate`: the button floats over the block without moving the layout.
+    let resp = ui.interact(r, id, egui::Sense::click());
+    let (h, _) = crate::kit::anim(ui, &resp);
+    ui.painter().rect(r, 6.0, crate::theme::mix(p.bg2, p.bg3, h), egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let (icon, color) = if copied { ("check", crate::kit::GREEN) } else { ("copy", crate::theme::mix(p.fg2, p.fg, h)) };
+    crate::icons::paint(ui, r, icon, 16.0, color);
+    let resp = resp.on_hover_text(if copied { crate::i18n::t("Đã chép") } else { crate::i18n::t("Chép") });
+    if resp.clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+    }
+    if copied {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+/// GitHub's alert colour (light, dark), icon and title.
+fn alert_style(k: BlockQuoteKind, dark: bool) -> (Color32, &'static str, &'static str) {
+    let c = |l: u32, d: u32| {
+        let v = if dark { d } else { l };
+        Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    };
+    match k {
+        BlockQuoteKind::Note => (c(0x0969da, 0x4493f8), "info", crate::i18n::t("Ghi chú")),
+        BlockQuoteKind::Tip => (c(0x1a7f37, 0x3fb950), "ok", crate::i18n::t("Mẹo")),
+        BlockQuoteKind::Important => (c(0x8250df, 0xab7df8), "bell", crate::i18n::t("Quan trọng")),
+        BlockQuoteKind::Warning => (c(0x9a6700, 0xd29922), "alert", crate::i18n::t("Cảnh báo")),
+        BlockQuoteKind::Caution => (c(0xd1242f, 0xf85149), "alert", crate::i18n::t("Thận trọng")),
+    }
+}
+
+fn quote_ui(ui: &mut egui::Ui, kind: Option<BlockQuoteKind>, blocks: &[Block], env: &mut Env, cx: Cx) {
+    let p = env.p;
+    let bar = (cx.size * 0.25).round();
+    let alert = kind.map(|k| alert_style(k, p.dark));
+    let v = if alert.is_some() { 4 } else { 0 };
+    let r = egui::Frame::new().inner_margin(egui::Margin { left: (bar + cx.size).round().min(120.0) as i8, right: 0, top: v, bottom: v }).show(ui, |ui| {
+        if let Some((color, icon, title)) = alert {
+            ui.spacing_mut().interact_size.y = (cx.size * 1.5).round();
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, icon, 16.0, color);
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).size(cx.size).family(crate::theme::semibold()).color(color));
+            });
+            ui.add_space((cx.size * 0.4).round());
+        }
+        // Plain quotes are muted; alerts keep the body colour.
+        let fg = if alert.is_some() { cx.fg } else { p.fg2 };
+        blocks_ui(ui, blocks, env, Cx { fg, tight: false, ..cx }, None);
+    });
+    let rr = r.response.rect;
+    let color = alert.map_or(p.border, |a| a.0);
+    ui.painter().rect_filled(egui::Rect::from_min_max(rr.left_top(), egui::pos2(rr.left() + bar, rr.bottom())), 0.0, color);
+}
+
+/// Item numbers by nesting, like GitHub: 1. then i. then a.
+fn ordinal(n: u64, depth: usize) -> String {
+    match depth {
+        0 => n.to_string(),
+        1 => roman(n),
+        _ => alpha(n),
+    }
+}
+
+fn roman(mut n: u64) -> String {
+    if n == 0 || n >= 4000 {
+        return n.to_string();
+    }
+    let mut s = String::new();
+    for (v, r) in [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}
+
+fn alpha(mut n: u64) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let mut s = vec![];
+    while n > 0 {
+        n -= 1;
+        s.push(b'a' + (n % 26) as u8);
+        n /= 26;
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap_or_default()
+}
+
+fn list_ui(ui: &mut egui::Ui, start: Option<u64>, loose: bool, items: &[Item], env: &mut Env, cx: Cx) {
+    let p = env.p;
+    let size = cx.size;
+    let lh = (size * 1.5).round();
+    let font = egui::FontId::proportional(size);
+    let marks: Vec<String> = match start {
+        Some(n) => (0..items.len()).map(|k| format!("{}.", ordinal(n + k as u64, cx.depth))).collect(),
+        None => vec![],
+    };
+    // Numbers are right-aligned in a column wide enough for the longest one.
+    let widest = marks.iter().map(|m| ui.fonts_mut(|f| f.layout_no_wrap(m.clone(), font.clone(), p.fg).size().x)).fold(0.0, f32::max);
+    let col = (size * 1.6).max(widest + size * 0.5).round();
+    let inner = Cx { depth: cx.depth + 1, tight: !loose, center: false, ..cx };
+    for (k, it) in items.iter().enumerate() {
+        if k > 0 {
+            ui.add_space(if loose { size.round() } else { (size * 0.25).round() });
+        }
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(col, lh), egui::Sense::hover());
+            match (it.task, marks.get(k)) {
+                (Some(done), _) => checkbox(ui, r, done, size, p),
+                (None, Some(m)) => {
+                    ui.painter().text(egui::pos2(r.right() - size * 0.4, r.center().y), egui::Align2::RIGHT_CENTER, m, font.clone(), cx.fg);
+                }
+                (None, None) => bullet(ui, r, cx.depth, size, cx.fg),
+            }
+            ui.vertical(|ui| blocks_ui(ui, &it.blocks, env, inner, None));
+        });
+    }
+}
+
+/// Disc, circle, then square, by nesting.
+fn bullet(ui: &egui::Ui, r: egui::Rect, depth: usize, size: f32, color: Color32) {
+    let c = egui::pos2(r.right() - size * 0.6, r.center().y);
+    let rad = (size * 0.16).max(2.0);
+    match depth {
+        0 => {
+            ui.painter().circle_filled(c, rad, color);
+        }
+        1 => {
+            ui.painter().circle_stroke(c, rad, egui::Stroke::new(1.0, color));
+        }
+        _ => {
+            ui.painter().rect_filled(egui::Rect::from_center_size(c, egui::Vec2::splat(rad * 1.8)), 0.0, color);
+        }
+    }
+}
+
+fn checkbox(ui: &egui::Ui, r: egui::Rect, done: bool, size: f32, p: &Palette) {
+    let b = egui::Rect::from_center_size(egui::pos2(r.right() - size * 0.75, r.center().y), egui::Vec2::splat(size.round()));
+    if done {
+        ui.painter().rect_filled(b, 3.0, p.accent);
+        crate::icons::paint(ui, b, "check", (size * 0.85).round(), Color32::WHITE);
+    } else {
+        ui.painter().rect_stroke(b, 3.0, egui::Stroke::new(1.0, p.fg3), egui::StrokeKind::Inside);
+    }
+}
+
+/// Column widths: natural widths when they fit in `room`; otherwise narrow columns keep theirs
+/// and the wide ones share the rest, never below `min` (the table then scrolls).
+fn fit_columns(natural: &[f32], room: f32, min: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= room {
+        return natural.to_vec();
+    }
+    let mut w = natural.to_vec();
+    let mut fixed = vec![false; w.len()];
+    loop {
+        let free = fixed.iter().filter(|f| !**f).count();
+        if free == 0 {
+            break;
+        }
+        let used: f32 = w.iter().zip(&fixed).filter(|(_, f)| **f).map(|(x, _)| x).sum();
+        let share = ((room - used) / free as f32).max(min);
+        let mut changed = false;
+        for (i, f) in fixed.iter_mut().enumerate() {
+            if !*f && natural[i] <= share {
+                *f = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            for (x, f) in w.iter_mut().zip(&fixed) {
+                if !*f {
+                    *x = share.floor();
+                }
+            }
+            break;
+        }
+    }
+    w
+}
+
+/// A GitHub-style table: cell borders, bold header, shaded even rows, column alignment; wider
+/// than the column, it scrolls sideways.
+fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[Vec<Vec<Run>>], env: &mut Env, cx: Cx, salt: u64) {
+    let p = env.p;
+    let lh = (cx.size * 1.5).round();
+    let cols = rows.iter().map(Vec::len).chain([head.len()]).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    let (px, py) = ((cx.size * 0.85).round(), (cx.size * 0.4).round());
+    let all: Vec<&[Vec<Run>]> = std::iter::once(head).chain(rows.iter().map(Vec::as_slice)).collect();
+    let mut natural = vec![0.0f32; cols];
+    for (r, row) in all.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            natural[c] = natural[c].max(runs_width(ui, cell, env, cx, lh, r == 0).ceil());
+        }
+    }
+    let chrome = cols as f32 * (2.0 * px + 1.0) + 1.0;
+    let widths = fit_columns(&natural, ui.available_width() - chrome, (cx.size * 5.0).round());
+    let total = widths.iter().sum::<f32>() + chrome;
+    let stripe = crate::theme::mix(p.bg, p.bg2, 0.75);
+    let stroke = egui::Stroke::new(1.0, p.border);
+    egui::ScrollArea::horizontal().id_salt(("md-table", salt)).show(ui, |ui| {
+        let o = ui.cursor().min;
+        // Row shading goes under the text: reserve its place in the paint list first.
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let mut fills = vec![];
+        let mut lines = vec![o.y];
+        let mut y = o.y + 1.0;
+        for (r, row) in all.iter().enumerate() {
+            let mut h = lh;
+            let mut x = o.x + 1.0;
+            for (c, w) in widths.iter().enumerate() {
+                if let Some(cell) = row.get(c) {
+                    let rect = egui::Rect::from_min_size(egui::pos2(x + px, y + py), egui::vec2(*w, lh));
+                    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("md-cell", r, c)).layout(egui::Layout::top_down(egui::Align::Min)));
+                    let a = match align.get(c) {
+                        Some(Alignment::Center) => 0.5,
+                        Some(Alignment::Right) => 1.0,
+                        _ => 0.0,
+                    };
+                    inline_ui(&mut cell_ui, cell, env, cx, lh, r == 0, a);
+                    h = h.max(cell_ui.min_rect().height());
+                }
+                x += w + 2.0 * px + 1.0;
+            }
+            let rh = (h + 2.0 * py).round();
+            if r > 0 && r % 2 == 0 {
+                fills.push(egui::Shape::rect_filled(egui::Rect::from_min_size(egui::pos2(o.x, y), egui::vec2(total, rh)), 0.0, stripe));
+            }
+            y += rh + 1.0;
+            lines.push(y - 1.0);
+        }
+        ui.painter().set(bg, egui::Shape::Vec(fills));
+        let right = o.x + total;
+        for &ly in &lines {
+            ui.painter().hline(o.x..=right, ly + 0.5, stroke);
+        }
+        let mut x = o.x;
+        ui.painter().vline(x + 0.5, o.y..=y, stroke);
+        for w in &widths {
+            x += w + 2.0 * px + 1.0;
+            ui.painter().vline(x + 0.5, o.y..=y, stroke);
+        }
+        ui.allocate_rect(egui::Rect::from_min_max(o, egui::pos2(right, y)), egui::Sense::hover());
+    });
+}
+
+fn details_ui(ui: &mut egui::Ui, summary: &[Run], open: bool, blocks: &[Block], env: &mut Env, cx: Cx) {
+    let title: String = summary.iter().map(|r| r.text.as_str()).collect();
+    let title = if title.trim().is_empty() { "…".to_string() } else { title.trim().to_string() };
+    let salt = ("md-details", key_of(&title));
+    egui::CollapsingHeader::new(RichText::new(title).size(cx.size).color(cx.fg)).id_salt(salt).default_open(open).show(ui, |ui| {
+        ui.add_space((cx.size * 0.5).round());
+        blocks_ui(ui, blocks, env, Cx { tight: false, center: false, ..cx }, None);
+    });
+}
+
+/// Footnotes at the end: a line, then a small numbered list, each with a "↩" back link.
+fn footnotes_ui(ui: &mut egui::Ui, notes: &[(String, Vec<Block>)], env: &mut Env, cx: Cx) {
+    let p = env.p;
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, egui::Stroke::new(1.0, p.border));
+    ui.add_space(cx.size.round());
+    let fx = Cx { fg: p.fg2, size: (cx.size * 0.86).round(), depth: 0, center: false, tight: false };
+    let lh = (fx.size * 1.5).round();
+    let font = egui::FontId::proportional(fx.size);
+    for (k, (label, blocks)) in notes.iter().enumerate() {
+        if k > 0 {
+            ui.add_space((fx.size * 0.5).round());
+        }
+        let top = ui.cursor().top();
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2((fx.size * 2.0).round(), lh), egui::Sense::hover());
+            ui.painter().text(egui::pos2(r.right() - fx.size * 0.4, r.center().y), egui::Align2::RIGHT_CENTER, format!("{}.", k + 1), font.clone(), fx.fg);
+            ui.vertical(|ui| {
+                let back = [Run { text: " ".into(), ..Default::default() }, Run { text: "↩".into(), link: Some(format!("#fnref-{label}")), ..Default::default() }];
+                match blocks.split_last() {
+                    Some((Block::Para(runs), rest)) => {
+                        blocks_ui(ui, rest, env, fx, None);
+                        if !rest.is_empty() {
+                            ui.add_space(fx.size.round());
+                        }
+                        let all: Vec<Run> = runs.iter().cloned().chain(back).collect();
+                        inline_ui(ui, &all, env, fx, lh, false, 0.0);
+                    }
+                    _ => {
+                        blocks_ui(ui, blocks, env, fx, None);
+                        inline_ui(ui, &back, env, fx, lh, false, 0.0);
+                    }
+                }
+            });
+        });
+        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+        reveal(ui, &format!("fn-{label}"), rect, egui::Align::Center);
+    }
+}
+
+fn anchor_id() -> egui::Id {
+    egui::Id::NULL.with("md-preview-anchor")
+}
+
+/// The `#anchor` a link asked to scroll to, not reached yet.
+fn pending_anchor(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).map(|a| a.0)
+}
+
+/// Scrolls `rect` into view when it is the pending anchor.
+fn reveal(ui: &egui::Ui, name: &str, rect: egui::Rect, align: egui::Align) {
+    if pending_anchor(ui.ctx()).as_deref() == Some(name) {
+        ui.ctx().data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
+        ui.scroll_to_rect(rect, Some(align));
+    }
+}
+
+/// A clicked link: `#anchor` scrolls the preview; web links and files go to the caller, files
+/// as absolute paths so it can open them in the editor.
+fn follow(ui: &egui::Ui, url: &str, env: &mut Env) {
+    if let Some(frag) = url.strip_prefix('#') {
+        let ctx = ui.ctx();
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(anchor_id(), (pct_decode(frag).to_lowercase(), pass)));
+        ctx.request_repaint();
+        return;
+    }
+    let target = if is_remote(url) { url.to_string() } else { resolve(env.base.as_deref(), url).map_or_else(|| url.to_string(), |p| p.to_string_lossy().into_owned()) };
+    env.click = Some(Click::Link(target));
+}
+
+fn is_remote(url: &str) -> bool {
+    url.contains("://") || url.starts_with("data:") || url.starts_with("mailto:") || url.starts_with("//")
+}
+
+/// The file a relative link or image points at: relative to the Markdown file's folder, or to the
+/// repository root when it starts with `/` (as on GitHub).
+fn resolve(base: Option<&Path>, url: &str) -> Option<PathBuf> {
+    let path = pct_decode(url.split(['?', '#']).next().unwrap_or(url));
+    if path.is_empty() {
+        return None;
+    }
+    let full = if let Some(rest) = path.strip_prefix(['/', '\\']) {
+        repo_root(base?).join(rest)
+    } else if Path::new(&path).is_absolute() {
+        PathBuf::from(&path)
+    } else {
+        base?.join(&path)
+    };
+    Some(normalize(&full))
+}
+
+fn repo_root(dir: &Path) -> PathBuf {
+    dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir).to_path_buf()
+}
+
+/// Folds `.` and `..` so the editor sees the same path as when the file is opened from the tree.
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn lang_of(l: &str) -> Lang {
@@ -423,85 +1769,71 @@ fn lang_of(l: &str) -> Lang {
         "lua" => Lang::Lua,
         "md" | "markdown" => Lang::Markdown,
         "dockerfile" => Lang::Dockerfile,
-        _ => Lang::Plain,
+        // Other names are often file extensions (h, hpp, kts, htm, less…).
+        _ => Lang::from_path(Path::new(&format!("x.{l}"))),
     }
 }
 
-fn runs_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, size: f32, strong: bool) {
-    ui.horizontal_wrapped(|ui| runs_inline(ui, runs, env, size, strong));
+fn image_label(url: &str, alt: &str) -> String {
+    format!("🖼 {}", if alt.is_empty() { url } else { alt })
 }
 
-/// Table cells: one line, no wrapping.
-fn cell_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, size: f32, strong: bool) {
-    ui.horizontal(|ui| runs_inline(ui, runs, env, size, strong));
+fn image_key(path: &Path) -> u64 {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    key_of(("img", path, mtime))
 }
 
-fn runs_inline(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, size: f32, strong: bool) {
-    let p = env.p;
-    {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-        for r in runs {
-            if let Some(url) = &r.image {
-                image_ui(ui, url, &r.text, env);
-                continue;
-            }
-            let mut t = RichText::new(&r.text).size(if r.code { size * 0.92 } else { size });
-            if r.strong || strong {
-                t = t.family(crate::theme::semibold());
-            }
-            if r.italic {
-                t = t.italics();
-            }
-            if r.strike {
-                t = t.strikethrough();
-            }
-            if r.code {
-                t = t.monospace().background_color(p.bg2).color(if p.dark { Color32::from_rgb(0xce, 0x91, 0x78) } else { Color32::from_rgb(0xa3, 0x15, 0x15) });
-            } else if strong {
-                t = t.color(p.fg);
-            }
-            match &r.link {
-                Some(url) => {
-                    let resp = ui.link(t.color(p.accent)).on_hover_text(url);
-                    if resp.clicked() {
-                        env.click = Some(Click::Link(url.clone()));
-                    }
-                }
-                None => {
-                    ui.label(t);
-                }
-            }
+/// Drawn width of an image run (for centring and table columns).
+fn image_width(ui: &egui::Ui, r: &Run, url: &str, env: &Env, cx: Cx) -> f32 {
+    let local = if is_remote(url) { None } else { resolve(env.base.as_deref(), url).filter(|p| p.is_file()) };
+    match local {
+        Some(path) => r.width.or_else(|| env.images.peek(image_key(&path)).map(|s| s.x)).unwrap_or(cx.size),
+        None => {
+            let job = run_job(&Run { link: Some(String::new()), ..Default::default() }, &image_label(url, &r.text), env.p, cx, (cx.size * 1.5).round(), false);
+            ui.fonts_mut(|f| f.layout_job(job)).size().x
         }
     }
 }
 
-fn image_ui(ui: &mut egui::Ui, url: &str, alt: &str, env: &mut Env) {
+fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
     let p = env.p;
-    let local = if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:") {
-        None
-    } else {
-        let rel = url.split(['?', '#']).next().unwrap_or(url).replace('/', "\\");
-        let path = PathBuf::from(&rel);
-        Some(if path.is_absolute() { path } else { env.base.clone().unwrap_or_default().join(rel) })
-    };
+    let alt = r.text.as_str();
+    let local = if is_remote(url) { None } else { resolve(env.base.as_deref(), url) };
     let Some(path) = local.filter(|p| p.is_file()) else {
         // Remote images are not fetched: show the alt text as a link.
-        let resp = ui.link(RichText::new(format!("🖼 {}", if alt.is_empty() { url } else { alt })).color(p.accent)).on_hover_text(url);
+        let target = r.link.as_deref().unwrap_or(url);
+        let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &image_label(url, alt), p, cx, (cx.size * 1.5).round(), false);
+        let resp = ui.add(egui::Link::new(job)).on_hover_text(target);
         if resp.clicked() {
-            env.click = Some(Click::Link(url.to_string()));
+            follow(ui, target, env);
         }
         return;
     };
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let key = key_of(("img", &path, mtime));
+    let key = image_key(&path);
     let pc = path.clone();
     match env.images.get(ui.ctx(), key, move || load_image(&pc)) {
         None => {
             ui.spinner();
         }
         Some(Ok((tex, size))) => {
-            let w = size.x.min(ui.available_width().max(40.0));
-            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w, w * size.y / size.x.max(1.0)))).on_hover_text(alt);
+            // Natural size (or `<img width>`), never wider than the column.
+            let w = r.width.unwrap_or(size.x).min(ui.available_width().max(40.0));
+            let mut img = egui::Image::new(&tex).fit_to_exact_size(egui::vec2(w, w * size.y / size.x.max(1.0)));
+            if r.link.is_some() {
+                img = img.sense(egui::Sense::click());
+            }
+            let mut resp = ui.add(img);
+            if !alt.is_empty() {
+                resp = resp.on_hover_text(alt);
+            }
+            if let Some(link) = &r.link {
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    follow(ui, link, env);
+                }
+            }
         }
         Some(Err(e)) => {
             ui.label(RichText::new(format!("🖼 {alt} ({e})")).color(p.fg3));
@@ -532,5 +1864,178 @@ fn diagram_ui(ui: &mut egui::Ui, code: &str, env: &mut Env) {
                 ui.label(RichText::new(format!("Mermaid: {e}")).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(t: &str) -> Run {
+        Run { text: t.into(), ..Default::default() }
+    }
+
+    fn para(t: &str) -> Block {
+        Block::Para(vec![run(t)])
+    }
+
+    fn item(blocks: Vec<Block>) -> Item {
+        Item { task: None, blocks }
+    }
+
+    fn text(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn alerts_become_typed_quotes() {
+        let b = parse("> [!NOTE]\n> Read this.\n\n> [!WARNING]\n> Hot.\n\n> Plain quote.\n");
+        assert_eq!(
+            b,
+            vec![
+                Block::Quote { kind: Some(BlockQuoteKind::Note), blocks: vec![para("Read this.")] },
+                Block::Quote { kind: Some(BlockQuoteKind::Warning), blocks: vec![para("Hot.")] },
+                Block::Quote { kind: None, blocks: vec![para("Plain quote.")] },
+            ]
+        );
+    }
+
+    #[test]
+    fn footnotes_are_numbered_by_first_reference() {
+        let b = parse("Alpha[^a] beta[^b] gamma[^a].\n\n[^b]: Second note.\n[^a]: First note.\n");
+        let fref = |n: &str, l: &str| Run { text: n.into(), sup: true, link: Some(format!("#fn-{l}")), ..Default::default() };
+        assert_eq!(
+            b,
+            vec![
+                Block::Para(vec![run("Alpha"), fref("1", "a"), run(" beta"), fref("2", "b"), run(" gamma"), fref("1", "a"), run(".")]),
+                Block::Footnotes(vec![("a".into(), vec![para("First note.")]), ("b".into(), vec![para("Second note.")])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn strikethrough_runs() {
+        let b = parse("a ~~b~~ c\n");
+        assert_eq!(b, vec![Block::Para(vec![run("a "), Run { text: "b".into(), strike: true, ..Default::default() }, run(" c")])]);
+    }
+
+    #[test]
+    fn table_keeps_column_alignment() {
+        let b = parse("| a | b | c | d |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n");
+        assert_eq!(b.len(), 1);
+        let Block::Table { align, head, rows } = &b[0] else { panic!("{:?}", b[0]) };
+        assert_eq!(align, &vec![Alignment::Left, Alignment::Center, Alignment::Right, Alignment::None]);
+        assert_eq!(head.iter().map(|c| text(c)).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].iter().map(|c| text(c)).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn nested_lists_keep_structure_and_start() {
+        let b = parse("1. one\n2. two\n   - x\n   - y\n3. three\n");
+        assert_eq!(
+            b,
+            vec![Block::List {
+                start: Some(1),
+                loose: false,
+                items: vec![
+                    item(vec![para("one")]),
+                    item(vec![para("two"), Block::List { start: None, loose: false, items: vec![item(vec![para("x")]), item(vec![para("y")])] }]),
+                    item(vec![para("three")]),
+                ],
+            }]
+        );
+        let b = parse("3. c\n4. d\n");
+        assert!(matches!(&b[0], Block::List { start: Some(3), .. }));
+    }
+
+    #[test]
+    fn task_lists_and_loose_lists() {
+        let b = parse("- [x] done\n- [ ] todo\n");
+        assert_eq!(
+            b,
+            vec![Block::List {
+                start: None,
+                loose: false,
+                items: vec![Item { task: Some(true), blocks: vec![para("done")] }, Item { task: Some(false), blocks: vec![para("todo")] }],
+            }]
+        );
+        let b = parse("- a\n\n- b\n");
+        assert!(matches!(&b[0], Block::List { loose: true, items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn heading_slugs_like_github() {
+        let b = parse("# Hello World\n\n## Hello World\n\n### Cài đặt nhanh!\n");
+        let slugs: Vec<&str> = b
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { slug, .. } => Some(slug.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slugs, ["hello-world", "hello-world-1", "cài-đặt-nhanh"]);
+    }
+
+    #[test]
+    fn html_centres_headings_and_images() {
+        let b = parse("<p align=\"center\">\n  <img src=\"logo.png\" alt=\"Logo\" width=\"120\">\n</p>\n\nText\n");
+        assert_eq!(
+            b,
+            vec![
+                Block::Center(vec![Block::Para(vec![Run { text: "Logo".into(), image: Some("logo.png".into()), width: Some(120.0), ..Default::default() }])]),
+                para("Text"),
+            ]
+        );
+        let b = parse("<h1 align=\"center\">My App</h1>\n");
+        assert_eq!(b, vec![Block::Center(vec![Block::Heading { level: 1, runs: vec![run("My App")], slug: "my-app".into() }])]);
+    }
+
+    #[test]
+    fn html_div_wraps_markdown() {
+        let b = parse("<div align=\"center\">\n\n# Title\n\n</div>\n\nAfter\n");
+        assert_eq!(b, vec![Block::Center(vec![Block::Heading { level: 1, runs: vec![run("Title")], slug: "title".into() }]), para("After")]);
+    }
+
+    #[test]
+    fn html_details_and_comments() {
+        let b = parse("<!-- hidden -->\n\n<details>\n<summary>More</summary>\n\nHidden text\n\n</details>\n");
+        assert_eq!(b, vec![Block::Details { summary: vec![run("More")], open: false, blocks: vec![para("Hidden text")] }]);
+    }
+
+    #[test]
+    fn inline_html_and_html_text() {
+        let b = parse("Press <kbd>Ctrl</kbd>+<kbd>C</kbd><br>now\n");
+        let Block::Para(runs) = &b[0] else { panic!("{:?}", b[0]) };
+        assert_eq!(text(runs), "Press Ctrl+C\nnow");
+        assert!(runs.iter().any(|r| r.code && r.text == "Ctrl"));
+        let b = parse("<div>\nSome <b>bold</b> text\n</div>\n");
+        assert_eq!(b, vec![Block::Para(vec![run("Some "), Run { text: "bold".into(), strong: true, ..Default::default() }, run(" text")])]);
+    }
+
+    #[test]
+    fn bare_urls_become_links() {
+        let b = parse("Visit https://example.com/a_(b). Or www.rust-lang.org!\n");
+        let Block::Para(runs) = &b[0] else { panic!("{:?}", b[0]) };
+        let links: Vec<(&str, &str)> = runs.iter().filter_map(|r| Some((r.text.as_str(), r.link.as_deref()?))).collect();
+        assert_eq!(links, [("https://example.com/a_(b)", "https://example.com/a_(b)"), ("www.rust-lang.org", "http://www.rust-lang.org")]);
+        assert_eq!(text(runs), "Visit https://example.com/a_(b). Or www.rust-lang.org!");
+    }
+
+    #[test]
+    fn front_matter_is_a_yaml_block() {
+        let b = parse("---\ntitle: Hi\n---\n# Doc\n");
+        assert_eq!(b, vec![Block::Code { lang: "yaml".into(), text: "title: Hi\n".into() }, Block::Heading { level: 1, runs: vec![run("Doc")], slug: "doc".into() }]);
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(ordinal(4, 0), "4");
+        assert_eq!(ordinal(4, 1), "iv");
+        assert_eq!(ordinal(28, 2), "ab");
+        assert_eq!(pct_decode("a%20b%C3%A0"), "a bà");
+        assert_eq!(decode_entities("&lt;a&gt; &amp; &#233;&#x41; &bogus;"), "<a> & éA &bogus;");
+        assert_eq!(fit_columns(&[50.0, 400.0, 300.0], 400.0, 60.0), vec![50.0, 175.0, 175.0]);
+        assert_eq!(fit_columns(&[50.0, 60.0], 400.0, 60.0), vec![50.0, 60.0]);
     }
 }
