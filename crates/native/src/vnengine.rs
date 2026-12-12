@@ -148,7 +148,7 @@ impl Word {
             .iter()
             .enumerate()
             .map(|(i, l)| {
-                let c = if Some(i) == at { toned(base(l), self.tone) } else { base(l) };
+                let c = if Some(i) == at { toned(self.shown(i), self.tone) } else { self.shown(i) };
                 if l.up {
                     c.to_uppercase().next().unwrap_or(c)
                 } else {
@@ -160,7 +160,19 @@ impl Word {
 
     /// The letters without tone, lower case, for the spelling check.
     fn plain(&self) -> String {
-        self.ls.iter().map(base).collect()
+        (0..self.ls.len()).map(|i| self.shown(i)).collect()
+    }
+
+    /// The letter at `i` as shown. "ươ" that ends a word after a consonant is written "uơ"
+    /// (thuở, huơ, khuơ): no word ends in "ươ", and one more letter (ng, i, u, c…) brings the
+    /// horn on the u back (thương, người).
+    fn shown(&self, i: usize) -> char {
+        let l = &self.ls[i];
+        let n = self.ls.len();
+        if l.c == 'u' && l.m == Mark::Horn && i > 0 && i + 2 == n && !is_vowel(self.ls[i - 1].c) && self.ls[i + 1].c == 'o' && self.ls[i + 1].m == Mark::Horn {
+            return 'u';
+        }
+        base(l)
     }
 }
 
@@ -486,6 +498,77 @@ mod tests {
 
     fn vni(keys: &str) -> String {
         render(&keys.chars().collect::<Vec<_>>(), &Opts { method: Method::Vni, ..Default::default() })
+    }
+
+    #[test]
+    fn telex_more_words() {
+        let mut bad = vec![];
+        for (k, want) in [
+            ("vieetj", "việt"),
+            ("tieesng", "tiếng"),
+            ("nguwowfi", "người"),
+            ("dduowcj", "được"),
+            ("dduocwj", "được"),
+            ("huwowngs", "hướng"),
+            ("truwowngf", "trường"),
+            ("truowngf", "trường"),
+            ("nhuwng", "nhưng"),
+            ("cuar", "của"),
+            ("ddaau", "đâu"),
+            ("nuwowcs", "nước"),
+            ("giowf", "giờ"),
+            ("quyeets", "quyết"),
+            ("khoer", "khoẻ"),
+            ("tuooir", "tuổi"),
+            ("mooix", "mỗi"),
+            ("lamf", "làm"),
+            ("thees", "thế"),
+            ("nhieeuf", "nhiều"),
+            ("cungx", "cũng"),
+            ("VIEEJT", "VIỆT"),
+            ("vieejtz", "viêt"),
+            ("hoir", "hỏi"),
+            ("ngayf", "ngày"),
+            ("tooi", "tôi"),
+            ("bajn", "bạn"),
+            ("xin", "xin"),
+            ("chaof", "chào"),
+            ("cuoois", "cuối"),
+            ("muoons", "muốn"),
+            ("ruwowuj", "rượu"),
+            ("khuyeenx", "khuyễn"),
+            ("oong", "ông"),
+            ("aanh", "ânh"),
+            ("ddoongf", "đồng"),
+            ("thuowr", "thuở"),
+            ("hufw", "hừ"),
+            ("huow", "huơ"),
+            ("khuowr", "khuở"),
+            ("thuowng", "thương"),
+            ("huowng", "hương"),
+            ("muowif", "mười"),
+            ("google", "google"),
+            ("text", "text"),
+            ("file", "file"),
+        ] {
+            let got = t(k);
+            if got != want {
+                bad.push(format!("{k} -> {got} (want {want})"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn vni_more_words() {
+        let mut bad = vec![];
+        for (k, want) in [("vie65t", "việt"), ("vie6t5", "việt"), ("d9u7o7c5", "được"), ("d9uo7c5", "được"), ("tie61ng", "tiếng"), ("nguo7i2", "người"), ("kho6ng", "không")] {
+            let got = vni(k);
+            if got != want {
+                bad.push(format!("{k} -> {got} (want {want})"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
