@@ -1,0 +1,1784 @@
+//! Toolbox page "Văn bản": a text utility with an input and an output pane that update live.
+//!
+//! Tools: case conversion (UPPER … CONSTANT_CASE), Vietnamese tools (remove accents, slugify,
+//! NFC / NFD for Vietnamese letters, TCVN3 (ABC) and VNI-Windows → Unicode), line tools (sort,
+//! reverse, dedupe, trim, prefix / suffix, numbering, shuffle), counts, find & replace (plain or
+//! regex) and a lorem ipsum generator (Latin and Vietnamese).
+//!
+//! All transformations live in `ops` as pure functions with unit tests; the page only wires them
+//! to the panes. Inputs over `BIG` bytes are transformed on a worker thread.
+
+use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc;
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+
+/// Above this many bytes of input the transformation runs off the UI thread.
+const BIG: usize = 256 * 1024;
+/// Below this width the panes stack and the category switch becomes a drop-down.
+const NARROW: f32 = 640.0;
+
+// ---- ops begin
+pub mod ops {
+    //! The transformations, pure and UI-free.
+
+    use std::cmp::Ordering;
+
+    // ---------- case conversion ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum Case {
+        Upper,
+        Lower,
+        Title,
+        Sentence,
+        Camel,
+        Pascal,
+        Snake,
+        Kebab,
+        Constant,
+    }
+
+    pub fn convert_case(s: &str, case: Case) -> String {
+        match case {
+            Case::Upper => s.to_uppercase(),
+            Case::Lower => s.to_lowercase(),
+            Case::Title => title_case(s),
+            Case::Sentence => sentence_case(s),
+            // Identifier styles work line by line, so a list of names converts name by name.
+            _ => map_lines(s, |l| identifier(l, case)),
+        }
+    }
+
+    /// Applies `f` to every line, keeping the line breaks (`\r\n` included) as they were.
+    fn map_lines(s: &str, mut f: impl FnMut(&str) -> String) -> String {
+        let mut out = String::with_capacity(s.len());
+        for piece in s.split_inclusive('\n') {
+            let (body, end) = split_eol(piece);
+            out.push_str(&f(body));
+            out.push_str(end);
+        }
+        out
+    }
+
+    fn split_eol(piece: &str) -> (&str, &str) {
+        if let Some(b) = piece.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = piece.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (piece, "")
+        }
+    }
+
+    fn word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '\'' || c == '’' || is_mark(c)
+    }
+
+    fn capitalize(w: &str) -> String {
+        let mut cs = w.chars();
+        match cs.next() {
+            Some(f) => f.to_uppercase().chain(cs.as_str().to_lowercase().chars()).collect(),
+            None => String::new(),
+        }
+    }
+
+    /// "xin CHÀO thế giới" → "Xin Chào Thế Giới".
+    pub fn title_case(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut start = true;
+        for c in s.chars() {
+            if word_char(c) {
+                if start && c.is_alphanumeric() {
+                    out.extend(c.to_uppercase());
+                    start = false;
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+            } else {
+                out.push(c);
+                start = true;
+            }
+        }
+        out
+    }
+
+    /// Lower case, with a capital at the start of the text, of each line and after . ! ? …
+    pub fn sentence_case(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut cap = true;
+        for c in s.chars() {
+            if cap && c.is_alphabetic() {
+                out.extend(c.to_uppercase());
+                cap = false;
+            } else {
+                out.extend(c.to_lowercase());
+                if matches!(c, '.' | '!' | '?' | '…' | '\n') {
+                    cap = true;
+                } else if c.is_alphanumeric() {
+                    cap = false;
+                }
+            }
+        }
+        out
+    }
+
+    /// Splits an identifier or a phrase into words: at anything not a letter or digit, between a
+    /// lower-case and an upper-case letter ("fooBar"), and at the end of an acronym ("XMLHttp").
+    pub fn split_words(s: &str) -> Vec<String> {
+        let cs: Vec<char> = s.chars().collect();
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        for (i, &c) in cs.iter().enumerate() {
+            if !(c.is_alphanumeric() || is_mark(c)) {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            if !cur.is_empty() && c.is_uppercase() {
+                let prev = cs[i - 1];
+                let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
+                if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+        words
+    }
+
+    fn identifier(line: &str, case: Case) -> String {
+        let words = split_words(line);
+        match case {
+            Case::Camel => words.iter().enumerate().map(|(i, w)| if i == 0 { w.to_lowercase() } else { capitalize(w) }).collect(),
+            Case::Pascal => words.iter().map(|w| capitalize(w)).collect(),
+            Case::Snake => words.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("_"),
+            Case::Kebab => words.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("-"),
+            Case::Constant => words.iter().map(|w| w.to_uppercase()).collect::<Vec<_>>().join("_"),
+            _ => line.to_string(),
+        }
+    }
+
+    // ---------- Vietnamese ----------
+
+    /// Each row: a vowel with no tone, then grave, acute, hook above, tilde, dot below.
+    const ROWS: [&str; 12] = ["aàáảãạ", "ăằắẳẵặ", "âầấẩẫậ", "eèéẻẽẹ", "êềếểễệ", "iìíỉĩị", "oòóỏõọ", "ôồốổỗộ", "ơờớởỡợ", "uùúủũụ", "ưừứửữự", "yỳýỷỹỵ"];
+    /// The plain letter and the modifier of each row of `ROWS`.
+    const ROW_BASE: [(char, Option<char>); 12] = [
+        ('a', None),
+        ('a', Some(BREVE)),
+        ('a', Some(CIRC)),
+        ('e', None),
+        ('e', Some(CIRC)),
+        ('i', None),
+        ('o', None),
+        ('o', Some(CIRC)),
+        ('o', Some(HORN)),
+        ('u', None),
+        ('u', Some(HORN)),
+        ('y', None),
+    ];
+    pub const GRAVE: char = '\u{300}';
+    pub const ACUTE: char = '\u{301}';
+    pub const HOOK: char = '\u{309}';
+    pub const TILDE: char = '\u{303}';
+    pub const DOT: char = '\u{323}';
+    pub const CIRC: char = '\u{302}';
+    pub const BREVE: char = '\u{306}';
+    pub const HORN: char = '\u{31B}';
+    /// The tones in the column order of `ROWS` (column 0 has none).
+    const TONES: [char; 5] = [GRAVE, ACUTE, HOOK, TILDE, DOT];
+
+    pub fn is_mark(c: char) -> bool {
+        ('\u{300}'..='\u{36F}').contains(&c)
+    }
+
+    /// The canonical combining class of a mark (the ones Vietnamese uses; 230 for the rest).
+    fn ccc(c: char) -> u8 {
+        match c {
+            HORN => 216,
+            DOT | '\u{324}'..='\u{329}' => 220,
+            _ => 230,
+        }
+    }
+
+    /// A Vietnamese vowel split into (plain letter in its case, modifier, tone).
+    fn split_vowel(c: char) -> Option<(char, Option<char>, Option<char>)> {
+        let lower = if c.is_uppercase() { c.to_lowercase().next()? } else { c };
+        for (r, row) in ROWS.iter().enumerate() {
+            if let Some(col) = row.chars().position(|x| x == lower) {
+                let (base, m) = ROW_BASE[r];
+                let base = if c.is_uppercase() { base.to_ascii_uppercase() } else { base };
+                return Some((base, m, if col == 0 { None } else { Some(TONES[col - 1]) }));
+            }
+        }
+        None
+    }
+
+    /// The precomposed letter for a plain vowel, a modifier and a tone, if Vietnamese has it.
+    fn join_vowel(base: char, m: Option<char>, tone: Option<char>) -> Option<char> {
+        let lower = base.to_ascii_lowercase();
+        let r = ROW_BASE.iter().position(|&(b, mm)| b == lower && mm == m)?;
+        let col = match tone {
+            None => 0,
+            Some(t) => TONES.iter().position(|&x| x == t)? + 1,
+        };
+        let c = ROWS[r].chars().nth(col)?;
+        Some(if base.is_ascii_uppercase() { c.to_uppercase().next().unwrap_or(c) } else { c })
+    }
+
+    /// Decomposed form (NFD) for Vietnamese letters: "ệ" → "e" + U+0323 + U+0302.
+    /// Runs of combining marks are put in canonical order.
+    pub fn to_nfd(s: &str) -> String {
+        let mut out: Vec<char> = Vec::with_capacity(s.len() + s.len() / 2);
+        for c in s.chars() {
+            match split_vowel(c) {
+                Some((b, m, tone)) if m.is_some() || tone.is_some() => {
+                    out.push(b);
+                    out.extend(m);
+                    out.extend(tone);
+                }
+                _ => out.push(c),
+            }
+        }
+        // Canonical ordering: a stable sort of each run of marks by combining class.
+        let mut i = 0;
+        while i < out.len() {
+            if is_mark(out[i]) {
+                let start = i;
+                while i < out.len() && is_mark(out[i]) {
+                    i += 1;
+                }
+                out[start..i].sort_by_key(|&c| ccc(c));
+            } else {
+                i += 1;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Precomposed form (NFC) for Vietnamese letters, also from the "composite" form old Windows
+    /// keyboards typed (a precomposed "ê" followed by a combining tone).
+    pub fn to_nfc(s: &str) -> String {
+        let d: Vec<char> = to_nfd(s).chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < d.len() {
+            let c = d[i];
+            let mut j = i + 1;
+            while j < d.len() && is_mark(d[j]) {
+                j += 1;
+            }
+            if j > i + 1 && "aeiouyAEIOUY".contains(c) {
+                let marks = &d[i + 1..j];
+                let m: Vec<char> = marks.iter().copied().filter(|x| matches!(*x, CIRC | BREVE | HORN)).collect();
+                let tn: Vec<char> = marks.iter().copied().filter(|x| TONES.contains(x)).collect();
+                let rest = marks.len() - m.len() - tn.len();
+                if m.len() <= 1 && tn.len() <= 1 && rest == 0 {
+                    if let Some(v) = join_vowel(c, m.first().copied(), tn.first().copied()) {
+                        out.push(v);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.extend(&d[i..j]);
+            i = j;
+        }
+        out
+    }
+
+    /// Accented Latin letters of other languages, folded to ASCII by `remove_accents`.
+    const FOLD: &[(&str, &str)] = &[
+        ("äåāą", "a"),
+        ("ÄÅĀĄ", "A"),
+        ("çćč", "c"),
+        ("ÇĆČ", "C"),
+        ("ëēęě", "e"),
+        ("ËĒĘĚ", "E"),
+        ("îïī", "i"),
+        ("ÎÏĪ", "I"),
+        ("ñńň", "n"),
+        ("ÑŃŇ", "N"),
+        ("öøō", "o"),
+        ("ÖØŌ", "O"),
+        ("ûüūů", "u"),
+        ("ÛÜŪŮ", "U"),
+        ("ÿ", "y"),
+        ("Ÿ", "Y"),
+        ("śš", "s"),
+        ("ŚŠ", "S"),
+        ("źżž", "z"),
+        ("ŹŻŽ", "Z"),
+        ("ł", "l"),
+        ("Ł", "L"),
+        ("ß", "ss"),
+        ("æ", "ae"),
+        ("Æ", "AE"),
+        ("œ", "oe"),
+        ("Œ", "OE"),
+    ];
+
+    /// "Tiếng Việt, Đà Nẵng" → "Tieng Viet, Da Nang".
+    pub fn remove_accents(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in to_nfd(s).chars() {
+            match c {
+                'đ' => out.push('d'),
+                'Đ' => out.push('D'),
+                c if is_mark(c) => {}
+                c if c.is_ascii() => out.push(c),
+                c => match FOLD.iter().find(|(from, _)| from.contains(c)) {
+                    Some((_, to)) => out.push_str(to),
+                    None => out.push(c),
+                },
+            }
+        }
+        out
+    }
+
+    /// "Xin chào thế giới!" → "xin-chao-the-gioi", line by line.
+    pub fn slugify(s: &str) -> String {
+        map_lines(s, slug_line)
+    }
+
+    pub fn slug_line(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in remove_accents(s).chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        while out.ends_with('-') {
+            out.pop();
+        }
+        out
+    }
+
+    /// TCVN3 (ABC, the ".Vn" fonts) as its bytes read in Latin-1, and the Unicode of each.
+    const TCVN3: &[(char, char)] = &[
+        ('\u{B5}', 'à'), ('\u{B6}', 'ả'), ('\u{B7}', 'ã'), ('\u{B8}', 'á'), ('\u{B9}', 'ạ'),
+        ('\u{A8}', 'ă'), ('\u{BB}', 'ằ'), ('\u{BC}', 'ẳ'), ('\u{BD}', 'ẵ'), ('\u{BE}', 'ắ'), ('\u{C6}', 'ặ'),
+        ('\u{A9}', 'â'), ('\u{C7}', 'ầ'), ('\u{C8}', 'ẩ'), ('\u{C9}', 'ẫ'), ('\u{CA}', 'ấ'), ('\u{CB}', 'ậ'),
+        ('\u{AE}', 'đ'),
+        ('\u{CC}', 'è'), ('\u{CE}', 'ẻ'), ('\u{CF}', 'ẽ'), ('\u{D0}', 'é'), ('\u{D1}', 'ẹ'),
+        ('\u{AA}', 'ê'), ('\u{D2}', 'ề'), ('\u{D3}', 'ể'), ('\u{D4}', 'ễ'), ('\u{D5}', 'ế'), ('\u{D6}', 'ệ'),
+        ('\u{D7}', 'ì'), ('\u{D8}', 'ỉ'), ('\u{DC}', 'ĩ'), ('\u{DD}', 'í'), ('\u{DE}', 'ị'),
+        ('\u{DF}', 'ò'), ('\u{E1}', 'ỏ'), ('\u{E2}', 'õ'), ('\u{E3}', 'ó'), ('\u{E4}', 'ọ'),
+        ('\u{AB}', 'ô'), ('\u{E5}', 'ồ'), ('\u{E6}', 'ổ'), ('\u{E7}', 'ỗ'), ('\u{E8}', 'ố'), ('\u{E9}', 'ộ'),
+        ('\u{AC}', 'ơ'), ('\u{EA}', 'ờ'), ('\u{EB}', 'ở'), ('\u{EC}', 'ỡ'), ('\u{ED}', 'ớ'), ('\u{EE}', 'ợ'),
+        ('\u{EF}', 'ù'), ('\u{F1}', 'ủ'), ('\u{F2}', 'ũ'), ('\u{F3}', 'ú'), ('\u{F4}', 'ụ'),
+        ('\u{AD}', 'ư'), ('\u{F5}', 'ừ'), ('\u{F6}', 'ử'), ('\u{F7}', 'ữ'), ('\u{F8}', 'ứ'), ('\u{F9}', 'ự'),
+        ('\u{FA}', 'ỳ'), ('\u{FB}', 'ỷ'), ('\u{FC}', 'ỹ'), ('\u{FD}', 'ý'), ('\u{FE}', 'ỵ'),
+        ('\u{A1}', 'Ă'), ('\u{A2}', 'Â'), ('\u{A3}', 'Ê'), ('\u{A4}', 'Ô'), ('\u{A5}', 'Ơ'), ('\u{A6}', 'Ư'), ('\u{A7}', 'Đ'),
+    ];
+
+    /// Text typed in a TCVN3 (ABC) font and pasted as Latin-1: "TiÕng ViÖt" → "Tiếng Việt".
+    pub fn tcvn3_to_unicode(s: &str) -> String {
+        s.chars().map(|c| TCVN3.iter().find(|x| x.0 == c).map_or(c, |x| x.1)).collect()
+    }
+
+    /// VNI-Windows: the second byte after a vowel, read in Latin-1, as (modifier, tone).
+    fn vni_mark(c: char) -> Option<(Option<char>, Option<char>)> {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        Some(match lower {
+            'ù' => (None, Some(ACUTE)),
+            'ø' => (None, Some(GRAVE)),
+            'û' => (None, Some(HOOK)),
+            'õ' => (None, Some(TILDE)),
+            'ï' => (None, Some(DOT)),
+            'â' => (Some(CIRC), None),
+            'á' => (Some(CIRC), Some(ACUTE)),
+            'à' => (Some(CIRC), Some(GRAVE)),
+            'å' => (Some(CIRC), Some(HOOK)),
+            'ã' => (Some(CIRC), Some(TILDE)),
+            'ä' => (Some(CIRC), Some(DOT)),
+            'ê' => (Some(BREVE), None),
+            'é' => (Some(BREVE), Some(ACUTE)),
+            'è' => (Some(BREVE), Some(GRAVE)),
+            'ú' => (Some(BREVE), Some(HOOK)),
+            'ü' => (Some(BREVE), Some(TILDE)),
+            'ë' => (Some(BREVE), Some(DOT)),
+            _ => return None,
+        })
+    }
+
+    /// A VNI-Windows vowel byte as (plain letter, modifier): "ô" is ơ and "ö" is ư.
+    fn vni_base(c: char) -> Option<(char, Option<char>)> {
+        match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'A' | 'E' | 'I' | 'O' | 'U' | 'Y' => Some((c, None)),
+            'ô' => Some(('o', Some(HORN))),
+            'Ô' => Some(('O', Some(HORN))),
+            'ö' => Some(('u', Some(HORN))),
+            'Ö' => Some(('U', Some(HORN))),
+            _ => None,
+        }
+    }
+
+    /// Text typed in a VNI-Windows font and pasted as Latin-1: "Tieáng Vieät" → "Tiếng Việt".
+    pub fn vni_to_unicode(s: &str) -> String {
+        let cs: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < cs.len() {
+            let c = cs[i];
+            if let (Some((b, m0)), Some(next)) = (vni_base(c), cs.get(i + 1)) {
+                if let Some((m1, tone)) = vni_mark(*next) {
+                    let m = match (m0, m1) {
+                        (Some(_), Some(_)) => None,
+                        (a, b2) => Some(a.or(b2)),
+                    };
+                    if let Some(v) = m.and_then(|m| join_vowel(b, m, tone)) {
+                        out.push(v);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            out.push(match c {
+                'ô' => 'ơ',
+                'Ô' => 'Ơ',
+                'ö' => 'ư',
+                'Ö' => 'Ư',
+                'ñ' => 'đ',
+                'Ñ' => 'Đ',
+                'æ' => 'ỉ',
+                'Æ' => 'Ỉ',
+                'ó' => 'ĩ',
+                'Ó' => 'Ĩ',
+                'ò' => 'ị',
+                'Ò' => 'Ị',
+                c => c,
+            });
+            i += 1;
+        }
+        out
+    }
+
+    // ---------- collation and sorting ----------
+
+    /// A Vietnamese-aware sort key: letters in alphabet order (a < ă < â < b, d < đ, o < ô < ơ),
+    /// case and tones only breaking ties.
+    fn coll_key(s: &str) -> (Vec<u32>, Vec<u32>) {
+        let mut prim = Vec::with_capacity(s.len());
+        let mut sec = Vec::with_capacity(s.len());
+        for c in s.chars() {
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            let (w, tone) = if lower == 'đ' {
+                ('d' as u32 * 4 + 1, 0)
+            } else if let Some((b, m, t)) = split_vowel(lower) {
+                let mr = match m {
+                    Some(BREVE) => 1,
+                    Some(CIRC) => 2,
+                    Some(HORN) => 3,
+                    _ => 0,
+                };
+                (b as u32 * 4 + mr, t.map_or(0, |t| TONES.iter().position(|&x| x == t).unwrap_or(0) as u32 + 1))
+            } else {
+                let folded = remove_accents(&lower.to_string());
+                let f = folded.chars().next().unwrap_or(lower);
+                (f as u32 * 4, if f == lower { 0 } else { 9 })
+            };
+            prim.push(w);
+            sec.push(tone * 2 + u32::from(c.is_uppercase()));
+        }
+        (prim, sec)
+    }
+
+    pub fn coll_cmp(a: &str, b: &str) -> Ordering {
+        let (pa, sa) = coll_key(a);
+        let (pb, sb) = coll_key(b);
+        pa.cmp(&pb).then_with(|| sa.cmp(&sb)).then_with(|| a.cmp(b))
+    }
+
+    /// Natural order: digit runs compare as numbers ("file2" < "file10").
+    pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+        let ca = chunks(a);
+        let cb = chunks(b);
+        for (x, y) in ca.iter().zip(cb.iter()) {
+            let o = match (x, y) {
+                (Chunk::Num(x), Chunk::Num(y)) => {
+                    let (tx, ty) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                    tx.len().cmp(&ty.len()).then_with(|| tx.cmp(ty)).then_with(|| x.len().cmp(&y.len()))
+                }
+                (Chunk::Num(_), Chunk::Text(_)) => Ordering::Less,
+                (Chunk::Text(_), Chunk::Num(_)) => Ordering::Greater,
+                (Chunk::Text(x), Chunk::Text(y)) => {
+                    let (px, _) = coll_key(x);
+                    let (py, _) = coll_key(y);
+                    px.cmp(&py)
+                }
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        ca.len().cmp(&cb.len()).then_with(|| coll_cmp(a, b))
+    }
+
+    enum Chunk<'a> {
+        Num(&'a str),
+        Text(&'a str),
+    }
+
+    fn chunks(s: &str) -> Vec<Chunk<'_>> {
+        let mut v = Vec::new();
+        let mut start = 0;
+        let mut digit: Option<bool> = None;
+        for (i, c) in s.char_indices() {
+            let d = c.is_ascii_digit();
+            if digit.is_some_and(|x| x != d) {
+                let part = &s[start..i];
+                v.push(if digit == Some(true) { Chunk::Num(part) } else { Chunk::Text(part) });
+                start = i;
+            }
+            digit = Some(d);
+        }
+        if start < s.len() {
+            let part = &s[start..];
+            v.push(if digit == Some(true) { Chunk::Num(part) } else { Chunk::Text(part) });
+        }
+        v
+    }
+
+    // ---------- line tools ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum Lines {
+        SortAz,
+        SortZa,
+        Natural,
+        ByLength,
+        Reverse,
+        Dedupe,
+        RemoveEmpty,
+        Trim,
+        Affix,
+        Number,
+        Shuffle,
+    }
+
+    /// The lines of a text, without their line breaks; whether it ended with a line break.
+    fn lines_of(s: &str) -> (Vec<&str>, bool) {
+        let end = s.ends_with('\n');
+        (s.lines().collect(), end)
+    }
+
+    fn join(lines: Vec<String>, end: bool) -> String {
+        let mut out = lines.join("\n");
+        if end && !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+
+    pub struct LineOpts<'a> {
+        pub prefix: &'a str,
+        pub suffix: &'a str,
+        pub start: i64,
+        pub seed: u64,
+    }
+
+    pub fn line_tool(s: &str, op: Lines, o: &LineOpts) -> String {
+        let (lines, end) = lines_of(s);
+        let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        match op {
+            Lines::SortAz => v.sort_by(|a, b| coll_cmp(a, b)),
+            Lines::SortZa => v.sort_by(|a, b| coll_cmp(b, a)),
+            Lines::Natural => v.sort_by(|a, b| natural_cmp(a, b)),
+            Lines::ByLength => v.sort_by(|a, b| a.chars().count().cmp(&b.chars().count()).then_with(|| coll_cmp(a, b))),
+            Lines::Reverse => v.reverse(),
+            Lines::Dedupe => {
+                let mut seen = std::collections::HashSet::new();
+                v.retain(|l| seen.insert(l.clone()));
+            }
+            Lines::RemoveEmpty => v.retain(|l| !l.trim().is_empty()),
+            Lines::Trim => v = v.iter().map(|l| l.trim().to_string()).collect(),
+            Lines::Affix => v = v.iter().map(|l| format!("{}{l}{}", o.prefix, o.suffix)).collect(),
+            Lines::Number => {
+                let last = o.start.saturating_add(v.len().saturating_sub(1) as i64);
+                let width = o.start.to_string().len().max(last.to_string().len());
+                v = v.iter().enumerate().map(|(i, l)| format!("{:>width$}. {l}", o.start.saturating_add(i as i64))).collect();
+            }
+            Lines::Shuffle => shuffle(&mut v, o.seed),
+        }
+        join(v, end)
+    }
+
+    /// A small xorshift64* generator: enough for shuffling and lorem ipsum, and repeatable.
+    pub struct Rng(u64);
+
+    impl Rng {
+        pub fn new(seed: u64) -> Self {
+            Rng(seed ^ 0x9E37_79B9_7F4A_7C15 | 1)
+        }
+        pub fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        /// A number in 0..n (n > 0).
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Fisher–Yates with a fixed seed: the same seed gives the same order.
+    pub fn shuffle<T>(v: &mut [T], seed: u64) {
+        let mut r = Rng::new(seed);
+        for i in (1..v.len()).rev() {
+            let j = r.below(i + 1);
+            v.swap(i, j);
+        }
+    }
+
+    // ---------- counts ----------
+
+    #[derive(Default, Clone, Copy, PartialEq, Debug)]
+    pub struct Stats {
+        pub chars: usize,
+        pub chars_no_space: usize,
+        pub words: usize,
+        pub lines: usize,
+        pub paragraphs: usize,
+        pub sentences: usize,
+        pub bytes: usize,
+        /// Reading time at 200 words a minute, in seconds.
+        pub reading_secs: u64,
+        /// Speaking time at 130 words a minute, in seconds.
+        pub speaking_secs: u64,
+    }
+
+    pub fn stats(s: &str) -> Stats {
+        let words = s.split_whitespace().filter(|w| w.chars().any(|c| c.is_alphanumeric())).count();
+        let mut paragraphs = 0;
+        let mut in_para = false;
+        for l in s.lines() {
+            if l.trim().is_empty() {
+                in_para = false;
+            } else if !in_para {
+                in_para = true;
+                paragraphs += 1;
+            }
+        }
+        let mut sentences = 0;
+        let mut open = false;
+        for c in s.chars() {
+            if matches!(c, '.' | '!' | '?' | '…') {
+                if open {
+                    sentences += 1;
+                }
+                open = false;
+            } else if c.is_alphanumeric() {
+                open = true;
+            }
+        }
+        if open {
+            sentences += 1;
+        }
+        Stats {
+            chars: s.chars().count(),
+            chars_no_space: s.chars().filter(|c| !c.is_whitespace()).count(),
+            words,
+            lines: if s.is_empty() { 0 } else { s.lines().count().max(1) },
+            paragraphs,
+            sentences,
+            bytes: s.len(),
+            reading_secs: (words as u64 * 60).div_ceil(200),
+            speaking_secs: (words as u64 * 60).div_ceil(130),
+        }
+    }
+
+    /// "45 giây", "3 phút", "1 phút 20 giây".
+    pub fn duration_vi(secs: u64) -> String {
+        match (secs / 60, secs % 60) {
+            (0, s) => format!("{s} giây"),
+            (m, 0) => format!("{m} phút"),
+            (m, s) => format!("{m} phút {s} giây"),
+        }
+    }
+
+    // ---------- find & replace ----------
+
+    pub struct Find<'a> {
+        pub find: &'a str,
+        pub replace: &'a str,
+        pub regex: bool,
+        pub ignore_case: bool,
+        pub whole_word: bool,
+    }
+
+    /// The text with every match replaced, and how many there were. In regex mode the
+    /// replacement may use $1 / ${name}; in plain mode it is taken literally.
+    pub fn find_replace(s: &str, f: &Find) -> Result<(String, usize), String> {
+        if f.find.is_empty() {
+            return Ok((s.to_string(), 0));
+        }
+        let mut pat = if f.regex { f.find.to_string() } else { regex::escape(f.find) };
+        if f.whole_word {
+            pat = format!(r"\b(?:{pat})\b");
+        }
+        let re = regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).size_limit(1 << 23).build().map_err(|e| e.to_string())?;
+        let n = re.find_iter(s).count();
+        let out = if f.regex { re.replace_all(s, f.replace) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
+        Ok((out.into_owned(), n))
+    }
+
+    // ---------- lorem ipsum ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum LoremLang {
+        Latin,
+        Vietnamese,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum LoremUnit {
+        Paragraphs,
+        Sentences,
+        Words,
+    }
+
+    const LATIN: &[&str] = &[
+        "lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit", "sed", "do", "eiusmod", "tempor", "incididunt", "ut", "labore", "et", "dolore",
+        "magna", "aliqua", "enim", "ad", "minim", "veniam", "quis", "nostrud", "exercitation", "ullamco", "laboris", "nisi", "aliquip", "ex", "ea", "commodo",
+        "consequat", "duis", "aute", "irure", "in", "reprehenderit", "voluptate", "velit", "esse", "cillum", "fugiat", "nulla", "pariatur", "excepteur", "sint",
+        "occaecat", "cupidatat", "non", "proident", "sunt", "culpa", "qui", "officia", "deserunt", "mollit", "anim", "id", "est", "laborum", "praesent", "viverra",
+        "tellus", "mauris", "pretium", "faucibus", "integer", "vitae", "justo", "eget", "felis", "porta", "lacus", "vel", "augue", "laoreet", "rutrum",
+    ];
+
+    const VIET: &[&str] = &[
+        "trời", "xanh", "mây", "trắng", "nắng", "vàng", "trên", "cánh", "đồng", "lúa", "chín", "con", "đường", "làng", "quê", "hương", "gió", "thổi", "nhẹ", "qua",
+        "hàng", "tre", "bên", "dòng", "sông", "chảy", "mãi", "về", "biển", "những", "ngôi", "nhà", "mái", "ngói", "đỏ", "khói", "bếp", "chiều", "bay", "lên", "tiếng",
+        "chim", "hót", "líu", "lo", "buổi", "sáng", "sớm", "người", "nông", "dân", "cần", "mẫn", "làm", "việc", "mùa", "thu", "lá", "rơi", "phố", "cổ", "yên", "bình",
+        "học", "trò", "đến", "trường", "thầy", "cô", "giáo", "kể", "chuyện", "ngày", "xưa", "bát", "phở", "nóng", "hổi", "ly", "cà", "phê", "đậm", "đà", "góc",
+        "nhỏ", "thân", "quen", "giữa", "lòng", "thành", "phố", "nhộn", "nhịp", "ánh", "đèn", "lung", "linh", "đêm", "khuya", "hoa", "sen", "thơm", "ngát", "ao",
+    ];
+
+    pub fn lorem(lang: LoremLang, unit: LoremUnit, count: usize, seed: u64, classic_start: bool) -> String {
+        let words = if lang == LoremLang::Latin { LATIN } else { VIET };
+        let mut r = Rng::new(seed);
+        let count = count.clamp(1, 10_000);
+        let mut first = classic_start;
+        let mut sentence = |r: &mut Rng| -> String {
+            let n = 6 + r.below(10);
+            let mut ws: Vec<&str> = (0..n).map(|_| words[r.below(words.len())]).collect();
+            if first {
+                first = false;
+                let lead: &[&str] = if lang == LoremLang::Latin { &["lorem", "ipsum", "dolor", "sit", "amet"] } else { &["trời", "xanh", "mây", "trắng"] };
+                ws.splice(0..lead.len().min(ws.len()), lead.iter().copied());
+            }
+            let mut s = String::new();
+            for (i, w) in ws.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(if i > 2 && i + 2 < ws.len() && r.below(9) == 0 { ", " } else { " " });
+                }
+                s.push_str(w);
+            }
+            let mut s = capitalize_first(&s);
+            s.push('.');
+            s
+        };
+        match unit {
+            LoremUnit::Words => {
+                let mut ws: Vec<String> = (0..count).map(|_| words[r.below(words.len())].to_string()).collect();
+                if classic_start {
+                    let lead: &[&str] = if lang == LoremLang::Latin { &["lorem", "ipsum", "dolor", "sit", "amet"] } else { &["trời", "xanh", "mây", "trắng"] };
+                    for (i, w) in lead.iter().enumerate().take(ws.len()) {
+                        ws[i] = w.to_string();
+                    }
+                }
+                capitalize_first(&ws.join(" "))
+            }
+            LoremUnit::Sentences => (0..count).map(|_| sentence(&mut r)).collect::<Vec<_>>().join(" "),
+            LoremUnit::Paragraphs => (0..count)
+                .map(|_| {
+                    let n = 3 + r.below(4);
+                    (0..n).map(|_| sentence(&mut r)).collect::<Vec<_>>().join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
+    }
+
+    fn capitalize_first(s: &str) -> String {
+        let mut cs = s.chars();
+        match cs.next() {
+            Some(f) => f.to_uppercase().chain(cs).collect(),
+            None => String::new(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn upper_lower_vietnamese() {
+            assert_eq!(convert_case("Tiếng Việt đẹp", Case::Upper), "TIẾNG VIỆT ĐẸP");
+            assert_eq!(convert_case("TIẾNG VIỆT ĐẸP", Case::Lower), "tiếng việt đẹp");
+        }
+
+        #[test]
+        fn title_and_sentence() {
+            assert_eq!(convert_case("xin CHÀO thế giới", Case::Title), "Xin Chào Thế Giới");
+            assert_eq!(convert_case("it's a dog's life", Case::Title), "It's A Dog's Life");
+            assert_eq!(convert_case("HELLO WORLD. how ARE you? fine!\nnew line", Case::Sentence), "Hello world. How are you? Fine!\nNew line");
+            assert_eq!(convert_case("1. mục một", Case::Sentence), "1. Mục một");
+        }
+
+        #[test]
+        fn word_splitting() {
+            assert_eq!(split_words("XMLHttpRequest"), vec!["XML", "Http", "Request"]);
+            assert_eq!(split_words("helloWorld foo_bar-baz"), vec!["hello", "World", "foo", "bar", "baz"]);
+            assert_eq!(split_words("version2Update"), vec!["version2", "Update"]);
+            assert_eq!(split_words("  "), Vec::<String>::new());
+        }
+
+        #[test]
+        fn identifier_cases() {
+            let s = "hello big_world-ID";
+            assert_eq!(convert_case(s, Case::Camel), "helloBigWorldId");
+            assert_eq!(convert_case(s, Case::Pascal), "HelloBigWorldId");
+            assert_eq!(convert_case(s, Case::Snake), "hello_big_world_id");
+            assert_eq!(convert_case(s, Case::Kebab), "hello-big-world-id");
+            assert_eq!(convert_case(s, Case::Constant), "HELLO_BIG_WORLD_ID");
+            assert_eq!(convert_case("userId", Case::Snake), "user_id");
+            assert_eq!(convert_case("parseHTTPResponse", Case::Kebab), "parse-http-response");
+            assert_eq!(convert_case("MAX_VALUE", Case::Camel), "maxValue");
+            // Line by line, with line breaks kept.
+            assert_eq!(convert_case("first name\r\nlast name\n", Case::Camel), "firstName\r\nlastName\n");
+            assert_eq!(convert_case("tên khách hàng", Case::Pascal), "TênKháchHàng");
+        }
+
+        #[test]
+        fn accents_removed() {
+            assert_eq!(remove_accents("Tiếng Việt"), "Tieng Viet");
+            assert_eq!(remove_accents("Đà Nẵng, đường Điện Biên Phủ"), "Da Nang, duong Dien Bien Phu");
+            assert_eq!(remove_accents("ăâêôơư ĂÂÊÔƠƯ đĐ"), "aaeoou AAEOOU dD");
+            assert_eq!(remove_accents("Thuở ấy, Hà Nội mùa thu ỷ ỹ ỵ"), "Thuo ay, Ha Noi mua thu y y y");
+            assert_eq!(remove_accents("Crème brûlée, Ålesund, Straße"), "Creme brulee, Alesund, Strasse");
+            // Decomposed input loses its marks too.
+            assert_eq!(remove_accents("Vie\u{323}\u{302}t"), "Viet");
+            assert_eq!(remove_accents("abc 123 !?"), "abc 123 !?");
+        }
+
+        #[test]
+        fn every_vietnamese_vowel_loses_its_accent() {
+            for (r, row) in ROWS.iter().enumerate() {
+                let base = ROW_BASE[r].0.to_string();
+                for c in row.chars() {
+                    assert_eq!(remove_accents(&c.to_string()), base, "{c}");
+                    let up: String = c.to_uppercase().collect();
+                    assert_eq!(remove_accents(&up), base.to_uppercase(), "{up}");
+                }
+            }
+        }
+
+        #[test]
+        fn slugs() {
+            assert_eq!(slugify("Xin chào thế giới"), "xin-chao-the-gioi");
+            assert_eq!(slugify("  Đường   số 1 -- Quận Bình Thạnh!  "), "duong-so-1-quan-binh-thanh");
+            assert_eq!(slugify("Tiêu đề A\nTiêu đề B"), "tieu-de-a\ntieu-de-b");
+            assert_eq!(slugify("!!!"), "");
+        }
+
+        #[test]
+        fn nfd_and_nfc() {
+            assert_eq!(to_nfd("ệ"), "e\u{323}\u{302}");
+            assert_eq!(to_nfd("ế"), "e\u{302}\u{301}");
+            assert_eq!(to_nfd("ự"), "u\u{31B}\u{323}");
+            assert_eq!(to_nfd("Ở"), "O\u{31B}\u{309}");
+            assert_eq!(to_nfd("đ"), "đ");
+            assert_eq!(to_nfc("e\u{323}\u{302}"), "ệ");
+            // Marks in a non-canonical order and the old "composite" form both compose.
+            assert_eq!(to_nfc("e\u{302}\u{323}"), "ệ");
+            assert_eq!(to_nfc("ê\u{301}"), "ế");
+            assert_eq!(to_nfc("Tie\u{302}\u{301}ng Vie\u{323}\u{302}t"), "Tiếng Việt");
+            // Not a Vietnamese letter: left as it is.
+            assert_eq!(to_nfc("i\u{302}"), "i\u{302}");
+        }
+
+        #[test]
+        fn nfd_nfc_round_trip_every_letter() {
+            for row in ROWS {
+                for c in row.chars() {
+                    for c in [c, c.to_uppercase().next().unwrap()] {
+                        let d = to_nfd(&c.to_string());
+                        assert_eq!(to_nfc(&d), c.to_string(), "{c}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn tcvn3() {
+            assert_eq!(tcvn3_to_unicode("TiÕng ViÖt"), "Tiếng Việt");
+            assert_eq!(tcvn3_to_unicode("§¹i häc Quèc gia"), "Đại học Quốc gia");
+            assert_eq!(tcvn3_to_unicode("Hµ Néi"), "Hà Nội");
+            // Every entry gives a different letter.
+            let mut seen = std::collections::HashSet::new();
+            assert!(TCVN3.iter().all(|x| seen.insert(x.1)));
+        }
+
+        #[test]
+        fn vni() {
+            assert_eq!(vni_to_unicode("Tieáng Vieät"), "Tiếng Việt");
+            assert_eq!(vni_to_unicode("Ñaïi hoïc Quoác gia"), "Đại học Quốc gia");
+            assert_eq!(vni_to_unicode("Thaønh phoá Hoà Chí Minh"), "Thành phố Hồ Chí Minh");
+            assert_eq!(vni_to_unicode("ngöôøi Vieät"), "người Việt");
+            assert_eq!(vni_to_unicode("Ñaø Naüng"), "Đà Nẵng");
+            assert_eq!(vni_to_unicode("VIEÄT NAM"), "VIỆT NAM");
+            assert_eq!(vni_to_unicode("tæ leä, kyõ thuaät, ò"), "tỉ lệ, kỹ thuật, ị");
+            assert_eq!(vni_to_unicode("hello"), "hello");
+        }
+
+        #[test]
+        fn vietnamese_collation() {
+            let mut v = vec!["đ", "d", "e", "ă", "b", "â", "a", "ơ", "ô", "o"];
+            v.sort_by(|a, b| coll_cmp(a, b));
+            assert_eq!(v, vec!["a", "ă", "â", "b", "d", "đ", "e", "o", "ô", "ơ"]);
+            assert_eq!(coll_cmp("Bình", "bình"), Ordering::Greater);
+            assert_eq!(coll_cmp("an", "Anh"), Ordering::Less);
+        }
+
+        #[test]
+        fn natural_sort() {
+            let mut v = vec!["file10.txt", "file2.txt", "File1.txt", "file02.txt", "a", "10", "9"];
+            v.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(v, vec!["9", "10", "a", "File1.txt", "file2.txt", "file02.txt", "file10.txt"]);
+            let mut w = vec!["Chương 12", "Chương 3", "Chương 1"];
+            w.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(w, vec!["Chương 1", "Chương 3", "Chương 12"]);
+        }
+
+        fn lo() -> LineOpts<'static> {
+            LineOpts { prefix: "- ", suffix: ";", start: 1, seed: 7 }
+        }
+
+        #[test]
+        fn line_tools() {
+            let s = "chuối\nan\n\nBưởi\nan\n";
+            assert_eq!(line_tool(s, Lines::SortAz, &lo()), "\nan\nan\nBưởi\nchuối\n");
+            assert_eq!(line_tool(s, Lines::SortZa, &lo()), "chuối\nBưởi\nan\nan\n\n");
+            assert_eq!(line_tool(s, Lines::Reverse, &lo()), "an\nBưởi\n\nan\nchuối\n");
+            assert_eq!(line_tool(s, Lines::Dedupe, &lo()), "chuối\nan\n\nBưởi\n");
+            assert_eq!(line_tool(s, Lines::RemoveEmpty, &lo()), "chuối\nan\nBưởi\nan\n");
+            assert_eq!(line_tool("  a  \n\tb", Lines::Trim, &lo()), "a\nb");
+            assert_eq!(line_tool("a\nb", Lines::Affix, &lo()), "- a;\n- b;");
+            assert_eq!(line_tool("ccc\na\nbb", Lines::ByLength, &lo()), "a\nbb\nccc");
+            assert_eq!(line_tool("x10\nx9", Lines::Natural, &lo()), "x9\nx10");
+            assert_eq!(line_tool("", Lines::SortAz, &lo()), "");
+            assert_eq!(line_tool("a\r\nb\r\n", Lines::Reverse, &lo()), "b\na\n");
+        }
+
+        #[test]
+        fn numbering() {
+            let ten: String = (0..10).map(|i| format!("l{i}\n")).collect();
+            let out = line_tool(&ten, Lines::Number, &lo());
+            assert!(out.starts_with(" 1. l0\n 2. l1\n"));
+            assert!(out.ends_with("10. l9\n"));
+            let o = LineOpts { start: 0, ..lo() };
+            assert_eq!(line_tool("a\nb", Lines::Number, &o), "0. a\n1. b");
+        }
+
+        #[test]
+        fn shuffle_is_a_repeatable_permutation() {
+            let s: String = (0..50).map(|i| format!("{i}\n")).collect();
+            let a = line_tool(&s, Lines::Shuffle, &lo());
+            assert_eq!(a, line_tool(&s, Lines::Shuffle, &lo()));
+            assert_ne!(a, s);
+            let mut x: Vec<&str> = a.lines().collect();
+            x.sort_by(|a, b| natural_cmp(a, b));
+            assert_eq!(x.join("\n") + "\n", s);
+            let b = line_tool(&s, Lines::Shuffle, &LineOpts { seed: 8, ..lo() });
+            assert_ne!(a, b);
+        }
+
+        #[test]
+        fn counts() {
+            let s = "Xin chào thế giới. Đây là câu hai!\n\nĐoạn mới";
+            let st = stats(s);
+            assert_eq!(st.words, 10);
+            assert_eq!(st.lines, 3);
+            assert_eq!(st.paragraphs, 2);
+            assert_eq!(st.sentences, 3);
+            assert_eq!(st.chars, s.chars().count());
+            assert_eq!(st.bytes, s.len());
+            assert!(st.bytes > st.chars);
+            assert_eq!(st.chars_no_space, s.chars().filter(|c| !c.is_whitespace()).count());
+            assert_eq!(st.reading_secs, 3);
+            assert_eq!(stats(""), Stats::default());
+            assert_eq!(stats("ệ").bytes, 3);
+            assert_eq!(stats("a - b").words, 2);
+            assert_eq!(stats(&"từ ".repeat(400)).reading_secs, 120);
+        }
+
+        #[test]
+        fn durations() {
+            assert_eq!(duration_vi(45), "45 giây");
+            assert_eq!(duration_vi(180), "3 phút");
+            assert_eq!(duration_vi(80), "1 phút 20 giây");
+        }
+
+        fn fr<'a>(find: &'a str, replace: &'a str) -> Find<'a> {
+            Find { find, replace, regex: false, ignore_case: false, whole_word: false }
+        }
+
+        #[test]
+        fn find_and_replace() {
+            assert_eq!(find_replace("a.b.c", &fr(".", "-")).unwrap(), ("a-b-c".into(), 2));
+            assert_eq!(find_replace("cost $5", &fr("5", "$1")).unwrap(), ("cost $$1".into(), 1));
+            assert_eq!(find_replace("Hà Nội, hà nội", &Find { ignore_case: true, ..fr("hà nội", "HN") }).unwrap(), ("HN, HN".into(), 2));
+            assert_eq!(find_replace("cat catalog cat", &Find { whole_word: true, ..fr("cat", "dog") }).unwrap(), ("dog catalog dog".into(), 2));
+            let re = Find { regex: true, ..fr(r"(\d{4})-(\d{2})-(\d{2})", "$3/$2/$1") };
+            assert_eq!(find_replace("ngày 2026-12-12", &re).unwrap(), ("ngày 12/12/2026".into(), 1));
+            let anchors = Find { regex: true, ..fr("^", "> ") };
+            assert_eq!(find_replace("a\nb", &anchors).unwrap().0, "> a\n> b");
+            assert!(find_replace("x", &Find { regex: true, ..fr("(", "") }).is_err());
+            assert_eq!(find_replace("x", &fr("", "y")).unwrap(), ("x".into(), 0));
+        }
+
+        #[test]
+        fn lorem_ipsum() {
+            let w = lorem(LoremLang::Latin, LoremUnit::Words, 12, 1, true);
+            assert_eq!(w.split(' ').count(), 12);
+            assert!(w.starts_with("Lorem ipsum dolor sit amet"));
+            let p = lorem(LoremLang::Vietnamese, LoremUnit::Paragraphs, 3, 5, false);
+            assert_eq!(p.split("\n\n").count(), 3);
+            assert!(p.chars().any(|c| "ờớạđư".contains(c)));
+            let s = lorem(LoremLang::Latin, LoremUnit::Sentences, 4, 9, false);
+            assert_eq!(s.matches('.').count(), 4);
+            assert!(s.chars().next().unwrap().is_uppercase());
+            assert_eq!(lorem(LoremLang::Latin, LoremUnit::Sentences, 4, 9, false), s);
+            assert_ne!(lorem(LoremLang::Latin, LoremUnit::Sentences, 4, 10, false), s);
+        }
+    }
+}
+// ---- ops end
+
+use ops::{Case, LoremLang, LoremUnit};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+enum Cat {
+    Case,
+    Viet,
+    Lines,
+    Find,
+    Lorem,
+    Stats,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+enum Viet {
+    NoAccent,
+    Slug,
+    Nfc,
+    Nfd,
+    Tcvn3,
+    Vni,
+}
+
+/// Everything that decides the output besides the input text; also what is saved between runs.
+#[derive(Clone, PartialEq, Hash, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Opts {
+    cat: Cat,
+    case: Case,
+    viet: Viet,
+    lines: ops::Lines,
+    prefix: String,
+    suffix: String,
+    start: i64,
+    shuffle_seed: u64,
+    find: String,
+    replace: String,
+    regex: bool,
+    ignore_case: bool,
+    whole_word: bool,
+    lorem_lang: LoremLang,
+    lorem_unit: LoremUnit,
+    lorem_count: u32,
+    lorem_classic: bool,
+    lorem_seed: u64,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            cat: Cat::Case,
+            case: Case::Upper,
+            viet: Viet::NoAccent,
+            lines: ops::Lines::SortAz,
+            prefix: String::new(),
+            suffix: String::new(),
+            start: 1,
+            shuffle_seed: 1,
+            find: String::new(),
+            replace: String::new(),
+            regex: false,
+            ignore_case: true,
+            whole_word: false,
+            lorem_lang: LoremLang::Vietnamese,
+            lorem_unit: LoremUnit::Paragraphs,
+            lorem_count: 3,
+            lorem_classic: true,
+            lorem_seed: 1,
+        }
+    }
+}
+
+/// The result of one run: the output, and a note or an error for the status line.
+#[derive(Default, Clone)]
+struct Outcome {
+    text: String,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+fn run(o: &Opts, input: &str) -> Outcome {
+    let text = match o.cat {
+        Cat::Case => ops::convert_case(input, o.case),
+        Cat::Viet => match o.viet {
+            Viet::NoAccent => ops::remove_accents(input),
+            Viet::Slug => ops::slugify(input),
+            Viet::Nfc => ops::to_nfc(input),
+            Viet::Nfd => ops::to_nfd(input),
+            Viet::Tcvn3 => ops::tcvn3_to_unicode(input),
+            Viet::Vni => ops::vni_to_unicode(input),
+        },
+        Cat::Lines => ops::line_tool(input, o.lines, &ops::LineOpts { prefix: &o.prefix, suffix: &o.suffix, start: o.start, seed: o.shuffle_seed }),
+        Cat::Find => {
+            let f = ops::Find { find: &o.find, replace: &o.replace, regex: o.regex, ignore_case: o.ignore_case, whole_word: o.whole_word };
+            return match ops::find_replace(input, &f) {
+                Ok((text, n)) => Outcome { text, note: (!o.find.is_empty()).then(|| tf(format!("{n} chỗ khớp"))), error: None },
+                Err(e) => Outcome { text: String::new(), note: None, error: Some(first_line(&e)) },
+            };
+        }
+        Cat::Lorem => ops::lorem(o.lorem_lang, o.lorem_unit, o.lorem_count as usize, o.lorem_seed, o.lorem_classic),
+        Cat::Stats => String::new(),
+    };
+    Outcome { text, note: None, error: None }
+}
+
+/// The regex crate's errors span several lines with a caret; the last line says what is wrong.
+fn first_line(e: &str) -> String {
+    e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(e).trim().trim_start_matches("error: ").to_string()
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-text.json")
+}
+
+fn load_opts() -> Opts {
+    if cfg!(test) {
+        return Opts::default();
+    }
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Opts>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+fn save_opts(o: &Opts) {
+    // A screenshot run never writes the user's settings.
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string(o) {
+        let _ = std::fs::write(saved_path(), t);
+    }
+}
+
+const SAMPLE: &str = "Xin chào thế giới! Đây là công cụ xử lý văn bản.\nTiếng Việt có dấu: Đà Nẵng, Huế, Hà Nội.\nchương 10\nchương 2\nchương 1\nuserProfileId\nMAX_RETRY_COUNT\n";
+
+pub struct State {
+    input: String,
+    /// Bumped on every change of `input`.
+    gen: u64,
+    opts: Opts,
+    /// What `out` was computed from: (input gen, options).
+    done: Option<(u64, Opts)>,
+    out: Outcome,
+    /// A run on the worker thread: what it was started for, and where its result comes.
+    job: Option<((u64, Opts), mpsc::Receiver<Outcome>)>,
+    /// The options as last saved.
+    saved: Opts,
+    /// The counts of the input, for the input generation they were taken at.
+    in_stats: (u64, ops::Stats),
+    /// The output pane's count line, taken whenever the output changes.
+    out_info: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let opts = load_opts();
+        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), out_info: String::new() }
+    }
+}
+
+impl State {
+    fn set_out(&mut self, out: Outcome) {
+        self.out_info = count_line(&ops::stats(&out.text));
+        self.out = out;
+    }
+
+    fn set_input(&mut self, s: String) {
+        self.input = s;
+        self.gen += 1;
+    }
+
+    /// Recomputes the output when the input or an option changed: here for small inputs, on a
+    /// worker thread for big ones (the old output stays until the new one arrives).
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.in_stats.0 != self.gen {
+            self.in_stats = (self.gen, ops::stats(&self.input));
+        }
+        if let Some((key, rx)) = &self.job {
+            match rx.try_recv() {
+                Ok(out) => {
+                    self.done = Some(key.clone());
+                    self.job = None;
+                    self.set_out(out);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let key = (self.gen, self.opts.clone());
+        if self.done.as_ref() == Some(&key) || self.job.as_ref().is_some_and(|j| j.0 == key) {
+            return;
+        }
+        if self.opts.cat == Cat::Stats {
+            self.done = Some(key);
+            self.set_out(Outcome::default());
+            return;
+        }
+        if self.input.len() < BIG || self.opts.cat == Cat::Lorem {
+            let out = run(&self.opts, &self.input);
+            self.set_out(out);
+            self.done = Some(key);
+            self.job = None;
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let (o, input, ctx) = (self.opts.clone(), self.input.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(run(&o, &input));
+                ctx.request_repaint();
+            });
+            self.job = Some((key, rx));
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let narrow = ui.available_width() < NARROW;
+        self.shortcuts(&ctx);
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.toolbar(ui, p, narrow);
+        });
+        let r = ui.min_rect();
+        ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
+        self.refresh(&ctx);
+        if self.opts != self.saved {
+            save_opts(&self.opts);
+            self.saved = self.opts.clone();
+        }
+
+        let bar_h = 24.0;
+        let avail = ui.available_size();
+        let body = egui::vec2(avail.x, (avail.y - bar_h).max(120.0));
+        ui.allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                let size = ui.available_size();
+                self.panes(ui, p, size, narrow);
+            });
+        });
+        self.status(ui, p);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let copy = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C);
+        let swap = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        if ctx.input_mut(|i| i.consume_shortcut(&copy)) {
+            self.copy_output(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&swap)) {
+            self.swap();
+        }
+    }
+
+    fn output_text(&self) -> String {
+        if self.opts.cat == Cat::Stats {
+            stats_report(&self.in_stats.1)
+        } else {
+            self.out.text.clone()
+        }
+    }
+
+    fn copy_output(&self, ctx: &egui::Context) {
+        let s = self.output_text();
+        if s.is_empty() {
+            kit::toast(ctx, kit::Kind::Info, t("Không có gì để sao chép"));
+        } else {
+            ctx.copy_text(s);
+            kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
+        }
+    }
+
+    /// The output becomes the input, so tools can be chained.
+    fn swap(&mut self) {
+        if self.opts.cat == Cat::Stats || self.job.is_some() {
+            return;
+        }
+        let out = std::mem::take(&mut self.out.text);
+        let old = std::mem::replace(&mut self.input, out);
+        self.gen += 1;
+        self.out.text = old;
+        self.out_info = count_line(&ops::stats(&self.out.text));
+        self.done = None;
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) {
+        let cats = [
+            (Cat::Case, t("Chữ hoa/thường")),
+            (Cat::Viet, t("Tiếng Việt")),
+            (Cat::Lines, t("Dòng")),
+            (Cat::Find, t("Tìm & thay")),
+            (Cat::Lorem, t("Lorem ipsum")),
+            (Cat::Stats, t("Thống kê")),
+        ];
+        ui.spacing_mut().interact_size.y = 30.0;
+        if narrow {
+            let cur = cats.iter().find(|c| c.0 == self.opts.cat).map_or("", |c| c.1);
+            egui::ComboBox::from_id_salt("tb-text-cat").selected_text(cur).width(ui.available_width().min(260.0)).show_ui(ui, |ui| {
+                for (c, l) in cats {
+                    ui.selectable_value(&mut self.opts.cat, c, l);
+                }
+            });
+        } else {
+            kit::seg(ui, p, &mut self.opts.cat, &cats);
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            match self.opts.cat {
+                Cat::Case => {
+                    for (c, l) in [
+                        (Case::Upper, t("CHỮ HOA")),
+                        (Case::Lower, t("chữ thường")),
+                        (Case::Title, t("Viết Hoa Từ")),
+                        (Case::Sentence, t("Viết hoa câu")),
+                        (Case::Camel, "camelCase"),
+                        (Case::Pascal, "PascalCase"),
+                        (Case::Snake, "snake_case"),
+                        (Case::Kebab, "kebab-case"),
+                        (Case::Constant, "CONSTANT_CASE"),
+                    ] {
+                        if chip(ui, p, l, self.opts.case == c).clicked() {
+                            self.opts.case = c;
+                        }
+                    }
+                }
+                Cat::Viet => {
+                    for (v, l, tip) in [
+                        (Viet::NoAccent, t("Bỏ dấu"), t("Tiếng Việt → Tieng Viet (cả đ/Đ)")),
+                        (Viet::Slug, t("Slug"), t("Xin chào thế giới → xin-chao-the-gioi, từng dòng")),
+                        (Viet::Nfc, t("Dựng sẵn (NFC)"), t("Ghép chữ và dấu thành một ký tự dựng sẵn")),
+                        (Viet::Nfd, t("Tổ hợp (NFD)"), t("Tách chữ thành ký tự gốc và dấu tổ hợp")),
+                        (Viet::Tcvn3, t("TCVN3 → Unicode"), t("Văn bản gõ bằng phông .Vn (ABC), ví dụ \"TiÕng ViÖt\"")),
+                        (Viet::Vni, t("VNI → Unicode"), t("Văn bản gõ bằng phông VNI-Windows, ví dụ \"Tieáng Vieät\"")),
+                    ] {
+                        if chip(ui, p, l, self.opts.viet == v).on_hover_text(tip).clicked() {
+                            self.opts.viet = v;
+                        }
+                    }
+                }
+                Cat::Lines => self.lines_bar(ui, p),
+                Cat::Find => self.find_bar(ui, p),
+                Cat::Lorem => self.lorem_bar(ui, p),
+                Cat::Stats => {
+                    ui.label(RichText::new(t("Số liệu của văn bản đầu vào, cập nhật khi gõ.")).color(p.fg2));
+                }
+            }
+        });
+    }
+
+    fn lines_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use ops::Lines as L;
+        for (v, l) in [
+            (L::SortAz, t("A → Z")),
+            (L::SortZa, t("Z → A")),
+            (L::Natural, t("Tự nhiên")),
+            (L::ByLength, t("Theo độ dài")),
+            (L::Reverse, t("Đảo ngược")),
+            (L::Dedupe, t("Bỏ trùng")),
+            (L::RemoveEmpty, t("Bỏ dòng trống")),
+            (L::Trim, t("Cắt khoảng trắng")),
+            (L::Affix, t("Tiền tố/hậu tố")),
+            (L::Number, t("Đánh số")),
+            (L::Shuffle, t("Xáo trộn")),
+        ] {
+            if chip(ui, p, l, self.opts.lines == v).clicked() {
+                self.opts.lines = v;
+            }
+        }
+        match self.opts.lines {
+            L::Affix => {
+                ui.end_row();
+                ui.label(RichText::new(t("Tiền tố")).color(p.fg2));
+                field(ui, &mut self.opts.prefix, 140.0, "- ");
+                ui.label(RichText::new(t("Hậu tố")).color(p.fg2));
+                field(ui, &mut self.opts.suffix, 140.0, ",");
+            }
+            L::Number => {
+                ui.end_row();
+                ui.label(RichText::new(t("Bắt đầu từ")).color(p.fg2));
+                ui.add(egui::DragValue::new(&mut self.opts.start).range(-1_000_000..=1_000_000).speed(0.2));
+            }
+            L::Shuffle => {
+                ui.end_row();
+                if kit::btn(ui, p, "refresh", t("Xáo lại")).clicked() {
+                    self.opts.shuffle_seed = self.opts.shuffle_seed.wrapping_add(0x9E37_79B9);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let w = ((ui.available_width() - 60.0) / 2.0).clamp(140.0, 280.0);
+        ui.label(RichText::new(t("Tìm")).color(p.fg2));
+        field(ui, &mut self.opts.find, w, if self.opts.regex { r"(\d+)-(\w+)" } else { t("Chuỗi cần tìm") });
+        ui.label(RichText::new(t("Thay bằng")).color(p.fg2));
+        field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
+        ui.end_row();
+        ui.checkbox(&mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
+        ui.checkbox(&mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
+        ui.checkbox(&mut self.opts.whole_word, t("Nguyên từ"));
+    }
+
+    fn lorem_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        kit::seg(ui, p, &mut self.opts.lorem_lang, &[(LoremLang::Vietnamese, t("Tiếng Việt")), (LoremLang::Latin, t("Latin"))]);
+        kit::seg(ui, p, &mut self.opts.lorem_unit, &[(LoremUnit::Paragraphs, t("Đoạn")), (LoremUnit::Sentences, t("Câu")), (LoremUnit::Words, t("Từ"))]);
+        ui.add(egui::DragValue::new(&mut self.opts.lorem_count).range(1..=1000).speed(0.2));
+        ui.checkbox(&mut self.opts.lorem_classic, t("Mở đầu kinh điển"));
+        if kit::btn(ui, p, "refresh", t("Tạo lại")).clicked() {
+            self.opts.lorem_seed = self.opts.lorem_seed.wrapping_add(0x9E37_79B9);
+        }
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2, narrow: bool) {
+        let gap = 10.0;
+        let show_input = self.opts.cat != Cat::Lorem;
+        if !show_input {
+            self.output_pane(ui, p, size);
+            return;
+        }
+        if narrow {
+            let h = ((size.y - gap) / 2.0).max(90.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                self.input_pane(ui, p, egui::vec2(size.x, h));
+                self.output_pane(ui, p, egui::vec2(size.x, h));
+            });
+        } else {
+            let w = ((size.x - gap) / 2.0).max(120.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                self.input_pane(ui, p, egui::vec2(w, size.y));
+                self.output_pane(ui, p, egui::vec2(w, size.y));
+            });
+        }
+    }
+
+    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
+        pane(ui, p, size, "tb-text-in", |ui| {
+            let mut sample = false;
+            let mut clear = false;
+            pane_head(ui, p, t("Đầu vào"), &count_line(&self.in_stats.1), |ui| {
+                clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào"))).inner.clicked();
+                sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
+            });
+            if clear {
+                self.set_input(String::new());
+            }
+            if sample {
+                self.set_input(SAMPLE.to_string());
+            }
+            let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V)…"));
+            if resp.changed() {
+                self.gen += 1;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
+        pane(ui, p, size, "tb-text-out", |ui| {
+            let stats = self.opts.cat == Cat::Stats;
+            let title = if stats { t("Thống kê") } else { t("Kết quả") };
+            let info = if stats { String::new() } else { self.out_info.clone() };
+            let mut copy = false;
+            let mut swap = false;
+            let can_swap = !stats && self.job.is_none() && !self.out.text.is_empty();
+            pane_head(ui, p, title, &info, |ui| {
+                copy = kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked();
+                if !stats {
+                    swap = ui.add_enabled_ui(can_swap, |ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).inner.clicked();
+                }
+            });
+            if copy {
+                self.copy_output(ui.ctx());
+            }
+            if swap {
+                self.swap();
+            }
+            if stats {
+                stats_grid(ui, p, &self.in_stats.1);
+            } else if self.job.is_some() && self.done.as_ref().is_none_or(|d| d.0 != self.gen) && self.out.text.is_empty() {
+                kit::loading(ui, p, t("Đang xử lý…"));
+            } else if let Some(e) = &self.out.error {
+                kit::empty_state(ui, p, "alert", RichText::new(t("Biểu thức chính quy không hợp lệ")).color(p.fg), e, |_| {});
+            } else if self.input.is_empty() && self.opts.cat != Cat::Lorem {
+                let mut sample = false;
+                kit::empty_state(ui, p, "text", RichText::new(t("Chưa có văn bản")).size(15.0).color(p.fg), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), |ui| {
+                    sample = kit::btn(ui, p, "text", t("Thử văn bản mẫu")).clicked();
+                });
+                if sample {
+                    self.set_input(SAMPLE.to_string());
+                }
+            } else {
+                let mut s = self.out.text.as_str();
+                editor(ui, p, &mut s, false, "");
+            }
+        });
+    }
+
+    fn status(&self, ui: &mut egui::Ui, p: &Palette) {
+        let st = self.in_stats.1;
+        let mut left = vec![
+            tf(format!("{} ký tự", st.chars)),
+            tf(format!("{} từ", st.words)),
+            tf(format!("{} dòng", st.lines)),
+            tf(format!("{} byte UTF-8", st.bytes)),
+        ];
+        if st.words > 0 {
+            left.push(tf(format!("Đọc ~{}", tf(ops::duration_vi(st.reading_secs)))));
+        }
+        let mut right = Vec::new();
+        if self.job.is_some() {
+            right.push(t("Đang xử lý…").to_string());
+        }
+        if let Some(n) = &self.out.note {
+            right.push(n.clone());
+        }
+        if let Some(e) = &self.out.error {
+            right.push(e.clone());
+        }
+        kit::status_bar(ui, p, &left, &right);
+    }
+}
+
+/// "12 ký tự · 3 dòng" for a pane header.
+fn count_line(st: &ops::Stats) -> String {
+    if st.chars == 0 {
+        return String::new();
+    }
+    tf(format!("{} ký tự · {} dòng", st.chars, st.lines))
+}
+
+fn stats_report(st: &ops::Stats) -> String {
+    [
+        tf(format!("Ký tự: {}", st.chars)),
+        tf(format!("Ký tự (không khoảng trắng): {}", st.chars_no_space)),
+        tf(format!("Từ: {}", st.words)),
+        tf(format!("Câu: {}", st.sentences)),
+        tf(format!("Dòng: {}", st.lines)),
+        tf(format!("Đoạn: {}", st.paragraphs)),
+        tf(format!("Byte (UTF-8): {}", st.bytes)),
+        tf(format!("Thời gian đọc: {}", tf(ops::duration_vi(st.reading_secs)))),
+        tf(format!("Thời gian nói: {}", tf(ops::duration_vi(st.speaking_secs)))),
+    ]
+    .join("\n")
+}
+
+/// The counts as cards that flow into as many columns as fit.
+fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats) {
+    let cards = [
+        (st.chars.to_string(), t("Ký tự")),
+        (st.chars_no_space.to_string(), t("Không khoảng trắng")),
+        (st.words.to_string(), t("Từ")),
+        (st.sentences.to_string(), t("Câu")),
+        (st.lines.to_string(), t("Dòng")),
+        (st.paragraphs.to_string(), t("Đoạn")),
+        (st.bytes.to_string(), t("Byte UTF-8")),
+        (tf(ops::duration_vi(st.reading_secs)), t("Thời gian đọc")),
+        (tf(ops::duration_vi(st.speaking_secs)), t("Thời gian nói")),
+    ];
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let w = ui.available_width();
+        let cols = ((w + 8.0) / 160.0).floor().clamp(1.0, 4.0) as usize;
+        let cw = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+        for row in cards.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (v, l) in row {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(cw, 64.0), Sense::hover());
+                    ui.painter().rect(r, 8.0, p.bg, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    ui.painter().text(r.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, v, egui::FontId::new(20.0, crate::theme::bold()), p.fg);
+                    ui.painter().text(r.left_bottom() + egui::vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, *l, egui::FontId::proportional(12.0), p.fg2);
+                }
+            });
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new(t("Thời gian đọc tính 200 từ/phút, thời gian nói 130 từ/phút.")).size(11.5).color(p.fg3));
+    });
+}
+
+/// A rounded pane of `size` with a frame; the body fills it.
+fn pane(ui: &mut egui::Ui, p: &Palette, size: Vec2, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(rect, 8.0, p.bg2, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut child);
+}
+
+/// A pane's header: title, a faint count, and buttons on the right.
+fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, buttons: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.label(RichText::new(title).size(13.0).family(crate::theme::semibold()).color(p.fg));
+        if !info.is_empty() {
+            let room = (ui.available_width() - 70.0).max(0.0);
+            ui.label(RichText::new(kit::elide(ui, info, room, 11.5)).size(11.5).color(p.fg3));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            buttons(ui);
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// A multi-line editor filling the rest of the pane, scrolling inside it.
+fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, hint: &str) -> egui::Response {
+    let h = ui.available_height();
+    let mut resp = None;
+    egui::ScrollArea::vertical().id_salt(("tb-text-scroll", interactive)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+        let rows = ((h - 8.0) / 18.0).floor().max(3.0) as usize;
+        let mut te = egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(rows).frame(egui::Frame::NONE).text_color(p.fg).font(egui::FontId::monospace(13.0));
+        if !hint.is_empty() {
+            te = te.hint_text(RichText::new(hint).color(p.fg3));
+        }
+        resp = Some(ui.add(te));
+    });
+    resp.unwrap_or_else(|| ui.label(""))
+}
+
+/// A one-line text field with a hint, 30 px tall.
+fn field(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
+    ui.add_sized(egui::vec2(width, 30.0), egui::TextEdit::singleline(text).hint_text(hint).align(egui::Align2::LEFT_CENTER))
+}
+
+/// A selectable chip for picking one tool among many: wraps with the row, 30 px tall.
+fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
+    let font = egui::FontId::new(12.5, if on { crate::theme::semibold() } else { egui::FontFamily::Proportional });
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(tw + 22.0, 30.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let (fill, stroke, fg) = if on {
+        (kit::accent_bg(p), p.accent, p.accent)
+    } else {
+        (kit::mix(p.bg2, p.bg3, h), kit::mix(p.border, p.accent, h * 0.6), kit::mix(p.fg2, p.fg, h))
+    };
+    ui.painter().rect(rect, 15.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 15.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_dispatches_every_tool() {
+        let mut o = Opts::default();
+        o.cat = Cat::Viet;
+        o.viet = Viet::Slug;
+        assert_eq!(run(&o, "Xin chào thế giới").text, "xin-chao-the-gioi");
+        o.viet = Viet::Tcvn3;
+        assert_eq!(run(&o, "TiÕng ViÖt").text, "Tiếng Việt");
+        o.cat = Cat::Case;
+        o.case = Case::Constant;
+        assert_eq!(run(&o, "max retry").text, "MAX_RETRY");
+        o.cat = Cat::Lines;
+        o.lines = ops::Lines::Natural;
+        assert_eq!(run(&o, "a10\na2").text, "a2\na10");
+        o.cat = Cat::Find;
+        o.find = "a".into();
+        o.replace = "b".into();
+        let r = run(&o, "aAa");
+        assert_eq!(r.text, "bbb");
+        assert!(r.note.is_some());
+        o.regex = true;
+        o.find = "[".into();
+        assert!(run(&o, "x").error.is_some());
+        o.cat = Cat::Lorem;
+        assert!(!run(&o, "").text.is_empty());
+    }
+
+    #[test]
+    fn options_round_trip_through_json() {
+        let mut o = Opts::default();
+        o.cat = Cat::Find;
+        o.find = "x".into();
+        let back: Opts = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+        // Missing fields fall back to the defaults.
+        let partial: Opts = serde_json::from_str(r#"{"cat":"Lines"}"#).unwrap();
+        assert_eq!(partial.cat, Cat::Lines);
+        assert_eq!(partial.start, 1);
+    }
+
+    #[test]
+    fn swap_chains_tools() {
+        let mut s = State::default();
+        s.set_input("abc".into());
+        s.opts.cat = Cat::Case;
+        s.opts.case = Case::Upper;
+        let ctx = egui::Context::default();
+        s.refresh(&ctx);
+        assert_eq!(s.out.text, "ABC");
+        assert_eq!(s.in_stats.1.chars, 3);
+        assert!(!s.out_info.is_empty());
+        s.swap();
+        assert_eq!(s.input, "ABC");
+        s.opts.case = Case::Kebab;
+        s.refresh(&ctx);
+        assert_eq!(s.out.text, "abc");
+    }
+
+    #[test]
+    fn regex_errors_are_one_line() {
+        let e = ops::find_replace("x", &ops::Find { find: "(", replace: "", regex: true, ignore_case: false, whole_word: false }).unwrap_err();
+        assert!(!first_line(&e).contains('\n'));
+        assert!(!first_line(&e).is_empty());
+    }
+}
