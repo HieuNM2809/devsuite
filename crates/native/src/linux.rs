@@ -229,7 +229,8 @@ impl Linux {
                 return;
             };
             self.header(ui, p, &h, &ctx, actions);
-            if let Some(e) = &self.error {
+            // Without an overview the error gets its own card below; with one it is a line.
+            if let (Some(e), true) = (&self.error, self.overview.is_some()) {
                 ui.label(RichText::new(e).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
             }
             if let Some(n) = &self.note {
@@ -240,9 +241,32 @@ impl Linux {
             let Some(o) = self.overview.clone() else {
                 if self.overview_req.is_some() {
                     ui.label(RichText::new(crate::i18n::t("Đang kết nối…")).color(p.fg2));
-                } else if self.error.is_some() && ui.button(crate::i18n::t("Thử lại")).clicked() {
-                    self.error = None;
-                    self.load_overview(&ctx);
+                } else if let Some(e) = self.error.clone() {
+                    let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
+                    let mut retry = false;
+                    egui::Frame::new().fill(crate::kit::mix(p.bg2, red, 0.07)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, red, 0.35))).corner_radius(10).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                        ui.set_max_width(720.0);
+                        ui.horizontal_top(|ui| {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, 9.0, crate::kit::mix(p.bg2, red, 0.15));
+                            crate::icons::paint(ui, r, "alert", 18.0, red);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(crate::i18n::t("Không kết nối được server")).family(crate::theme::semibold()).size(14.0).color(p.fg));
+                                ui.add_space(2.0);
+                                ui.add(egui::Label::new(RichText::new(&e).size(12.5).color(p.fg2)).wrap());
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    retry = crate::kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked();
+                                    ui.label(RichText::new(crate::i18n::t("Kiểm tra địa chỉ, cổng và server SSH có đang chạy.")).size(12.0).color(p.fg3));
+                                });
+                            });
+                        });
+                    });
+                    if retry {
+                        self.error = None;
+                        self.load_overview(&ctx);
+                    }
                 }
                 if self.tab == Tab::Command {
                     self.command_ui(ui, p, &ctx);
@@ -294,7 +318,7 @@ impl Linux {
                         self.hosts.retain(|x| x["id"] != id.as_str());
                     }
                 }
-                if ui.button(crate::i18n::t("Sửa")).clicked() {
+                if crate::kit::btn(ui, p, "edit", crate::i18n::t("Sửa")).clicked() {
                     self.form = Some(Form {
                         id: h["id"].as_str().unwrap_or("").into(),
                         name: h["name"].as_str().unwrap_or("").into(),

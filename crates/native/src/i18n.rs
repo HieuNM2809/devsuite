@@ -567,6 +567,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Không kết nối được server", "Can't reach the server"),
+            ("Kiểm tra địa chỉ, cổng và server SSH có đang chạy.", "Check the address, the port and that the SSH server is running."),
             ("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy.", "{o} is running. Two input methods at once mark every word twice — quit {o} (right-click its tray icon → Exit) and this one starts by itself."),
             ("Gõ Việt cũng đang chạy: hãy dừng một trong hai.", "This one is running too: stop one of them."),
             ("Gỡ hook bàn phím và biểu tượng khay", "Removes the keyboard hook and the tray icon"),

@@ -130,31 +130,31 @@ impl OneDrive {
                 if let Some(pth) = pick {
                     self.go(pth);
                 }
-                if ui.button("↑").on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
+                if crate::kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
                     self.up();
                 }
-                if ui.button("↻").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() {
+                if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() {
                     self.reload();
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(crate::i18n::t("Lọc trong thư mục…")).desired_width(220.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(crate::i18n::t("OneDrive trên web")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+                    if ui.add(crate::kit::primary(crate::i18n::t("OneDrive trên web"), p)).clicked() {
                         let _ = std::process::Command::new("explorer.exe").arg("https://onedrive.live.com/").spawn();
                     }
                     if let Some(c) = self.cwd.clone() {
-                        if c.join(".git").exists() && ui.button("Git").on_hover_text("Open this repository in Git").clicked() {
+                        if c.join(".git").exists() && crate::kit::flat_btn(ui, p, "git", "Git").on_hover_text("Open this repository in Git").clicked() {
                             actions.push(Action::OpenInGit(c.clone()));
                         }
-                        if ui.button("Code").on_hover_text(crate::i18n::t("Mở thư mục này trong Code")).clicked() {
+                        if crate::kit::flat_btn(ui, p, "code", "Code").on_hover_text(crate::i18n::t("Mở thư mục này trong Code")).clicked() {
                             actions.push(Action::OpenInCode(c.clone()));
                         }
-                        if ui.button("Terminal").on_hover_text(crate::i18n::t("Mở Terminal tại đây")).clicked() {
+                        if crate::kit::flat_btn(ui, p, "terminal", "Terminal").on_hover_text(crate::i18n::t("Mở Terminal tại đây")).clicked() {
                             actions.push(Action::OpenTerminal(c.clone()));
                         }
-                        if ui.button("Arke").on_hover_text(crate::i18n::t("Mở thư mục này trong Arke")).clicked() {
+                        if crate::kit::flat_btn(ui, p, "arke", "Arke").on_hover_text(crate::i18n::t("Mở thư mục này trong Arke")).clicked() {
                             actions.push(Action::OpenInArke(c.clone()));
                         }
-                        if ui.button("Explorer").on_hover_text(crate::i18n::t("Mở thư mục này trong File Explorer")).clicked() {
+                        if crate::kit::flat_btn(ui, p, "folder", "Explorer").on_hover_text(crate::i18n::t("Mở thư mục này trong File Explorer")).clicked() {
                             let _ = od::open_in_shell(&c, false);
                         }
                     }

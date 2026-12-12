@@ -1104,8 +1104,8 @@ impl Database {
                 ui.horizontal(|ui| {
                     let w = 290.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    new_conn = ui.add(kit::primary("+  New connection", p)).clicked();
-                    new_query = ui.add_enabled(first.is_some(), egui::Button::new("New query")).clicked();
+                    new_conn = ui.add(kit::primary("+  New connection", p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
+                    new_query = first.is_some() && kit::btn(ui, p, "file", "New query").clicked();
                 });
                 ui.add_space(22.0);
                 ui.horizontal(|ui| {

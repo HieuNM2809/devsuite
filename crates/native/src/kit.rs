@@ -22,6 +22,26 @@ pub fn anim(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
     (h, d)
 }
 
+/// Cuts text with "…" so it fits in `width` at `size`.
+pub fn elide(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let font = egui::FontId::proportional(size);
+    let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x) <= width;
+    if width <= 0.0 {
+        return String::new();
+    }
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let t: String = chars[..mid].iter().collect::<String>() + "…";
+        if fits(&t) { lo = mid } else { hi = mid - 1 }
+    }
+    chars[..lo].iter().collect::<String>() + "…"
+}
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     crate::theme::mix(a, b, t)
 }

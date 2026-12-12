@@ -2229,44 +2229,94 @@ impl Code {
             ui.label(RichText::new("</>").size(54.0).color(p.accent.gamma_multiply(0.85)));
             ui.label(RichText::new("DevSuite Code").size(26.0).family(crate::theme::semibold()).color(p.fg));
             ui.label(RichText::new(crate::i18n::t("Trình soạn thảo native viết bằng Rust")).size(13.0).color(p.fg3));
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                let w = 4.0 * 128.0;
-                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
-                let b = |ui: &mut egui::Ui, label: &str, primary: bool| {
-                    let btn = egui::Button::new(RichText::new(label).color(if primary { Color32::WHITE } else { p.fg })).fill(if primary { p.accent } else { p.bg2 }).corner_radius(7).min_size(egui::vec2(120.0, 32.0));
-                    ui.add(btn).clicked()
-                };
-                if b(ui, crate::i18n::t("Mở thư mục…"), true) {
-                    self.pick(ctx, true);
-                }
-                if b(ui, crate::i18n::t("Mở file…"), false) {
-                    self.pick(ctx, false);
-                }
-                if b(ui, crate::i18n::t("File mới"), false) {
-                    self.new_untitled(None, String::new());
-                }
-                if b(ui, "Terminal", false) {
-                    self.run(ctx, Cmd::NewTerminal, actions);
-                }
-            });
-            if !self.recent.is_empty() {
-                ui.add_space(22.0);
-                ui.label(RichText::new(crate::i18n::t("Gần đây")).size(12.0).color(p.fg3));
-                for d in self.recent.clone().iter().take(6) {
-                    let label = format!("{}   {}", file_name(d), d.display());
-                    if ui.add(egui::Label::new(RichText::new(label).color(p.accent).size(13.0)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.open_folder(ctx, d.clone());
-                    }
-                }
-            }
             ui.add_space(22.0);
-            egui::Grid::new("code-keys").num_columns(2).spacing(egui::vec2(28.0, 8.0)).show(ui, |ui| {
-                for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")] {
-                    ui.label(RichText::new(l).color(p.fg2));
-                    ui.label(RichText::new(k).monospace().color(p.fg).background_color(p.bg2));
-                    ui.end_row();
-                }
+            // One centered column: action cards, recent folders, shortcuts.
+            let col = 560.0_f32.min(ui.available_width() - 32.0);
+            let side = ((ui.available_width() - col) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side);
+                ui.vertical(|ui| {
+                    ui.set_width(col);
+                    let gap = 10.0;
+                    let cw = (col - gap * 3.0) / 4.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let items: [(&str, &str, &str, bool); 4] = [
+                            ("folder", crate::i18n::t("Mở thư mục…"), "", true),
+                            ("file", crate::i18n::t("Mở file…"), "", false),
+                            ("plus", crate::i18n::t("File mới"), "Ctrl+N", false),
+                            ("terminal", "Terminal", "Ctrl+`", false),
+                        ];
+                        for (i, (icon, label, key, primary)) in items.into_iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(cw, 78.0), egui::Sense::click());
+                            let hover = resp.hovered();
+                            let (fill, fg) = if primary {
+                                (if hover { crate::kit::mix(p.accent, Color32::WHITE, 0.08) } else { p.accent }, Color32::WHITE)
+                            } else {
+                                (if hover { p.bg3 } else { p.bg2 }, p.fg)
+                            };
+                            let painter = ui.painter();
+                            painter.rect(rect, 10.0, fill, egui::Stroke::new(1.0, if primary { p.accent } else { p.border }), egui::StrokeKind::Inside);
+                            crate::icons::paint(ui, egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 13.0), egui::vec2(20.0, 20.0)), icon, 20.0, if primary { Color32::WHITE } else { p.accent });
+                            painter.text(rect.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(13.0, crate::theme::semibold()), fg);
+                            if !key.is_empty() {
+                                painter.text(rect.center() + egui::vec2(0.0, 28.0), egui::Align2::CENTER_CENTER, key, egui::FontId::monospace(10.5), if primary { Color32::WHITE } else { p.fg3 });
+                            }
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                match i {
+                                    0 => self.pick(ctx, true),
+                                    1 => self.pick(ctx, false),
+                                    2 => self.new_untitled(None, String::new()),
+                                    _ => self.run(ctx, Cmd::NewTerminal, actions),
+                                }
+                            }
+                        }
+                    });
+                    let section = |ui: &mut egui::Ui, title: &str| {
+                        ui.add_space(26.0);
+                        ui.label(RichText::new(title).size(11.5).family(crate::theme::semibold()).color(p.fg3));
+                        ui.add_space(4.0);
+                    };
+                    if !self.recent.is_empty() {
+                        section(ui, crate::i18n::t("Gần đây"));
+                        for d in self.recent.clone().iter().take(6) {
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(col, 30.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 6.0, p.bg2);
+                            }
+                            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(15.0, 15.0)), "folder", 15.0, p.accent);
+                            let name = ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, file_name(d), egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+                            let path = d.display().to_string();
+                            let room = rect.right() - name.right() - 20.0;
+                            let path = crate::kit::elide(ui, &path, room, 12.0);
+                            ui.painter().text(egui::pos2(name.right() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, path, egui::FontId::proportional(12.0), p.fg3);
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.open_folder(ctx, d.clone());
+                            }
+                        }
+                    }
+                    section(ui, crate::i18n::t("Phím tắt"));
+                    for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")] {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(col, 28.0), egui::Sense::hover());
+                        ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, l, egui::FontId::proportional(13.0), p.fg2);
+                        // Each key in its own chip, right aligned.
+                        let mut x = rect.right() - 4.0;
+                        for part in k.rsplit(' ').collect::<Vec<_>>() {
+                            for key in part.rsplit('+') {
+                                let g = ui.painter().layout_no_wrap(key.to_string(), egui::FontId::monospace(11.5), p.fg);
+                                let w = g.size().x + 12.0;
+                                let chip = egui::Rect::from_min_size(egui::pos2(x - w, rect.center().y - 10.0), egui::vec2(w, 20.0));
+                                if key != "…" {
+                                    ui.painter().rect(chip, 4.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                                }
+                                ui.painter().galley(chip.center() - g.size() / 2.0, g, p.fg);
+                                x -= w + 4.0;
+                            }
+                            x -= 6.0;
+                        }
+                        ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, crate::kit::mix(p.border, p.bg, 0.5)));
+                    }
+                });
             });
         });
     }
