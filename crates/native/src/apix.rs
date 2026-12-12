@@ -1350,9 +1350,937 @@ pub fn demo_servers() -> (u16, u16) {
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or((0, 0))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Query params ↔ URL.
+
+/// The query pairs of a URL (`?a=1&b` → a=1, b=""), without the `#fragment`.
+pub fn query_pairs(url: &str) -> Vec<(String, String)> {
+    let no_frag = url.split_once('#').map_or(url, |(a, _)| a);
+    let Some((_, q)) = no_frag.split_once('?') else { return vec![] };
+    q.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+/// The params table after the URL's query was edited. Rows stay matched to their keys (a key
+/// being typed or renamed keeps its row), so descriptions survive; disabled rows and rows
+/// without a key are not in the URL and keep their place.
+pub fn merge_query_params(old: &[Value], url: &str) -> Vec<Value> {
+    let pairs = query_pairs(url);
+    let live: Vec<usize> = (0..old.len()).filter(|&i| old[i]["enabled"].as_bool() != Some(false) && old[i]["key"].as_str().is_some_and(|k| !k.is_empty())).collect();
+    let keys: Vec<&str> = live.iter().map(|&i| old[i]["key"].as_str().unwrap_or("")).collect();
+    let (n, m) = (keys.len(), pairs.len());
+    // Longest common subsequence of the keys; between two matches, unmatched rows and pairs
+    // pair up in order (a renamed key).
+    let mut t = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i * (m + 1) + j] = if keys[i] == pairs[j].0 { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+        }
+    }
+    let mut assign: Vec<Option<usize>> = vec![None; n];
+    let (mut dels, mut adds): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let pair_up = |dels: &mut Vec<usize>, adds: &mut Vec<usize>, assign: &mut Vec<Option<usize>>| {
+        for (d, a) in dels.iter().zip(adds.iter()) {
+            assign[*d] = Some(*a);
+        }
+        dels.clear();
+        adds.clear();
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if keys[i] == pairs[j].0 {
+            pair_up(&mut dels, &mut adds, &mut assign);
+            assign[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1] {
+            dels.push(i);
+            i += 1;
+        } else {
+            adds.push(j);
+            j += 1;
+        }
+    }
+    dels.extend(i..n);
+    adds.extend(j..m);
+    pair_up(&mut dels, &mut adds, &mut assign);
+    let fresh = |j: usize| kv(&pairs[j].0, &pairs[j].1, "", true);
+    let mut out = vec![];
+    let (mut next, mut li) = (0, 0);
+    for (idx, row) in old.iter().enumerate() {
+        if li < n && live[li] == idx {
+            if let Some(j) = assign[li] {
+                // Pairs new in the URL go before the row that follows them there.
+                while next < j {
+                    out.push(fresh(next));
+                    next += 1;
+                }
+                let mut r = row.clone();
+                r["key"] = json!(pairs[j].0);
+                r["value"] = json!(pairs[j].1);
+                out.push(r);
+                next = j + 1;
+            }
+            li += 1;
+        } else {
+            out.push(row.clone());
+        }
+    }
+    while next < m {
+        out.push(fresh(next));
+        next += 1;
+    }
+    out
+}
+
+/// The URL with its query rebuilt from the enabled params; the `#fragment` is kept.
+pub fn url_with_params(url: &str, params: &[Value]) -> String {
+    let (no_frag, frag) = match url.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (url, None),
+    };
+    let base = no_frag.split_once('?').map_or(no_frag, |(b, _)| b);
+    let q: Vec<String> = params.iter().filter(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|k| !k.is_empty())).map(|x| format!("{}={}", x["key"].as_str().unwrap_or(""), x["value"].as_str().unwrap_or(""))).collect();
+    let mut out = if q.is_empty() { base.to_string() } else { format!("{base}?{}", q.join("&")) };
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// {{variables}}
+
+/// Where each `{{name}}` sits in a text: start and end byte offsets, and the trimmed name.
+pub fn var_spans(s: &str) -> Vec<(usize, usize, String)> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(i) = s[at..].find("{{") {
+        let start = at + i;
+        let Some(j) = s[start + 2..].find("}}") else { break };
+        let end = start + 2 + j + 2;
+        out.push((start, end, s[start + 2..start + 2 + j].trim().to_string()));
+        at = end;
+    }
+    out
+}
+
+/// Names still written `{{name}}` in a built request (URL, headers, body, form parts): the
+/// variables no environment, collection or globals define.
+pub fn unresolved_vars(spec: &Value) -> Vec<String> {
+    let mut texts: Vec<&str> = vec![spec["url"].as_str().unwrap_or(""), spec["body"].as_str().unwrap_or("")];
+    for h in spec["headers"].as_array().into_iter().flatten() {
+        texts.push(h[0].as_str().unwrap_or(""));
+        texts.push(h[1].as_str().unwrap_or(""));
+    }
+    for m in spec["multipart"].as_array().into_iter().flatten() {
+        texts.push(m["key"].as_str().unwrap_or(""));
+        texts.push(m["value"].as_str().unwrap_or(""));
+    }
+    let mut out: Vec<String> = vec![];
+    for t in texts {
+        for (_, _, n) in var_spans(t) {
+            if !n.is_empty() && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Send errors in plain words.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ErrKind {
+    Dns,
+    Refused,
+    Timeout,
+    Tls,
+    Url,
+    Header,
+    Reset,
+    Redirects,
+    Network,
+    File,
+    Other,
+}
+
+/// Sorts a send error (reqwest's message followed by its causes) into what the error view explains.
+pub fn classify_error(raw: &str) -> ErrKind {
+    // The URL quoted in the message must not count ("https://tls.example.com/timeout").
+    let mut s = raw.to_lowercase();
+    while let Some(i) = s.find("for url (") {
+        let end = s[i..].find(')').map_or(s.len(), |e| i + e + 1);
+        s.replace_range(i..end, "");
+    }
+    let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    // Reading a body file fails before anything is sent (no "for url").
+    if !raw.contains("for url (") && has(&["os error 2)", "os error 3)", "os error 5)", "no such file", "cannot find the file", "cannot find the path", "access is denied", "permission denied"]) {
+        return ErrKind::File;
+    }
+    if has(&["timed out", "timeout", "os error 10060", "os error 110)"]) {
+        return ErrKind::Timeout;
+    }
+    if has(&["dns error", "failed to lookup address", "no such host", "name or service not known", "nodename nor servname", "name resolution", "os error 11001", "os error 11004"]) {
+        return ErrKind::Dns;
+    }
+    if has(&["connection refused", "actively refused", "os error 10061", "os error 111)"]) {
+        return ErrKind::Refused;
+    }
+    if has(&["certificate", "tls", "ssl", "handshake", "invalidcontenttype", "unknownissuer", "peer misbehaved", "fatal alert", "invalid peer"]) {
+        return ErrKind::Tls;
+    }
+    if has(&["too many redirects", "redirect loop", "error following redirect"]) {
+        return ErrKind::Redirects;
+    }
+    if has(&["header name", "header value", "invalid http header", "invalid header"]) {
+        return ErrKind::Header;
+    }
+    if has(&["builder error", "relative url", "empty host", "invalid port", "url scheme", "invalid domain", "invalid ipv4", "invalid ipv6", "invalid uri", "invalid url"]) {
+        return ErrKind::Url;
+    }
+    if has(&["connection reset", "forcibly closed", "os error 10054", "os error 104)", "connection closed", "broken pipe", "unexpected eof", "connection aborted", "os error 10053", "incomplete message"]) {
+        return ErrKind::Reset;
+    }
+    if has(&["unreachable", "no route to host", "os error 10051", "os error 10065", "os error 101)", "os error 113)"]) {
+        return ErrKind::Network;
+    }
+    ErrKind::Other
+}
+
+/// The URL a reqwest error names ("… for url (https://x/y): …").
+pub fn error_url(raw: &str) -> Option<String> {
+    let i = raw.find("for url (")? + "for url (".len();
+    let rest = &raw[i..];
+    let end = rest.find("): ").or_else(|| rest.rfind(')'))?;
+    Some(rest[..end].to_string())
+}
+
+/// A title and a plain hint for an error kind; `host` is the server name, `addr` its host:port.
+pub fn error_help(kind: ErrKind, host: &str, addr: &str, timeout_ms: u64) -> (&'static str, String) {
+    let h = if host.is_empty() { "The server" } else { host };
+    let a = if addr.is_empty() { "the server" } else { addr };
+    match kind {
+        ErrKind::Dns => ("Could not find the server", format!("{h} did not resolve to an address (DNS). Check the host name and the {{{{variables}}}} in the URL, and that you are on the right network or VPN.")),
+        ErrKind::Refused => ("Connection refused", format!("Nothing accepted the connection at {a}. Is the server running and listening on this port? Check the port, and http vs https.")),
+        ErrKind::Timeout => ("The request timed out", format!("No answer within {} s. The server may be slow or unreachable (firewall, VPN). The timeout can be raised in the Settings tab.", timeout_ms.div_ceil(1000))),
+        ErrKind::Tls => ("SSL / TLS error", format!("The secure connection to {a} failed: its certificate could not be verified (self-signed, expired or issued for another name), or the server does not speak TLS on this port. For a local or test server you can turn off certificate verification.")),
+        ErrKind::Url => ("Invalid URL", "The URL could not be read. It needs a scheme and a host, e.g. https://api.example.com/items. Check for {{variables}} that are not defined.".to_string()),
+        ErrKind::Header => ("Invalid header", "A header name or value has characters HTTP does not allow (a space or ':' in a name, a line break in a value). Check the Headers and Authorization tabs.".to_string()),
+        ErrKind::Reset => ("The connection was closed", format!("{h} closed the connection before answering. The server may have crashed or restarted, or it expects https where you used http (or the other way round).")),
+        ErrKind::Redirects => ("Too many redirects", "The server kept redirecting (more than 10 times). Turn off \"Automatically follow redirects\" in the Settings tab to see the first answer.".to_string()),
+        ErrKind::Network => ("Network unreachable", format!("There is no route to {h}. Check your network connection or VPN.")),
+        ErrKind::File => ("Could not read a body file", "A file picked for the body (binary or form-data) is missing or cannot be read. Pick it again in the Body tab.".to_string()),
+        ErrKind::Other => ("Could not send the request", "Check the URL, that the server is running, and the TLS settings (Settings tab).".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Formatting: JSON and XML text.
+
+/// A `\uXXXX` escape (or a surrogate pair) at the start of `s` as a non-ASCII character, with
+/// the escape's length; ASCII and control escapes stay as written.
+fn unicode_escape(s: &str) -> Option<(char, usize)> {
+    let hex = |t: &str| -> Option<u32> {
+        let x = t.get(2..6)?;
+        (t.starts_with("\\u") && x.bytes().all(|c| c.is_ascii_hexdigit())).then(|| u32::from_str_radix(x, 16).ok()).flatten()
+    };
+    let a = hex(s)?;
+    if (0xD800..0xDC00).contains(&a) {
+        let lo = hex(s.get(6..)?)?;
+        if !(0xDC00..0xE000).contains(&lo) {
+            return None;
+        }
+        return Some((char::from_u32(0x10000 + ((a - 0xD800) << 10) + (lo - 0xDC00))?, 12));
+    }
+    if a < 0x80 || (0xDC00..0xE000).contains(&a) {
+        return None;
+    }
+    Some((char::from_u32(a)?, 6))
+}
+
+/// Re-indents JSON text (2 spaces) without parsing it into values, so key order, numbers as
+/// written and `{{variables}}` outside strings stay. With `decode`, `\u00e9`-style escapes of
+/// non-ASCII characters show as the characters. None when brackets or quotes do not balance.
+pub fn pretty_json(s: &str, decode: bool) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let mut stack: Vec<u8> = vec![];
+    let nl = |out: &mut String, depth: usize| {
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'"' => {
+                out.push('"');
+                i += 1;
+                let mut seg = i;
+                loop {
+                    if i >= b.len() {
+                        return None;
+                    }
+                    match b[i] {
+                        b'"' => break,
+                        b'\\' => {
+                            if decode {
+                                if let Some((ch, len)) = s.get(i..).and_then(unicode_escape) {
+                                    out.push_str(&s[seg..i]);
+                                    out.push(ch);
+                                    i += len;
+                                    seg = i;
+                                    continue;
+                                }
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                out.push_str(&s[seg..i]);
+                out.push('"');
+                i += 1;
+            }
+            b'{' if b.get(i + 1) == Some(&b'{') && s[i + 2..].contains("}}") => {
+                // A {{variable}} where a value goes (never valid JSON, so never an object).
+                let e = s[i + 2..].find("}}").unwrap_or(0) + i + 4;
+                out.push_str(&s[i..e]);
+                i = e;
+            }
+            b'{' | b'[' => {
+                let close = if c == b'{' { b'}' } else { b']' };
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&close) {
+                    out.push(c as char);
+                    out.push(close as char);
+                    i = j + 1;
+                    continue;
+                }
+                stack.push(close);
+                out.push(c as char);
+                nl(&mut out, stack.len());
+                i += 1;
+            }
+            b'}' | b']' => {
+                if stack.pop() != Some(c) {
+                    return None;
+                }
+                nl(&mut out, stack.len());
+                out.push(c as char);
+                i += 1;
+            }
+            b',' => {
+                out.push(',');
+                nl(&mut out, stack.len());
+                i += 1;
+            }
+            b':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                // A number, true / false / null (or anything else) up to the next structural byte.
+                let start = i;
+                while i < b.len() && !matches!(b[i], b'"' | b'{' | b'[' | b'}' | b']' | b',' | b':') && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push_str(&s[start..i]);
+            }
+        }
+    }
+    stack.is_empty().then_some(out)
+}
+
+#[derive(Clone, Copy)]
+enum XTok<'a> {
+    Open(&'a str),
+    Close(&'a str),
+    Single(&'a str),
+    Text(&'a str),
+}
+
+/// Indents XML (2 spaces); an element holding only text stays on one line. None when a tag is
+/// not closed or the nesting does not add up.
+pub fn pretty_xml(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut toks = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'<' {
+            let rest = &s[i..];
+            let end = if rest.starts_with("<!--") {
+                rest.find("-->")? + 3
+            } else if rest.starts_with("<![CDATA[") {
+                rest.find("]]>")? + 3
+            } else if rest.starts_with("<?") {
+                rest.find("?>")? + 2
+            } else {
+                // Up to the '>' outside quoted attribute values.
+                let rb = rest.as_bytes();
+                let (mut k, mut q) = (1, 0u8);
+                loop {
+                    let c = *rb.get(k)?;
+                    if q != 0 {
+                        if c == q {
+                            q = 0;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        q = c;
+                    } else if c == b'>' {
+                        break;
+                    }
+                    k += 1;
+                }
+                k + 1
+            };
+            let tag = &rest[..end];
+            toks.push(if tag.starts_with("</") {
+                XTok::Close(tag)
+            } else if tag.starts_with("<!") || tag.starts_with("<?") || tag.ends_with("/>") {
+                XTok::Single(tag)
+            } else {
+                XTok::Open(tag)
+            });
+            i += end;
+        } else {
+            let end = s[i..].find('<').map_or(s.len(), |k| i + k);
+            let t = s[i..end].trim();
+            if !t.is_empty() {
+                toks.push(XTok::Text(t));
+            }
+            i = end;
+        }
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let line = |out: &mut String, depth: usize, t: &str| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+        out.push_str(t);
+    };
+    let mut depth = 0usize;
+    let mut k = 0;
+    while k < toks.len() {
+        match toks[k] {
+            XTok::Open(o) => match (toks.get(k + 1), toks.get(k + 2)) {
+                (Some(XTok::Text(t)), Some(XTok::Close(c))) => {
+                    line(&mut out, depth, &format!("{o}{t}{c}"));
+                    k += 3;
+                    continue;
+                }
+                (Some(XTok::Close(c)), _) => {
+                    line(&mut out, depth, &format!("{o}{c}"));
+                    k += 2;
+                    continue;
+                }
+                _ => {
+                    line(&mut out, depth, o);
+                    depth += 1;
+                }
+            },
+            XTok::Close(c) => {
+                depth = depth.checked_sub(1)?;
+                line(&mut out, depth, c);
+            }
+            XTok::Single(t) | XTok::Text(t) => line(&mut out, depth, t),
+        }
+        k += 1;
+    }
+    (depth == 0 && !out.is_empty()).then_some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON response view: paths, a small JSONPath filter, the tree's rows.
+
+/// `$.a` + `b` → `$.a.b`; names that are not plain identifiers go in brackets: `$['a b']`.
+pub fn path_key(parent: &str, key: &str) -> String {
+    let plain = !key.is_empty() && key.chars().enumerate().all(|(i, c)| c == '_' || c == '$' || (c.is_alphanumeric() && (i > 0 || !c.is_ascii_digit())));
+    if plain {
+        format!("{parent}.{key}")
+    } else {
+        format!("{parent}['{}']", key.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+}
+
+enum Step {
+    Key(String),
+    Index(i64),
+    All,
+    /// `..name` (None = `..*`): at any depth.
+    Deep(Option<String>),
+}
+
+fn path_name(b: &[char], mut i: usize) -> (String, usize) {
+    let start = i;
+    while i < b.len() && b[i] != '.' && b[i] != '[' {
+        i += 1;
+    }
+    (b[start..i].iter().collect::<String>().trim().to_string(), i)
+}
+
+/// `[…]` at `i`: `['name']`, `["name"]`, `[2]`, `[-1]` or `[*]`.
+fn path_bracket(b: &[char], i: usize) -> Result<(Step, usize), String> {
+    let mut j = i + 1;
+    while b.get(j) == Some(&' ') {
+        j += 1;
+    }
+    if let Some(&q) = b.get(j).filter(|c| **c == '\'' || **c == '"') {
+        let (mut k, mut key) = (j + 1, String::new());
+        while k < b.len() && b[k] != q {
+            if b[k] == '\\' && k + 1 < b.len() {
+                k += 1;
+            }
+            key.push(b[k]);
+            k += 1;
+        }
+        if k >= b.len() {
+            return Err("A quote is not closed".into());
+        }
+        k += 1;
+        while b.get(k) == Some(&' ') {
+            k += 1;
+        }
+        if b.get(k) != Some(&']') {
+            return Err("Expected ] after the name".into());
+        }
+        return Ok((Step::Key(key), k + 1));
+    }
+    let close = (j..b.len()).find(|&k| b[k] == ']').ok_or_else(|| "Expected ]".to_string())?;
+    let inner = b[j..close].iter().collect::<String>().trim().to_string();
+    let step = if inner == "*" {
+        Step::All
+    } else if let Ok(n) = inner.parse::<i64>() {
+        Step::Index(n)
+    } else {
+        return Err(format!("[{inner}] is not supported: use [0], [-1], [*] or ['name']"));
+    };
+    Ok((step, close + 1))
+}
+
+fn parse_path(path: &str) -> Result<Vec<Step>, String> {
+    let s = path.trim();
+    let s = s.strip_prefix('$').unwrap_or(s);
+    // "data.items" reads as "$.data.items".
+    let s = if s.is_empty() || s.starts_with(['.', '[']) { s.to_string() } else { format!(".{s}") };
+    let b: Vec<char> = s.chars().collect();
+    let mut steps = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            '.' if b.get(i + 1) == Some(&'.') => {
+                i += 2;
+                let step = if b.get(i) == Some(&'[') {
+                    let (st, ni) = path_bracket(&b, i)?;
+                    i = ni;
+                    match st {
+                        Step::Key(k) => Step::Deep(Some(k)),
+                        Step::All => Step::Deep(None),
+                        _ => return Err("Only a name or * can follow ..".into()),
+                    }
+                } else {
+                    let (name, ni) = path_name(&b, i);
+                    i = ni;
+                    match name.as_str() {
+                        "" => return Err("A name must follow ..".into()),
+                        "*" => Step::Deep(None),
+                        _ => Step::Deep(Some(name)),
+                    }
+                };
+                steps.push(step);
+            }
+            '.' => {
+                let (name, ni) = path_name(&b, i + 1);
+                i = ni;
+                steps.push(match name.as_str() {
+                    "" => return Err("A name must follow .".into()),
+                    "*" => Step::All,
+                    _ => Step::Key(name),
+                });
+            }
+            '[' => {
+                let (st, ni) = path_bracket(&b, i)?;
+                steps.push(st);
+                i = ni;
+            }
+            c => return Err(format!("Unexpected '{c}'")),
+        }
+    }
+    Ok(steps)
+}
+
+fn deep<'a>(v: &'a Value, name: Option<&str>, out: &mut Vec<&'a Value>) {
+    if let (Some(n), Some(o)) = (name, v.as_object()) {
+        if let Some(x) = o.get(n) {
+            out.push(x);
+        }
+    }
+    let kids: Vec<&Value> = match v {
+        Value::Object(o) => o.values().collect(),
+        Value::Array(a) => a.iter().collect(),
+        _ => return,
+    };
+    for k in kids {
+        if name.is_none() {
+            out.push(k);
+        }
+        deep(k, name, out);
+    }
+}
+
+/// A small JSONPath: `$`, `.name`, `['name']`, `[n]` (negative counts from the end), `[*]` /
+/// `.*`, and `..name` / `..*` at any depth. The `$.` may be left out.
+pub fn json_query(root: &Value, path: &str) -> Result<Vec<Value>, String> {
+    let steps = parse_path(path)?;
+    let mut cur: Vec<&Value> = vec![root];
+    for st in &steps {
+        let mut next = vec![];
+        for v in cur {
+            match st {
+                Step::Key(k) => next.extend(v.as_object().and_then(|o| o.get(k))),
+                Step::Index(n) => {
+                    if let Some(a) = v.as_array() {
+                        let i = if *n < 0 { a.len() as i64 + n } else { *n };
+                        next.extend(usize::try_from(i).ok().and_then(|i| a.get(i)));
+                    }
+                }
+                Step::All => match v {
+                    Value::Object(o) => next.extend(o.values()),
+                    Value::Array(a) => next.extend(a.iter()),
+                    _ => {}
+                },
+                Step::Deep(name) => deep(v, name.as_deref(), &mut next),
+            }
+        }
+        cur = next;
+    }
+    Ok(cur.into_iter().cloned().collect())
+}
+
+/// One visible row of the response tree.
+pub struct TreeRow<'a> {
+    pub depth: usize,
+    /// The member name, the array index, or the "… more" text when `v` is None.
+    pub key: String,
+    pub index: bool,
+    pub path: String,
+    pub v: Option<&'a Value>,
+}
+
+/// Members shown per object / array before a "… more" row.
+const TREE_CAP: usize = 1000;
+
+fn is_container(v: &Value) -> bool {
+    v.is_object() || v.is_array()
+}
+
+/// The rows of the tree under `v`: every member, and the members of open containers.
+pub fn tree_rows<'a>(v: &'a Value, path: &str, depth: usize, open: &HashSet<String>, out: &mut Vec<TreeRow<'a>>) {
+    let kids: Vec<(String, bool, String, &'a Value)> = match v {
+        Value::Object(o) => o.iter().take(TREE_CAP).map(|(k, x)| (k.clone(), false, path_key(path, k), x)).collect(),
+        Value::Array(a) => a.iter().take(TREE_CAP).enumerate().map(|(i, x)| (i.to_string(), true, format!("{path}[{i}]"), x)).collect(),
+        _ => return,
+    };
+    let total = match v {
+        Value::Object(o) => o.len(),
+        Value::Array(a) => a.len(),
+        _ => 0,
+    };
+    for (key, index, p, x) in kids {
+        let go = is_container(x) && open.contains(&p);
+        out.push(TreeRow { depth, key, index, path: p.clone(), v: Some(x) });
+        if go {
+            tree_rows(x, &p, depth + 1, open, out);
+        }
+    }
+    if total > TREE_CAP {
+        out.push(TreeRow { depth, key: format!("… {} more (use the filter to see them)", total - TREE_CAP), index: false, path: String::new(), v: None });
+    }
+}
+
+/// The containers open at first: the top level's, unless there are many of them.
+pub fn default_open(v: &Value) -> HashSet<String> {
+    let mut out = HashSet::new();
+    match v {
+        Value::Object(o) if o.len() <= 20 => out.extend(o.iter().filter(|(_, x)| is_container(x)).map(|(k, _)| path_key("$", k))),
+        Value::Array(a) if a.len() <= 20 => out.extend(a.iter().enumerate().filter(|(_, x)| is_container(x)).map(|(i, _)| format!("$[{i}]"))),
+        _ => {}
+    }
+    out
+}
+
+/// Every container's path (for "Expand all"), at most `cap`.
+pub fn container_paths(v: &Value, path: &str, cap: usize, out: &mut HashSet<String>) {
+    let kids: Vec<(String, &Value)> = match v {
+        Value::Object(o) => o.iter().take(TREE_CAP).map(|(k, x)| (path_key(path, k), x)).collect(),
+        Value::Array(a) => a.iter().take(TREE_CAP).enumerate().map(|(i, x)| (format!("{path}[{i}]"), x)).collect(),
+        _ => return,
+    };
+    for (p, x) in kids {
+        if out.len() >= cap {
+            return;
+        }
+        if is_container(x) {
+            container_paths(x, &p, cap, out);
+            out.insert(p);
+        }
+    }
+}
+
+/// Rows whose name or value holds `find` (lower case), and the containers on the way to them.
+pub fn json_hits(v: &Value, path: &str, find: &str, open: &mut HashSet<String>) -> usize {
+    let kids: Vec<(String, &Value, bool)> = match v {
+        Value::Object(o) => o.iter().map(|(k, x)| (path_key(path, k), x, k.to_lowercase().contains(find))).collect(),
+        Value::Array(a) => a.iter().enumerate().map(|(i, x)| (format!("{path}[{i}]"), x, false)).collect(),
+        _ => return 0,
+    };
+    let mut n = 0;
+    for (p, x, key_hit) in kids {
+        let val_hit = match x {
+            Value::String(s) => s.to_lowercase().contains(find),
+            Value::Object(_) | Value::Array(_) => false,
+            o => o.to_string().contains(find),
+        };
+        n += usize::from(key_hit || val_hit);
+        let below = json_hits(x, &p, find, open);
+        if below > 0 {
+            open.insert(p);
+        }
+        n += below;
+    }
+    n
+}
+
+/// The response body prepared once for display (not every frame).
+pub struct BodyView {
+    pub key: String,
+    /// The body parses as JSON.
+    pub is_json: bool,
+    /// What the tree shows: the body, or what the filter picked.
+    pub json: Option<Value>,
+    /// What Pretty shows.
+    pub pretty: String,
+    /// Why the filter shows nothing or was not applied.
+    pub note: Option<String>,
+    /// The full path of the tree's root ("$", or the filter when it picks one value), so a
+    /// row's path can be copied or filtered by; None when the filter picked several values.
+    pub base: Option<String>,
+    /// For Find: the text searched, and the matches in the Pretty, Raw and Tree views.
+    pub find: String,
+    pub found: [usize; 3],
+}
+
+const PRETTY_MAX: usize = 2_000_000;
+
+pub fn body_view(key: String, raw: &str, content_type: &str, filter: &str) -> BodyView {
+    let t = raw.trim_start();
+    let parsed = if t.starts_with(['{', '[']) { serde_json::from_str::<Value>(raw).ok() } else { None };
+    let mut v = BodyView { key, is_json: parsed.is_some(), json: None, pretty: String::new(), note: None, base: Some("$".into()), find: String::new(), found: [0; 3] };
+    let filter = filter.trim();
+    match parsed {
+        Some(j) if !filter.is_empty() && filter != "$" => match json_query(&j, filter) {
+            Ok(mut got) => {
+                let one = got.len() == 1;
+                if got.is_empty() {
+                    v.note = Some("No match".into());
+                }
+                let shown = if one { got.pop().unwrap_or(Value::Null) } else { Value::Array(got) };
+                // A single value from a plain path: its own path is the tree's root.
+                v.base = (one && !filter.contains('*') && !filter.contains("..")).then(|| {
+                    let f = filter.strip_prefix('$').unwrap_or(filter);
+                    if f.starts_with(['.', '[']) { format!("${f}") } else { format!("$.{f}") }
+                });
+                v.pretty = serde_json::to_string_pretty(&shown).unwrap_or_default();
+                v.json = Some(shown);
+            }
+            Err(e) => {
+                v.note = Some(e);
+                v.pretty = pretty_json(raw, true).unwrap_or_else(|| raw.to_string());
+                v.json = Some(j);
+            }
+        },
+        Some(j) => {
+            v.pretty = pretty_json(raw, true).unwrap_or_else(|| serde_json::to_string_pretty(&j).unwrap_or_default());
+            v.json = Some(j);
+        }
+        None => {
+            let xml = content_type.to_lowercase().contains("xml") || t.starts_with("<?xml");
+            v.pretty = if xml { pretty_xml(raw).unwrap_or_else(|| raw.to_string()) } else { raw.to_string() };
+        }
+    }
+    if v.pretty.len() > PRETTY_MAX {
+        v.pretty.truncate(v.pretty.floor_char_boundary(PRETTY_MAX));
+        v.pretty.push_str("\n… (cut at 2 MB)");
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_params_follow_the_url() {
+        let row = |k: &str, v: &str, d: &str, on: bool| kv(k, v, d, on);
+        let old = vec![row("a", "1", "first", true), row("b", "2", "second", true)];
+        // A value edited: descriptions stay.
+        let got = merge_query_params(&old, "http://h/p?a=1&b=3");
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[1]["value"].as_str(), got[1]["description"].as_str()), (Some("3"), Some("second")));
+        // A param removed from the middle: the others keep their own descriptions.
+        let three = vec![row("a", "1", "A", true), row("b", "2", "B", true), row("c", "3", "C", true)];
+        let got = merge_query_params(&three, "http://h/p?a=1&c=3");
+        assert_eq!(got.iter().map(|r| r["description"].as_str().unwrap()).collect::<Vec<_>>(), ["A", "C"]);
+        // A key being typed keeps its row.
+        let got = merge_query_params(&[row("page", "1", "P", true)], "http://h/p?pag=1");
+        assert_eq!((got[0]["key"].as_str(), got[0]["description"].as_str()), (Some("pag"), Some("P")));
+        // Disabled rows keep their place; new pairs go where the URL has them.
+        let mixed = vec![row("a", "1", "", true), row("x", "9", "", false), row("b", "2", "", true)];
+        let got = merge_query_params(&mixed, "http://h/p?z=0&a=1&b=2&n=5");
+        assert_eq!(got.iter().map(|r| r["key"].as_str().unwrap()).collect::<Vec<_>>(), ["z", "a", "x", "b", "n"]);
+        assert_eq!(got[2]["enabled"], false);
+        // The fragment is not a param, and survives a rebuild.
+        let got = merge_query_params(&[], "http://h/p?a=1#top");
+        assert_eq!((got.len(), got[0]["value"].as_str()), (1, Some("1")));
+        let mut edited = got.clone();
+        edited[0]["value"] = json!("2");
+        assert_eq!(url_with_params("http://h/p?a=1#top", &edited), "http://h/p?a=2#top");
+        assert_eq!(url_with_params("{{base}}/p?a=1", &[row("a", "1", "", false)]), "{{base}}/p");
+        assert_eq!(query_pairs("http://h/p?flag&k=v=w"), [("flag".to_string(), String::new()), ("k".to_string(), "v=w".to_string())]);
+    }
+
+    #[test]
+    fn finds_variables() {
+        assert_eq!(var_spans("a{{x}}b{{ y }}"), [(1, 6, "x".to_string()), (7, 14, "y".to_string())]);
+        assert!(var_spans("{{open").is_empty());
+        let spec = json!({ "url": "http://{{host}}/x", "headers": [["Authorization", "Bearer {{tok}}"]], "body": "{\"a\":\"{{host}}\"}", "multipart": [{ "key": "f", "value": "{{v}}" }] });
+        assert_eq!(unresolved_vars(&spec), ["host", "tok", "v"]);
+        assert!(unresolved_vars(&json!({ "url": "http://x/y", "headers": [] })).is_empty());
+    }
+
+    #[test]
+    fn classifies_send_errors() {
+        let e = |s: &str| classify_error(s);
+        assert_eq!(e("error sending request for url (http://nohost.invalid/): client error (Connect): dns error: failed to lookup address information: No such host is known. (os error 11001)"), ErrKind::Dns);
+        assert_eq!(e("error sending request for url (http://localhost:1/): client error (Connect): tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)"), ErrKind::Refused);
+        assert_eq!(e("error sending request for url (http://10.0.0.1/): operation timed out"), ErrKind::Timeout);
+        assert_eq!(e("error sending request for url (https://self.signed/): client error (Connect): invalid peer certificate: UnknownIssuer"), ErrKind::Tls);
+        assert_eq!(e("builder error: relative URL without a base"), ErrKind::Url);
+        assert_eq!(e("builder error: failed to parse header value"), ErrKind::Header);
+        assert_eq!(e("error sending request for url (http://h/): connection closed before message completed"), ErrKind::Reset);
+        assert_eq!(e("error following redirect for url (http://h/a): too many redirects"), ErrKind::Redirects);
+        assert_eq!(e("C:\\data\\up.bin: The system cannot find the file specified. (os error 2)"), ErrKind::File);
+        // Words inside the URL do not count.
+        assert_eq!(e("error sending request for url (https://tls-timeout.example.com/ssl): something odd"), ErrKind::Other);
+        assert_eq!(error_url("error sending request for url (http://h:8080/a?b=1): client error (Connect)").as_deref(), Some("http://h:8080/a?b=1"));
+        assert_eq!(error_url("operation timed out"), None);
+        assert!(error_help(ErrKind::Refused, "h", "h:8080", 60_000).1.contains("h:8080"));
+        assert!(error_help(ErrKind::Timeout, "", "", 1500).1.contains("2 s"));
+    }
+
+    #[test]
+    fn pretty_json_keeps_order_numbers_and_vars() {
+        let got = pretty_json(r#"{"z":[1,2.50,{"b":null}],"a":{},"s":"x\u00e9y \"q\"","v":{{id}}, "e":[ ]}"#, true).unwrap();
+        assert_eq!(got, "{\n  \"z\": [\n    1,\n    2.50,\n    {\n      \"b\": null\n    }\n  ],\n  \"a\": {},\n  \"s\": \"xéy \\\"q\\\"\",\n  \"v\": {{id}},\n  \"e\": []\n}");
+        // Without decode the escape stays; ASCII escapes always stay.
+        assert_eq!(pretty_json(r#"["\u00e9","\u0041","\ud83d\ude00"]"#, false).unwrap(), "[\n  \"\\u00e9\",\n  \"\\u0041\",\n  \"\\ud83d\\ude00\"\n]");
+        assert_eq!(pretty_json(r#"["\ud83d\ude00"]"#, true).unwrap(), "[\n  \"😀\"\n]");
+        assert_eq!(pretty_json("{\"a\":1", false), None);
+        assert_eq!(pretty_json("[1,2}", false), None);
+        assert_eq!(pretty_json("{\"a\":\"open}", false), None);
+    }
+
+    #[test]
+    fn pretty_xml_indents() {
+        let got = pretty_xml(r#"<?xml version="1.0"?><a x="1>2"><b>hi</b><c/><!-- note --><d><e> 1 </e></d><f></f></a>"#).unwrap();
+        assert_eq!(got, "<?xml version=\"1.0\"?>\n<a x=\"1>2\">\n  <b>hi</b>\n  <c/>\n  <!-- note -->\n  <d>\n    <e>1</e>\n  </d>\n  <f></f>\n</a>");
+        assert_eq!(pretty_xml("<a><b></a>"), None);
+        assert_eq!(pretty_xml("<a"), None);
+        assert_eq!(pretty_xml("plain text"), Some("plain text".to_string()));
+    }
+
+    #[test]
+    fn jsonpath_queries() {
+        let v = json!({ "store": { "book": [ { "title": "A", "price": 8 }, { "title": "B", "price": 12, "isbn": "x" } ], "bicycle": { "color": "red", "price": 19 } }, "a b": { "it's": 1 } });
+        let q = |p: &str| json_query(&v, p).unwrap();
+        assert_eq!(q("$.store.book[0].title"), [json!("A")]);
+        assert_eq!(q("store.book[-1].title"), [json!("B")]);
+        assert_eq!(q("$.store.book[*].title"), [json!("A"), json!("B")]);
+        assert_eq!(q("$..price").len(), 3);
+        assert_eq!(q("$['store']['bicycle'].color"), [json!("red")]);
+        assert_eq!(q("$.store.*").len(), 2);
+        assert_eq!(q("$"), [v.clone()]);
+        assert!(q("$.store.nothing").is_empty());
+        assert!(json_query(&v, "$.store.book[?(@.price)]").is_err());
+        assert!(json_query(&v, "$.store.").is_err());
+        // Paths the tree builds read back.
+        let p = path_key(&path_key("$", "a b"), "it's");
+        assert_eq!(p, "$['a b']['it\\'s']");
+        assert_eq!(q(&p), [json!(1)]);
+        assert_eq!(path_key("$", "tên"), "$.tên");
+        assert_eq!(path_key("$", "2x"), "$['2x']");
+    }
+
+    #[test]
+    fn tree_rows_follow_open_paths() {
+        let v = json!({ "data": { "items": [1, { "id": 7 }] }, "ok": true });
+        let mut open = default_open(&v);
+        assert!(open.contains("$.data"));
+        let mut rows = vec![];
+        tree_rows(&v, "$", 0, &open, &mut rows);
+        assert_eq!(rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["$.data", "$.data.items", "$.ok"]);
+        open.insert("$.data.items".into());
+        let mut rows = vec![];
+        tree_rows(&v, "$", 0, &open, &mut rows);
+        assert_eq!(rows.len(), 5);
+        assert_eq!((rows[3].key.as_str(), rows[3].index, rows[3].depth), ("1", true, 2));
+        let mut all = HashSet::new();
+        container_paths(&v, "$", 100, &mut all);
+        assert_eq!(all.len(), 3);
+        let mut hit = HashSet::new();
+        assert_eq!(json_hits(&v, "$", "id", &mut hit), 1);
+        assert!(hit.contains("$.data") && hit.contains("$.data.items") && hit.contains("$.data.items[1]"));
+        let big = Value::Array((0..1005).map(|i| json!(i)).collect());
+        let mut rows = vec![];
+        tree_rows(&big, "$", 0, &HashSet::new(), &mut rows);
+        assert_eq!(rows.len(), 1001);
+        assert!(rows[1000].v.is_none());
+    }
+
+    #[test]
+    fn body_view_pretty_and_filter() {
+        let raw = r#"{"b":1,"a":[{"id":1},{"id":2}]}"#;
+        let v = body_view("k".into(), raw, "application/json", "");
+        assert!(v.is_json);
+        assert!(v.pretty.starts_with("{\n  \"b\": 1"));
+        let f = body_view("k".into(), raw, "", "$.a[*].id");
+        assert_eq!(f.json, Some(json!([1, 2])));
+        assert_eq!(f.base, None);
+        let one = body_view("k".into(), raw, "", "a[1]");
+        assert_eq!(one.base.as_deref(), Some("$.a[1]"));
+        assert_eq!(body_view("k".into(), raw, "", "$.zz").note.as_deref(), Some("No match"));
+        assert!(body_view("k".into(), raw, "", "$[?(x)]").note.is_some());
+        let x = body_view("k".into(), "<r><v>1</v></r>", "text/xml", "");
+        assert!(!x.is_json);
+        assert_eq!(x.pretty, "<r>\n  <v>1</v>\n</r>");
+    }
 
     #[test]
     fn imports_postman() {
