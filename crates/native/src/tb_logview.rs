@@ -1,0 +1,1958 @@
+//! Toolbox page "Xem log": a read-only viewer for local log files of any size.
+//!
+//! A worker thread indexes the byte offset of every line start (4 MiB chunks, UTF-8 or UTF-16)
+//! and keeps polling the file, so growth is picked up (tail -f) and truncation or rotation (the
+//! first bytes changed) restarts the index. The view reads only the lines on screen with
+//! seek + read and draws them itself (virtual rows, so millions of lines never become millions of
+//! pixels). A second worker runs the filter (text or regex, level toggles) over the whole file
+//! and keeps the list of matching lines; the view shows only those or highlights them.
+//! Nothing here ever opens a file for writing.
+
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32, FontId, Key, RichText, Sense, Stroke, Vec2};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::i18n::{t, tf};
+
+/// Bytes read per step while indexing.
+const CHUNK: usize = 4 << 20;
+/// At most this much of one line is read (a minified 1 GB line stays cheap).
+const MAX_LINE_READ: u64 = 256 * 1024;
+/// At most this many chars of a line are drawn.
+const MAX_SHOW_CHARS: usize = 8_000;
+/// How often the workers look at the file again once they caught up.
+const POLL: Duration = Duration::from_millis(400);
+/// The filter reads the file in spans of at most this many bytes.
+const FILTER_SPAN: u64 = 16 << 20;
+const MAX_COPY_LINES: usize = 200_000;
+const MAX_RECENT: usize = 12;
+const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
+const BLUE: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xd8);
+
+// ---------------------------------------------------------------------------------------------
+// Encoding
+
+/// The text encoding of a file: from its BOM, or guessed from where the zero bytes are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Enc {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Enc {
+    fn label(self) -> &'static str {
+        match self {
+            Enc::Utf8 => "UTF-8",
+            Enc::Utf16Le => "UTF-16 LE",
+            Enc::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// The encoding and the BOM length from the first bytes of a file.
+pub fn detect_encoding(head: &[u8]) -> (Enc, u64) {
+    if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (Enc::Utf8, 3);
+    }
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return (Enc::Utf16Le, 2);
+    }
+    if head.starts_with(&[0xFE, 0xFF]) {
+        return (Enc::Utf16Be, 2);
+    }
+    // No BOM: UTF-16 text of mostly ASCII has a zero in every other byte.
+    let pairs = head.len().min(4096) / 2;
+    if pairs >= 8 {
+        let (mut even0, mut odd0) = (0usize, 0usize);
+        for k in 0..pairs {
+            even0 += (head[2 * k] == 0) as usize;
+            odd0 += (head[2 * k + 1] == 0) as usize;
+        }
+        if odd0 * 10 >= pairs * 4 && even0 * 10 <= pairs {
+            return (Enc::Utf16Le, 0);
+        }
+        if even0 * 10 >= pairs * 4 && odd0 * 10 <= pairs {
+            return (Enc::Utf16Be, 0);
+        }
+    }
+    (Enc::Utf8, 0)
+}
+
+/// Bytes to text (invalid sequences become U+FFFD), without the line break at the end.
+pub fn decode(bytes: &[u8], enc: Enc) -> String {
+    let mut s = match enc {
+        Enc::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        Enc::Utf16Le | Enc::Utf16Be => {
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| if enc == Enc::Utf16Le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+            let mut s = String::from_utf16_lossy(&units);
+            if bytes.len() % 2 == 1 {
+                s.push('\u{FFFD}');
+            }
+            s
+        }
+    };
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line index
+
+/// Finds line starts in a stream fed in chunks of any size: a UTF-16 newline split across two
+/// chunks is still found, and only at a unit boundary.
+pub struct LineIndexer {
+    enc: Enc,
+    /// Absolute offset of the next byte to be fed.
+    pos: u64,
+    /// The first byte of a UTF-16 unit whose second byte is in the next chunk.
+    carry: Option<u8>,
+}
+
+impl LineIndexer {
+    pub fn new(enc: Enc, start: u64) -> Self {
+        LineIndexer { enc, pos: start, carry: None }
+    }
+
+    /// Feeds the next bytes and pushes the offset of every line start that follows a newline.
+    pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<u64>) {
+        match self.enc {
+            Enc::Utf8 => {
+                for (i, _) in chunk.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+                    out.push(self.pos + i as u64 + 1);
+                }
+            }
+            Enc::Utf16Le | Enc::Utf16Be => {
+                let le = self.enc == Enc::Utf16Le;
+                let nl = |a: u8, b: u8| if le { a == b'\n' && b == 0 } else { a == 0 && b == b'\n' };
+                let mut i = 0;
+                if let Some(c) = self.carry.take() {
+                    if chunk.is_empty() {
+                        self.carry = Some(c);
+                        return;
+                    }
+                    if nl(c, chunk[0]) {
+                        out.push(self.pos + 1);
+                    }
+                    i = 1;
+                }
+                while i + 1 < chunk.len() {
+                    if nl(chunk[i], chunk[i + 1]) {
+                        out.push(self.pos + i as u64 + 2);
+                    }
+                    i += 2;
+                }
+                if i < chunk.len() {
+                    self.carry = Some(chunk[i]);
+                }
+            }
+        }
+        self.pos += chunk.len() as u64;
+    }
+}
+
+/// What the index worker knows about the file.
+pub struct Index {
+    pub enc: Enc,
+    /// Start offset of every line; the first is the end of the BOM.
+    pub starts: Vec<u64>,
+    /// Bytes indexed so far.
+    pub scanned: u64,
+    /// File size at the last look.
+    pub len: u64,
+    /// Bumped when the index restarts (file truncated, rotated or replaced).
+    pub generation: u64,
+    pub indexing: bool,
+    pub error: Option<String>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Index { enc: Enc::Utf8, starts: Vec::new(), scanned: 0, len: 0, generation: 0, indexing: true, error: None }
+    }
+}
+
+impl Index {
+    /// Lines in the file: a last line without a line break counts, the empty "line" after a
+    /// final break does not.
+    pub fn lines(&self) -> u64 {
+        match self.starts.last() {
+            None => 0,
+            Some(&last) if last < self.scanned => self.starts.len() as u64,
+            Some(_) => self.starts.len() as u64 - 1,
+        }
+    }
+
+    /// Lines whose line break has been seen (they will not change any more).
+    pub fn complete(&self) -> u64 {
+        self.starts.len().saturating_sub(1) as u64
+    }
+
+    /// Byte range of line `i`, line break included.
+    pub fn range(&self, i: u64) -> Option<(u64, u64)> {
+        let i = i as usize;
+        let s = *self.starts.get(i)?;
+        let e = self.starts.get(i + 1).copied().unwrap_or(self.scanned);
+        (e > s || i + 1 < self.starts.len() || s < self.scanned).then_some((s, e))
+    }
+}
+
+struct Shared {
+    index: RwLock<Index>,
+    stop: AtomicBool,
+}
+
+/// Reads `len` bytes at `start` (fewer at the end of the file).
+fn read_at(f: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(len).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Reads line text from a byte range, at most `MAX_LINE_READ` bytes of it. The bool says
+/// whether the line was cut.
+fn read_range(f: &mut File, enc: Enc, (s, e): (u64, u64)) -> (String, bool) {
+    let mut n = (e - s).min(MAX_LINE_READ);
+    if enc != Enc::Utf8 {
+        n &= !1;
+    }
+    match read_at(f, s, n) {
+        Ok(b) => (decode(&b, enc), e - s > n),
+        Err(_) => (String::new(), false),
+    }
+}
+
+fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
+    let mut head_sig: Vec<u8> = Vec::new();
+    let mut ix: Option<LineIndexer> = None;
+    let mut buf = vec![0u8; CHUNK];
+    let mut last_paint = Instant::now();
+    while !sh.stop.load(Ordering::Relaxed) {
+        // A fresh handle on every round: a rotated log is a new file under the same name.
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut w = sh.index.write().unwrap();
+                if w.error.is_none() {
+                    w.error = Some(e.to_string());
+                    w.indexing = false;
+                    ctx.request_repaint();
+                }
+                drop(w);
+                std::thread::sleep(POLL);
+                continue;
+            }
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let head = read_at(&mut f, 0, len.min(4096)).unwrap_or_default();
+        let scanned = sh.index.read().unwrap().scanned;
+        let reset = ix.is_none() || len < scanned || !head.starts_with(&head_sig);
+        if reset {
+            let (enc, bom) = detect_encoding(&head);
+            let bom = bom.min(len);
+            let mut w = sh.index.write().unwrap();
+            let generation = w.generation + 1;
+            *w = Index { enc, starts: vec![bom], scanned: bom, len, generation, indexing: true, error: None };
+            drop(w);
+            ix = Some(LineIndexer::new(enc, bom));
+            ctx.request_repaint();
+        }
+        head_sig = head[..head.len().min(256)].to_vec();
+        let indexer = ix.as_mut().unwrap();
+        let mut pos = sh.index.read().unwrap().scanned;
+        if len > pos && f.seek(SeekFrom::Start(pos)).is_ok() {
+            {
+                let mut w = sh.index.write().unwrap();
+                w.indexing = true;
+                w.len = len;
+                w.error = None;
+            }
+            let mut found = Vec::new();
+            loop {
+                if sh.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let n = match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                found.clear();
+                indexer.feed(&buf[..n], &mut found);
+                pos += n as u64;
+                let mut w = sh.index.write().unwrap();
+                w.starts.extend_from_slice(&found);
+                w.scanned = pos;
+                w.len = w.len.max(pos);
+                drop(w);
+                if last_paint.elapsed() > Duration::from_millis(120) {
+                    last_paint = Instant::now();
+                    ctx.request_repaint();
+                }
+            }
+            ctx.request_repaint();
+            continue;
+        }
+        {
+            let mut w = sh.index.write().unwrap();
+            if w.indexing {
+                w.indexing = false;
+                ctx.request_repaint();
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Levels
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+const LEVELS: [Level; 5] = [Level::Error, Level::Warn, Level::Info, Level::Debug, Level::Trace];
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Level::Error => "ERROR",
+            Level::Warn => "WARN",
+            Level::Info => "INFO",
+            Level::Debug => "DEBUG",
+            Level::Trace => "TRACE",
+        }
+    }
+
+    fn color(self, p: &Palette) -> Color32 {
+        let c = match self {
+            Level::Error => kit::RED,
+            Level::Warn => AMBER,
+            Level::Info => BLUE,
+            Level::Debug => p.fg3,
+            Level::Trace => kit::mix(p.fg3, p.bg, 0.35),
+        };
+        crate::theme::readable(c, p.bg, p.fg, 3.0)
+    }
+}
+
+fn level_word(w: &str) -> Option<Level> {
+    const TABLE: &[(&str, Level)] = &[
+        ("FATAL", Level::Error),
+        ("CRITICAL", Level::Error),
+        ("CRIT", Level::Error),
+        ("ERROR", Level::Error),
+        ("ERR", Level::Error),
+        ("SEVERE", Level::Error),
+        ("PANIC", Level::Error),
+        ("EMERG", Level::Error),
+        ("ALERT", Level::Error),
+        ("WARN", Level::Warn),
+        ("WARNING", Level::Warn),
+        ("INFO", Level::Info),
+        ("INFORMATION", Level::Info),
+        ("NOTICE", Level::Info),
+        ("DEBUG", Level::Debug),
+        ("DBG", Level::Debug),
+        ("FINE", Level::Debug),
+        ("TRACE", Level::Trace),
+        ("VERBOSE", Level::Trace),
+        ("FINER", Level::Trace),
+        ("FINEST", Level::Trace),
+    ];
+    TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(w)).map(|(_, l)| *l)
+}
+
+/// The level of a JSON log object: "level" / "lvl" / "severity" / "levelname" / "@l" /
+/// "log.level" as text, or pino's numbers (10 trace … 50 error, 60 fatal).
+fn json_level(v: &serde_json::Value) -> Option<Level> {
+    let m = v.as_object()?;
+    let field = ["level", "lvl", "severity", "levelname", "log.level", "loglevel", "@l", "Level", "Severity"]
+        .iter()
+        .find_map(|k| m.get(*k))
+        .or_else(|| m.get("log").and_then(|l| l.get("level")))?;
+    match field {
+        serde_json::Value::String(s) => level_word(s.trim()),
+        serde_json::Value::Number(n) => {
+            let n = n.as_f64()?;
+            Some(if n <= 10.0 {
+                Level::Trace
+            } else if n <= 20.0 {
+                Level::Debug
+            } else if n <= 30.0 {
+                Level::Info
+            } else if n <= 40.0 {
+                Level::Warn
+            } else {
+                Level::Error
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The level of a plain text line: an upper-case level word (`ERROR`, `WARN`…) or a marked one
+/// in any case (`[info]`, `level=debug`, `<warn>`, `"error"`), or `[E]` / `E/Tag` (logcat), in
+/// the first 300 bytes.
+fn text_level(line: &str) -> Option<Level> {
+    let t = line.trim_start();
+    let mut cut = t.len().min(300);
+    while !t.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let b = &t.as_bytes()[..cut];
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        let w = &t[s..i];
+        let before = if s > 0 { Some(b[s - 1]) } else { None };
+        let after = b.get(i).copied();
+        if w.len() == 1 {
+            let lv = match w {
+                "E" => Some(Level::Error),
+                "W" => Some(Level::Warn),
+                "I" => Some(Level::Info),
+                "D" => Some(Level::Debug),
+                "T" | "V" => Some(Level::Trace),
+                _ => None,
+            };
+            let bracketed = before == Some(b'[') && after == Some(b']');
+            let logcat = s == 0 && after == Some(b'/');
+            if lv.is_some() && (bracketed || logcat) {
+                return lv;
+            }
+            continue;
+        }
+        if let Some(lv) = level_word(w) {
+            let upper = w.bytes().all(|c| c.is_ascii_uppercase());
+            let marked = matches!(before, Some(b'[' | b'<' | b'=' | b'"' | b'\'')) || matches!(after, Some(b']' | b'>'));
+            let lead = s == 0 && after == Some(b':');
+            if upper || marked || lead {
+                return Some(lv);
+            }
+        }
+    }
+    None
+}
+
+/// The level of a line (JSON object or text) and, for a JSON line, its pretty form.
+pub fn analyze(line: &str) -> (Option<Level>, Option<String>) {
+    let t = line.trim();
+    if t.starts_with('{') && t.ends_with('}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            if v.is_object() {
+                let lv = json_level(&v).or_else(|| text_level(line));
+                return (lv, serde_json::to_string_pretty(&v).ok());
+            }
+        }
+    }
+    (text_level(line), None)
+}
+
+pub fn detect_level(line: &str) -> Option<Level> {
+    analyze(line).0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct FilterSpec {
+    pub query: String,
+    pub regex: bool,
+    pub case: bool,
+    /// Indexed like `LEVELS`.
+    pub levels: [bool; 5],
+}
+
+impl Default for FilterSpec {
+    fn default() -> Self {
+        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5] }
+    }
+}
+
+impl FilterSpec {
+    pub fn active(&self) -> bool {
+        !self.query.is_empty() || self.levels.iter().any(|l| !l)
+    }
+}
+
+/// Tests lines one after the other. A line without a level takes the level of the last line
+/// that had one, so the stack trace under an ERROR stays with it.
+#[derive(Clone)]
+pub struct Matcher {
+    re: Option<Regex>,
+    levels: [bool; 5],
+    last: Option<Level>,
+}
+
+impl Matcher {
+    pub fn new(spec: &FilterSpec) -> Result<Matcher, String> {
+        let re = if spec.query.is_empty() {
+            None
+        } else {
+            let pat = if spec.regex { spec.query.clone() } else { regex::escape(&spec.query) };
+            Some(RegexBuilder::new(&pat).case_insensitive(!spec.case).size_limit(8 << 20).build().map_err(|e| e.to_string())?)
+        };
+        Ok(Matcher { re, levels: spec.levels, last: None })
+    }
+
+    pub fn test(&mut self, line: &str) -> bool {
+        let own = detect_level(line);
+        if own.is_some() {
+            self.last = own;
+        }
+        let level_ok = own.or(self.last).is_none_or(|l| self.levels[l as usize]);
+        level_ok && self.re.as_ref().is_none_or(|r| r.is_match(line))
+    }
+
+    /// Like `test`, but leaves the carried level alone (for a line that may still grow).
+    pub fn peek(&mut self, line: &str) -> bool {
+        let saved = self.last;
+        let ok = self.test(line);
+        self.last = saved;
+        ok
+    }
+}
+
+/// Byte ranges of the text matches in `s`, for highlighting.
+fn match_ranges(re: &Regex, s: &str) -> Vec<(usize, usize)> {
+    re.find_iter(s).filter(|m| m.end() > m.start()).map(|m| (m.start(), m.end())).take(200).collect()
+}
+
+/// Line numbers (0-based) of `lines` that pass `spec`.
+pub fn filter_lines(lines: &[&str], spec: &FilterSpec) -> Result<Vec<u64>, String> {
+    let mut m = Matcher::new(spec)?;
+    Ok(lines.iter().enumerate().filter(|(_, l)| m.test(l)).map(|(i, _)| i as u64).collect())
+}
+
+#[derive(Default)]
+struct FilterOut {
+    /// Matching complete lines, ascending.
+    matches: Vec<u64>,
+    /// The last line, still without a line break, when it matches.
+    tail: Option<u64>,
+    /// Lines tested so far.
+    done: u64,
+    /// The index generation these results belong to.
+    generation: u64,
+    /// The whole file has been tested at least once.
+    caught_up: bool,
+}
+
+impl FilterOut {
+    fn rows(&self) -> u64 {
+        self.matches.len() as u64 + self.tail.is_some() as u64
+    }
+
+    fn line(&self, row: u64) -> Option<u64> {
+        self.matches.get(row as usize).copied().or(if row == self.matches.len() as u64 { self.tail } else { None })
+    }
+
+    /// The row of `line`, or of the first match after it.
+    fn row_of(&self, line: u64) -> u64 {
+        let r = self.matches.partition_point(|&l| l < line) as u64;
+        if r == self.matches.len() as u64 && self.tail.is_none() { r.saturating_sub(1) } else { r }
+    }
+
+    fn contains(&self, line: u64) -> bool {
+        self.tail == Some(line) || self.matches.binary_search(&line).is_ok()
+    }
+}
+
+struct FilterJob {
+    cancel: Arc<AtomicBool>,
+    out: Arc<Mutex<FilterOut>>,
+}
+
+impl Drop for FilterJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<AtomicBool>, out: Arc<Mutex<FilterOut>>, ctx: egui::Context) {
+    let fresh = m.clone();
+    let mut generation = u64::MAX;
+    let mut next = 0u64;
+    let mut file: Option<File> = None;
+    let mut last_paint = Instant::now();
+    let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
+    while !stopped() {
+        // Take the offsets of a batch of complete lines under the lock, read them without it.
+        let (enc, offs, tail, indexing) = {
+            let ix = sh.index.read().unwrap();
+            if ix.generation != generation {
+                generation = ix.generation;
+                next = 0;
+                m = fresh.clone();
+                file = File::open(&path).ok();
+                *out.lock().unwrap() = FilterOut { generation, ..Default::default() };
+            }
+            let complete = ix.complete();
+            let mut end = (next + 50_000).min(complete);
+            // Keep the span read at once small (but at least one line).
+            if end > next {
+                let base = ix.starts[next as usize];
+                let lim = ix.starts[next as usize + 1..=end as usize].partition_point(|&s| s - base <= FILTER_SPAN) as u64;
+                end = next + lim.max(1);
+            }
+            let offs = if end > next { ix.starts[next as usize..=end as usize].to_vec() } else { Vec::new() };
+            let tail = if ix.lines() > complete { ix.range(complete).map(|r| (complete, r)) } else { None };
+            (ix.enc, offs, tail, ix.indexing)
+        };
+        let Some(f) = file.as_mut() else {
+            std::thread::sleep(POLL);
+            file = File::open(&path).ok();
+            continue;
+        };
+        if offs.len() >= 2 {
+            let (s, e) = (offs[0], *offs.last().unwrap());
+            let mut found = Vec::new();
+            if e - s <= FILTER_SPAN {
+                let bytes = read_at(f, s, e - s).unwrap_or_default();
+                for (k, w) in offs.windows(2).enumerate() {
+                    let a = ((w[0] - s) as usize).min(bytes.len());
+                    let b = ((w[1] - s) as usize).min(bytes.len()).min(a + MAX_LINE_READ as usize);
+                    let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
+                    if m.test(&decode(&bytes[a..b], enc)) {
+                        found.push(next + k as u64);
+                    }
+                }
+            } else {
+                // One huge line.
+                let (text, _) = read_range(f, enc, (s, e));
+                if m.test(&text) {
+                    found.push(next);
+                }
+            }
+            next += offs.len() as u64 - 1;
+            let mut o = out.lock().unwrap();
+            o.matches.extend(found);
+            o.tail = None;
+            o.done = next;
+            drop(o);
+            if last_paint.elapsed() > Duration::from_millis(150) {
+                last_paint = Instant::now();
+                ctx.request_repaint();
+            }
+            continue;
+        }
+        // Caught up: test the unfinished last line without making it final.
+        let tail_hit = tail.filter(|_| !indexing).and_then(|(line, r)| m.peek(&read_range(f, enc, r).0).then_some(line));
+        let mut o = out.lock().unwrap();
+        let changed = o.tail != tail_hit || o.caught_up == indexing;
+        o.tail = tail_hit;
+        o.caught_up = !indexing;
+        drop(o);
+        if changed {
+            ctx.request_repaint();
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saved settings
+
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    #[serde(default)]
+    recent: Vec<String>,
+    #[serde(default)]
+    wrap: bool,
+    #[serde(default)]
+    highlight: bool,
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-logview.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+/// Puts `path` first in the recent list (no duplicates, at most `MAX_RECENT`).
+fn push_recent(list: &mut Vec<String>, path: &str) {
+    list.retain(|p| !p.eq_ignore_ascii_case(path));
+    list.insert(0, path.to_string());
+    list.truncate(MAX_RECENT);
+}
+
+fn fmt_size(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < U.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[u]) }
+}
+
+/// 1234567 → "1,234,567".
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A typed line number ("1,234" or " 1234 ") as a 0-based line.
+fn parse_line_no(s: &str) -> Option<u64> {
+    let d: String = s.chars().filter(|c| !matches!(c, ',' | '.' | ' ' | '_')).collect();
+    d.parse::<u64>().ok().filter(|n| *n > 0).map(|n| n - 1)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The open document
+
+struct Line {
+    text: String,
+    cut: bool,
+    level: Option<Level>,
+    pretty: Option<String>,
+}
+
+struct Doc {
+    path: PathBuf,
+    shared: Arc<Shared>,
+    file: Option<File>,
+    file_gen: u64,
+    cache: HashMap<u64, Arc<Line>>,
+    job: Option<FilterJob>,
+    job_spec: Option<FilterSpec>,
+    hl: Option<Regex>,
+    /// First row on screen.
+    top: u64,
+    wheel: f32,
+    hscroll: f32,
+    max_w: f32,
+    /// Rows fully on screen in the last frame.
+    shown: u64,
+    /// Selected lines: (anchor, cursor), file line numbers.
+    sel: Option<(u64, u64)>,
+    expanded: HashSet<u64>,
+    /// Scroll so the cursor line is in view on the next frame.
+    reveal: bool,
+}
+
+impl Drop for Doc {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Doc {
+    fn open(path: PathBuf, ctx: &egui::Context) -> Doc {
+        let shared = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let (p2, s2, c2) = (path.clone(), shared.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("logview-index".into()).spawn(move || index_worker(p2, s2, c2));
+        Doc {
+            path,
+            shared,
+            file: None,
+            file_gen: 0,
+            cache: HashMap::new(),
+            job: None,
+            job_spec: None,
+            hl: None,
+            top: 0,
+            wheel: 0.0,
+            hscroll: 0.0,
+            max_w: 0.0,
+            shown: 1,
+            sel: None,
+            expanded: HashSet::new(),
+            reveal: false,
+        }
+    }
+
+    /// Line `i` as shown (cached; the last line is re-read while it may still grow).
+    fn line(&mut self, ix: &Index, i: u64) -> Arc<Line> {
+        if self.file_gen != ix.generation || self.file.is_none() {
+            self.file = File::open(&self.path).ok();
+            self.file_gen = ix.generation;
+            self.cache.clear();
+            self.expanded.clear();
+        }
+        if let Some(l) = self.cache.get(&i) {
+            return l.clone();
+        }
+        let Some(r) = ix.range(i) else { return Arc::new(Line { text: String::new(), cut: false, level: None, pretty: None }) };
+        let (text, cut) = match self.file.as_mut() {
+            Some(f) => read_range(f, ix.enc, r),
+            None => (String::new(), false),
+        };
+        let (level, pretty) = analyze(&text);
+        let line = Arc::new(Line { text, cut, level, pretty });
+        if i < ix.complete() {
+            if self.cache.len() > 4000 {
+                self.cache.clear();
+            }
+            self.cache.insert(i, line.clone());
+        }
+        line
+    }
+
+    /// Restarts the filter worker when the filter changed. Gives the regex error, if any.
+    fn sync_filter(&mut self, spec: &FilterSpec, ctx: &egui::Context) -> Option<String> {
+        if self.job_spec.as_ref() == Some(spec) {
+            return None;
+        }
+        self.job_spec = Some(spec.clone());
+        self.job = None;
+        self.hl = None;
+        if !spec.active() {
+            self.reveal = self.sel.is_some();
+            return None;
+        }
+        match Matcher::new(spec) {
+            Err(e) => Some(e),
+            Ok(m) => {
+                self.hl = m.re.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let out = Arc::new(Mutex::new(FilterOut { generation: u64::MAX, ..Default::default() }));
+                let (p2, s2, c2, o2, x2) = (self.path.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
+                let _ = std::thread::Builder::new().name("logview-filter".into()).spawn(move || filter_worker(p2, s2, m, c2, o2, x2));
+                self.job = Some(FilterJob { cancel, out });
+                self.reveal = self.sel.is_some();
+                None
+            }
+        }
+    }
+
+    /// The text of the selected lines (only the shown ones when filtering), and how many.
+    fn selected_text(&mut self, only: bool) -> Option<(String, usize)> {
+        let (a, b) = self.sel?;
+        let (a, b) = (a.min(b), a.max(b));
+        let shared = self.shared.clone();
+        let ix = shared.index.read().unwrap();
+        let lines: Vec<u64> = match (&self.job, only) {
+            (Some(j), true) => {
+                let o = j.out.lock().unwrap();
+                let s = o.matches.partition_point(|&l| l < a);
+                let mut v: Vec<u64> = o.matches[s..].iter().copied().take_while(|&l| l <= b).take(MAX_COPY_LINES).collect();
+                if let Some(t) = o.tail.filter(|t| (a..=b).contains(t)) {
+                    v.push(t);
+                }
+                v
+            }
+            _ => (a..=b.min(ix.lines().saturating_sub(1))).take(MAX_COPY_LINES).collect(),
+        };
+        if lines.is_empty() {
+            return None;
+        }
+        let mut f = File::open(&self.path).ok()?;
+        let text: Vec<String> = lines.iter().filter_map(|&i| ix.range(i).map(|r| read_range(&mut f, ix.enc, r).0)).collect();
+        Some((text.join("\n"), lines.len()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The page
+
+pub struct State {
+    doc: Option<Doc>,
+    recent: Vec<String>,
+    wrap: bool,
+    follow: bool,
+    /// Highlight matches instead of showing only them.
+    highlight: bool,
+    spec: FilterSpec,
+    filter_err: Option<String>,
+    goto: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let s = load_saved();
+        State { doc: None, recent: s.recent, wrap: s.wrap, follow: false, highlight: s.highlight, spec: FilterSpec::default(), filter_err: None, goto: String::new() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Only,
+    Highlight,
+}
+
+fn filter_id() -> egui::Id {
+    egui::Id::NULL.with("tb-logview-filter")
+}
+
+fn goto_id() -> egui::Id {
+    egui::Id::NULL.with("tb-logview-goto")
+}
+
+fn view_id() -> egui::Id {
+    egui::Id::NULL.with("tb-logview-view")
+}
+
+/// A 30 px toggle chip, accent when on; `dot` puts a coloured dot before the label.
+fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, dot: Option<Color32>, tip: &str) -> egui::Response {
+    let font = FontId::proportional(12.5);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
+    let dw = if dot.is_some() { 12.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + dw + 20.0, 30.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg2, p.bg3, h) };
+    let stroke = if on { p.accent } else { kit::mix(crate::theme::border2(p), p.accent, h * 0.7) };
+    ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 10.0;
+    if let Some(c) = dot {
+        ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, if on { c } else { c.gamma_multiply(0.45) });
+        x += dw;
+    }
+    let fg = if on { p.fg } else { kit::mix(p.fg3, p.fg, h) };
+    ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 7.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+    }
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+impl State {
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        // Files dropped on the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(path) = dropped.into_iter().next() {
+            self.open(path, &ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+            self.pick(&ctx);
+        }
+        if self.doc.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                ctx.memory_mut(|m| m.request_focus(filter_id()));
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::G)) {
+                ctx.memory_mut(|m| m.request_focus(goto_id()));
+            }
+        }
+        let full = ui.max_rect();
+        self.toolbar(ui, p);
+        if self.doc.is_some() {
+            self.filter_bar(ui, p);
+        }
+        ui.painter().hline(full.x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+        if let Some(doc) = self.doc.as_mut() {
+            if let Some(e) = doc.sync_filter(&self.spec, &ctx) {
+                self.filter_err = Some(e);
+            } else if doc.job_spec.as_ref() == Some(&self.spec) && (doc.job.is_some() || !self.spec.active()) {
+                self.filter_err = None;
+            }
+        }
+        if self.doc.is_none() {
+            self.empty(ui, p);
+        } else {
+            let status_h = 22.0;
+            let body = egui::Rect::from_min_max(ui.cursor().min, egui::pos2(ui.max_rect().right(), ui.max_rect().bottom() - status_h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| self.view(ui, p));
+            let status = egui::Rect::from_min_max(egui::pos2(body.left(), body.bottom()), ui.max_rect().right_bottom());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| self.status(ui, p));
+            ui.advance_cursor_after_rect(egui::Rect::from_min_max(body.min, ui.max_rect().right_bottom()));
+        }
+        // A file hovering over the window.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = full.shrink(10.0);
+            ui.painter().rect(r, 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả file log vào đây để mở"), FontId::proportional(15.0), p.fg);
+        }
+    }
+
+    fn save(&self) {
+        // A screenshot run never writes the user's settings.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight };
+        if let Ok(t) = serde_json::to_string_pretty(&s) {
+            let _ = std::fs::write(saved_path(), t);
+        }
+    }
+
+    fn pick(&mut self, ctx: &egui::Context) {
+        let mut d = rfd::FileDialog::new().set_title(t("Mở file log")).add_filter("Log", &["log", "txt", "json", "jsonl", "ndjson", "out", "err"]).add_filter(t("Tất cả file"), &["*"]);
+        if let Some(dir) = self.recent.first().and_then(|r| Path::new(r).parent()) {
+            d = d.set_directory(dir);
+        }
+        if let Some(path) = d.pick_file() {
+            self.open(path, ctx);
+        }
+    }
+
+    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                kit::toast(ctx, kit::Kind::Error, t("Đây không phải là file"));
+                return;
+            }
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được file: {e}")));
+                return;
+            }
+        }
+        push_recent(&mut self.recent, &path.to_string_lossy());
+        self.save();
+        self.doc = Some(Doc::open(path, ctx));
+        self.goto.clear();
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text("Ctrl+O").clicked() {
+                    self.pick(&ctx);
+                }
+                let rb = kit::btn(ui, p, "history", t("Gần đây"));
+                let mut open = None;
+                let mut forget = None;
+                egui::Popup::menu(&rb).show(|ui| {
+                    ui.set_min_width(320.0);
+                    if self.recent.is_empty() {
+                        ui.label(RichText::new(t("Chưa có file nào")).color(p.fg3));
+                    }
+                    for (i, r) in self.recent.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if kit::icon_btn(ui, p, "x", t("Bỏ khỏi danh sách")).clicked() {
+                                forget = Some(i);
+                            }
+                            let name = Path::new(r).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
+                            if ui.selectable_label(false, name).on_hover_text(r).clicked() {
+                                open = Some(PathBuf::from(r));
+                            }
+                        });
+                    }
+                    if !self.recent.is_empty() {
+                        ui.separator();
+                        if ui.button(t("Xoá danh sách")).clicked() {
+                            forget = Some(usize::MAX);
+                        }
+                    }
+                });
+                if let Some(i) = forget {
+                    if i == usize::MAX { self.recent.clear() } else { self.recent.remove(i); }
+                    self.save();
+                }
+                if let Some(pth) = open {
+                    self.open(pth, &ctx);
+                }
+                let Some(doc) = self.doc.as_ref() else { return };
+                kit::tb_sep(ui, p);
+                let name = doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let w = (ui.available_width() - 330.0).clamp(80.0, 420.0);
+                ui.label(RichText::new(kit::elide(ui, &name, w, 13.5)).size(13.5).strong().color(p.fg)).on_hover_text(doc.path.to_string_lossy());
+                if kit::icon_btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
+                    ctx.copy_text(doc.path.to_string_lossy().into_owned());
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép đường dẫn"));
+                }
+                ui.add_space(6.0);
+                let mut wrap = self.wrap;
+                if chip(ui, p, t("Ngắt dòng"), wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
+                    wrap = !wrap;
+                }
+                if wrap != self.wrap {
+                    self.wrap = wrap;
+                    self.save();
+                }
+                if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất")).clicked() {
+                    self.follow = !self.follow;
+                }
+                if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file")).clicked() {
+                    self.doc = None;
+                }
+            });
+        });
+    }
+
+    fn filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let mut nav: Option<bool> = None;
+        kit::toolbar_frame(p).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                let w = (ui.available_width() * 0.32).clamp(140.0, 340.0);
+                let mut te = egui::TextEdit::singleline(&mut self.spec.query).id(filter_id()).hint_text(t("Lọc theo văn bản…  (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
+                if self.filter_err.is_some() {
+                    te = te.text_color(kit::RED);
+                }
+                let r = ui.add(te);
+                if let Some(e) = &self.filter_err {
+                    ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                    r.clone().on_hover_text(tf(format!("Regex không hợp lệ: {e}")));
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    nav = Some(!ui.input(|i| i.modifiers.shift));
+                    r.request_focus();
+                }
+                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.spec.query.clear();
+                }
+                if chip(ui, p, ".*", self.spec.regex, None, t("Biểu thức chính quy (regex)")).clicked() {
+                    self.spec.regex = !self.spec.regex;
+                }
+                if chip(ui, p, "Aa", self.spec.case, None, t("Phân biệt hoa thường")).clicked() {
+                    self.spec.case = !self.spec.case;
+                }
+                kit::tb_sep(ui, p);
+                for (k, lv) in LEVELS.iter().enumerate() {
+                    let r = chip(ui, p, lv.name(), self.spec.levels[k], Some(lv.color(p)), t("Bấm để bật/tắt, Alt+bấm để chỉ hiện mức này"));
+                    if r.clicked() {
+                        if ui.input(|i| i.modifiers.alt) {
+                            let solo = self.spec.levels.iter().enumerate().all(|(j, on)| *on == (j == k));
+                            self.spec.levels = if solo { [true; 5] } else { std::array::from_fn(|j| j == k) };
+                        } else {
+                            self.spec.levels[k] = !self.spec.levels[k];
+                        }
+                    }
+                }
+                kit::tb_sep(ui, p);
+                let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
+                if kit::seg(ui, p, &mut mode, &[(Mode::Only, t("Chỉ dòng khớp")), (Mode::Highlight, t("Tô sáng"))]) {
+                    self.highlight = mode == Mode::Highlight;
+                    if let Some(d) = self.doc.as_mut() {
+                        d.reveal = d.sel.is_some();
+                    }
+                    self.save();
+                }
+                if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Kết quả trước (Shift+F3)")).clicked() {
+                    nav = Some(false);
+                }
+                if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Kết quả tiếp (F3)")).clicked() {
+                    nav = Some(true);
+                }
+                kit::tb_sep(ui, p);
+                let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(120.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    match parse_line_no(&self.goto) {
+                        Some(n) => {
+                            if let Some(d) = self.doc.as_mut() {
+                                let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
+                                let n = n.min(max);
+                                d.sel = Some((n, n));
+                                d.reveal = true;
+                                self.follow = false;
+                                ctx.memory_mut(|m| m.request_focus(view_id()));
+                            }
+                        }
+                        None => kit::toast(&ctx, kit::Kind::Error, t("Số dòng không hợp lệ")),
+                    }
+                }
+            });
+        });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F3)) {
+            nav = Some(false);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F3)) {
+            nav = Some(true);
+        }
+        if let Some(fwd) = nav {
+            self.next_match(fwd, &ctx);
+        }
+    }
+
+    /// Moves the cursor to the next (or previous) matching line.
+    fn next_match(&mut self, fwd: bool, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(job) = doc.job.as_ref() else { return };
+        let o = job.out.lock().unwrap();
+        let cur = doc.sel.map(|s| s.1);
+        let all: Vec<u64> = o.matches.iter().copied().chain(o.tail).collect::<Vec<_>>();
+        let hit = if fwd {
+            let i = cur.map_or(0, |c| all.partition_point(|&l| l <= c));
+            all.get(i).or(all.first()).copied()
+        } else {
+            let i = cur.map_or(all.len(), |c| all.partition_point(|&l| l < c));
+            if i > 0 { all.get(i - 1).copied() } else { all.last().copied() }
+        };
+        drop(o);
+        match hit {
+            Some(l) => {
+                doc.sel = Some((l, l));
+                doc.reveal = true;
+                self.follow = false;
+            }
+            None => kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào khớp")),
+        }
+    }
+
+    fn empty(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let mut open = None;
+        let mut pick = false;
+        kit::empty_state(ui, p, "file", t("Xem file log"), t("Mở hoặc thả một file log vào đây. File nhiều GB vẫn mở ngay; file chỉ được đọc, không bao giờ bị sửa."), |ui| {
+            if ui.add(kit::primary(t("Mở file…"), p).min_size(egui::vec2(120.0, 30.0))).clicked() {
+                pick = true;
+            }
+            if !self.recent.is_empty() {
+                ui.add_space(18.0);
+                ui.label(RichText::new(t("Mở gần đây")).size(12.0).color(p.fg3));
+                ui.add_space(4.0);
+                let w = ui.available_width().min(520.0);
+                for r in self.recent.iter().take(8) {
+                    let path = Path::new(r);
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
+                    let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), Sense::click());
+                    let (h, _) = kit::anim(ui, &resp);
+                    if h > 0.0 {
+                        ui.painter().rect_filled(rect, 7.0, p.bg3.gamma_multiply(h));
+                    }
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)), "file", 16.0, p.fg2);
+                    let tw = w - 44.0;
+                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, kit::elide(ui, &name, tw, 13.0), FontId::proportional(13.0), p.fg);
+                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, kit::elide(ui, &dir, tw, 11.0), FontId::proportional(11.0), p.fg3);
+                    if resp.on_hover_text(r).clicked() {
+                        open = Some(PathBuf::from(r));
+                    }
+                }
+            }
+        });
+        if pick {
+            self.pick(&ctx);
+        }
+        if let Some(pth) = open {
+            self.open(pth, &ctx);
+        }
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let ix = doc.shared.index.read().unwrap();
+        let mut left = vec![tf(format!("{} dòng", fmt_count(ix.lines()))), fmt_size(ix.len), ix.enc.label().to_string()];
+        if ix.indexing && ix.len > 0 {
+            left.push(tf(format!("Đang lập chỉ mục {:.0}%", ix.scanned as f64 * 100.0 / ix.len as f64)));
+        }
+        let total = ix.lines();
+        drop(ix);
+        if let Some(j) = &doc.job {
+            let o = j.out.lock().unwrap();
+            let mut s = tf(format!("{} dòng khớp", fmt_count(o.rows())));
+            if !o.caught_up && total > 0 {
+                s += &tf(format!(" (đang lọc {:.0}%)", o.done as f64 * 100.0 / total as f64));
+            }
+            left.push(s);
+        }
+        let mut right = Vec::new();
+        if let Some((a, b)) = doc.sel {
+            let n = a.abs_diff(b) + 1;
+            right.push(if n == 1 { tf(format!("Dòng {}", fmt_count(b + 1))) } else { tf(format!("Đã chọn {} dòng", fmt_count(n))) });
+        }
+        if self.follow {
+            right.push(t("Đang theo dõi").to_string());
+        }
+        kit::status_bar(ui, p, &left, &right);
+    }
+
+    /// The log lines: virtual rows drawn by hand, a gutter with line numbers and level marks,
+    /// and a scroll bar.
+    fn view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let follow = &mut self.follow;
+        let wrap = self.wrap;
+        let only = !self.highlight;
+        let Some(doc) = self.doc.as_mut() else { return };
+        let shared = doc.shared.clone();
+        let ix = shared.index.read().unwrap();
+        if ix.indexing || *follow {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, p.bg);
+        if let Some(e) = &ix.error {
+            let e = e.clone();
+            drop(ix);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                kit::empty_state(ui, p, "alert", t("Không đọc được file"), &e, |_| {});
+            });
+            return;
+        }
+        let job_out = doc.job.as_ref().map(|j| j.out.clone());
+        let guard = job_out.as_ref().map(|o| o.lock().unwrap());
+        // The filter list belongs to the current index (not one from before a rotation).
+        let fo = guard.as_deref().filter(|o| o.generation == ix.generation);
+        let filtering = doc.job.is_some();
+        let rows_only = only && filtering;
+        let total: u64 = if rows_only { fo.map_or(0, |o| o.rows()) } else { ix.lines() };
+        let row_line = |r: u64| -> Option<u64> { if rows_only { fo.and_then(|o| o.line(r)) } else { (r < total).then_some(r) } };
+        let line_row = |l: u64| -> u64 { if rows_only { fo.map_or(0, |o| o.row_of(l)) } else { l } };
+
+        let id = view_id();
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        ui.advance_cursor_after_rect(rect);
+        if resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
+        let focused = resp.has_focus();
+        if focused {
+            ctx.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false }));
+        }
+
+        let font = FontId::monospace(12.5);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
+        let digits = fmt_count(ix.lines().max(1)).len() as f32;
+        let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0".into(), font.clone(), p.fg).size().x);
+        let gutter = digits * char_w + 34.0;
+        let bar_w = 10.0;
+        let text_x = rect.left() + gutter + 8.0;
+        let text_w = (rect.right() - bar_w - 4.0 - text_x).max(40.0);
+        let vis = ((rect.height() / row_h).floor() as u64).max(1);
+
+        // Input: wheel, keys, copy.
+        let mut copy = false;
+        if resp.hovered() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            if d.y != 0.0 {
+                doc.wheel -= d.y / row_h;
+                let whole = doc.wheel.trunc();
+                doc.wheel -= whole;
+                if whole < 0.0 {
+                    doc.top = doc.top.saturating_sub((-whole) as u64);
+                    *follow = false;
+                } else {
+                    doc.top += whole as u64;
+                }
+            }
+            if !wrap && d.x != 0.0 {
+                doc.hscroll = (doc.hscroll - d.x).clamp(0.0, (doc.max_w - text_w + 40.0).max(0.0));
+            }
+        }
+        if focused {
+            let (cur_row, has_cur) = match doc.sel {
+                Some((_, c)) => (line_row(c), true),
+                None => (doc.top, false),
+            };
+            let mut moved: Option<i64> = None;
+            let mut jump: Option<u64> = None;
+            ui.input(|i| {
+                let page = doc.shown.max(1) as i64;
+                if i.key_pressed(Key::ArrowDown) {
+                    moved = Some(1);
+                }
+                if i.key_pressed(Key::ArrowUp) {
+                    moved = Some(-1);
+                }
+                if i.key_pressed(Key::PageDown) {
+                    moved = Some(page);
+                }
+                if i.key_pressed(Key::PageUp) {
+                    moved = Some(-page);
+                }
+                if i.key_pressed(Key::Home) && i.modifiers.command {
+                    jump = Some(0);
+                }
+                if i.key_pressed(Key::End) && i.modifiers.command {
+                    jump = Some(total.saturating_sub(1));
+                }
+                if i.key_pressed(Key::ArrowLeft) && !wrap {
+                    doc.hscroll = (doc.hscroll - 40.0).max(0.0);
+                }
+                if i.key_pressed(Key::ArrowRight) && !wrap {
+                    doc.hscroll = (doc.hscroll + 40.0).min((doc.max_w - text_w + 40.0).max(0.0));
+                }
+                copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            });
+            let shift = ui.input(|i| i.modifiers.shift);
+            let target = match (moved, jump) {
+                (_, Some(r)) => Some(r),
+                (Some(dr), _) if total > 0 => Some(if has_cur { (cur_row as i64 + dr).clamp(0, total as i64 - 1) as u64 } else { doc.top }),
+                _ => None,
+            };
+            if let Some(tr) = target.and_then(|r| row_line(r).map(|l| (r, l))) {
+                let (_, l) = tr;
+                doc.sel = Some(match (doc.sel, shift) {
+                    (Some((a, _)), true) => (a, l),
+                    _ => (l, l),
+                });
+                doc.reveal = true;
+                *follow = tr.0 + 1 >= total && jump.is_some() && *follow;
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) && total > 0 {
+                if let (Some(a), Some(b)) = (row_line(0), row_line(total - 1)) {
+                    doc.sel = Some((a, b));
+                }
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some((_, c)) = doc.sel {
+                    if !doc.expanded.remove(&c) {
+                        doc.expanded.insert(c);
+                    }
+                }
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                doc.sel = None;
+            }
+        }
+
+        // Row layout: text (with match highlights), level colour, an expanded JSON block.
+        struct RowLay {
+            line: u64,
+            text: Arc<egui::Galley>,
+            json: Option<Arc<egui::Galley>>,
+            level: Option<Level>,
+            dim: bool,
+            is_json: bool,
+            h: f32,
+        }
+        let hl = doc.hl.clone();
+        let dim_others = !only && filtering;
+        let mut lays: HashMap<u64, RowLay> = HashMap::new();
+        let layout = |lays: &mut HashMap<u64, RowLay>, doc: &mut Doc, ui: &egui::Ui, r: u64| -> Option<()> {
+            if lays.contains_key(&r) {
+                return Some(());
+            }
+            let l = row_line(r)?;
+            let line = doc.line(&ix, l);
+            let mut shown: String = line.text.chars().take(MAX_SHOW_CHARS).map(|c| if c == '\t' { ' ' } else { c }).collect();
+            if line.cut || shown.len() < line.text.len() {
+                shown.push_str(" …");
+            }
+            let base = match line.level {
+                Some(Level::Error) => Level::Error.color(p),
+                Some(Level::Warn) => Level::Warn.color(p),
+                Some(Level::Debug) | Some(Level::Trace) => p.fg2,
+                _ => p.fg,
+            };
+            let dim = dim_others && fo.is_some_and(|o| l < o.done && !o.contains(l));
+            let color = if dim { p.fg3.gamma_multiply(0.8) } else { base };
+            let mut job = egui::text::LayoutJob::default();
+            let fmt = |c: Color32, bg: Color32| egui::TextFormat { font_id: font.clone(), color: c, background: bg, ..Default::default() };
+            let mut at = 0;
+            if let Some(re) = hl.as_ref().filter(|_| !dim) {
+                for (s, e) in match_ranges(re, &shown) {
+                    job.append(&shown[at..s], 0.0, fmt(color, Color32::TRANSPARENT));
+                    job.append(&shown[s..e], 0.0, fmt(Color32::BLACK, Color32::from_rgb(0xff, 0xd6, 0x4a)));
+                    at = e;
+                }
+            }
+            job.append(&shown[at..], 0.0, fmt(color, Color32::TRANSPARENT));
+            job.wrap.max_width = if wrap { text_w } else { f32::INFINITY };
+            if wrap {
+                job.wrap.break_anywhere = true;
+            }
+            let text = ui.fonts_mut(|f| f.layout_job(job));
+            let json = if doc.expanded.contains(&l) {
+                line.pretty.as_ref().map(|pj| ui.fonts_mut(|f| f.layout(pj.clone(), font.clone(), p.fg2, text_w - 16.0)))
+            } else {
+                None
+            };
+            let h = text.size().y.max(row_h - 4.0) + 4.0 + json.as_ref().map_or(0.0, |g| g.size().y + 14.0);
+            lays.insert(r, RowLay { line: l, text, json, level: line.level, dim, is_json: line.pretty.is_some(), h });
+            Some(())
+        };
+
+        // The last top row that still fills the view.
+        let mut max_top = total;
+        let mut acc = 0.0;
+        while max_top > 0 {
+            if layout(&mut lays, doc, ui, max_top - 1).is_none() {
+                break;
+            }
+            let h = lays[&(max_top - 1)].h;
+            if acc + h > rect.height() && max_top < total {
+                break;
+            }
+            acc += h;
+            max_top -= 1;
+        }
+        if *follow {
+            doc.top = max_top;
+        }
+        if doc.reveal {
+            doc.reveal = false;
+            if let Some((_, c)) = doc.sel {
+                let r = line_row(c);
+                if r < doc.top || r >= doc.top + doc.shown.max(1) {
+                    doc.top = if r < doc.top { r } else { r.saturating_sub(doc.shown.max(1) / 2) };
+                    if r >= doc.top + vis {
+                        doc.top = r.saturating_sub(vis / 2);
+                    }
+                }
+            }
+        }
+        doc.top = doc.top.min(max_top);
+
+        // Draw.
+        let painter = ui.painter_at(rect);
+        let sel = doc.sel.map(|(a, b)| (a.min(b), a.max(b)));
+        let mut hits: Vec<(f32, f32, u64, u64)> = Vec::new();
+        let mut toggles: Vec<(egui::Rect, u64)> = Vec::new();
+        let mut y = rect.top();
+        let mut r = doc.top;
+        let mut fully = 0;
+        let mut max_w: f32 = 0.0;
+        painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter, rect.bottom())), 0.0, p.bg2);
+        while r < total && y < rect.bottom() {
+            if layout(&mut lays, doc, ui, r).is_none() {
+                break;
+            }
+            let lay = &lays[&r];
+            let row = egui::Rect::from_min_size(egui::pos2(rect.left(), y), egui::vec2(rect.width() - bar_w, lay.h));
+            if sel.is_some_and(|(a, b)| (a..=b).contains(&lay.line)) {
+                painter.rect_filled(row, 0.0, p.sel);
+            } else if !lay.dim {
+                match lay.level {
+                    Some(Level::Error) => {
+                        painter.rect_filled(row, 0.0, kit::RED.gamma_multiply(if p.dark { 0.10 } else { 0.06 }));
+                    }
+                    Some(Level::Warn) => {
+                        painter.rect_filled(row, 0.0, AMBER.gamma_multiply(if p.dark { 0.08 } else { 0.06 }));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(lv) = lay.level {
+                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, y + 2.0), egui::vec2(3.0, row_h - 4.0)), 1.5, lv.color(p));
+            }
+            let num_color = if sel.is_some_and(|(_, _)| doc.sel.is_some_and(|s| s.1 == lay.line)) { p.accent } else { p.fg3 };
+            painter.text(egui::pos2(rect.left() + gutter - 22.0, y + row_h / 2.0), egui::Align2::RIGHT_CENTER, (lay.line + 1).to_string(), font.clone(), num_color);
+            if lay.is_json {
+                let tr = egui::Rect::from_center_size(egui::pos2(rect.left() + gutter - 10.0, y + row_h / 2.0), Vec2::splat(16.0));
+                let open = lay.json.is_some();
+                crate::icons::paint(ui, tr, if open { "chevron-down" } else { "chevron-right" }, 12.0, if open { p.accent } else { p.fg3 });
+                toggles.push((tr.expand(2.0), lay.line));
+            }
+            let tx = if wrap { text_x } else { text_x - doc.hscroll };
+            max_w = max_w.max(lay.text.size().x);
+            let text_clip = painter.with_clip_rect(egui::Rect::from_min_max(egui::pos2(rect.left() + gutter + 2.0, rect.top()), egui::pos2(rect.right() - bar_w, rect.bottom())));
+            text_clip.galley(egui::pos2(tx, y + 2.0), lay.text.clone(), p.fg);
+            if let Some(g) = &lay.json {
+                let top = y + lay.text.size().y.max(row_h - 4.0) + 6.0;
+                let box_r = egui::Rect::from_min_size(egui::pos2(text_x, top), egui::vec2(text_w, g.size().y + 8.0));
+                text_clip.rect(box_r, 6.0, p.bg2, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                text_clip.galley(egui::pos2(text_x + 8.0, top + 4.0), g.clone(), p.fg2);
+            }
+            hits.push((y, y + lay.h, r, lay.line));
+            y += lay.h;
+            if y <= rect.bottom() {
+                fully += 1;
+            }
+            r += 1;
+        }
+        doc.max_w = max_w;
+        doc.shown = fully.max(1);
+        painter.vline(rect.left() + gutter, rect.y_range(), Stroke::new(1.0, p.border));
+
+        if total == 0 {
+            let msg = if rows_only && fo.is_some_and(|o| o.caught_up) {
+                t("Không có dòng nào khớp bộ lọc")
+            } else if rows_only || ix.indexing {
+                t("Đang đọc…")
+            } else {
+                t("File trống")
+            };
+            painter.text(egui::pos2(rect.center().x, rect.top() + 60.0), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.fg3);
+        }
+
+        // Clicks: JSON toggles, selection (Shift extends, dragging selects a range).
+        let line_at = |py: f32| -> Option<u64> { hits.iter().find(|h| py >= h.0 && py < h.1).map(|h| h.3).or_else(|| if py >= y { hits.last().map(|h| h.3) } else { hits.first().map(|h| h.3) }) };
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if resp.clicked() {
+            if let Some(pos) = pointer {
+                if let Some((_, l)) = toggles.iter().find(|(tr, _)| tr.contains(pos)) {
+                    if !doc.expanded.remove(l) {
+                        doc.expanded.insert(*l);
+                    }
+                } else if let Some(l) = line_at(pos.y) {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    doc.sel = Some(match (doc.sel, shift) {
+                        (Some((a, _)), true) => (a, l),
+                        _ => (l, l),
+                    });
+                }
+            }
+        }
+        if resp.double_clicked() {
+            if let Some(l) = pointer.and_then(|pos| line_at(pos.y)) {
+                if !doc.expanded.remove(&l) {
+                    doc.expanded.insert(l);
+                }
+            }
+        }
+        if resp.drag_started() {
+            if let Some(l) = pointer.and_then(|pos| line_at(pos.y)) {
+                doc.sel = Some((l, l));
+            }
+        }
+        if resp.dragged() {
+            if let Some(pos) = pointer {
+                if pos.y < rect.top() {
+                    doc.top = doc.top.saturating_sub(1);
+                    *follow = false;
+                } else if pos.y > rect.bottom() {
+                    doc.top = (doc.top + 1).min(max_top);
+                }
+                if let (Some(l), Some((a, _))) = (line_at(pos.y), doc.sel) {
+                    doc.sel = Some((a, l));
+                }
+                ctx.request_repaint();
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(l) = pointer.and_then(|pos| line_at(pos.y)) {
+                if !sel.is_some_and(|(a, b)| (a..=b).contains(&l)) {
+                    doc.sel = Some((l, l));
+                }
+            }
+        }
+        let mut menu_copy = false;
+        let mut menu_json = None;
+        resp.context_menu(|ui| {
+            if ui.button(t("Sao chép dòng đã chọn")).clicked() {
+                menu_copy = true;
+                ui.close();
+            }
+            if let Some((_, c)) = doc.sel {
+                if doc.cache.get(&c).is_some_and(|l| l.pretty.is_some()) && ui.button(t("Sao chép JSON đã định dạng")).clicked() {
+                    menu_json = doc.cache.get(&c).and_then(|l| l.pretty.clone());
+                    ui.close();
+                }
+            }
+        });
+        if let Some(j) = menu_json {
+            ctx.copy_text(j);
+            kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép JSON"));
+        }
+
+        // Scroll bar.
+        if total > 0 {
+            let track = egui::Rect::from_min_max(egui::pos2(rect.right() - bar_w, rect.top()), rect.right_bottom());
+            let sresp = ui.interact(track, id.with("bar"), Sense::click_and_drag());
+            let span = max_top.max(1) as f32;
+            let th = if max_top == 0 { track.height() } else { (track.height() * vis as f32 / total as f32).clamp(24.0, track.height()) };
+            let ty = track.top() + (track.height() - th) * (doc.top as f32 / span).min(1.0);
+            if (sresp.dragged() || sresp.clicked()) && max_top > 0 {
+                if let Some(pos) = pointer {
+                    let f = ((pos.y - track.top() - th / 2.0) / (track.height() - th).max(1.0)).clamp(0.0, 1.0);
+                    doc.top = (f as f64 * max_top as f64).round() as u64;
+                    *follow = doc.top >= max_top && *follow;
+                    if doc.top < max_top {
+                        *follow = false;
+                    }
+                }
+            }
+            let hov = sresp.hovered() || sresp.dragged();
+            painter.rect_filled(track, 0.0, p.bg2);
+            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(track.left() + 2.0, ty), egui::vec2(bar_w - 4.0, th)), 3.0, if hov { p.fg3 } else { kit::mix(p.fg3, p.bg2, 0.45) });
+        }
+        drop(guard);
+        drop(ix);
+
+        if copy || menu_copy || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C))) {
+            match doc.selected_text(rows_only) {
+                Some((text, n)) => {
+                    ctx.copy_text(text);
+                    let msg = if n >= MAX_COPY_LINES { tf(format!("Đã sao chép {} dòng (giới hạn)", fmt_count(n as u64))) } else { tf(format!("Đã sao chép {} dòng", fmt_count(n as u64))) };
+                    kit::toast(&ctx, kit::Kind::Ok, msg);
+                }
+                None => kit::toast(&ctx, kit::Kind::Info, t("Chưa chọn dòng nào")),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_all(data: &[u8], enc: Enc, start: u64, chunk: usize) -> Vec<u64> {
+        let mut ix = LineIndexer::new(enc, start);
+        let mut out = vec![start];
+        for c in data[start as usize..].chunks(chunk) {
+            ix.feed(c, &mut out);
+        }
+        out
+    }
+
+    fn utf16(s: &str, le: bool, bom: bool) -> Vec<u8> {
+        let mut v = Vec::new();
+        if bom {
+            v.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+        }
+        for u in s.encode_utf16() {
+            v.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        v
+    }
+
+    #[test]
+    fn utf8_index_is_the_same_for_every_chunk_size() {
+        let data = b"one\ntwo\r\n\nfour\nlast";
+        let want = vec![0, 4, 9, 10, 15];
+        for chunk in 1..=data.len() {
+            assert_eq!(index_all(data, Enc::Utf8, 0, chunk), want, "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn utf16_index_across_chunk_boundaries() {
+        for le in [true, false] {
+            let data = utf16("ab\nc\r\nđ\n", le, true);
+            let enc = if le { Enc::Utf16Le } else { Enc::Utf16Be };
+            let want = vec![2, 8, 14, 18];
+            for chunk in 1..=data.len() {
+                assert_eq!(index_all(&data, enc, 2, chunk), want, "le {le} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_newline_byte_off_unit_boundary_is_not_a_line_break() {
+        // U+0A00 in LE is the bytes 00 0A; with the 0x0A of 'x'-like units around it, a byte
+        // scan would find a break, the unit scan must not.
+        let data = utf16("\u{0A00}\u{000A}", true, false);
+        // "0A00" LE = [00, 0A], "000A" LE = [0A, 00] → only the second unit is a newline.
+        assert_eq!(index_all(&data, Enc::Utf16Le, 0, 1), vec![0, 4]);
+        assert_eq!(index_all(&data, Enc::Utf16Le, 0, 3), vec![0, 4]);
+    }
+
+    #[test]
+    fn index_counts_lines() {
+        let mut ix = Index { starts: vec![0, 4], scanned: 4, ..Default::default() };
+        assert_eq!((ix.lines(), ix.complete()), (1, 1));
+        ix.scanned = 6; // "abc\nde"
+        assert_eq!((ix.lines(), ix.complete()), (2, 1));
+        assert_eq!(ix.range(1), Some((4, 6)));
+        let empty = Index { starts: vec![3], scanned: 3, ..Default::default() };
+        assert_eq!(empty.lines(), 0);
+    }
+
+    #[test]
+    fn encoding_detection() {
+        assert_eq!(detect_encoding(b"\xEF\xBB\xBFhello"), (Enc::Utf8, 3));
+        assert_eq!(detect_encoding(&utf16("hello", true, true)), (Enc::Utf16Le, 2));
+        assert_eq!(detect_encoding(&utf16("hello", false, true)), (Enc::Utf16Be, 2));
+        assert_eq!(detect_encoding(&utf16("no bom but utf-16 text", true, false)), (Enc::Utf16Le, 0));
+        assert_eq!(detect_encoding(&utf16("no bom but utf-16 text", false, false)), (Enc::Utf16Be, 0));
+        assert_eq!(detect_encoding("plain ascii and tiếng Việt".as_bytes()), (Enc::Utf8, 0));
+        assert_eq!(detect_encoding(b""), (Enc::Utf8, 0));
+    }
+
+    #[test]
+    fn utf16_decoding() {
+        let le = utf16("Xin chào 👋\r\n", true, false);
+        assert_eq!(decode(&le, Enc::Utf16Le), "Xin chào 👋");
+        let be = utf16("Lỗi\n", false, false);
+        assert_eq!(decode(&be, Enc::Utf16Be), "Lỗi");
+        // A lone surrogate and an odd trailing byte become replacement chars, not a panic.
+        assert_eq!(decode(&[0x00, 0xD8, 0x41, 0x00, 0x42], Enc::Utf16Le), "\u{FFFD}A\u{FFFD}");
+        assert_eq!(decode(b"ok\xFF\r\n", Enc::Utf8), "ok\u{FFFD}");
+    }
+
+    #[test]
+    fn text_levels() {
+        assert_eq!(detect_level("2024-01-01 12:00:00 ERROR db: timeout"), Some(Level::Error));
+        assert_eq!(detect_level("2024-01-01T12:00:00Z [warn] disk 91%"), Some(Level::Warn));
+        assert_eq!(detect_level("ts=1 level=info msg=started"), Some(Level::Info));
+        assert_eq!(detect_level("12:00 <debug> cache miss"), Some(Level::Debug));
+        assert_eq!(detect_level("[TRACE] enter fn"), Some(Level::Trace));
+        assert_eq!(detect_level("FATAL boom"), Some(Level::Error));
+        assert_eq!(detect_level("WARNING: deprecated"), Some(Level::Warn));
+        assert_eq!(detect_level("E/ActivityManager( 123): crash"), Some(Level::Error));
+        assert_eq!(detect_level("12:00:01 [I] ready"), Some(Level::Info));
+        assert_eq!(detect_level("Info: starting"), Some(Level::Info));
+        // Plain words in a message are not levels.
+        assert_eq!(detect_level("the error was ignored and info is fine"), None);
+        assert_eq!(detect_level("I am here"), None);
+        assert_eq!(detect_level("MY_ERROR_CODE 42"), None);
+        assert_eq!(detect_level("    at com.example.Main.run(Main.java:10)"), None);
+    }
+
+    #[test]
+    fn json_levels_and_pretty() {
+        let (lv, pretty) = analyze(r#"{"level":"warn","msg":"slow"}"#);
+        assert_eq!(lv, Some(Level::Warn));
+        assert!(pretty.unwrap().contains("\n  \"msg\": \"slow\""));
+        assert_eq!(detect_level(r#"{"level":50,"msg":"x"}"#), Some(Level::Error));
+        assert_eq!(detect_level(r#"{"level":30,"msg":"x"}"#), Some(Level::Info));
+        assert_eq!(detect_level(r#"{"severity":"DEBUG"}"#), Some(Level::Debug));
+        assert_eq!(detect_level(r#"{"@l":"Warning","@mt":"x"}"#), Some(Level::Warn));
+        assert_eq!(detect_level(r#"{"log":{"level":"error"}}"#), Some(Level::Error));
+        assert_eq!(detect_level(r#"{"msg":"no level"}"#), None);
+        // Not JSON: falls back to the text rules.
+        assert_eq!(analyze("{broken ERROR").0, Some(Level::Error));
+        assert!(analyze("{broken ERROR").1.is_none());
+    }
+
+    const LOG: [&str; 7] = [
+        "10:00 INFO start",
+        "10:01 ERROR failed to connect",
+        "    at db.connect",
+        "10:02 DEBUG retry",
+        "10:03 WARN Slow query",
+        "{\"level\":\"error\",\"msg\":\"panic\"}",
+        "10:04 INFO done",
+    ];
+
+    fn spec(q: &str) -> FilterSpec {
+        FilterSpec { query: q.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn filter_text_and_case() {
+        assert_eq!(filter_lines(&LOG, &spec("slow")).unwrap(), vec![4]);
+        let cs = FilterSpec { case: true, ..spec("slow") };
+        assert_eq!(filter_lines(&LOG, &cs).unwrap(), Vec::<u64>::new());
+        // Plain text is literal: dots and brackets are not regex.
+        assert_eq!(filter_lines(&["a.b", "axb"], &spec("a.b")).unwrap(), vec![0]);
+        assert!(!spec("").active());
+    }
+
+    #[test]
+    fn filter_regex() {
+        let re = FilterSpec { regex: true, ..spec(r"^10:0[13]") };
+        assert_eq!(filter_lines(&LOG, &re).unwrap(), vec![1, 4]);
+        let bad = FilterSpec { regex: true, ..spec("(") };
+        assert!(filter_lines(&LOG, &bad).is_err());
+    }
+
+    #[test]
+    fn filter_levels_keep_continuation_lines() {
+        let mut s = FilterSpec::default();
+        s.levels = [true, false, false, false, false];
+        assert!(s.active());
+        // The stack line under the ERROR stays; the JSON error counts too.
+        assert_eq!(filter_lines(&LOG, &s).unwrap(), vec![1, 2, 5]);
+        let both = FilterSpec { levels: [false, true, true, false, false], ..spec("o") };
+        // "o" also matches the INFO / WARN words themselves (case-insensitive).
+        assert_eq!(filter_lines(&LOG, &both).unwrap(), vec![0, 4, 6]);
+    }
+
+    #[test]
+    fn peek_does_not_carry_level() {
+        let mut s = FilterSpec::default();
+        s.levels = [true, false, false, false, false];
+        let mut m = Matcher::new(&s).unwrap();
+        assert!(m.test("ERROR x"));
+        assert!(!m.peek("INFO y"));
+        assert!(m.test("  continuation of the error"));
+    }
+
+    #[test]
+    fn filter_out_rows() {
+        let o = FilterOut { matches: vec![2, 5, 9], tail: Some(12), ..Default::default() };
+        assert_eq!(o.rows(), 4);
+        assert_eq!(o.line(3), Some(12));
+        assert_eq!(o.line(4), None);
+        assert_eq!(o.row_of(5), 1);
+        assert_eq!(o.row_of(6), 2);
+        assert!(o.contains(12) && o.contains(9) && !o.contains(3));
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert_eq!(fmt_count(1234567), "1,234,567");
+        assert_eq!(fmt_count(12), "12");
+        assert_eq!(parse_line_no(" 1,234 "), Some(1233));
+        assert_eq!(parse_line_no("0"), None);
+        assert_eq!(parse_line_no("abc"), None);
+        assert_eq!(fmt_size(512), "512 B");
+        assert_eq!(fmt_size(1536), "1.5 KB");
+        let mut r = vec!["a".to_string(), "b".to_string()];
+        push_recent(&mut r, "B");
+        assert_eq!(r, vec!["B", "a"]);
+    }
+
+    #[test]
+    fn worker_indexes_a_real_file_and_follows_growth_and_truncation() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        std::fs::write(&path, "a\nbb\n").unwrap();
+        let sh = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let (p2, s2) = (path.clone(), sh.clone());
+        let th = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let wait = |f: &dyn Fn(&Index) -> bool| {
+            for _ in 0..200 {
+                if f(&sh.index.read().unwrap()) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(wait(&|ix| ix.lines() == 2 && !ix.indexing));
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"ccc\ndd").unwrap();
+        assert!(wait(&|ix| ix.lines() == 4 && ix.scanned == 11));
+        let g = sh.index.read().unwrap().generation;
+        std::fs::write(&path, "new\n").unwrap();
+        assert!(wait(&|ix| ix.generation > g && ix.lines() == 1));
+        sh.stop.store(true, Ordering::Relaxed);
+        th.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_worker_on_a_utf16_file_with_an_unfinished_last_line() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-test16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app16.log");
+        std::fs::write(&path, utf16("INFO a\r\nERROR b\r\n  at x\r\nINFO c\r\nERROR tail", true, true)).unwrap();
+        let sh = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let (p2, s2) = (path.clone(), sh.clone());
+        let ti = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let s = FilterSpec { levels: [true, false, false, false, false], ..Default::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Mutex::new(FilterOut::default()));
+        let (p3, s3, c3, o3) = (path.clone(), sh.clone(), cancel.clone(), out.clone());
+        let m = Matcher::new(&s).unwrap();
+        let tf_ = std::thread::spawn(move || filter_worker(p3, s3, m, c3, o3, egui::Context::default()));
+        let mut ok = false;
+        for _ in 0..200 {
+            let o = out.lock().unwrap();
+            if o.caught_up && o.matches == vec![1, 2] && o.tail == Some(4) {
+                ok = true;
+                break;
+            }
+            drop(o);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (got, tail) = { let o = out.lock().unwrap(); (o.matches.clone(), o.tail) };
+        cancel.store(true, Ordering::Relaxed);
+        sh.stop.store(true, Ordering::Relaxed);
+        assert!(ok, "matches {got:?} tail {tail:?}");
+        assert_eq!(sh.index.read().unwrap().enc, Enc::Utf16Le);
+        ti.join().unwrap();
+        tf_.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

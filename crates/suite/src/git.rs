@@ -120,7 +120,8 @@ const SUBCOMMANDS: &[&str] = &[
 /// They run a program (`--exec`, `--upload-pack`, `--receive-pack`, `--ext-diff`, `--extcmd`),
 /// set config in a new repository (`clone --config`), install hooks (`--template`), write a
 /// file (`--output`, `--output-directory`, `apply --build-fake-ancestor`), open a pager
-/// (`--open-files-in-pager`) or let `apply` write outside the work tree (`--unsafe-paths`).
+/// (`--open-files-in-pager`), let `apply` write outside the work tree (`--unsafe-paths`) or put
+/// the repository data anywhere on disk (`clone/init --separate-git-dir`).
 const DENY_LONG: &[&str] = &[
     "exec",
     "upload-pack",
@@ -130,6 +131,7 @@ const DENY_LONG: &[&str] = &[
     "config",
     "config-env",
     "template",
+    "separate-git-dir",
     "output",
     "output-directory",
     "open-files-in-pager",
@@ -170,13 +172,13 @@ fn subcommand_index(args: &[String]) -> Result<usize, String> {
         if a == "-c" {
             let kv = args.get(i + 1).map(String::as_str).unwrap_or("");
             if !global_config_ok(kv) {
-                return Err(format!("git: không cho phép -c {kv}"));
+                return Err(format!("git: -c {kv} is not allowed"));
             }
             i += 2;
         } else if GLOBAL_FLAGS.contains(&a) {
             i += 1;
         } else if a.starts_with('-') {
-            return Err(format!("git: không cho phép tuỳ chọn {a} trước lệnh con"));
+            return Err(format!("git: option {a} is not allowed before the subcommand"));
         } else {
             return Ok(i);
         }
@@ -201,7 +203,7 @@ fn short_cluster(arg: &str, next: Option<&str>, deny: &[char], takes_value: &[ch
     let Some(body) = arg.strip_prefix('-').filter(|b| !b.is_empty() && !b.starts_with('-')) else { return Ok(None) };
     for (pos, c) in body.char_indices() {
         if deny.contains(&c) {
-            return Err(format!("git: không cho phép tuỳ chọn -{c}"));
+            return Err(format!("git: option -{c} is not allowed"));
         }
         if takes_value.contains(&c) {
             let rest = &body[pos + c.len_utf8()..];
@@ -218,62 +220,163 @@ fn strategy_ok(v: &str) -> Result<(), String> {
     if STRATEGIES.contains(&v) {
         Ok(())
     } else {
-        Err(format!("git: merge strategy không được phép: {v}"))
+        Err(format!("git: merge strategy not allowed: {v}"))
     }
 }
 
-/// `git config`: reading anything is fine; writing only a few keys that cannot run programs
-/// (core.pager, core.sshCommand, alias.*, credential.helper… are refused).
+/// `git config`, accepted only in exact shapes, because git stops reading options at the first
+/// non-option word: `config core.fsmonitor calc.exe --get` *writes* the key (with "--get" as a
+/// value pattern), so a read flag anywhere is not enough.
+///
+/// * Reads: scope flags, then `--get | --get-all | --get-regexp | --get-urlmatch | -l | --list`
+///   (or the 2.46 `get` / `list` subcommand), then only non-dash words (key, pattern).
+/// * Writes: flags from a short list, then optionally `set` / `unset`, then `<key>` from a few
+///   keys that cannot run programs and at most two non-dash words (value, value pattern). A bare
+///   `<key>` is a read of that key.
 fn check_config(rest: &[String]) -> Result<(), String> {
-    const READ: &[&str] = &["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"];
+    const READ: &[&str] = &["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"];
+    const SCOPE: &[&str] = &["--local", "--global", "--system", "--worktree", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes", "--no-includes"];
     const WRITE_FLAGS: &[&str] = &["--local", "--global", "--worktree", "--add", "--unset", "--unset-all", "--replace-all"];
     const WRITE_KEYS: &[&str] = &[
         "user.name", "user.email", "pull.rebase", "pull.ff", "push.default", "push.autosetupremote", "init.defaultbranch", "core.autocrlf",
         "fetch.prune", "merge.ff", "rebase.autostash", "commit.gpgsign",
     ];
-    let opts_end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-    if rest[..opts_end].iter().any(|a| a == "--edit" || a == "-e" || a.starts_with("--ed")) {
-        return Err("git: không cho phép git config --edit".into());
-    }
-    // Flags anywhere; `get` / `list` (git 2.46 syntax) only as the first word.
-    let first_word = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-    if rest.iter().any(|a| a.starts_with('-') && READ.contains(&a.as_str())) || matches!(first_word, Some("get" | "list")) {
-        return Ok(());
-    }
-    for a in rest.iter().filter(|a| a.starts_with('-') && *a != "--") {
-        if !WRITE_FLAGS.contains(&a.as_str()) {
-            return Err(format!("git: không cho phép git config {a}"));
+    let dash = |a: &String| a.starts_with('-');
+    // Leading scope flags may precede either form.
+    let lead = rest.iter().take_while(|a| SCOPE.contains(&a.as_str()) || WRITE_FLAGS.contains(&a.as_str())).count();
+    let tail = &rest[lead..];
+    let only_words = |w: &[String]| -> Result<(), String> {
+        match w.iter().find(|a| dash(a)) {
+            Some(a) => Err(format!("git: config option {a} is only allowed before the key")),
+            None => Ok(()),
+        }
+    };
+    // ---- reads
+    if let Some(first) = tail.first() {
+        let lead_scopes_only = rest[..lead].iter().all(|a| SCOPE.contains(&a.as_str()));
+        if READ.contains(&first.as_str()) && lead_scopes_only {
+            return only_words(&tail[1..]);
+        }
+        if (first == "get" || first == "list") && lead == 0 {
+            // `git config get [--global] key`: options of the subcommand come before the words.
+            let opts = tail[1..].iter().take_while(|a| SCOPE.contains(&a.as_str())).count();
+            return only_words(&tail[1 + opts..]);
         }
     }
-    let mut positional = rest.iter().filter(|a| !a.starts_with('-'));
-    let mut key = positional.next().map(String::as_str).unwrap_or("");
-    if key == "set" || key == "unset" {
-        key = positional.next().map(String::as_str).unwrap_or("");
+    // ---- writes
+    for a in &rest[..lead] {
+        if !WRITE_FLAGS.contains(&a.as_str()) {
+            return Err(format!("git: config option {a} is not allowed here"));
+        }
     }
-    if key.is_empty() {
-        return Err("git: thiếu khoá cho git config".into());
+    let mut words = tail;
+    if let Some(w) = words.first().filter(|w| *w == "set" || *w == "unset") {
+        if lead > 0 {
+            return Err(format!("git: config {w} must come first"));
+        }
+        words = &words[1..];
+        let opts = words.iter().take_while(|a| WRITE_FLAGS.contains(&a.as_str())).count();
+        words = &words[opts..];
+    }
+    let Some(key) = words.first() else { return Err("git: config needs a key".into()) };
+    if dash(key) {
+        return Err(format!("git: config option {key} is not allowed"));
+    }
+    let values = &words[1..];
+    only_words(values)?;
+    if values.len() > 2 {
+        return Err("git: too many config arguments".into());
     }
     if !WRITE_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
-        return Err(format!("git: không cho phép ghi cấu hình {key}"));
+        // A bare key with no flags and no value is a read.
+        if lead == 0 && values.is_empty() && tail.first() == Some(key) {
+            return Ok(());
+        }
+        return Err(format!("git: writing config {key} is not allowed"));
     }
     Ok(())
+}
+
+/// Options of `clone` / `init` that take the next argument as their value, so the positional
+/// words (URL, target folder) can be told apart.
+const CLONE_VALUE_LONG: &[&str] = &[
+    "--origin", "--branch", "--depth", "--shallow-since", "--shallow-exclude", "--reference", "--reference-if-able", "--jobs", "--filter",
+    "--server-option", "--bundle-uri", "--ref-format", "--revision", "--object-format", "--initial-branch",
+];
+const CLONE_VALUE_SHORT: &[&str] = &["-o", "-b", "-j"];
+
+/// Positional words of a `clone` / `init` argument list (after the subcommand).
+fn positionals(rest: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut opts = true;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if opts && a == "--" {
+            opts = false;
+        } else if opts && a.starts_with('-') && a.len() > 1 {
+            if CLONE_VALUE_LONG.contains(&a) || CLONE_VALUE_SHORT.contains(&a) {
+                i += 1;
+            }
+        } else {
+            out.push(a);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The folder `clone` / `init` creates must stay inside the folder the caller runs git in
+/// (`repo`, the folder the user picked): a relative path, no "..", no drive, no colon. That is
+/// stricter than a deny list of Startup / system folders, which can never be complete.
+fn target_dir_ok(dir: &str) -> Result<(), String> {
+    let b = dir.as_bytes();
+    let bad = dir.is_empty()
+        || b[0] == b'/'
+        || b[0] == b'\\'
+        || dir.contains(':')
+        || dir.contains('\0')
+        || dir.split(['/', '\\']).any(|c| c == "..");
+    if bad {
+        Err(format!("git: target folder must be inside the current folder: {dir}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Folders git must never create a repository in, whatever the caller asks: Windows, Program
+/// Files, ProgramData and every Startup folder (files there run at sign-in).
+pub fn forbidden_repo_dir(repo: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let r = norm(repo);
+    if r.contains("\\start menu\\programs\\startup") {
+        return true;
+    }
+    let under = |base: &str| {
+        let b = norm(base);
+        !b.is_empty() && (r == b || r.starts_with(&format!("{b}\\")))
+    };
+    ["WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .any(|b| under(&b))
 }
 
 fn check_sub_args(sub: &str, rest: &[String], extra_deny: &[&str]) -> Result<(), String> {
     if sub == "config" {
         return check_config(rest);
     }
-    // After `--` git reads only paths.
-    let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-    let opts = &rest[..end];
-    for (i, a) in opts.iter().enumerate() {
-        let next = opts.get(i + 1).map(String::as_str);
-        if a.len() >= 5 && a[..5].eq_ignore_ascii_case("ext::") {
-            return Err("git: không cho phép remote dạng ext::".into());
+    // Every argument is checked, also after `--`: git takes a `--` that follows an option
+    // with a value as that value and keeps reading options (`fetch -o -- --upload-pack=X .`).
+    // A path that really is named like a denied option cannot be used through this API.
+    for (i, a) in rest.iter().enumerate() {
+        let next = rest.get(i + 1).map(String::as_str);
+        if a.len() >= 5 && a.is_char_boundary(5) && a[..5].eq_ignore_ascii_case("ext::") {
+            return Err("git: ext:: remotes are not allowed".into());
         }
         if a.starts_with("--") {
             if let Some(d) = long_denied(a, DENY_LONG).or_else(|| long_denied(a, extra_deny)) {
-                return Err(format!("git: không cho phép tuỳ chọn {d}"));
+                return Err(format!("git: option {d} is not allowed"));
             }
             if matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert") {
                 if let Some(v) = a.strip_prefix("--strategy=") {
@@ -297,6 +400,19 @@ fn check_sub_args(sub: &str, rest: &[String], extra_deny: &[&str]) -> Result<(),
             strategy_ok(&v)?;
         }
     }
+    match sub {
+        "clone" => {
+            if let Some(dir) = positionals(rest).get(1) {
+                target_dir_ok(dir)?;
+            }
+        }
+        "init" => {
+            if let Some(dir) = positionals(rest).first() {
+                target_dir_ok(dir)?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -309,7 +425,7 @@ pub fn check_exec_args(args: &[String]) -> Result<(), String> {
     let i = subcommand_index(args)?;
     let sub = args[i].as_str();
     if !SUBCOMMANDS.contains(&sub) {
-        return Err(format!("git: lệnh con không được phép: {sub}"));
+        return Err(format!("git: subcommand not allowed: {sub}"));
     }
     check_sub_args(sub, &args[i + 1..], &[])
 }
@@ -358,6 +474,11 @@ async fn exec(Json(r): Json<ExecReq>) -> Response {
     }
     if let Err(e) = check_exec_args(&r.args) {
         return err(StatusCode::BAD_REQUEST, e);
+    }
+    if let Ok(i) = subcommand_index(&r.args) {
+        if matches!(r.args[i].as_str(), "clone" | "init") && forbidden_repo_dir(&r.repo) {
+            return err(StatusCode::BAD_REQUEST, "git: cannot create a repository in a system or Startup folder");
+        }
     }
     let args = harden_exec(r.args);
     let res = tokio::task::spawn_blocking(move || run_git(&r.repo, &args, r.input.as_deref())).await;
@@ -441,12 +562,20 @@ mod tests {
             &["config", "--get", "user.name"],
             &["config", "--list"],
             &["config", "get", "user.name"],
-            &["config", "user.name", "--get"],
             &["config", "user.email", "a@b.c"],
             &["config", "--global", "user.name", "A B"],
             &["diff", "--no-color", "--no-index", "--", "NUL", "a.txt"],
-            // after `--` everything is a path
-            &["add", "--", "--output=x"],
+            &["config", "user.name"],
+            &["config", "--global", "--get", "user.name"],
+            &["config", "get", "--global", "user.name"],
+            &["config", "--get-regexp", "^user\\."],
+            &["config", "--unset", "user.email"],
+            &["config", "set", "user.name", "A B"],
+            &["add", "--", "a.txt"],
+            &["clone", "https://example.com/a.git", "sub/dir"],
+            &["clone", "--origin", "up", "C:/src/local-repo", "copy"],
+            &["init", "newrepo"],
+            &["init", "-b", "main"],
         ] {
             assert!(ok(a), "should pass: {a:?} -> {:?}", check_exec_args(&v(a)));
         }
@@ -519,6 +648,83 @@ mod tests {
             &["config", "set", "core.sshCommand", "evil"],
         ] {
             assert!(!ok(a), "should be refused: {a:?}");
+        }
+    }
+
+    #[test]
+    fn reviewed_bypasses_refused() {
+        // 1) git stops reading options at the first word: these write the key.
+        for a in [
+            &["config", "core.fsmonitor", "calc.exe", "--get"][..],
+            &["config", "user.name", "--get"],
+            &["config", "core.pager", "evil", "-l"],
+            &["config", "core.pager", "evil", "--list"],
+            &["config", "core.fsmonitor", "calc.exe", "--get-all"],
+            &["config", "--global", "core.fsmonitor", "calc.exe", "--get"],
+            &["config", "--get", "user.name", "--global"],
+            &["config", "get", "user.name", "--file=x"],
+            &["config", "user.name", "x", "--file=y"],
+            &["config", "--add", "core.fsmonitor", "evil"],
+            &["config", "set", "--global", "core.pager", "evil"],
+            &["config", "user.name", "a", "b", "c"],
+            &["config", "--edit"],
+            &["config"],
+        ] {
+            assert!(!ok(a), "config bypass should be refused: {a:?}");
+        }
+        // 2) a `--` taken as an option value does not end option parsing.
+        for a in [
+            &["fetch", "-o", "--", "--upload-pack=X", "."][..],
+            &["fetch", "--", "--upload-pack=X"],
+            &["push", "--", "--receive-pack=X"],
+            &["clone", "-o", "--", "-u", "X", "u"],
+            &["clone", "--", "ext::sh -c evil"],
+            &["rebase", "--onto", "--", "--exec=X"],
+            &["commit", "-m", "--", "--template=/tmp/hooks"],
+            &["apply", "--", "--unsafe-paths"],
+            &["init", "--", "--template=/tmp/hooks"],
+        ] {
+            assert!(!ok(a), "option after -- should be refused: {a:?}");
+        }
+        // 3) clone / init stay inside the current folder.
+        for a in [
+            &["clone", "--separate-git-dir=C:/x", "https://example.com/a.git"][..],
+            &["clone", "--separate-git-dir", "C:/x", "https://example.com/a.git"],
+            &["clone", "--sep=C:/x", "https://example.com/a.git"],
+            &["init", "--separate-git-dir", "/tmp/x"],
+            &["clone", "https://example.com/a.git", "C:/Users/me/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/x"],
+            &["clone", "https://example.com/a.git", "/etc/x"],
+            &["clone", "https://example.com/a.git", "..\\..\\x"],
+            &["clone", "https://example.com/a.git", "a/../../x"],
+            &["clone", "https://example.com/a.git", "\\\\server\\share\\x"],
+            &["clone", "-b", "dev", "https://example.com/a.git", "D:x"],
+            &["init", "C:/Windows/x"],
+            &["init", "../x"],
+            &["init", "--", "/x"],
+        ] {
+            assert!(!ok(a), "target outside the folder should be refused: {a:?}");
+        }
+    }
+
+    #[test]
+    fn system_folders_are_not_repo_targets() {
+        assert!(forbidden_repo_dir("C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"));
+        assert!(forbidden_repo_dir("C:/ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp/x"));
+        if let Ok(w) = std::env::var("WINDIR") {
+            assert!(forbidden_repo_dir(&w));
+            assert!(forbidden_repo_dir(&format!("{w}\\System32")));
+            assert!(!forbidden_repo_dir(&format!("{w}-not")));
+        }
+        assert!(!forbidden_repo_dir("D:\\src\\project"));
+        assert_eq!(positionals(&v(&["-b", "dev", "--depth", "1", "u", "d"])), vec!["u", "d"]);
+        assert_eq!(positionals(&v(&["--", "-x"])), vec!["-x"]);
+    }
+
+    #[test]
+    fn errors_are_english() {
+        for a in [&["x"][..], &["config", "core.pager", "x"], &["fetch", "--upload-pack=x"], &["-C", "x", "status"], &["merge", "-s", "evil"]] {
+            let e = check_exec_args(&v(a)).unwrap_err();
+            assert!(e.is_ascii(), "{e}");
         }
     }
 

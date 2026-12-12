@@ -46,7 +46,9 @@ fn onedrive_roots() -> Vec<(String, PathBuf)> {
 }
 
 async fn roots() -> Json<Value> {
-    let r: Vec<Value> = onedrive_roots().into_iter().map(|(name, path)| json!({ "name": name, "path": path })).collect();
+    let r: Vec<Value> = tokio::task::spawn_blocking(|| onedrive_roots().into_iter().map(|(name, path)| json!({ "name": name, "path": path })).collect())
+        .await
+        .unwrap_or_default();
     Json(json!({ "roots": r }))
 }
 
@@ -72,11 +74,14 @@ struct PathReq {
 }
 
 async fn list(Json(r): Json<PathReq>) -> Response {
-    let path = r.path.clone();
-    match tokio::task::spawn_blocking(move || list_dir(Path::new(&path))).await {
+    let path = match crate::fsapi::safe_path(&r.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    match tokio::task::spawn_blocking(move || list_dir(&path)).await {
         Ok(Ok(items)) => Json(json!({ "path": r.path, "items": items })).into_response(),
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "list task failed"),
     }
 }
 
@@ -87,15 +92,55 @@ struct PinReq {
     keep: bool,
 }
 
+/// Is `p` inside one of `roots`? Compares whole path components (so "OneDrive - Evil" is not
+/// inside "OneDrive"), case-insensitively on Windows, after resolving "..", links and junctions
+/// (`canonicalize`), so "OneDrive\..\Windows" or a junction pointing out of OneDrive are refused.
+/// A path that does not exist is refused.
+fn inside_roots(p: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(cp) = std::fs::canonicalize(p) else { return false };
+    let norm = |x: &Path| -> Vec<String> {
+        x.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) { s.to_lowercase() } else { s }
+            })
+            .collect()
+    };
+    let pc = norm(&cp);
+    roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).any(|r| {
+        let rc = norm(&r);
+        pc.len() >= rc.len() && pc[..rc.len()] == rc[..]
+    })
+}
+
 fn inside_onedrive(p: &Path) -> bool {
-    let lp = p.to_string_lossy().to_lowercase();
-    onedrive_roots().iter().any(|(_, r)| lp.starts_with(&r.to_string_lossy().to_lowercase()))
+    let roots: Vec<PathBuf> = onedrive_roots().into_iter().map(|(_, r)| r).collect();
+    inside_roots(p, &roots)
 }
 
 async fn pin(Json(r): Json<PinReq>) -> Response {
-    let paths: Vec<PathBuf> = r.paths.iter().map(PathBuf::from).collect();
-    let errors = tokio::task::spawn_blocking(move || set_pinned(&paths, r.keep)).await.unwrap_or_default();
+    let mut errors = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for p in &r.paths {
+        match crate::fsapi::safe_path(p) {
+            Ok(pb) => paths.push(pb),
+            Err(e) => errors.push(format!("{p}: {e}")),
+        }
+    }
+    let keep = r.keep;
+    errors.extend(tokio::task::spawn_blocking(move || set_pinned(&paths, keep)).await.unwrap_or_default());
     Json(json!({ "errors": errors })).into_response()
+}
+
+/// File types that run code when "opened": the HTTP route only reveals these, never runs them.
+const PROGRAM_EXT: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "mst", "scr", "hta", "cpl", "lnk", "url",
+    "reg", "jar", "msc", "pif", "application", "appref-ms", "gadget", "inf", "scf", "settingcontent-ms", "library-ms", "search-ms", "diagcab", "appx",
+    "msix", "appxbundle", "msixbundle", "chm", "xll", "sys", "dll", "ocx",
+];
+
+fn runs_code(p: &Path) -> bool {
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).is_some_and(|e| PROGRAM_EXT.contains(&e.as_str()))
 }
 
 #[derive(Deserialize)]
@@ -108,10 +153,24 @@ struct OpenReq {
 
 /// Opens a local file/folder with its default app, or reveals it in Explorer.
 async fn open_path(Json(r): Json<OpenReq>) -> Response {
-    match open_in_shell(Path::new(&r.path), r.reveal) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => err(StatusCode::NOT_FOUND, e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let path = match crate::fsapi::safe_path(&r.path) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let reveal = r.reveal;
+    let res = tokio::task::spawn_blocking(move || {
+        if !reveal && !path.is_dir() && runs_code(&path) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "programs and scripts are only shown in Explorer, not run"));
+        }
+        open_in_shell(&path, reveal)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => err(StatusCode::NOT_FOUND, e),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => err(StatusCode::FORBIDDEN, e),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "open task failed"),
     }
 }
 
@@ -188,6 +247,10 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
 
 /// Opens a file or folder with its default app, or shows it selected in Explorer.
 pub fn open_in_shell(path: &Path, reveal: bool) -> std::io::Result<()> {
+    // A quote would end the /select,"…" argument and let the rest be read as more switches.
+    if path.as_os_str().to_string_lossy().contains('"') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"));
+    }
     if !path.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "path not found"));
     }
@@ -203,4 +266,61 @@ pub fn open_in_shell(path: &Path, reveal: bool) -> std::io::Result<()> {
     #[cfg(not(windows))]
     std::process::Command::new("xdg-open").arg(if reveal { path.parent().unwrap_or(path) } else { path }).spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_roots_compares_components_after_resolving() {
+        let base = std::env::temp_dir().join(format!("devsuite-od-test-{}", std::process::id()));
+        let root = base.join("OneDrive");
+        let evil = base.join("OneDrive - Evil");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(root.join("docs").join("a.txt"), b"x").unwrap();
+        let roots = vec![root.clone()];
+        assert!(inside_roots(&root.join("docs").join("a.txt"), &roots));
+        assert!(inside_roots(&root, &roots));
+        // Same string prefix, different folder.
+        assert!(!inside_roots(&evil, &roots));
+        // ".." walks out of the root.
+        assert!(!inside_roots(&root.join("..").join("OneDrive - Evil"), &roots));
+        assert!(!inside_roots(&root.join("docs").join("..").join(".."), &roots));
+        // Missing paths are refused (nothing to pin).
+        assert!(!inside_roots(&root.join("missing.txt"), &roots));
+        if cfg!(windows) {
+            let upper = PathBuf::from(root.to_string_lossy().to_uppercase()).join("DOCS");
+            assert!(inside_roots(&upper, &roots), "case-insensitive on Windows");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn programs_are_not_run_by_open_path() {
+        for p in ["C:\\x\\setup.EXE", "C:\\x\\a.bat", "C:\\x\\a.ps1", "C:\\x\\link.lnk", "C:\\x\\a.hta", "/x/a.js"] {
+            assert!(runs_code(Path::new(p)), "{p}");
+        }
+        for p in ["C:\\x\\a.txt", "C:\\x\\photo.jpg", "C:\\x\\report.docx", "C:\\x\\folder", "/x/a.rs"] {
+            assert!(!runs_code(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn open_in_shell_refuses_quotes_and_missing_paths() {
+        // Both fail before any process is started.
+        let e = open_in_shell(Path::new("C:\\x\" /root,C:\\Windows"), true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let e = open_in_shell(&std::env::temp_dir().join("devsuite-definitely-missing-xyz"), false).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn on_demand_states() {
+        assert_eq!(state(0x80000), "pinned");
+        assert_eq!(state(0x400000), "cloud");
+        assert_eq!(state(0x100000), "cloud");
+        assert_eq!(state(0x20), "local");
+    }
 }

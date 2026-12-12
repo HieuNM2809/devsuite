@@ -122,6 +122,12 @@ fn on_path(exe: &str) -> bool {
 
 /// Lists the shells available on this machine.
 async fn profiles() -> axum::Json<serde_json::Value> {
+    // PATH lookups touch the disk; keep them off the async workers.
+    let out = tokio::task::spawn_blocking(profile_list).await.unwrap_or_default();
+    axum::Json(serde_json::json!({ "profiles": out }))
+}
+
+fn profile_list() -> Vec<serde_json::Value> {
     let mut out = vec![];
     if cfg!(windows) {
         out.push(serde_json::json!({ "id": "cmd", "name": "Command Prompt" }));
@@ -138,7 +144,7 @@ async fn profiles() -> axum::Json<serde_json::Value> {
     } else {
         out.push(serde_json::json!({ "id": "default", "name": default_shell() }));
     }
-    axum::Json(serde_json::json!({ "profiles": out }))
+    out
 }
 
 fn default_shell() -> String {
@@ -153,16 +159,29 @@ fn default_shell() -> String {
     }
 }
 
+/// Largest WebSocket message accepted from the terminal UI (keystrokes and pastes).
+const MAX_WS_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// Terminal size from the client, kept in a range ConPTY / ptys accept.
+fn clamp_size(cols: Option<u64>, rows: Option<u64>) -> PtySize {
+    let c = |v: Option<u64>, def: u16| v.map(|x| x.clamp(2, 1000) as u16).unwrap_or(def);
+    PtySize { rows: c(rows, 24), cols: c(cols, 80), pixel_width: 0, pixel_height: 0 }
+}
+
 async fn term(ws: WebSocketUpgrade, Query(q): Query<TermQ>) -> Response {
-    ws.on_upgrade(move |socket| async move {
+    ws.max_message_size(MAX_WS_MESSAGE).max_frame_size(MAX_WS_MESSAGE).on_upgrade(move |socket| async move {
         if let Err(e) = run(socket, q).await {
             tracing::warn!("terminal: {e:#}");
         }
     })
 }
 
-async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
-    let size = PtySize { rows: q.rows.unwrap_or(24), cols: q.cols.unwrap_or(80), pixel_width: 0, pixel_height: 0 };
+/// Opens the pty and starts the shell (blocking: process creation, PATH lookups).
+#[allow(clippy::type_complexity)]
+fn spawn_shell(
+    q: TermQ,
+) -> anyhow::Result<(Box<dyn portable_pty::MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>, Box<dyn Read + Send>, Box<dyn Write + Send>)> {
+    let size = clamp_size(q.cols.map(u64::from), q.rows.map(u64::from));
     let pair = native_pty_system().openpty(size)?;
     let (shell, args) = q
         .profile
@@ -171,18 +190,23 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
         .unwrap_or_else(|| (default_shell(), vec![]));
     let mut cmd = CommandBuilder::new(&shell);
     cmd.args(&args);
-    if let Some(cwd) = q.cwd.filter(|c| std::path::Path::new(c).is_dir()) {
+    // Network / device paths are never used as the working folder.
+    if let Some(cwd) = q.cwd.and_then(|c| crate::fsapi::safe_path(&c).ok()).filter(|c| c.is_dir()) {
         cmd.cwd(cwd);
     } else if let Some(h) = dirs::home_dir() {
         cmd.cwd(h);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    let mut child = pair.slave.spawn_command(cmd)?;
+    let child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut writer = pair.master.take_writer()?;
-    let master = pair.master;
+    let reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    Ok((pair.master, child, reader, writer))
+}
+
+async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
+    let (master, mut child, mut reader, mut writer) = tokio::task::spawn_blocking(move || spawn_shell(q)).await??;
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
@@ -199,6 +223,18 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
         }
     });
 
+    // Writes to the pty block when the shell is not reading; do them on their own thread so a
+    // busy shell never stalls an async worker. Bounded: a flood of input waits instead of growing.
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    std::thread::spawn(move || {
+        while let Some(b) = in_rx.blocking_recv() {
+            if writer.write_all(&b).is_err() {
+                break;
+            }
+            let _ = writer.flush();
+        }
+    });
+
     let (mut sink, mut stream) = socket.split();
     let send_task = tokio::spawn(async move {
         while let Some(chunk) = out_rx.recv().await {
@@ -212,20 +248,19 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
             Message::Binary(b) => {
-                if writer.write_all(&b).is_err() {
+                if in_tx.send(b.to_vec()).await.is_err() {
                     break;
                 }
-                let _ = writer.flush();
             }
             Message::Text(t) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) {
                     if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
-                        let cols = r.first().and_then(|x| x.as_u64()).unwrap_or(80) as u16;
-                        let rows = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24) as u16;
-                        let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+                        let size = clamp_size(r.first().and_then(|x| x.as_u64()), r.get(1).and_then(|x| x.as_u64()));
+                        let _ = master.resize(size);
                     } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
-                        let _ = writer.write_all(d.as_bytes());
-                        let _ = writer.flush();
+                        if in_tx.send(d.as_bytes().to_vec()).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -234,8 +269,35 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
         }
     }
     let _ = child.kill();
-    drop(writer);
+    drop(in_tx);
     drop(master);
     send_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_clamped() {
+        let s = clamp_size(None, None);
+        assert_eq!((s.cols, s.rows), (80, 24));
+        let s = clamp_size(Some(0), Some(0));
+        assert_eq!((s.cols, s.rows), (2, 2));
+        // 70000 used to wrap around to 4464 with `as u16`.
+        let s = clamp_size(Some(70_000), Some(u64::MAX));
+        assert_eq!((s.cols, s.rows), (1000, 1000));
+        let s = clamp_size(Some(120), Some(40));
+        assert_eq!((s.cols, s.rows), (120, 40));
+    }
+
+    #[test]
+    fn profiles_are_fixed() {
+        // The UI only names a profile; unknown names never become a command line.
+        assert!(profile("calc.exe").is_none());
+        assert!(profile("ai:../../evil").is_none());
+        assert!(profile("ai:claude").is_some());
+        assert!(profile("cmd").is_some());
+    }
 }

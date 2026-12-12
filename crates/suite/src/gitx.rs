@@ -584,7 +584,7 @@ fn diff_result(code: i32, out: &str, stderr: &str) -> Result<DiffOut, String> {
 /// A revision taken from a request: refused when it would be read as an option.
 fn rev_arg(rev: &str) -> Result<(), String> {
     if rev.trim_start().starts_with('-') {
-        return Err(format!("revision không hợp lệ: {rev}"));
+        return Err(format!("invalid revision: {rev}"));
     }
     Ok(())
 }
@@ -894,7 +894,7 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
         } else {
             let mb = git_ok(repo, vec!["merge-base".into(), r.base.clone(), tip.clone()])
                 .map(|s| s.trim().to_string())
-                .map_err(|e| format!("Không tìm được điểm chung giữa {} và {tip}: {e}", r.base))?;
+                .map_err(|e| format!("no common ancestor of {} and {tip}: {e}", r.base))?;
             // Branch: changes on head since it left base. Working tree: everything since the merge
             // base, including uncommitted edits.
             let spec: Vec<String> = match &head {

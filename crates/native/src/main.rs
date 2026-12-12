@@ -31,6 +31,9 @@ mod shell;
 mod secure;
 mod vietkey;
 mod vnengine;
+#[allow(dead_code)] mod tb_env;
+#[allow(dead_code)] mod tb_json;
+#[allow(dead_code)] mod tb_calc;
 #[allow(dead_code)] mod tb_snippets;
 #[allow(dead_code)] mod tb_encode;
 #[allow(dead_code)] mod tb_color;
@@ -38,6 +41,11 @@ mod vnengine;
 #[allow(dead_code)] mod tb_time;
 #[allow(dead_code)] mod tb_notes;
 #[allow(dead_code)] mod tb_diff;
+#[allow(dead_code)] mod tb_regex;
+#[allow(dead_code)] mod tb_qr;
+#[allow(dead_code)] mod tb_image;
+mod toolbox;
+#[allow(dead_code)] mod tb_logview;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -58,10 +66,11 @@ enum Tool {
     OneDrive,
     Arke,
     Vietkey,
+    Toolbox,
 }
 
 impl Tool {
-    const ALL: [Tool; 11] = [Tool::Database, Tool::Api, Tool::Code, Tool::Git, Tool::Terminal, Tool::Calendar, Tool::Mermaid, Tool::Linux, Tool::OneDrive, Tool::Arke, Tool::Vietkey];
+    const ALL: [Tool; 12] = [Tool::Database, Tool::Api, Tool::Code, Tool::Git, Tool::Terminal, Tool::Calendar, Tool::Mermaid, Tool::Linux, Tool::OneDrive, Tool::Toolbox, Tool::Arke, Tool::Vietkey];
     fn label(self) -> &'static str {
         match self {
             Tool::Database => "Database",
@@ -75,6 +84,7 @@ impl Tool {
             Tool::OneDrive => "OneDrive",
             Tool::Arke => "Arke",
             Tool::Vietkey => "Vietkey",
+            Tool::Toolbox => "Toolbox",
         }
     }
     /// The name shown in the sidebar and pane headers (translated where it has a local name).
@@ -82,6 +92,7 @@ impl Tool {
         match self {
             Tool::Calendar => crate::i18n::t("Lịch"),
             Tool::Vietkey => crate::i18n::t("Gõ Việt"),
+            Tool::Toolbox => crate::i18n::t("Tiện ích"),
             t => t.label(),
         }
     }
@@ -98,6 +109,7 @@ impl Tool {
             Tool::OneDrive => "onedrive",
             Tool::Arke => "arke",
             Tool::Vietkey => "vietkey",
+            Tool::Toolbox => "zap",
         }
     }
 }
@@ -481,6 +493,7 @@ struct App {
     git: Option<git::Git>,
     calendar: Option<calendar::Calendar>,
     vietkey: Option<vietkey::VietkeyTab>,
+    toolbox: Option<toolbox::Toolbox>,
     database: Option<database::Database>,
     api: Option<api::Api>,
     mermaid: Option<mermaid::Mermaid>,
@@ -548,6 +561,7 @@ impl App {
             git: None,
             calendar: None,
             vietkey: None,
+            toolbox: None,
             database: None,
             api: None,
             mermaid: None,
@@ -1118,6 +1132,7 @@ impl App {
             Tool::Database => self.database.get_or_insert_with(|| database::Database::new(&ctx)).ui(ui, &p),
             Tool::Calendar => self.calendar.get_or_insert_with(calendar::Calendar::new).ui(ui, &p, frame),
             Tool::Vietkey => self.vietkey.get_or_insert_with(vietkey::VietkeyTab::new).ui(ui, &p),
+            Tool::Toolbox => self.toolbox.get_or_insert_with(toolbox::Toolbox::new).ui(ui, &p),
             Tool::Git => self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p, actions),
             Tool::Linux => self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p, actions),
         }
@@ -1237,7 +1252,7 @@ impl App {
             .map(|(i, tl)| {
                 let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
                 // Found by either name, whatever the language.
-                let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", _ => "" };
+                let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities json regex qr", _ => "" };
                 Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other}", tl.label())).current(on_screen.contains(&Some(*tl)))
             })
             .collect();
