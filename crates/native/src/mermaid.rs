@@ -38,10 +38,9 @@ const TEMPLATES: [(&str, &str, &str); 23] = [
     ("Sankey", "sankey-beta\nTruy cập,Xem sản phẩm,1000\nXem sản phẩm,Thêm giỏ hàng,400\nXem sản phẩm,Thoát,600\nThêm giỏ hàng,Thanh toán,250\nThêm giỏ hàng,Bỏ giỏ,150\n", "sankey-beta\nVisits,Product views,1000\nProduct views,Add to cart,400\nProduct views,Leave,600\nAdd to cart,Checkout,250\nAdd to cart,Abandon,150\n"),
     ("Quadrant", "quadrantChart\n    title Ưu tiên tính năng\n    x-axis Công sức thấp --> Công sức cao\n    y-axis Giá trị thấp --> Giá trị cao\n    quadrant-1 Làm ngay\n    quadrant-2 Lên kế hoạch\n    quadrant-3 Bỏ qua\n    quadrant-4 Cân nhắc\n    Tìm kiếm: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Báo cáo: [0.7, 0.75]\n    Đa ngôn ngữ: [0.8, 0.3]\n", "quadrantChart\n    title Feature priority\n    x-axis Low effort --> High effort\n    y-axis Low value --> High value\n    quadrant-1 Do now\n    quadrant-2 Plan\n    quadrant-3 Skip\n    quadrant-4 Consider\n    Search: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Reports: [0.7, 0.75]\n    Translations: [0.8, 0.3]\n"),
     ("XY chart", "xychart-beta\n    title \"Doanh thu theo tháng\"\n    x-axis [T1, T2, T3, T4, T5, T6]\n    y-axis \"Triệu đồng\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n", "xychart-beta\n    title \"Monthly revenue\"\n    x-axis [Jan, Feb, Mar, Apr, May, Jun]\n    y-axis \"Revenue (k$)\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n"),
-    // Block labels must not hold spaces: the renderer splits them at whitespace.
-    ("Block", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n"),
+    ("Block", "block-beta\n    columns 3\n    a[\"Ứng dụng web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Bộ đệm Redis\"]:2 e[(\"Cơ sở dữ liệu\")]\n", "block-beta\n    columns 3\n    a[\"Web app\"] b[\"API\"] c[\"Worker\"]\n    d[\"Redis cache\"]:2 e[(\"Database\")]\n"),
     ("Packet", "packet-beta\n    title Gói TCP\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n", "packet-beta\n    title TCP packet\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n"),
-    ("Kanban", "kanban\n  Todo\n    t1[Thiết kế màn hình]\n    t2[Viết API]\n  Doing\n    t3[Review code]\n  Done\n    t4[Deploy staging]\n", "kanban\n  Todo\n    t1[Design screens]\n    t2[Write the API]\n  Doing\n    t3[Code review]\n  Done\n    t4[Deploy staging]\n"),
+    ("Kanban", "kanban\n  Todo\n    t1[Thiết kế màn hình]@{ ticket: DS-12, assigned: 'An', priority: 'High' }\n    t2[Viết API]\n  Doing\n    t3[Review code]\n  Done\n    t4[Deploy staging]\n", "kanban\n  Todo\n    t1[Design screens]@{ ticket: DS-12, assigned: 'An', priority: 'High' }\n    t2[Write the API]\n  Doing\n    t3[Code review]\n  Done\n    t4[Deploy staging]\n"),
     ("Architecture", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n"),
     ("Radar", "radar-beta\n    title Kỹ năng\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Test\"]\n    curve x[\"Bạn\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n", "radar-beta\n    title Skills\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Testing\"]\n    curve x[\"You\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n"),
     ("Treemap", "treemap-beta\n\"Dịch vụ\"\n    \"API\": 40\n    \"Web\": 30\n\"Hạ tầng\"\n    \"DB\": 20\n    \"Cache\": 10\n", "treemap-beta\n\"Services\"\n    \"API\": 40\n    \"Web\": 30\n\"Infrastructure\"\n    \"Database\": 20\n    \"Cache\": 10\n"),
@@ -102,6 +101,10 @@ struct Saved {
     config: Option<String>,
     #[serde(default)]
     manual: bool,
+    #[serde(default)]
+    png_scale: Option<f32>,
+    #[serde(default)]
+    transparent: bool,
 }
 
 /// One saved version of the text.
@@ -277,9 +280,11 @@ fn to_svg(code: &str, look: &Look) -> Result<(String, [u8; 4]), String> {
     let src = prepare(code);
     let kind = kind_of(&src).map(|k| k.0);
     let ink = opts.theme.primary_text_color.clone();
+    let page = opts.theme.background.clone();
     let head = diagram_title(code, kind).map(|s| (s, opts.theme.text_color.clone(), opts.theme.background.clone()));
     // The parser can panic on odd input; keep that inside this job.
     let svg = std::panic::catch_unwind(move || render_src(&src, kind, opts)).map_err(|_| t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string())??;
+    let svg = if svg.contains(BLOCK_SPACE) { svg.replace(BLOCK_SPACE, " ") } else { svg };
     let svg = match kind {
         Some(k) if dark_page => dark_fix(k, svg, &ink),
         _ => svg,
@@ -288,7 +293,8 @@ fn to_svg(code: &str, look: &Look) -> Result<(String, [u8; 4]), String> {
         Some((s, ink, bg)) => add_title(&svg, &s, &ink, &bg).unwrap_or(svg),
         None => svg,
     };
-    Ok((svg, bg))
+    let svg = mark_bg(&svg, &page);
+    Ok((if look.transparent { transparent_svg(&svg) } else { svg }, bg))
 }
 
 /// render_with_options, minus the checks that turn down valid Mermaid: a class `<<interface>>`
@@ -342,8 +348,13 @@ fn diagram_lines(code: &str) -> Vec<&str> {
 
 /// The first line that is not front matter, a directive, a comment or blank: the diagram type.
 fn header_line<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    header_index(lines).map(|i| lines[i].trim())
+}
+
+/// The index of `header_line`'s line.
+fn header_index(lines: &[&str]) -> Option<usize> {
     let (mut front, mut directive, mut seen) = (false, false, false);
-    for l in lines {
+    for (i, l) in lines.iter().enumerate() {
         let t = l.trim();
         if t.is_empty() {
             continue;
@@ -356,7 +367,7 @@ fn header_line<'a>(lines: &[&'a str]) -> Option<&'a str> {
         } else if directive || (t.starts_with("%%{") && !t.contains("}%%")) {
             directive = !t.contains("}%%");
         } else if !t.starts_with("%%") {
-            return Some(t);
+            return Some(i);
         }
     }
     None
@@ -419,7 +430,13 @@ fn yaml_scalar(v: &str) -> Value {
 /// what it trips on: a BOM, CR line ends, Markdown around the diagram, front matter (read on its
 /// own), multi-line or `initialize` directives and other `%%{…}%%` ones, indentation it miscounts
 /// (4 spaces or tabs in mindmap, kanban and treemap), radar `id["label"]` names, mindmap icons and
-/// quadrant point styles it would print as text or drop the point for.
+/// quadrant point styles it would print as text or drop the point for, kanban `@{…}` metadata
+/// (shown as a clean second line), mindmap bang `))x((` and cloud `)x(` shapes (printed raw), and
+/// spaces in block labels (the block parser splits a line at every space).
+///
+/// Left as they are (they need the renderer itself): mindmap icons are dropped rather than drawn,
+/// bang and cloud nodes get the nearest shape (hexagon, rounded box), kanban priority is text, not
+/// a colored border, and inner nodes of a nested `block:id … end` group are not drawn.
 fn prepare(code: &str) -> String {
     let norm = code.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = diagram_lines(&norm).into_iter().map(str::to_string).collect();
@@ -457,12 +474,22 @@ fn prepare(code: &str) -> String {
                     l.clear();
                     continue;
                 }
+                let t = match kind {
+                    Some("Mindmap") => mindmap_node(t),
+                    Some("Kanban") => kanban_line(t),
+                    _ => t.to_string(),
+                };
                 let width: usize = l.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
                 while stack.last().is_some_and(|&w| w >= width) {
                     stack.pop();
                 }
                 *l = format!("{}{t}", "  ".repeat(stack.len()));
                 stack.push(width);
+            }
+        }
+        Some("Block") => {
+            for l in lines.iter_mut().filter(|l| body(l)) {
+                *l = block_line(l);
             }
         }
         Some("Radar") => {
@@ -483,6 +510,121 @@ fn prepare(code: &str) -> String {
         _ => {}
     }
     lines.join("\n")
+}
+
+/// Stands in for a space inside a block label while the renderer reads the text; the SVG gets the
+/// space back (a private-use character: not whitespace to the parser, never typed by a user).
+const BLOCK_SPACE: char = '\u{E000}';
+
+/// A block-beta line with the spaces inside `[…]`, `(…)`, `{…}` and `"…"` hidden from the parser,
+/// so `a["Web app"]` stays one block instead of two broken ones.
+fn block_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let (mut depth, mut quote) = (0i32, false);
+    for c in line.chars() {
+        match c {
+            '"' => quote = !quote,
+            '[' | '(' | '{' if !quote => depth += 1,
+            ']' | ')' | '}' if !quote => depth = (depth - 1).max(0),
+            ' ' if quote || depth > 0 => {
+                out.push(BLOCK_SPACE);
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `key: value, key: 'value'` pairs (kanban metadata); keys lower-cased, quotes removed, commas
+/// inside quotes kept.
+fn meta_pairs(body: &str) -> Vec<(String, String)> {
+    let mut parts = vec![];
+    let (mut cur, mut q) = (String::new(), None::<char>);
+    for c in body.chars() {
+        match (c, q) {
+            ('"' | '\'', None) => q = Some(c),
+            (c2, Some(o)) if c2 == o => q = None,
+            (',', None) => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    parts
+        .into_iter()
+        .filter_map(|p| {
+            let (k, v) = p.split_once(':')?;
+            let v = v.trim();
+            let v = v.strip_prefix(['"', '\'']).and_then(|s| s.strip_suffix(['"', '\''])).unwrap_or(v);
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        })
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+/// A kanban task with `@{ ticket: …, assigned: …, priority: … }`: the renderer prints the braces'
+/// raw text under the label, so give it just the values ("MC-2037 · knsv · High"); a `label:`
+/// becomes the label of a task written without brackets.
+fn kanban_line(line: &str) -> String {
+    let Some((task, rest)) = line.split_once("@{") else { return line.to_string() };
+    let body = rest.rsplit_once('}').map_or(rest, |(b, _)| b);
+    let pairs = meta_pairs(body);
+    let get = |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.clone());
+    let mut task = task.trim_end().to_string();
+    if !task.contains(['[', '(', '{']) {
+        if let Some(l) = get("label") {
+            task = format!("{task}[{l}]");
+        }
+    }
+    // Known keys in Mermaid's order, then any others; shape keys are not text.
+    let mut vals: Vec<String> = ["ticket", "assigned", "priority"].iter().filter_map(|k| get(k)).collect();
+    vals.extend(pairs.iter().filter(|p| !matches!(p.0.as_str(), "ticket" | "assigned" | "priority" | "label" | "shape" | "icon" | "form" | "pos" | "h" | "w" | "img" | "constraint")).map(|p| p.1.clone()));
+    if vals.is_empty() {
+        task
+    } else {
+        format!("{task}@{{ {} }}", vals.join(" · "))
+    }
+}
+
+/// Mindmap bang `id))text((` and cloud `id)text(` nodes, which the renderer prints raw, as the
+/// nearest shapes it draws: a hexagon and a rounded box. A `:::class` suffix is kept.
+fn mindmap_node(t: &str) -> String {
+    static BANG: OnceLock<regex::Regex> = OnceLock::new();
+    static CLOUD: OnceLock<regex::Regex> = OnceLock::new();
+    let (base, class) = match t.find(":::") {
+        Some(i) => (&t[..i], &t[i..]),
+        None => (t, ""),
+    };
+    let bang = BANG.get_or_init(|| regex::Regex::new(r"^([^\s()\[\]{}]*)\)\)(.*)\(\(\s*$").unwrap());
+    let cloud = CLOUD.get_or_init(|| regex::Regex::new(r"^([^\s()\[\]{}]*)\)(.*)\(\s*$").unwrap());
+    if let Some(c) = bang.captures(base) {
+        return format!("{}{{{{{}}}}}{class}", &c[1], &c[2]);
+    }
+    if let Some(c) = cloud.captures(base) {
+        return format!("{}({}){class}", &c[1], &c[2]);
+    }
+    t.to_string()
+}
+
+/// Tags the page-colored rectangles drawn behind the whole diagram (the renderer's, some types'
+/// own, the title band's) so a transparent export can drop them.
+fn mark_bg(svg: &str, bg: &str) -> String {
+    let re = regex::Regex::new(&format!(r#"<rect x="[-\d.e]+" y="[-\d.e]+" width="[\d.e]+" height="[\d.e]+" fill="{}"\s*/>"#, regex::escape(bg)));
+    match re {
+        Ok(re) => re.replace_all(svg, |c: &regex::Captures| c[0].replacen("<rect ", "<rect class=\"mm-bg\" ", 1)).into_owned(),
+        Err(_) => svg.to_string(),
+    }
+}
+
+/// The SVG without its background (transparent PNG / SVG export).
+fn transparent_svg(svg: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r#"<rect class="mm-bg" [^>]*/>"#).unwrap()).replace_all(svg, "").into_owned()
 }
 
 /// The title Mermaid draws above the diagram: the front matter `title:`, or the `title` line of
@@ -750,6 +892,20 @@ fn error_line(e: &str) -> Option<usize> {
     c.iter().skip(1).flatten().next()?.as_str().parse().ok()
 }
 
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 4.0;
+
+/// The pan after zooming from `z0` to `z1` so that the diagram point under `at` stays put; the
+/// diagram's center is at `base + pan`.
+fn zoom_pan(pan: egui::Vec2, base: egui::Pos2, z0: f32, z1: f32, at: egui::Pos2) -> egui::Vec2 {
+    if z0 <= 0.0 {
+        return pan;
+    }
+    let k = z1 / z0;
+    let off = at - base - pan;
+    pan + off * (1.0 - k)
+}
+
 fn ago(at: i64) -> String {
     let now = chrono::Local::now().timestamp();
     let d = (now - at).max(0);
@@ -815,6 +971,26 @@ pub struct Mermaid {
     ai_edit: bool,
     ai_rx: Option<Receiver<Result<String, String>>>,
     ai_at: Option<Instant>,
+    /// The open completion list in the editor.
+    comp: Option<CompState>,
+    /// Esc closed the list: it stays shut until the next edit.
+    comp_quiet: bool,
+}
+
+/// An open completion list: the matches, the highlighted one, and the text it replaces
+/// (char indices `start..end`; equal for an insert at the cursor).
+struct CompState {
+    items: Vec<(usize, &'static Comp)>,
+    sel: usize,
+    end: usize,
+    explicit: bool,
+}
+
+impl CompState {
+    /// Where the list hangs from: the earliest text an item replaces.
+    fn anchor(&self) -> usize {
+        self.items.iter().map(|x| x.0).min().unwrap_or(self.end)
+    }
 }
 
 impl Mermaid {
@@ -859,8 +1035,10 @@ impl Mermaid {
             history,
             last_snap: None,
             present: false,
-            png_scale: 2.0,
-            transparent: false,
+            png_scale: s.png_scale.filter(|x| (1.0..=4.0).contains(x)).unwrap_or(2.0),
+            transparent: s.transparent,
+            comp: None,
+            comp_quiet: false,
             render_ms: 0,
             force: false,
             hits: vec![],
@@ -878,7 +1056,7 @@ impl Mermaid {
         if shot_mode() {
             return;
         }
-        let s = Saved { code: self.code.clone(), path: self.path.clone(), split: Some(self.split), theme: Some(self.theme.clone()), config: Some(self.config.clone()), manual: self.manual };
+        let s = Saved { code: self.code.clone(), path: self.path.clone(), split: Some(self.split), theme: Some(self.theme.clone()), config: Some(self.config.clone()), manual: self.manual, png_scale: Some(self.png_scale), transparent: self.transparent };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = std::fs::write(saved_path(), t);
         }
@@ -1050,12 +1228,36 @@ impl Mermaid {
         }
     }
 
-    /// The SVG with the export background (the preview SVG has none of its own).
+    /// The page color under an exported PNG: the theme's, or none.
     fn export_bg(&self) -> Option<[u8; 4]> {
         if self.transparent {
             None
         } else {
             Some(self.svg_bg)
+        }
+    }
+
+    /// The SVG to export: with the theme background, or without it.
+    fn export_svg(&self) -> String {
+        if self.transparent { transparent_svg(&self.svg) } else { self.svg.clone() }
+    }
+
+    /// The diagram as pixels at the export scale.
+    fn export_image(&self) -> Result<egui::ColorImage, String> {
+        raster(&self.export_svg(), self.png_scale, self.export_bg()).map(|(img, _)| img)
+    }
+
+    /// Copies the diagram to the clipboard as a PNG image.
+    fn copy_image(&mut self, ctx: &egui::Context) {
+        match self.export_image() {
+            Ok(img) => {
+                ctx.copy_image(img);
+                self.note(t("Đã copy ảnh vào clipboard"));
+            }
+            Err(e) => {
+                self.status = Some((e, true));
+                self.status_at = None;
+            }
         }
     }
 
@@ -1071,13 +1273,13 @@ impl Mermaid {
                 Err(e) => self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true)),
             },
             "svg" => {
-                self.status = Some(match std::fs::write(&p, &self.svg) {
+                self.status = Some(match std::fs::write(&p, self.export_svg()) {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 })
             }
             "png" => {
-                let r = pixmap(&self.svg, self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
+                let r = pixmap(&self.export_svg(), self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
                 self.status = Some(match r {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
@@ -1266,10 +1468,10 @@ impl Mermaid {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ok = !busy && !self.ai_ask.trim().is_empty();
-                    if ui.add_enabled(ok, egui::Button::new(RichText::new(t("Tạo")).color(Color32::WHITE)).fill(p.accent).min_size(egui::vec2(72.0, 28.0))).on_hover_text("Ctrl+Enter").clicked() {
+                    if ui.add_enabled(ok, kit::primary(t("Tạo"), p).min_size(egui::vec2(72.0, 30.0))).on_hover_text("Ctrl+Enter").clicked() {
                         go = true;
                     }
-                    if ui.button(if busy { t("Huỷ") } else { t("Đóng") }).clicked() {
+                    if kit::btn(ui, p, "", if busy { t("Huỷ") } else { t("Đóng") }).clicked() {
                         close = true;
                     }
                 });
@@ -1442,13 +1644,20 @@ impl Mermaid {
                     });
                     let ex = kit::tb_btn(ui, p, "export", t("Xuất"), has);
                     egui::Popup::menu(&ex).show(|ui| {
-                        ui.set_min_width(230.0);
-                        ui.horizontal(|ui| {
-                            ui.label(t("Cỡ PNG"));
+                        ui.set_min_width(250.0);
+                        let (scale, transparent) = (self.png_scale, self.transparent);
+                        egui::Grid::new("mm-export").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                            ui.label(RichText::new(t("Cỡ PNG")).color(p.fg2));
                             kit::seg(ui, p, &mut self.png_scale, &[(1.0f32, "1×"), (2.0, "2×"), (3.0, "3×"), (4.0, "4×")]);
+                            ui.end_row();
+                            ui.label(RichText::new(t("Nền")).color(p.fg2));
+                            kit::seg(ui, p, &mut self.transparent, &[(false, t("Theo theme")), (true, t("Trong suốt"))]);
+                            ui.end_row();
                         });
-                        ui.checkbox(&mut self.transparent, t("Nền trong suốt"));
-                        ui.label(RichText::new(format!("{} × {} px", (self.natural.x * self.png_scale).round(), (self.natural.y * self.png_scale).round())).size(11.5).color(p.fg3));
+                        if (scale, transparent) != (self.png_scale, self.transparent) {
+                            self.persist();
+                        }
+                        ui.label(RichText::new(format!("PNG {} × {} px", (self.natural.x * self.png_scale).round(), (self.natural.y * self.png_scale).round())).size(11.5).color(p.fg3));
                         ui.separator();
                         if ui.button(t("Xuất PNG…")).clicked() {
                             self.ask("png", format!("{}.png", self.base_name()));
@@ -1459,18 +1668,12 @@ impl Mermaid {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(t("Copy ảnh PNG")).clicked() {
-                            match raster(&self.svg, self.png_scale, self.export_bg()) {
-                                Ok((img, _)) => {
-                                    ctx.copy_image(img);
-                                    self.note(t("Đã copy ảnh vào clipboard"));
-                                }
-                                Err(e) => self.status = Some((e, true)),
-                            }
+                        if ui.button(t("Copy ảnh PNG")).on_hover_text(t("Dán được vào Word, Slack, Paint…")).clicked() {
+                            self.copy_image(ctx);
                             ui.close();
                         }
                         if ui.button(t("Copy mã SVG")).clicked() {
-                            ctx.copy_text(self.svg.clone());
+                            ctx.copy_text(self.export_svg());
                             self.note(t("Đã copy SVG vào clipboard"));
                             ui.close();
                         }
@@ -1507,10 +1710,13 @@ impl Mermaid {
         ui.painter().hline(sr.x_range(), sr.top(), egui::Stroke::new(1.0, p.border));
         let kind = kind_of(&self.code).map_or("?", |k| k.0);
         let lines = self.code.lines().count();
-        let left = format!("{kind} · {lines} {} · {} {}", t("dòng"), self.code.chars().count(), t("ký tự"));
+        let mut left = format!("{kind} · {lines} {} · {} {}", t("dòng"), self.code.chars().count(), t("ký tự"));
+        if self.side == Side::Code && sr.width() > 380.0 {
+            left += &format!(" · Ctrl+Space {}", t("gợi ý"));
+        }
         ui.painter().text(sr.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, left, egui::FontId::proportional(11.5), p.fg3);
         let right = if self.error.is_some() { t("Lỗi cú pháp").to_string() } else if self.svg.is_empty() { String::new() } else { format!("{} {} ms", t("Vẽ trong"), self.render_ms) };
-        ui.painter().text(sr.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.5), if self.error.is_some() { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.fg3 });
+        ui.painter().text(sr.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.5), if self.error.is_some() { err_red(p) } else { p.fg3 });
     }
 
     fn code_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ed_rect: egui::Rect) {
@@ -1519,7 +1725,35 @@ impl Mermaid {
         let lines = self.code.lines().count().max(1) + usize::from(self.code.ends_with('\n'));
         let gutter_w = 14.0 + 8.0 * lines.to_string().len().max(2) as f32;
         let err_line = self.error.as_deref().and_then(error_line);
-        let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
+        let red = err_red(p);
+        // Keys for the completion list go to it before the editor sees them.
+        let id = ui.make_persistent_id("mm-editor");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let explicit = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space));
+        if !focused {
+            self.comp = None;
+        }
+        if let Some(c) = self.comp.as_mut() {
+            let n = c.items.len().max(1);
+            let (mut accept, mut close) = (false, false);
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    c.sel = (c.sel + 1) % n;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    c.sel = (c.sel + n - 1) % n;
+                }
+                accept = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                close = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+            if close {
+                self.comp = None;
+                self.comp_quiet = true;
+            } else if accept {
+                let sel = c.sel;
+                self.accept_comp(ui.ctx(), id, sel);
+            }
+        }
         egui::ScrollArea::both().id_salt("mm-code").auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1530,7 +1764,6 @@ impl Mermaid {
                     job.wrap.max_width = f32::INFINITY;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let id = ui.make_persistent_id("mm-editor");
                 let goto = self.goto.take();
                 if let Some(l) = goto {
                     let start: usize = self.code.split_inclusive('\n').take(l).map(|s| s.chars().count()).sum();
@@ -1615,19 +1848,86 @@ impl Mermaid {
                         }
                     }
                     if is_err {
-                        let band = egui::Rect::from_min_max(egui::pos2(g.min.x, out.galley_pos.y + row.rect().top()), egui::pos2(ed_rect.max.x, out.galley_pos.y + row.rect().bottom()));
-                        ui.painter().rect_filled(band, 0.0, red.gamma_multiply(0.12));
+                        // The line's band, a red mark in the gutter, the message after the text
+                        // and in full on hover.
+                        let right = (out.galley_pos.x + out.galley.rect.right() + 400.0).max(ed_rect.max.x);
+                        let band = egui::Rect::from_min_max(egui::pos2(g.min.x, out.galley_pos.y + row.rect().top()), egui::pos2(right, out.galley_pos.y + row.rect().bottom()));
+                        ui.painter().rect_filled(band, 0.0, red.gamma_multiply(if p.dark { 0.18 } else { 0.10 }));
+                        ui.painter().rect_filled(egui::Rect::from_min_size(band.min, egui::vec2(3.0, band.height())), 0.0, red);
+                        if let Some(e) = &self.error {
+                            let msg: String = e.lines().next().unwrap_or("").chars().take(120).collect();
+                            ui.painter().text(egui::pos2(out.galley_pos.x + row.rect().right() + 28.0, y), egui::Align2::LEFT_CENTER, format!("● {msg}"), egui::FontId::proportional(11.5), red.gamma_multiply(0.85));
+                            if ui.rect_contains_pointer(band) {
+                                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id.with("err-tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                                    ui.label(RichText::new(crate::i18n::tf(format!("Dòng {}", i + 1))).family(crate::theme::semibold()).color(red));
+                                    ui.label(RichText::new(e).monospace().size(12.0));
+                                });
+                            }
+                        }
                     }
                     let c = if is_err { red } else if Some(i) == cur_row { p.fg } else { p.fg3 };
                     ui.painter().text(egui::pos2(g.max.x - 10.0, y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), egui::FontId::monospace(11.5), c);
                 }
-                if out.response.changed() {
+                let changed = out.response.changed();
+                if changed {
                     self.dirty = true;
                     self.changed_at = Some(Instant::now());
                     self.persist();
+                    self.comp_quiet = false;
+                }
+                // Completion: Ctrl+Space, or typing the start of a keyword; the list follows the
+                // cursor and closes when it moves away.
+                let cur = out.cursor_range.filter(|_| out.response.has_focus()).map(|r| r.primary);
+                match cur {
+                    None => self.comp = None,
+                    Some(cc) => {
+                        let at: usize = cc.index.into();
+                        let was = self.comp.as_ref().map(|c| (c.anchor(), c.end, c.explicit, c.sel));
+                        let next = if explicit {
+                            completions(&self.code, at, true).map(|r| (r, true))
+                        } else if changed {
+                            match was {
+                                // Typing on in a Ctrl+Space list: close once nothing matches any more.
+                                Some((anchor, _, true, _)) => completions(&self.code, at, true).filter(|r| r.iter().any(|x| x.0 != at) || at == anchor).map(|r| (r, true)),
+                                _ if self.comp_quiet => None,
+                                _ => completions(&self.code, at, false).map(|r| (r, false)),
+                            }
+                        } else {
+                            // Only the cursor moved: keep the list while it stays put.
+                            was.filter(|w| w.1 == at).and_then(|_| self.comp.take()).map(|c| (c.items, c.explicit))
+                        };
+                        self.comp = next.map(|(items, explicit)| {
+                            let anchor = items.iter().map(|x| x.0).min().unwrap_or(at);
+                            let sel = was.filter(|w| w.0 == anchor).map_or(0, |w| w.3).min(items.len().saturating_sub(1));
+                            CompState { items, sel, end: at, explicit }
+                        });
+                        if let Some(c) = &self.comp {
+                            let anchor = out.galley.pos_from_cursor(egui::text::CCursor::new(c.anchor()));
+                            let pos = out.galley_pos + anchor.left_bottom().to_vec2() + egui::vec2(-4.0, 2.0);
+                            if let Some(i) = comp_popup(ui.ctx(), p, id, pos, c) {
+                                self.accept_comp(ui.ctx(), id, i);
+                            }
+                        }
+                    }
                 }
             });
         });
+    }
+
+    /// Puts completion `i` of the open list into the text and selects its placeholder.
+    fn accept_comp(&mut self, ctx: &egui::Context, id: egui::Id, i: usize) {
+        let Some(c) = self.comp.take() else { return };
+        let Some(&(start, item)) = c.items.get(i) else { return };
+        let insert = if item.1.is_empty() { item.0 } else { item.1 };
+        let (code, a, b) = expand(&self.code, start, c.end, insert);
+        self.code = code;
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+        st.store(ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        self.dirty = true;
+        self.changed_at = Some(Instant::now());
+        self.persist();
     }
 
     fn config_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1637,9 +1937,9 @@ impl Mermaid {
             ui.add_space(6.0);
             let valid = self.config.trim().is_empty() || loose_json(&self.config).is_some();
             if !valid {
-                ui.label(RichText::new(t("⚠ JSON không hợp lệ: đang bỏ qua cấu hình")).size(12.0).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+                ui.label(RichText::new(t("⚠ JSON không hợp lệ: đang bỏ qua cấu hình")).size(12.0).color(err_red(p)));
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (label, cfg) in [
                     ("Trống", DEFAULT_CONFIG),
                     ("Default", "{\n  \"theme\": \"default\"\n}\n"),
@@ -1647,7 +1947,7 @@ impl Mermaid {
                     ("Màu riêng", "{\n  \"theme\": \"base\",\n  \"themeVariables\": {\n    \"primaryColor\": \"#e8f0fe\",\n    \"primaryBorderColor\": \"#1a73e8\",\n    \"primaryTextColor\": \"#0b2a5b\",\n    \"lineColor\": \"#1a73e8\",\n    \"fontSize\": \"15px\"\n  }\n}\n"),
                     ("Giãn rộng", "{\n  \"theme\": \"default\",\n  \"flowchart\": {\n    \"nodeSpacing\": 80,\n    \"rankSpacing\": 90\n  }\n}\n"),
                 ] {
-                    if ui.add(egui::Button::new(RichText::new(t(label)).size(12.0)).corner_radius(10)).clicked() {
+                    if kit::btn(ui, p, "", t(label)).clicked() {
                         self.config = cfg.to_string();
                         self.persist();
                     }
@@ -1659,7 +1959,7 @@ impl Mermaid {
                 job.wrap.max_width = wrap;
                 ui.fonts_mut(|f| f.layout_job(job))
             };
-            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if valid { p.border } else { Color32::from_rgb(0xcf, 0x22, 0x2e) })).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if valid { p.border } else { err_red(p) })).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("mm-config").show(ui, |ui| {
                     if ui.add(egui::TextEdit::multiline(&mut self.config).font(egui::TextStyle::Monospace).code_editor().frame(egui::Frame::NONE).desired_rows(16).desired_width(f32::INFINITY).layouter(&mut lay)).changed() {
                         self.persist();
@@ -1677,12 +1977,12 @@ impl Mermaid {
         let mut pin = None;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.add(kit::primary(t("Lưu phiên bản"), p)).on_hover_text(t("Ghim nội dung hiện tại vào lịch sử")).clicked() {
+                if ui.add(kit::primary(t("Lưu phiên bản"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Ghim nội dung hiện tại vào lịch sử")).clicked() {
                     self.snapshot(true);
                     self.note(t("Đã lưu phiên bản"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.history.is_empty() && ui.small_button(t("Xoá hết (trừ đã ghim)")).clicked() {
+                    if !self.history.is_empty() && kit::btn(ui, p, "", t("Xoá hết (trừ đã ghim)")).clicked() {
                         self.history.retain(|s| s.pinned);
                         self.save_history();
                     }
@@ -1771,12 +2071,18 @@ impl Mermaid {
         }
         let resp = ui.interact(pv_rect, ui.make_persistent_id("mm-preview"), egui::Sense::click_and_drag());
         if self.fit && self.natural.x > 0.0 {
-            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(0.1, if self.present { 3.0 } else { 1.0 });
+            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(ZOOM_MIN, if self.present { 3.0 } else { 1.0 });
         }
+        // The diagram's center sits here when not panned.
+        let base = pv_rect.center() - egui::vec2(0.0, 16.0);
         if resp.hovered() {
-            let (scroll, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
-            if ctrl && scroll.y != 0.0 {
-                self.zoom = (self.zoom * (1.0 + scroll.y * 0.002)).clamp(0.1, 4.0);
+            // egui turns Ctrl+wheel (and pinch) into a zoom factor, a plain wheel into scrolling.
+            let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            if zoom != 1.0 && self.natural.x > 0.0 {
+                let z1 = (self.zoom * zoom).clamp(ZOOM_MIN, ZOOM_MAX);
+                let at = resp.hover_pos().unwrap_or(base);
+                self.pan = zoom_pan(self.pan, base, self.zoom, z1, at);
+                self.zoom = z1;
                 self.fit = false;
             } else if scroll != egui::Vec2::ZERO {
                 self.pan += scroll;
@@ -1793,15 +2099,22 @@ impl Mermaid {
             self.pan = egui::Vec2::ZERO;
         }
         resp.context_menu(|ui| {
-            if ui.button(t("Copy ảnh PNG")).clicked() {
-                if let Ok((img, _)) = raster(&self.svg, self.png_scale, self.export_bg()) {
-                    ui.ctx().copy_image(img);
-                    self.note(t("Đã copy ảnh vào clipboard"));
-                }
+            let has = !self.svg.is_empty();
+            if ui.add_enabled(has, egui::Button::new(t("Copy ảnh PNG"))).clicked() {
+                self.copy_image(ui.ctx());
                 ui.close();
             }
-            if ui.button(t("Copy mã SVG")).clicked() {
-                ui.ctx().copy_text(self.svg.clone());
+            if ui.add_enabled(has, egui::Button::new(t("Xuất PNG…"))).clicked() {
+                self.ask("png", format!("{}.png", self.base_name()));
+                ui.close();
+            }
+            if ui.add_enabled(has, egui::Button::new(t("Xuất SVG…"))).clicked() {
+                self.ask("svg", format!("{}.svg", self.base_name()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(has, egui::Button::new(t("Copy mã SVG"))).clicked() {
+                ui.ctx().copy_text(self.export_svg());
                 self.note(t("Đã copy SVG vào clipboard"));
                 ui.close();
             }
@@ -1818,7 +2131,7 @@ impl Mermaid {
         }
         if let Some(tex) = &self.tex {
             let size = self.natural * self.zoom;
-            let rect = egui::Rect::from_center_size(pv_rect.center() - egui::vec2(0.0, 16.0) + self.pan, size);
+            let rect = egui::Rect::from_center_size(base + self.pan, size);
             let card = rect.expand(14.0);
             let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 28 }) };
             painter.add(shadow.as_shape(card, 10));
@@ -1860,12 +2173,16 @@ impl Mermaid {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let flat = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).frame(false).min_size(egui::vec2(28.0, 26.0));
                     if ui.add(flat("−")).on_hover_text(t("Thu nhỏ (Ctrl+lăn chuột)")).clicked() {
-                        self.zoom = (self.zoom / 1.2).max(0.1);
+                        let z1 = (self.zoom / 1.2).max(ZOOM_MIN);
+                        self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
+                        self.zoom = z1;
                         self.fit = false;
                     }
                     ui.add_sized([46.0, 26.0], egui::Label::new(RichText::new(format!("{}%", (self.zoom * 100.0).round())).size(12.5).color(p.fg2)));
                     if ui.add(flat("+")).on_hover_text(t("Phóng to (Ctrl+lăn chuột)")).clicked() {
-                        self.zoom = (self.zoom * 1.2).min(4.0);
+                        let z1 = (self.zoom * 1.2).min(ZOOM_MAX);
+                        self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
+                        self.zoom = z1;
                         self.fit = false;
                     }
                     ui.separator();
@@ -1938,6 +2255,57 @@ impl Mermaid {
             self.status_at = None;
         }
     }
+}
+
+/// Error text that reads on both themes.
+fn err_red(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xff, 0x7b, 0x72) } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }
+}
+
+/// The completion list under the text at `pos`; returns the item clicked.
+fn comp_popup(ctx: &egui::Context, p: &Palette, id: egui::Id, pos: egui::Pos2, c: &CompState) -> Option<usize> {
+    const ROWS: usize = 9;
+    const ROW_H: f32 = 24.0;
+    let mono = egui::FontId::monospace(12.5);
+    let small = egui::FontId::proportional(11.5);
+    let hint = |it: &Comp| if it.3.is_empty() { group_name(it.2) } else { t(it.3) };
+    let (lw, hw) = ctx.fonts_mut(|f| {
+        c.items.iter().map(|x| x.1).fold((0.0f32, 0.0f32), |(a, b), it| (a.max(f.layout_no_wrap(it.0.to_string(), mono.clone(), p.fg).size().x), b.max(f.layout_no_wrap(hint(it).to_string(), small.clone(), p.fg3).size().x)))
+    });
+    let w = (lw + hw + 44.0).clamp(220.0, 460.0);
+    // A window of rows that keeps the highlighted one in view.
+    let first = c.sel.saturating_sub(ROWS - 1).min(c.items.len().saturating_sub(ROWS));
+    let mut picked = None;
+    egui::Area::new(id.with("comp")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(p.bg)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(4)
+            .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }) })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, it) in c.items.iter().map(|x| x.1).enumerate().skip(first).take(ROWS) {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
+                    if i == c.sel {
+                        ui.painter().rect_filled(r, 5.0, kit::accent_bg(p));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 5.0, p.bg3);
+                    }
+                    let fg = if i == c.sel { p.accent } else { p.fg };
+                    ui.painter().text(r.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, it.0, mono.clone(), fg);
+                    ui.painter().text(r.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, hint(it), small.clone(), p.fg3);
+                    if resp.clicked() {
+                        picked = Some(i);
+                    }
+                }
+                if c.items.len() > ROWS {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(format!("{} / {} · ↑↓ Tab", c.sel + 1, c.items.len())).size(11.0).color(p.fg3));
+                }
+            });
+    });
+    picked
 }
 
 /// kit::tb_btn (icon over label) that stays lit in the accent color while `on`.
@@ -2065,6 +2433,255 @@ fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
         }
     }
     job
+}
+
+/// A completion: the text shown and matched, what goes in ("" = the label; `${x}` marks the part
+/// selected afterwards; a `\n` goes on at the line's indentation), its group, and a hint ("" =
+/// the group's name).
+type Comp = (&'static str, &'static str, u8, &'static str);
+
+const G_KW: u8 = 0;
+const G_SHAPE: u8 = 1;
+const G_ARROW: u8 = 2;
+const G_SNIP: u8 = 3;
+const G_DIR: u8 = 4;
+const G_HEAD: u8 = 5;
+
+fn group_name(g: u8) -> &'static str {
+    match g {
+        G_KW => t("từ khoá"),
+        G_SHAPE => t("hình"),
+        G_ARROW => t("mũi tên"),
+        G_SNIP => t("đoạn mẫu"),
+        G_DIR => t("chỉ thị"),
+        _ => t("loại sơ đồ"),
+    }
+}
+
+/// The first line of a diagram, by type.
+const C_HEAD: &[Comp] = &[
+    ("flowchart LR", "", G_HEAD, ""), ("flowchart TD", "", G_HEAD, ""), ("sequenceDiagram", "", G_HEAD, ""), ("classDiagram", "", G_HEAD, ""), ("stateDiagram-v2", "", G_HEAD, ""), ("erDiagram", "", G_HEAD, ""),
+    ("gantt", "", G_HEAD, ""), ("pie", "pie title ${Title}", G_HEAD, ""), ("mindmap", "", G_HEAD, ""), ("gitGraph", "", G_HEAD, ""), ("timeline", "", G_HEAD, ""), ("journey", "", G_HEAD, ""),
+    ("quadrantChart", "", G_HEAD, ""), ("xychart-beta", "", G_HEAD, ""), ("sankey-beta", "", G_HEAD, ""), ("block-beta", "", G_HEAD, ""), ("packet-beta", "", G_HEAD, ""), ("kanban", "", G_HEAD, ""),
+    ("architecture-beta", "", G_HEAD, ""), ("radar-beta", "", G_HEAD, ""), ("treemap-beta", "", G_HEAD, ""), ("requirementDiagram", "", G_HEAD, ""), ("C4Context", "", G_HEAD, ""),
+];
+
+/// Lines any diagram may hold.
+const C_COMMON: &[Comp] = &[
+    ("%%{init}%%", "%%{init: {\"theme\": \"${default}\"}}%%", G_DIR, ""),
+    ("%% comment", "%% ${comment}", G_DIR, ""),
+    ("accTitle", "accTitle: ${Title}", G_DIR, ""),
+    ("accDescr", "accDescr: ${Description}", G_DIR, ""),
+];
+
+const C_FLOW: &[Comp] = &[
+    ("subgraph", "subgraph ${Title}\n    \nend", G_SNIP, ""), ("end", "", G_KW, ""), ("direction", "direction ${LR}", G_KW, ""),
+    ("classDef", "classDef ${name} fill:#f9f,stroke:#333", G_KW, ""), ("class", "class ${A} name", G_KW, ""), ("style", "style ${A} fill:#f9f,stroke:#333", G_KW, ""),
+    ("click", "click ${A} \"https://\"", G_KW, ""), ("linkStyle", "linkStyle ${0} stroke:#f00", G_KW, ""),
+    ("[…]", "[${Text}]", G_SHAPE, "chữ nhật"), ("(…)", "(${Text})", G_SHAPE, "bo góc"), ("([…])", "([${Text}])", G_SHAPE, "viên thuốc"), ("[[…]]", "[[${Text}]]", G_SHAPE, "thủ tục"),
+    ("[(…)]", "[(${Text})]", G_SHAPE, "cơ sở dữ liệu"), ("((…))", "((${Text}))", G_SHAPE, "tròn"), ("(((…)))", "(((${Text})))", G_SHAPE, "tròn kép"), (">…]", ">${Text}]", G_SHAPE, "cờ"),
+    ("{…}", "{${Text}}", G_SHAPE, "quyết định"), ("{{…}}", "{{${Text}}}", G_SHAPE, "lục giác"), ("[/…/]", "[/${Text}/]", G_SHAPE, "hình bình hành"), ("[/…\\]", "[/${Text}\\]", G_SHAPE, "hình thang"),
+    ("-->", "--> ", G_ARROW, "mũi tên"), ("---", "--- ", G_ARROW, "đường nối"), ("-.->", "-.-> ", G_ARROW, "nét đứt"), ("==>", "==> ", G_ARROW, "nét đậm"),
+    ("-->|…|", "-->|${text}| ", G_ARROW, "mũi tên có nhãn"), ("--o", "--o ", G_ARROW, "đầu tròn"), ("--x", "--x ", G_ARROW, "đầu chéo"), ("<-->", "<--> ", G_ARROW, "hai chiều"),
+];
+
+const C_SEQ: &[Comp] = &[
+    ("participant", "participant ${A}", G_KW, ""), ("actor", "actor ${A}", G_KW, ""), ("autonumber", "", G_KW, ""), ("activate", "activate ${A}", G_KW, ""), ("deactivate", "deactivate ${A}", G_KW, ""),
+    ("title", "title ${Title}", G_KW, ""), ("end", "", G_KW, ""),
+    ("loop", "loop ${Every minute}\n    \nend", G_SNIP, ""), ("alt", "alt ${Success}\n    \nelse Failure\n    \nend", G_SNIP, ""), ("opt", "opt ${Optional}\n    \nend", G_SNIP, ""),
+    ("par", "par ${A}\n    \nand B\n    \nend", G_SNIP, ""), ("critical", "critical ${Action}\n    \noption Failure\n    \nend", G_SNIP, ""), ("break", "break ${When}\n    \nend", G_SNIP, ""),
+    ("rect", "rect rgb(${200, 220, 255})\n    \nend", G_SNIP, ""), ("box", "box ${Group}\n    \nend", G_SNIP, ""),
+    ("Note right of", "Note right of ${A}: text", G_SNIP, ""), ("Note left of", "Note left of ${A}: text", G_SNIP, ""), ("Note over", "Note over ${A},B: text", G_SNIP, ""),
+    ("->>", "->>", G_ARROW, "gọi"), ("-->>", "-->>", G_ARROW, "trả lời"), ("->", "->", G_ARROW, "đường liền"), ("-->", "-->", G_ARROW, "nét đứt"), ("-x", "-x", G_ARROW, "đầu chéo"), ("-)", "-)", G_ARROW, "không đồng bộ"),
+];
+
+const C_CLASS: &[Comp] = &[
+    ("class", "class ${Name} {\n    +field\n}", G_SNIP, ""), ("<<interface>>", "", G_KW, ""), ("<<abstract>>", "", G_KW, ""), ("<<enumeration>>", "", G_KW, ""),
+    ("namespace", "namespace ${Name} {\n    \n}", G_SNIP, ""), ("note", "note for ${A} \"text\"", G_KW, ""), ("direction", "direction ${LR}", G_KW, ""), ("classDef", "classDef ${name} fill:#f9f", G_KW, ""),
+    ("<|--", "<|-- ", G_ARROW, "kế thừa"), ("*--", "*-- ", G_ARROW, "hợp thành"), ("o--", "o-- ", G_ARROW, "kết tập"), ("-->", "--> ", G_ARROW, "liên kết"),
+    ("..>", "..> ", G_ARROW, "phụ thuộc"), ("..|>", "..|> ", G_ARROW, "hiện thực"), ("--", "-- ", G_ARROW, "đường nối"),
+];
+
+const C_STATE: &[Comp] = &[
+    ("state", "state ${Name} {\n    [*] --> A\n}", G_SNIP, ""), ("[*]", "", G_KW, ""), ("note", "note right of ${A} : text", G_KW, ""), ("direction", "direction ${LR}", G_KW, ""),
+    ("<<fork>>", "", G_KW, ""), ("<<join>>", "", G_KW, ""), ("<<choice>>", "", G_KW, ""), ("classDef", "classDef ${name} fill:#f9f", G_KW, ""),
+    ("-->", "--> ", G_ARROW, "chuyển trạng thái"), ("--", "--", G_ARROW, "chia vùng song song"),
+];
+
+const C_ER: &[Comp] = &[
+    ("entity", "${ENTITY} {\n    int id PK\n}", G_SNIP, ""), ("PK", "", G_KW, ""), ("FK", "", G_KW, ""), ("UK", "", G_KW, ""),
+    ("||--o{", "||--o{ ", G_ARROW, "một - nhiều"), ("||--|{", "||--|{ ", G_ARROW, "một - một hoặc nhiều"), ("||--||", "||--|| ", G_ARROW, "một - một"),
+    ("}o--o{", "}o--o{ ", G_ARROW, "nhiều - nhiều"), ("|o--o|", "|o--o| ", G_ARROW, "không hoặc một"), ("}|..|{", "}|..|{ ", G_ARROW, "nét đứt"),
+];
+
+const C_GANTT: &[Comp] = &[
+    ("title", "title ${Title}", G_KW, ""), ("dateFormat", "dateFormat ${YYYY-MM-DD}", G_KW, ""), ("axisFormat", "axisFormat ${%d/%m}", G_KW, ""), ("section", "section ${Name}", G_KW, ""),
+    ("excludes", "excludes ${weekends}", G_KW, ""), ("todayMarker", "todayMarker ${off}", G_KW, ""), ("task", "${Task} :t1, 2026-01-05, 3d", G_SNIP, ""),
+    ("after", "after ${t1}", G_KW, ""), ("done", "done, ", G_KW, ""), ("active", "active, ", G_KW, ""), ("crit", "crit, ", G_KW, ""), ("milestone", "milestone, ", G_KW, ""),
+];
+
+const C_PIE: &[Comp] = &[("title", "title ${Title}", G_KW, ""), ("showData", "", G_KW, ""), ("slice", "\"${Label}\" : 10", G_SNIP, "")];
+
+const C_MIND: &[Comp] = &[
+    ("((…))", "((${Text}))", G_SHAPE, "tròn"), ("(…)", "(${Text})", G_SHAPE, "bo góc"), ("[…]", "[${Text}]", G_SHAPE, "chữ nhật"), ("{{…}}", "{{${Text}}}", G_SHAPE, "lục giác"),
+    ("))…((", "))${Text}((", G_SHAPE, "nổ (vẽ thành lục giác)"), (")…(", ")${Text}(", G_SHAPE, "mây (vẽ thành bo góc)"), ("::icon", "::icon(${fa fa-book})", G_KW, ""),
+];
+
+const C_GIT: &[Comp] = &[
+    ("commit", "", G_KW, ""), ("commit id", "commit id: \"${message}\"", G_SNIP, ""), ("commit tag", "commit tag: \"${v1.0}\"", G_SNIP, ""), ("branch", "branch ${feature}", G_KW, ""),
+    ("checkout", "checkout ${main}", G_KW, ""), ("switch", "switch ${main}", G_KW, ""), ("merge", "merge ${feature}", G_KW, ""), ("cherry-pick", "cherry-pick id: \"${id}\"", G_KW, ""),
+];
+
+const C_TIMELINE: &[Comp] = &[("title", "title ${Title}", G_KW, ""), ("section", "section ${Name}", G_KW, ""), ("event", "${2026} : Event", G_SNIP, "")];
+
+const C_JOURNEY: &[Comp] = &[("title", "title ${Title}", G_KW, ""), ("section", "section ${Name}", G_KW, ""), ("task", "${Task}: 5: Me", G_SNIP, "")];
+
+const C_QUAD: &[Comp] = &[
+    ("title", "title ${Title}", G_KW, ""), ("x-axis", "x-axis ${Low} --> High", G_KW, ""), ("y-axis", "y-axis ${Low} --> High", G_KW, ""),
+    ("quadrant-1", "quadrant-1 ${Name}", G_KW, ""), ("quadrant-2", "quadrant-2 ${Name}", G_KW, ""), ("quadrant-3", "quadrant-3 ${Name}", G_KW, ""), ("quadrant-4", "quadrant-4 ${Name}", G_KW, ""),
+    ("point", "${Point}: [0.5, 0.5]", G_SNIP, ""),
+];
+
+const C_XY: &[Comp] = &[
+    ("title", "title \"${Title}\"", G_KW, ""), ("x-axis", "x-axis [${a}, b, c]", G_KW, ""), ("y-axis", "y-axis \"${Value}\" 0 --> 100", G_KW, ""),
+    ("bar", "bar [${1}, 2, 3]", G_KW, ""), ("line", "line [${1}, 2, 3]", G_KW, ""), ("horizontal", "", G_KW, ""),
+];
+
+const C_SANKEY: &[Comp] = &[("flow", "${Source},Target,10", G_SNIP, "")];
+
+const C_BLOCK: &[Comp] = &[
+    ("columns", "columns ${3}", G_KW, ""), ("space", "", G_KW, ""), ("block", "block:${group}\n    \nend", G_SNIP, ""), ("end", "", G_KW, ""),
+    ("[\"…\"]", "[\"${Text}\"]", G_SHAPE, "chữ nhật"), ("(\"…\")", "(\"${Text}\")", G_SHAPE, "bo góc"), ("[(\"…\")]", "[(\"${Text}\")]", G_SHAPE, "cơ sở dữ liệu"),
+    ("((\"…\"))", "((\"${Text}\"))", G_SHAPE, "tròn"), ("{\"…\"}", "{\"${Text}\"}", G_SHAPE, "quyết định"), ("-->", "--> ", G_ARROW, "mũi tên"), ("---", "--- ", G_ARROW, "đường nối"),
+];
+
+const C_PACKET: &[Comp] = &[("title", "title ${Title}", G_KW, ""), ("field", "${0-15}: \"Field\"", G_SNIP, "")];
+
+const C_KANBAN: &[Comp] = &[
+    ("column", "${Column}\n  t1[Task]", G_SNIP, ""), ("task", "${t1}[Task]", G_SNIP, ""),
+    ("@{…}", "@{ ticket: ${T-1}, assigned: 'me', priority: 'High' }", G_SHAPE, "mã, người làm, ưu tiên"),
+];
+
+const C_ARCH: &[Comp] = &[
+    ("group", "group ${api}(cloud)[API]", G_KW, ""), ("service", "service ${db}(database)[Database] in api", G_KW, ""), ("junction", "junction ${j1}", G_KW, ""),
+    ("edge", "${a}:R -- L:b", G_SNIP, ""), ("cloud", "", G_KW, ""), ("database", "", G_KW, ""), ("disk", "", G_KW, ""), ("internet", "", G_KW, ""), ("server", "", G_KW, ""),
+];
+
+const C_RADAR: &[Comp] = &[
+    ("title", "title ${Title}", G_KW, ""), ("axis", "axis ${a}[\"A\"], b[\"B\"], c[\"C\"]", G_KW, ""), ("curve", "curve ${x}[\"X\"]{1, 2, 3}", G_KW, ""),
+    ("max", "max ${5}", G_KW, ""), ("min", "min ${0}", G_KW, ""), ("graticule", "graticule ${polygon}", G_KW, ""), ("ticks", "ticks ${5}", G_KW, ""), ("showLegend", "", G_KW, ""),
+];
+
+const C_TREEMAP: &[Comp] = &[("group", "\"${Group}\"\n    \"Item\": 10", G_SNIP, ""), ("item", "\"${Item}\": 10", G_SNIP, "")];
+
+const C_REQ: &[Comp] = &[
+    ("requirement", "requirement ${name} {\n    id: 1\n    text: The text\n    risk: medium\n    verifymethod: test\n}", G_SNIP, ""), ("element", "element ${name} {\n    type: system\n}", G_SNIP, ""),
+    ("satisfies", "- satisfies -> ", G_ARROW, ""), ("traces", "- traces -> ", G_ARROW, ""), ("contains", "- contains -> ", G_ARROW, ""), ("derives", "- derives -> ", G_ARROW, ""),
+    ("refines", "- refines -> ", G_ARROW, ""), ("verifies", "- verifies -> ", G_ARROW, ""), ("copies", "- copies -> ", G_ARROW, ""),
+    ("risk", "risk: ${high}", G_KW, ""), ("verifymethod", "verifymethod: ${test}", G_KW, ""),
+];
+
+const C_C4: &[Comp] = &[
+    ("title", "title ${Title}", G_KW, ""), ("Person", "Person(${id}, \"Name\", \"Description\")", G_SNIP, ""), ("System", "System(${id}, \"Name\", \"Description\")", G_SNIP, ""),
+    ("System_Ext", "System_Ext(${id}, \"Name\")", G_SNIP, ""), ("Container", "Container(${id}, \"Name\", \"Tech\", \"Description\")", G_SNIP, ""), ("ContainerDb", "ContainerDb(${id}, \"Name\", \"Tech\")", G_SNIP, ""),
+    ("Component", "Component(${id}, \"Name\", \"Tech\")", G_SNIP, ""), ("Rel", "Rel(${a}, b, \"Uses\")", G_SNIP, ""), ("BiRel", "BiRel(${a}, b, \"Uses\")", G_SNIP, ""),
+    ("System_Boundary", "System_Boundary(${id}, \"Name\") {\n    \n}", G_SNIP, ""),
+];
+
+/// The completions for a diagram type (by `kind_of` name), the common directives last.
+fn comp_table(kind: Option<&str>) -> Vec<&'static Comp> {
+    let own: &[Comp] = match kind {
+        Some("Flowchart") => C_FLOW,
+        Some("Sequence") => C_SEQ,
+        Some("Class") => C_CLASS,
+        Some("State") => C_STATE,
+        Some("ER") => C_ER,
+        Some("Gantt") => C_GANTT,
+        Some("Pie") => C_PIE,
+        Some("Mindmap") => C_MIND,
+        Some("Git graph") => C_GIT,
+        Some("Timeline") => C_TIMELINE,
+        Some("User journey") => C_JOURNEY,
+        Some("Quadrant") => C_QUAD,
+        Some("XY chart") => C_XY,
+        Some("Sankey") => C_SANKEY,
+        Some("Block") => C_BLOCK,
+        Some("Packet") => C_PACKET,
+        Some("Kanban") => C_KANBAN,
+        Some("Architecture") => C_ARCH,
+        Some("Radar") => C_RADAR,
+        Some("Treemap") => C_TREEMAP,
+        Some("Requirement") => C_REQ,
+        Some("C4") => C_C4,
+        _ => &[],
+    };
+    own.iter().chain(C_COMMON).collect()
+}
+
+/// What to offer at char `cursor`: each item with the char where the text it replaces starts (the
+/// cursor itself for an insert). `explicit` is Ctrl+Space: any suffix of the text before the
+/// cursor may match (an arrow typed after an id), after an id the shapes are offered too, and with
+/// no match every item of the type is offered as an insert. Typing only opens the list for a word
+/// of two or more letters that starts a keyword, snippet or directive.
+fn completions(code: &str, cursor: usize, explicit: bool) -> Option<Vec<(usize, &'static Comp)>> {
+    let chars: Vec<char> = code.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let line_start = chars[..cursor].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let word_start = chars[line_start..cursor].iter().rposition(|c| c.is_whitespace()).map_or(line_start, |i| line_start + i + 1);
+    // On the type line (or with no type yet) the choices are the types.
+    let lines = diagram_lines(code);
+    let line_no = chars[..line_start].iter().filter(|&&c| c == '\n').count();
+    let head = header_index(&lines);
+    let kind = kind_of(code).map(|k| k.0);
+    let table: Vec<&'static Comp> = if kind.is_none() || head.is_none_or(|h| line_no <= h) { C_HEAD.iter().chain(C_COMMON).collect() } else { comp_table(kind) };
+    let starts = |c: &Comp, w: &str| c.0.len() > w.len() && c.0.to_lowercase().starts_with(&w.to_lowercase()) || (explicit && c.0.eq_ignore_ascii_case(w) && !c.1.is_empty());
+    if !explicit {
+        let w: String = chars[word_start..cursor].iter().collect();
+        let wordy = w.chars().count() >= 2 && w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '%') && w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '%');
+        if !wordy {
+            return None;
+        }
+        let items: Vec<_> = table.into_iter().filter(|c| matches!(c.2, G_KW | G_SNIP | G_DIR | G_HEAD) && starts(c, &w)).map(|c| (word_start, c)).collect();
+        return (!items.is_empty()).then_some(items);
+    }
+    let mut items: Vec<(usize, &'static Comp)> = vec![];
+    for s in word_start..cursor {
+        let w: String = chars[s..cursor].iter().collect();
+        items.extend(table.iter().copied().filter(|c| starts(c, &w)).map(|c| (s, c)));
+        if !items.is_empty() {
+            break;
+        }
+    }
+    let id = cursor > word_start && chars[word_start..cursor].iter().all(|c| c.is_alphanumeric() || *c == '_');
+    if id {
+        items.extend(table.iter().copied().filter(|c| c.2 == G_SHAPE).map(|c| (cursor, c)));
+    }
+    if items.is_empty() {
+        items = table.into_iter().map(|c| (cursor, c)).collect();
+    }
+    Some(items)
+}
+
+/// The text with `insert` (a completion's) put over chars `start..end`, and the char range to
+/// select after: the `${…}` placeholder, or an empty range after the insert.
+fn expand(code: &str, start: usize, end: usize, insert: &str) -> (String, usize, usize) {
+    let chars: Vec<char> = code.chars().collect();
+    let (start, end) = (start.min(chars.len()), end.min(chars.len()).max(start.min(chars.len())));
+    let line_start = chars[..start].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let indent: String = chars[line_start..].iter().take_while(|c| **c == ' ' || **c == '\t').collect();
+    let text = insert.replace('\n', &format!("\n{indent}"));
+    let (text, sel) = match (text.find("${"), text.find("${").and_then(|i| text[i..].find('}').map(|j| i + j))) {
+        (Some(a), Some(b)) => {
+            let ph = &text[a + 2..b];
+            let pre = text[..a].chars().count();
+            (format!("{}{ph}{}", &text[..a], &text[b + 1..]), Some((pre, pre + ph.chars().count())))
+        }
+        _ => (text, None),
+    };
+    let n = text.chars().count();
+    let out: String = chars[..start].iter().copied().chain(text.chars()).chain(chars[end..].iter().copied()).collect();
+    let (a, b) = sel.unwrap_or((n, n));
+    (out, start + a, start + b)
 }
 
 #[cfg(test)]
@@ -2320,5 +2937,143 @@ mod tests {
         assert_eq!(error_line("unexpected token '-->' at 3:5; expected node"), Some(3));
         assert_eq!(error_line("unclosed subgraph opened at line 7"), Some(7));
         assert_eq!(error_line("no line here"), None);
+    }
+
+    #[test]
+    fn kanban_metadata_is_a_clean_line() {
+        assert_eq!(kanban_line("t1[Thiết kế]@{ ticket: MC-2037, assigned: 'knsv', priority: 'Very High' }"), "t1[Thiết kế]@{ MC-2037 · knsv · Very High }");
+        assert_eq!(kanban_line("t2@{ label: \"Viết, API\" }"), "t2[Viết, API]");
+        assert_eq!(kanban_line("t3[Xong]@{ }"), "t3[Xong]");
+        assert_eq!(kanban_line("t4[Không có]"), "t4[Không có]");
+        assert_eq!(meta_pairs("a: 'x, y', B: \"z\", bad"), vec![("a".to_string(), "x, y".to_string()), ("b".to_string(), "z".to_string())]);
+        let code = "kanban\n  Cần làm\n    t1[Thiết kế]@{ ticket: MC-2037, assigned: 'knsv', priority: 'High' }\n    t2@{ label: \"Viết API\" }\n";
+        let s = texts(&to_svg(code, &look("auto", "")).unwrap().0);
+        assert!(s.contains("MC-2037 · knsv · High") && s.contains("Viết API") && !s.contains("ticket") && !s.contains("label"), "{s}");
+    }
+
+    #[test]
+    fn mindmap_bang_and_cloud_are_shapes() {
+        assert_eq!(mindmap_node("id))Nổ to(("), "id{{Nổ to}}");
+        assert_eq!(mindmap_node("))Nổ(("), "{{Nổ}}");
+        assert_eq!(mindmap_node("c)Mây trắng("), "c(Mây trắng)");
+        assert_eq!(mindmap_node("c))Gấp((:::urgent"), "c{{Gấp}}:::urgent");
+        for keep in ["root((Tròn))", "(Bo góc)", "[Vuông]", "Chữ thường", "a(b)"] {
+            assert_eq!(mindmap_node(keep), keep);
+        }
+        let s = texts(&to_svg("mindmap\n  root))Bùm((\n    a)Mây(\n    b((Tròn))\n", &look("auto", "")).unwrap().0);
+        assert!(s.contains("Bùm") && s.contains("Mây") && !s.contains("))") && !s.contains(")Mây("), "{s}");
+    }
+
+    #[test]
+    fn block_labels_keep_their_spaces() {
+        assert_eq!(block_line("a[\"Web app\"] b c[x y]:2"), "a[\"Web\u{E000}app\"] b c[x\u{E000}y]:2");
+        assert_eq!(block_line("a --> b"), "a --> b");
+        let (svg, _) = to_svg("block-beta\n    columns 3\n    a[\"Ứng dụng web\"] b[\"API server\"] c[Worker pool]\n    d[\"Bộ đệm Redis\"]:2 e[(\"Cơ sở dữ liệu\")]\n    a --> b\n", &look("auto", "")).unwrap();
+        let s = texts(&svg);
+        assert!(!svg.contains(BLOCK_SPACE), "placeholder left");
+        for label in ["Ứng dụng web", "API server", "Worker pool", "Bộ đệm Redis", "Cơ sở dữ liệu"] {
+            assert!(s.contains(label), "{label} not in {s}");
+        }
+        assert!(!s.contains("[&quot;") && !s.contains("&quot;]"), "{s}");
+    }
+
+    #[test]
+    fn transparent_export_drops_the_page() {
+        let code = "---\ntitle: Tiêu đề\n---\nflowchart LR\n    A[Một] --> B[Hai]\n";
+        let (svg, bg) = to_svg(code, &look("auto", "")).unwrap();
+        assert!(svg.matches("class=\"mm-bg\"").count() >= 2, "page and title band are tagged");
+        let clear = transparent_svg(&svg);
+        assert!(!clear.contains("mm-bg") && texts(&clear).contains("Tiêu đề"));
+        let (img, _) = raster(&clear, 1.0, None).unwrap();
+        assert_eq!(img.pixels[0].a(), 0, "corner is see-through");
+        let (img, _) = raster(&svg, 1.0, Some(bg)).unwrap();
+        assert_eq!(img.pixels[0].a(), 255);
+        let mut l = look("auto", "");
+        l.transparent = true;
+        assert!(!to_svg(code, &l).unwrap().0.contains("mm-bg"));
+        // Every sample keeps its text when made transparent.
+        for tpl in TEMPLATES {
+            let (svg, _) = to_svg(tpl.2, &look("auto", "")).unwrap();
+            assert_eq!(texts(&transparent_svg(&svg)), texts(&svg), "{}", tpl.0);
+        }
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_cursor() {
+        let (base, pan) = (egui::pos2(400.0, 300.0), egui::vec2(30.0, -20.0));
+        let at = egui::pos2(520.0, 260.0);
+        let (z0, z1) = (0.8, 2.0);
+        // The diagram point under `at` before and after.
+        let d0 = (at - (base + pan)) / z0;
+        let pan1 = zoom_pan(pan, base, z0, z1, at);
+        let d1 = (at - (base + pan1)) / z1;
+        assert!((d0 - d1).length() < 1e-3, "{d0:?} {d1:?}");
+        // Zooming at the center scales the pan.
+        assert!((zoom_pan(pan, base, 1.0, 2.0, base) - pan * 2.0).length() < 1e-4);
+        assert_eq!(zoom_pan(pan, base, 0.0, 2.0, at), pan);
+    }
+
+    #[test]
+    fn completion_offers_by_type() {
+        let labels = |r: Option<Vec<(usize, &'static Comp)>>| r.unwrap_or_default().iter().map(|x| x.1 .0).collect::<Vec<_>>();
+        // The type line offers the types.
+        assert!(labels(completions("fl", 2, false)).contains(&"flowchart LR"));
+        assert!(labels(completions("", 0, true)).contains(&"sequenceDiagram"));
+        // Keywords of the type; one letter or a full keyword alone does not open the list.
+        let code = "flowchart LR\n    sub";
+        let r = completions(code, code.chars().count(), false).unwrap();
+        assert_eq!(r[0].1 .0, "subgraph");
+        assert_eq!(r[0].0, code.chars().count() - 3);
+        assert!(completions("flowchart LR\n    s", 18, false).is_none());
+        assert!(completions("flowchart LR\n    end", 20, false).is_none());
+        assert!(completions("flowchart LR\n    A --> B", 24, false).is_none());
+        // Ctrl+Space after an id: the shapes, put after it; after "A --" the arrows that go on.
+        let code = "flowchart LR\n    A";
+        let n = code.chars().count();
+        let r = completions(code, n, true).unwrap();
+        assert!(r.iter().any(|x| x.1 .0 == "[(…)]" && x.0 == n));
+        let code = "flowchart LR\n    A --";
+        let n = code.chars().count();
+        let r = completions(code, n, true).unwrap();
+        assert!(r.iter().all(|x| x.1 .2 == G_ARROW && x.0 == n - 2), "{:?}", r.iter().map(|x| x.1 .0).collect::<Vec<_>>());
+        // Each type has its own words.
+        assert!(labels(completions("sequenceDiagram\n    par", 23, true)).contains(&"participant"));
+        assert!(labels(completions("gantt\n    date", 14, false)).contains(&"dateFormat"));
+        assert!(!labels(completions("gantt\n    sub", 13, true)).contains(&"subgraph"));
+        // Directives everywhere.
+        assert!(labels(completions("pie\n    acc", 11, false)).contains(&"accTitle"));
+        // Every type has a table, and every insert has at most one well-formed placeholder.
+        for (k, _, _) in KINDS {
+            let kind = kind_of(k).map(|x| x.0);
+            if kind != Some("ZenUML") {
+                assert!(comp_table(kind).len() > C_COMMON.len(), "{k}");
+            }
+        }
+        for c in C_HEAD.iter().chain(C_COMMON).chain(C_FLOW).chain(C_SEQ).chain(C_CLASS).chain(C_STATE).chain(C_ER).chain(C_GANTT).chain(C_PIE).chain(C_MIND).chain(C_GIT).chain(C_TIMELINE).chain(C_JOURNEY).chain(C_QUAD).chain(C_XY).chain(C_SANKEY).chain(C_BLOCK).chain(C_PACKET).chain(C_KANBAN).chain(C_ARCH).chain(C_RADAR).chain(C_TREEMAP).chain(C_REQ).chain(C_C4) {
+            let ins = if c.1.is_empty() { c.0 } else { c.1 };
+            assert!(ins.matches("${").count() <= 1, "{ins}");
+            let (out, a, b) = expand("", 0, 0, ins);
+            assert!(!out.contains("${") && a <= b && b <= out.chars().count(), "{ins}");
+        }
+    }
+
+    #[test]
+    fn completion_inserts_with_indent_and_placeholder() {
+        let code = "flowchart LR\n    sub";
+        let n = code.chars().count();
+        let (out, a, b) = expand(code, n - 3, n, "subgraph ${Title}\n    \nend");
+        assert_eq!(out, "flowchart LR\n    subgraph Title\n        \n    end");
+        let chars: Vec<char> = out.chars().collect();
+        assert_eq!(chars[a..b].iter().collect::<String>(), "Title");
+        // An insert at the cursor keeps the text after it; no placeholder puts the cursor after.
+        let (out, a, b) = expand("A B", 1, 1, "[${Text}]");
+        assert_eq!(out, "A[Text] B");
+        assert_eq!((a, b), (2, 6));
+        let (out, a, b) = expand("A ", 2, 2, "--> ");
+        assert_eq!((out.as_str(), a, b), ("A --> ", 6, 6));
+        // Accepted snippets render.
+        let (out, ..) = expand("flowchart LR\n    sub", 17, 20, C_FLOW[0].1);
+        let out = out.replace("\n        \n", "\n        X --> Y\n");
+        to_svg(&out, &look("auto", "")).unwrap_or_else(|e| panic!("{out}: {e}"));
     }
 }
