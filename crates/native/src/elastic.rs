@@ -162,7 +162,8 @@ pub struct EsView {
     r_runs: Vec<ConsoleRun>,
     r_show: usize,
     r_line: LineComplete,
-    r_hist: Vec<(String, String, String)>,
+    r_hist: Vec<HistItem>,
+    r_hist_filter: String,
     s_pending_demo: bool,
     r_complete: crate::dbx::Complete,
     /// Completion words, and the index they were loaded for.
@@ -179,6 +180,12 @@ pub struct EsView {
     snap_repo: String,
     snaps: Option<Result<Value, String>>,
     snaps_req: Option<Pending>,
+    /// Shards that are not started (loaded when the health shows some), and the shard whose
+    /// allocation is being explained with its answer (asked for on a click).
+    shards: Option<Result<Vec<ShardRow>, String>>,
+    shards_req: Option<Pending>,
+    explain: Option<(ShardRow, Option<Result<Value, String>>)>,
+    explain_req: Option<Pending>,
 }
 
 /// Sends one console request (`METHOD /path` and an optional JSON body).
@@ -234,7 +241,7 @@ fn health_color(p: &Palette, h: &str) -> Color32 {
 
 /// A one-line text field 30 px high, like the kit buttons beside it.
 fn field(te: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    te.margin(egui::Margin::symmetric(8, 6)).vertical_align(egui::Align::Center)
+    te.margin(egui::Margin::symmetric(8, 6)).align(egui::Align2::LEFT_CENTER)
 }
 
 fn size(n: u64) -> String {
@@ -276,6 +283,195 @@ fn card(ui: &mut egui::Ui, p: &Palette, title: &str, value: &str, sub: &str, acc
     });
 }
 
+// ---------- cluster overview ----------
+
+/// What a cluster health status means, in one line.
+fn health_text(status: &str) -> &'static str {
+    match status {
+        "green" => crate::i18n::t("Mọi shard chính và replica đều đã được gán."),
+        "yellow" => crate::i18n::t("Mọi shard chính đã được gán, còn replica chưa gán: dữ liệu đủ nhưng chưa có bản dự phòng."),
+        "red" => crate::i18n::t("Có shard chính chưa gán: một phần dữ liệu không đọc / ghi được."),
+        _ => crate::i18n::t("Đang tải trạng thái cluster…"),
+    }
+}
+
+/// The roles of a `_cat/nodes` `node.role` string (`dimr`, `-` for coordinating only).
+fn role_names(s: &str) -> Vec<&'static str> {
+    if s.trim() == "-" {
+        return vec!["coordinating"];
+    }
+    s.chars()
+        .filter_map(|c| match c {
+            'm' => Some("master"),
+            'd' => Some("data"),
+            'h' => Some("data_hot"),
+            'w' => Some("data_warm"),
+            'c' => Some("data_cold"),
+            'f' => Some("data_frozen"),
+            's' => Some("data_content"),
+            'i' => Some("ingest"),
+            'l' => Some("ml"),
+            'r' => Some("remote_cluster_client"),
+            't' => Some("transform"),
+            'v' => Some("voting_only"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A shard that is not started (unassigned, initializing, relocating), from `_cat/shards`.
+#[derive(Debug, Clone, PartialEq)]
+struct ShardRow {
+    index: String,
+    shard: u64,
+    primary: bool,
+    state: String,
+    /// `unassigned.reason` (INDEX_CREATED, NODE_LEFT…).
+    reason: String,
+    node: String,
+}
+
+/// The shards of a `_cat/shards` answer that are not STARTED: unassigned first, primaries first.
+fn problem_shards(rows: &Value) -> Vec<ShardRow> {
+    let s = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+    let mut out: Vec<ShardRow> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["state"].as_str().is_some_and(|st| st != "STARTED"))
+        .map(|r| ShardRow { index: s(r, "index"), shard: num(&r["shard"]), primary: r["prirep"].as_str() == Some("p"), state: s(r, "state"), reason: s(r, "unassigned.reason"), node: s(r, "node") })
+        .collect();
+    out.sort_by(|a, b| (a.state != "UNASSIGNED", !a.primary, &a.index, a.shard).cmp(&(b.state != "UNASSIGNED", !b.primary, &b.index, b.shard)));
+    out
+}
+
+/// A readable form of an `unassigned.reason` code.
+fn unassigned_reason(code: &str) -> &'static str {
+    match code {
+        "INDEX_CREATED" => crate::i18n::t("Index vừa được tạo"),
+        "CLUSTER_RECOVERED" => crate::i18n::t("Cluster vừa khôi phục"),
+        "INDEX_REOPENED" => crate::i18n::t("Index vừa mở lại"),
+        "DANGLING_INDEX_IMPORTED" => crate::i18n::t("Nhập index mồ côi"),
+        "NEW_INDEX_RESTORED" => crate::i18n::t("Khôi phục index mới từ snapshot"),
+        "EXISTING_INDEX_RESTORED" => crate::i18n::t("Khôi phục index đã có từ snapshot"),
+        "REPLICA_ADDED" => crate::i18n::t("Vừa thêm replica"),
+        "ALLOCATION_FAILED" => crate::i18n::t("Gán shard thất bại"),
+        "NODE_LEFT" => crate::i18n::t("Node chứa shard đã rời cluster"),
+        "NODE_RESTARTING" => crate::i18n::t("Node đang khởi động lại"),
+        "REROUTE_CANCELLED" => crate::i18n::t("Lệnh reroute bị huỷ"),
+        "REINITIALIZED" => crate::i18n::t("Shard được khởi tạo lại"),
+        "REALLOCATED_REPLICA" => crate::i18n::t("Replica được gán lại chỗ tốt hơn"),
+        "PRIMARY_FAILED" => crate::i18n::t("Shard chính hỏng"),
+        "FORCED_EMPTY_PRIMARY" => crate::i18n::t("Shard chính bị ép thành rỗng"),
+        "MANUAL_ALLOCATION" => crate::i18n::t("Gán thủ công"),
+        _ => "",
+    }
+}
+
+/// The body of `_cluster/allocation/explain` for one shard.
+fn explain_body(s: &ShardRow) -> Value {
+    json!({ "index": s.index, "shard": s.shard, "primary": s.primary })
+}
+
+/// The gist of an allocation explanation: the decision, its explanation, the unassigned info
+/// and the deciders that said NO, grouped by explanation with the nodes they apply to.
+#[derive(Debug, Default, PartialEq)]
+struct ExplainSum {
+    decision: String,
+    explanation: String,
+    unassigned: String,
+    /// (decider: explanation, nodes)
+    deciders: Vec<(String, Vec<String>)>,
+}
+
+fn explain_summary(v: &Value) -> ExplainSum {
+    let mut out = ExplainSum {
+        decision: v["can_allocate"].as_str().or_else(|| v["can_remain_on_current_node"].as_str()).unwrap_or("").to_string(),
+        explanation: v["allocate_explanation"].as_str().or_else(|| v["explanation"].as_str()).unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    let ui = &v["unassigned_info"];
+    if let Some(r) = ui["reason"].as_str() {
+        let mut parts = vec![r.to_string()];
+        if let Some(at) = ui["at"].as_str() {
+            parts.push(at.replacen('T', " ", 1).chars().take(19).collect());
+        }
+        if let Some(d) = ui["details"].as_str() {
+            parts.push(d.to_string());
+        }
+        if let Some(st) = ui["last_allocation_status"].as_str() {
+            parts.push(format!("last_allocation_status: {st}"));
+        }
+        out.unassigned = parts.join(" · ");
+    }
+    for n in v["node_allocation_decisions"].as_array().into_iter().flatten() {
+        let node = n["node_name"].as_str().or_else(|| n["node_id"].as_str()).unwrap_or("?").to_string();
+        for d in n["deciders"].as_array().into_iter().flatten().filter(|d| d["decision"].as_str() == Some("NO")) {
+            let text = format!("{}: {}", d["decider"].as_str().unwrap_or(""), d["explanation"].as_str().unwrap_or(""));
+            match out.deciders.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, nodes)) => nodes.push(node.clone()),
+                None => out.deciders.push((text, vec![node.clone()])),
+            }
+        }
+    }
+    out
+}
+
+/// A node's name, with a star on the elected master.
+fn node_name(ui: &mut egui::Ui, p: &Palette, n: &Value) {
+    if n["master"].as_str() == Some("*") {
+        ui.label(RichText::new("★").color(health_color(p, "yellow"))).on_hover_text(crate::i18n::t("Master đang được bầu"));
+    }
+    ui.label(RichText::new(n["name"].as_str().unwrap_or("")).family(crate::theme::semibold()));
+}
+
+/// A node's roles as small badges (the letters of `node.role` spelled out on hover).
+fn node_roles(ui: &mut egui::Ui, p: &Palette, letters: &str) {
+    let names = role_names(letters);
+    let shown: Vec<&str> = names.iter().copied().filter(|r| matches!(*r, "master" | "data" | "ingest" | "ml" | "coordinating" | "data_hot" | "data_warm" | "data_cold" | "data_frozen")).collect();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for r in shown.iter().take(4) {
+            kit::badge(ui, p, r);
+        }
+        if shown.len() > 4 {
+            kit::badge(ui, p, &format!("+{}", shown.len() - 4));
+        }
+        if shown.is_empty() && !letters.is_empty() {
+            kit::badge(ui, p, letters);
+        }
+    })
+    .response
+    .on_hover_text(format!("{letters}: {}", names.join(", ")));
+}
+
+/// One node of the overview's node grid: name, roles, heap, CPU and disk.
+fn node_cells(ui: &mut egui::Ui, p: &Palette, n: &Value) {
+    let f = |k: &str| n[k].as_str().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
+    ui.horizontal(|ui| node_name(ui, p, n));
+    node_roles(ui, p, n["node.role"].as_str().unwrap_or(""));
+    meter(ui, p, f("heap.percent"), 150.0);
+    meter(ui, p, f("cpu"), 150.0);
+    meter(ui, p, f("disk.used_percent"), 150.0);
+}
+
+/// A horizontal bar split in coloured parts (value, colour), drawn `w` wide.
+fn stacked_bar(ui: &mut egui::Ui, p: &Palette, parts: &[(u64, Color32)], w: f32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 10.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 5.0, p.bg3);
+    let total: u64 = parts.iter().map(|x| x.0).sum();
+    if total == 0 {
+        return;
+    }
+    let mut x = r.left();
+    for (n, c) in parts.iter().filter(|x| x.0 > 0) {
+        let pw = (r.width() * *n as f32 / total as f32).max(3.0);
+        let seg = egui::Rect::from_min_max(egui::pos2(x, r.top()), egui::pos2((x + pw).min(r.right()), r.bottom()));
+        ui.painter().rect_filled(seg, 5.0, *c);
+        x += pw;
+    }
+}
+
 const EXAMPLES: &[(&str, &str, &str)] = &[
     ("GET", "/_cluster/health", ""),
     ("GET", "/_cat/indices?v&s=index", ""),
@@ -286,7 +482,12 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
     ("GET", "/_snapshot", ""),
     ("GET", "/my-index/_mapping", ""),
     ("GET", "/my-index/_search", "{\n  \"query\": { \"match_all\": {} },\n  \"size\": 20\n}"),
+    ("GET", "/my-index/_search", "{\n  \"query\": {\n    \"bool\": {\n      \"must\": [ { \"match\": { \"message\": \"error\" } } ],\n      \"filter\": [ { \"range\": { \"@timestamp\": { \"gte\": \"now-1d\" } } } ]\n    }\n  },\n  \"sort\": [ { \"@timestamp\": \"desc\" } ],\n  \"_source\": [\"@timestamp\", \"message\"],\n  \"size\": 20\n}"),
+    ("GET", "/my-index/_search", "{\n  \"size\": 0,\n  \"aggs\": {\n    \"by_status\": { \"terms\": { \"field\": \"status\", \"size\": 10 } }\n  }\n}"),
+    ("GET", "/my-index/_count", "{\n  \"query\": { \"term\": { \"status\": \"active\" } }\n}"),
+    ("GET", "/_cluster/allocation/explain", ""),
     ("POST", "/my-index/_doc", "{\n  \"field\": \"value\"\n}"),
+    ("POST", "/_bulk", "{ \"index\": { \"_index\": \"my-index\", \"_id\": \"1\" } }\n{ \"field\": \"value\" }\n{ \"delete\": { \"_index\": \"my-index\", \"_id\": \"2\" } }"),
     ("POST", "/my-index/_update_by_query", "{\n  \"query\": { \"term\": { \"status\": \"old\" } },\n  \"script\": { \"source\": \"ctx._source.status = 'new'\" }\n}"),
     ("POST", "/_aliases", "{\n  \"actions\": [ { \"add\": { \"index\": \"my-index\", \"alias\": \"my-alias\" } } ]\n}"),
 ];
@@ -384,36 +585,98 @@ fn console_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-es-console.json")
 }
 
-/// The saved console of a connection: its text and its request history.
-fn console_load(conn: &str) -> (Option<String>, Vec<(String, String, String)>) {
-    let v: Value = std::fs::read_to_string(console_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-    let c = &v[conn];
-    let s = |h: &Value, k: &str| h[k].as_str().unwrap_or("").to_string();
-    let hist = c["history"].as_array().map(|a| a.iter().map(|h| (s(h, "method"), s(h, "path"), s(h, "body"))).filter(|h| !h.0.is_empty()).collect()).unwrap_or_default();
-    (c["text"].as_str().map(str::to_string), hist)
+fn history_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-elastic-history.json")
 }
 
-/// The console file with one connection's entry replaced. `existing` is the file's text (None:
-/// no file); the bool is false when that text did not parse as an object, so the caller keeps
-/// a copy of it before writing (the other connections' consoles are in there).
-fn console_merge(existing: Option<&str>, conn: &str, text: &str, hist: &[(String, String, String)]) -> (String, bool) {
+/// One request sent from the console: kept per connection, newest last.
+#[derive(Debug, Clone, PartialEq)]
+struct HistItem {
+    method: String,
+    path: String,
+    body: String,
+    /// When it was sent (Unix seconds; 0 for entries from before the time was kept).
+    at: i64,
+}
+
+/// The history list of one connection's JSON entry (an array of `{method, path, body, at}`).
+fn hist_parse(v: &Value) -> Vec<HistItem> {
+    let s = |h: &Value, k: &str| h[k].as_str().unwrap_or("").to_string();
+    v.as_array()
+        .map(|a| a.iter().map(|h| HistItem { method: s(h, "method"), path: s(h, "path"), body: s(h, "body"), at: h["at"].as_i64().unwrap_or(0) }).filter(|h| !h.method.is_empty() && !h.path.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn hist_json(hist: &[HistItem]) -> Value {
+    Value::Array(hist.iter().map(|h| json!({ "method": h.method, "path": h.path, "body": h.body, "at": h.at })).collect())
+}
+
+/// Most requests kept per connection.
+const HIST_MAX: usize = 100;
+
+/// Adds a sent request to the history: the same request moves to the end, the oldest go past `HIST_MAX`.
+fn hist_push(hist: &mut Vec<HistItem>, method: &str, path: &str, body: &str, at: i64) {
+    hist.retain(|h| !(h.method == method && h.path == path && h.body == body));
+    hist.push(HistItem { method: method.into(), path: path.into(), body: body.into(), at });
+    let over = hist.len().saturating_sub(HIST_MAX);
+    hist.drain(..over);
+}
+
+/// "5 phút trước"-style age of a history entry.
+fn hist_age(at: i64, now: i64) -> String {
+    if at <= 0 {
+        return String::new();
+    }
+    let d = (now - at).max(0);
+    if d < 60 {
+        crate::i18n::t("vừa xong").to_string()
+    } else if d < 3600 {
+        crate::i18n::tf(format!("{} phút trước", d / 60))
+    } else if d < 86_400 {
+        crate::i18n::tf(format!("{} giờ trước", d / 3600))
+    } else {
+        crate::i18n::tf(format!("{} ngày trước", d / 86_400))
+    }
+}
+
+/// The saved console text of a connection, and its history: from the history file, else (older
+/// versions kept it there) from the console file.
+fn console_load(conn: &str) -> (Option<String>, Vec<HistItem>, bool) {
+    let read = |p: std::path::PathBuf| -> Value { std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) };
+    let c = read(console_path());
+    let h = read(history_path());
+    let text = c[conn]["text"].as_str().map(str::to_string);
+    match h.get(conn) {
+        Some(list) => (text, hist_parse(list), false),
+        None => {
+            let old = hist_parse(&c[conn]["history"]);
+            let migrated = !old.is_empty();
+            (text, old, migrated)
+        }
+    }
+}
+
+/// A per-connection JSON file with one connection's entry replaced. `existing` is the file's
+/// text (None: no file); the bool is false when that text did not parse as an object, so the
+/// caller keeps a copy of it before writing (the other connections' entries are in there).
+fn conn_merge(existing: Option<&str>, conn: &str, entry: Value) -> (String, bool) {
     let parsed: Option<Value> = existing.filter(|s| !s.trim().is_empty()).map(|s| serde_json::from_str::<Value>(s).ok().filter(Value::is_object).unwrap_or(Value::Null));
     let ok = !matches!(parsed, Some(Value::Null));
     let mut v = parsed.filter(Value::is_object).unwrap_or_else(|| json!({}));
-    v[conn] = json!({ "text": text, "history": hist.iter().map(|(m, p, b)| json!({ "method": m, "path": p, "body": b })).collect::<Vec<_>>() });
+    v[conn] = entry;
     (serde_json::to_string(&v).unwrap_or_default(), ok)
 }
 
-fn console_save(conn: &str, text: &str, hist: &[(String, String, String)]) {
+/// Writes one connection's entry of a per-connection file (never in screenshot runs).
+fn conn_save(path: std::path::PathBuf, conn: &str, entry: Value) {
     // Screenshot runs never write settings.
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return;
     }
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let path = console_path();
     let existing = std::fs::read_to_string(&path).ok();
-    let (out, ok) = console_merge(existing.as_deref(), conn, text, hist);
+    let (out, ok) = conn_merge(existing.as_deref(), conn, entry);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -429,10 +692,69 @@ fn console_save(conn: &str, text: &str, hist: &[(String, String, String)]) {
     }
 }
 
+fn console_save(conn: &str, text: &str) {
+    conn_save(console_path(), conn, json!({ "text": text }));
+}
+
+fn history_save(conn: &str, hist: &[HistItem]) {
+    conn_save(history_path(), conn, hist_json(hist));
+}
+
+// ---------- console snippets ----------
+
+/// Body pieces the console inserts at the cursor (`FIELD` / `VALUE` are selected to be typed over).
+const SNIPPETS: &[(&str, &str)] = &[
+    ("query: match_all", "\"query\": { \"match_all\": {} }"),
+    ("query: bool", "\"query\": {\n  \"bool\": {\n    \"must\": [],\n    \"filter\": [],\n    \"should\": [],\n    \"must_not\": []\n  }\n}"),
+    ("match", "{ \"match\": { \"FIELD\": \"VALUE\" } }"),
+    ("match_phrase", "{ \"match_phrase\": { \"FIELD\": \"VALUE\" } }"),
+    ("multi_match", "{ \"multi_match\": { \"query\": \"VALUE\", \"fields\": [\"FIELD\"] } }"),
+    ("term", "{ \"term\": { \"FIELD\": \"VALUE\" } }"),
+    ("terms", "{ \"terms\": { \"FIELD\": [\"VALUE\"] } }"),
+    ("range", "{ \"range\": { \"FIELD\": { \"gte\": \"now-1d\", \"lte\": \"now\" } } }"),
+    ("exists", "{ \"exists\": { \"field\": \"FIELD\" } }"),
+    ("aggs: terms", "\"aggs\": {\n  \"by_FIELD\": {\n    \"terms\": { \"field\": \"FIELD\", \"size\": 10 }\n  }\n}"),
+    ("aggs: date_histogram", "\"aggs\": {\n  \"over_time\": {\n    \"date_histogram\": { \"field\": \"FIELD\", \"calendar_interval\": \"1d\" }\n  }\n}"),
+    ("aggs: stats", "\"aggs\": {\n  \"FIELD_stats\": { \"stats\": { \"field\": \"FIELD\" } }\n}"),
+    ("sort", "\"sort\": [\n  { \"FIELD\": { \"order\": \"desc\" } }\n]"),
+    ("_source", "\"_source\": [\"FIELD\"]"),
+    ("size / from", "\"size\": 20,\n\"from\": 0"),
+    ("highlight", "\"highlight\": {\n  \"fields\": { \"FIELD\": {} }\n}"),
+];
+
+/// Inserts a snippet at the cursor (char index `at`), its lines indented like the cursor's
+/// line. Gives the new text and the selection: the first `FIELD` / `VALUE`, else the end.
+fn insert_snippet(text: &str, at: usize, snip: &str) -> (String, (usize, usize)) {
+    let chars: Vec<char> = text.chars().collect();
+    let at = at.min(chars.len());
+    let ls = chars[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+    let indent: String = chars[ls..at].iter().take_while(|c| **c == ' ' || **c == '\t').collect();
+    let ins = snip.replace('\n', &format!("\n{indent}"));
+    let out: String = chars[..at].iter().copied().chain(ins.chars()).chain(chars[at..].iter().copied()).collect();
+    let n = ins.chars().count();
+    let sel = ["FIELD", "VALUE"]
+        .iter()
+        .filter_map(|w| ins.find(w).map(|b| (ins[..b].chars().count(), w.len())))
+        .min()
+        .map_or((at + n, at + n), |(c, l)| (at + c, at + c + l));
+    (out, sel)
+}
+
+/// Selects a char range in an editor and gives it the focus.
+fn set_selection(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
+    if let Some(mut st) = egui::TextEdit::load_state(ctx, id) {
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+        st.store(ctx, id);
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 /// Console requests that destroy or rewrite data: they run only after a confirmation.
 fn console_danger(r: &ConsoleReq) -> bool {
     let p = r.path.to_ascii_lowercase();
-    r.method == "DELETE" || ["_delete_by_query", "_update_by_query", "_close", "_shrink", "_split", "_forcemerge", "_reindex"].iter().any(|x| p.contains(x))
+    // A bulk request with a delete action deletes documents too.
+    let bulk_delete = p.contains("_bulk") && r.body.lines().any(|l| serde_json::from_str::<Value>(l.trim()).ok().is_some_and(|v| v.get("delete").is_some()));
+    r.method == "DELETE" || bulk_delete || ["_delete_by_query", "_update_by_query", "_close", "_shrink", "_split", "_forcemerge", "_reindex"].iter().any(|x| p.contains(x))
 }
 
 /// Moves an editor's text cursor (char index) and gives it the focus.
@@ -497,11 +819,14 @@ const ENDPOINTS: &[&str] = &[
     "/_search", "/_count", "/_cat/indices?v&s=index", "/_cat/health?v", "/_cat/nodes?v", "/_cat/shards?v", "/_cat/aliases?v", "/_cat/allocation?v", "/_cat/thread_pool?v", "/_cat/templates?v",
     "/_cluster/health", "/_cluster/stats", "/_cluster/settings", "/_cluster/allocation/explain", "/_nodes/stats", "/_aliases", "/_alias", "/_mapping", "/_settings", "/_tasks", "/_snapshot",
     "/_index_template", "/_component_template", "/_ilm/policy", "/_data_stream", "/_reindex", "/_bulk", "/_msearch", "/_sql?format=txt", "/_analyze", "/_security/_authenticate",
+    "/_cat/count?v", "/_cat/master?v", "/_cat/pending_tasks?v", "/_cat/recovery?v&active_only=true", "/_cat/segments?v", "/_cat/plugins?v", "/_cat/fielddata?v", "/_cat/nodeattrs?v", "/_cat/repositories?v",
+    "/_cluster/pending_tasks", "/_nodes", "/_nodes/hot_threads", "/_mget", "/_field_caps?fields=*", "/_validate/query?explain", "/_cat",
 ];
 
 /// Endpoints of one index (after `/{index}`).
 const INDEX_ENDPOINTS: &[&str] = &[
     "/_search", "/_count", "/_doc/", "/_doc", "/_mapping", "/_settings", "/_alias", "/_stats", "/_refresh", "/_update/", "/_update_by_query", "/_delete_by_query", "/_analyze", "/_open", "/_close", "/_forcemerge", "/_rollover",
+    "/_bulk", "/_mget", "/_explain/", "/_validate/query?explain", "/_field_caps?fields=*", "/_source/", "/_termvectors/",
 ];
 
 /// Whether the text before the cursor is the start of a request line (`GE`, `GET /_c…`): the
@@ -1146,6 +1471,68 @@ fn doc_job(d: &Value, skip: Option<&str>, p: &Palette) -> egui::text::LayoutJob 
     job
 }
 
+/// The leaf field paths of some documents (`user.name`; arrays are one value), in first-seen
+/// order, `_id` left out.
+fn doc_paths(docs: &[Value]) -> Vec<String> {
+    fn walk(v: &Value, prefix: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+        for (k, x) in v.as_object().into_iter().flatten() {
+            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            match x {
+                Value::Object(o) if !o.is_empty() => walk(x, &path, seen, out),
+                _ => {
+                    if seen.insert(path.clone()) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert("_id".to_string());
+    let mut out = vec![];
+    for d in docs {
+        walk(d, "", &mut seen, &mut out);
+    }
+    out
+}
+
+/// The columns of an export: `_id`, then the chosen ones (the time field first), or every field.
+fn export_columns(docs: &[Value], time: Option<&str>, cols: &[String]) -> Vec<String> {
+    let mut out = vec!["_id".to_string()];
+    let rest: Vec<String> = if cols.is_empty() { doc_paths(docs) } else { time.map(str::to_string).into_iter().chain(cols.iter().cloned()).collect() };
+    for c in rest {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A CSV cell: text as is, null and missing empty, the rest as JSON; quoted when needed.
+fn csv_cell(v: Option<&Value>) -> String {
+    let s = match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(x) => x.to_string(),
+    };
+    if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+/// A page of documents as CSV (RFC 4180, CRLF lines).
+fn page_csv(docs: &[Value], cols: &[String]) -> String {
+    let mut out = cols.iter().map(|c| csv_cell(Some(&Value::String(c.clone())))).collect::<Vec<_>>().join(",");
+    out.push_str("\r\n");
+    for d in docs {
+        out.push_str(&cols.iter().map(|c| csv_cell(doc_get(d, c))).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
 // ---------- JSON tree ----------
 
 /// What a right-click in Discover's document tree asks for.
@@ -1285,7 +1672,11 @@ fn json_root(ui: &mut egui::Ui, o: &TreeOpts, id: egui::Id, v: &Value, act: &mut
 
 impl EsView {
     pub fn new(ctx: &egui::Context, conn: &str) -> Self {
-        let (r_text, r_hist) = console_load(conn);
+        let (r_text, r_hist, migrated) = console_load(conn);
+        if migrated {
+            // History kept in the console file by older versions moves to its own file.
+            history_save(conn, &r_hist);
+        }
         let mut v = Self {
             conn: conn.to_string(),
             view: View::Cluster,
@@ -1343,6 +1734,7 @@ impl EsView {
             r_show: 0,
             r_line: Default::default(),
             r_hist,
+            r_hist_filter: String::new(),
             s_pending_demo: false,
             r_complete: Default::default(),
             r_words: vec![],
@@ -1357,6 +1749,10 @@ impl EsView {
             snap_repo: String::new(),
             snaps: None,
             snaps_req: None,
+            shards: None,
+            shards_req: None,
+            explain: None,
+            explain_req: None,
         };
         v.reload(ctx);
         v
@@ -1393,6 +1789,8 @@ impl EsView {
         self.stats_req = Some(es(ctx, &c, "GET", "/_cluster/stats", None));
         self.nodes_req = Some(es(ctx, &c, "GET", "/_cat/nodes?h=name,ip,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.used_percent,version,uptime&full_id=false", None));
         self.reload_indices(ctx);
+        self.shards = None;
+        self.shards_req = None;
         // Mappings may have changed: Discover reloads its fields on the next search.
         self.s_fields_for = None;
     }
@@ -1560,13 +1958,12 @@ impl EsView {
             self.modal = Some(Modal::ConsoleConfirm { reqs });
             return;
         }
+        let now = chrono::Utc::now().timestamp();
         for c in &reqs {
-            self.r_hist.retain(|h| !(h.0 == c.method && h.1 == c.path && h.2 == c.body));
-            self.r_hist.push((c.method.clone(), c.path.clone(), c.body.clone()));
+            hist_push(&mut self.r_hist, &c.method, &c.path, &c.body, now);
         }
-        let over = self.r_hist.len().saturating_sub(100);
-        self.r_hist.drain(..over);
-        console_save(&self.conn, &self.r_text, &self.r_hist);
+        history_save(&self.conn, &self.r_hist);
+        console_save(&self.conn, &self.r_text);
         self.r_dirty = None;
         self.r_runs.clear();
         self.r_show = 0;
@@ -1609,10 +2006,10 @@ impl EsView {
             }
             ui.add_space(12.0);
             let mut view = self.view;
-            kit::tabs(ui, p, &mut view, &[(View::Cluster, "Cluster"), (View::Nodes, "Nodes"), (View::Indices, "Indices"), (View::Search, "Search"), (View::Rest, "REST"), (View::Manage, "Manage")]);
+            kit::tabs(ui, p, &mut view, &[(View::Cluster, crate::i18n::t("Tổng quan")), (View::Nodes, "Node"), (View::Indices, "Index"), (View::Search, crate::i18n::t("Tìm kiếm")), (View::Rest, "Console"), (View::Manage, crate::i18n::t("Quản lý"))]);
             self.view = view;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "refresh", "").on_hover_text("Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
                     self.reload(ctx);
                 }
                 if self.busy() {
@@ -1630,7 +2027,7 @@ impl EsView {
         }
         ui.add_space(6.0);
         match self.view {
-            View::Cluster => self.cluster_ui(ui, p),
+            View::Cluster => self.cluster_ui(ui, p, ctx),
             View::Nodes => self.nodes_ui(ui, p),
             View::Indices => act = self.indices_ui(ui, p, ctx, &cluster),
             View::Search => self.search_ui(ui, p, ctx),
@@ -1641,42 +2038,152 @@ impl EsView {
         act
     }
 
-    fn cluster_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn cluster_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let h = self.health.clone().unwrap_or(Value::Null);
         let s = self.stats.clone().unwrap_or(Value::Null);
+        let t = crate::i18n::t;
+        let st = h["status"].as_str().unwrap_or("").to_string();
+        let (active, reloc, init, unassigned) = (num(&h["active_shards"]), num(&h["relocating_shards"]), num(&h["initializing_shards"]), num(&h["unassigned_shards"]));
+        // The shards that are not started, once the health shows some (a read-only _cat call).
+        if init + reloc + unassigned > 0 && self.shards.is_none() && self.shards_req.is_none() {
+            self.shards_req = Some(es(ctx, &self.conn, "GET", "/_cat/shards?h=index,shard,prirep,state,unassigned.reason,node&s=index,shard", None));
+        }
+        if let Some(r) = self.shards_req.as_ref().and_then(Pending::poll) {
+            self.shards_req = None;
+            self.shards = Some(r.map(|v| problem_shards(&raw(&v))));
+        }
+        if let Some(r) = self.explain_req.as_ref().and_then(Pending::poll) {
+            self.explain_req = None;
+            if let Some((_, slot)) = &mut self.explain {
+                *slot = Some(r.map(|v| raw(&v)));
+            }
+        }
+        let mut explain_click: Option<ShardRow> = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // Health: the status, what it means and the share of active shards.
+            let hc = health_color(p, &st);
+            egui::Frame::new().fill(hc.gamma_multiply(0.08)).stroke(Stroke::new(1.0, hc.gamma_multiply(0.45))).corner_radius(10).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 7.0, hc);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(t("SỨC KHOẺ CLUSTER")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                        ui.label(RichText::new(if st.is_empty() { "…".to_string() } else { st.to_uppercase() }).size(22.0).family(crate::theme::bold()).color(hc));
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(health_text(&st)).color(p.fg)).wrap());
+                        let pct = h["active_shards_percent_as_number"].as_f64().unwrap_or(0.0);
+                        ui.label(RichText::new(crate::i18n::tf(format!("{pct:.1}% shard đang hoạt động · {} task đang chờ", num(&h["number_of_pending_tasks"])))).size(12.0).color(p.fg2));
+                    });
+                });
+            });
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                let st = h["status"].as_str().unwrap_or("…");
-                card(ui, p, "Health", st, &format!("{:.0}% shards active", h["active_shards_percent_as_number"].as_f64().unwrap_or(0.0)), Some(health_color(p, st)));
-                card(ui, p, "Nodes", &num(&h["number_of_nodes"]).to_string(), &format!("{} data nodes", num(&h["number_of_data_nodes"])), None);
-                card(ui, p, "Indices", &num(&s["indices"]["count"]).to_string(), &format!("{} shards", num(&s["indices"]["shards"]["total"])), None);
-                card(ui, p, "Documents", &num(&s["indices"]["docs"]["count"]).to_string(), &format!("{} deleted", num(&s["indices"]["docs"]["deleted"])), None);
-                card(ui, p, "Store size", &size(num(&s["indices"]["store"]["size_in_bytes"])), "", None);
+                card(ui, p, t("Node"), &num(&h["number_of_nodes"]).to_string(), &crate::i18n::tf(format!("{} node dữ liệu", num(&h["number_of_data_nodes"]))), None);
+                card(ui, p, t("Index"), &num(&s["indices"]["count"]).to_string(), &crate::i18n::tf(format!("{} shard", num(&s["indices"]["shards"]["total"]))), None);
+                card(ui, p, t("Document"), &num(&s["indices"]["docs"]["count"]).to_string(), &crate::i18n::tf(format!("{} đã xoá", num(&s["indices"]["docs"]["deleted"]))), None);
+                card(ui, p, t("Dung lượng"), &size(num(&s["indices"]["store"]["size_in_bytes"])), "", None);
                 let heap_used = num(&s["nodes"]["jvm"]["mem"]["heap_used_in_bytes"]);
                 let heap_max = num(&s["nodes"]["jvm"]["mem"]["heap_max_in_bytes"]).max(1);
                 card(ui, p, "JVM heap", &format!("{:.0}%", heap_used as f64 * 100.0 / heap_max as f64), &format!("{} / {}", size(heap_used), size(heap_max)), None);
             });
+            // Shard allocation: a bar of the states, then the shards that are not started.
             ui.add_space(14.0);
-            ui.label(RichText::new("SHARDS").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            ui.label(RichText::new(t("PHÂN BỔ SHARD")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            ui.add_space(4.0);
+            let (green, yellow, red) = (health_color(p, "green"), health_color(p, "yellow"), health_color(p, "red"));
+            let w = ui.available_width().min(720.0);
+            stacked_bar(ui, p, &[(active.saturating_sub(reloc), green), (reloc, p.accent), (init, yellow), (unassigned, red)], w);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                for (k, label) in [("active_primary_shards", "Primary"), ("active_shards", "Active"), ("relocating_shards", "Relocating"), ("initializing_shards", "Initializing"), ("unassigned_shards", "Unassigned"), ("number_of_pending_tasks", "Pending tasks")] {
-                    let n = num(&h[k]);
-                    let warn = (k == "unassigned_shards" || k == "initializing_shards") && n > 0;
-                    card(ui, p, label, &n.to_string(), "", warn.then(|| health_color(p, "yellow")));
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (label, n, c) in [
+                    (t("Chính"), num(&h["active_primary_shards"]), p.fg2),
+                    (t("Hoạt động"), active, green),
+                    (t("Đang chuyển"), reloc, p.accent),
+                    (t("Đang khởi tạo"), init, yellow),
+                    (t("Chưa gán"), unassigned, red),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, c);
+                        ui.label(RichText::new(label).size(12.0).color(p.fg2));
+                        ui.label(RichText::new(n.to_string()).size(12.0).family(crate::theme::semibold()).color(if n > 0 && c != p.fg2 && c != green { c } else { p.fg }));
+                    });
                 }
             });
+            if init + reloc + unassigned > 0 {
+                ui.add_space(6.0);
+                match &self.shards {
+                    None => kit::skeleton(ui, p, 3),
+                    Some(Err(e)) => error_card(ui, p, e),
+                    Some(Ok(rows)) if rows.is_empty() => {
+                        ui.label(RichText::new(t("Không còn shard nào chưa sẵn sàng (nhấn F5 để tải lại).")).size(12.0).color(p.fg3));
+                    }
+                    Some(Ok(rows)) => {
+                        egui::Grid::new("es-shards").striped(true).num_columns(6).spacing([18.0, 6.0]).show(ui, |ui| {
+                            for c in [t("Index"), "Shard", t("Loại"), t("Trạng thái"), t("Lý do"), ""] {
+                                ui.label(RichText::new(c.to_uppercase()).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                            }
+                            ui.end_row();
+                            for r in rows.iter().take(50) {
+                                ui.label(RichText::new(&r.index).monospace());
+                                ui.label(RichText::new(r.shard.to_string()).monospace());
+                                ui.label(if r.primary { t("chính") } else { "replica" });
+                                pill(ui, &r.state, if r.state == "UNASSIGNED" { if r.primary { red } else { yellow } } else { p.accent });
+                                let readable = unassigned_reason(&r.reason);
+                                let lr = ui.label(RichText::new(if readable.is_empty() { r.reason.as_str() } else { readable }).size(12.0).color(p.fg2));
+                                if !r.reason.is_empty() {
+                                    lr.on_hover_text(&r.reason);
+                                }
+                                let busy = self.explain.as_ref().is_some_and(|(x, _)| x == r) && self.explain_req.is_some();
+                                if busy {
+                                    ui.spinner();
+                                } else if kit::btn(ui, p, "", t("Giải thích")).on_hover_text(t("Hỏi cluster vì sao shard này chưa được gán (GET /_cluster/allocation/explain, chỉ đọc)")).clicked() {
+                                    explain_click = Some(r.clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        if rows.len() > 50 {
+                            ui.label(RichText::new(crate::i18n::tf(format!("… và {} shard nữa", rows.len() - 50))).size(12.0).color(p.fg3));
+                        }
+                    }
+                }
+                self.explain_ui(ui, p);
+            }
+            // Nodes: roles, heap, CPU and disk.
+            let nodes = self.nodes.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+            if !nodes.is_empty() {
+                ui.add_space(14.0);
+                ui.label(RichText::new(t("NODE")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                ui.add_space(4.0);
+                egui::Grid::new("es-cl-nodes").striped(true).num_columns(6).spacing([18.0, 6.0]).show(ui, |ui| {
+                    for c in [t("Tên"), t("Vai trò"), "Heap", "CPU", t("Ổ đĩa"), t("Phiên bản")] {
+                        ui.label(RichText::new(c.to_uppercase()).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                    }
+                    ui.end_row();
+                    for n in &nodes {
+                        node_cells(ui, p, n);
+                        ui.label(RichText::new(n["version"].as_str().unwrap_or("")).size(12.0).color(p.fg2));
+                        ui.end_row();
+                    }
+                });
+            }
             ui.add_space(14.0);
             if let Some(i) = &self.info {
-                ui.label(RichText::new("SERVER").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                ui.label(RichText::new(t("MÁY CHỦ")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
                 egui::Grid::new("es-info").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                     for (label, v) in [
                         ("Cluster", i["cluster_name"].as_str().unwrap_or("")),
                         ("Cluster UUID", i["cluster_uuid"].as_str().unwrap_or("")),
                         ("Node", i["name"].as_str().unwrap_or("")),
-                        ("Version", i["version"]["number"].as_str().unwrap_or("")),
+                        (t("Phiên bản"), i["version"]["number"].as_str().unwrap_or("")),
                         ("Lucene", i["version"]["lucene_version"].as_str().unwrap_or("")),
                         ("Build", i["version"]["build_type"].as_str().unwrap_or("")),
                     ] {
@@ -1687,32 +2194,104 @@ impl EsView {
                 });
             }
         });
+        if let Some(r) = explain_click {
+            self.explain_req = Some(es(ctx, &self.conn, "GET", "/_cluster/allocation/explain", Some(&explain_body(&r).to_string())));
+            self.explain = Some((r, None));
+        }
+    }
+
+    /// The allocation explanation of the shard clicked: decision, reason, the deciders that said no.
+    fn explain_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let t = crate::i18n::t;
+        let Some((shard, res)) = &self.explain else { return };
+        let mut close = false;
+        ui.add_space(8.0);
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Giải thích phân bổ")).family(crate::theme::semibold()));
+                ui.label(RichText::new(format!("{} [{}] {}", shard.index, shard.shard, if shard.primary { t("chính") } else { "replica" })).monospace().size(12.0).color(p.fg3));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "x", t("Đóng")).clicked() {
+                        close = true;
+                    }
+                    if let Some(Ok(v)) = res {
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép JSON")).clicked() {
+                            ui.ctx().copy_text(serde_json::to_string_pretty(v).unwrap_or_default());
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            match res {
+                None => kit::loading(ui, p, t("Đang hỏi cluster…")),
+                Some(Err(e)) => error_card(ui, p, e),
+                Some(Ok(v)) => {
+                    let sum = explain_summary(v);
+                    ui.horizontal_wrapped(|ui| {
+                        if !sum.decision.is_empty() {
+                            let c = match sum.decision.as_str() {
+                                "yes" => health_color(p, "green"),
+                                "throttled" | "awaiting_info" | "allocation_delayed" => health_color(p, "yellow"),
+                                _ => health_color(p, "red"),
+                            };
+                            pill(ui, &sum.decision, c);
+                        }
+                        ui.add(egui::Label::new(RichText::new(&sum.explanation).color(p.fg)).wrap());
+                    });
+                    if !sum.unassigned.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(RichText::new(&sum.unassigned).size(12.0).color(p.fg2)).wrap());
+                    }
+                    if !sum.deciders.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t("VÌ SAO KHÔNG GÁN ĐƯỢC")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                        for (text, nodes) in sum.deciders.iter().take(12) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("•").color(health_color(p, "red")));
+                                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg)).wrap());
+                            });
+                            ui.label(RichText::new(format!("    {}", nodes.join(", "))).size(11.5).color(p.fg3));
+                        }
+                    }
+                }
+            }
+        });
+        if close {
+            self.explain = None;
+            self.explain_req = None;
+        }
     }
 
     fn nodes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let t = crate::i18n::t;
         if self.nodes.is_none() && self.nodes_req.is_some() {
             kit::skeleton(ui, p, 4);
             return;
         }
         let nodes = self.nodes.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+        if nodes.is_empty() {
+            kit::empty_state(ui, p, "server", t("Chưa có thông tin node"), t("Nhấn F5 để tải lại."), |_| {});
+            return;
+        }
         TableBuilder::new(ui)
             .id_salt("es-nodes")
             .striped(true)
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(200.0))
+            .column(Column::initial(200.0).clip(true))
             .column(Column::initial(120.0))
-            .column(Column::initial(110.0))
+            .column(Column::initial(150.0).clip(true))
             .column(Column::initial(140.0))
             .column(Column::initial(140.0))
             .column(Column::initial(140.0))
-            .column(Column::initial(70.0))
+            .column(Column::initial(140.0))
             .column(Column::initial(70.0))
             .column(Column::remainder())
             .header(26.0, |mut h| {
-                for t in ["Name", "IP", "Roles", "Heap", "RAM", "Disk", "CPU", "Load 1m", "Version"] {
+                for c in [t("Tên"), "IP", t("Vai trò"), "Heap", "RAM", t("Ổ đĩa"), "CPU", "Load 1m", t("Phiên bản")] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).family(crate::theme::semibold()).color(p.fg2));
+                        ui.label(RichText::new(c).family(crate::theme::semibold()).color(p.fg2));
                     });
                 }
             })
@@ -1721,24 +2300,15 @@ impl EsView {
                     let n = &nodes[row.index()];
                     let s = |k: &str| n[k].as_str().unwrap_or("").to_string();
                     let f = |k: &str| n[k].as_str().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
-                    row.col(|ui| {
-                        if s("master") == "*" {
-                            ui.label(RichText::new("★").color(health_color(p, "yellow"))).on_hover_text("Elected master");
-                        }
-                        ui.label(RichText::new(s("name")).family(crate::theme::semibold()));
-                    });
+                    row.col(|ui| node_name(ui, p, n));
                     row.col(|ui| {
                         ui.label(RichText::new(s("ip")).monospace().size(12.0));
                     });
-                    row.col(|ui| {
-                        ui.label(RichText::new(s("node.role")).monospace().size(12.0).color(p.fg2)).on_hover_text("m master · d data · i ingest · c coordinating…");
-                    });
+                    row.col(|ui| node_roles(ui, p, &s("node.role")));
                     row.col(|ui| meter(ui, p, f("heap.percent"), 130.0));
                     row.col(|ui| meter(ui, p, f("ram.percent"), 130.0));
                     row.col(|ui| meter(ui, p, f("disk.used_percent"), 130.0));
-                    row.col(|ui| {
-                        ui.label(format!("{}%", s("cpu")));
-                    });
+                    row.col(|ui| meter(ui, p, f("cpu"), 130.0));
                     row.col(|ui| {
                         ui.label(s("load_1m"));
                     });
@@ -1778,21 +2348,21 @@ impl EsView {
                 let n = self.selected.len();
                 if n > 0 {
                     let sel = self.selected.iter().cloned().collect::<Vec<_>>().join(",");
-                    let b = kit::btn(ui, p, "chevron-down", &format!("{n} selected"));
+                    let b = kit::btn(ui, p, "chevron-down", &crate::i18n::tf(format!("{n} đã chọn")));
                     egui::Popup::menu(&b).show(|ui| {
-                        for (label, m, path) in [("Refresh", "POST", "_refresh"), ("Flush", "POST", "_flush"), ("Clear cache", "POST", "_cache/clear"), ("Force merge", "POST", "_forcemerge?max_num_segments=1"), ("Open", "POST", "_open"), ("Close", "POST", "_close")] {
+                        for (label, m, path) in [(crate::i18n::t("Refresh"), "POST", "_refresh"), ("Flush", "POST", "_flush"), (crate::i18n::t("Xoá cache"), "POST", "_cache/clear"), ("Force merge", "POST", "_forcemerge?max_num_segments=1"), (crate::i18n::t("Mở"), "POST", "_open"), (crate::i18n::t("Đóng"), "POST", "_close")] {
                             if ui.button(label).clicked() {
                                 self.run(ctx, format!("{label} ({n})"), m, &format!("/{}/{path}", sel), None, false);
                                 ui.close();
                             }
                         }
                         ui.separator();
-                        if ui.button(RichText::new(format!("Delete {n} indices…")).color(health_color(p, "red"))).clicked() {
-                            self.modal = Some(Modal::Confirm { text: format!("Delete these indices and all their documents?\n\n{}", sel.replace(',', "\n")), label: "Delete".into(), method: "DELETE".into(), path: format!("/{sel}") });
+                        if ui.button(RichText::new(crate::i18n::tf(format!("Xoá {n} index…"))).color(health_color(p, "red"))).clicked() {
+                            self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Xoá các index này cùng mọi document của chúng? Không hoàn tác được.\n\n{}", sel.replace(',', "\n"))), label: crate::i18n::t("Xoá").into(), method: "DELETE".into(), path: format!("/{sel}") });
                             ui.close();
                         }
                     });
-                    if kit::btn(ui, p, "x", "").on_hover_text("Clear selection").clicked() {
+                    if kit::btn(ui, p, "x", "").on_hover_text(crate::i18n::t("Bỏ chọn")).clicked() {
                         self.selected.clear();
                     }
                 }
@@ -1807,7 +2377,7 @@ impl EsView {
             kit::empty_state(ui, p, "search", crate::i18n::t("Không có index nào khớp"), crate::i18n::t("Đổi bộ lọc, chọn Tất cả hoặc hiện index ẩn."), |_| {});
             return act;
         }
-        let cols = [("", ""), ("health", "Health"), ("index", "Index"), ("status", "Status"), ("docs.count", "Docs"), ("store.size", "Size"), ("pri", "Pri"), ("rep", "Rep"), ("creation.date.string", crate::i18n::t("Ngày tạo")), ("aliases", "Aliases"), ("", "")];
+        let cols = [("", ""), ("health", crate::i18n::t("Sức khoẻ")), ("index", "Index"), ("status", crate::i18n::t("Trạng thái")), ("docs.count", "Docs"), ("store.size", crate::i18n::t("Dung lượng")), ("pri", "Pri"), ("rep", "Rep"), ("creation.date.string", crate::i18n::t("Ngày tạo")), ("aliases", "Alias"), ("", "")];
         let mut sort_click: Option<String> = None;
         let mut menu_run: Option<(String, String, String, Option<String>, bool)> = None;
         let mut open_index: Option<String> = None;
@@ -1867,7 +2437,7 @@ impl EsView {
                         if r.clicked() {
                             search_in = Some(name.clone());
                         }
-                        r.on_hover_text(format!("{}\nClick: search documents", i["uuid"].as_str().unwrap_or("")));
+                        r.on_hover_text(crate::i18n::tf(format!("{}\nNhấp: tìm document", i["uuid"].as_str().unwrap_or(""))));
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(i["status"].as_str().unwrap_or("")).color(if closed { health_color(p, "yellow") } else { p.fg2 }));
@@ -1899,46 +2469,46 @@ impl EsView {
                         }
                     });
                     row.col(|ui| {
-                        let b = kit::icon_btn(ui, p, "chevron-down", "Actions");
+                        let b = kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Thao tác"));
                         egui::Popup::menu(&b).show(|ui| {
                             ui.set_min_width(200.0);
-                            if ui.button("Search documents").clicked() {
+                            if ui.button(crate::i18n::t("Tìm document")).clicked() {
                                 search_in = Some(name.clone());
                                 ui.close();
                             }
-                            if ui.button("Browse / edit as table").clicked() {
+                            if ui.button(crate::i18n::t("Duyệt / sửa dạng bảng")).clicked() {
                                 open_index = Some(name.clone());
                                 ui.close();
                             }
                             ui.separator();
-                            for (label, path) in [("Mapping", "_mapping"), ("Settings", "_settings"), ("Stats", "_stats"), ("Segments", "_segments")] {
+                            for (label, path) in [("Mapping", "_mapping"), ("Settings", "_settings"), (crate::i18n::t("Thống kê"), "_stats"), ("Segments", "_segments")] {
                                 if ui.button(label).clicked() {
                                     menu_run = Some((format!("{name} · {label}"), "GET".into(), format!("/{name}/{path}"), None, true));
                                     ui.close();
                                 }
                             }
                             ui.separator();
-                            for (label, path) in [("Refresh", "_refresh"), ("Flush", "_flush"), ("Clear cache", "_cache/clear"), ("Force merge", "_forcemerge?max_num_segments=1")] {
+                            for (label, path) in [(crate::i18n::t("Refresh"), "_refresh"), ("Flush", "_flush"), (crate::i18n::t("Xoá cache"), "_cache/clear"), ("Force merge", "_forcemerge?max_num_segments=1")] {
                                 if ui.button(label).clicked() {
                                     menu_run = Some((format!("{label} {name}"), "POST".into(), format!("/{name}/{path}"), None, false));
                                     ui.close();
                                 }
                             }
-                            if ui.button(if closed { "Open index" } else { "Close index" }).clicked() {
-                                menu_run = Some((format!("{} {name}", if closed { "Open" } else { "Close" }), "POST".into(), format!("/{name}/{}", if closed { "_open" } else { "_close" }), None, false));
+                            if ui.button(if closed { crate::i18n::t("Mở index") } else { crate::i18n::t("Đóng index") }).clicked() {
+                                menu_run = Some((format!("{} {name}", if closed { crate::i18n::t("Mở") } else { crate::i18n::t("Đóng") }), "POST".into(), format!("/{name}/{}", if closed { "_open" } else { "_close" }), None, false));
                                 ui.close();
                             }
-                            if ui.button("Add alias…").clicked() {
+                            if ui.button(crate::i18n::t("Thêm alias…")).clicked() {
                                 self.modal = Some(Modal::Alias { index: name.clone(), alias: String::new() });
                                 ui.close();
                             }
-                            if ui.button("Copy name").clicked() {
+                            if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                                 ui.ctx().copy_text(name.clone());
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button(RichText::new("Delete index…").color(health_color(p, "red"))).clicked() {
-                                self.modal = Some(Modal::Confirm { text: format!("Delete index {name} and all its documents?"), label: "Delete".into(), method: "DELETE".into(), path: format!("/{name}") });
+                            if ui.button(RichText::new(crate::i18n::t("Xoá index…")).color(health_color(p, "red"))).clicked() {
+                                self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Xoá index {name} cùng mọi document của nó? Không hoàn tác được.")), label: crate::i18n::t("Xoá").into(), method: "DELETE".into(), path: format!("/{name}") });
                                 ui.close();
                             }
                         });
@@ -2014,7 +2584,7 @@ impl EsView {
             egui::Popup::menu(&b).show(|ui| {
                 ui.set_min_width(240.0);
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    if ui.selectable_label(self.s_index.is_empty(), "All indices").clicked() {
+                    if ui.selectable_label(self.s_index.is_empty(), crate::i18n::t("Mọi index")).clicked() {
                         self.s_index.clear();
                         go = true;
                     }
@@ -2026,7 +2596,7 @@ impl EsView {
                     }
                     if !aliases.is_empty() {
                         ui.separator();
-                        ui.label(RichText::new("ALIASES").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                        ui.label(RichText::new("ALIAS").size(11.0).family(crate::theme::semibold()).color(p.fg3));
                         for a in &aliases {
                             if ui.selectable_label(self.s_index == *a, a).clicked() {
                                 self.s_index = a.clone();
@@ -2036,16 +2606,15 @@ impl EsView {
                     }
                 });
             });
-            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_query)).hint_text("Lucene: status:active AND price:>100   or JSON: {\"match\": {\"name\": \"x\"}}").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 260.0));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 210.0));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = true;
             }
-            ui.label(RichText::new("size").color(p.fg3));
+            ui.label(RichText::new(crate::i18n::t("cỡ")).color(p.fg3));
             ui.add(field(egui::TextEdit::singleline(&mut self.s_size)).desired_width(44.0));
             if ui.add(kit::primary(crate::i18n::t("Tìm"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                 go = true;
             }
-            ui.checkbox(&mut self.s_json, "JSON");
         });
         if go {
             self.s_from = 0;
@@ -2058,8 +2627,29 @@ impl EsView {
         let size: u64 = self.s_size.trim().parse().unwrap_or(50).max(1);
         let dates: Vec<String> = self.s_fields.iter().filter(|f| !f.multi && matches!(f.ty.as_str(), "date" | "date_nanos")).map(|f| f.path.clone()).collect();
         let mut again = false;
+        let mut export: Option<bool> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            // Table or JSON view of the answer, the column picker and the export of this page.
+            kit::seg(ui, p, &mut self.s_json, &[(false, crate::i18n::t("Bảng")), (true, "JSON")]);
+            if !self.s_json {
+                self.columns_menu(ui, p);
+            }
+            let eb = kit::btn(ui, p, "download", crate::i18n::t("Xuất"));
+            let eb = eb.on_hover_text(crate::i18n::t("Lưu các document của trang này ra tệp"));
+            egui::Popup::menu(&eb).show(|ui| {
+                ui.set_min_width(220.0);
+                let has = !self.s_docs.is_empty();
+                if ui.add_enabled(has, egui::Button::new(crate::i18n::t("CSV (trang này)…"))).clicked() {
+                    export = Some(false);
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new(crate::i18n::t("JSON (trang này)…"))).clicked() {
+                    export = Some(true);
+                    ui.close();
+                }
+            });
+            kit::tb_sep(ui, p);
             if !dates.is_empty() {
                 let none = crate::i18n::t("(không theo thời gian)");
                 let r = egui::ComboBox::from_id_salt("es-s-time").width(160.0).selected_text(self.s_time.clone().unwrap_or_else(|| none.to_string())).show_ui(ui, |ui| {
@@ -2101,12 +2691,12 @@ impl EsView {
                     // Elasticsearch pages through the first 10 000 hits only.
                     let last = total.min(10_000).saturating_sub(1) / size;
                     let page = self.s_from / size;
-                    if kit::icon_btn(ui, p, "chevron-right", "Next").clicked() && page < last {
+                    if kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau")).clicked() && page < last {
                         self.s_from += size;
                         again = true;
                     }
                     ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
-                    if kit::icon_btn(ui, p, "chevron-left", "Previous").clicked() && page > 0 {
+                    if kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước")).clicked() && page > 0 {
                         self.s_from -= size;
                         again = true;
                     }
@@ -2115,6 +2705,9 @@ impl EsView {
         });
         if again {
             self.search(ctx);
+        }
+        if let Some(json) = export {
+            self.export_page(ctx, json);
         }
         if let Some(e) = self.s_err.clone() {
             error_card(ui, p, &e);
@@ -2152,6 +2745,79 @@ impl EsView {
                 ui.allocate_ui_with_layout(egui::vec2(dw, avail.y), top_down, |ui| self.doc_ui(ui, p, ctx, i));
             }
         });
+    }
+
+    /// The fields that can be columns: the mapped ones, then those only seen in the documents.
+    fn column_choices(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.s_fields.iter().filter(|f| !f.multi && !matches!(f.ty.as_str(), "object" | "nested")).map(|f| (f.path.clone(), f.ty.clone())).collect();
+        for k in doc_paths(&self.s_docs) {
+            if !out.iter().any(|(n, _)| *n == k) {
+                out.push((k, String::new()));
+            }
+        }
+        out
+    }
+
+    /// The column picker of the results table: tick the `_source` fields to show.
+    fn columns_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let label = if self.s_cols.is_empty() { crate::i18n::t("Cột").to_string() } else { crate::i18n::tf(format!("Cột ({})", self.s_cols.len())) };
+        let b = kit::btn(ui, p, "list", &label).on_hover_text(crate::i18n::t("Chọn các trường _source hiện thành cột"));
+        let choices = self.column_choices();
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(280.0);
+            ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                if ui.small_button(crate::i18n::t("Bỏ chọn (cả document)")).clicked() {
+                    self.s_cols.clear();
+                }
+                if ui.small_button(crate::i18n::t("Chọn 10 trường đầu")).clicked() {
+                    self.s_cols = choices.iter().filter(|(n, _)| Some(n.as_str()) != self.s_time.as_deref()).take(10).map(|(n, _)| n.clone()).collect();
+                }
+            });
+            ui.separator();
+            let f = self.s_field_filter.to_lowercase();
+            egui::ScrollArea::vertical().id_salt("es-colpick").max_height(380.0).show(ui, |ui| {
+                if choices.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Chưa có trường nào: hãy tìm trước.")).color(p.fg3));
+                }
+                for (name, ty) in choices.iter().filter(|(n, _)| f.is_empty() || n.to_lowercase().contains(&f)) {
+                    let mut on = self.s_cols.contains(name);
+                    let text = if ty.is_empty() { name.clone() } else { format!("{name}  ·  {ty}") };
+                    if ui.checkbox(&mut on, RichText::new(text).monospace().size(12.0)).changed() {
+                        if on {
+                            self.s_cols.push(name.clone());
+                        } else {
+                            self.s_cols.retain(|c| c != name);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Saves the documents of the page shown as CSV (the columns shown, or every field) or JSON.
+    fn export_page(&mut self, ctx: &egui::Context, json: bool) {
+        if self.s_docs.is_empty() {
+            return;
+        }
+        let base = self.s_index.trim().replace(['*', ',', '/', '\\', ':'], "_");
+        let base = if base.is_empty() { "all".to_string() } else { base };
+        let size: u64 = self.s_size.trim().parse().unwrap_or(50).max(1);
+        let name = format!("{base}-page{}.{}", self.s_from / size + 1, if json { "json" } else { "csv" });
+        let dlg = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất kết quả tìm kiếm")).set_file_name(name);
+        let dlg = if json { dlg.add_filter("JSON", &["json"]) } else { dlg.add_filter("CSV", &["csv"]) };
+        let Some(path) = dlg.save_file() else { return };
+        let text = if json {
+            serde_json::to_string_pretty(&self.s_docs).unwrap_or_default()
+        } else {
+            // A BOM so Excel reads UTF-8 (Vietnamese text) correctly.
+            let cols = export_columns(&self.s_docs, self.s_time.as_deref(), &self.s_cols);
+            format!("\u{feff}{}", page_csv(&self.s_docs, &cols))
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {} document ra {}", self.s_docs.len(), path.display()))),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
+        }
     }
 
     /// Discover's field list: tick a field to show it as a column.
@@ -2211,7 +2877,7 @@ impl EsView {
     /// on a row opens the document.
     fn hits_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         if let Some(a) = &self.s_aggs {
-            egui::CollapsingHeader::new(RichText::new("Aggregations").family(crate::theme::semibold())).id_salt("es-aggs").default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new(crate::i18n::t("Tổng hợp (aggregations)")).family(crate::theme::semibold())).id_salt("es-aggs").default_open(true).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("es-aggs-s").max_height(220.0).show(ui, |ui| {
                     json_root(ui, &TreeOpts { p, open: 2, discover: false }, egui::Id::NULL.with("es-aggs"), a, &mut None);
                 });
@@ -2233,7 +2899,7 @@ impl EsView {
             heads.push((t.clone(), t.clone()));
         }
         if cols.is_empty() {
-            heads.push((String::new(), "Document".to_string()));
+            heads.push((String::new(), crate::i18n::t("Document").to_string()));
         } else {
             heads.extend(cols.iter().map(|c| (c.clone(), c.clone())));
         }
@@ -2324,7 +2990,7 @@ impl EsView {
         let edit_in = self.concrete_index();
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("DOCUMENT").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            ui.label(RichText::new(crate::i18n::t("DOCUMENT")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
                     close = true;
@@ -2352,7 +3018,7 @@ impl EsView {
                     None => {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                         crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), egui::vec2(16.0, 16.0)), "edit", 16.0, p.fg3.gamma_multiply(0.5));
-                        ui.interact(r, ui.id().with("es-doc-noedit"), egui::Sense::hover()).on_hover_text(crate::i18n::t("Chỉ sửa được khi tìm trong một index cụ thể (không phải mẫu, alias hay data stream)."));
+                        ui.interact(r, ui.scope_id().with("es-doc-noedit"), egui::Sense::hover()).on_hover_text(crate::i18n::t("Chỉ sửa được khi tìm trong một index cụ thể (không phải mẫu, alias hay data stream)."));
                     }
                 }
             });
@@ -2404,6 +3070,7 @@ impl EsView {
         let chosen = requests_in(&reqs, line_of(&self.r_text, self.r_sel.0), line_of(&self.r_text, self.r_sel.1));
         let running = self.r_req.is_some();
         let mut insert: Option<String> = None;
+        let mut snippet: Option<&'static str> = None;
         let mut clear = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2422,25 +3089,48 @@ impl EsView {
             egui::Popup::menu(&ex).show(|ui| {
                 ui.set_min_width(300.0);
                 for (m, path, body) in EXAMPLES {
-                    if ui.button(RichText::new(format!("{m} {path}")).monospace()).clicked() {
+                    let r = ui.button(RichText::new(format!("{m} {path}")).monospace());
+                    let r = if body.is_empty() { r } else { r.on_hover_text(RichText::new(*body).monospace()) };
+                    if r.clicked() {
                         insert = Some(req_text(m, path, body));
                         ui.close();
                     }
                 }
             });
-            let hb = kit::btn(ui, p, "history", crate::i18n::t("Lịch sử"));
-            egui::Popup::menu(&hb).show(|ui| {
-                ui.set_min_width(320.0);
+            let sb = kit::btn(ui, p, "chevron-down", crate::i18n::t("Đoạn mẫu"));
+            let sb = sb.on_hover_text(crate::i18n::t("Chèn một đoạn query DSL tại con trỏ"));
+            egui::Popup::menu(&sb).show(|ui| {
+                ui.set_min_width(240.0);
+                for (label, snip) in SNIPPETS {
+                    if ui.button(RichText::new(*label).monospace()).on_hover_text(RichText::new(*snip).monospace()).clicked() {
+                        snippet = Some(*snip);
+                        ui.close();
+                    }
+                }
+            });
+            let hb = kit::btn(ui, p, "history", &crate::i18n::tf(format!("Lịch sử ({})", self.r_hist.len())));
+            egui::Popup::menu(&hb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(380.0);
                 if self.r_hist.is_empty() {
                     ui.label(RichText::new(crate::i18n::t("Chưa chạy request nào.")).color(p.fg3));
                     return;
                 }
+                ui.add(field(egui::TextEdit::singleline(&mut self.r_hist_filter)).hint_text(crate::i18n::t("Lọc lịch sử…")).desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                let f = self.r_hist_filter.trim().to_lowercase();
+                let now = chrono::Utc::now().timestamp();
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for (m, path, body) in self.r_hist.iter().rev() {
-                        let r = ui.button(RichText::new(format!("{m} {path}")).monospace());
-                        let r = if body.is_empty() { r } else { r.on_hover_text(RichText::new(body).monospace()) };
+                    for h in self.r_hist.iter().rev().filter(|h| f.is_empty() || format!("{} {} {}", h.method, h.path, h.body).to_lowercase().contains(&f)) {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&format!("{} {}", h.method, h.path), 0.0, egui::text::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() });
+                        let age = hist_age(h.at, now);
+                        if !age.is_empty() {
+                            job.append(&format!("   {age}"), 0.0, egui::text::TextFormat { font_id: egui::FontId::proportional(11.0), color: p.fg3, ..Default::default() });
+                        }
+                        let r = ui.add(egui::Button::new(job).frame(false));
+                        let r = if h.body.is_empty() { r } else { r.on_hover_text(RichText::new(&h.body).monospace()) };
                         if r.clicked() {
-                            insert = Some(req_text(m, path, body));
+                            insert = Some(req_text(&h.method, &h.path, &h.body));
                             ui.close();
                         }
                     }
@@ -2464,7 +3154,7 @@ impl EsView {
         });
         if clear {
             self.r_hist.clear();
-            console_save(&self.conn, &self.r_text, &self.r_hist);
+            history_save(&self.conn, &self.r_hist);
         }
         if let Some(t) = insert {
             // Added at the end, with the cursor on it.
@@ -2474,6 +3164,15 @@ impl EsView {
             self.r_cursor = at;
             self.r_sel = (at, at);
             set_cursor(ctx, id, at);
+            self.r_dirty = Some(std::time::Instant::now());
+        }
+        if let Some(snip) = snippet {
+            // At the cursor, indented like its line, the first placeholder selected.
+            let (t, (a, b)) = insert_snippet(&self.r_text, self.r_cursor, snip);
+            self.r_text = t;
+            self.r_cursor = b;
+            self.r_sel = (a, b);
+            set_selection(ctx, id, a, b);
             self.r_dirty = Some(std::time::Instant::now());
         }
         // Completion words: the DSL, plus the fields of the index named in the path.
@@ -2501,7 +3200,7 @@ impl EsView {
         }
         if let Some(t) = self.r_dirty {
             if t.elapsed().as_secs_f32() > 1.5 {
-                console_save(&self.conn, &self.r_text, &self.r_hist);
+                console_save(&self.conn, &self.r_text);
                 self.r_dirty = None;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1600));
@@ -2659,9 +3358,9 @@ impl EsView {
     fn manage_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let before = self.mg;
         ui.horizontal(|ui| {
-            kit::tabs(ui, p, &mut self.mg, &[(Mg::Aliases, "Aliases"), (Mg::Templates, "Templates"), (Mg::Ilm, "ILM"), (Mg::Snapshots, "Snapshots"), (Mg::Streams, "Data streams")]);
+            kit::tabs(ui, p, &mut self.mg, &[(Mg::Aliases, "Alias"), (Mg::Templates, "Template"), (Mg::Ilm, "ILM"), (Mg::Snapshots, "Snapshot"), (Mg::Streams, "Data stream")]);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "refresh", "Refresh").clicked() {
+                if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Tải lại")).clicked() {
                     self.mg_loaded = None;
                     self.snaps = None;
                 }
@@ -2765,7 +3464,7 @@ impl EsView {
                     return;
                 }
                 egui::Grid::new("es-al").striped(true).num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
-                    head(ui, &["alias", "index", "write", ""]);
+                    head(ui, &["alias", "index", crate::i18n::t("ghi"), ""]);
                     for (alias, index, w, a) in &rows {
                         ui.label(RichText::new(alias).monospace().strong());
                         ui.label(RichText::new(index).monospace());
@@ -2799,7 +3498,7 @@ impl EsView {
                     return;
                 }
                 egui::Grid::new("es-tpl").striped(true).num_columns(5).spacing([24.0, 6.0]).show(ui, |ui| {
-                    head(ui, &["name", "patterns", "priority", "kind", ""]);
+                    head(ui, &[crate::i18n::t("tên"), crate::i18n::t("mẫu"), crate::i18n::t("ưu tiên"), crate::i18n::t("loại"), ""]);
                     for (name, pats, prio, kind, v) in &rows {
                         ui.label(RichText::new(name).monospace().strong());
                         ui.label(RichText::new(pats).monospace().size(12.0));
@@ -2816,7 +3515,7 @@ impl EsView {
                                 modal = Some(Modal::Editor { title: format!("Template {name}"), method: "PUT".into(), path: format!("{base}/{name}"), body: serde_json::to_string_pretty(&body).unwrap_or_default() });
                             }
                             if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá template")), "Delete".into(), "DELETE".into(), format!("{base}/{name}")));
+                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá template")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("{base}/{name}")));
                             }
                         });
                         ui.end_row();
@@ -2831,7 +3530,7 @@ impl EsView {
                     return;
                 }
                 egui::Grid::new("es-ilm").striped(true).num_columns(5).spacing([24.0, 6.0]).show(ui, |ui| {
-                    head(ui, &["policy", "phases", "version", "indices", ""]);
+                    head(ui, &["policy", crate::i18n::t("các pha"), crate::i18n::t("phiên bản"), "index", ""]);
                     for (name, v) in rows {
                         let phases = v["policy"]["phases"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(" → ")).unwrap_or_default();
                         let used = v["in_use_by"]["indices"].as_array().map_or(0, Vec::len);
@@ -2846,7 +3545,7 @@ impl EsView {
                                 modal = Some(Modal::Editor { title: format!("ILM {name}"), method: "PUT".into(), path: format!("/_ilm/policy/{name}"), body: serde_json::to_string_pretty(&body).unwrap_or_default() });
                             }
                             if ui.add_enabled(used == 0, egui::Button::new(crate::i18n::t("Xoá")).small()).on_disabled_hover_text(crate::i18n::t("Policy đang được index dùng")).clicked() {
-                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá policy")), "Delete".into(), "DELETE".into(), format!("/_ilm/policy/{name}")));
+                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá policy")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_ilm/policy/{name}")));
                             }
                         });
                         ui.end_row();
@@ -2862,7 +3561,7 @@ impl EsView {
                     return;
                 }
                 egui::Grid::new("es-ds").striped(true).num_columns(8).spacing([20.0, 6.0]).show(ui, |ui| {
-                    head(ui, &["data stream", "health", "indices", "generation", "template", "ilm", "time field", ""]);
+                    head(ui, &["data stream", crate::i18n::t("sức khoẻ"), "index", crate::i18n::t("thế hệ"), "template", "ilm", crate::i18n::t("trường thời gian"), ""]);
                     for s in &list {
                         let name = s["name"].as_str().unwrap_or("");
                         let st = s["status"].as_str().unwrap_or("").to_lowercase();
@@ -2886,7 +3585,7 @@ impl EsView {
                                 rollover = Some(name.to_string());
                             }
                             if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                confirm = Some((crate::i18n::tf(format!("Xoá data stream {name} cùng mọi backing index của nó?")), "Delete".into(), "DELETE".into(), format!("/_data_stream/{name}")));
+                                confirm = Some((crate::i18n::tf(format!("Xoá data stream {name} cùng mọi backing index của nó?")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_data_stream/{name}")));
                             }
                         });
                         ui.end_row();
@@ -2927,7 +3626,7 @@ impl EsView {
                             ui.label(RichText::new(crate::i18n::t("Repository chưa có snapshot.")).color(p.fg3));
                         }
                         egui::Grid::new("es-snap").striped(true).num_columns(6).spacing([24.0, 6.0]).show(ui, |ui| {
-                            head(ui, &["snapshot", "state", "indices", "start", "duration", ""]);
+                            head(ui, &["snapshot", crate::i18n::t("trạng thái"), "index", crate::i18n::t("bắt đầu"), crate::i18n::t("thời lượng"), ""]);
                             for s in &list {
                                 let name = s["snapshot"].as_str().unwrap_or("");
                                 let state = s["state"].as_str().unwrap_or("");
@@ -2947,7 +3646,7 @@ impl EsView {
                                         modal = Some(Modal::Editor { title: format!("{} {name}", crate::i18n::t("Khôi phục")), method: "POST".into(), path: format!("/_snapshot/{}/{name}/_restore", self.snap_repo), body: body.into() });
                                     }
                                     if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                        confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá snapshot")), "Delete".into(), "DELETE".into(), format!("/_snapshot/{}/{name}", self.snap_repo)));
+                                        confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá snapshot")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_snapshot/{}/{name}", self.snap_repo)));
                                     }
                                 });
                                 ui.end_row();
@@ -3002,11 +3701,11 @@ impl EsView {
                 }
                 Modal::Create { name, shards, replicas, mappings } => {
                     ui.set_width(520.0);
-                    ui.label(RichText::new("New index").family(crate::theme::semibold()).size(16.0));
+                    ui.label(RichText::new(crate::i18n::t("Index mới")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(8.0);
                     egui::Grid::new("es-create").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                        ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(name).hint_text("lowercase, no spaces").desired_width(300.0));
+                        ui.label(crate::i18n::t("Tên"));
+                        ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
                         ui.end_row();
                         ui.label("Shards");
                         ui.add(egui::TextEdit::singleline(shards).desired_width(60.0));
@@ -3015,16 +3714,16 @@ impl EsView {
                         ui.add(egui::TextEdit::singleline(replicas).desired_width(60.0));
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Mappings (optional JSON)").size(12.0).color(p.fg3));
+                    ui.label(RichText::new(crate::i18n::t("Mappings (JSON, không bắt buộc)")).size(12.0).color(p.fg3));
                     ui.add(egui::TextEdit::multiline(mappings).font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("{ \"properties\": { \"title\": { \"type\": \"text\" } } }"));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!name.trim().is_empty(), kit::primary("Create", p)).clicked() {
+                        if ui.add_enabled(!name.trim().is_empty(), kit::primary(crate::i18n::t("Tạo"), p)).clicked() {
                             let mut body = json!({ "settings": { "number_of_shards": shards.trim().parse::<u32>().unwrap_or(1), "number_of_replicas": replicas.trim().parse::<u32>().unwrap_or(1) } });
                             if let Ok(mp) = serde_json::from_str::<Value>(mappings.trim()) {
                                 body["mappings"] = mp;
                             }
-                            run = Some((format!("Create {}", name.trim()), "PUT".into(), format!("/{}", name.trim()), Some(body.to_string())));
+                            run = Some((crate::i18n::tf(format!("Tạo {}", name.trim())), "PUT".into(), format!("/{}", name.trim()), Some(body.to_string())));
                             close = true;
                         }
                         if ui.button(crate::i18n::t("Huỷ")).clicked() {
@@ -3305,12 +4004,12 @@ impl EsView {
                 }
                 Modal::Alias { index, alias } => {
                     ui.set_width(420.0);
-                    ui.label(RichText::new(format!("Add alias to {index}")).family(crate::theme::semibold()).size(16.0));
+                    ui.label(RichText::new(crate::i18n::tf(format!("Thêm alias cho {index}"))).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    ui.add(egui::TextEdit::singleline(alias).hint_text("alias name").desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::singleline(alias).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!alias.trim().is_empty(), kit::primary("Add", p)).clicked() {
+                        if ui.add_enabled(!alias.trim().is_empty(), kit::primary(crate::i18n::t("Thêm"), p)).clicked() {
                             let body = json!({ "actions": [ { "add": { "index": index, "alias": alias.trim() } } ] });
                             run = Some((format!("Alias {}", alias.trim()), "POST".into(), "/_aliases".into(), Some(body.to_string())));
                             close = true;
@@ -3613,20 +4312,145 @@ mod tests {
     }
     #[test]
     fn console_file_merge() {
-        let h = vec![("GET".to_string(), "/a".to_string(), String::new())];
+        let h = vec![HistItem { method: "GET".into(), path: "/a".into(), body: String::new(), at: 5 }];
         // No file: a new one.
-        let (out, ok) = console_merge(None, "c1", "GET /a", &h);
+        let (out, ok) = conn_merge(None, "c1", hist_json(&h));
         assert!(ok);
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["c1"]["history"][0]["path"], "/a");
+        assert_eq!(hist_parse(&v["c1"]), h);
         // The other connections are kept.
-        let (out, ok) = console_merge(Some(&out), "c2", "x", &[]);
+        let (out, ok) = conn_merge(Some(&out), "c2", json!({ "text": "x" }));
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert!(ok && v["c1"]["text"] == "GET /a" && v["c2"]["text"] == "x");
+        assert!(ok && v["c1"][0]["path"] == "/a" && v["c2"]["text"] == "x");
         // A damaged file is reported, so the caller backs it up.
-        assert!(!console_merge(Some("{\"c1\": {\"text\": \"a"), "c2", "x", &[]).1);
-        assert!(!console_merge(Some("[1]"), "c2", "x", &[]).1);
-        assert!(console_merge(Some("  "), "c2", "x", &[]).1);
+        assert!(!conn_merge(Some("{\"c1\": {\"text\": \"a"), "c2", json!(1)).1);
+        assert!(!conn_merge(Some("[1]"), "c2", json!(1)).1);
+        assert!(conn_merge(Some("  "), "c2", json!(1)).1);
+    }
+
+    #[test]
+    fn console_history() {
+        let mut h = vec![];
+        hist_push(&mut h, "GET", "/a", "", 1);
+        hist_push(&mut h, "POST", "/b/_search", "{}", 2);
+        // The same request again moves to the end with the new time.
+        hist_push(&mut h, "GET", "/a", "", 3);
+        assert_eq!(h.iter().map(|x| (x.path.as_str(), x.at)).collect::<Vec<_>>(), [("/b/_search", 2), ("/a", 3)]);
+        for i in 0..150 {
+            hist_push(&mut h, "GET", &format!("/x{i}"), "", 10 + i);
+        }
+        assert_eq!(h.len(), HIST_MAX);
+        assert_eq!(h.last().unwrap().path, "/x149");
+        // Older entries without a time, and broken ones, are read too / skipped.
+        let old = hist_parse(&json!([{ "method": "GET", "path": "/old", "body": "" }, { "method": "", "path": "/x" }, 3]));
+        assert_eq!(old, [HistItem { method: "GET".into(), path: "/old".into(), body: String::new(), at: 0 }]);
+        assert!(hist_parse(&Value::Null).is_empty());
+        assert_eq!(hist_age(0, 100), "");
+        assert!(!hist_age(100, 130).is_empty());
+        assert!(hist_age(100, 100 + 7200).contains('2'));
+    }
+
+    #[test]
+    fn console_snippets() {
+        // Indented like the cursor's line, the first placeholder selected.
+        let t = "GET /x/_search\n{\n  \n}";
+        let at = 19;
+        let (out, (a, b)) = insert_snippet(t, at, "{ \"term\": {\n  \"FIELD\": \"VALUE\"\n} }");
+        assert_eq!(out, "GET /x/_search\n{\n  { \"term\": {\n    \"FIELD\": \"VALUE\"\n  } }\n}");
+        let sel: String = out.chars().skip(a).take(b - a).collect();
+        assert_eq!(sel, "FIELD");
+        // No placeholder: the cursor after the snippet; non-ASCII counted in chars.
+        let (out, (a, b)) = insert_snippet("ă", 1, "\"size\": 1");
+        assert_eq!((out.as_str(), a, b), ("ă\"size\": 1", 10, 10));
+        // VALUE before FIELD: the earlier one wins.
+        let (_, (a, _)) = insert_snippet("", 0, "\"VALUE\" \"FIELD\"");
+        assert_eq!(a, 1);
+        for (_, s) in SNIPPETS {
+            assert!(!s.is_empty());
+        }
+    }
+
+    #[test]
+    fn console_endpoint_and_dsl_words() {
+        let ix = vec!["logs".to_string()];
+        assert!(line_completions("GET /_co", &ix).contains(&"GET /_count".to_string()));
+        assert!(line_completions("POST /_bu", &ix).contains(&"POST /_bulk".to_string()));
+        assert!(line_completions("GET /_cat/al", &ix).contains(&"GET /_cat/allocation?v".to_string()));
+        assert!(line_completions("POST /logs/_bu", &ix).contains(&"POST /logs/_bulk".to_string()));
+        for w in ["query", "bool", "must", "filter", "match", "term", "range", "aggs", "size", "sort", "_source"] {
+            assert!(DSL.contains(&w), "{w}");
+        }
+    }
+
+    #[test]
+    fn bulk_with_delete_needs_confirmation() {
+        let r = |p: &str, b: &str| ConsoleReq { first: 0, last: 0, method: "POST".into(), path: p.into(), body: b.into() };
+        assert!(console_danger(&r("/_bulk", "{ \"index\": { \"_index\": \"a\" } }\n{ \"x\": 1 }\n{ \"delete\": { \"_index\": \"a\", \"_id\": \"2\" } }")));
+        assert!(!console_danger(&r("/a/_bulk", "{ \"index\": {} }\n{ \"x\": 1 }")));
+    }
+
+    #[test]
+    fn cluster_shards_and_roles() {
+        assert_eq!(role_names("dimr"), ["data", "ingest", "master", "remote_cluster_client"]);
+        assert_eq!(role_names("-"), ["coordinating"]);
+        assert!(role_names("").is_empty());
+        assert_ne!(health_text("green"), health_text("red"));
+        let rows = json!([
+            { "index": "a", "shard": "0", "prirep": "p", "state": "STARTED", "unassigned.reason": null, "node": "n1" },
+            { "index": "b", "shard": "1", "prirep": "r", "state": "UNASSIGNED", "unassigned.reason": "NODE_LEFT", "node": null },
+            { "index": "a", "shard": "2", "prirep": "p", "state": "UNASSIGNED", "unassigned.reason": "INDEX_CREATED", "node": null },
+            { "index": "c", "shard": "0", "prirep": "r", "state": "INITIALIZING", "unassigned.reason": "REPLICA_ADDED", "node": "n2" }
+        ]);
+        let s = problem_shards(&rows);
+        assert_eq!(s.iter().map(|x| (x.index.as_str(), x.shard, x.primary, x.state.as_str())).collect::<Vec<_>>(), [("a", 2, true, "UNASSIGNED"), ("b", 1, false, "UNASSIGNED"), ("c", 0, false, "INITIALIZING")]);
+        assert_eq!(s[1].reason, "NODE_LEFT");
+        assert!(!unassigned_reason("NODE_LEFT").is_empty());
+        assert_eq!(unassigned_reason("SOMETHING_NEW"), "");
+        assert_eq!(explain_body(&s[1]), json!({ "index": "b", "shard": 1, "primary": false }));
+    }
+
+    #[test]
+    fn allocation_explain_summary() {
+        let v = json!({
+            "index": "b", "shard": 1, "primary": false, "current_state": "unassigned",
+            "unassigned_info": { "reason": "NODE_LEFT", "at": "2024-05-06T07:08:09.123Z", "details": "node_left [x]", "last_allocation_status": "no_attempt" },
+            "can_allocate": "no",
+            "allocate_explanation": "cannot allocate because allocation is not permitted to any of the nodes",
+            "node_allocation_decisions": [
+                { "node_name": "n1", "deciders": [ { "decider": "same_shard", "decision": "NO", "explanation": "a copy is already here" }, { "decider": "x", "decision": "YES", "explanation": "fine" } ] },
+                { "node_name": "n2", "deciders": [ { "decider": "same_shard", "decision": "NO", "explanation": "a copy is already here" }, { "decider": "disk_threshold", "decision": "NO", "explanation": "disk full" } ] }
+            ]
+        });
+        let s = explain_summary(&v);
+        assert_eq!(s.decision, "no");
+        assert!(s.explanation.starts_with("cannot allocate"));
+        assert_eq!(s.unassigned, "NODE_LEFT · 2024-05-06 07:08:09 · node_left [x] · last_allocation_status: no_attempt");
+        assert_eq!(s.deciders, [("same_shard: a copy is already here".to_string(), vec!["n1".to_string(), "n2".to_string()]), ("disk_threshold: disk full".to_string(), vec!["n2".to_string()])]);
+        // An assigned shard: can it stay.
+        let s = explain_summary(&json!({ "can_remain_on_current_node": "yes", "explanation": "ok" }));
+        assert_eq!((s.decision.as_str(), s.explanation.as_str(), s.deciders.len()), ("yes", "ok", 0));
+    }
+
+    #[test]
+    fn export_page_as_csv() {
+        let docs = vec![
+            json!({ "_id": "1", "user": { "name": "An, B" }, "n": 5, "tags": ["a", "b"] }),
+            json!({ "_id": "2", "msg": "say \"hi\"\nbye", "n": null, "user": {} }),
+        ];
+        let mut paths = doc_paths(&docs);
+        paths.sort();
+        assert_eq!(paths, ["msg", "n", "tags", "user", "user.name"]);
+        let cols = export_columns(&docs, None, &[]);
+        assert_eq!(cols[0], "_id");
+        let csv = page_csv(&docs, &["_id".to_string(), "user.name".to_string(), "n".to_string(), "tags".to_string(), "msg".to_string()]);
+        let lines: Vec<&str> = csv.split("\r\n").collect();
+        assert_eq!(lines[0], "_id,user.name,n,tags,msg");
+        assert_eq!(lines[1], "1,\"An, B\",5,\"[\"\"a\"\",\"\"b\"\"]\",");
+        assert!(csv.contains("2,,,,\"say \"\"hi\"\"\nbye\"\r\n"));
+        // Chosen columns: _id, the time field, then the columns, without repeats.
+        assert_eq!(export_columns(&docs, Some("@timestamp"), &["n".to_string(), "@timestamp".to_string()]), ["_id", "@timestamp", "n"]);
+        assert_eq!(csv_cell(Some(&json!(" x"))), "\" x\"");
+        assert_eq!(csv_cell(None), "");
     }
 
     #[test]
