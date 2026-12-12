@@ -31,6 +31,7 @@ mod shell;
 mod secure;
 mod vietkey;
 mod vnengine;
+#[allow(dead_code)] mod tb_cheat;
 #[allow(dead_code)] mod tb_env;
 #[allow(dead_code)] mod tb_json;
 #[allow(dead_code)] mod tb_calc;
