@@ -770,29 +770,15 @@ impl Api {
                 l.poll();
             }
         }
-        egui::Panel::left("api-nav").resizable(false).exact_size(72.0).frame(egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(6, 8))).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for (i, icon, label) in [(0u8, "commits", "Collections"), (1, "remote", "Environments"), (2, "history", "History")] {
-                let on = self.nav == i;
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(60.0, 52.0), egui::Sense::click());
-                if on {
-                    ui.painter().rect_filled(r, 8.0, p.sel);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 8.0, p.bg3);
-                }
-                let col = if on { p.accent } else { p.fg2 };
-                crate::icons::paint(ui, egui::Rect::from_center_size(r.center() - egui::vec2(0.0, 8.0), egui::vec2(18.0, 18.0)), icon, 18.0, col);
-                ui.painter().text(r.center() + egui::vec2(0.0, 13.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), col);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.nav = i;
-                }
-            }
-        });
         let mut ops = vec![];
-        egui::Panel::left("api-tree").resizable(true).default_size(280.0).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 10, right: 8, top: 10, bottom: 6 })).show(ui, |ui| match self.nav {
-            1 => self.envs_ui(ui, p),
-            2 => self.history_ui(ui, p),
-            _ => self.sidebar(ui, p, &ctx, &mut ops),
+        egui::Panel::left("api-tree").resizable(true).default_size(280.0).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 10, right: 8, top: 10, bottom: 6 })).show(ui, |ui| {
+            kit::seg_fill(ui, p, &mut self.nav, &[(0u8, "Collections"), (1, "Environments"), (2, "History")]);
+            ui.add_space(8.0);
+            match self.nav {
+                1 => self.envs_ui(ui, p),
+                2 => self.history_ui(ui, p),
+                _ => self.sidebar(ui, p, &ctx, &mut ops),
+            }
         });
         for op in ops {
             self.tree_op(&ctx, op);

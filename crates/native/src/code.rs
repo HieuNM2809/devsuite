@@ -1709,19 +1709,11 @@ impl Code {
 
     fn side_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (pane, label) in [(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, "Source Control")] {
-                    let on = self.pane == pane;
-                    let mut text = RichText::new(label).size(12.5);
-                    text = if on { text.color(p.fg).family(crate::theme::semibold()) } else { text.color(p.fg2) };
-                    let n = if pane == Pane::Scm && !self.scm_items.is_empty() { format!(" {}", self.scm_items.len()) } else { String::new() };
-                    let b = ui.add(egui::Button::new(RichText::new(format!("{}{n}", text.text())).size(12.5).color(if on { p.fg } else { p.fg2 })).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).corner_radius(6));
-                    if b.clicked() {
-                        self.show_pane(ctx, pane);
-                    }
-                }
-            });
+            let scm = if self.scm_items.is_empty() { "Changes".to_string() } else { format!("Changes ({})", self.scm_items.len()) };
+            let mut pane = self.pane;
+            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, &scm)]) {
+                self.show_pane(ctx, pane);
+            }
         });
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
         ui.add_space(4.0);

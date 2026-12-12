@@ -370,6 +370,21 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, 
     }
 }
 
+/// The segmented control across the whole width (side panels): the items share it equally.
+pub fn seg_fill<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
+    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+    let key: String = labels.iter().map(|l| l.split(" (").next().unwrap_or(l)).collect::<Vec<_>>().join("|");
+    let sel = items.iter().position(|i| i.0 == *value).unwrap_or(usize::MAX);
+    let w = ui.available_width();
+    match seg_draw(ui, p, ui.scope_id().with(("seg-fill", key)), sel, &labels, 30.0, 12.5, Some(w)) {
+        Some(i) => {
+            *value = items[i].0;
+            true
+        }
+        None => false,
+    }
+}
+
 /// A small segmented control for a choice between a few values (settings, toggles in a toolbar).
 pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
     let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
@@ -476,10 +491,22 @@ pub fn segmented(ui: &mut egui::Ui, p: &Palette, id: &str, selected: usize, item
 /// The one segmented look of the app: a grey rounded track, the selected item a white (or
 /// raised, in dark themes) pill with accent text, the others grey text that darkens on hover.
 fn seg_impl(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, items: &[&str], h: f32, size: f32) -> Option<usize> {
+    seg_draw(ui, p, key, selected, items, h, size, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, items: &[&str], h: f32, size: f32, fill: Option<f32>) -> Option<usize> {
     let font = egui::FontId::new(size, crate::theme::semibold());
-    let padx = if h < 30.0 { 22.0 } else { 26.0 };
-    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + padx).collect();
+    let padx = if h < 31.0 { 22.0 } else { 26.0 };
     let inset = 3.0;
+    let mut widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + padx).collect();
+    if let Some(total) = fill {
+        // Share the width; when the labels need more, keep their own widths.
+        let share = (total - inset * 2.0) / items.len().max(1) as f32;
+        if widths.iter().all(|w| *w <= share) {
+            widths = vec![share; items.len()];
+        }
+    }
     let total: f32 = widths.iter().sum::<f32>() + inset * 2.0;
     let (track, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
     let track_fill = if p.dark { p.bg3 } else { mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
