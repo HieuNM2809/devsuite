@@ -1973,6 +1973,7 @@ dependencies = [
  "tower",
  "usvg",
  "vt100",
+ "webview2-com",
  "windows",
  "windows-core",
  "windows-future",
