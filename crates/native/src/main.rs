@@ -1520,8 +1520,8 @@ impl eframe::App for App {
         if let Some(t) = pick {
             self.select(t);
         }
-        // Ctrl+\ split view.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backslash)) {
+        // Ctrl+\ split view (Code uses Ctrl+\ for its own editor split).
+        if self.settings.tool != Tool::Code && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backslash)) {
             if self.split_tool().is_some() {
                 self.close_split();
             } else {
