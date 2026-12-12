@@ -72,6 +72,7 @@ pages! {
     Format,   tb_format,   "format",   "brackets", "Định dạng mã",        "SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON", Dev;
     Fake,     tb_fake,     "fake",     "table",    "Dữ liệu mẫu",         "Sinh dữ liệu giả: JSON, CSV, SQL INSERT, Markdown", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
+    Units,    tb_units,    "units",    "ruler",    "Đổi đơn vị",          "Dung lượng, tốc độ, thời gian, độ dài, nhiệt độ, CSS…", Dev;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
     Text,     tb_text,     "text",     "text",     "Xử lý văn bản",       "Đổi chữ hoa/thường, bỏ dấu, sắp xếp dòng, tìm thay, lorem", Text;
     Regex,    tb_regex,    "regex",    "regex",    "Kiểm tra Regex",      "Thử biểu thức chính quy, thay thế, tách, giải thích", Text;
