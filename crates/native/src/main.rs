@@ -1088,10 +1088,8 @@ impl App {
         if let Some(m) = &self.mermaid {
             m.on_exit();
         }
-        match secure::backup_root().ok_or_else(|| crate::i18n::t("Không thấy thư mục OneDrive trên máy này.").to_string()).and_then(|r| secure::make(&r)) {
-            Ok(d) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao lưu vào {}", d.display()))),
-            Err(e) => kit::toast(ctx, kit::Kind::Error, e),
-        }
+        // On a worker thread: OneDrive can be slow. A toast says how it went.
+        self.backups.start_make(ctx);
     }
 
     fn take_shot(&mut self, ctx: &egui::Context) {
