@@ -1185,7 +1185,11 @@ impl ThemeEditor {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 ui.label(egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).size(12.0).color(warn_color(p)));
-                if let Some((slot, col)) = suggest(&self.theme, c.key) {
+                let sug = suggest(&self.theme, c.key);
+                if sug.is_none() {
+                    ui.label(egui::RichText::new(t("dùng Tự sửa")).size(11.0).color(p.fg3)).on_hover_text(t("Cần đổi nhiều màu cùng lúc: bấm “Tự sửa tương phản”"));
+                }
+                if let Some((slot, col)) = sug {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tip = tf(format!("Đổi {} thành {}", t(SLOTS[slot]).to_lowercase(), to_hex(col)));
                         if kit::btn(ui, p, "", &to_hex(col)).on_hover_text(tip).clicked() {
@@ -1930,10 +1934,14 @@ mod tests {
             theme("Pale", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x8fb8ff),
             theme("Faint", 0xffffff, 0xf3f4f6, 0x9a9a9a, 0xfafafa, 0x2f6fe4),
         ];
-        let mut tried = 0;
+        let (mut tried, mut none) = (0, Vec::new());
         for t in &cases {
             for (c, _) in contrast_issues(&preview_palette(t)) {
-                let (slot, col) = suggest(t, c.key).unwrap_or_else(|| panic!("{}: no suggestion for {}", t.name, c.key));
+                // Some need two colours to move (grey text on a mid-grey background): auto-fix does those.
+                let Some((slot, col)) = suggest(t, c.key) else {
+                    none.push(format!("{} {}", t.name, c.key));
+                    continue;
+                };
                 let mut cs = t.colors().unwrap();
                 cs[slot] = col;
                 let mut f = t.clone();
@@ -1943,10 +1951,16 @@ mod tests {
                 tried += 1;
             }
         }
-        assert!(tried >= 8, "{tried}");
+        assert!(tried >= 8 && none.len() <= 3, "{tried} fixed, none for {none:?}");
         // The Lemon accent is fixed by darkening the accent, not by touching the text.
         let (slot, _) = suggest(&cases[1], "accent-bg").unwrap();
         assert_eq!(slot, 4);
+        // Every single-colour problem of a good theme has a suggestion.
+        for t in &cases[1..] {
+            for (c, _) in contrast_issues(&preview_palette(t)) {
+                assert!(suggest(t, c.key).is_some(), "{}: {}", t.name, c.key);
+            }
+        }
         // Nothing to suggest for an unknown key.
         assert!(suggest(&cases[0], "nope").is_none());
     }
