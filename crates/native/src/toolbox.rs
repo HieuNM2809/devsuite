@@ -72,9 +72,10 @@ pages! {
     Format,   tb_format,   "format",   "brackets", "Định dạng mã",        "SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON", Dev;
     Fake,     tb_fake,     "fake",     "table",    "Dữ liệu mẫu",         "Sinh dữ liệu giả: JSON, CSV, SQL INSERT, Markdown", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
-    Units,    tb_units,    "units",    "ruler",    "Đổi đơn vị",          "Dung lượng, tốc độ, thời gian, độ dài, nhiệt độ, CSS…", Dev;
+    Units,    tb_units,    "units",    "swap",     "Đổi đơn vị",          "Dung lượng, tốc độ, thời gian, độ dài, nhiệt độ, CSS…", Dev;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
     Text,     tb_text,     "text",     "text",     "Xử lý văn bản",       "Đổi chữ hoa/thường, bỏ dấu, sắp xếp dòng, tìm thay, lorem", Text;
+    Unicode,  tb_unicode,  "unicode",  "hash",     "Ký tự Unicode",       "Soi từng ký tự, làm sạch ký tự lạ, NFC/NFD, tra mã", Text;
     Regex,    tb_regex,    "regex",    "regex",    "Kiểm tra Regex",      "Thử biểu thức chính quy, thay thế, tách, giải thích", Text;
     Diff,     tb_diff,     "diff",     "diff",     "So sánh văn bản",     "Diff hai đoạn văn bản hoặc hai tệp",        Text;
     Sysmon,   tb_sysmon,   "sysmon",   "activity", "Giám sát hệ thống",   "CPU, bộ nhớ, tiến trình, cổng đang mở",     System;
