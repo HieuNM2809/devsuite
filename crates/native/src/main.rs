@@ -505,8 +505,8 @@ impl App {
             None => {}
         }
         if panel == "notes" {
-            kit::toast(&cc.egui_ctx, kit::Kind::Ok, "Đã lưu request vào Relay");
-            kit::toast(&cc.egui_ctx, kit::Kind::Error, "Không kết nối được tới localhost:9200");
+            kit::toast(&cc.egui_ctx, kit::Kind::Ok, crate::i18n::t("Đã lưu request vào Relay"));
+            kit::toast(&cc.egui_ctx, kit::Kind::Error, crate::i18n::t("Không kết nối được tới localhost:9200"));
         }
         app.reapply(&cc.egui_ctx);
         app

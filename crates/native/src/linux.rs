@@ -129,7 +129,7 @@ impl Linux {
             self.cmd_req = None;
             match r {
                 Ok(v) => self.cmd_out = Some(v),
-                Err(e) => self.cmd_out = Some(json!({ "code": -1, "stdout": "", "stderr": e })),
+                Err(e) => self.cmd_out = Some(json!({ "code": -1, "stdout": "", "stderr": crate::i18n::tf(e) })),
             }
         }
         // Auto refresh every 5 s while the overview is shown.
@@ -220,7 +220,7 @@ impl Linux {
                     self.save_req = Some(backend::post(&ctx, "/linux/hosts", body));
                 }
                 if let Some(e) = &self.error {
-                    ui.label(RichText::new(e).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+                    ui.label(RichText::new(crate::i18n::tf(e.clone())).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
                 }
                 return;
             }
@@ -231,7 +231,7 @@ impl Linux {
             self.header(ui, p, &h, &ctx, actions);
             // Without an overview the error gets its own card below; with one it is a line.
             if let (Some(e), true) = (&self.error, self.overview.is_some()) {
-                ui.label(RichText::new(e).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+                ui.label(RichText::new(crate::i18n::tf(e.clone())).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
             }
             if let Some(n) = &self.note {
                 ui.label(RichText::new(n).color(p.fg2));
@@ -254,7 +254,7 @@ impl Linux {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(crate::i18n::t("Không kết nối được server")).family(crate::theme::semibold()).size(14.0).color(p.fg));
                                 ui.add_space(2.0);
-                                ui.add(egui::Label::new(RichText::new(&e).size(12.5).color(p.fg2)).wrap());
+                                ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).size(12.5).color(p.fg2)).wrap());
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     retry = crate::kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked();

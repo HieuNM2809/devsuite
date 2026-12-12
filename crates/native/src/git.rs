@@ -392,7 +392,7 @@ impl Repo {
                             self.amend = false;
                         }
                         let short: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
-                        kit::toast(ctx, kit::Kind::Ok, if short.is_empty() { format!("{label}: xong") } else { format!("{label}: {short}") });
+                        kit::toast(ctx, kit::Kind::Ok, if short.is_empty() { crate::i18n::tf(format!("{label}: xong")) } else { format!("{label}: {short}") });
                         self.output = None;
                     } else {
                         kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label} lỗi: {text}")));
@@ -1812,7 +1812,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &Repo) {
             .data
             .as_ref()
             .and_then(|d| d["findings"].as_array())
-            .map(|a| a.iter().filter(|f| f["path"].as_str() == Some(path.as_str())).map(|f| (f["line"].as_u64().unwrap_or(0), f["sev"].as_str().unwrap_or("info").to_string(), f["msg"].as_str().unwrap_or("").to_string())).collect())
+            .map(|a| a.iter().filter(|f| f["path"].as_str() == Some(path.as_str())).map(|f| (f["line"].as_u64().unwrap_or(0), f["sev"].as_str().unwrap_or("info").to_string(), crate::i18n::tf(f["msg"].as_str().unwrap_or("").to_string()))).collect())
             .unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -2027,7 +2027,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     };
     if let Some(e) = d["error"].as_str() {
         ui.add_space(30.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new(e).color(red())));
+        ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::tf(e.to_string())).color(red())));
         return;
     }
     let files = d["files"].as_array().cloned().unwrap_or_default();
@@ -2121,7 +2121,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             egui::Frame::new().fill(sev_color(sev)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| ui.label(RichText::new(sev_label(sev)).size(11.0).color(Color32::WHITE)));
-                            ui.label(x["msg"].as_str().unwrap_or(""));
+                            ui.label(crate::i18n::tf(x["msg"].as_str().unwrap_or("").to_string()));
                         });
                         ui.label(RichText::new(if line > 0 { format!("{path}:{line}") } else { path.to_string() }).size(11.5).color(p.fg3));
                         if let Some(t) = x["text"].as_str().filter(|t| !t.trim().is_empty()) {
@@ -2171,7 +2171,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
                     }
                     let next = idx.and_then(|i| files.get(i + 1));
-                    if kit::btn(ui, p, "chevron-down", "").on_hover_text("File sau").clicked() {
+                    if kit::btn(ui, p, "chevron-down", "").on_hover_text(crate::i18n::t("File sau")).clicked() {
                         if let Some(f) = next {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
@@ -2239,7 +2239,7 @@ fn review_report(rv: &Review, d: &Value, head_name: &str) -> String {
     if !findings.is_empty() {
         out.push_str(crate::i18n::t("\nVấn đề:\n"));
         for x in &findings {
-            out.push_str(&format!("  [{}] {}:{} {}\n", sev_label(x["sev"].as_str().unwrap_or("")), x["path"].as_str().unwrap_or(""), x["line"].as_u64().unwrap_or(0), x["msg"].as_str().unwrap_or("")));
+            out.push_str(&format!("  [{}] {}:{} {}\n", sev_label(x["sev"].as_str().unwrap_or("")), x["path"].as_str().unwrap_or(""), x["line"].as_u64().unwrap_or(0), crate::i18n::tf(x["msg"].as_str().unwrap_or("").to_string())));
         }
     }
     out

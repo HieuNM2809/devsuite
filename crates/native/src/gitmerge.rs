@@ -166,7 +166,7 @@ fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen:
     let fill = if chosen { edge.gamma_multiply(0.16) } else { p.bg2 };
     egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let t = if text.is_empty() { "(trống)" } else { text.trim_end_matches('\n') };
+        let t = if text.is_empty() { crate::i18n::t("(trống)") } else { text.trim_end_matches('\n') };
         ui.label(RichText::new(t).monospace().size(12.5).color(if text.is_empty() { p.fg3 } else { p.fg }));
     });
 }
