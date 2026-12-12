@@ -1308,6 +1308,62 @@ pub fn escape_all(chars: &[char], e: Esc) -> String {
     }
     out
 }
+
+/// At most one background job at a time, and only the newest input's result counts.
+/// Each job is tagged with the generation of the input it was started for. While a job runs,
+/// no other starts: when it finishes and the input changed meanwhile, its result is dropped and
+/// the caller starts again with the latest input.
+pub struct Newest<R> {
+    /// The running job: (generation, slot its result lands in).
+    running: Option<(u64, Arc<Mutex<Option<R>>>)>,
+}
+
+impl<R: Send + 'static> Newest<R> {
+    pub fn new() -> Self {
+        Newest { running: None }
+    }
+
+    /// A job is in flight (possibly for an outdated input).
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Takes a finished job's result. It is returned only when it was made for `current`;
+    /// a stale result is dropped. Either way a finished job frees the way for the next one.
+    pub fn poll(&mut self, current: u64) -> Option<R> {
+        let (g, slot) = self.running.as_ref()?;
+        let done = slot.lock().ok().and_then(|mut s| s.take())?;
+        let g = *g;
+        self.running = None;
+        (g == current).then_some(done)
+    }
+
+    /// Starts `work` on a thread for generation `gen` unless a job is already running
+    /// (then returns false: poll again once it is done). `on_done` runs on the thread after the
+    /// result is stored (to wake the UI).
+    pub fn start(&mut self, gen: u64, work: impl FnOnce() -> R + Send + 'static, on_done: impl FnOnce() + Send + 'static) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        std::thread::spawn(move || {
+            let r = work();
+            if let Ok(mut s) = out.lock() {
+                *s = Some(r);
+            }
+            on_done();
+        });
+        self.running = Some((gen, slot));
+        true
+    }
+}
+
+impl<R: Send + 'static> Default for Newest<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 // ---- logic end ----
 
 // ---------- analysis ----------
@@ -1456,7 +1512,8 @@ fn save_opts(o: &Opts) {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
-        let _ = std::fs::write(saved_path(), t);
+        // Temp file + rename: a crash mid-write never leaves a half-written settings file.
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 
@@ -1521,7 +1578,6 @@ fn glyph(c: char, odd: Option<Odd>) -> Glyph {
 
 // ---------- state ----------
 
-type Slot = Arc<Mutex<Option<(u64, Analysis)>>>;
 
 pub struct State {
     o: Opts,
@@ -1531,8 +1587,8 @@ pub struct State {
     gen: u64,
     an: Option<Arc<Analysis>>,
     an_gen: u64,
-    /// A worker analysing a big input: (generation, result slot).
-    job: Option<(u64, Slot)>,
+    /// The worker analysing a big input; at most one runs, only the newest input's result counts.
+    job: Newest<Analysis>,
     rows: Vec<Row>,
     rows_key: (u64, Filter, bool),
     /// The selected table row.
@@ -1559,7 +1615,7 @@ impl Default for State {
             gen: 1,
             an: None,
             an_gen: 0,
-            job: None,
+            job: Newest::new(),
             rows: Vec::new(),
             rows_key: (0, Filter::All, false),
             sel: None,
@@ -1588,42 +1644,29 @@ impl State {
     }
 
     fn busy(&self) -> bool {
-        self.job.is_some()
+        self.an_gen != self.gen && self.job.running()
     }
 
     /// Brings the analysis up to date: right away for normal text, on a worker for big text.
     fn refresh(&mut self, ctx: &egui::Context) {
-        if let Some((g, slot)) = &self.job {
-            let done = slot.lock().ok().and_then(|mut s| s.take());
-            if let Some((rg, a)) = done {
-                if rg == self.gen {
-                    self.an = Some(Arc::new(a));
-                    self.an_gen = rg;
-                }
-                self.job = None;
-            } else if *g != self.gen {
-                // Outdated: let it finish unseen and start over.
-                self.job = None;
-            }
+        // A finished job counts only if the input has not changed since it started.
+        if let Some(a) = self.job.poll(self.gen) {
+            self.an = Some(Arc::new(a));
+            self.an_gen = self.gen;
         }
-        if self.an_gen == self.gen || self.job.is_some() {
+        if self.an_gen == self.gen {
             return;
         }
         if self.input.len() < BIG {
+            // Cheap: do it now. A stale big job still running is dropped when it finishes.
             self.an = Some(Arc::new(analyze(&self.input)));
             self.an_gen = self.gen;
             return;
         }
-        let slot: Slot = Arc::new(Mutex::new(None));
-        let (text, g, out, ctx2) = (self.input.clone(), self.gen, slot.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let a = analyze(&text);
-            if let Ok(mut s) = out.lock() {
-                *s = Some((g, a));
-            }
-            ctx2.request_repaint();
-        });
-        self.job = Some((g, slot));
+        // At most one worker: while one runs (even for older text) wait for it; it repaints
+        // when done and the next frame starts again with the latest text.
+        let (text, ctx2) = (self.input.clone(), ctx.clone());
+        self.job.start(self.gen, move || analyze(&text), move || ctx2.request_repaint());
     }
 
     fn open_lookup(&mut self, c: char) {
@@ -2544,6 +2587,51 @@ fn marked_job(a: &Analysis, p: &Palette, width: f32) -> egui::text::LayoutJob {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn newest_job_wins_and_only_one_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut n: Newest<u64> = Newest::new();
+        let (go1, wait1) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let job = |g: u64, wait: mpsc::Receiver<()>| {
+            let (live, peak) = (live.clone(), peak.clone());
+            move || {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                let _ = wait.recv();
+                live.fetch_sub(1, Ordering::SeqCst);
+                g * 10
+            }
+        };
+        let d = done_tx.clone();
+        assert!(n.start(1, job(1, wait1), move || d.send(()).unwrap()));
+        // The input changes many times while job 1 runs: nothing else starts.
+        for g in 2..20 {
+            let (_tx, rx) = mpsc::channel::<()>();
+            assert!(!n.start(g, job(g, rx), || {}));
+            assert!(n.poll(g).is_none());
+            assert!(n.running());
+        }
+        go1.send(()).unwrap();
+        done_rx.recv().unwrap();
+        // Job 1 finished for stale input 1 while the input is at 19: dropped, way is free.
+        assert_eq!(n.poll(19), None);
+        assert!(!n.running());
+        let (go2, wait2) = mpsc::channel::<()>();
+        let d = done_tx.clone();
+        assert!(n.start(19, job(19, wait2), move || d.send(()).unwrap()));
+        go2.send(()).unwrap();
+        done_rx.recv().unwrap();
+        assert_eq!(n.poll(19), Some(190));
+        assert!(!n.running());
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        // Polling with nothing running is harmless.
+        assert_eq!(n.poll(19), None);
+    }
+
     use super::*;
 
     #[test]
