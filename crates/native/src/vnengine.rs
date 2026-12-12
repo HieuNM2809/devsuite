@@ -41,6 +41,8 @@ struct L {
     c: char,
     up: bool,
     m: Mark,
+    /// This ư was typed as a lone w (Telex).
+    w: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -177,83 +179,167 @@ impl Word {
 }
 
 const INITIALS: &[&str] = &["ngh", "ng", "gh", "gi", "qu", "ch", "kh", "nh", "ph", "th", "tr", "b", "c", "d", "đ", "g", "h", "k", "l", "m", "n", "p", "q", "r", "s", "t", "v", "x"];
-const FINALS: &[&str] = &["", "c", "ch", "m", "n", "ng", "nh", "p", "t"];
-/// Vowel groups of whole syllables, and the ones met while a word is still being typed.
-const VOWELS: &[&str] = &[
-    "a", "ă", "â", "e", "ê", "i", "o", "ô", "ơ", "u", "ư", "y", "ai", "ao", "au", "ay", "âu", "ây", "eo", "êu", "ia", "iê", "iu", "oa", "oă", "oe", "oi", "ôi", "ơi", "oo", "ua", "uâ", "uê",
-    "ui", "uô", "uơ", "ươ", "ưa", "ưi", "ưu", "uy", "yê", "iêu", "oai", "oay", "oeo", "uây", "uôi", "ươi", "ươu", "uya", "uyê", "uyu", "yêu", "ie", "uo", "ye", "uye", "ieu", "yeu", "uoi", "ưo",
-    "ươu", "uou", "aa", "ee", "uyu",
+/// Every rhyme (vowels and final consonant) a syllable can have. After "qu" the u belongs to the
+/// initial, so "y…" and "ôc" are here for quý, quýt, quỳnh, quốc.
+const RHYMES: &[&str] = &[
+    "a", "ac", "ach", "ai", "am", "an", "ang", "anh", "ao", "ap", "at", "au", "ay", "ăc", "ăm", "ăn", "ăng", "ăp", "ăt", "âc", "âm", "ân", "âng", "âp", "ât", "âu", "ây",
+    "e", "ec", "em", "en", "eng", "eo", "ep", "et", "ê", "êch", "êm", "ên", "ênh", "êp", "êt", "êu",
+    "i", "ia", "ich", "im", "in", "inh", "ip", "it", "iu", "iêc", "iêm", "iên", "iêng", "iêp", "iêt", "iêu",
+    "o", "oc", "oi", "om", "on", "ong", "op", "ot", "oa", "oac", "oach", "oai", "oam", "oan", "oang", "oanh", "oao", "oap", "oat", "oay", "oăc", "oăm", "oăn", "oăng", "oăt", "oe", "oem", "oen", "oeo", "oet", "oong", "ooc",
+    "ô", "ôc", "ôi", "ôm", "ôn", "ông", "ôp", "ôt", "ơ", "ơi", "ơm", "ơn", "ơp", "ơt",
+    "u", "ua", "uc", "ui", "um", "un", "ung", "up", "ut", "uy", "uya", "uych", "uyn", "uynh", "uyp", "uyt", "uyu", "uyên", "uyêt", "uân", "uât", "uâng", "uây", "uê", "uêch", "uênh", "uêu", "uơ", "uôc", "uôi", "uôm", "uôn", "uông", "uôt",
+    "ư", "ưa", "ưc", "ưi", "ưm", "ưn", "ưng", "ưt", "ưu", "ươc", "ươi", "ươm", "ươn", "ương", "ươp", "ươt", "ươu",
+    "y", "ych", "yn", "ynh", "yt", "yêm", "yên", "yêng", "yêt", "yêu",
 ];
 
-/// Could these letters be (the start of) a Vietnamese syllable? `tone` matters only for the
-/// stop endings c, ch, p, t, which take sắc or nặng.
-fn valid(plain: &str, tone: u8) -> bool {
-    let chars: Vec<char> = plain.chars().collect();
+fn unmarked(c: char) -> char {
+    match c {
+        'ă' | 'â' => 'a',
+        'ê' => 'e',
+        'ô' | 'ơ' => 'o',
+        'ư' => 'u',
+        c => c,
+    }
+}
+
+/// Is `rest` (the letters after the initial) the start of a rhyme? Not `strict`: a plain vowel
+/// may still get its mark ("duoc" → "dươc"), so it also stands for its marked forms.
+fn rhyme_ok(rest: &[char], strict: bool, whole: bool) -> bool {
+    RHYMES.iter().any(|r| {
+        let mut rc = r.chars();
+        rest.iter().all(|&p| rc.next().is_some_and(|x| x == p || (!strict && unmarked(x) == p))) && (!whole || rc.next().is_none())
+    })
+}
+
+/// Could these letters be (the start of) a Vietnamese syllable? `tone` matters for the stop
+/// endings c, ch, p, t, which take sắc or nặng only. `strict`: as written, no mark missing.
+/// `whole`: a finished syllable, not the start of one.
+fn check(plain: &str, tone: u8, strict: bool, whole: bool) -> bool {
+    let mut chars: Vec<char> = plain.chars().collect();
     let n = chars.len();
-    // Initial consonant: the longest that fits and leaves a vowel after it (or the word ends).
-    let mut start = 0;
-    for ini in INITIALS {
+    // "ưo" at the end is "ươ" on its way (the o gets its horn with the next letter).
+    if n >= 2 && chars[n - 2] == 'ư' && chars[n - 1] == 'o' {
+        chars[n - 1] = 'ơ';
+    }
+    if tone > 1 && tone < 5 && matches!(chars.last(), Some('c' | 'p' | 't')) {
+        return false;
+    }
+    if tone > 1 && tone < 5 && n >= 2 && chars[n - 2..] == ['c', 'h'] {
+        return false;
+    }
+    if whole && tone == 0 && matches!(chars.last(), Some('c' | 'p' | 't' | 'h')) && n >= 2 && (chars[n - 1] != 'h' || chars[n - 2] == 'c') {
+        return false;
+    }
+    let vowel = |c: char| "aăâeêioôơuưy".contains(c);
+    for ini in INITIALS.iter().chain(&[""]) {
         let ic: Vec<char> = ini.chars().collect();
-        if n >= ic.len() && chars[..ic.len()] == ic[..] {
-            let rest_vowel = chars.get(ic.len()).is_some_and(|c| "aăâeêioôơuưy".contains(*c));
-            if (*ini == "gi" || *ini == "qu") && !rest_vowel && n > ic.len() {
-                continue;
+        if n < ic.len() || chars[..ic.len()] != ic[..] {
+            continue;
+        }
+        let rest = &chars[ic.len()..];
+        if rest.is_empty() {
+            // Consonants only: no tone yet, but "gi" is a whole word (gì).
+            if (tone == 0 && !whole) || *ini == "gi" {
+                return true;
             }
-            start = ic.len();
-            break;
+            continue;
+        }
+        if !vowel(rest[0]) || (*ini == "q") || (*ini == "qu" && rest[0] == 'u') {
+            continue;
+        }
+        if rhyme_ok(rest, strict, whole) {
+            return true;
+        }
+        // "giêng", "giết": the i of "gi" is also the i of "iê".
+        if *ini == "gi" && rest[0] == 'ê' {
+            let mut r = vec!['i'];
+            r.extend_from_slice(rest);
+            if rhyme_ok(&r, strict, whole) {
+                return true;
+            }
         }
     }
-    if start == 0 && n > 0 && !"aăâeêioôơuưy".contains(chars[0]) {
-        return false;
-    }
-    let mut v = start;
-    while v < n && "aăâeêioôơuưy".contains(chars[v]) {
-        v += 1;
-    }
-    let group: String = chars[start..v].iter().collect();
-    let fin: String = chars[v..].iter().collect();
-    if !group.is_empty() && !VOWELS.contains(&group.as_str()) {
-        return false;
-    }
-    if group.is_empty() && !fin.is_empty() && start < n {
-        return false;
-    }
-    if !FINALS.contains(&fin.as_str()) {
-        return false;
-    }
-    if matches!(fin.as_str(), "c" | "ch" | "p" | "t") && !matches!(tone, 0 | 1 | 5) {
-        return false;
-    }
-    true
+    false
+}
+
+/// Loose check used while keys are applied: marks may still be missing.
+fn valid(plain: &str, tone: u8) -> bool {
+    check(plain, tone, false, false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Did {
+    /// The key became a letter.
+    Letter,
+    /// The key put a mark or tone on the word.
+    Change,
+    /// The key was typed twice: the mark came off and the key stayed as a letter.
+    Undo,
 }
 
 /// The text for the keys of one word.
 pub fn render(keys: &[char], o: &Opts) -> String {
     let mut w = Word::default();
+    // What to show when the word is not Vietnamese: the keys as typed.
+    let mut raw: Vec<char> = vec![];
     let mut changed = false;
-    let mut undone = false;
+    // The word so far is on screen as Vietnamese, so a repeated key is an undo the user sees.
+    let mut seen = true;
+    // A tone undo (index in `raw`, key) that the next key may confirm.
+    let mut pending: Option<(usize, char)> = None;
     for &k in keys {
-        let before = w.ls.len();
-        let r = apply(&mut w, k, o);
-        changed |= r;
-        // A mark or tone typed twice: the user asked for the plain letters, keep them.
-        undone = r && w.ls.len() > before;
+        let lk = k.to_ascii_lowercase();
+        let did = apply(&mut w, k, o, seen);
+        raw.push(k);
+        match did {
+            Did::Undo => {
+                if o.method == Method::Telex && matches!(lk, 's' | 'f' | 'r' | 'x' | 'j') {
+                    // English doubles these letters (issue, error, offset): keep both keys
+                    // unless the same key comes once more ("asss" → "ass").
+                    pending = Some((raw.len() - 1, lk));
+                } else {
+                    // No English word has "aaa" or starts with "dd": the undo is on purpose.
+                    raw.pop();
+                    pending = None;
+                }
+            }
+            Did::Letter => {
+                if let Some((i, c)) = pending.take() {
+                    if c == lk {
+                        raw.remove(i);
+                    }
+                }
+            }
+            Did::Change => pending = None,
+        }
+        // "ưo" before another letter is always "ươ" (dduwocj, nguwoif).
+        let n = w.ls.len();
+        if n >= 3 && w.ls[n - 3].c == 'u' && w.ls[n - 3].m == Mark::Horn && w.ls[n - 2].c == 'o' && w.ls[n - 2].m == Mark::None && w.ls[n - 1].c.is_ascii_lowercase() && w.ls[n - 1].c != 'o' {
+            w.ls[n - 2].m = Mark::Horn;
+        }
+        changed |= did != Did::Letter;
+        seen = !o.spell || !changed || did == Did::Undo || check(&w.plain(), w.tone, true, false);
     }
-    let out = w.text(o.modern);
-    if o.spell && changed && !undone && !valid(&w.plain(), w.tone) {
-        return keys.iter().collect();
+    if !seen {
+        // "www" typed blind stays "www".
+        if keys.len() >= 3 && keys.iter().all(|k| k.eq_ignore_ascii_case(&'w')) {
+            return keys.iter().collect();
+        }
+        return raw.iter().collect();
     }
-    out
+    w.text(o.modern)
 }
 
 fn lit(w: &mut Word, k: char) {
     let lower = k.to_lowercase().next().unwrap_or(k);
-    w.ls.push(L { c: lower, up: k.is_uppercase(), m: Mark::None });
+    w.ls.push(L { c: lower, up: k.is_uppercase(), m: Mark::None, w: false });
 }
 
-/// Applies one key; true when it changed letters instead of adding one.
-fn apply(w: &mut Word, k: char, o: &Opts) -> bool {
+/// Applies one key. `seen`: the word is on screen as Vietnamese; if it is not (an English word
+/// shown as typed), a repeated key is a letter, not an undo ("cases", "uses").
+fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
     let lk = k.to_ascii_lowercase();
+    let ok = |c: &Word| !o.spell || valid(&c.plain(), c.tone);
     let tone = match (o.method, lk) {
         (Method::Telex, 's') => Some(1),
         (Method::Telex, 'f') => Some(2),
@@ -267,26 +353,28 @@ fn apply(w: &mut Word, k: char, o: &Opts) -> bool {
     if let Some(t) = tone {
         if w.has_vowel() {
             if t == 0 {
-                if w.tone != 0 {
+                if w.tone != 0 && seen {
                     w.tone = 0;
-                    return true;
+                    return Did::Change;
                 }
             } else if w.tone == t {
-                // Typed twice: take the tone off and keep the key.
-                w.tone = 0;
-                lit(w, k);
-                return true;
+                if seen {
+                    // Typed twice: take the tone off and keep the key.
+                    w.tone = 0;
+                    lit(w, k);
+                    return Did::Undo;
+                }
             } else {
                 let mut c = w.clone();
                 c.tone = t;
-                if !o.spell || valid(&c.plain(), t) {
+                if ok(&c) {
                     w.tone = t;
-                    return true;
+                    return Did::Change;
                 }
             }
         }
         lit(w, k);
-        return false;
+        return Did::Letter;
     }
     let mark: Option<(Mark, &[char])> = match (o.method, lk) {
         (Method::Telex, 'a') => Some((Mark::Hat, &['a'])),
@@ -300,82 +388,113 @@ fn apply(w: &mut Word, k: char, o: &Opts) -> bool {
     };
     let Some((mark, targets)) = mark else {
         lit(w, k);
-        return false;
+        return Did::Letter;
     };
     if mark == Mark::Bar {
-        if let Some(first) = w.ls.first_mut().filter(|l| l.c == 'd') {
-            if first.m == Mark::Bar {
-                first.m = Mark::None;
-                lit(w, k);
+        if w.ls.first().is_some_and(|l| l.c == 'd') {
+            if w.ls[0].m == Mark::Bar {
+                if seen {
+                    w.ls[0].m = Mark::None;
+                    lit(w, k);
+                    return Did::Undo;
+                }
             } else {
-                first.m = Mark::Bar;
+                let mut c = w.clone();
+                c.ls[0].m = Mark::Bar;
+                if ok(&c) {
+                    *w = c;
+                    return Did::Change;
+                }
             }
-            return true;
         }
         lit(w, k);
-        return false;
+        return Did::Letter;
     }
     let (s, e) = w.vowels();
     // Telex a/e/o only mark a vowel typed before them (aa → â); a fresh one is a new letter.
     if mark == Mark::Horn {
+        // Telex: a lone w that became ư, typed again, is w ("ww" → "w").
+        if o.method == Method::Telex && seen && e == w.ls.len() && e - s == 1 && w.ls[s].c == 'u' && w.ls[s].m == Mark::Horn && w.ls[s].w {
+            w.ls.pop();
+            lit(w, k);
+            return Did::Undo;
+        }
         // uo → ươ together; otherwise the last u, o or a (a takes a breve).
         let uo = (s..e.saturating_sub(1)).find(|&i| w.ls[i].c == 'u' && w.ls[i + 1].c == 'o');
         if let Some(i) = uo {
             if w.ls[i].m == Mark::Horn && w.ls[i + 1].m == Mark::Horn {
-                w.ls[i].m = Mark::None;
-                w.ls[i + 1].m = Mark::None;
+                if seen {
+                    w.ls[i].m = Mark::None;
+                    w.ls[i + 1].m = Mark::None;
+                    lit(w, k);
+                    return Did::Undo;
+                }
                 lit(w, k);
-                return true;
+                return Did::Letter;
             }
             let mut c = w.clone();
             c.ls[i].m = Mark::Horn;
             c.ls[i + 1].m = Mark::Horn;
-            if !o.spell || valid(&c.plain(), c.tone) {
+            if ok(&c) {
                 *w = c;
-                return true;
+                return Did::Change;
             }
         }
-        if let Some(i) = (s..e).rev().find(|&i| targets.contains(&w.ls[i].c)) {
+        // The last one that gives a word: "muaw" is mưa (not "muă"), "luuw" is lưu.
+        for i in (s..e).rev().filter(|&i| targets.contains(&w.ls[i].c)) {
             let want = if w.ls[i].c == 'a' { Mark::Breve } else { Mark::Horn };
             if w.ls[i].m == want {
-                w.ls[i].m = Mark::None;
+                if seen {
+                    w.ls[i].m = Mark::None;
+                    lit(w, k);
+                    return Did::Undo;
+                }
                 lit(w, k);
-                return true;
+                return Did::Letter;
+            }
+            if w.ls[i].m != Mark::None {
+                continue;
             }
             let mut c = w.clone();
             c.ls[i].m = want;
-            if !o.spell || valid(&c.plain(), c.tone) {
+            if ok(&c) {
                 *w = c;
-                return true;
+                return Did::Change;
             }
         }
         // Telex: w on its own is ư.
         if o.method == Method::Telex && s >= e {
             let mut c = w.clone();
-            c.ls.push(L { c: 'u', up: k.is_uppercase(), m: Mark::Horn });
-            if !o.spell || valid(&c.plain(), c.tone) {
+            c.ls.push(L { c: 'u', up: k.is_uppercase(), m: Mark::Horn, w: true });
+            if ok(&c) {
                 *w = c;
-                return true;
+                return Did::Change;
             }
         }
         lit(w, k);
-        return false;
+        return Did::Letter;
     }
     if let Some(i) = (s..e).rev().find(|&i| targets.contains(&w.ls[i].c)) {
         if w.ls[i].m == mark {
-            w.ls[i].m = Mark::None;
-            lit(w, k);
-            return true;
-        }
-        let mut c = w.clone();
-        c.ls[i].m = mark;
-        if !o.spell || valid(&c.plain(), c.tone) {
-            *w = c;
-            return true;
+            if seen {
+                w.ls[i].m = Mark::None;
+                lit(w, k);
+                return Did::Undo;
+            }
+        } else {
+            let mut c = w.clone();
+            c.ls[i].m = mark;
+            // Telex: a vowel typed again after other letters must finish a word ("vietje" is
+            // việt), or "data" would turn into "dât".
+            let far = o.method == Method::Telex && i + 1 < w.ls.len();
+            if ok(&c) && (!far || !o.spell || check(&c.plain(), c.tone, true, true)) {
+                *w = c;
+                return Did::Change;
+            }
         }
     }
     lit(w, k);
-    false
+    Did::Letter
 }
 
 /// One word being typed: its keys and what is on screen for it.
@@ -409,7 +528,9 @@ impl Typer {
     /// A letter (or a VNI digit). None: let the key through as it is.
     pub fn key(&mut self, k: char, o: &Opts) -> Option<Edit> {
         if self.keys.len() >= 24 {
-            self.reset();
+            // Too long to be a word: letters go through as typed until it ends.
+            self.keys.clear();
+            self.frozen = true;
         }
         if self.frozen {
             self.shown.push(k);
@@ -616,7 +737,7 @@ mod tests {
             ("ruwowuj", "rượu"),
             ("khuyeenx", "khuyễn"),
             ("oong", "ông"),
-            ("aanh", "ânh"),
+            ("aanh", "aanh"),
             ("ddoongf", "đồng"),
             ("thuowr", "thuở"),
             ("hufw", "hừ"),
@@ -792,5 +913,554 @@ mod tests {
     fn conversions() {
         assert_eq!(strip_marks("Tiếng Việt Đẹp"), "Tieng Viet Dep");
         assert_eq!(title_case("xin chào việt nam"), "Xin Chào Việt Nam");
+    }
+    fn run(keys: &str, o: &Opts) -> String {
+        render(&keys.chars().collect::<Vec<_>>(), o)
+    }
+
+    /// The keys that type one syllable, in the orders people use:
+    /// a) each mark right after its letter, the tone last ("dduwowcj");
+    /// b) the same with the tone before the final consonant ("dduwowjc");
+    /// c) the marks then the tone at the end of the word ("dduocwj");
+    /// d) the tone then the marks at the end ("dduocjw").
+    fn orders(syl: &str, m: Method) -> Vec<String> {
+        let mut tone = 0u8;
+        // (plain letter, mark key)
+        let mut ps: Vec<(char, Option<char>)> = vec![];
+        for c in syl.chars() {
+            let mut v = c;
+            'find: for cand in ['a', 'ă', 'â', 'e', 'ê', 'i', 'o', 'ô', 'ơ', 'u', 'ư', 'y'] {
+                for t in 1..=5u8 {
+                    if toned(cand, t) == c {
+                        v = cand;
+                        tone = t;
+                        break 'find;
+                    }
+                }
+            }
+            let (b, k) = match (v, m) {
+                ('â', Method::Telex) => ('a', Some('a')),
+                ('ê', Method::Telex) => ('e', Some('e')),
+                ('ô', Method::Telex) => ('o', Some('o')),
+                ('ă', Method::Telex) => ('a', Some('w')),
+                ('ơ', Method::Telex) => ('o', Some('w')),
+                ('ư', Method::Telex) => ('u', Some('w')),
+                ('đ', Method::Telex) => ('d', Some('d')),
+                ('â', Method::Vni) => ('a', Some('6')),
+                ('ê', Method::Vni) => ('e', Some('6')),
+                ('ô', Method::Vni) => ('o', Some('6')),
+                ('ă', Method::Vni) => ('a', Some('8')),
+                ('ơ', Method::Vni) => ('o', Some('7')),
+                ('ư', Method::Vni) => ('u', Some('7')),
+                ('đ', Method::Vni) => ('d', Some('9')),
+                (other, _) => (other, None),
+            };
+            ps.push((b, k));
+        }
+        let tk: Option<char> = (tone > 0).then(|| match m {
+            Method::Telex => ['s', 'f', 'r', 'x', 'j'][tone as usize - 1],
+            Method::Vni => (b'0' + tone) as char,
+        });
+        let last_vowel = ps.iter().rposition(|p| is_vowel(p.0)).unwrap_or(0);
+        let (mut a, mut b, mut c, mut d) = (String::new(), String::new(), String::new(), String::new());
+        let mut late: Vec<char> = vec![];
+        for (i, (l, k)) in ps.iter().enumerate() {
+            a.push(*l);
+            b.push(*l);
+            c.push(*l);
+            if let Some(k) = k {
+                a.push(*k);
+                b.push(*k);
+                if *l == 'd' {
+                    c.push(*k);
+                } else if !late.contains(k) {
+                    late.push(*k);
+                }
+            }
+            if i == last_vowel {
+                b.extend(tk);
+            }
+        }
+        a.extend(tk);
+        d.push_str(&c);
+        c.extend(late.iter());
+        c.extend(tk);
+        d.extend(tk);
+        d.extend(late.iter());
+        let stop = matches!(ps.last().map(|p| p.0), Some('c' | 'p' | 't' | 'h'));
+        let hat = late.iter().any(|k| matches!(k, 'a' | 'e' | 'o'));
+        let mut out = vec![a, b, d];
+        // Telex: a hat typed after a stop ending needs the tone first ("vietje"); "viete" alone
+        // is left as typed so that "data" stays English.
+        if !(m == Method::Telex && stop && hat) {
+            out.push(c);
+        }
+        out.dedup();
+        out
+    }
+
+    /// Real syllables for every rhyme family, tones written the modern way.
+    const SYLLABLES: &str = "
+        a á à ả ã ạ ba cá gà mả ngã lạ ác bạc sách gạch hai mái lại tám làm bạn màn ngang sáng hàng anh nhanh mạnh bánh cao sáo bảo tháp đạp bát mạt sau màu máy ngày tay
+        ắt bắc mặc năm nằm ăn bắn năng nặng bắp gặp mặt cắt tấc bậc tâm cấm sân gần lâng tầng cấp tập đất mật đâu cầu nấu cây mấy đầy
+        e mẹ bé séc em kém đen xẻng kẹp đẹp béo mèo hét về lễ ếch lệch đêm mềm bên đến lên bệnh kênh bếp nếp hết tết mệt kêu nếu
+        đi kí lì ỉ mĩ thị bia mía kịch thích tìm kim tin nhìn tinh mình kịp nhịp ít thịt dịu chịu việc tiệc kiếm tiêm tiền biển điện tiếng miệng tiếp hiệp viết biết việt nhiều chiều hiểu
+        có nhỏ lọ học móc nói hỏi xóm con tròn trong sóng họp góp ngọt hoa hoà toả khoác hoạch ngoài loại xoài ngoạm toán hoàn hoàng loãng hoành doanh ngoáo thoát hoạt xoay ngoáy hoặc ngoắc xoăn hoẵng thoắt khoẻ hoè khoen ngoẹo khoét loẹt
+        cô số độc tốc tôi mỗi hôm tôm bốn tôn không sông hộp tốt một mơ chờ sở mới lời cơm sớm lớn hơn lớp hợp ớt vợt
+        cũ thu lụa của múa chúc lục núi vui chùm cụm bún chung cùng úp chụp út phút tuy thuý huỷ luỹ khuya huỵch tuyn huynh tuýp huýt suýt khuỷu chuyện tuyên thuyền nguyễn tuyết nguyệt
+        tuần luân xuất luật khuâng khuấy thuế huệ khuếch huênh thuở huơ thuộc cuộc cuối tuổi buồm muốn buôn chuông uống chuột buốt
+        tư thứ chữ mưa cửa đứa mực sức gửi ngửi hừm hưng đừng đứt mứt lưu hưu cứu được nước người mười gươm bướm vườn lượn trường thương hướng cướp mượt lướt rượu hươu bươu
+        y ý kỹ mỹ yếm yên yến yểng yết yêu yếu
+        quá quả quà quý quỳ quỹ quýt quỳnh quyển quyết quốc quên quét quen quê quơ quở quẹo quào quạu quay quân quầng quất quây quăn quắt quăng quang quanh quan quai quách que
+        gì gỉ già giá giữ giếng giêng giết giờ giỏi giống giường giàu giấy giặt giáo giải giữa giúp giục giùm gìn giễu
+        nghe nghĩ nghề nghiêng nghiệp nghỉ ghế ghi ghét ghềnh kẻ kiểu khó nhớ phở thở trả chả đỏ đã đường vẫn những đặc chẳng nhất rằng pin xanh rừng sẽ vậy
+    ";
+
+    #[test]
+    fn round_trip_syllables() {
+        let mut bad = vec![];
+        let mut n = 0;
+        for syl in SYLLABLES.split_whitespace() {
+            n += 1;
+            for m in [Method::Telex, Method::Vni] {
+                let o = Opts { method: m, ..Default::default() };
+                for keys in orders(syl, m) {
+                    let got = run(&keys, &o);
+                    if got != syl {
+                        bad.push(format!("{m:?} {keys} -> {got} (want {syl})"));
+                    }
+                    // The Typer puts the same word on screen, key by key.
+                    let mut s = Screen::new(o);
+                    if s.keys(&keys) != syl {
+                        bad.push(format!("{m:?} typer {keys} -> {} (want {syl})", s.text));
+                    }
+                }
+            }
+        }
+        assert!(n >= 400, "only {n} syllables");
+        assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    #[test]
+    fn orders_helper() {
+        assert_eq!(orders("được", Method::Telex), ["dduwowcj", "dduwowjc", "dduocjw", "dduocwj"]);
+        assert_eq!(orders("việt", Method::Telex), ["vieetj", "vieejt", "vietje"]);
+        assert_eq!(orders("người", Method::Telex), ["nguwowif", "nguoifw", "nguoiwf"]);
+        assert_eq!(orders("trường", Method::Vni), ["tru7o7ng2", "tru7o72ng", "truong27", "truong72"]);
+    }
+
+    #[test]
+    fn tone_place_modern_and_classic() {
+        let modern = Opts::default();
+        let classic = Opts { modern: false, ..Default::default() };
+        for (k, m, c) in [
+            ("hoaf", "hoà", "hòa"),
+            ("thuys", "thuý", "thúy"),
+            ("khoer", "khoẻ", "khỏe"),
+            ("toar", "toả", "tỏa"),
+            ("huyr", "huỷ", "hủy"),
+            ("hoef", "hoè", "hòe"),
+            // With a final consonant, or with ê/â/ơ, both styles agree.
+            ("hoafn", "hoàn", "hoàn"),
+            ("thuyeenf", "thuyền", "thuyền"),
+            ("khoets", "khoét", "khoét"),
+            ("thuees", "thuế", "thuế"),
+            ("muaf", "mùa", "mùa"),
+            ("miaf", "mìa", "mìa"),
+            ("ngoaif", "ngoài", "ngoài"),
+            // "gi" and "qu": the i and the u belong to the consonant.
+            ("gif", "gì", "gì"),
+            ("giaf", "già", "già"),
+            ("giuwx", "giữ", "giữ"),
+            ("gieengs", "giếng", "giếng"),
+            ("quas", "quá", "quá"),
+            ("quar", "quả", "quả"),
+            ("quyeenr", "quyển", "quyển"),
+            ("quoocs", "quốc", "quốc"),
+            ("quys", "quý", "quý"),
+            ("quyr", "quỷ", "quỷ"),
+        ] {
+            assert_eq!(run(k, &modern), m, "modern {k}");
+            assert_eq!(run(k, &classic), c, "classic {k}");
+        }
+        let v = Opts { method: Method::Vni, ..classic };
+        assert_eq!(run("hoa2", &v), "hòa");
+        assert_eq!(run("thuy1", &v), "thúy");
+        assert_eq!(run("qua1", &v), "quá");
+    }
+
+    #[test]
+    fn upper_case() {
+        for (k, want) in [
+            ("Vieejt", "Việt"),
+            ("VIEEJT", "VIỆT"),
+            ("DDaay", "Đây"),
+            ("DDAAY", "ĐÂY"),
+            ("As", "Á"),
+            ("AS", "Á"),
+            ("aS", "á"),
+            ("Uwowcs", "Ước"),
+            ("OOng", "Ông"),
+            ("Ys", "Ý"),
+            ("W", "Ư"),
+            ("Tw", "Tư"),
+            ("NGUWOWIF", "NGƯỜI"),
+            ("HOAF", "HOÀ"),
+            ("Dduwowngf", "Đường"),
+            ("dD", "đ"),
+            ("Dd", "Đ"),
+            ("THUOWR", "THUỞ"),
+            ("Google", "Google"),
+            ("ISSUE", "ISSUE"),
+        ] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        assert_eq!(vni("Vie65t"), "Việt");
+        assert_eq!(vni("D9A6Y"), "ĐÂY");
+        assert_eq!(vni("A1"), "Á");
+    }
+
+    #[test]
+    fn undo_by_typing_twice() {
+        for (k, want) in [
+            ("ass", "as"),
+            ("aaa", "aa"),
+            ("ddd", "dd"),
+            ("aww", "aw"),
+            ("eee", "ee"),
+            ("uww", "uw"),
+            ("oww", "ow"),
+            ("ooo", "oo"),
+            ("ww", "w"),
+            ("aff", "af"),
+            ("arr", "ar"),
+            ("axx", "ax"),
+            ("ajj", "aj"),
+            ("uoww", "uow"),
+            // The same key once more is a plain letter: this is how "pass" and "off" are typed.
+            ("asss", "ass"),
+            ("assss", "asss"),
+            ("passs", "pass"),
+            ("offf", "off"),
+            ("aaaa", "aaa"),
+            ("eeee", "eee"),
+            ("dddd", "ddd"),
+            ("awww", "aww"),
+            // Other letters after an undo are plain too.
+            ("ddda", "dda"),
+            ("dddaa", "ddaa"),
+            ("neeed", "need"),
+            ("awwful", "awful"),
+            ("xooong", "xoong"),
+            ("seee", "see"),
+            ("boook", "book"),
+            // Not undos: the word goes on.
+            ("ddaa", "đâ"),
+            ("ddaay", "đây"),
+            ("aas", "ấ"),
+            // z takes the tone off.
+            ("asz", "a"),
+            ("hoafz", "hoa"),
+            ("vieejtz", "viêt"),
+            // A different tone replaces the old one.
+            ("asf", "à"),
+            ("vieetjs", "viết"),
+        ] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        for (k, want) in [("a11", "a1"), ("a66", "a6"), ("d99", "d9"), ("a88", "a8"), ("u77", "u7"), ("a111", "a11"), ("d999", "d99"), ("d99a", "d9a"), ("a10", "a"), ("a12", "à"), ("o66", "o6"), ("e66", "e6"), ("o77", "o7")] {
+            assert_eq!(vni(k), want, "vni keys {k}");
+        }
+    }
+
+    #[test]
+    fn english_stays_as_typed() {
+        let words = "
+            class windows issue user error express access offset process follow password terraform docker redis server select insert cluster release buffer
+            the and for you with that have from they will would their what about which when make like time just know take people into year your good some could them other than then
+            look only come over think also back after work first well way even new want because any give day are were not but all get got can may should where why who many much few each every both
+            between through during before under again further once file name type value code map key set string int float bool null true false return function const let import export async await try catch throw
+            result option config client request response header body query path route index table column field record admin login logout token session cache worker job task event message log debug info warn trace check build run start stop deploy
+            kafka linux github commit push pull merge branch review fix bug feature version update install remove delete create read write open close save load print format parse json yaml html css python java script node react api http https url port
+            database sql mysql postgres email phone address city street office meeting project report budget plan team member manager staff offer stuff app add zoo book food need feel week free three screen green cool tool pool school
+            uses cases bases users errors issues classes passes address success session message offline suffix prefix syntax matrix array assert struct static public private proxy www wifi view review world word window while white write
+            email image small still style title total track train under until using valid video visit voice watch water where width yield youth zero zone
+        ";
+        let mut bad = vec![];
+        let mut n = 0;
+        for w in words.split_whitespace() {
+            n += 1;
+            let mut s = Screen::new(Opts::default());
+            if s.keys(w) != w {
+                bad.push(format!("{w} -> {}", s.text));
+            }
+            // The same word with a capital, and in VNI (where letters are never marks).
+            let cap = title_case(w);
+            if t(&cap) != cap {
+                bad.push(format!("{cap} -> {}", t(&cap)));
+            }
+            if vni(w) != w {
+                bad.push(format!("vni {w} -> {}", vni(w)));
+            }
+        }
+        assert!(n >= 250, "only {n} words");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// English words whose Telex keys spell a possible Vietnamese syllable do convert, as in
+    /// every Telex keyboard; typing the tone key twice gives the English word ("iss" → "is").
+    /// A doubled s/f/r/x/j that ends such a word is read as that undo: "pass" → "pas", and one
+    /// more key gives "pass".
+    #[test]
+    fn english_that_is_vietnamese_in_telex() {
+        for (k, want) in [
+            ("how", "hơ"),
+            ("as", "á"),
+            ("is", "í"),
+            ("us", "ú"),
+            ("has", "há"),
+            ("was", "ứa"),
+            ("or", "ỏ"),
+            ("if", "ì"),
+            ("of", "ò"),
+            ("this", "thí"),
+            ("its", "ít"),
+            ("test", "tét"),
+            ("list", "lít"),
+            ("most", "mót"),
+            ("must", "mút"),
+            ("host", "hót"),
+            ("rust", "rút"),
+            ("did", "đi"),
+            ("var", "vả"),
+            ("row", "rơ"),
+            ("now", "nơ"),
+            ("two", "tưo"),
+            ("see", "sê"),
+            ("too", "tô"),
+            ("been", "bên"),
+            ("soon", "sôn"),
+            ("moon", "môn"),
+            ("room", "rôm"),
+            ("keep", "kêp"),
+            ("tree", "trê"),
+            ("door", "dổ"),
+            ("here", "hể"),
+            ("there", "thể"),
+            ("these", "thế"),
+            ("more", "moẻ"),
+            ("does", "doé"),
+            ("mongo", "mông"),
+            ("queue", "quêu"),
+            ("nginx", "ngĩn"),
+            ("trust", "trút"),
+            ("wrong", "ưởng"),
+            ("pass", "pas"),
+            ("less", "les"),
+            ("miss", "mis"),
+            ("boss", "bos"),
+            ("loss", "los"),
+            ("diff", "dif"),
+            ("off", "of"),
+        ] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        // The way out, for each kind.
+        for (k, want) in [("iss", "is"), ("hass", "has"), ("orr", "or"), ("thiss", "this"), ("passs", "pass"), ("lesss", "less"), ("difff", "diff"), ("seee", "see"), ("tooo", "too"), ("howw", "how"), ("testt", "testt")] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+    }
+
+    #[test]
+    fn uo_with_horn() {
+        for (k, want) in [
+            // "ươ" at the end of a word after a consonant is written "uơ".
+            ("thuowr", "thuở"),
+            ("thuwowr", "thuở"),
+            ("huow", "huơ"),
+            ("quow", "quơ"),
+            ("uow", "ươ"),
+            // One more letter brings the horn on the u back.
+            ("dduwowcj", "được"),
+            ("nguwowif", "người"),
+            ("muwowjn", "mượn"),
+            ("thuowng", "thương"),
+            ("ruwowuj", "rượu"),
+            ("huwowu", "hươu"),
+            // "uwo" is enough when a letter follows.
+            ("dduwocj", "được"),
+            ("nuwocs", "nước"),
+            ("nguwoif", "người"),
+            ("truwongf", "trường"),
+            ("ruwouj", "rượu"),
+            // One w marks the right vowel.
+            ("muaw", "mưa"),
+            ("luuw", "lưu"),
+            ("cuuws", "cứu"),
+            ("guiwr", "gửi"),
+            ("hoawcj", "hoặc"),
+            ("quawn", "quăn"),
+        ] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        assert_eq!(vni("thuo73"), "thuở");
+        assert_eq!(vni("d9u7oc5"), "được");
+        assert_eq!(vni("mua7"), "mưa");
+        assert_eq!(vni("luu7"), "lưu");
+        // Typed key by key the screen follows: "muợ" becomes "mượn".
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("muwowj"), "muợ");
+        assert_eq!(s.keys("n"), "mượn");
+        assert_eq!(s.keys("<"), "mượ");
+        assert_eq!(s.keys("n"), "mượn");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("thuwowng<<"), "thươ");
+        assert_eq!(s.keys("r"), "thuở");
+    }
+
+    #[test]
+    fn spell_check() {
+        // Rhymes that do not exist are not Vietnamese.
+        for k in ["win", "wit", "yes", "ties", "qus", "data", "kem5"] {
+            assert_eq!(t(k), k, "keys {k}");
+        }
+        // c, ch, p, t take sắc and nặng only.
+        for (k, want) in [("cacs", "các"), ("cacj", "cạc"), ("cacf", "cacf"), ("sachr", "sachr"), ("hopx", "hopx"), ("matf", "matf"), ("mats", "mát")] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        // Without the check every key is applied.
+        let o = Opts { spell: false, ..Default::default() };
+        assert_eq!(run("cacf", &o), "càc");
+        assert_eq!(run("class", &o), "clas");
+        assert_eq!(run("yes", &o), "ýe");
+    }
+
+    /// A small generator (LCG): the same sequences on every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    #[test]
+    fn random_keys_and_backspaces() {
+        for (m, alphabet) in [(Method::Telex, "adeouwsfrxjzngtchiy<<<"), (Method::Vni, "adeoungtchiy0123456789<<<")] {
+            let abc: Vec<char> = alphabet.chars().collect();
+            let mut rng = Lcg(20240607);
+            for round in 0..4000 {
+                let o = Opts { method: m, modern: round % 2 == 0, spell: round % 5 != 0 };
+                let mut ty = Typer::default();
+                let mut screen = String::new();
+                let mut typed = String::new();
+                let mut plain = true;
+                for _ in 0..1 + rng.next(14) {
+                    let mut k = abc[rng.next(abc.len())];
+                    if rng.next(7) == 0 {
+                        k = k.to_ascii_uppercase();
+                    }
+                    typed.push(k);
+                    if k == '<' {
+                        plain = false;
+                        screen.pop();
+                        ty.backspace(&o);
+                    } else {
+                        match ty.key(k, &o) {
+                            None => screen.push(k),
+                            Some(e) => {
+                                assert!(e.back <= screen.chars().count(), "{m:?} {typed}: deletes more than the word");
+                                for _ in 0..e.back {
+                                    screen.pop();
+                                }
+                                screen.push_str(&e.text);
+                            }
+                        }
+                    }
+                    assert_eq!(ty.shown(), screen, "{m:?} keys {typed}");
+                    // Without a Backspace the screen is the word built from all the keys.
+                    if plain {
+                        assert_eq!(screen, run(&typed, &o), "{m:?} keys {typed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_words_survive_backspace() {
+        // Delete the end of a real word and type it again: the same word comes back.
+        let syls: Vec<&str> = SYLLABLES.split_whitespace().collect();
+        let mut rng = Lcg(7);
+        for m in [Method::Telex, Method::Vni] {
+            let o = Opts { method: m, ..Default::default() };
+            for syl in &syls {
+                let keys = &orders(syl, m)[0];
+                let n = syl.chars().count();
+                let cut = 1 + rng.next(n);
+                let mut s = Screen::new(o);
+                s.keys(keys);
+                s.keys(&"<".repeat(cut));
+                let left: String = syl.chars().take(n - cut).collect();
+                assert_eq!(s.text, left, "{syl} minus {cut}");
+                // Plain letters and one tone finish it again.
+                let rest: String = syl.chars().skip(n - cut).collect();
+                let again = keys_for(&rest, m);
+                let again: String = again.iter().collect();
+                s.keys(&again);
+                assert_eq!(s.ty.shown(), s.text, "{syl}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_words_freeze() {
+        // Past 24 keys the letters go through as typed and the screen stays whole.
+        let mut s = Screen::new(Opts::default());
+        let long = "nghieengnghieengnghieengaasaas";
+        s.keys(long);
+        assert_eq!(s.text, long);
+        assert_eq!(s.ty.shown(), s.text);
+        s.keys("<<<as");
+        assert_eq!(s.text, "nghieengnghieengnghieengaasas");
+        assert_eq!(s.ty.shown(), s.text);
+        // A new word works again.
+        s.ty.reset();
+        s.text.clear();
+        assert_eq!(s.keys("vieejt"), "việt");
+        // 40 keys of marks and undos.
+        let mut s = Screen::new(Opts::default());
+        s.keys(&"aw".repeat(20));
+        assert_eq!(s.ty.shown(), s.text);
+        let mut s = Screen::new(Opts { method: Method::Vni, ..Default::default() });
+        s.keys(&"a1".repeat(20));
+        assert_eq!(s.ty.shown(), s.text);
+    }
+
+    #[test]
+    fn backspace_more_cases() {
+        // Backspace on an empty word, and more of them than letters.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("<<as<<<"), "");
+        assert_eq!(s.keys("vieejt"), "việt");
+        // After an undo.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("ass<"), "a");
+        assert_eq!(s.keys("s"), "á");
+        // An English word that was given back, edited, then finished.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("issue<<"), "iss");
+        assert_eq!(s.keys("ue"), "issue");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("windows<<<"), "wind");
+        assert_eq!(s.keys("ow"), "window");
+        // Upper case survives.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("VIEEJT<"), "VIỆ");
+        assert_eq!(s.keys("T"), "VIỆT");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("DDuwowngf<<<<"), "Đ");
+        assert_eq!(s.keys("i"), "Đi");
     }
 }
