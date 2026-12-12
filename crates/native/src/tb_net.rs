@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -592,14 +592,52 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
-fn save_saved(s: &Saved) {
+/// How long the settings must stay unchanged before they are written (typing is not saved per key).
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// Every save takes a number; a write whose number is not above the last one written is dropped,
+/// so an older save that runs late never overwrites a newer file.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
+
+fn next_save_seq() -> u64 {
+    SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Writes `text` atomically unless a save numbered `seq` or later already ran.
+/// Returns whether it wrote.
+fn write_if_newest(path: &std::path::Path, seq: u64, text: &str) -> bool {
+    let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last {
+        return false;
+    }
+    *last = seq;
+    crate::theme::write_atomic(path, text).is_ok()
+}
+
+/// Saves the settings: on a worker thread, or on this one when `wait` (closing the page).
+fn save_saved(s: &Saved, wait: bool) {
     // A screenshot run never writes the user's settings.
     if shot_mode() {
         return;
     }
-    if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(saved_path(), t);
+    let Ok(text) = serde_json::to_string_pretty(s) else { return };
+    let seq = next_save_seq();
+    let path = saved_path();
+    if wait {
+        write_if_newest(&path, seq, &text);
+    } else {
+        std::thread::spawn(move || {
+            write_if_newest(&path, seq, &text);
+        });
     }
+}
+
+/// When a change first seen at `dirty_since` is due to be saved: `None` if it is due now,
+/// else how long to wait.
+fn save_wait(dirty_since: Instant, now: Instant) -> Option<Duration> {
+    let age = now.saturating_duration_since(dirty_since);
+    if age >= SAVE_DEBOUNCE { None } else { Some(SAVE_DEBOUNCE - age) }
 }
 
 /// Puts `v` first in a recent list (no repeats, at most `MAX_RECENT`).
@@ -893,6 +931,8 @@ fn adapters() -> Result<Vec<Adapter>, String> {
 pub struct State {
     s: Saved,
     last_saved: Saved,
+    /// When the settings last changed without being written yet (debounced save).
+    dirty_since: Option<Instant>,
     dns_rx: Option<(String, mpsc::Receiver<DnsResult>, Instant)>,
     dns: Option<DnsResult>,
     port: Option<PortJob>,
@@ -905,7 +945,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
-        State { last_saved: s.clone(), s, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true }
+        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true }
     }
 }
 
@@ -1071,9 +1111,21 @@ impl State {
         });
         self.focus_once = false;
 
+        // Debounced: each change restarts the clock; the write happens off the UI thread once the
+        // settings have been still for SAVE_DEBOUNCE.
+        let now = Instant::now();
         if self.s != self.last_saved {
             self.last_saved = self.s.clone();
-            save_saved(&self.s);
+            self.dirty_since = Some(now);
+        }
+        if let Some(since) = self.dirty_since {
+            match save_wait(since, now) {
+                None => {
+                    self.dirty_since = None;
+                    save_saved(&self.s, false);
+                }
+                Some(wait) => ctx.request_repaint_after(wait),
+            }
         }
     }
 
@@ -1656,6 +1708,10 @@ impl Drop for State {
         if let Some(j) = &self.port {
             j.cancel.store(true, Ordering::SeqCst);
         }
+        // Flush a save still waiting out the debounce (on this thread, so it lands before exit).
+        if self.dirty_since.take().is_some() || self.s != self.last_saved {
+            save_saved(&self.s, true);
+        }
     }
 }
 
@@ -1836,6 +1892,33 @@ mod tests {
         assert_eq!(v.len(), MAX_RECENT);
         assert_eq!(v[0], "h5");
         assert_eq!(v.iter().filter(|x| *x == "h5").count(), 1);
+    }
+
+    #[test]
+    fn save_debounce_timing() {
+        let t0 = Instant::now();
+        assert_eq!(save_wait(t0, t0), Some(SAVE_DEBOUNCE));
+        assert_eq!(save_wait(t0, t0 + Duration::from_millis(300)), Some(Duration::from_millis(500)));
+        assert_eq!(save_wait(t0, t0 + SAVE_DEBOUNCE), None);
+        assert_eq!(save_wait(t0, t0 + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn older_save_never_overwrites_newer() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-net-test-{}", std::process::id()));
+        let path = dir.join("native-tb-net.json");
+        let old = next_save_seq();
+        let new = next_save_seq();
+        assert!(write_if_newest(&path, new, "new"));
+        assert!(!write_if_newest(&path, old, "old"));
+        assert!(!write_if_newest(&path, new, "again"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let newer = next_save_seq();
+        assert!(write_if_newest(&path, newer, "newer"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+        // No temp file is left next to it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
