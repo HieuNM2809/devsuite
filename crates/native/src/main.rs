@@ -51,6 +51,7 @@ mod toolbox;
 #[allow(dead_code)] mod tb_text;
 #[allow(dead_code)] mod tb_timer;
 #[allow(dead_code)] mod tb_format;
+#[allow(dead_code)] mod tb_net;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
