@@ -128,40 +128,132 @@ fn fold(s: &str) -> String {
         .collect()
 }
 
+/// How many recently opened pages are remembered.
+const RECENT_MAX: usize = 5;
+/// The star of a pinned page.
+const STAR: Color32 = Color32::from_rgb(234, 179, 8);
+
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
+    /// The open page; `None` shows the overview of every page.
     #[serde(default)]
     page: Option<String>,
     /// The list folded to icons by the user (it also folds on its own when narrow).
     #[serde(default)]
     folded: bool,
+    /// Pinned page ids, in the order they were pinned.
+    #[serde(default)]
+    pinned: Vec<String>,
+    /// Recently opened page ids, newest first.
+    #[serde(default)]
+    recent: Vec<String>,
 }
 
 fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-toolbox.json")
 }
 
+/// Known pages from saved ids, without unknown or repeated ones.
+fn pages_from_ids(ids: &[String], max: usize) -> Vec<Page> {
+    let mut out = Vec::new();
+    for pg in ids.iter().filter_map(|s| Page::from_id(s)) {
+        if !out.contains(&pg) && out.len() < max {
+            out.push(pg);
+        }
+    }
+    out
+}
+
+/// Pins `pg`, or unpins it when it is pinned; gives whether it is pinned now.
+fn toggle_pin(pinned: &mut Vec<Page>, pg: Page) -> bool {
+    if let Some(i) = pinned.iter().position(|x| *x == pg) {
+        pinned.remove(i);
+        false
+    } else {
+        pinned.push(pg);
+        true
+    }
+}
+
+/// Puts `pg` first among the recent pages, keeping at most `RECENT_MAX`.
+fn push_recent(recent: &mut Vec<Page>, pg: Page) {
+    recent.retain(|x| *x != pg);
+    recent.insert(0, pg);
+    recent.truncate(RECENT_MAX);
+}
+
+/// The recent pages worth a section of their own: those not already pinned.
+fn recent_extra(recent: &[Page], pinned: &[Page]) -> Vec<Page> {
+    recent.iter().copied().filter(|x| !pinned.contains(x)).collect()
+}
+
+/// The pages the filter keeps, in the order the list shows them (group by group).
+fn nav_order(filter: &str) -> Vec<Page> {
+    Group::ALL.iter().flat_map(|g| Page::ALL.iter().copied().filter(move |pg| pg.group() == *g && pg.matches(filter))).collect()
+}
+
+/// The search cursor moved by `delta` among `n` matches, wrapping.
+fn move_cursor(cur: usize, n: usize, delta: isize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    (cur.min(n - 1) as isize + delta).rem_euclid(n as isize) as usize
+}
+
 pub struct Toolbox {
-    page: Page,
+    /// The open page; `None` shows the overview.
+    page: Option<Page>,
     pages: Pages,
     filter: String,
     folded: bool,
     focus_filter: bool,
+    pinned: Vec<Page>,
+    recent: Vec<Page>,
+    /// The highlighted match while the search box has focus (Enter opens it).
+    cursor: usize,
+    /// Scroll the highlighted match into view on the next frame.
+    scroll_cursor: bool,
+    /// The search box had focus last frame.
+    search_focus: bool,
+    /// The full list shown for a search although the list is folded to icons.
+    peek: bool,
 }
 
 impl Toolbox {
     pub fn new() -> Self {
         let saved: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
         // Screenshot runs can pick the page.
-        let page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s)).or_else(|| saved.page.as_deref().and_then(Page::from_id)).unwrap_or(Page::ALL[0]);
-        Toolbox { page, pages: Pages::default(), filter: String::new(), folded: saved.folded, focus_filter: false }
+        let env_page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s));
+        Self::from_saved(saved, env_page)
+    }
+
+    fn from_saved(saved: Saved, env_page: Option<Page>) -> Self {
+        let page = env_page.or_else(|| saved.page.as_deref().and_then(Page::from_id));
+        Toolbox {
+            page,
+            pages: Pages::default(),
+            filter: String::new(),
+            folded: saved.folded,
+            focus_filter: false,
+            pinned: pages_from_ids(&saved.pinned, Page::ALL.len()),
+            recent: pages_from_ids(&saved.recent, RECENT_MAX),
+            cursor: 0,
+            scroll_cursor: false,
+            search_focus: false,
+            peek: false,
+        }
+    }
+
+    fn to_saved(&self) -> Saved {
+        let ids = |v: &[Page]| v.iter().map(|p| p.id().to_string()).collect();
+        Saved { page: self.page.map(|p| p.id().to_string()), folded: self.folded, pinned: ids(&self.pinned), recent: ids(&self.recent) }
     }
 
     fn save(&self) {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || cfg!(test) {
             return;
         }
-        if let Ok(t) = serde_json::to_string(&Saved { page: Some(self.page.id().to_string()), folded: self.folded }) {
+        if let Ok(t) = serde_json::to_string(&self.to_saved()) {
             let path = saved_path();
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, t).is_ok() {
@@ -178,127 +270,176 @@ impl Toolbox {
     }
 
     fn select(&mut self, page: Page) {
-        if self.page != page {
-            self.page = page;
+        self.peek = false;
+        let before = (self.page, self.recent.clone());
+        self.page = Some(page);
+        push_recent(&mut self.recent, page);
+        if before != (self.page, self.recent.clone()) {
             self.save();
         }
     }
 
+    fn go_home(&mut self) {
+        if self.page.is_some() {
+            self.page = None;
+            self.save();
+        }
+    }
+
+    fn toggle_pin(&mut self, pg: Page) {
+        toggle_pin(&mut self.pinned, pg);
+        self.save();
+    }
+
     /// The page `step` places after the current one among those the filter shows, wrapping.
+    /// From the overview, forward is the first page and back the last.
     fn step(&self, step: isize) -> Page {
-        let shown: Vec<Page> = Page::ALL.iter().copied().filter(|p| p.matches(&self.filter)).collect();
-        let list = if shown.is_empty() { Page::ALL.to_vec() } else { shown };
-        let i = list.iter().position(|p| *p == self.page).map(|i| i as isize).unwrap_or(-1);
+        let shown = nav_order(&self.filter);
+        let list = if shown.is_empty() { nav_order("") } else { shown };
         let n = list.len() as isize;
+        let i = match self.page.and_then(|cur| list.iter().position(|p| *p == cur)) {
+            Some(i) => i as isize,
+            None => return if step >= 0 { list[0] } else { list[(n - 1) as usize] },
+        };
         list[((i + step).rem_euclid(n)) as usize]
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // Ctrl+PageUp / Ctrl+PageDown: previous / next page.
-        let (prev, next) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::CTRL, egui::Key::PageUp), i.consume_key(egui::Modifiers::CTRL, egui::Key::PageDown)));
+        // Ctrl+PageUp / Ctrl+PageDown: previous / next page. Ctrl+Shift+F: the search box
+        // (Ctrl+K is the app's command palette, Ctrl+F belongs to the pages).
+        let (prev, next, find) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::PageUp),
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::PageDown),
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F),
+            )
+        });
         if prev {
             self.select(self.step(-1));
         } else if next {
             self.select(self.step(1));
         }
+        if find {
+            self.focus_filter = true;
+            self.peek = true;
+        }
 
         let page = self.page;
-        let mut fold_click = false;
+        let (mut fold_click, mut home_click) = (false, false);
         kit::app_header(ui, p, "zap", t("Tiện ích"), ACCENT, |ui| {
             ui.label(RichText::new("›").size(15.0).color(p.fg3));
-            crate::icons::show(ui, page.icon(), 16.0, p.fg2);
-            ui.label(RichText::new(page.name()).size(14.0).strong().color(p.fg));
-            let rest = ui.available_width();
-            if rest > 360.0 {
-                ui.label(RichText::new(kit::elide(ui, page.desc(), rest - 120.0, 12.5)).size(12.5).color(p.fg3));
+            match page {
+                Some(page) => {
+                    crate::icons::show(ui, page.icon(), 16.0, p.fg2);
+                    ui.label(RichText::new(page.name()).size(14.0).strong().color(p.fg));
+                    let rest = ui.available_width();
+                    if rest > 400.0 {
+                        ui.label(RichText::new(kit::elide(ui, page.desc(), rest - 160.0, 12.5)).size(12.5).color(p.fg3));
+                    }
+                }
+                None => {
+                    crate::icons::show(ui, "home", 16.0, p.fg2);
+                    ui.label(RichText::new(t("Tất cả tiện ích")).size(14.0).strong().color(p.fg));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tip = if self.folded { t("Hiện danh sách tiện ích") } else { t("Thu gọn danh sách tiện ích") };
                 if kit::btn(ui, p, "menu", "").on_hover_text(tip).clicked() {
                     fold_click = true;
                 }
+                if page.is_some() && kit::btn(ui, p, "home", "").on_hover_text(t("Tất cả tiện ích")).clicked() {
+                    home_click = true;
+                }
             });
         });
         if fold_click {
             self.folded = !self.folded;
+            self.peek = false;
             self.save();
         }
+        if home_click {
+            self.go_home();
+        }
 
-        let icons_only = self.folded || ui.available_width() < FOLD_BELOW;
+        let icons_only = (self.folded || ui.available_width() < FOLD_BELOW) && !self.peek;
         let w = if icons_only { LIST_ICONS_W } else { LIST_W };
         egui::Panel::left("toolbox-list")
             .resizable(false)
             .exact_size(w)
             .frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 8, right: 8, top: 10, bottom: 8 }))
             .show(ui, |ui| self.list_ui(ui, p, icons_only));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            let page = self.page;
-            ui.push_id(page.id(), |ui| self.pages.ui(page, ui, p));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.page {
+            Some(page) => {
+                ui.push_id(page.id(), |ui| self.pages.ui(page, ui, p));
+            }
+            None => self.overview_ui(ui, p),
         });
+    }
+
+    /// The right-click menu of a page in the list or the overview: pin or unpin it.
+    fn pin_menu(&mut self, resp: &egui::Response, pg: Page) {
+        let pinned = self.pinned.contains(&pg);
+        let mut toggle = false;
+        resp.context_menu(|ui| {
+            if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
+                toggle = true;
+                ui.close();
+            }
+        });
+        if toggle {
+            self.toggle_pin(pg);
+        }
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui, p: &Palette, icons_only: bool) {
         if icons_only {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for g in Group::ALL {
-                    let pages: Vec<Page> = Page::ALL.iter().copied().filter(|pg| pg.group() == g).collect();
-                    if pages.is_empty() {
-                        continue;
-                    }
-                    ui.add_space(4.0);
-                    for pg in pages {
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                        let on = pg == self.page;
-                        let (h, _) = kit::anim(ui, &resp);
-                        let fill = if on { kit::mix(p.bg2, ACCENT, 0.16) } else { kit::mix(p.panel, p.bg3, h) };
-                        ui.painter().rect_filled(rect, 7.0, fill);
-                        crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)), pg.icon(), 18.0, if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) });
-                        if resp.on_hover_text(format!("{}\n{}", pg.name(), pg.desc())).clicked() {
-                            self.select(pg);
-                        }
-                    }
-                    ui.add_space(2.0);
-                    let y = ui.cursor().top();
-                    ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, Stroke::new(1.0, p.border));
-                    ui.add_space(3.0);
-                }
-            });
+            self.icons_ui(ui, p);
             return;
         }
 
-        // Search: Ctrl+F on the list's own page would clash with pages that use it, so the
-        // box is reached by click or Ctrl+Shift+P-free typing; Enter opens the first match.
+        // Search: Ctrl+F on the list's own page would clash with pages that use it, so the box
+        // is reached by click or Ctrl+Shift+F. Up/Down move the highlight among the matches,
+        // Enter opens it (the first match by default), Esc clears.
+        let search_id = egui::Id::NULL.with("toolbox-search");
+        let had_focus = ui.memory(|m| m.has_focus(search_id));
+        let (down, up) = if had_focus {
+            ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)))
+        } else {
+            (false, false)
+        };
         let resp = ui.add_sized(
             [ui.available_width(), 30.0],
-            egui::TextEdit::singleline(&mut self.filter).hint_text(t("Tìm tiện ích…")).margin(egui::Margin::symmetric(8, 7)),
+            egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin::symmetric(8, 7)),
         );
         if self.focus_filter {
             resp.request_focus();
             self.focus_filter = false;
         }
-        let shown: Vec<Page> = Page::ALL.iter().copied().filter(|pg| pg.matches(&self.filter)).collect();
-        if resp.has_focus() || resp.lost_focus() {
-            let (enter, esc, down, up) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp)));
-            if enter && resp.lost_focus() {
-                if let Some(first) = shown.first() {
-                    self.select(*first);
+        if resp.changed() {
+            self.cursor = 0;
+        }
+        let shown = nav_order(&self.filter);
+        if down || up {
+            self.cursor = move_cursor(self.cursor, shown.len(), if down { 1 } else { -1 });
+            self.scroll_cursor = true;
+        }
+        if resp.lost_focus() {
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if enter {
+                if let Some(pg) = shown.get(self.cursor.min(shown.len().saturating_sub(1))).copied() {
+                    self.select(pg);
                 }
             }
             if esc {
                 self.filter.clear();
+                self.peek = false;
             }
-            if down || up {
-                if let Some(i) = shown.iter().position(|pg| *pg == self.page) {
-                    let n = shown.len();
-                    let j = if down { (i + 1) % n } else { (i + n - 1) % n };
-                    self.select(shown[j]);
-                } else if let Some(first) = shown.first() {
-                    self.select(*first);
-                }
-            }
+            self.cursor = 0;
         }
+        self.search_focus = resp.has_focus();
         ui.add_space(6.0);
 
+        let searching = !self.filter.trim().is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if shown.is_empty() {
                 ui.add_space(24.0);
@@ -311,6 +452,30 @@ impl Toolbox {
                 });
                 return;
             }
+            if !searching {
+                if !self.pinned.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(t("GHIM")).size(10.5).strong().color(p.fg3));
+                    ui.add_space(2.0);
+                    for pg in self.pinned.clone() {
+                        self.list_row(ui, p, pg, false);
+                    }
+                }
+                let recent = recent_extra(&self.recent, &self.pinned);
+                if !recent.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(t("GẦN ĐÂY")).size(10.5).strong().color(p.fg3));
+                    ui.add_space(2.0);
+                    for pg in recent {
+                        let resp = self.compact_row(ui, p, pg);
+                        if resp.clicked() {
+                            self.select(pg);
+                        }
+                        self.pin_menu(&resp, pg);
+                    }
+                }
+            }
+            let hi = if self.search_focus { shown.get(self.cursor.min(shown.len() - 1)).copied() } else { None };
             for g in Group::ALL {
                 let pages: Vec<Page> = shown.iter().copied().filter(|pg| pg.group() == g).collect();
                 if pages.is_empty() {
@@ -320,41 +485,217 @@ impl Toolbox {
                 ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
                 ui.add_space(2.0);
                 for pg in pages {
-                    if self.row(ui, p, pg).clicked() {
-                        self.select(pg);
-                    }
+                    self.list_row(ui, p, pg, hi == Some(pg));
                 }
             }
             ui.add_space(10.0);
             ui.label(RichText::new(t("Ctrl+PageUp / PageDown: chuyển tiện ích")).size(11.0).color(p.fg3));
+            ui.label(RichText::new(t("Ctrl+Shift+F: tìm · ↑ ↓ Enter: mở")).size(11.0).color(p.fg3));
         });
     }
 
-    /// A page row: icon, name and one line of description; the open page has an accent bar.
-    fn row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-        let on = pg == self.page;
+    /// A full row with its pin star; opens the page or toggles the pin.
+    fn list_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) {
+        let (resp, star) = self.row(ui, p, pg, hi);
+        if hi && self.scroll_cursor {
+            resp.scroll_to_me(None);
+            self.scroll_cursor = false;
+        }
+        if star {
+            self.toggle_pin(pg);
+        } else if resp.clicked() {
+            self.select(pg);
+        }
+        self.pin_menu(&resp, pg);
+    }
+
+    /// The folded list: a search button, pinned pages, then every page by group, as icons.
+    fn icons_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+            let (h, _) = kit::anim(ui, &resp);
+            ui.painter().rect_filled(rect, 7.0, kit::mix(p.panel, p.bg3, h));
+            crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(17.0)), "search", 17.0, kit::mix(p.fg2, p.fg, h));
+            if resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)")).clicked() {
+                self.peek = true;
+                self.focus_filter = true;
+            }
+            self.icons_sep(ui, p);
+            if !self.pinned.is_empty() {
+                for pg in self.pinned.clone() {
+                    self.icon_row(ui, p, pg);
+                }
+                self.icons_sep(ui, p);
+            }
+            for g in Group::ALL {
+                let pages: Vec<Page> = Page::ALL.iter().copied().filter(|pg| pg.group() == g).collect();
+                if pages.is_empty() {
+                    continue;
+                }
+                for pg in pages {
+                    self.icon_row(ui, p, pg);
+                }
+                self.icons_sep(ui, p);
+            }
+        });
+    }
+
+    fn icons_sep(&self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(2.0);
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, Stroke::new(1.0, p.border));
+        ui.add_space(5.0);
+    }
+
+    fn icon_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+        let on = Some(pg) == self.page;
         let (h, _) = kit::anim(ui, &resp);
-        let fill = if on { kit::mix(p.bg2, ACCENT, if p.dark { 0.22 } else { 0.12 }) } else { kit::mix(p.panel, p.bg3, h) };
+        let fill = if on { kit::mix(p.bg2, ACCENT, 0.16) } else { kit::mix(p.panel, p.bg3, h) };
         ui.painter().rect_filled(rect, 7.0, fill);
+        crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)), pg.icon(), 18.0, if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) });
+        let pinned = self.pinned.contains(&pg);
+        let tip = if pinned { format!("{}  ★\n{}", pg.name(), pg.desc()) } else { format!("{}\n{}", pg.name(), pg.desc()) };
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() {
+            self.select(pg);
+        }
+        self.pin_menu(&resp, pg);
+    }
+
+    /// A page row: icon, name and one line of description; the open page has an accent bar, the
+    /// search highlight an outline. A star on the right (shown on hover, always when pinned) pins
+    /// the page; the second value is whether it was clicked.
+    fn row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) -> (egui::Response, bool) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+        let star_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
+        let star = ui.interact(star_rect, resp.id.with("pin"), Sense::click());
+        let on = Some(pg) == self.page;
+        let over = resp.contains_pointer() || star.hovered();
+        let h = ui.ctx().animate_bool_with_time(resp.id.with("fx-h"), over, 0.12);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if on { kit::mix(p.bg2, ACCENT, if p.dark { 0.22 } else { 0.12 }) } else { kit::mix(p.panel, p.bg3, h.max(if hi { 0.7 } else { 0.0 })) };
+        ui.painter().rect_filled(rect, 7.0, fill);
+        if hi {
+            ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, kit::mix(p.border, ACCENT, 0.7)), egui::StrokeKind::Inside);
+        }
         if on {
             ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, rect.height() - 18.0)), 2.0, ACCENT);
         }
         let icon_c = if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) };
         crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(18.0)), pg.icon(), 18.0, icon_c);
+        let pinned = self.pinned.contains(&pg);
         let x = rect.left() + 38.0;
-        let tw = rect.right() - x - 6.0;
+        // Room for the star is kept whether it shows or not, so names do not jump on hover.
+        let tw = rect.right() - x - 28.0;
         let name = kit::elide(ui, pg.name(), tw, 13.0);
         let desc = kit::elide(ui, pg.desc(), tw, 11.5);
-        ui.painter().text(egui::pos2(x, rect.top() + 14.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), if on { p.fg } else { kit::mix(p.fg, p.fg, 1.0) });
+        ui.painter().text(egui::pos2(x, rect.top() + 14.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), p.fg);
         ui.painter().text(egui::pos2(x, rect.top() + 31.0), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(11.5), p.fg3);
+        if pinned || over {
+            let sh = ui.ctx().animate_bool_with_time(star.id.with("fx-h"), star.hovered(), 0.12);
+            if sh > 0.0 {
+                ui.painter().rect_filled(star_rect, 6.0, kit::mix(fill, p.bg3, sh));
+            }
+            let c = if pinned { STAR } else { kit::mix(p.fg3, p.fg, sh) };
+            crate::icons::paint(ui, star_rect, "star", 14.0, c);
+            if star.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        let star_clicked = star.on_hover_text(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked();
+        (resp.on_hover_text(pg.desc()), star_clicked)
+    }
+
+    /// A short row for the recent pages: icon and name.
+    fn compact_row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+        let on = Some(pg) == self.page;
+        let (h, _) = kit::anim(ui, &resp);
+        let fill = if on { kit::mix(p.bg2, ACCENT, if p.dark { 0.22 } else { 0.12 }) } else { kit::mix(p.panel, p.bg3, h) };
+        ui.painter().rect_filled(rect, 7.0, fill);
+        let icon_c = if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) };
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0)), pg.icon(), 16.0, icon_c);
+        let x = rect.left() + 38.0;
+        let name = kit::elide(ui, pg.name(), rect.right() - x - 6.0, 12.5);
+        ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), p.fg2);
         resp.on_hover_text(pg.desc())
+    }
+
+    /// The overview: every page as a card, by group; a click opens it.
+    fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut open = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 20, bottom: 24 }).show(ui, |ui| {
+                ui.label(RichText::new(t("Tất cả tiện ích")).font(egui::FontId::new(18.0, crate::theme::bold())).color(p.fg));
+                ui.add_space(2.0);
+                ui.label(RichText::new(t("Chọn một tiện ích để bắt đầu. Chuột phải để ghim; Ctrl+Shift+F để tìm.")).size(12.5).color(p.fg2));
+                const GAP: f32 = 10.0;
+                const MIN_W: f32 = 240.0;
+                const CARD_H: f32 = 74.0;
+                for g in Group::ALL {
+                    let pages: Vec<Page> = Page::ALL.iter().copied().filter(|pg| pg.group() == g).collect();
+                    if pages.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
+                    ui.add_space(6.0);
+                    let avail = ui.available_width();
+                    let cols = (((avail + GAP) / (MIN_W + GAP)).floor() as usize).clamp(1, 4);
+                    let card_w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
+                    for chunk in pages.chunks(cols) {
+                        let (row, _) = ui.allocate_exact_size(Vec2::new(avail, CARD_H), Sense::hover());
+                        for (k, pg) in chunk.iter().copied().enumerate() {
+                            let r = egui::Rect::from_min_size(row.min + Vec2::new(k as f32 * (card_w + GAP), 0.0), Vec2::new(card_w, CARD_H));
+                            let resp = self.card(ui, p, pg, r);
+                            if resp.clicked() {
+                                open = Some(pg);
+                            }
+                            self.pin_menu(&resp, pg);
+                        }
+                        ui.add_space(GAP);
+                    }
+                }
+            });
+        });
+        if let Some(pg) = open {
+            self.select(pg);
+        }
+    }
+
+    fn card(&self, ui: &mut egui::Ui, p: &Palette, pg: Page, r: egui::Rect) -> egui::Response {
+        let resp = ui.interact(r, ui.scope_id().with(("toolbox-card", pg.id())), Sense::click());
+        let (h, d) = kit::anim(ui, &resp);
+        let r = r.translate(Vec2::new(0.0, d));
+        ui.painter().rect(r, 10.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, kit::mix(p.border, ACCENT, h * 0.7)), egui::StrokeKind::Inside);
+        let ic = egui::Rect::from_center_size(egui::pos2(r.left() + 32.0, r.center().y), Vec2::splat(36.0));
+        ui.painter().rect_filled(ic, 9.0, kit::mix(p.bg2, ACCENT, if p.dark { 0.24 } else { 0.14 }));
+        crate::icons::paint(ui, ic, pg.icon(), 18.0, ACCENT);
+        let x = r.left() + 62.0;
+        let tw = (r.right() - x - 26.0).max(10.0);
+        let name = kit::elide(ui, pg.name(), tw, 13.5);
+        ui.painter().text(egui::pos2(x, r.top() + 20.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.5, crate::theme::bold()), p.fg);
+        let mut job = egui::text::LayoutJob::simple(pg.desc().to_string(), egui::FontId::proportional(11.5), p.fg3, r.right() - x - 12.0);
+        job.wrap.max_rows = 2;
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(x, r.top() + 31.0), galley, p.fg3);
+        if self.pinned.contains(&pg) {
+            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.right() - 14.0, r.top() + 16.0), Vec2::splat(14.0)), "star", 13.0, STAR);
+        }
+        resp.on_hover_text(format!("{}\n{}", pg.name(), pg.desc()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tb() -> Toolbox {
+        Toolbox::from_saved(Saved { page: Some(Page::ALL[0].id().into()), ..Default::default() }, None)
+    }
 
     #[test]
     fn ids_are_unique_and_round_trip() {
@@ -377,10 +718,18 @@ mod tests {
 
     #[test]
     fn step_wraps() {
-        let mut tb = Toolbox { page: Page::ALL[0], pages: Pages::default(), filter: String::new(), folded: false, focus_filter: false };
-        assert_eq!(tb.step(-1), *Page::ALL.last().unwrap());
-        tb.page = *Page::ALL.last().unwrap();
-        assert_eq!(tb.step(1), Page::ALL[0]);
+        let mut tb = tb();
+        assert_eq!(tb.step(-1), *nav_order("").last().unwrap());
+        tb.page = nav_order("").last().copied();
+        assert_eq!(tb.step(1), nav_order("")[0]);
+    }
+
+    #[test]
+    fn step_from_overview_goes_to_an_end() {
+        let mut tb = tb();
+        tb.page = None;
+        assert_eq!(tb.step(1), nav_order("")[0]);
+        assert_eq!(tb.step(-1), *nav_order("").last().unwrap());
     }
 
     #[test]
@@ -389,5 +738,84 @@ mod tests {
             assert!(!pg.group().name().is_empty());
             assert!(!pg.icon().is_empty());
         }
+    }
+
+    #[test]
+    fn pin_toggles_and_keeps_order() {
+        let mut v = Vec::new();
+        assert!(toggle_pin(&mut v, Page::Qr));
+        assert!(toggle_pin(&mut v, Page::Json));
+        assert_eq!(v, vec![Page::Qr, Page::Json]);
+        assert!(!toggle_pin(&mut v, Page::Qr));
+        assert_eq!(v, vec![Page::Json]);
+    }
+
+    #[test]
+    fn recent_is_newest_first_unique_and_capped() {
+        let mut v = Vec::new();
+        for pg in [Page::Json, Page::Calc, Page::Format, Page::Fake, Page::Encode, Page::Units] {
+            push_recent(&mut v, pg);
+        }
+        assert_eq!(v, vec![Page::Units, Page::Encode, Page::Fake, Page::Format, Page::Calc]);
+        push_recent(&mut v, Page::Format);
+        assert_eq!(v, vec![Page::Format, Page::Units, Page::Encode, Page::Fake, Page::Calc]);
+        assert_eq!(v.len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn recent_section_skips_pinned() {
+        let recent = vec![Page::Json, Page::Qr];
+        assert_eq!(recent_extra(&recent, &[Page::Qr]), vec![Page::Json]);
+        assert!(recent_extra(&recent, &[Page::Qr, Page::Json]).is_empty());
+    }
+
+    #[test]
+    fn select_records_recent() {
+        let mut tb = tb();
+        tb.select(Page::Qr);
+        tb.select(Page::Diff);
+        tb.select(Page::Qr);
+        assert_eq!(tb.page, Some(Page::Qr));
+        assert_eq!(tb.recent, vec![Page::Qr, Page::Diff]);
+    }
+
+    #[test]
+    fn old_state_files_still_load() {
+        let s: Saved = serde_json::from_str(r#"{"page":"qr","folded":true}"#).unwrap();
+        let tb = Toolbox::from_saved(s, None);
+        assert_eq!(tb.page, Some(Page::Qr));
+        assert!(tb.folded);
+        assert!(tb.pinned.is_empty() && tb.recent.is_empty());
+        // First run: no page yet, so the overview shows.
+        assert_eq!(Toolbox::from_saved(Saved::default(), None).page, None);
+    }
+
+    #[test]
+    fn saved_state_round_trips_and_drops_unknown_ids() {
+        let s: Saved = serde_json::from_str(r#"{"page":null,"pinned":["qr","gone","qr","json"],"recent":["a","b","diff","c","d","e","f","g","time"]}"#).unwrap();
+        let tb = Toolbox::from_saved(s, None);
+        assert_eq!(tb.page, None);
+        assert_eq!(tb.pinned, vec![Page::Qr, Page::Json]);
+        assert_eq!(tb.recent, vec![Page::Diff, Page::Time]);
+        let back = tb.to_saved();
+        assert_eq!(back.pinned, vec!["qr", "json"]);
+        assert_eq!(back.recent, vec!["diff", "time"]);
+        assert_eq!(back.page, None);
+    }
+
+    #[test]
+    fn search_navigation_order_and_wrap() {
+        let all = nav_order("");
+        assert_eq!(all.len(), Page::ALL.len());
+        // The list order: group by group.
+        let groups: Vec<usize> = all.iter().map(|pg| Group::ALL.iter().position(|g| *g == pg.group()).unwrap()).collect();
+        assert!(groups.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(nav_order("qr").first(), Some(&Page::Qr));
+        assert!(nav_order("khong co gi nhu the nay").is_empty());
+        assert_eq!(move_cursor(0, 3, 1), 1);
+        assert_eq!(move_cursor(2, 3, 1), 0);
+        assert_eq!(move_cursor(0, 3, -1), 2);
+        assert_eq!(move_cursor(9, 3, 0), 2);
+        assert_eq!(move_cursor(0, 0, 1), 0);
     }
 }
