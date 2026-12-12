@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, RichText};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,6 +22,10 @@ type Decoded = Result<(egui::ColorImage, egui::Vec2), String>;
 pub struct Images {
     done: HashMap<u64, Result<(egui::TextureHandle, egui::Vec2), String>>,
     pending: HashMap<u64, Receiver<Decoded>>,
+    /// Web images the user chose to download ("Tải ảnh"); nothing is fetched without it.
+    allowed: HashSet<String>,
+    /// Keys of downloaded web images: kept by `trim`, so they are not fetched again.
+    keep: HashSet<u64>,
 }
 
 impl Images {
@@ -62,11 +66,18 @@ impl Images {
         }
     }
 
-    /// Drops cached textures (theme change, many files).
+    /// Drops cached textures (theme change, many files); downloaded web images stay.
     pub fn trim(&mut self) {
         if self.done.len() > 64 {
-            self.done.clear();
+            let keep = &self.keep;
+            self.done.retain(|k, v| keep.contains(k) && v.is_ok());
         }
+    }
+
+    /// Forgets one result (a failed download, to try again).
+    fn forget(&mut self, key: u64) {
+        self.done.remove(&key);
+        self.keep.remove(&key);
     }
 }
 
@@ -84,10 +95,95 @@ pub fn load_image(path: &Path) -> Decoded {
         return crate::mermaid::svg_image(&s, 2.0);
     }
     let img = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?.decode().map_err(|e| e.to_string())?;
+    Ok(to_color_image(img))
+}
+
+fn to_color_image(img: image::DynamicImage) -> (egui::ColorImage, egui::Vec2) {
     let img = if img.width().max(img.height()) > 8000 { img.thumbnail(8000, 8000) } else { img };
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-    Ok((egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()), egui::vec2(w as f32, h as f32)))
+    (egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()), egui::vec2(w as f32, h as f32))
+}
+
+/// Decodes image bytes (from the web or a `data:` URL); `svg` goes through resvg.
+fn decode_bytes(bytes: &[u8], svg: bool) -> Decoded {
+    if svg || looks_svg(bytes) {
+        let s = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        return crate::mermaid::svg_image(s, 2.0);
+    }
+    image::load_from_memory(bytes).map(to_color_image).map_err(|e| e.to_string())
+}
+
+fn looks_svg(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+/// Largest web image that is downloaded.
+const REMOTE_MAX: usize = 10 * 1024 * 1024;
+
+/// The address actually fetched for an image URL: http(s) only (`//host` means https).
+fn fetch_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if let Some(rest) = u.strip_prefix("//") {
+        return Some(format!("https://{rest}"));
+    }
+    let lower = u.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")).then(|| u.to_string())
+}
+
+/// Downloads and decodes a web image (worker thread): 10 MB at most, 20 s at most.
+fn fetch_image(url: &str) -> Decoded {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let (bytes, ctype) = rt.block_on(fetch_bytes(url))?;
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    decode_bytes(&bytes, ctype.contains("svg") || path.ends_with(".svg"))
+}
+
+async fn fetch_bytes(url: &str) -> Result<(Vec<u8>, String), String> {
+    let too_big = || crate::i18n::t("Ảnh lớn hơn 10 MB").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("DevSuite")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).header(reqwest::header::ACCEPT, "image/*,*/*;q=0.5").send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|n| n > REMOTE_MAX as u64) {
+        return Err(too_big());
+    }
+    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len() + chunk.len() > REMOTE_MAX {
+            return Err(too_big());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, ctype))
+}
+
+/// A `data:` image URL: (is SVG, bytes). Base64 or percent-encoded text.
+fn data_url(url: &str) -> Option<(bool, Vec<u8>)> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    let meta = meta.to_ascii_lowercase();
+    let svg = meta.contains("svg");
+    let bytes = if meta.ends_with(";base64") {
+        use base64::Engine;
+        let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let clean = pct_decode(&clean);
+        let b64 = &base64::engine::general_purpose::STANDARD;
+        b64.decode(&clean).or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.trim_end_matches('='))).ok()?
+    } else {
+        pct_decode(body).into_bytes()
+    };
+    Some((svg, bytes))
 }
 
 // ------------------------------------------------------------------ Markdown
@@ -100,6 +196,8 @@ struct Run {
     italic: bool,
     strike: bool,
     code: bool,
+    /// `$…$` math, already turned into readable text by `tex_pretty`.
+    math: bool,
     /// Small raised text: footnote references, `<sup>` and `<sub>`.
     sup: bool,
     link: Option<String>,
@@ -111,7 +209,7 @@ struct Run {
 impl Run {
     /// True when text in `o`'s style can be appended to this run.
     fn same_style(&self, o: &Run) -> bool {
-        self.image.is_none() && o.image.is_none() && (self.strong, self.italic, self.strike, self.code, self.sup) == (o.strong, o.italic, o.strike, o.code, o.sup) && self.link == o.link
+        self.image.is_none() && o.image.is_none() && (self.strong, self.italic, self.strike, self.code, self.math, self.sup) == (o.strong, o.italic, o.strike, o.code, o.math, o.sup) && self.link == o.link
     }
 }
 
@@ -127,6 +225,8 @@ enum Block {
     Heading { level: u8, runs: Vec<Run>, slug: String },
     Para(Vec<Run>),
     Code { lang: String, text: String },
+    /// `$$…$$` or a ```math block: the TeX source and its readable text.
+    Math { tex: String, text: String },
     /// `kind` is set for GitHub alerts (`> [!NOTE]` …).
     Quote { kind: Option<BlockQuoteKind>, blocks: Vec<Block> },
     /// `loose`: items were separated by blank lines, so they get paragraph spacing.
@@ -196,6 +296,7 @@ struct Parse {
     pre: Option<String>,
     skip: Option<String>,
     in_summary: bool,
+    in_heading: bool,
     notes: Vec<(String, Vec<Block>)>,
     refs: Vec<String>,
     slugs: HashMap<String, usize>,
@@ -213,7 +314,7 @@ impl Parse {
 
     /// The runs collected so far, bare URLs linked, outer white space trimmed.
     fn take_runs(&mut self) -> Vec<Run> {
-        trim_runs(autolink(std::mem::take(&mut self.runs)))
+        trim_runs(emojify_runs(autolink(std::mem::take(&mut self.runs))))
     }
 
     fn flush(&mut self) {
@@ -280,6 +381,17 @@ impl Parse {
                     self.runs.push(Run { text: t.to_string(), code: true, ..self.style.clone() });
                 }
             }
+            Event::InlineMath(t) => self.math_run(&t),
+            Event::DisplayMath(t) => {
+                // Display math is a block of its own, except where only inline text fits.
+                if self.table.is_some() || self.in_heading || self.image.is_some() || self.in_summary {
+                    self.math_run(&t);
+                } else {
+                    self.flush();
+                    let tex = t.trim().to_string();
+                    self.push(Block::Math { text: tex_pretty(&tex), tex });
+                }
+            }
             Event::SoftBreak => self.text(" "),
             Event::HardBreak => self.text("\n"),
             Event::Rule => {
@@ -304,7 +416,6 @@ impl Parse {
             }
             Event::InlineHtml(h) => self.html(&h, false),
             Event::Html(h) => self.html_block(&h),
-            _ => {}
         }
     }
 
@@ -324,6 +435,7 @@ impl Parse {
             Tag::Heading { .. } => {
                 self.flush();
                 self.style = Run::default();
+                self.in_heading = true;
             }
             Tag::BlockQuote(kind) => {
                 self.flush();
@@ -380,6 +492,7 @@ impl Parse {
         match t {
             TagEnd::Paragraph => self.flush(),
             TagEnd::Heading(level) => {
+                self.in_heading = false;
                 let runs = self.take_runs();
                 let slug = self.slug(&runs);
                 self.push(Block::Heading { level: level as u8, runs, slug });
@@ -392,7 +505,12 @@ impl Parse {
             }
             TagEnd::CodeBlock => {
                 if let Some((lang, text)) = self.code.take() {
-                    self.push(Block::Code { lang, text });
+                    if lang.eq_ignore_ascii_case("math") {
+                        let tex = text.trim().to_string();
+                        self.push(Block::Math { text: tex_pretty(&tex), tex });
+                    } else {
+                        self.push(Block::Code { lang, text });
+                    }
                 }
             }
             TagEnd::Item => {
@@ -447,6 +565,14 @@ impl Parse {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn math_run(&mut self, t: &str) {
+        if let Some((_, alt)) = self.image.as_mut() {
+            alt.push_str(t);
+        } else {
+            self.runs.push(Run { text: tex_pretty(t.trim()), math: true, ..self.style.clone() });
         }
     }
 
@@ -700,7 +826,7 @@ fn parse(text: &str) -> Vec<Block> {
         }
         None => text,
     };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH;
     for ev in Parser::new_ext(body, opts) {
         p.event(ev);
     }
@@ -727,17 +853,18 @@ fn front_matter(text: &str) -> Option<(&str, &str)> {
 
 /// Drops blank runs at both ends and trims the outer white space of the text left.
 fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
-    let blank = |r: &Run| r.image.is_none() && !r.code && r.text.trim().is_empty();
+    let plain = |r: &Run| r.image.is_none() && !r.code && !r.math;
+    let blank = |r: &Run| plain(r) && r.text.trim().is_empty();
     while runs.first().is_some_and(blank) {
         runs.remove(0);
     }
     while runs.last().is_some_and(blank) {
         runs.pop();
     }
-    if let Some(r) = runs.first_mut().filter(|r| r.image.is_none() && !r.code) {
+    if let Some(r) = runs.first_mut().filter(|r| plain(r)) {
         r.text = r.text.trim_start().to_string();
     }
-    if let Some(r) = runs.last_mut().filter(|r| r.image.is_none() && !r.code) {
+    if let Some(r) = runs.last_mut().filter(|r| plain(r)) {
         r.text = r.text.trim_end().to_string();
     }
     runs
@@ -747,7 +874,7 @@ fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
 fn autolink(runs: Vec<Run>) -> Vec<Run> {
     let mut out = Vec::with_capacity(runs.len());
     for r in runs {
-        if r.link.is_some() || r.code || r.image.is_some() || !(r.text.contains("http://") || r.text.contains("https://") || r.text.contains("www.")) {
+        if r.link.is_some() || r.code || r.math || r.image.is_some() || !(r.text.contains("http://") || r.text.contains("https://") || r.text.contains("www.")) {
             out.push(r);
             continue;
         }
@@ -789,6 +916,319 @@ fn autolink(runs: Vec<Run>) -> Vec<Run> {
         } else if last < t.len() {
             let tail = t[last..].to_string();
             out.push(Run { text: tail, ..r });
+        }
+    }
+    out
+}
+
+/// GitHub's most used emoji shortcodes (`:tada:` → 🎉).
+const EMOJI: &[(&str, &str)] = &[
+    ("+1", "👍"), ("-1", "👎"), ("thumbsup", "👍"), ("thumbsdown", "👎"), ("ok_hand", "👌"), ("clap", "👏"), ("wave", "👋"), ("raised_hands", "🙌"),
+    ("pray", "🙏"), ("muscle", "💪"), ("point_right", "👉"), ("point_left", "👈"), ("point_up", "☝️"), ("point_down", "👇"), ("v", "✌️"), ("handshake", "🤝"),
+    ("fist", "✊"), ("punch", "👊"), ("writing_hand", "✍️"), ("eyes", "👀"), ("brain", "🧠"), ("smile", "😄"), ("smiley", "😃"), ("grinning", "😀"),
+    ("grin", "😁"), ("laughing", "😆"), ("joy", "😂"), ("rofl", "🤣"), ("wink", "😉"), ("blush", "😊"), ("innocent", "😇"), ("heart_eyes", "😍"),
+    ("star_struck", "🤩"), ("kissing_heart", "😘"), ("yum", "😋"), ("stuck_out_tongue", "😛"), ("sunglasses", "😎"), ("nerd_face", "🤓"), ("thinking", "🤔"), ("neutral_face", "😐"),
+    ("expressionless", "😑"), ("no_mouth", "😶"), ("smirk", "😏"), ("unamused", "😒"), ("roll_eyes", "🙄"), ("grimacing", "😬"), ("relieved", "😌"), ("pensive", "😔"),
+    ("sleepy", "😪"), ("sleeping", "😴"), ("mask", "😷"), ("face_with_head_bandage", "🤕"), ("nauseated_face", "🤢"), ("exploding_head", "🤯"), ("cowboy_hat_face", "🤠"), ("partying_face", "🥳"),
+    ("confused", "😕"), ("worried", "😟"), ("slightly_frowning_face", "🙁"), ("slightly_smiling_face", "🙂"), ("upside_down_face", "🙃"), ("open_mouth", "😮"), ("astonished", "😲"), ("flushed", "😳"),
+    ("pleading_face", "🥺"), ("cry", "😢"), ("sob", "😭"), ("scream", "😱"), ("confounded", "😖"), ("disappointed", "😞"), ("sweat", "😓"), ("sweat_smile", "😅"),
+    ("weary", "😩"), ("tired_face", "😫"), ("triumph", "😤"), ("rage", "😡"), ("angry", "😠"), ("skull", "💀"), ("poop", "💩"), ("hankey", "💩"),
+    ("clown_face", "🤡"), ("ghost", "👻"), ("alien", "👽"), ("robot", "🤖"), ("smiley_cat", "😺"), ("see_no_evil", "🙈"), ("hear_no_evil", "🙉"), ("speak_no_evil", "🙊"),
+    ("heart", "❤️"), ("orange_heart", "🧡"), ("yellow_heart", "💛"), ("green_heart", "💚"), ("blue_heart", "💙"), ("purple_heart", "💜"), ("black_heart", "🖤"), ("broken_heart", "💔"),
+    ("sparkling_heart", "💖"), ("two_hearts", "💕"), ("100", "💯"), ("boom", "💥"), ("collision", "💥"), ("dizzy", "💫"), ("zzz", "💤"), ("speech_balloon", "💬"),
+    ("tada", "🎉"), ("confetti_ball", "🎊"), ("balloon", "🎈"), ("gift", "🎁"), ("trophy", "🏆"), ("medal_sports", "🏅"), ("1st_place_medal", "🥇"), ("crown", "👑"),
+    ("rocket", "🚀"), ("airplane", "✈️"), ("car", "🚗"), ("ship", "🚢"), ("construction", "🚧"), ("rotating_light", "🚨"), ("vertical_traffic_light", "🚦"), ("checkered_flag", "🏁"),
+    ("triangular_flag_on_post", "🚩"), ("white_flag", "🏳️"), ("sparkles", "✨"), ("star", "⭐"), ("star2", "🌟"), ("fire", "🔥"), ("zap", "⚡"), ("snowflake", "❄️"),
+    ("sunny", "☀️"), ("cloud", "☁️"), ("umbrella", "☔"), ("rainbow", "🌈"), ("ocean", "🌊"), ("earth_americas", "🌎"), ("earth_asia", "🌏"), ("globe_with_meridians", "🌐"),
+    ("crescent_moon", "🌙"), ("seedling", "🌱"), ("herb", "🌿"), ("evergreen_tree", "🌲"), ("deciduous_tree", "🌳"), ("cactus", "🌵"), ("cherry_blossom", "🌸"), ("rose", "🌹"),
+    ("sunflower", "🌻"), ("four_leaf_clover", "🍀"), ("maple_leaf", "🍁"), ("mushroom", "🍄"), ("bug", "🐛"), ("beetle", "🪲"), ("ant", "🐜"), ("bee", "🐝"),
+    ("honeybee", "🐝"), ("butterfly", "🦋"), ("snail", "🐌"), ("snake", "🐍"), ("turtle", "🐢"), ("octopus", "🐙"), ("crab", "🦀"), ("whale", "🐳"),
+    ("dolphin", "🐬"), ("fish", "🐟"), ("penguin", "🐧"), ("bird", "🐦"), ("owl", "🦉"), ("eagle", "🦅"), ("unicorn", "🦄"), ("horse", "🐴"),
+    ("dog", "🐶"), ("cat", "🐱"), ("mouse", "🐭"), ("rabbit", "🐰"), ("fox_face", "🦊"), ("bear", "🐻"), ("panda_face", "🐼"), ("koala", "🐨"),
+    ("tiger", "🐯"), ("lion", "🦁"), ("cow", "🐮"), ("pig", "🐷"), ("monkey", "🐒"), ("elephant", "🐘"), ("dragon", "🐉"), ("sauropod", "🦕"),
+    ("coffee", "☕"), ("tea", "🍵"), ("beer", "🍺"), ("beers", "🍻"), ("wine_glass", "🍷"), ("cocktail", "🍸"), ("pizza", "🍕"), ("hamburger", "🍔"),
+    ("fries", "🍟"), ("cake", "🍰"), ("birthday", "🎂"), ("cookie", "🍪"), ("doughnut", "🍩"), ("apple", "🍎"), ("banana", "🍌"), ("strawberry", "🍓"),
+    ("lemon", "🍋"), ("avocado", "🥑"), ("hot_pepper", "🌶️"), ("popcorn", "🍿"), ("computer", "💻"), ("desktop_computer", "🖥️"), ("keyboard", "⌨️"), ("computer_mouse", "🖱️"),
+    ("iphone", "📱"), ("phone", "☎️"), ("telephone", "☎️"), ("battery", "🔋"), ("electric_plug", "🔌"), ("floppy_disk", "💾"), ("cd", "💿"), ("dvd", "📀"),
+    ("camera", "📷"), ("movie_camera", "🎥"), ("tv", "📺"), ("radio", "📻"), ("bulb", "💡"), ("flashlight", "🔦"), ("wrench", "🔧"), ("hammer", "🔨"),
+    ("hammer_and_wrench", "🛠️"), ("gear", "⚙️"), ("nut_and_bolt", "🔩"), ("link", "🔗"), ("paperclip", "📎"), ("pushpin", "📌"), ("round_pushpin", "📍"), ("scissors", "✂️"),
+    ("lock", "🔒"), ("unlock", "🔓"), ("key", "🔑"), ("old_key", "🗝️"), ("shield", "🛡️"), ("mag", "🔍"), ("mag_right", "🔎"), ("microscope", "🔬"),
+    ("telescope", "🔭"), ("test_tube", "🧪"), ("dna", "🧬"), ("pill", "💊"), ("syringe", "💉"), ("package", "📦"), ("mailbox", "📫"), ("email", "📧"),
+    ("envelope", "✉️"), ("inbox_tray", "📥"), ("outbox_tray", "📤"), ("memo", "📝"), ("pencil", "📝"), ("pencil2", "✏️"), ("black_nib", "✒️"), ("page_facing_up", "📄"),
+    ("page_with_curl", "📃"), ("bookmark_tabs", "📑"), ("bookmark", "🔖"), ("label", "🏷️"), ("book", "📖"), ("open_book", "📖"), ("books", "📚"), ("notebook", "📓"),
+    ("clipboard", "📋"), ("calendar", "📆"), ("date", "📅"), ("card_index", "📇"), ("file_folder", "📁"), ("open_file_folder", "📂"), ("card_index_dividers", "🗂️"), ("wastebasket", "🗑️"),
+    ("chart_with_upwards_trend", "📈"), ("chart_with_downwards_trend", "📉"), ("bar_chart", "📊"), ("straight_ruler", "📏"), ("triangular_ruler", "📐"), ("hourglass", "⌛"), ("hourglass_flowing_sand", "⏳"), ("watch", "⌚"),
+    ("alarm_clock", "⏰"), ("stopwatch", "⏱️"), ("timer_clock", "⏲️"), ("bell", "🔔"), ("no_bell", "🔕"), ("loudspeaker", "📢"), ("mega", "📣"), ("speaker", "🔈"),
+    ("mute", "🔇"), ("musical_note", "🎵"), ("notes", "🎶"), ("art", "🎨"), ("video_game", "🎮"), ("dart", "🎯"), ("game_die", "🎲"), ("jigsaw", "🧩"),
+    ("money_with_wings", "💸"), ("moneybag", "💰"), ("dollar", "💵"), ("credit_card", "💳"), ("gem", "💎"), ("house", "🏠"), ("office", "🏢"), ("building_construction", "🏗️"),
+    ("factory", "🏭"), ("hospital", "🏥"), ("school", "🏫"), ("bank", "🏦"), ("world_map", "🗺️"), ("compass", "🧭"), ("mountain", "⛰️"), ("volcano", "🌋"),
+    ("white_check_mark", "✅"), ("heavy_check_mark", "✔️"), ("ballot_box_with_check", "☑️"), ("x", "❌"), ("negative_squared_cross_mark", "❎"), ("heavy_multiplication_x", "✖️"), ("heavy_plus_sign", "➕"), ("heavy_minus_sign", "➖"),
+    ("warning", "⚠️"), ("no_entry", "⛔"), ("no_entry_sign", "🚫"), ("stop_sign", "🛑"), ("exclamation", "❗"), ("heavy_exclamation_mark", "❗"), ("question", "❓"), ("grey_question", "❔"),
+    ("grey_exclamation", "❕"), ("bangbang", "‼️"), ("interrobang", "⁉️"), ("information_source", "ℹ️"), ("bookmark_tabs", "📑"), ("recycle", "♻️"), ("copyright", "©️"), ("registered", "®️"),
+    ("tm", "™️"), ("new", "🆕"), ("free", "🆓"), ("up", "🆙"), ("cool", "🆒"), ("ok", "🆗"), ("sos", "🆘"), ("soon", "🔜"),
+    ("top", "🔝"), ("back", "🔙"), ("end", "🔚"), ("on", "🔛"), ("arrow_up", "⬆️"), ("arrow_down", "⬇️"), ("arrow_left", "⬅️"), ("arrow_right", "➡️"),
+    ("arrow_upper_right", "↗️"), ("arrow_lower_right", "↘️"), ("arrows_counterclockwise", "🔄"), ("arrows_clockwise", "🔃"), ("leftwards_arrow_with_hook", "↩️"), ("arrow_right_hook", "↪️"), ("twisted_rightwards_arrows", "🔀"), ("repeat", "🔁"),
+    ("heavy_dollar_sign", "💲"), ("red_circle", "🔴"), ("orange_circle", "🟠"), ("yellow_circle", "🟡"), ("green_circle", "🟢"), ("large_blue_circle", "🔵"), ("blue_circle", "🔵"), ("purple_circle", "🟣"),
+    ("black_circle", "⚫"), ("white_circle", "⚪"), ("red_square", "🟥"), ("green_square", "🟩"), ("large_orange_diamond", "🔶"), ("large_blue_diamond", "🔷"), ("small_orange_diamond", "🔸"), ("small_blue_diamond", "🔹"),
+    ("radio_button", "🔘"), ("one", "1️⃣"), ("two", "2️⃣"), ("three", "3️⃣"), ("four", "4️⃣"), ("five", "5️⃣"), ("keycap_ten", "🔟"), ("hash", "#️⃣"),
+    ("lipstick", "💄"), ("art_palette", "🎨"), ("goal_net", "🥅"), ("soccer", "⚽"), ("basketball", "🏀"), ("tennis", "🎾"), ("runner", "🏃"), ("running", "🏃"),
+    ("walking", "🚶"), ("dancer", "💃"), ("man_technologist", "👨‍💻"), ("woman_technologist", "👩‍💻"), ("technologist", "🧑‍💻"), ("construction_worker", "👷"), ("detective", "🕵️"), ("ninja", "🥷"),
+    ("superhero", "🦸"), ("mage", "🧙"), ("busts_in_silhouette", "👥"), ("bust_in_silhouette", "👤"), ("family", "👪"), ("baby", "👶"), ("vietnam", "🇻🇳"), ("us", "🇺🇸"),
+    ("jp", "🇯🇵"), ("cn", "🇨🇳"), ("kr", "🇰🇷"), ("fr", "🇫🇷"), ("de", "🇩🇪"), ("gb", "🇬🇧"), ("uk", "🇬🇧"), ("pirate_flag", "🏴‍☠️"),
+    ("lady_beetle", "🐞"), ("adhesive_bandage", "🩹"), ("ambulance", "🚑"), ("fire_engine", "🚒"), ("police_car", "🚓"), ("bike", "🚲"), ("train", "🚋"), ("bus", "🚌"),
+    ("rewind", "⏪"), ("fast_forward", "⏩"), ("arrow_forward", "▶️"), ("pause_button", "⏸️"), ("stop_button", "⏹️"), ("record_button", "⏺️"), ("arrow_double_up", "⏫"), ("arrow_double_down", "⏬"),
+    ("heavy_check_mark_box", "✅"), ("thought_balloon", "💭"), ("left_speech_bubble", "🗨️"), ("bookmark_tab", "📑"), ("chart", "💹"), ("abacus", "🧮"), ("toolbox", "🧰"), ("magnet", "🧲"),
+    ("bricks", "🧱"), ("broom", "🧹"), ("basket", "🧺"), ("soap", "🧼"), ("sponge", "🧽"), ("fire_extinguisher", "🧯"), ("shopping_cart", "🛒"), ("satellite", "📡"),
+    ("crystal_ball", "🔮"), ("candle", "🕯️"), ("hourglass_done", "⌛"), ("pound", "💷"), ("yen", "💴"), ("euro", "💶"), ("handbag", "👜"), ("briefcase", "💼"),
+    ("mortar_board", "🎓"), ("tophat", "🎩"), ("eyeglasses", "👓"), ("dark_sunglasses", "🕶️"), ("necktie", "👔"), ("shirt", "👕"), ("jeans", "👖"), ("athletic_shoe", "👟"),
+    ("sweat_drops", "💦"), ("droplet", "💧"), ("dash", "💨"), ("anger", "💢"), ("hole", "🕳️"), ("bomb", "💣"), ("knife", "🔪"), ("dagger", "🗡️"),
+    ("crossed_swords", "⚔️"), ("gun", "🔫"), ("bow_and_arrow", "🏹"), ("chains", "⛓️"), ("pick", "⛏️"), ("axe", "🪓"), ("scales", "⚖️"), ("balance_scale", "⚖️"),
+];
+
+fn emoji(name: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| EMOJI.iter().copied().collect()).get(name).copied()
+}
+
+/// `:shortcode:` → emoji in plain text; unknown codes (and times like 10:30:45) stay as they are.
+fn emojify(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(':') {
+        return s.into();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut last, mut i) = (0, 0);
+    while i < b.len() {
+        if b[i] == b':' {
+            let start = i + 1;
+            let mut j = start;
+            while j < b.len() && (b[j].is_ascii_lowercase() || b[j].is_ascii_digit() || matches!(b[j], b'_' | b'+' | b'-')) {
+                j += 1;
+            }
+            if j > start && j < b.len() && b[j] == b':' {
+                if let Some(e) = emoji(&s[start..j]) {
+                    out.push_str(&s[last..i]);
+                    out.push_str(e);
+                    i = j + 1;
+                    last = i;
+                    continue;
+                }
+                // `a:b:tada:` — the closing colon may open the next code.
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return s.into();
+    }
+    out.push_str(&s[last..]);
+    out.into()
+}
+
+/// Emoji shortcodes in text runs; code, math, images and bare URLs are left alone.
+fn emojify_runs(mut runs: Vec<Run>) -> Vec<Run> {
+    for r in &mut runs {
+        if r.code || r.math || r.image.is_some() || r.link.as_deref() == Some(r.text.as_str()) {
+            continue;
+        }
+        if let std::borrow::Cow::Owned(s) = emojify(&r.text) {
+            r.text = s;
+        }
+    }
+    runs
+}
+
+/// TeX commands shown as Unicode symbols.
+const TEX_SYMBOLS: &[(&str, &str)] = &[
+    ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ε"), ("varepsilon", "ε"), ("zeta", "ζ"), ("eta", "η"),
+    ("theta", "θ"), ("vartheta", "ϑ"), ("iota", "ι"), ("kappa", "κ"), ("lambda", "λ"), ("mu", "μ"), ("nu", "ν"), ("xi", "ξ"),
+    ("pi", "π"), ("varpi", "ϖ"), ("rho", "ρ"), ("sigma", "σ"), ("tau", "τ"), ("upsilon", "υ"), ("phi", "φ"), ("varphi", "φ"),
+    ("chi", "χ"), ("psi", "ψ"), ("omega", "ω"), ("Gamma", "Γ"), ("Delta", "Δ"), ("Theta", "Θ"), ("Lambda", "Λ"), ("Xi", "Ξ"),
+    ("Pi", "Π"), ("Sigma", "Σ"), ("Phi", "Φ"), ("Psi", "Ψ"), ("Omega", "Ω"), ("sum", "∑"), ("prod", "∏"), ("int", "∫"),
+    ("iint", "∬"), ("oint", "∮"), ("partial", "∂"), ("nabla", "∇"), ("infty", "∞"), ("pm", "±"), ("mp", "∓"), ("times", "×"),
+    ("div", "÷"), ("cdot", "·"), ("ast", "∗"), ("star", "⋆"), ("circ", "∘"), ("bullet", "•"), ("leq", "≤"), ("le", "≤"),
+    ("geq", "≥"), ("ge", "≥"), ("neq", "≠"), ("ne", "≠"), ("approx", "≈"), ("sim", "∼"), ("simeq", "≃"), ("cong", "≅"),
+    ("equiv", "≡"), ("propto", "∝"), ("ll", "≪"), ("gg", "≫"), ("to", "→"), ("rightarrow", "→"), ("leftarrow", "←"), ("gets", "←"),
+    ("leftrightarrow", "↔"), ("Rightarrow", "⇒"), ("Leftarrow", "⇐"), ("Leftrightarrow", "⇔"), ("implies", "⟹"), ("iff", "⟺"), ("mapsto", "↦"), ("uparrow", "↑"),
+    ("downarrow", "↓"), ("in", "∈"), ("notin", "∉"), ("ni", "∋"), ("subset", "⊂"), ("supset", "⊃"), ("subseteq", "⊆"), ("supseteq", "⊇"),
+    ("cup", "∪"), ("cap", "∩"), ("setminus", "∖"), ("emptyset", "∅"), ("varnothing", "∅"), ("forall", "∀"), ("exists", "∃"), ("nexists", "∄"),
+    ("neg", "¬"), ("lnot", "¬"), ("land", "∧"), ("wedge", "∧"), ("lor", "∨"), ("vee", "∨"), ("oplus", "⊕"), ("otimes", "⊗"),
+    ("perp", "⊥"), ("parallel", "∥"), ("angle", "∠"), ("triangle", "△"), ("degree", "°"), ("prime", "′"), ("ldots", "…"), ("dots", "…"),
+    ("cdots", "⋯"), ("vdots", "⋮"), ("ddots", "⋱"), ("hbar", "ℏ"), ("ell", "ℓ"), ("Re", "ℜ"), ("Im", "ℑ"), ("aleph", "ℵ"),
+    ("langle", "⟨"), ("rangle", "⟩"), ("lfloor", "⌊"), ("rfloor", "⌋"), ("lceil", "⌈"), ("rceil", "⌉"), ("vert", "|"), ("mid", "∣"),
+    ("lim", "lim"), ("max", "max"), ("min", "min"), ("sup", "sup"), ("inf", "inf"), ("log", "log"), ("ln", "ln"), ("exp", "exp"),
+    ("sin", "sin"), ("cos", "cos"), ("tan", "tan"), ("det", "det"), ("deg", "deg"), ("gcd", "gcd"), ("mod", "mod"), ("bmod", "mod"),
+    ("quad", "  "), ("qquad", "    "), ("cdotp", "·"), ("colon", ":"), ("lbrace", "{"), ("rbrace", "}"), ("backslash", "\\"), ("dagger", "†"),
+];
+
+fn tex_symbol(name: &str) -> Option<&'static str> {
+    TEX_SYMBOLS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
+fn sup_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '⁰', '1' => '¹', '2' => '²', '3' => '³', '4' => '⁴', '5' => '⁵', '6' => '⁶', '7' => '⁷', '8' => '⁸', '9' => '⁹',
+        '+' => '⁺', '-' | '−' => '⁻', '=' => '⁼', '(' => '⁽', ')' => '⁾', 'n' => 'ⁿ', 'i' => 'ⁱ', 'T' => 'ᵀ', 'x' => 'ˣ', 'k' => 'ᵏ', '′' => '′',
+        _ => return None,
+    })
+}
+
+fn sub_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '₀', '1' => '₁', '2' => '₂', '3' => '₃', '4' => '₄', '5' => '₅', '6' => '₆', '7' => '₇', '8' => '₈', '9' => '₉',
+        '+' => '₊', '-' | '−' => '₋', '=' => '₌', '(' => '₍', ')' => '₎', 'a' => 'ₐ', 'e' => 'ₑ', 'i' => 'ᵢ', 'j' => 'ⱼ', 'k' => 'ₖ',
+        'n' => 'ₙ', 'm' => 'ₘ', 'o' => 'ₒ', 'r' => 'ᵣ', 'x' => 'ₓ', 't' => 'ₜ', 's' => 'ₛ', 'p' => 'ₚ',
+        _ => return None,
+    })
+}
+
+/// One argument of a TeX command: a `{group}`, a `\command` or one character. Returns it and
+/// the index after it.
+fn tex_arg(c: &[char], mut i: usize) -> (String, usize) {
+    while i < c.len() && c[i] == ' ' {
+        i += 1;
+    }
+    match c.get(i) {
+        Some('{') => {
+            let (mut depth, st) = (0usize, i + 1);
+            while i < c.len() {
+                match c[i] {
+                    '\\' => i += 1,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return (c[st..i].iter().collect(), i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            (c[st.min(c.len())..].iter().collect(), c.len())
+        }
+        Some('\\') => {
+            let st = i;
+            i += 1;
+            while i < c.len() && c[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i == st + 1 && i < c.len() {
+                i += 1;
+            }
+            (c[st..i].iter().collect(), i)
+        }
+        Some(&ch) => (ch.to_string(), i + 1),
+        None => (String::new(), i),
+    }
+}
+
+/// `x` as is when it is one symbol, else in brackets (for `a/b`, `√x`, `x^(…)`).
+fn tex_wrap(x: &str) -> String {
+    if x.chars().count() <= 1 || x.chars().all(|c| c.is_alphanumeric() || c == '.') {
+        x.to_string()
+    } else {
+        format!("({x})")
+    }
+}
+
+/// TeX math as readable text, not typeset: Greek letters and operators become Unicode, simple
+/// powers and indices become ²/₁, `\frac{a}{b}` becomes a/b, `\sqrt{x}` √x. Anything it does not
+/// know stays as written.
+fn tex_pretty(tex: &str) -> String {
+    let c: Vec<char> = tex.chars().collect();
+    let mut out = String::with_capacity(tex.len());
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        match ch {
+            '\\' => {
+                let st = i + 1;
+                let mut j = st;
+                while j < c.len() && c[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                if j == st {
+                    // `\{`, `\,`, `\\` …
+                    match c.get(st) {
+                        Some('\\') => out.push('\n'),
+                        Some(',' | ';' | ':' | '!' | ' ') => out.push(' '),
+                        Some(&o) => out.push(o),
+                        None => out.push('\\'),
+                    }
+                    i = st + 1;
+                    continue;
+                }
+                let name: String = c[st..j].iter().collect();
+                i = j;
+                match name.as_str() {
+                    "frac" | "dfrac" | "tfrac" => {
+                        let (a, k) = tex_arg(&c, i);
+                        let (b, k) = tex_arg(&c, k);
+                        out.push_str(&format!("{}/{}", tex_wrap(&tex_pretty(&a)), tex_wrap(&tex_pretty(&b))));
+                        i = k;
+                    }
+                    "sqrt" => {
+                        let (a, k) = tex_arg(&c, i);
+                        out.push('√');
+                        out.push_str(&tex_wrap(&tex_pretty(&a)));
+                        i = k;
+                    }
+                    "mathbb" => {
+                        let (a, k) = tex_arg(&c, i);
+                        for x in a.chars() {
+                            out.push(match x {
+                                'R' => 'ℝ',
+                                'N' => 'ℕ',
+                                'Z' => 'ℤ',
+                                'Q' => 'ℚ',
+                                'C' => 'ℂ',
+                                'P' => 'ℙ',
+                                o => o,
+                            });
+                        }
+                        i = k;
+                    }
+                    "text" | "textrm" | "textbf" | "textit" | "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "operatorname" | "boldsymbol" | "bm" => {
+                        let (a, k) = tex_arg(&c, i);
+                        out.push_str(&if name.starts_with("text") { a } else { tex_pretty(&a) });
+                        i = k;
+                    }
+                    "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "displaystyle" | "limits" | "nolimits" => {}
+                    _ => match tex_symbol(&name) {
+                        Some(s) => out.push_str(s),
+                        None => {
+                            out.push('\\');
+                            out.push_str(&name);
+                        }
+                    },
+                }
+            }
+            '^' | '_' => {
+                let (a, k) = tex_arg(&c, i + 1);
+                let a = tex_pretty(&a);
+                let map = if ch == '^' { sup_char } else { sub_char };
+                let small: Option<String> = if a.is_empty() { None } else { a.chars().map(map).collect() };
+                match small {
+                    Some(s) => out.push_str(&s),
+                    None => {
+                        out.push(ch);
+                        out.push_str(&tex_wrap(&a));
+                    }
+                }
+                i = k;
+            }
+            '{' | '}' => i += 1,
+            '~' => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
         }
     }
     out
@@ -1001,6 +1441,7 @@ struct Cx {
 struct Doc {
     key: u64,
     blocks: Rc<Vec<Block>>,
+    outline: Rc<Outline>,
     heights: Vec<f32>,
     geom: [f32; 2],
 }
@@ -1023,18 +1464,22 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     let w = (r - l - 48.0).min((size * 62.0).round()).max(160.0).round();
     let left = ((l + r - w) / 2.0).round();
     let geom = [w, size];
-    let (blocks, mut heights) = DOCS.with_borrow_mut(|docs| {
+    let (blocks, outline, mut heights) = DOCS.with_borrow_mut(|docs| {
         let mut doc = match docs.iter().position(|d| d.key == key) {
             Some(i) => docs.remove(i),
-            None => Doc { key, blocks: Rc::new(parse(text)), heights: vec![], geom },
+            None => {
+                let blocks = parse(text);
+                let outline = Rc::new(outline(&blocks));
+                Doc { key, blocks: Rc::new(blocks), outline, heights: vec![], geom }
+            }
         };
         let heights = if doc.geom == geom { std::mem::take(&mut doc.heights) } else { vec![] };
-        let blocks = doc.blocks.clone();
+        let (blocks, outline) = (doc.blocks.clone(), doc.outline.clone());
         docs.push(doc);
         if docs.len() > 8 {
             docs.remove(0);
         }
-        (blocks, heights)
+        (blocks, outline, heights)
     });
     heights.resize(blocks.len(), 0.0);
     let top = ui.cursor().top();
@@ -1050,6 +1495,8 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
             d.geom = geom;
         }
     });
+    // Floating over the top-right corner of the visible part: contents and web images.
+    toolbar_ui(ui, &outline, env, egui::Rect::from_x_y_ranges(l..=r, clip.y_range()));
     // An anchor clicked in an earlier pass matched nothing: forget it.
     let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
@@ -1058,9 +1505,124 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     }
 }
 
+/// What the toolbar needs from a document: its headings and its web images.
+#[derive(Default, Debug, PartialEq)]
+struct Outline {
+    /// (level, text, slug) of the headings a click can scroll to.
+    toc: Vec<(u8, String, String)>,
+    /// Web image URLs (as fetched), each once.
+    web: Vec<String>,
+}
+
+fn outline(blocks: &[Block]) -> Outline {
+    let mut o = Outline::default();
+    outline_into(blocks, &mut o, true);
+    o
+}
+
+fn outline_into(blocks: &[Block], o: &mut Outline, toc: bool) {
+    let runs = |o: &mut Outline, rs: &[Run]| {
+        for r in rs {
+            if let Some(f) = r.image.as_deref().filter(|u| is_remote(u) && !is_data(u)).and_then(fetch_url) {
+                if !o.web.contains(&f) {
+                    o.web.push(f);
+                }
+            }
+        }
+    };
+    for b in blocks {
+        match b {
+            Block::Heading { level, runs: rs, slug } => {
+                if toc {
+                    let text: String = rs.iter().filter(|r| r.image.is_none()).map(|r| r.text.as_str()).collect();
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !text.is_empty() {
+                        o.toc.push((*level, text, slug.clone()));
+                    }
+                }
+                runs(o, rs);
+            }
+            Block::Para(rs) => runs(o, rs),
+            Block::Quote { blocks, .. } | Block::Center(blocks) => outline_into(blocks, o, toc),
+            Block::List { items, .. } => items.iter().for_each(|it| outline_into(&it.blocks, o, toc)),
+            // Collapsed sections cannot be scrolled to.
+            Block::Details { summary, blocks, .. } => {
+                runs(o, summary);
+                outline_into(blocks, o, false);
+            }
+            Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(|c| runs(o, c)),
+            Block::Footnotes(notes) => notes.iter().for_each(|(_, b)| outline_into(b, o, false)),
+            Block::Code { .. } | Block::Math { .. } | Block::Rule => {}
+        }
+    }
+}
+
+/// The floating buttons at the top right of the preview: "Tải N ảnh" (web images not loaded yet)
+/// and the table of contents.
+fn toolbar_ui(ui: &mut egui::Ui, outline: &Outline, env: &mut Env, view: egui::Rect) {
+    let p = env.p;
+    let pending: Vec<&String> = outline.web.iter().filter(|u| !env.images.allowed.contains(*u)).collect();
+    if outline.toc.len() < 2 && pending.is_empty() {
+        return;
+    }
+    let rect = egui::Rect::from_min_max(egui::pos2(view.left() + 8.0, view.top() + 10.0), egui::pos2(view.right() - 18.0, view.top() + 40.0));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("md-toolbar").layout(egui::Layout::right_to_left(egui::Align::Center)));
+    bar.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+    if outline.toc.len() >= 2 {
+        let b = crate::kit::btn(&mut bar, p, "list", "").on_hover_text(crate::i18n::t("Mục lục"));
+        toc_popup(&b, &outline.toc, p);
+    }
+    if !pending.is_empty() {
+        let label = crate::i18n::tf(format!("Tải {} ảnh", pending.len()));
+        let b = crate::kit::btn(&mut bar, p, "image", &label).on_hover_text(crate::i18n::t("Tải các ảnh trên mạng của trang này (mỗi ảnh tối đa 10 MB)"));
+        if b.clicked() {
+            for u in pending {
+                env.images.allowed.insert(u.clone());
+            }
+        }
+    }
+}
+
+fn toc_popup(button: &egui::Response, toc: &[(u8, String, String)], p: &Palette) {
+    egui::Popup::menu(button).align(egui::RectAlign::BOTTOM_END).gap(4.0).width(300.0).show(|ui| {
+        ui.set_width(300.0);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(crate::i18n::t("Mục lục")).size(12.0).family(crate::theme::semibold()).color(p.fg3));
+        });
+        ui.add_space(4.0);
+        let top = toc.iter().map(|t| t.0).min().unwrap_or(1);
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (level, text, slug) in toc {
+                let depth = level.saturating_sub(top).min(4) as f32;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                let (h, _) = crate::kit::anim(ui, &resp);
+                if h > 0.0 {
+                    ui.painter().rect_filled(rect, 5.0, p.bg3.gamma_multiply(h));
+                }
+                let (size, family, color) = match depth as u8 {
+                    0 => (13.5, crate::theme::semibold(), p.fg),
+                    1 => (13.0, egui::FontFamily::Proportional, p.fg),
+                    _ => (12.5, egui::FontFamily::Proportional, p.fg2),
+                };
+                let x = rect.left() + 8.0 + depth * 14.0;
+                let shown = crate::kit::elide(ui, text, rect.right() - x - 8.0, size);
+                ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, shown, egui::FontId::new(size, family), crate::theme::mix(color, p.accent, h * 0.6));
+                let resp = if resp.hovered() { resp.on_hover_text(text) } else { resp };
+                if resp.clicked() {
+                    goto_anchor(&resp.ctx, slug);
+                }
+            }
+        });
+    });
+}
+
 /// Draws a Mermaid diagram (a .mmd preview).
 pub fn mermaid(ui: &mut egui::Ui, code: &str, env: &mut Env) {
-    diagram_ui(ui, code, env);
+    let cx = Cx { fg: env.p.fg, size: env.size, depth: 0, center: false, tight: false };
+    diagram_ui(ui, code, env, cx, key_of(("mmd-file", code)));
 }
 
 /// `heights` (top level only): last frame's block heights, so blocks far off screen are skipped.
@@ -1108,7 +1670,8 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
     match b {
         Block::Heading { level, runs, slug } => heading_ui(ui, *level, runs, slug, env, cx),
         Block::Para(runs) => inline_ui(ui, runs, env, cx, lh, false, side),
-        Block::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") => diagram_ui(ui, text, env),
+        Block::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") => diagram_ui(ui, text, env, cx, key_of(("mmd-code", text, i, cx.depth))),
+        Block::Math { tex, text } => math_block_ui(ui, tex, text, env, cx, key_of(("math", tex, i, cx.depth))),
         Block::Code { lang, text } => code_ui(ui, lang, text, env, cx, key_of(("code", text, lang, i, cx.depth))),
         Block::Quote { kind, blocks } => quote_ui(ui, *kind, blocks, env, cx),
         Block::List { start, loose, items } => list_ui(ui, *start, *loose, items, env, cx),
@@ -1207,11 +1770,52 @@ fn inline_code_bg(p: &Palette) -> Color32 {
     crate::theme::mix(p.bg, p.fg, if p.dark { 0.1 } else { 0.07 })
 }
 
+/// Math spans: a faint accent tint, so they read apart from `code`.
+fn math_bg(p: &Palette) -> Color32 {
+    crate::theme::mix(p.bg, p.accent, if p.dark { 0.13 } else { 0.07 })
+}
+
+fn math_fg(p: &Palette, fg: Color32) -> Color32 {
+    crate::theme::mix(fg, p.accent, if p.dark { 0.3 } else { 0.4 })
+}
+
+/// `$$…$$`: the readable text centred in a tinted box, scrolling sideways when long; the copy
+/// button copies the TeX.
+fn math_block_ui(ui: &mut egui::Ui, tex: &str, text: &str, env: &mut Env, cx: Cx, salt: u64) {
+    let p = env.p;
+    let size = (cx.size * 1.05).round();
+    let font = egui::FontId::monospace(size);
+    let color = math_fg(p, cx.fg);
+    let r = egui::Frame::new().fill(math_bg(p)).corner_radius(6).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let room = ui.available_width();
+        egui::ScrollArea::horizontal().id_salt(("md-math", salt)).show(ui, |ui| {
+            let mut job = LayoutJob::default();
+            job.append(text, 0.0, TextFormat { font_id: font.clone(), color, line_height: Some((size * 1.5).round()), ..Default::default() });
+            job.halign = egui::Align::Center;
+            let w = ui.fonts_mut(|f| f.layout_job(job.clone())).size().x;
+            ui.horizontal(|ui| {
+                ui.add_space(((room - w) / 2.0).max(0.0).floor());
+                ui.add(egui::Label::new(job).extend()).on_hover_text(tex);
+            });
+        });
+    });
+    copy_button(ui, r.response.rect, tex, salt, p);
+}
+
 /// One run as a layout job: a single font, colour and decoration.
 fn run_job(r: &Run, text: &str, p: &Palette, cx: Cx, lh: f32, strong: bool) -> LayoutJob {
     let color = if r.link.is_some() { p.accent } else { cx.fg };
     let mut f = TextFormat { color, italics: r.italic, line_height: Some(lh), valign: egui::Align::Center, ..Default::default() };
-    if r.code {
+    if r.math {
+        f.font_id = egui::FontId::monospace((cx.size * 0.92 * 10.0).round() / 10.0);
+        f.color = math_fg(p, color);
+        f.italics = false;
+        f.background = math_bg(p);
+        f.background_margin = egui::Margin { left: 3, right: 3, top: 1, bottom: 1 };
+        f.background_corner_radius = egui::CornerRadius::same(4);
+        f.expand_bg = 0.0;
+    } else if r.code {
         f.font_id = egui::FontId::monospace((cx.size * 0.87 * 10.0).round() / 10.0);
         f.background = inline_code_bg(p);
         // Side margins take layout room, so the pill never covers its neighbours.
@@ -1654,6 +2258,13 @@ fn pending_anchor(ctx: &egui::Context) -> Option<String> {
     ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).map(|a| a.0)
 }
 
+/// Asks the preview to scroll to an anchor (a heading slug, a footnote) on the next pass.
+fn goto_anchor(ctx: &egui::Context, name: &str) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(anchor_id(), (name.to_string(), pass)));
+    ctx.request_repaint();
+}
+
 /// Scrolls `rect` into view when it is the pending anchor.
 fn reveal(ui: &egui::Ui, name: &str, rect: egui::Rect, align: egui::Align) {
     if pending_anchor(ui.ctx()).as_deref() == Some(name) {
@@ -1666,10 +2277,7 @@ fn reveal(ui: &egui::Ui, name: &str, rect: egui::Rect, align: egui::Align) {
 /// as absolute paths so it can open them in the editor.
 fn follow(ui: &egui::Ui, url: &str, env: &mut Env) {
     if let Some(frag) = url.strip_prefix('#') {
-        let ctx = ui.ctx();
-        let pass = ctx.cumulative_pass_nr();
-        ctx.data_mut(|d| d.insert_temp(anchor_id(), (pct_decode(frag).to_lowercase(), pass)));
-        ctx.request_repaint();
+        goto_anchor(ui.ctx(), &pct_decode(frag).to_lowercase());
         return;
     }
     let target = if is_remote(url) { url.to_string() } else { resolve(env.base.as_deref(), url).map_or_else(|| url.to_string(), |p| p.to_string_lossy().into_owned()) };
@@ -1741,37 +2349,7 @@ fn pct_decode(s: &str) -> String {
 }
 
 fn lang_of(l: &str) -> Lang {
-    let l = l.to_lowercase();
-    match l.as_str() {
-        "rs" | "rust" => Lang::Rust,
-        "js" | "javascript" | "jsx" | "mjs" => Lang::JavaScript,
-        "ts" | "typescript" | "tsx" => Lang::TypeScript,
-        "py" | "python" => Lang::Python,
-        "sh" | "bash" | "shell" | "zsh" | "console" => Lang::Shell,
-        "ps" | "ps1" | "powershell" | "pwsh" => Lang::PowerShell,
-        "bat" | "cmd" | "batch" => Lang::Batch,
-        "json" | "jsonc" => Lang::Json,
-        "yaml" | "yml" => Lang::Yaml,
-        "toml" => Lang::Toml,
-        "ini" => Lang::Ini,
-        "sql" => Lang::Sql,
-        "html" | "vue" => Lang::Html,
-        "xml" | "svg" => Lang::Xml,
-        "css" | "scss" => Lang::Css,
-        "go" => Lang::Go,
-        "java" => Lang::Java,
-        "kotlin" | "kt" => Lang::Kotlin,
-        "c" => Lang::C,
-        "cpp" | "c++" => Lang::Cpp,
-        "cs" | "csharp" | "c#" => Lang::CSharp,
-        "php" => Lang::Php,
-        "rb" | "ruby" => Lang::Ruby,
-        "lua" => Lang::Lua,
-        "md" | "markdown" => Lang::Markdown,
-        "dockerfile" => Lang::Dockerfile,
-        // Other names are often file extensions (h, hpp, kts, htm, less…).
-        _ => Lang::from_path(Path::new(&format!("x.{l}"))),
-    }
+    Lang::from_fence(l)
 }
 
 fn image_label(url: &str, alt: &str) -> String {
@@ -1783,37 +2361,123 @@ fn image_key(path: &Path) -> u64 {
     key_of(("img", path, mtime))
 }
 
+fn web_key(fetch: &str) -> u64 {
+    key_of(("web", fetch))
+}
+
+fn is_data(url: &str) -> bool {
+    url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+/// The "Tải ảnh" pill after a web image's alt text: its size.
+fn pill_size(ui: &egui::Ui, size: f32) -> egui::Vec2 {
+    let font = egui::FontId::proportional((size * 0.8).round());
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(crate::i18n::t("Tải ảnh").to_string(), font, Color32::WHITE).size().x);
+    egui::vec2((tw + 13.0 + 5.0 + 16.0).round(), (size * 1.35).round())
+}
+
+/// A small outlined button that fits a text line: download icon and "Tải ảnh".
+fn load_pill(ui: &mut egui::Ui, p: &Palette, size: f32) -> egui::Response {
+    let s = pill_size(ui, size);
+    let (rect, resp) = ui.allocate_exact_size(s, egui::Sense::click());
+    let (h, d) = crate::kit::anim(ui, &resp);
+    let r = rect.translate(egui::vec2(0.0, d));
+    let stroke = crate::theme::mix(crate::theme::border2(p), p.accent, h * 0.7);
+    ui.painter().rect(r, 5.0, crate::theme::mix(p.bg2, p.bg3, h), egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let fg = crate::theme::mix(p.fg2, p.fg, h);
+    let ic = egui::Rect::from_center_size(egui::pos2(r.left() + 8.0 + 6.5, r.center().y), egui::Vec2::splat(13.0));
+    crate::icons::paint(ui, ic, "download", 13.0, crate::theme::mix(fg, p.accent, h));
+    ui.painter().text(egui::pos2(ic.right() + 5.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tải ảnh"), egui::FontId::proportional((size * 0.8).round()), fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(crate::i18n::t("Tải ảnh này từ mạng (tối đa 10 MB)"))
+}
+
+/// What an image run shows: a local file, a `data:` URL, a web image the user let load, or
+/// (web, not loaded) the alt text as a link with a "Tải ảnh" button.
+enum Source {
+    File(PathBuf),
+    Data,
+    Web(String),
+    /// Not loadable: a missing file, another scheme, a web image not allowed yet.
+    Text { web: Option<String> },
+}
+
+fn source(url: &str, env: &Env) -> Source {
+    if is_data(url) {
+        return Source::Data;
+    }
+    if is_remote(url) {
+        return match fetch_url(url) {
+            Some(f) if env.images.allowed.contains(&f) => Source::Web(f),
+            f => Source::Text { web: f },
+        };
+    }
+    match resolve(env.base.as_deref(), url).filter(|p| p.is_file()) {
+        Some(p) => Source::File(p),
+        None => Source::Text { web: None },
+    }
+}
+
 /// Drawn width of an image run (for centring and table columns).
 fn image_width(ui: &egui::Ui, r: &Run, url: &str, env: &Env, cx: Cx) -> f32 {
-    let local = if is_remote(url) { None } else { resolve(env.base.as_deref(), url).filter(|p| p.is_file()) };
-    match local {
-        Some(path) => r.width.or_else(|| env.images.peek(image_key(&path)).map(|s| s.x)).unwrap_or(cx.size),
-        None => {
+    let key = match source(url, env) {
+        Source::File(path) => Some(image_key(&path)),
+        Source::Data => Some(key_of(("data", url))),
+        Source::Web(f) => Some(web_key(&f)),
+        Source::Text { web } => {
             let job = run_job(&Run { link: Some(String::new()), ..Default::default() }, &image_label(url, &r.text), env.p, cx, (cx.size * 1.5).round(), false);
-            ui.fonts_mut(|f| f.layout_job(job)).size().x
+            let pill = if web.is_some() { 4.0 + pill_size(ui, cx.size).x } else { 0.0 };
+            return ui.fonts_mut(|f| f.layout_job(job)).size().x + pill;
         }
-    }
+    };
+    r.width.or_else(|| key.and_then(|k| env.images.peek(k)).map(|s| s.x)).unwrap_or(cx.size)
 }
 
 fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
     let p = env.p;
     let alt = r.text.as_str();
-    let local = if is_remote(url) { None } else { resolve(env.base.as_deref(), url) };
-    let Some(path) = local.filter(|p| p.is_file()) else {
-        // Remote images are not fetched: show the alt text as a link.
-        let target = r.link.as_deref().unwrap_or(url);
-        let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &image_label(url, alt), p, cx, (cx.size * 1.5).round(), false);
-        let resp = ui.add(egui::Link::new(job)).on_hover_text(target);
-        if resp.clicked() {
-            follow(ui, target, env);
+    let ctx = ui.ctx().clone();
+    let (key, res) = match source(url, env) {
+        Source::File(path) => {
+            let key = image_key(&path);
+            (key, env.images.get(&ctx, key, move || load_image(&path)))
         }
-        return;
+        Source::Data => {
+            let key = key_of(("data", url));
+            let u = url.to_string();
+            (key, env.images.get(&ctx, key, move || data_url(&u).ok_or_else(|| "data URL".to_string()).and_then(|(svg, b)| decode_bytes(&b, svg))))
+        }
+        Source::Web(fetch) => {
+            let key = web_key(&fetch);
+            let res = env.images.get(&ctx, key, move || fetch_image(&fetch));
+            if matches!(res, Some(Ok(_))) {
+                env.images.keep.insert(key);
+            }
+            (key, res)
+        }
+        Source::Text { web } => {
+            // Web images load only when asked: the alt text links to the target meanwhile.
+            let target = r.link.as_deref().unwrap_or(url);
+            let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &image_label(url, alt), p, cx, (cx.size * 1.5).round(), false);
+            let resp = ui.add(egui::Link::new(job)).on_hover_text(target);
+            if resp.clicked() {
+                follow(ui, target, env);
+            }
+            if let Some(f) = web {
+                ui.add_space(4.0);
+                if load_pill(ui, p, cx.size).clicked() {
+                    env.images.allowed.insert(f);
+                }
+            }
+            return;
+        }
     };
-    let key = image_key(&path);
-    let pc = path.clone();
-    match env.images.get(ui.ctx(), key, move || load_image(&pc)) {
+    match res {
         None => {
-            ui.spinner();
+            let s = (cx.size * 1.2).round();
+            ui.add(egui::Spinner::new().size(s).color(p.fg3));
         }
         Some(Ok((tex, size))) => {
             // Natural size (or `<img width>`), never wider than the column.
@@ -1836,12 +2500,25 @@ fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
             }
         }
         Some(Err(e)) => {
-            ui.label(RichText::new(format!("🖼 {alt} ({e})")).color(p.fg3));
+            let web = is_remote(url) && !is_data(url);
+            let text = RichText::new(format!("{} ({e})", image_label(url, alt))).size(cx.size).color(p.fg3);
+            if web {
+                // A failed download can be tried again.
+                let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click())).on_hover_text(crate::i18n::t("Bấm để tải lại"));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    env.images.forget(key);
+                }
+            } else {
+                ui.label(text);
+            }
         }
     }
 }
 
-fn diagram_ui(ui: &mut egui::Ui, code: &str, env: &mut Env) {
+fn diagram_ui(ui: &mut egui::Ui, code: &str, env: &mut Env, cx: Cx, salt: u64) {
     let p = env.p;
     let bg = p.bg;
     let key = key_of(("mmd", code, p.dark, bg.to_array()));
@@ -1860,9 +2537,15 @@ fn diagram_ui(ui: &mut egui::Ui, code: &str, env: &mut Env) {
             });
         }
         Some(Err(e)) => {
-            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(10).show(ui, |ui| {
-                ui.label(RichText::new(format!("Mermaid: {e}")).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+            // Not drawable: the source as code, with the reason above it.
+            let (red, _, _) = alert_style(BlockQuoteKind::Caution, p.dark);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                crate::icons::show(ui, "alert", 14.0, red);
+                ui.label(RichText::new(crate::i18n::tf(format!("Không vẽ được sơ đồ Mermaid: {e}"))).size((cx.size * 0.9).round()).color(red));
             });
+            ui.add_space((cx.size * 0.4).round());
+            code_ui(ui, "mermaid", code, env, cx, salt);
         }
     }
 }
