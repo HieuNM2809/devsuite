@@ -170,6 +170,12 @@ pub struct EsView {
     r_words: Vec<(String, &'static str)>,
     r_words_for: Option<String>,
     r_words_req: Option<(String, Pending)>,
+    /// Fields per index whose mapping was loaded, the indices already asked for (once per
+    /// connection: one panel is one connection) and the index in the path with the time it
+    /// was last changed (mappings load only once the typing stops).
+    r_words_cache: std::collections::HashMap<String, Vec<String>>,
+    r_words_tried: std::collections::HashSet<String>,
+    r_words_wait: Option<(String, std::time::Instant)>,
     mg: Mg,
     /// The section shown and its data (templates: composable, then legacy).
     mg_loaded: Option<Mg>,
@@ -749,12 +755,36 @@ fn set_selection(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
+/// How long the index in a console path must stay unchanged before its mapping loads.
+const MAPPING_IDLE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether the console loads the mapping of `index` now: only a name of the loaded index list
+/// (exactly, never a prefix being typed), once per connection, after `idle` of no change.
+fn mapping_fetch_due(index: &str, names: &[String], tried: &std::collections::HashSet<String>, idle: std::time::Duration) -> bool {
+    !index.is_empty() && idle >= MAPPING_IDLE && !tried.contains(index) && names.iter().any(|n| n == index)
+}
+
 /// Console requests that destroy or rewrite data: they run only after a confirmation.
 fn console_danger(r: &ConsoleReq) -> bool {
     let p = r.path.to_ascii_lowercase();
+    let segs: Vec<&str> = p.split('?').next().unwrap_or("").split('/').filter(|s| !s.is_empty()).collect();
     // A bulk request with a delete action deletes documents too.
     let bulk_delete = p.contains("_bulk") && r.body.lines().any(|l| serde_json::from_str::<Value>(l.trim()).ok().is_some_and(|v| v.get("delete").is_some()));
-    r.method == "DELETE" || bulk_delete || ["_delete_by_query", "_update_by_query", "_close", "_shrink", "_split", "_forcemerge", "_reindex"].iter().any(|x| p.contains(x))
+    // An alias request with a remove_index action deletes an index.
+    let remove_index = segs.contains(&"_aliases")
+        && match serde_json::from_str::<Value>(r.body.trim()) {
+            Ok(v) => v["actions"].as_array().is_some_and(|a| a.iter().any(|x| x.get("remove_index").is_some())),
+            Err(_) => r.body.contains("remove_index"),
+        };
+    // Index settings rewritten, a snapshot restored over indices.
+    let settings = r.method == "PUT" && segs.contains(&"_settings");
+    let restore = segs.contains(&"_snapshot") && segs.contains(&"_restore");
+    r.method == "DELETE"
+        || bulk_delete
+        || remove_index
+        || settings
+        || restore
+        || ["_delete_by_query", "_update_by_query", "_close", "_shrink", "_split", "_clone", "_forcemerge", "_reindex"].iter().any(|x| segs.contains(x))
 }
 
 /// Moves an editor's text cursor (char index) and gives it the focus.
@@ -1740,6 +1770,9 @@ impl EsView {
             r_words: vec![],
             r_words_for: None,
             r_words_req: None,
+            r_words_cache: Default::default(),
+            r_words_tried: Default::default(),
+            r_words_wait: None,
             mg: Mg::Aliases,
             mg_loaded: None,
             mg_data: None,
@@ -3180,20 +3213,30 @@ impl EsView {
         let index = if index.starts_with('_') || index.is_empty() { String::new() } else { index };
         if let Some((i, r)) = self.r_words_req.as_ref().and_then(|(i, p)| p.poll().map(|r| (i.clone(), r))) {
             self.r_words_req = None;
-            let fields = r.map(|v| mapping_fields(&raw(&v))).unwrap_or_default();
-            self.r_words = fields.into_iter().map(|f| (f, "column")).chain(DSL.iter().map(|k| (k.to_string(), "keyword"))).collect();
-            self.r_words_for = Some(i);
+            self.r_words_cache.insert(i, r.map(|v| mapping_fields(&raw(&v))).unwrap_or_default());
         }
-        if self.r_words.is_empty() {
-            self.r_words = DSL.iter().map(|k| (k.to_string(), "keyword")).collect();
+        let names: Vec<String> = self.indices.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(|i| i["index"].as_str().map(str::to_string)).collect();
+        // The mapping of an index loads only for a name of the index list, once, and after
+        // MAPPING_IDLE without a change: never for each prefix typed (l, lo, log…).
+        if self.r_words_wait.as_ref().is_none_or(|(i, _)| *i != index) {
+            self.r_words_wait = Some((index.clone(), std::time::Instant::now()));
         }
-        if self.r_words_for.as_ref() != Some(&index) && self.r_words_req.as_ref().is_none_or(|(i, _)| *i != index) && !index.contains('*') {
-            if index.is_empty() {
-                self.r_words = DSL.iter().map(|k| (k.to_string(), "keyword")).collect();
-                self.r_words_for = Some(index);
-            } else {
+        let idle = self.r_words_wait.as_ref().map_or(std::time::Duration::ZERO, |(_, t)| t.elapsed());
+        if self.r_words_req.is_none() && mapping_fetch_due(&index, &names, &self.r_words_tried, MAPPING_IDLE) {
+            if idle >= MAPPING_IDLE {
+                self.r_words_tried.insert(index.clone());
                 self.r_words_req = Some((index.clone(), es(ctx, &self.conn, "GET", &format!("/{index}/_mapping"), None)));
+            } else {
+                // Wakes up when the wait is over, even without input.
+                ctx.request_repaint_after(MAPPING_IDLE - idle);
             }
+        }
+        // The words: the fields of the index when loaded, then the DSL.
+        let key = if self.r_words_cache.contains_key(&index) { index.clone() } else { String::new() };
+        if self.r_words.is_empty() || self.r_words_for.as_ref() != Some(&key) {
+            let fields = self.r_words_cache.get(&key).cloned().unwrap_or_default();
+            self.r_words = fields.into_iter().map(|f| (f, "column")).chain(DSL.iter().map(|k| (k.to_string(), "keyword"))).collect();
+            self.r_words_for = Some(key);
         }
         if (send || send_all) && !running {
             self.console_start(ctx, if send_all { reqs.clone() } else { chosen.clone() }, false);
@@ -3206,7 +3249,6 @@ impl EsView {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1600));
             }
         }
-        let names: Vec<String> = self.indices.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(|i| i["index"].as_str().map(str::to_string)).collect();
         ui.add_space(4.0);
         let avail = ui.available_size();
         let top_down = egui::Layout::top_down(egui::Align::Min);
@@ -4461,5 +4503,46 @@ mod tests {
         assert!(console_danger(&r("POST", "/logs/_close")));
         assert!(!console_danger(&r("GET", "/logs/_search")));
         assert!(!console_danger(&r("PUT", "/logs/_doc/1")));
+        // Settings rewritten (index or all indices), not read; cluster settings stay free.
+        assert!(console_danger(&r("PUT", "/logs/_settings")));
+        assert!(console_danger(&r("PUT", "/_settings?preserve_existing=true")));
+        assert!(!console_danger(&r("GET", "/logs/_settings")));
+        assert!(!console_danger(&r("PUT", "/_cluster/settings")));
+        for p in ["/logs/_update_by_query", "/_reindex", "/logs/_shrink/small", "/logs/_split/big", "/logs/_clone/copy", "/_snapshot/repo/snap/_restore"] {
+            assert!(console_danger(&r("POST", p)), "{p}");
+        }
+        assert!(!console_danger(&r("GET", "/_snapshot/repo/snap")));
+        assert!(console_danger(&r("DELETE", "/_snapshot/repo/snap")));
+    }
+
+    #[test]
+    fn aliases_remove_index_needs_confirmation() {
+        let r = |b: &str| ConsoleReq { first: 0, last: 0, method: "POST".into(), path: "/_aliases".into(), body: b.into() };
+        assert!(console_danger(&r(r#"{ "actions": [ { "add": { "index": "b", "alias": "a" } }, { "remove_index": { "index": "old" } } ] }"#)));
+        assert!(!console_danger(&r(r#"{ "actions": [ { "add": { "index": "b", "alias": "a" } }, { "remove": { "index": "old", "alias": "a" } } ] }"#)));
+        // A body that does not parse still counts when it names the action.
+        assert!(console_danger(&r(r#"{ "actions": [ { "remove_index": { "index": "old" } }, ] }"#)));
+    }
+
+    #[test]
+    fn mapping_fetch_only_for_known_index_once_after_idle() {
+        use std::time::Duration;
+        let names = vec!["logs-2024".to_string(), "users".to_string()];
+        let mut tried = std::collections::HashSet::new();
+        let idle = Duration::from_millis(500);
+        // Prefixes typed on the way to an index name never load anything.
+        for pre in ["l", "lo", "log", "logs", "logs-", "logs-202", "logs-*", ""] {
+            assert!(!mapping_fetch_due(pre, &names, &tried, idle), "{pre}");
+        }
+        // The exact name loads, but only once typing has stopped.
+        assert!(!mapping_fetch_due("logs-2024", &names, &tried, Duration::from_millis(100)));
+        assert!(mapping_fetch_due("logs-2024", &names, &tried, idle));
+        assert!(mapping_fetch_due("logs-2024", &names, &tried, MAPPING_IDLE));
+        // Once asked for, never again on this connection.
+        tried.insert("logs-2024".to_string());
+        assert!(!mapping_fetch_due("logs-2024", &names, &tried, Duration::from_secs(60)));
+        assert!(mapping_fetch_due("users", &names, &tried, idle));
+        // Without a loaded index list nothing is fetched.
+        assert!(!mapping_fetch_due("users", &[], &tried, idle));
     }
 }
