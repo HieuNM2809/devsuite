@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod apix;
 mod i18n;
 mod backend;
 mod code;
@@ -16,14 +17,18 @@ mod mermaid;
 mod terminal;
 mod calendar;
 mod database;
+mod dbx;
 mod elastic;
 mod git;
+mod gitmerge;
 mod linux;
 mod onedrive;
 mod theme;
 mod icons;
 mod kit;
 mod palette;
+mod shell;
+mod secure;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -75,9 +80,6 @@ impl Tool {
             Tool::Arke => "arke",
         }
     }
-    fn native(self) -> bool {
-        matches!(self, Tool::OneDrive | Tool::Arke | Tool::Linux | Tool::Git | Tool::Calendar | Tool::Database | Tool::Api | Tool::Mermaid | Tool::Terminal | Tool::Code)
-    }
 }
 
 /// Things a tool asks the shell to do.
@@ -91,7 +93,8 @@ pub enum Action {
     Ssh(String, Vec<String>),
 }
 
-/// App-wide settings (native.json): one language, background and accent for every tool.
+/// App-wide settings (native.json): one language, background and accent for every tool, plus
+/// the sidebar layout, split view and display options.
 #[derive(Serialize, Deserialize)]
 struct Settings {
     preset: String,
@@ -108,10 +111,63 @@ struct Settings {
     /// Database and API keep Strata's / Relay's colours (as in the WebView app).
     #[serde(default = "yes")]
     product_colors: bool,
+    /// Sidebar order (drag to change) and tools hidden from it.
+    #[serde(default = "default_order")]
+    order: Vec<Tool>,
+    #[serde(default)]
+    hidden: Vec<Tool>,
+    /// "compact" (icons), "normal" (icon over label) or "wide" (icon and label).
+    #[serde(default = "default_normal")]
+    sidebar: String,
+    /// The tool shown on the right in split view.
+    #[serde(default)]
+    split: Option<Tool>,
+    #[serde(default = "half")]
+    split_frac: f32,
+    /// "compact", "normal" or "comfy".
+    #[serde(default = "default_normal")]
+    density: String,
+    #[serde(default = "one")]
+    ui_scale: f32,
+    #[serde(default)]
+    contrast: bool,
+    /// Light or dark with Windows.
+    #[serde(default)]
+    follow_system: bool,
+    /// Windows' accent colour.
+    #[serde(default)]
+    system_accent: bool,
+    #[serde(default)]
+    palette_recent: Vec<String>,
+    /// Ask for Windows Hello when DevSuite starts.
+    #[serde(default)]
+    lock_on_start: bool,
+    /// Lock after this many idle minutes (0: never).
+    #[serde(default)]
+    lock_idle: u32,
+    /// Back the settings up to OneDrive when closing, at most once a day.
+    #[serde(default)]
+    backup_auto: bool,
 }
 
 fn default_lang() -> String {
     "vi".into()
+}
+
+fn default_normal() -> String {
+    "normal".into()
+}
+
+fn default_order() -> Vec<Tool> {
+    Tool::ALL.to_vec()
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 fn yes() -> bool {
@@ -120,20 +176,62 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { preset: "white".into(), tool: Tool::OneDrive, onedrive_cwd: None, lang: default_lang(), bg: None, accent: None, product_colors: true }
+        serde_json::from_str(r#"{"preset":"white","tool":"OneDrive","onedrive_cwd":null}"#).unwrap()
     }
 }
 
 impl Settings {
-    /// The palette every tool uses: the preset with the custom background and accent.
-    fn palette(&self) -> theme::Palette {
-        theme::customize(theme::by_id(&self.preset), self.bg, self.accent)
+    /// The palette every tool uses: the preset (or its light/dark twin when following Windows)
+    /// with the custom background and accent, then high contrast if on.
+    fn palette(&self, sys_dark: Option<bool>, sys_accent: Option<[u8; 3]>) -> theme::Palette {
+        let mut id = self.preset.as_str();
+        let mut bg = self.bg;
+        if self.follow_system {
+            if let Some(dark) = sys_dark {
+                if theme::by_id(id).dark != dark {
+                    id = if dark { "dark" } else { "white" };
+                    bg = None;
+                }
+            }
+        }
+        let accent = if self.system_accent { sys_accent.or(self.accent) } else { self.accent };
+        let p = theme::customize(theme::by_id(id), bg, accent);
+        if self.contrast {
+            theme::high_contrast(p)
+        } else {
+            p
+        }
     }
+
+    /// Every tool once, in the saved order.
+    fn fix_order(&mut self) {
+        let mut seen = vec![];
+        self.order.retain(|t| {
+            let new = !seen.contains(t);
+            seen.push(*t);
+            new
+        });
+        for t in Tool::ALL {
+            if !self.order.contains(&t) {
+                self.order.push(t);
+            }
+        }
+    }
+
+    fn visible(&self) -> Vec<Tool> {
+        self.order.iter().copied().filter(|t| !self.hidden.contains(t)).collect()
+    }
+}
+
+/// Tools that can share the window: Arke and Calendar are native child windows.
+fn splittable(t: Tool) -> bool {
+    !matches!(t, Tool::Arke | Tool::Calendar)
 }
 
 fn settings_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native.json")
 }
+
 
 // ---------- Docked Arke ----------
 
@@ -292,9 +390,9 @@ impl ArkeDock {
 // ---------- App ----------
 
 struct App {
-    /// Test switch DEVSUITE_NATIVE_SHOT=<file.bmp>: render off-screen, save a screenshot, quit.
     /// Set when the tool changes: the new tool fades in.
     fade: bool,
+    /// Test switch DEVSUITE_NATIVE_SHOT=<file.bmp>: render off-screen, save a screenshot, quit.
     shot: Option<(PathBuf, std::time::Instant, bool, Arc<std::sync::atomic::AtomicBool>)>,
     settings: Settings,
     palette: theme::Palette,
@@ -309,32 +407,135 @@ struct App {
     code: Option<code::Code>,
     arke: ArkeDock,
     palette_ui: palette::PaletteUi,
+    /// The right pane has the keyboard in split view.
+    right_active: bool,
+    /// A sidebar entry being dragged to a new place.
+    drag: Option<Tool>,
+    shortcuts: bool,
+    shortcuts_q: String,
+    notes: bool,
+    sys_dark: Option<bool>,
+    sys_accent: Option<[u8; 3]>,
+    lock: secure::Lock,
+    /// A backup waiting for "restore and restart".
+    restore_ask: Option<secure::Backup>,
+    /// Start again after closing (a restore was staged).
+    restart: bool,
+    /// Backups listed in Settings, refreshed every few seconds.
+    backups: (Option<std::time::Instant>, Vec<secure::Backup>),
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let palette = settings.palette();
+        // A restore picked last time is applied before any setting is read.
+        let restored = secure::apply_pending();
+        let mut settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        settings.fix_order();
         crate::i18n::set_english(settings.lang == "en");
         theme::set_product_colors(settings.product_colors);
-        theme::apply(&cc.egui_ctx, &palette);
         let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").map(|p| (PathBuf::from(p), std::time::Instant::now(), false, Arc::new(std::sync::atomic::AtomicBool::new(false))));
-        let mut settings = settings;
         if let Some(t) = std::env::var("DEVSUITE_NATIVE_TOOL").ok().and_then(|t| Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t))) {
             settings.tool = t;
         }
-        Self { fade: false, shot, settings, palette, onedrive: None, linux: None, git: None, calendar: None, database: None, api: None, mermaid: None, terminal: None, code: None, arke: ArkeDock::new(), palette_ui: palette::PaletteUi::new(std::env::var_os("DEVSUITE_NATIVE_PALETTE").is_some()) }
+        // Test switches: DEVSUITE_NATIVE_SPLIT=<tool>, DEVSUITE_NATIVE_SIDEBAR=compact|normal|wide,
+        // DEVSUITE_NATIVE_PANEL=shortcuts|notes.
+        if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SPLIT") {
+            settings.split = Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&s));
+        }
+        if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SIDEBAR") {
+            settings.sidebar = s;
+        }
+        let panel = std::env::var("DEVSUITE_NATIVE_PANEL").unwrap_or_default();
+        let sys_accent = if settings.system_accent { shell::windows_accent() } else { None };
+        let mut palette_ui = palette::PaletteUi::new(std::env::var_os("DEVSUITE_NATIVE_PALETTE").is_some());
+        palette_ui.recent = settings.palette_recent.clone();
+        let locked = settings.lock_on_start && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && secure::hello_now();
+        let mut app = Self {
+            fade: false,
+            shot,
+            settings,
+            palette: theme::by_id("white"),
+            onedrive: None,
+            linux: None,
+            git: None,
+            calendar: None,
+            database: None,
+            api: None,
+            mermaid: None,
+            terminal: None,
+            code: None,
+            arke: ArkeDock::new(),
+            palette_ui,
+            right_active: false,
+            drag: None,
+            shortcuts: panel == "shortcuts",
+            shortcuts_q: String::new(),
+            notes: panel == "notes",
+            sys_dark: cc.egui_ctx.system_theme().map(|t| t == egui::Theme::Dark),
+            sys_accent,
+            lock: secure::Lock::new(locked),
+            restore_ask: None,
+            restart: false,
+            backups: (None, vec![]),
+        };
+        secure::probe_hello();
+        match restored {
+            Some(Ok(m)) => kit::toast(&cc.egui_ctx, kit::Kind::Ok, m),
+            Some(Err(e)) => kit::toast(&cc.egui_ctx, kit::Kind::Error, e),
+            None => {}
+        }
+        if panel == "notes" {
+            kit::toast(&cc.egui_ctx, kit::Kind::Ok, "Đã lưu request vào Relay");
+            kit::toast(&cc.egui_ctx, kit::Kind::Error, "Không kết nối được tới localhost:9200");
+        }
+        app.reapply(&cc.egui_ctx);
+        app
     }
 
-    fn save_settings(&self) {
+    /// Palette, density and zoom from the settings.
+    fn reapply(&mut self, ctx: &egui::Context) {
+        self.palette = self.settings.palette(self.sys_dark, self.sys_accent);
+        theme::apply(ctx, &self.palette);
+        theme::set_density(ctx, &self.settings.density);
+        ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.75, 1.5));
+        ctx.request_repaint();
+    }
+
+    fn save_settings(&mut self) {
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        self.settings.palette_recent = self.palette_ui.recent.clone();
         if let Ok(s) = serde_json::to_string_pretty(&self.settings) {
             let _ = std::fs::create_dir_all(settings_path().parent().unwrap());
             let _ = std::fs::write(settings_path(), s);
         }
     }
 
+    /// The tool on the right in split view, if split view is on and both tools can share.
+    fn split_tool(&self) -> Option<Tool> {
+        self.settings.split.filter(|s| *s != self.settings.tool && splittable(*s) && splittable(self.settings.tool))
+    }
+
+    /// Shows a tool in the pane that has the keyboard (the left one without split view).
     fn select(&mut self, t: Tool) {
+        if let Some(s) = self.split_tool() {
+            if t == s {
+                self.right_active = true;
+                return;
+            }
+            if t == self.settings.tool {
+                self.right_active = false;
+                return;
+            }
+            if self.right_active && splittable(t) {
+                self.settings.split = Some(t);
+                self.fade = true;
+                self.save_settings();
+                return;
+            }
+        }
         if self.settings.tool != t {
             self.fade = true;
             if self.settings.tool == Tool::Arke {
@@ -344,142 +545,483 @@ impl App {
                 c.hide();
             }
             self.settings.tool = t;
+            self.right_active = false;
             self.save_settings();
+        }
+    }
+
+    fn open_split(&mut self, t: Tool) {
+        if !splittable(t) {
+            return;
+        }
+        if !splittable(self.settings.tool) || self.settings.tool == t {
+            // Keep a tool that can share on the left.
+            let left = self.settings.visible().into_iter().find(|x| splittable(*x) && *x != t).unwrap_or(Tool::Code);
+            self.select(left);
+        }
+        self.settings.split = Some(t);
+        self.right_active = true;
+        self.fade = true;
+        self.save_settings();
+    }
+
+    fn close_split(&mut self) {
+        if self.right_active {
+            if let Some(s) = self.split_tool() {
+                self.settings.tool = s;
+            }
+        }
+        self.settings.split = None;
+        self.right_active = false;
+        self.save_settings();
+    }
+
+    fn swap_split(&mut self) {
+        if let Some(s) = self.split_tool() {
+            self.settings.split = Some(self.settings.tool);
+            self.settings.tool = s;
+            self.right_active = !self.right_active;
+            self.save_settings();
+        }
+    }
+
+    fn side_w(&self) -> f32 {
+        match self.settings.sidebar.as_str() {
+            "compact" => 52.0,
+            "wide" => 176.0,
+            _ => 64.0,
         }
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        egui::Panel::left("sidebar").resizable(false).exact_size(64.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(4, 8))).show(ui, |ui| {
+        let mode = self.settings.sidebar.clone();
+        let side_w = self.side_w();
+        let active_tool = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
+        let split = self.split_tool();
+        egui::Panel::left("sidebar").resizable(false).exact_size(side_w).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(4, 8))).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.vertical_centered(|ui| {
-                let (logo, logo_resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                ui.painter().rect_filled(logo, 7.0, p.accent);
-                icons::paint(ui, logo, "brackets", 18.0, Color32::WHITE);
-                if logo_resp.on_hover_text(crate::i18n::t("Bảng lệnh (Ctrl+K)")).clicked() {
+            let ctx = ui.ctx().clone();
+            // Logo: opens the command palette.
+            let (row, logo_resp) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, 30.0), egui::Sense::click());
+            let logo = if mode == "wide" { egui::Rect::from_min_size(row.min + egui::vec2(8.0, 0.0), egui::vec2(30.0, 30.0)) } else { egui::Rect::from_center_size(row.center(), egui::vec2(30.0, 30.0)) };
+            ui.painter().rect_filled(logo, 7.0, p.accent);
+            icons::paint(ui, logo, "brackets", 18.0, Color32::WHITE);
+            if mode == "wide" {
+                ui.painter().text(egui::pos2(logo.right() + 10.0, logo.center().y), egui::Align2::LEFT_CENTER, "DevSuite", egui::FontId::new(14.5, theme::semibold()), p.fg);
+            }
+            if logo_resp.on_hover_text(crate::i18n::t("Bảng lệnh (Ctrl+K)")).clicked() {
+                self.palette_ui.open = true;
+            }
+            ui.add_space(10.0);
+            if mode == "wide" {
+                // Search box look-alike for the palette.
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, 28.0), egui::Sense::click());
+                let h = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                ui.painter().rect(r, 6.0, kit::mix(p.bg, p.bg3, h), egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 14.0, r.center().y), egui::vec2(14.0, 14.0)), "search", 14.0, p.fg3);
+                ui.painter().text(egui::pos2(r.left() + 28.0, r.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tìm…"), egui::FontId::proportional(12.5), p.fg3);
+                ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, "Ctrl+K", egui::FontId::proportional(11.0), p.fg3);
+                if resp.clicked() {
                     self.palette_ui.open = true;
                 }
-                ui.add_space(10.0);
-                let ctx = ui.ctx().clone();
-                // The active pill slides to the selected tool; it is painted under the buttons.
-                let pill_layer = ui.painter().clone();
-                let pill_slot = pill_layer.add(egui::Shape::Noop);
-                let mut active_y = None;
-                for (i, t) in Tool::ALL.iter().copied().enumerate() {
-                    let on = self.settings.tool == t;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(56.0, 48.0), egui::Sense::click());
-                    if on {
-                        active_y = Some(rect.top());
+                ui.add_space(8.0);
+            }
+            // The active pill slides to the selected tool; it is painted under the buttons.
+            let pill_layer = ui.painter().clone();
+            let pill_slot = pill_layer.add(egui::Shape::Noop);
+            let mut active_rect = None;
+            let mut rects: Vec<(Tool, egui::Rect)> = vec![];
+            let mut menu_act: Option<(Tool, &'static str)> = None;
+            let tools = self.settings.visible();
+            for (i, t) in tools.iter().copied().enumerate() {
+                let on = active_tool == t;
+                let size = match mode.as_str() {
+                    "compact" => egui::vec2(44.0, 40.0),
+                    "wide" => egui::vec2(side_w - 8.0, 34.0),
+                    _ => egui::vec2(56.0, 48.0),
+                };
+                let (slot, resp) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, size.y), egui::Sense::click_and_drag());
+                let rect = egui::Rect::from_center_size(slot.center(), size);
+                rects.push((t, rect));
+                if on {
+                    active_rect = Some(rect);
+                }
+                let dragging = self.drag == Some(t);
+                let hover = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !on, 0.12);
+                if hover > 0.0 {
+                    ui.painter().rect_filled(rect, 8.0, p.bg3.gamma_multiply(hover));
+                }
+                let press = ctx.animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+                let fg = if on || dragging { p.fg } else { lerp_color(p.fg3, p.fg, hover) };
+                let label = if t == Tool::Calendar { crate::i18n::t("Lịch") } else { t.label() };
+                match mode.as_str() {
+                    "compact" => icons::paint(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, press), egui::vec2(22.0, 22.0)), t.icon(), 22.0, fg),
+                    "wide" => {
+                        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y + press), egui::vec2(19.0, 19.0)), t.icon(), 19.0, fg);
+                        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(13.0, if on { theme::semibold() } else { egui::FontFamily::Proportional }), fg);
+                        if split == Some(t) || (split.is_some() && t == self.settings.tool) {
+                            let side = if split == Some(t) { "R" } else { "L" };
+                            ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, side, egui::FontId::new(10.5, theme::semibold()), p.accent);
+                        } else if hover > 0.5 && i < 10 {
+                            ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("Ctrl+{}", (i + 1) % 10), egui::FontId::proportional(10.5), p.fg3);
+                        }
                     }
-                    let hover = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !on, 0.12);
-                    if hover > 0.0 {
-                        ui.painter().rect_filled(rect, 8.0, p.bg3.gamma_multiply(hover));
-                    }
-                    let press = ctx.animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
-                    let fg = if on { p.fg } else { lerp_color(p.fg3, p.fg, hover) };
-                    let ic = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 7.0 - press), egui::vec2(22.0, 22.0));
-                    icons::paint(ui, ic, t.icon(), 22.0, fg);
-                    ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, if t == Tool::Calendar { crate::i18n::t("Lịch") } else { t.label() }, egui::FontId::proportional(10.5), fg);
-                    let key = if i == 9 { 0 } else { i + 1 };
-                    let resp = resp.on_hover_text(format!("{} (Ctrl+{key}){}", t.label(), if t.native() { "" } else { crate::i18n::t(" — chưa có trong bản native") }));
-                    if resp.clicked() {
-                        self.select(t);
+                    _ => {
+                        let ic = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 7.0 - press), egui::vec2(22.0, 22.0));
+                        icons::paint(ui, ic, t.icon(), 22.0, fg);
+                        ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), fg);
                     }
                 }
-                if let Some(y) = active_y {
-                    let y = ctx.animate_value_with_time(egui::Id::NULL.with("nav-pill"), y, 0.22);
-                    let left = ui.max_rect().center().x - 28.0;
-                    let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(56.0, 48.0));
-                    let bar = egui::Rect::from_min_size(egui::pos2(left - 4.0, y + 10.0), egui::vec2(3.0, 28.0));
-                    pill_layer.set(
-                        pill_slot,
-                        egui::Shape::Vec(vec![
-                            egui::Shape::rect_filled(pill, 8.0, kit::accent_bg(&p)),
-                            egui::Shape::rect_filled(bar, 2.0, p.accent),
-                        ]),
-                    );
+                // In split view, a dot marks the tool of the other pane.
+                if mode != "wide" && split.is_some() && (split == Some(t) || t == self.settings.tool) && !on {
+                    ui.painter().circle_filled(rect.right_top() + egui::vec2(-7.0, 7.0), 3.0, p.accent);
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    let btn = kit::icon_btn(ui, &p, "settings", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, nền"));
-                    egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                        ui.set_min_width(250.0);
-                        let mut changed = false;
-                        let head = |ui: &mut egui::Ui, t: &str| {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(t).size(11.0).family(theme::semibold()).color(p.fg3));
-                        };
-                        head(ui, crate::i18n::t("Ngôn ngữ"));
-                        ui.horizontal(|ui| {
-                            for (id, label) in [("vi", "Tiếng Việt"), ("en", "English")] {
-                                if ui.selectable_label(self.settings.lang == id, label).clicked() && self.settings.lang != id {
-                                    self.settings.lang = id.into();
-                                    crate::i18n::set_english(id == "en");
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.separator();
-                        head(ui, crate::i18n::t("Giao diện"));
-                        for preset in theme::PRESETS {
-                            let on = preset.id == self.settings.preset;
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                                ui.painter().rect(r, 3.0, preset.bg, egui::Stroke::new(1.0, preset.border), egui::StrokeKind::Inside);
-                                ui.painter().circle_filled(r.center(), 2.5, preset.accent);
-                                if ui.selectable_label(on, preset.label).clicked() && !on {
-                                    self.settings.preset = preset.id.into();
-                                    self.settings.bg = None;
-                                    changed = true;
-                                }
-                            });
-                        }
-                        ui.separator();
-                        head(ui, crate::i18n::t("Nền"));
-                        ui.horizontal(|ui| {
-                            let mut c = self.settings.bg.unwrap_or_else(|| { let b = theme::by_id(&self.settings.preset).bg; [b.r(), b.g(), b.b()] });
-                            if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
-                                self.settings.bg = Some(c);
-                                changed = true;
-                            }
-                            ui.label(crate::i18n::t("Màu nền tuỳ chỉnh"));
-                        });
-                        ui.horizontal(|ui| {
-                            let mut c = self.settings.accent.unwrap_or_else(|| { let a = theme::by_id(&self.settings.preset).accent; [a.r(), a.g(), a.b()] });
-                            if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
-                                self.settings.accent = Some(c);
-                                changed = true;
-                            }
-                            ui.label(crate::i18n::t("Màu nhấn"));
-                        });
-                        if (self.settings.bg.is_some() || self.settings.accent.is_some()) && ui.button(crate::i18n::t("Bỏ màu tuỳ chỉnh")).clicked() {
-                            self.settings.bg = None;
-                            self.settings.accent = None;
-                            changed = true;
-                        }
-                        let mut shared = !self.settings.product_colors;
-                        if ui.checkbox(&mut shared, crate::i18n::t("Dùng nền chung cho mọi tool")).on_hover_text(crate::i18n::t("Database và API dùng màu riêng (giống bản web)")).changed() {
-                            self.settings.product_colors = !shared;
-                            theme::set_product_colors(self.settings.product_colors);
-                            changed = true;
-                        }
-                        if changed {
-                            self.palette = self.settings.palette();
-                            theme::apply(ui.ctx(), &self.palette);
-                            self.save_settings();
-                            ui.ctx().request_repaint();
-                        }
-                    });
+                let key = if i < 10 { format!(" (Ctrl+{})", (i + 1) % 10) } else { String::new() };
+                let resp = resp.on_hover_text(format!("{}{key}\n{}", t.label(), crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, ẩn")));
+                if resp.drag_started() {
+                    self.drag = Some(t);
+                }
+                if resp.clicked() {
+                    self.select(t);
+                }
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    if splittable(t) && split != Some(t) && ui.button(crate::i18n::t("Mở bên phải (chia đôi)")).clicked() {
+                        menu_act = Some((t, "split"));
+                        ui.close();
+                    }
+                    if split.is_some() && (split == Some(t) || t == self.settings.tool) && ui.button(crate::i18n::t("Đóng chia đôi")).clicked() {
+                        menu_act = Some((t, "unsplit"));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Ẩn khỏi thanh bên")).on_hover_text(crate::i18n::t("Vẫn mở được bằng Ctrl+K; hiện lại trong Cài đặt")).clicked() {
+                        menu_act = Some((t, "hide"));
+                        ui.close();
+                    }
                 });
+            }
+            // Drag to reorder: a line shows where the entry will land.
+            if let Some(d) = self.drag {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    let idx = rects.iter().filter(|(_, r)| r.center().y < pos.y).count();
+                    let y = if idx == 0 { rects[0].1.top() - 1.0 } else { rects[idx - 1].1.bottom() + 1.0 };
+                    ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, egui::Stroke::new(2.0, p.accent));
+                    if ctx.input(|i| i.pointer.any_released()) {
+                        let vis: Vec<Tool> = rects.iter().map(|(t, _)| *t).collect();
+                        let from = vis.iter().position(|t| *t == d).unwrap_or(0);
+                        let mut vis2 = vis.clone();
+                        vis2.remove(from);
+                        let to = if idx > from { idx - 1 } else { idx };
+                        vis2.insert(to.min(vis2.len()), d);
+                        // Hidden tools keep their places at the end.
+                        let mut order = vis2;
+                        order.extend(self.settings.order.iter().copied().filter(|t| self.settings.hidden.contains(t)));
+                        self.settings.order = order;
+                        self.drag = None;
+                        self.save_settings();
+                    }
+                } else {
+                    self.drag = None;
+                }
+            }
+            match menu_act {
+                Some((t, "split")) => self.open_split(t),
+                Some((_, "unsplit")) => self.close_split(),
+                Some((t, "hide")) => {
+                    self.settings.hidden.push(t);
+                    if self.settings.split == Some(t) {
+                        self.settings.split = None;
+                    }
+                    self.save_settings();
+                }
+                _ => {}
+            }
+            if let Some(ar) = active_rect {
+                let y = ctx.animate_value_with_time(egui::Id::NULL.with("nav-pill"), ar.top(), 0.22);
+                let pill = egui::Rect::from_min_size(egui::pos2(ar.left(), y), ar.size());
+                let bar = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left() - 2.0, y + ar.height() * 0.2), egui::vec2(3.0, ar.height() * 0.6));
+                pill_layer.set(pill_slot, egui::Shape::Vec(vec![egui::Shape::rect_filled(pill, 8.0, kit::accent_bg(&p)), egui::Shape::rect_filled(bar, 2.0, p.accent)]));
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                let btn = kit::icon_btn(ui, &p, "settings", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"));
+                egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
+                // Notification centre, with the unread count.
+                let (_, unread) = kit::notes(ui.ctx());
+                let bell = kit::icon_btn_on(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), self.notes);
+                if unread > 0 {
+                    let c = bell.rect.right_top() + egui::vec2(-6.0, 6.0);
+                    let txt = if unread > 9 { "9+".to_string() } else { unread.to_string() };
+                    ui.painter().circle_filled(c, 7.0, kit::RED);
+                    ui.painter().text(c, egui::Align2::CENTER_CENTER, txt, egui::FontId::new(9.5, theme::semibold()), Color32::WHITE);
+                }
+                if bell.clicked() {
+                    self.notes = !self.notes;
+                }
+                if kit::icon_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)")).clicked() {
+                    self.shortcuts = true;
+                }
+                if split.is_some() && kit::icon_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)")).clicked() {
+                    self.close_split();
+                }
             });
         });
+    }
+
+    /// The settings popup: language, appearance, sidebar, display.
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        ui.set_min_width(280.0);
+        let mut changed = false;
+        let head = |ui: &mut egui::Ui, t: &str| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(t).size(11.0).family(theme::semibold()).color(p.fg3));
+        };
+        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 80.0).show(ui, |ui| {
+            head(ui, crate::i18n::t("Ngôn ngữ"));
+            let mut lang = if self.settings.lang == "en" { "en" } else { "vi" };
+            if kit::seg(ui, &p, &mut lang, &[("vi", "Tiếng Việt"), ("en", "English")]) {
+                self.settings.lang = lang.into();
+                crate::i18n::set_english(lang == "en");
+                changed = true;
+            }
+            ui.separator();
+            head(ui, crate::i18n::t("Giao diện"));
+            for preset in theme::PRESETS {
+                let on = preset.id == self.settings.preset;
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect(r, 3.0, preset.bg, egui::Stroke::new(1.0, preset.border), egui::StrokeKind::Inside);
+                    ui.painter().circle_filled(r.center(), 2.5, preset.accent);
+                    if ui.selectable_label(on, preset.label).clicked() && !on {
+                        self.settings.preset = preset.id.into();
+                        self.settings.bg = None;
+                        changed = true;
+                    }
+                });
+            }
+            if ui.checkbox(&mut self.settings.follow_system, crate::i18n::t("Sáng/tối theo Windows")).on_hover_text(crate::i18n::t("Windows đang tối thì dùng Dark, đang sáng thì dùng White (nếu giao diện đang chọn khác kiểu)")).changed() {
+                changed = true;
+            }
+            ui.separator();
+            head(ui, crate::i18n::t("Nền"));
+            ui.horizontal(|ui| {
+                let mut c = self.settings.bg.unwrap_or_else(|| {
+                    let b = theme::by_id(&self.settings.preset).bg;
+                    [b.r(), b.g(), b.b()]
+                });
+                if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
+                    self.settings.bg = Some(c);
+                    changed = true;
+                }
+                ui.label(crate::i18n::t("Màu nền tuỳ chỉnh"));
+            });
+            ui.horizontal(|ui| {
+                let mut c = self.settings.accent.unwrap_or_else(|| {
+                    let a = theme::by_id(&self.settings.preset).accent;
+                    [a.r(), a.g(), a.b()]
+                });
+                ui.add_enabled_ui(!self.settings.system_accent, |ui| {
+                    if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
+                        self.settings.accent = Some(c);
+                        changed = true;
+                    }
+                });
+                ui.label(crate::i18n::t("Màu nhấn"));
+            });
+            if ui.checkbox(&mut self.settings.system_accent, crate::i18n::t("Dùng màu nhấn của Windows")).changed() {
+                self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
+                changed = true;
+            }
+            if (self.settings.bg.is_some() || self.settings.accent.is_some()) && ui.button(crate::i18n::t("Bỏ màu tuỳ chỉnh")).clicked() {
+                self.settings.bg = None;
+                self.settings.accent = None;
+                changed = true;
+            }
+            let mut shared = !self.settings.product_colors;
+            if ui.checkbox(&mut shared, crate::i18n::t("Dùng nền chung cho mọi tool")).on_hover_text(crate::i18n::t("Database và API dùng màu riêng (giống bản web)")).changed() {
+                self.settings.product_colors = !shared;
+                theme::set_product_colors(self.settings.product_colors);
+                changed = true;
+            }
+            ui.separator();
+            head(ui, crate::i18n::t("Hiển thị"));
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::t("Mật độ"));
+                let mut d = match self.settings.density.as_str() { "compact" => "compact", "comfy" => "comfy", _ => "normal" };
+                if kit::seg(ui, &p, &mut d, &[("compact", crate::i18n::t("Gọn")), ("normal", crate::i18n::t("Vừa")), ("comfy", crate::i18n::t("Thoáng"))]) {
+                    self.settings.density = d.into();
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::t("Cỡ chữ"));
+                let mut sc = [0.9f32, 1.0, 1.1, 1.25].into_iter().map(|s| (s * 100.0).round() as u32).find(|s| (self.settings.ui_scale * 100.0 - *s as f32).abs() < 1.0).unwrap_or(0);
+                if kit::seg(ui, &p, &mut sc, &[(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%")]) {
+                    self.settings.ui_scale = sc as f32 / 100.0;
+                    changed = true;
+                }
+            });
+            if ui.checkbox(&mut self.settings.contrast, crate::i18n::t("Tương phản cao")).changed() {
+                changed = true;
+            }
+            ui.separator();
+            head(ui, crate::i18n::t("Thanh bên"));
+            let mut sb = match self.settings.sidebar.as_str() { "compact" => "compact", "wide" => "wide", _ => "normal" };
+            if kit::seg(ui, &p, &mut sb, &[("compact", crate::i18n::t("Chỉ icon")), ("normal", crate::i18n::t("Icon + chữ")), ("wide", crate::i18n::t("Rộng"))]) {
+                self.settings.sidebar = sb.into();
+                changed = true;
+            }
+            ui.label(RichText::new(crate::i18n::t("Công cụ hiện trên thanh bên (kéo để đổi thứ tự):")).size(11.5).color(p.fg3));
+            for t in self.settings.order.clone() {
+                let mut on = !self.settings.hidden.contains(&t);
+                if ui.checkbox(&mut on, t.label()).changed() {
+                    if on {
+                        self.settings.hidden.retain(|x| *x != t);
+                    } else if self.settings.visible().len() > 1 {
+                        self.settings.hidden.push(t);
+                    }
+                    changed = true;
+                }
+            }
+            if ui.button(crate::i18n::t("Khôi phục thứ tự mặc định")).clicked() {
+                self.settings.order = Tool::ALL.to_vec();
+                self.settings.hidden.clear();
+                changed = true;
+            }
+            ui.separator();
+            head(ui, crate::i18n::t("Bảo mật"));
+            let hello = secure::hello_state();
+            ui.horizontal(|ui| {
+                let (c, m) = match hello {
+                    Some(true) => (kit::GREEN, crate::i18n::t("Windows Hello sẵn sàng")),
+                    Some(false) => (kit::RED, crate::i18n::t("Windows Hello chưa được thiết lập")),
+                    None => (p.fg3, crate::i18n::t("Đang kiểm tra Windows Hello…")),
+                };
+                ui.label(RichText::new("●").size(9.0).color(c));
+                ui.label(RichText::new(m).size(12.0).color(p.fg2));
+            });
+            ui.add_enabled_ui(hello == Some(true), |ui| {
+                if ui.checkbox(&mut self.settings.lock_on_start, crate::i18n::t("Khoá khi mở DevSuite")).changed() {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::t("Tự khoá sau"));
+                    if kit::seg(ui, &p, &mut self.settings.lock_idle, &[(0u32, crate::i18n::t("Tắt")), (5, crate::i18n::t("5 phút")), (15, crate::i18n::t("15 phút")), (30, crate::i18n::t("30 phút")), (60, crate::i18n::t("1 giờ"))]) {
+                        changed = true;
+                    }
+                });
+                if ui.button(crate::i18n::t("Khoá ngay (Ctrl+Alt+L)")).clicked() {
+                    self.lock.lock();
+                    ui.close();
+                }
+            });
+            ui.label(RichText::new(crate::i18n::t("Mật khẩu DB nằm trong Windows Credential Manager; mật khẩu máy Linux mã hoá bằng DPAPI. Cả hai chỉ tài khoản Windows này mở được.")).size(11.5).color(p.fg3));
+            ui.separator();
+            head(ui, crate::i18n::t("Sao lưu (OneDrive)"));
+            match secure::backup_root() {
+                None => {
+                    ui.label(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này.")).size(12.0).color(p.fg3));
+                }
+                Some(root) => {
+                    ui.label(RichText::new(root.display().to_string()).size(11.5).color(p.fg3)).on_hover_text(crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác"));
+                    if self.backups.0.is_none_or(|t| t.elapsed().as_secs() > 3) {
+                        self.backups = (Some(std::time::Instant::now()), secure::list(&root));
+                    }
+                    if let Some(b) = self.backups.1.first() {
+                        ui.label(RichText::new(crate::i18n::tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::i18n::t("Sao lưu ngay")).clicked() {
+                            self.backup_now(ui.ctx());
+                            self.backups.0 = None;
+                        }
+                        ui.add_enabled_ui(!self.backups.1.is_empty(), |ui| {
+                            ui.menu_button(crate::i18n::t("Khôi phục…"), |ui| {
+                                for b in self.backups.1.iter().take(12) {
+                                    if ui.button(format!("{}  ·  {}  ·  {} file", b.at, b.machine, b.files)).clicked() {
+                                        self.restore_ask = Some(b.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    if ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed() {
+                        changed = true;
+                    }
+                    ui.label(RichText::new(crate::i18n::t("Gồm cài đặt các tool, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3));
+                }
+            }
+        });
+        if changed {
+            self.reapply(ui.ctx());
+            self.save_settings();
+        }
+    }
+
+    fn backup_now(&mut self, ctx: &egui::Context) {
+        self.save_settings();
+        if let Some(c) = &self.code {
+            c.on_exit();
+        }
+        if let Some(m) = &self.mermaid {
+            m.on_exit();
+        }
+        match secure::backup_root().ok_or_else(|| crate::i18n::t("Không thấy thư mục OneDrive trên máy này.").to_string()).and_then(|r| secure::make(&r)) {
+            Ok(d) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao lưu vào {}", d.display()))),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+        }
+    }
+
+    /// "Restore this backup?" — staged now, applied when DevSuite starts again.
+    fn restore_ui(&mut self, ctx: &egui::Context) {
+        let Some(b) = self.restore_ask.clone() else { return };
+        let p = self.palette;
+        let mut act = 0;
+        let r = egui::Modal::new(egui::Id::NULL.with("restore-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(crate::i18n::t("Khôi phục bản sao lưu?")).family(theme::semibold()).size(16.0));
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("{} · {} · {} file", b.at, b.machine, b.files)).color(p.fg2));
+            ui.add_space(6.0);
+            ui.label(RichText::new(crate::i18n::t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Kết nối DB chỉ được thêm nếu máy này chưa có.")).size(12.5).color(p.fg3));
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Khôi phục và mở lại")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+                    act = 1;
+                }
+                if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                    act = 2;
+                }
+            });
+        });
+        if r.should_close() && act == 0 {
+            act = 2;
+        }
+        match act {
+            1 => {
+                self.restore_ask = None;
+                match secure::stage_restore(&b.dir) {
+                    Ok(()) => {
+                        self.restart = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+                }
+            }
+            2 => self.restore_ask = None,
+            _ => {}
+        }
     }
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         let Some((path, start, asked, done)) = self.shot.as_mut() else { return };
         if done.load(std::sync::atomic::Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if !*asked && start.elapsed().as_secs_f32() > 5.0 {
+        } else if !*asked && start.elapsed().as_secs_f32() > std::env::var("DEVSUITE_NATIVE_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0) {
             *asked = true;
             let (path, done) = (path.clone(), done.clone());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
@@ -490,32 +1032,15 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 
-}
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.take_shot(&ctx);
-        if let Some(c) = self.calendar.as_mut() {
-            c.tick(&ctx);
-        }
-        // Ctrl+1..9, Ctrl+0
-        let pick = ctx.input(|i| {
-            if !i.modifiers.ctrl {
-                return None;
-            }
-            const KEYS: [egui::Key; 10] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9, egui::Key::Num0];
-            KEYS.iter().position(|k| i.key_pressed(*k)).map(|n| Tool::ALL[n])
-        });
-        if let Some(t) = pick {
-            self.select(t);
-        }
-        self.sidebar(ui);
+    /// Draws one tool into `ui`.
+    fn tool_ui(&mut self, t: Tool, ui: &mut egui::Ui, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         let p = self.palette;
-        let mut actions = Vec::new();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(if self.settings.tool == Tool::OneDrive { p.bg2 } else { p.bg })).show(ui, |ui| match self.settings.tool {
+        let ctx = ui.ctx().clone();
+        kit::set_note_source(&ctx, t.label());
+        match t {
             Tool::OneDrive => {
                 let od = self.onedrive.get_or_insert_with(|| onedrive::OneDrive::new(self.settings.onedrive_cwd.clone()));
-                od.ui(ui, &p, &mut actions);
+                od.ui(ui, &p, actions);
                 let cwd = od.cwd().map(|c| c.to_path_buf());
                 if cwd != self.settings.onedrive_cwd {
                     self.settings.onedrive_cwd = cwd;
@@ -523,79 +1048,344 @@ impl eframe::App for App {
                 }
             }
             Tool::Arke => self.arke.ui(ui, &p),
-            Tool::Code => {
-                let ctx = ui.ctx().clone();
-                self.code.get_or_insert_with(|| code::Code::new(&ctx)).ui(ui, &p, &mut actions);
-            }
+            Tool::Code => self.code.get_or_insert_with(|| code::Code::new(&ctx)).ui(ui, &p, actions),
             Tool::Terminal => self.terminal.get_or_insert_with(terminal::Terminal::new).ui(ui, &p),
             Tool::Mermaid => self.mermaid.get_or_insert_with(mermaid::Mermaid::new).ui(ui, &p),
-            Tool::Api => {
-                let ctx = ui.ctx().clone();
-                self.api.get_or_insert_with(|| api::Api::new(&ctx)).ui(ui, &p);
+            Tool::Api => self.api.get_or_insert_with(|| api::Api::new(&ctx)).ui(ui, &p),
+            Tool::Database => self.database.get_or_insert_with(|| database::Database::new(&ctx)).ui(ui, &p),
+            Tool::Calendar => self.calendar.get_or_insert_with(calendar::Calendar::new).ui(ui, &p, frame),
+            Tool::Git => self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p, actions),
+            Tool::Linux => self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p, actions),
+        }
+    }
+
+    /// The content area: one tool, or two side by side with a splitter.
+    fn content(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, egui::Sense::hover());
+        let main = self.settings.tool;
+        let fill = |t: Tool| if t == Tool::OneDrive { p.bg2 } else { p.bg };
+        let Some(right) = self.split_tool() else {
+            ui.painter().rect_filled(area, 0.0, fill(main));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("pane", main.label())).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(area);
+            self.tool_ui(main, &mut child, frame, actions);
+            return;
+        };
+        let lw = (area.width() * self.settings.split_frac.clamp(0.2, 0.8)).round();
+        let lr = egui::Rect::from_min_max(area.min, egui::pos2(area.min.x + lw - 1.0, area.max.y));
+        let rr = egui::Rect::from_min_max(egui::pos2(area.min.x + lw + 1.0, area.min.y), area.max);
+        // The pane clicked last gets the keyboard.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                if lr.contains(pos) {
+                    self.right_active = false;
+                } else if rr.contains(pos) {
+                    self.right_active = true;
+                }
             }
-            Tool::Database => {
-                let ctx = ui.ctx().clone();
-                self.database.get_or_insert_with(|| database::Database::new(&ctx)).ui(ui, &p);
+        }
+        let head_h = 30.0;
+        let mut act: Option<&str> = None;
+        // The other pane first, without key events, so shortcuts reach only the active pane.
+        let panes = if self.right_active { [(main, lr, false), (right, rr, true)] } else { [(right, rr, true), (main, lr, false)] };
+        for (k, (t, rect, is_right)) in panes.into_iter().enumerate() {
+            let active = is_right == self.right_active;
+            let head = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), head_h));
+            let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + head_h), rect.max);
+            // Pane header: tool, which side has the keyboard, swap and close.
+            ui.painter().rect_filled(head, 0.0, if active { p.panel } else { p.bg2 });
+            ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, p.border));
+            if active {
+                ui.painter().hline(head.x_range(), head.top() + 1.0, egui::Stroke::new(2.0, p.accent));
             }
-            Tool::Calendar => {
-                self.calendar.get_or_insert_with(calendar::Calendar::new).ui(ui, &p, frame);
+            let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).id_salt(("pane-head", is_right)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            icons::show(&mut hu, t.icon(), 15.0, if active { p.accent } else { p.fg3 });
+            hu.label(RichText::new(if t == Tool::Calendar { crate::i18n::t("Lịch") } else { t.label() }).size(12.5).family(theme::semibold()).color(if active { p.fg } else { p.fg2 }));
+            if !active {
+                hu.label(RichText::new(crate::i18n::t("· bấm vào để dùng bàn phím ở đây")).size(11.5).color(p.fg3));
             }
-            Tool::Git => {
-                let ctx = ui.ctx().clone();
-                self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p, &mut actions);
+            hu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |hu| {
+                hu.spacing_mut().item_spacing.x = 2.0;
+                if kit::icon_btn(hu, &p, "x", crate::i18n::t("Đóng bên này")).clicked() {
+                    act = Some(if is_right { "close-right" } else { "close-left" });
+                }
+                if kit::icon_btn(hu, &p, "swap", crate::i18n::t("Đổi chỗ hai bên")).clicked() {
+                    act = Some("swap");
+                }
+            });
+            let saved = if k == 0 { Some(ctx.input_mut(|i| std::mem::take(&mut i.events))) } else { None };
+            ui.painter().rect_filled(body, 0.0, fill(t));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("pane", t.label())).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(body);
+            self.tool_ui(t, &mut child, frame, actions);
+            if let Some(ev) = saved {
+                ctx.input_mut(|i| i.events = ev);
             }
-            Tool::Linux => {
-                let ctx = ui.ctx().clone();
-                self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p, &mut actions);
+        }
+        // Splitter.
+        let sr = egui::Rect::from_center_size(egui::pos2(area.min.x + lw, area.center().y), egui::vec2(7.0, area.height()));
+        let resp = ui.interact(sr, egui::Id::NULL.with("split-handle"), egui::Sense::drag());
+        let hot = resp.hovered() || resp.dragged();
+        ui.painter().vline(sr.center().x, area.y_range(), egui::Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
+        if hot {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+            self.settings.split_frac = ((pos.x - area.min.x) / area.width()).clamp(0.2, 0.8);
+        }
+        if resp.drag_stopped() {
+            self.save_settings();
+        }
+        match act {
+            Some("swap") => self.swap_split(),
+            Some("close-right") => {
+                self.right_active = false;
+                self.close_split();
             }
+            Some("close-left") => {
+                self.right_active = true;
+                self.close_split();
+            }
+            _ => {}
+        }
+    }
+
+    /// Everything the command palette can find.
+    fn palette_items(&mut self, ctx: &egui::Context) -> Vec<palette::Item> {
+        use palette::Item;
+        let t = crate::i18n::t;
+        // Load what the palette searches, so it is complete on first use.
+        self.code.get_or_insert_with(|| code::Code::new(ctx));
+        self.git.get_or_insert_with(|| git::Git::new(ctx));
+        self.database.get_or_insert_with(|| database::Database::new(ctx));
+        self.api.get_or_insert_with(|| api::Api::new(ctx));
+        let mut items: Vec<Item> = self
+            .settings
+            .visible()
+            .iter()
+            .chain(self.settings.hidden.iter())
+            .enumerate()
+            .map(|(i, tl)| Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.label())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, if i < 10 { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() }, format!("tool:{}", tl.label())).group("Công cụ"))
+            .collect();
+        if let Some(db) = &self.database {
+            for (id, name, kind, group) in db.palette_conns() {
+                let desc = if group.is_empty() { kind } else { format!("{kind} · {group}") };
+                items.push(Item::new("database", name, desc, "", format!("db:{id}")).group("Kết nối DB"));
+            }
+        }
+        if let Some(api) = &self.api {
+            for (id, name, desc) in api.palette_requests() {
+                items.push(Item::new("api", name, desc, "", format!("api:{id}")).group("API request"));
+            }
+        }
+        if let Some(c) = &self.code {
+            for d in c.recent_dirs() {
+                let name = d.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string());
+                items.push(Item::new("folder", name, d.display().to_string(), "", format!("dir:{}", d.display())).group("Thư mục gần đây"));
+            }
+        }
+        if let Some(g) = &self.git {
+            for r in g.recent_repos() {
+                let name = std::path::Path::new(&r).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
+                items.push(Item::new("git", name, r.clone(), "", format!("repo:{r}")).group("Repository gần đây"));
+            }
+        }
+        for n in mermaid::Mermaid::template_names() {
+            items.push(Item::new("mermaid", crate::i18n::tf(format!("Mermaid: {n}")), "", "", format!("mmd:{n}")).group("Mẫu Mermaid"));
+        }
+        let cmd = |icon: &'static str, title: &str, key: &str, id: &str| Item::new(icon, title.to_string(), "", key.to_string(), id.to_string()).group("Lệnh");
+        items.push(cmd("folder", t("Code: Mở thư mục…"), "", "code:open"));
+        items.push(cmd("git", t("Git: Mở repository…"), "", "git:open"));
+        items.push(cmd("terminal", t("Terminal: Tab mới"), "", "term:new"));
+        items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
+        items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
+        items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
+        items.push(cmd("cloud", t("Sao lưu cài đặt lên OneDrive"), "", "app:backup"));
+        for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
+            items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.label())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
+        }
+        if self.split_tool().is_some() {
+            items.push(cmd("swap", t("Chia đôi: đổi chỗ hai bên"), "", "split:swap"));
+            items.push(cmd("x", t("Chia đôi: đóng"), "Ctrl+\\", "split:close"));
+        }
+        for (id, l) in [("compact", "Thanh bên: chỉ icon"), ("normal", "Thanh bên: icon + chữ"), ("wide", "Thanh bên: rộng")] {
+            items.push(Item::new("settings", t(l), if self.settings.sidebar == id { "current" } else { "" }, "", format!("side:{id}")).group("Giao diện"));
+        }
+        for (id, l) in [("compact", "Mật độ: gọn"), ("normal", "Mật độ: vừa"), ("comfy", "Mật độ: thoáng")] {
+            items.push(Item::new("settings", t(l), if self.settings.density == id { "current" } else { "" }, "", format!("density:{id}")).group("Giao diện"));
+        }
+        for s in [90, 100, 110, 125] {
+            items.push(Item::new("settings", crate::i18n::tf(format!("Cỡ chữ: {}%", s)), if (self.settings.ui_scale * 100.0).round() as i32 == s { "current" } else { "" }, "", format!("scale:{s}")).group("Giao diện"));
+        }
+        items.push(Item::new("eye", t("Bật/tắt tương phản cao"), if self.settings.contrast { "on" } else { "off" }, "", "contrast").group("Giao diện"));
+        items.push(Item::new("sun", t("Bật/tắt sáng/tối theo Windows"), if self.settings.follow_system { "on" } else { "off" }, "", "follow").group("Giao diện"));
+        items.push(Item::new("settings", if self.settings.lang == "en" { "Ngôn ngữ: Tiếng Việt" } else { "Language: English" }, "", "", "lang").group("Giao diện"));
+        items.extend(palette::theme_items(&self.settings.preset));
+        items
+    }
+
+    fn run_palette(&mut self, ctx: &egui::Context, id: &str, actions: &mut Vec<Action>) {
+        let find = |l: &str| Tool::ALL.into_iter().find(|t| t.label() == l);
+        if let Some(t) = id.strip_prefix("tool:").and_then(find) {
+            self.select(t);
+        } else if let Some(t) = id.strip_prefix("split:").and_then(find) {
+            self.open_split(t);
+        } else if id == "split:swap" {
+            self.swap_split();
+        } else if id == "split:close" {
+            self.close_split();
+        } else if let Some(c) = id.strip_prefix("db:") {
+            if let Some(db) = self.database.as_mut() {
+                db.palette_open(ctx, c);
+            }
+            self.select(Tool::Database);
+        } else if let Some(r) = id.strip_prefix("api:") {
+            if let Some(a) = self.api.as_mut() {
+                a.palette_open(r);
+            }
+            self.select(Tool::Api);
+        } else if let Some(d) = id.strip_prefix("dir:") {
+            actions.push(Action::OpenInCode(PathBuf::from(d)));
+        } else if let Some(r) = id.strip_prefix("repo:") {
+            actions.push(Action::OpenInGit(PathBuf::from(r)));
+        } else if let Some(n) = id.strip_prefix("mmd:") {
+            self.mermaid.get_or_insert_with(mermaid::Mermaid::new).use_template(n);
+            self.select(Tool::Mermaid);
+        } else if let Some(preset) = id.strip_prefix("theme:").map(theme::by_id) {
+            self.settings.preset = preset.id.into();
+            self.settings.bg = None;
+            self.reapply(ctx);
+            self.save_settings();
+        } else if let Some(s) = id.strip_prefix("side:") {
+            self.settings.sidebar = s.into();
+            self.save_settings();
+        } else if let Some(d) = id.strip_prefix("density:") {
+            self.settings.density = d.into();
+            self.reapply(ctx);
+            self.save_settings();
+        } else if let Some(s) = id.strip_prefix("scale:").and_then(|s| s.parse::<f32>().ok()) {
+            self.settings.ui_scale = s / 100.0;
+            self.reapply(ctx);
+            self.save_settings();
+        } else {
+            match id {
+                "contrast" => self.settings.contrast = !self.settings.contrast,
+                "follow" => self.settings.follow_system = !self.settings.follow_system,
+                "lang" => {
+                    self.settings.lang = if self.settings.lang == "en" { "vi".into() } else { "en".into() };
+                    crate::i18n::set_english(self.settings.lang == "en");
+                }
+                "app:shortcuts" => self.shortcuts = true,
+                "app:notes" => self.notes = true,
+                "app:lock" => self.lock.lock(),
+                "app:backup" => self.backup_now(ctx),
+                "code:open" => {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        actions.push(Action::OpenInCode(dir));
+                    }
+                }
+                "git:open" => {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        actions.push(Action::OpenInGit(dir));
+                    }
+                }
+                "term:new" => actions.push(Action::OpenTerminal(dirs::home_dir().unwrap_or_default())),
+                _ => {}
+            }
+            if matches!(id, "contrast" | "follow" | "lang") {
+                self.reapply(ctx);
+                self.save_settings();
+            }
+        }
+        self.save_settings();
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.take_shot(&ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::L)) {
+            self.lock.lock();
+        }
+        let p = self.palette;
+        if self.lock.ui(ui, &p, self.settings.lock_idle) {
+            return;
+        }
+        if let Some(c) = self.calendar.as_mut() {
+            c.tick(&ctx);
+        }
+        // Windows switched between light and dark.
+        let sys = ctx.system_theme().map(|t| t == egui::Theme::Dark);
+        if sys != self.sys_dark {
+            self.sys_dark = sys;
+            if self.settings.follow_system {
+                self.reapply(&ctx);
+            }
+        }
+        // Ctrl+1..9, Ctrl+0: the tools in sidebar order.
+        let vis = self.settings.visible();
+        let pick = ctx.input(|i| {
+            if !i.modifiers.ctrl || i.modifiers.shift {
+                return None;
+            }
+            const KEYS: [egui::Key; 10] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9, egui::Key::Num0];
+            KEYS.iter().position(|k| i.key_pressed(*k)).and_then(|n| vis.get(n).copied())
         });
+        if let Some(t) = pick {
+            self.select(t);
+        }
+        // F1 / Ctrl+? shortcut sheet, Ctrl+Shift+N notifications, Ctrl+\ split view.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Questionmark) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Slash)) {
+            self.shortcuts = !self.shortcuts;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
+            self.notes = !self.notes;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backslash)) {
+            if self.split_tool().is_some() {
+                self.close_split();
+            } else {
+                let other = self.settings.visible().into_iter().find(|t| splittable(*t) && *t != self.settings.tool);
+                if let Some(o) = other {
+                    self.open_split(o);
+                }
+            }
+        }
+        self.sidebar(ui);
+        let p = self.palette;
+        let mut actions = Vec::new();
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
         if std::mem::take(&mut self.fade) {
             ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
         }
         let fade = ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.0, 0.18);
         if fade > 0.001 {
             let r = ui.ctx().content_rect();
-            let r = egui::Rect::from_min_max(egui::pos2(r.min.x + 68.0, r.min.y), r.max);
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("fade")))
-                .rect_filled(r, 0.0, p.bg.gamma_multiply(fade));
+            let r = egui::Rect::from_min_max(egui::pos2(r.min.x + self.side_w() + 4.0, r.min.y), r.max);
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("fade"))).rect_filled(r, 0.0, p.bg.gamma_multiply(fade));
         }
-        // Ctrl+K command palette (not in Terminal, where Ctrl+K belongs to the shell).
-        let hotkey = self.settings.tool != Tool::Terminal || self.palette_ui.open;
-        if hotkey || self.palette_ui.open {
-            let mut items: Vec<palette::Item> = Tool::ALL
-                .iter()
-                .enumerate()
-                .map(|(i, t)| palette::Item::new(t.icon(), crate::i18n::tf(format!("Mở {}", t.label())), "", format!("Ctrl+{}", (i + 1) % 10), format!("tool:{}", t.label())))
-                .collect();
-            items.push(palette::Item::new("folder", crate::i18n::t("Code: Mở thư mục…"), "", "", "code:open"));
-            items.push(palette::Item::new("git", crate::i18n::t("Git: Mở repository…"), "", "", "git:open"));
-            items.push(palette::Item::new("terminal", crate::i18n::t("Terminal: Tab mới"), "", "", "term:new"));
-            items.extend(palette::theme_items(&self.settings.preset));
-            let picked = if hotkey { self.palette_ui.ui(&ctx, &p, &items) } else { None };
-            if let Some(id) = picked {
-                if let Some(t) = id.strip_prefix("tool:").and_then(|l| Tool::ALL.into_iter().find(|t| t.label() == l)) {
-                    self.select(t);
-                } else if let Some(preset) = id.strip_prefix("theme:").map(theme::by_id) {
-                    self.settings.preset = preset.id.into();
-                    self.settings.bg = None;
-                    self.palette = self.settings.palette();
-                    theme::apply(&ctx, &self.palette);
-                    self.save_settings();
-                } else if id == "code:open" {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        actions.push(Action::OpenInCode(dir));
-                    }
-                } else if id == "git:open" {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        actions.push(Action::OpenInGit(dir));
-                    }
-                } else if id == "term:new" {
-                    let dir = dirs::home_dir().unwrap_or_default();
-                    actions.push(Action::OpenTerminal(dir));
-                }
+        // Ctrl+K command palette (not while Terminal has the keyboard: Ctrl+K belongs to the shell).
+        let kb_tool = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
+        if kb_tool != Tool::Terminal || self.palette_ui.open {
+            let items = if self.palette_ui.open || ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) { self.palette_items(&ctx) } else { vec![] };
+            if let Some(id) = self.palette_ui.ui(&ctx, &p, &items) {
+                self.run_palette(&ctx, &id, &mut actions);
             }
         }
+        shell::shortcuts_ui(&ctx, &p, &mut self.shortcuts, &mut self.shortcuts_q);
+        let side_w = self.side_w();
+        shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
         kit::toasts_ui(&ctx, &p);
+        self.restore_ui(&ctx);
+        // A file link clicked in the terminal: (path, line, column).
+        if let Some((path, line, col)) = ctx.data_mut(|d| d.remove_temp::<(PathBuf, usize, usize)>(egui::Id::NULL.with("open-in-code"))) {
+            self.code.get_or_insert_with(|| code::Code::new(&ctx)).open_at(&ctx, &path, line, col);
+            self.select(Tool::Code);
+        }
         for a in actions {
             match a {
                 Action::OpenTerminal(dir) => {
@@ -630,11 +1420,20 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Give Arke's window back before this window goes away.
         devsuite_server::arke_dock::shutdown();
+        self.save_settings();
         if let Some(m) = &self.mermaid {
             m.on_exit();
         }
         if let Some(c) = &self.code {
             c.on_exit();
+        }
+        if self.settings.backup_auto && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+            if let Some(root) = secure::backup_root().filter(|r| !secure::recent(r, 20)) {
+                let _ = secure::make(&root);
+            }
+        }
+        if self.restart {
+            secure::relaunch();
         }
     }
 }

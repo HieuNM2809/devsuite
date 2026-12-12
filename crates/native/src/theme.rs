@@ -289,3 +289,27 @@ pub fn relay(p: &Palette) -> Palette {
         ..*p
     }
 }
+
+/// Stronger text and borders: secondary text close to the main text, clearer lines.
+pub fn high_contrast(mut p: Palette) -> Palette {
+    p.fg = if p.dark { Color32::from_rgb(0xf6, 0xf7, 0xf9) } else { Color32::from_rgb(0x0b, 0x0d, 0x10) };
+    p.fg2 = mix(p.fg2, p.fg, 0.6);
+    p.fg3 = mix(p.fg3, p.fg, 0.5);
+    p.border = mix(p.border, p.fg, 0.35);
+    p.sel = mix(p.sel, p.accent, 0.25);
+    p
+}
+
+/// Spacing for "compact", "normal" or "comfy" (after `apply`).
+pub fn set_density(ctx: &egui::Context, density: &str) {
+    let (gap, pad, h) = match density {
+        "compact" => (egui::vec2(5.0, 3.0), egui::vec2(8.0, 2.0), 22.0),
+        "comfy" => (egui::vec2(8.0, 7.0), egui::vec2(13.0, 6.0), 30.0),
+        _ => (egui::vec2(6.0, 5.0), egui::vec2(11.0, 4.0), 26.0),
+    };
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = gap;
+        s.spacing.button_padding = pad;
+        s.spacing.interact_size.y = h;
+    });
+}

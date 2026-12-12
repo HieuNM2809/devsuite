@@ -1955,6 +1955,7 @@ dependencies = [
  "dirs 6.0.0",
  "eframe",
  "egui_extras",
+ "futures-util",
  "image",
  "mermaid-rs-renderer",
  "portable-pty",
@@ -1965,11 +1966,16 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "strata-core",
  "strata-server",
  "tokio",
+ "tokio-tungstenite 0.24.0",
  "tower",
  "usvg",
  "vt100",
+ "windows",
+ "windows-core",
+ "windows-future",
  "wry",
 ]
 
@@ -7853,6 +7859,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

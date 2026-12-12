@@ -100,7 +100,61 @@ enum TabKind {
         results: Option<Value>,
         req: Option<Pending>,
         result_idx: usize,
+        x: Box<QueryX>,
     },
+    /// ER diagram of a database (drawn with the Mermaid renderer).
+    Er(Box<ErView>),
+    /// Schema comparison of two databases.
+    Compare(Box<CompareView>),
+}
+
+/// Extras of a query tab: completion, EXPLAIN plan.
+#[derive(Default)]
+struct QueryX {
+    complete: crate::dbx::Complete,
+    /// Tables with columns of the database the completion is for.
+    schema: Option<(String, Vec<Value>)>,
+    schema_req: Option<(String, Pending)>,
+    words: Vec<(String, &'static str)>,
+    plan: Option<Result<crate::dbx::PlanNode, String>>,
+    plan_req: Option<Pending>,
+}
+
+/// A write held until the user confirms it, on a production connection.
+struct Guard {
+    what: String,
+    kind: &'static str,
+    path: String,
+    body: Value,
+}
+
+struct ErView {
+    db: String,
+    req: Option<Pending>,
+    all: Vec<Value>,
+    filter: String,
+    shown: usize,
+    tables: usize,
+    text: String,
+    tex: Option<(egui::TextureHandle, egui::Vec2)>,
+    /// The image was drawn for this (dark, zoom).
+    drawn: Option<(bool, u32)>,
+    zoom: f32,
+    /// Fit the next drawing to the width of the view.
+    fit: bool,
+    error: Option<String>,
+}
+
+struct CompareView {
+    src: (String, String),
+    dst: (String, String),
+    src_req: Option<Pending>,
+    dst_req: Option<Pending>,
+    src_tables: Option<Vec<Value>>,
+    dst_tables: Option<Vec<Value>>,
+    diffs: Vec<crate::dbx::Diff>,
+    sql: String,
+    error: Option<String>,
 }
 
 struct Tab {
@@ -117,6 +171,8 @@ struct Tab {
     /// An export / save running, and the last message.
     job: Option<(&'static str, Pending)>,
     note: Option<(String, bool)>,
+    /// A write waiting for confirmation (production connections).
+    guard: Option<Guard>,
 }
 
 /// One condition of the filter builder (Navicat's Filter Wizard): `[x] AND column operator value`.
@@ -340,6 +396,48 @@ fn start_export(ctx: &egui::Context, name: &str, ext: &str, method: &'static str
     }))
 }
 
+/// Sends a write; on a production connection it waits in `guard` until the user confirms.
+#[allow(clippy::too_many_arguments)]
+fn post_write(ctx: &egui::Context, conn: &str, job: &mut Option<(&'static str, Pending)>, guard: &mut Option<Guard>, kind: &'static str, path: String, body: Value, what: String) {
+    if crate::dbx::env_of(conn) == "prod" {
+        *guard = Some(Guard { what, kind, path, body });
+    } else {
+        *job = Some((kind, backend::post(ctx, &path, body)));
+    }
+}
+
+/// The confirmation of a held write. Returns the write to send, if confirmed.
+fn guard_ui(ctx: &egui::Context, p: &Palette, g: &Guard) -> Option<bool> {
+    let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
+    let mut answer = None;
+    let m = egui::Modal::new(egui::Id::NULL.with("db-guard")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(2.0, red)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        ui.set_width(520.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PRODUCTION").family(crate::theme::bold()).color(Color32::WHITE).background_color(red));
+            ui.label(RichText::new(crate::i18n::t("Lệnh này thay đổi dữ liệu trên kết nối production")).family(crate::theme::semibold()));
+        });
+        ui.add_space(8.0);
+        egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(&g.what).monospace().size(12.0)).wrap());
+            });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Chạy trên production")).color(Color32::WHITE)).fill(red)).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if m.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
+}
+
 fn job_poll(t: &mut Tab) -> Option<(&'static str, Value)> {
     let (kind, r) = t.job.as_ref().and_then(|(k, p)| p.poll().map(|r| (*k, r)))?;
     t.job = None;
@@ -370,6 +468,8 @@ struct Form {
     file: String,
     tls: bool,
     group: String,
+    /// dev / staging / prod (kept by DevSuite, per connection id).
+    env: String,
     test: Option<String>,
 }
 
@@ -386,6 +486,8 @@ pub struct Database {
     /// Test switch DEVSUITE_NATIVE_DB_OPEN=<db>/<table>[;<sql>]: on the first connection, opens a
     /// query tab running <sql> and the table.
     demo: Option<String>,
+    /// Dumps running without a tab; a toast says when each is written.
+    bg: Vec<Pending>,
 }
 
 impl Database {
@@ -401,6 +503,7 @@ impl Database {
             error: None,
             filter: String::new(),
             demo: std::env::var("DEVSUITE_NATIVE_DB_OPEN").ok(),
+            bg: vec![],
         }
     }
 
@@ -452,6 +555,7 @@ impl Database {
             edit: Edit::default(),
             job: None,
             note: None,
+            guard: None,
         };
         // Test switch DEVSUITE_NATIVE_DB_FILTER=<column>: opens the filter and sort builders with a sample condition.
         if let Ok(c) = std::env::var("DEVSUITE_NATIVE_DB_FILTER") {
@@ -489,6 +593,7 @@ impl Database {
             edit: Edit::default(),
             job: None,
             note: None,
+            guard: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -502,16 +607,53 @@ impl Database {
             engine,
             nav: NavUi::default(),
             title: format!("Query {n} · {cname}"),
-            kind: TabKind::Query { db, sql: String::new(), results: None, req: None, result_idx: 0 },
+            kind: TabKind::Query { db, sql: String::new(), results: None, req: None, result_idx: 0, x: Box::default() },
             error: None,
             edit: Edit::default(),
             job: None,
             note: None,
+            guard: None,
         });
         self.active = self.tabs.len() - 1;
     }
 
+    /// Connections for the command palette: (id, name, kind, group).
+    pub fn palette_conns(&self) -> Vec<(String, String, String, String)> {
+        self.conns
+            .iter()
+            .map(|c| {
+                let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
+                (s("id"), s("name"), s("kind"), s("group"))
+            })
+            .collect()
+    }
+
+    /// Opens a connection from the command palette: the cluster view for Elasticsearch, a query
+    /// tab otherwise, and loads its databases in the tree.
+    pub fn palette_open(&mut self, ctx: &egui::Context, id: &str) {
+        let kind = self.conn(id).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        if matches!(kind.as_str(), "elasticsearch" | "opensearch") {
+            self.open_cluster(ctx, id);
+        } else {
+            self.new_query(id, None);
+        }
+        if !self.nodes.contains_key(id) {
+            self.load_dbs(ctx, id);
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
+        self.bg.retain(|p| match p.poll() {
+            Some(Ok(v)) => {
+                kit::toast(ctx, kit::Kind::Ok, format!("{} {}", crate::i18n::t("Đã dump vào"), v["path"].as_str().unwrap_or("")));
+                false
+            }
+            Some(Err(e)) => {
+                kit::toast(ctx, kit::Kind::Error, e);
+                false
+            }
+            None => true,
+        });
         if let Some(r) = self.conns_req.as_ref().and_then(Pending::poll) {
             self.conns_req = None;
             match r {
@@ -524,6 +666,24 @@ impl Database {
                             self.open_cluster(ctx, &id);
                             if let Some(TabKind::Elastic(v)) = self.tabs.last_mut().map(|t| &mut t.kind) {
                                 v.set_view(&view);
+                            }
+                        }
+                    }
+                    // Test switches DEVSUITE_NATIVE_DB_ER=<db> (ER diagram) and DEVSUITE_NATIVE_DB_EXPLAIN=<db>;<sql>
+                    // (plan of <sql>), on the first SQL connection.
+                    let sql_conn = self.conns.iter().find(|c| is_sql(c["kind"].as_str().unwrap_or(""))).and_then(|c| c["id"].as_str()).map(str::to_string);
+                    if let (Ok(db), Some(id)) = (std::env::var("DEVSUITE_NATIVE_DB_ER"), sql_conn.clone()) {
+                        self.load_dbs(ctx, &id);
+                        self.open_er(ctx, &id, &db);
+                    }
+                    if let (Ok(spec), Some(id)) = (std::env::var("DEVSUITE_NATIVE_DB_EXPLAIN"), sql_conn) {
+                        if let Some((db, q)) = spec.split_once(';') {
+                            self.load_dbs(ctx, &id);
+                            self.new_query(&id, Some(db.to_string()));
+                            let engine = self.tabs.last().map(|t| t.engine.clone()).unwrap_or_default();
+                            if let (Some(TabKind::Query { sql, x, .. }), Some(e)) = (self.tabs.last_mut().map(|t| &mut t.kind), crate::dbx::explain_sql(&engine, q)) {
+                                *sql = crate::dbx::format_sql(q);
+                                x.plan_req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&id)), json!({ "db": db, "query": e })));
                             }
                         }
                     }
@@ -605,8 +765,8 @@ impl Database {
                         }
                     }
                 }
-                // Polls its own requests while drawn.
-                TabKind::Elastic(_) => {}
+                // Poll their own requests while drawn.
+                TabKind::Elastic(_) | TabKind::Er(_) | TabKind::Compare(_) => {}
             }
             if let Some(e) = err {
                 t.error = Some(e);
@@ -615,7 +775,11 @@ impl Database {
         if let Some((save, r)) = self.form_req.as_ref().and_then(|(s, p)| p.poll().map(|r| (*s, r))) {
             self.form_req = None;
             match (save, r) {
-                (true, Ok(_)) => {
+                (true, Ok(v)) => {
+                    let id = v["id"].as_str().map(str::to_string).or_else(|| self.form.as_ref().and_then(|f| f.raw["id"].as_str().map(str::to_string)));
+                    if let (Some(id), Some(f)) = (id, self.form.as_ref()) {
+                        crate::dbx::set_env(&id, &f.env);
+                    }
                     self.form = None;
                     self.conns_req = Some(backend::get(ctx, "strata:/connections"));
                 }
@@ -721,7 +885,7 @@ impl Database {
                             actions.push(TreeAct::Cluster(id.clone()));
                         }
                         let Some(node) = node else {
-                            ui.spinner();
+                            kit::skeleton(ui, p, 3);
                             return;
                         };
                         if let Some(e) = &node.error {
@@ -798,6 +962,10 @@ impl Database {
                                                     ui.ctx().copy_text(name.to_string());
                                                     ui.close();
                                                 }
+                                                if ui.button(crate::i18n::t("Nhập từ CSV / JSON / Excel…")).clicked() {
+                                                    actions.push(TreeAct::Import(id.clone(), db.clone(), o.clone()));
+                                                    ui.close();
+                                                }
                                             });
                                         }
                                     });
@@ -818,6 +986,25 @@ impl Database {
                                     actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                                     ui.close();
                                 }
+                                if is_sql(kind) {
+                                    ui.separator();
+                                    if ui.button(crate::i18n::t("Sơ đồ ER")).clicked() {
+                                        actions.push(TreeAct::Er(id.clone(), db.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(crate::i18n::t("So sánh schema…")).clicked() {
+                                        actions.push(TreeAct::Compare(id.clone(), db.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(crate::i18n::t("Dump SQL (cấu trúc + dữ liệu)…")).clicked() {
+                                        actions.push(TreeAct::Dump(id.clone(), db.clone(), true));
+                                        ui.close();
+                                    }
+                                    if ui.button(crate::i18n::t("Dump SQL (chỉ cấu trúc)…")).clicked() {
+                                        actions.push(TreeAct::Dump(id.clone(), db.clone(), false));
+                                        ui.close();
+                                    }
+                                }
                             });
                         }
                     });
@@ -825,11 +1012,15 @@ impl Database {
                 {
                     let r = head.header_response.rect;
                     let bar = egui::Rect::from_min_size(egui::pos2(r.left() - 4.0, r.top() + 3.0), egui::vec2(2.5, r.height() - 6.0));
-                    let col = c["color"].as_str().and_then(|h| Color32::from_hex(h).ok()).unwrap_or_else(|| kind_color(kind));
+                    let env = crate::dbx::env_of(&id);
+                    let col = crate::dbx::env_color(&env).or_else(|| c["color"].as_str().and_then(|h| Color32::from_hex(h).ok())).unwrap_or_else(|| kind_color(kind));
                     ui.painter().rect_filled(bar, 1.0, col);
+                    let mut right = ui.max_rect().right() - 10.0;
                     if node.is_some_and(|n| n.dbs.is_some()) {
-                        ui.painter().circle_filled(egui::pos2(ui.max_rect().right() - 10.0, r.center().y), 3.5, Color32::from_rgb(0x22, 0xbf, 0x5c));
+                        ui.painter().circle_filled(egui::pos2(right, r.center().y), 3.5, Color32::from_rgb(0x22, 0xbf, 0x5c));
+                        right -= 10.0;
                     }
+                    crate::dbx::env_pill(ui.painter(), egui::pos2(right, r.center().y), &env);
                 }
                 if head.header_response.clicked() && node.is_none_or(|n| n.dbs.is_none() && n.req.is_none()) {
                     actions.push(TreeAct::LoadDbs(id.clone()));
@@ -847,6 +1038,15 @@ impl Database {
                         actions.push(TreeAct::Edit(c.clone()));
                         ui.close();
                     }
+                    ui.menu_button(crate::i18n::t("Môi trường"), |ui| {
+                        let cur = crate::dbx::env_of(&id);
+                        for (k, label) in crate::dbx::ENVS {
+                            if ui.radio(cur == k, crate::i18n::t(label)).clicked() {
+                                actions.push(TreeAct::SetEnv(id.clone(), k.to_string()));
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("Close connection").clicked() {
                         actions.push(TreeAct::Close(id.clone()));
                         ui.close();
@@ -870,6 +1070,16 @@ impl Database {
                 TreeAct::Cluster(id) => self.open_cluster(ctx, &id),
                 TreeAct::Query(id, db) => self.new_query(&id, db),
                 TreeAct::Edit(c) => self.form = Some(form_from(&c)),
+                TreeAct::SetEnv(id, env) => crate::dbx::set_env(&id, &env),
+                TreeAct::Er(id, db) => self.open_er(ctx, &id, &db),
+                TreeAct::Compare(id, db) => self.open_compare(&id, &db),
+                TreeAct::Import(id, db, o) => self.import_into(ctx, &id, &db, &o),
+                TreeAct::Dump(id, db, data) => {
+                    let path = format!("strata:/connections/{}/export?db={}&name=&data={data}", enc(&id), enc(&db));
+                    if let Some(p) = start_export(ctx, &db, "sql", "GET", path, None) {
+                        self.bg.push(p);
+                    }
+                }
                 TreeAct::Close(id) => {
                     let _ = backend::post(ctx, &format!("strata:/connections/{}/close", enc(&id)), json!({}));
                     self.nodes.remove(&id);
@@ -939,9 +1149,16 @@ impl Database {
                         let icon = match t.kind {
                             TabKind::Query { .. } => "⌨",
                             TabKind::Elastic(_) => "◉",
+                            TabKind::Er(_) => "◇",
+                            TabKind::Compare(_) => "⇄",
                             _ => "▦",
                         };
                         let b = ui.add(egui::Button::new(format!("{icon} {}", t.title)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }));
+                        // The connection's environment: a coloured line under the tab.
+                        if let Some(c) = crate::dbx::env_color(&crate::dbx::env_of(&t.conn)) {
+                            let r = b.rect;
+                            ui.painter().line_segment([egui::pos2(r.left() + 4.0, r.bottom() - 1.0), egui::pos2(r.right() - 4.0, r.bottom() - 1.0)], egui::Stroke::new(2.0, c));
+                        }
                         if b.clicked() {
                             self.active = i;
                         }
@@ -962,8 +1179,16 @@ impl Database {
         }
         let i = self.active.min(self.tabs.len() - 1);
         let mut es_open: Option<(String, String, String)> = None;
+        let mut open_sql: Option<(String, String, String)> = None;
+        let conns: Vec<(String, String, String)> = self.conns.iter().filter(|c| is_sql(c["kind"].as_str().unwrap_or(""))).map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["name"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("").to_string())).collect();
         let tab = &mut self.tabs[i];
-        egui::Frame::new().inner_margin(10).show(ui, |ui| {
+        let env = crate::dbx::env_of(&tab.conn);
+        // Production: a red frame around the tab, as DataGrip and TablePlus do.
+        let stroke = if env == "prod" { egui::Stroke::new(2.0, crate::dbx::env_color("prod").unwrap_or(Color32::RED)) } else { egui::Stroke::NONE };
+        egui::Frame::new().inner_margin(10).stroke(stroke).show(ui, |ui| {
+            if env == "prod" {
+                ui.set_min_height(ui.available_height());
+            }
             if let Some(e) = tab.error.clone() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(e).color(red()));
@@ -976,14 +1201,105 @@ impl Database {
                 if let Some(crate::elastic::EsAct::OpenIndex(db, index)) = v.ui(ui, p, ctx) {
                     es_open = Some((tab.conn.clone(), db, index));
                 }
+            } else if let TabKind::Er(v) = &mut tab.kind {
+                er_ui(ui, p, ctx, v);
+            } else if let TabKind::Compare(v) = &mut tab.kind {
+                if let Some(sql) = compare_ui(ui, p, ctx, v, &conns) {
+                    open_sql = Some((v.dst.0.clone(), v.dst.1.clone(), sql));
+                }
             } else if matches!(tab.kind, TabKind::Table { .. }) {
                 table_tab_ui(ui, p, ctx, tab);
             } else {
                 query_tab_ui(ui, p, ctx, tab);
             }
         });
+        if let Some(g) = tab.guard.as_ref() {
+            match guard_ui(ctx, p, g) {
+                Some(true) => {
+                    let g = tab.guard.take().unwrap();
+                    let pend = backend::post(ctx, &g.path, g.body);
+                    match (&mut tab.kind, g.kind) {
+                        (TabKind::Query { req, .. }, "query") => *req = Some(pend),
+                        (_, k) => tab.job = Some((k, pend)),
+                    }
+                }
+                Some(false) => tab.guard = None,
+                None => {}
+            }
+        }
         if let Some((conn, db, index)) = es_open {
             self.open_table(ctx, &conn, &db, &json!({ "name": index, "kind": "index" }));
+        }
+        if let Some((conn, db, sql)) = open_sql {
+            self.new_query(&conn, Some(db));
+            if let Some(TabKind::Query { sql: s, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
+                *s = sql;
+            }
+        }
+    }
+
+    fn open_er(&mut self, ctx: &egui::Context, conn: &str, db: &str) {
+        if let Some(i) = self.tabs.iter().position(|t| t.conn == conn && matches!(&t.kind, TabKind::Er(v) if v.db == db)) {
+            self.active = i;
+            return;
+        }
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        self.tabs.push(Tab {
+            conn: conn.to_string(),
+            engine,
+            nav: NavUi::default(),
+            title: format!("ER · {db}"),
+            kind: TabKind::Er(Box::new(ErView { db: db.to_string(), all: vec![], filter: String::new(), shown: 0, req: Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(conn), enc(db)))), tables: 0, text: String::new(), tex: None, drawn: None, zoom: 1.0, fit: true, error: None })),
+            error: None,
+            edit: Edit::default(),
+            job: None,
+            note: None,
+            guard: None,
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn open_compare(&mut self, conn: &str, db: &str) {
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        self.tabs.push(Tab {
+            conn: conn.to_string(),
+            engine,
+            nav: NavUi::default(),
+            title: format!("{} · {db}", crate::i18n::t("So sánh")),
+            kind: TabKind::Compare(Box::new(CompareView { src: (conn.to_string(), db.to_string()), dst: (conn.to_string(), String::new()), src_req: None, dst_req: None, src_tables: None, dst_tables: None, diffs: vec![], sql: String::new(), error: None })),
+            error: None,
+            edit: Edit::default(),
+            job: None,
+            note: None,
+            guard: None,
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Reads a CSV / JSON / Excel file and inserts its rows into a table (through `/changes`).
+    fn import_into(&mut self, ctx: &egui::Context, conn: &str, db: &str, o: &Value) {
+        let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::t("Nhập dữ liệu")).add_filter("CSV / TSV / JSON / Excel", &["csv", "tsv", "txt", "json", "jsonl", "ndjson", "xlsx", "xls", "ods"]).pick_file() else { return };
+        let sheet = match crate::dbx::read_file(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, format!("{}: {e}", crate::i18n::t("Không đọc được file")));
+                return;
+            }
+        };
+        let changes: Vec<Value> = sheet.rows.iter().map(|r| json!({ "op": "insert", "values": sheet.columns.iter().cloned().zip(r.iter().cloned()).collect::<serde_json::Map<String, Value>>() })).collect();
+        if changes.is_empty() {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("File không có dòng dữ liệu"));
+            return;
+        }
+        let name = o["name"].as_str().unwrap_or("").to_string();
+        let n = changes.len();
+        self.open_table(ctx, conn, db, o);
+        let schema = o["schema"].as_str().map(str::to_string);
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            let body = json!({ "table": table_ref(db, &schema, &name), "changes": changes });
+            let what = format!("INSERT {n} {} {name} ← {}", crate::i18n::t("dòng vào"), path.display());
+            post_write(ctx, conn, &mut t.job, &mut t.guard, "save", format!("strata:/connections/{}/changes", enc(conn)), body, what);
+            t.note = Some((format!("{} {n} {}…", crate::i18n::t("Đang nhập"), crate::i18n::t("dòng")), false));
         }
     }
 
@@ -1048,6 +1364,18 @@ impl Database {
                 ui.label("Group");
                 ui.add(egui::TextEdit::singleline(&mut f.group).hint_text("optional").desired_width(w));
                 ui.end_row();
+                ui.label(crate::i18n::t("Môi trường"));
+                ui.horizontal(|ui| {
+                    for (k, label) in crate::dbx::ENVS {
+                        let on = f.env == k;
+                        let col = crate::dbx::env_color(k).unwrap_or(p.fg3);
+                        let b = egui::Button::new(RichText::new(crate::i18n::t(label)).color(if on { Color32::WHITE } else { p.fg })).fill(if on { col } else { Color32::TRANSPARENT }).stroke(egui::Stroke::new(1.0, if on { col } else { p.border }));
+                        if ui.add(b).clicked() {
+                            f.env = k.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
             });
             ui.label(RichText::new("SSH tunnel and extra options are kept as set in the Strata app.").size(12.0).color(p.fg3));
             ui.add_space(8.0);
@@ -1088,6 +1416,11 @@ enum TreeAct {
     Cluster(String),
     Query(String, Option<String>),
     Edit(Value),
+    SetEnv(String, String),
+    Er(String, String),
+    Compare(String, String),
+    Import(String, String, Value),
+    Dump(String, String, bool),
     Close(String),
     Delete(String),
 }
@@ -1106,6 +1439,7 @@ fn form_from(c: &Value) -> Form {
         file: s("file"),
         tls: c["tls"].as_bool().unwrap_or(false),
         group: s("group"),
+        env: crate::dbx::env_of(&s("id")),
         test: None,
     }
 }
@@ -1163,7 +1497,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         }
     }
     let busy = t.job.is_some();
-    let (edit, note, job, nav) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav);
+    let (edit, note, job, nav, guard) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav, &mut t.guard);
     let engine = t.engine.clone();
     let TabKind::Table { db, schema, name, view, page, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return };
     ui.horizontal(|ui| {
@@ -1274,7 +1608,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                     if ui.add_enabled(!busy, kit::primary("Save", p)).on_hover_text("Ctrl+S").clicked() || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
                         if let Some(b) = body {
-                            *job = Some(("save", backend::post(ctx, &format!("strata:/connections/{}/changes", enc(&conn)), b)));
+                            post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
                     if ui.add_enabled(!busy, egui::Button::new("Discard")).clicked() {
@@ -1503,7 +1837,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     if kit::icon_btn(ui, p, "check", "Apply changes (Ctrl+S)").clicked() && pending > 0 && !busy {
                         if let Some(d) = data.as_ref() {
                             let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
-                            *job = Some(("save", backend::post(ctx, &format!("strata:/connections/{}/changes", enc(&conn)), b)));
+                            post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
                     if kit::icon_btn(ui, p, "x", "Discard changes").clicked() {
@@ -1667,13 +2001,40 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value) {
 
 fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) {
     let conn = t.conn.clone();
+    let engine = t.engine.clone();
     let mut run: Option<String> = None;
+    let mut explain = false;
     job_poll(t);
-    let TabKind::Query { db, sql, results, req, result_idx } = &mut t.kind else { return };
+    let prod = crate::dbx::env_of(&conn) == "prod";
+    let guard = &mut t.guard;
+    let TabKind::Query { db, sql, results, req, result_idx, x } = &mut t.kind else { return };
+    let te_id = egui::Id::NULL.with(("db-sql", &**x as *const QueryX as usize));
+    if let Some((d, r)) = x.schema_req.as_ref().and_then(|(d, p)| p.poll().map(|r| (d.clone(), r))) {
+        x.schema_req = None;
+        let tables = r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        x.words = crate::dbx::completion_words(&tables);
+        x.schema = Some((d, tables));
+    }
+    if x.words.is_empty() {
+        x.words = crate::dbx::completion_words(&[]);
+    }
+    if let Some(r) = x.plan_req.as_ref().and_then(Pending::poll) {
+        x.plan_req = None;
+        x.plan = Some(r.and_then(|v| v["results"].as_array().and_then(|a| a.first()).and_then(|s| crate::dbx::parse_plan(&engine, s)).ok_or_else(|| crate::i18n::t("Không đọc được kế hoạch thực thi").to_string())));
+    }
     ui.horizontal(|ui| {
         let can = req.is_none() && !sql.trim().is_empty();
+        if prod {
+            ui.label(RichText::new(" PROD ").family(crate::theme::bold()).size(11.0).color(Color32::WHITE).background_color(crate::dbx::env_color("prod").unwrap_or(Color32::RED))).on_hover_text(crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận"));
+        }
         if ui.add_enabled(can, kit::primary("▶  Run", p)).on_hover_text("Ctrl+Enter").clicked() {
             run = Some(sql.clone());
+        }
+        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled(can && x.plan_req.is_none(), egui::Button::new("Explain")).on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() {
+            explain = true;
+        }
+        if is_sql(&engine) && ui.add_enabled(!sql.trim().is_empty(), egui::Button::new("Format")).on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() {
+            *sql = crate::dbx::format_sql(sql);
         }
         let hist = ui.add(egui::Button::new("History")).on_hover_text("Queries you ran (newest first)");
         egui::Popup::menu(&hist).show(|ui| {
@@ -1738,15 +2099,37 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         }
     });
     let editor_h = (ui.available_height() * 0.38).max(120.0);
-    let resp = egui::Frame::new().stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).show(ui, |ui| {
+    x.complete.keys(ctx, te_id, sql);
+    let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).stroke(egui::Stroke::new(1.0, if prod { crate::dbx::env_color("prod").unwrap_or(p.border) } else { p.border })).corner_radius(6).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("sql").max_height(editor_h).min_scrolled_height(editor_h).show(ui, |ui| {
-            ui.add_sized(
-                [ui.available_width(), editor_h],
-                egui::TextEdit::multiline(sql).font(egui::TextStyle::Monospace).hint_text("SELECT * FROM …   (Ctrl+Enter to run; select text to run only that)").frame(egui::Frame::NONE),
-            )
+            egui::TextEdit::multiline(sql)
+                .id(te_id)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(crate::i18n::t("SELECT * FROM …   (Ctrl+Enter chạy; chọn một đoạn để chỉ chạy đoạn đó; gợi ý bảng và cột khi gõ)"))
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .min_size(egui::vec2(ui.available_width(), editor_h))
+                .show(ui)
         })
     });
-    let te = resp.inner.inner;
+    let out = resp.inner.inner;
+    let te = out.response.clone();
+    // Tables and columns of the database, loaded once the editor is used.
+    let want = db.clone().unwrap_or_default();
+    if te.has_focus() && is_sql(&engine) && !want.is_empty() && x.schema.as_ref().is_none_or(|(d, _)| *d != want) && x.schema_req.as_ref().is_none_or(|(d, _)| *d != want) {
+        x.schema_req = Some((want.clone(), backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&conn), enc(&want)))));
+    }
+    {
+        let QueryX { complete, schema, words, .. } = &mut **x;
+        let tables: &[Value] = schema.as_ref().map(|(_, t)| t.as_slice()).unwrap_or(&[]);
+        complete.after(ui, p, &out, te_id, sql, tables, words);
+    }
+    if te.has_focus() && ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) && is_sql(&engine) {
+        *sql = crate::dbx::format_sql(sql);
+    }
+    if te.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) && crate::dbx::explain_sql(&engine, "x").is_some() {
+        explain = true;
+    }
     if te.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) && req.is_none() {
         // Run the selection if there is one.
         let sel = egui::TextEdit::load_state(ui.ctx(), te.id).and_then(|s| s.cursor.char_range()).filter(|r| !r.is_empty()).map(|r| {
@@ -1756,20 +2139,68 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         });
         run = Some(sel.unwrap_or_else(|| sql.clone()));
     }
+    if explain && x.plan_req.is_none() {
+        let sel = egui::TextEdit::load_state(ui.ctx(), te.id).and_then(|s| s.cursor.char_range()).filter(|r| !r.is_empty()).map(|r| {
+            let (pa, sa): (usize, usize) = (r.primary.index.into(), r.secondary.index.into());
+            let (a, b) = (pa.min(sa), pa.max(sa));
+            sql.chars().skip(a).take(b - a).collect::<String>()
+        });
+        let q = sel.unwrap_or_else(|| sql.clone());
+        // Only the first statement is explained.
+        let first = q.split(';').map(str::trim).find(|s| !s.is_empty()).unwrap_or("").to_string();
+        if let Some(e) = crate::dbx::explain_sql(&engine, &first) {
+            x.plan = None;
+            x.plan_req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&conn)), json!({ "db": db, "query": e, "max_rows": 5000 })));
+        }
+    }
     if let Some(q) = run.filter(|q| !q.trim().is_empty()) {
         history_push(&conn, db.as_deref(), &q);
-        *req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&conn)), json!({ "db": db, "query": q, "max_rows": 5000 })));
+        let path = format!("strata:/connections/{}/execute", enc(&conn));
+        let body = json!({ "db": db, "query": q, "max_rows": 5000 });
+        x.plan = None;
+        if prod && crate::dbx::is_write(&q) {
+            *guard = Some(Guard { what: q, kind: "query", path, body });
+        } else {
+            *req = Some(backend::post(ctx, &path, body));
+        }
         t.error = None;
+        return;
+    }
+    if x.plan_req.is_some() {
+        ui.add_space(6.0);
+        kit::loading(ui, p, &crate::i18n::t("Đang lấy kế hoạch thực thi…"));
+        return;
+    }
+    if let Some(plan) = &x.plan {
+        ui.add_space(6.0);
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::i18n::t("Kế hoạch thực thi")).family(crate::theme::semibold()));
+            if ui.small_button("✕").on_hover_text(crate::i18n::t("Về kết quả")).clicked() {
+                close = true;
+            }
+        });
+        match plan {
+            Ok(n) => {
+                egui::ScrollArea::both().id_salt("plan").auto_shrink(false).show(ui, |ui| crate::dbx::plan_ui(ui, p, n, 0));
+            }
+            Err(e) => {
+                ui.label(RichText::new(e).color(red()));
+            }
+        }
+        if close {
+            x.plan = None;
+        }
         return;
     }
     ui.add_space(6.0);
     let Some(r) = results.clone() else { return };
     let sets = r["results"].as_array().cloned().unwrap_or_default();
     if sets.len() > 1 {
-        ui.horizontal(|ui| {
-            for i in 0..sets.len() {
-                ui.selectable_value(result_idx, i, format!("Result {}", i + 1));
-            }
+        let names: Vec<String> = (0..sets.len()).map(|i| format!("Result {}", i + 1)).collect();
+        let items: Vec<(usize, &str)> = names.iter().enumerate().map(|(i, n)| (i, n.as_str())).collect();
+        egui::ScrollArea::horizontal().id_salt("result-sets").show(ui, |ui| {
+            kit::seg(ui, p, result_idx, &items);
         });
     }
     if let Some(set) = sets.get((*result_idx).min(sets.len().saturating_sub(1))) {
@@ -2115,4 +2546,237 @@ fn short_count(n: u64) -> String {
         1_000..=999_999 => format!("{}K", n / 1000),
         _ => format!("{:.1}M", n as f64 / 1e6),
     }
+}
+
+const ER_MAX: usize = 40;
+
+/// ER diagram tab: Strata's model drawn as a Mermaid erDiagram, with zoom, copy and PNG export.
+fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
+    if let Some(r) = v.req.as_ref().and_then(Pending::poll) {
+        v.req = None;
+        match r {
+            Ok(t) => {
+                v.all = t.as_array().cloned().unwrap_or_default();
+                v.tables = v.all.len();
+                v.filter = std::env::var("DEVSUITE_NATIVE_DB_ER_FILTER").unwrap_or_default();
+                let (sub, _) = crate::dbx::er_subset(&v.all, &v.filter, ER_MAX);
+                v.shown = sub.len();
+                v.text = crate::dbx::er_mermaid(&v.db, &sub);
+                v.drawn = None;
+            }
+            Err(e) => v.error = Some(e),
+        }
+    }
+    let mut save = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{} › ER", v.db)).family(crate::theme::semibold()).size(15.0));
+        if v.tables > 0 {
+            kit::badge(ui, p, &format!("{} {}", v.tables, crate::i18n::t("bảng")));
+        }
+        ui.add_space(8.0);
+        let r = ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text(crate::i18n::t("Lọc bảng: orders, user…")).desired_width(200.0));
+        if r.changed() {
+            let (sub, _) = crate::dbx::er_subset(&v.all, &v.filter, ER_MAX);
+            v.shown = sub.len();
+            v.text = crate::dbx::er_mermaid(&v.db, &sub);
+            v.drawn = None;
+            v.fit = true;
+        }
+        if v.shown < v.tables {
+            ui.label(RichText::new(format!("{} {}/{}", crate::i18n::t("đang vẽ"), v.shown, v.tables)).size(12.0).color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(crate::i18n::t("Sơ đồ chỉ vẽ tối đa 40 bảng: gõ tên để chọn bảng (kèm các bảng nối khoá ngoại)"));
+        }
+        if kit::icon_btn(ui, p, "minus", "Zoom −").clicked() {
+            v.zoom = (v.zoom / 1.25).max(0.2);
+        }
+        ui.label(RichText::new(format!("{:.0}%", v.zoom * 100.0)).color(p.fg2));
+        if kit::icon_btn(ui, p, "plus", "Zoom +").clicked() {
+            v.zoom = (v.zoom * 1.25).min(4.0);
+        }
+        if ui.button("100%").clicked() {
+            v.zoom = 1.0;
+        }
+        if ui.button(crate::i18n::t("Vừa khung")).clicked() {
+            v.fit = true;
+            v.drawn = None;
+        }
+        kit::tb_sep(ui, p);
+        if ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Chép Mermaid"))).on_hover_text(crate::i18n::t("Dán vào tab Mermaid để sửa")).clicked() {
+            ctx.copy_text(v.text.clone());
+            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã chép mã Mermaid"));
+        }
+        save = ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Lưu PNG…"))).clicked();
+        if v.req.is_some() {
+            ui.spinner();
+        }
+    });
+    ui.add_space(6.0);
+    if let Some(e) = &v.error {
+        ui.label(RichText::new(e).color(red()));
+        return;
+    }
+    if v.req.is_some() {
+        kit::loading(ui, p, &crate::i18n::t("Đang đọc cấu trúc database…"));
+        return;
+    }
+    if v.tables == 0 {
+        kit::empty_state(ui, p, "table", crate::i18n::t("Không có bảng"), crate::i18n::t("Database này chưa có bảng nào."), |_| {});
+        return;
+    }
+    // Rasterise at 2× the zoom (sharp on HiDPI); redraw when the zoom or theme changes.
+    let key = (p.dark, (v.zoom * 100.0) as u32);
+    if v.drawn != Some(key) {
+        v.drawn = Some(key);
+        let bg = [p.bg.r(), p.bg.g(), p.bg.b()];
+        match crate::mermaid::render_image(&v.text, p.dark, bg, v.zoom * ctx.pixels_per_point()) {
+            Ok((img, size)) => {
+                // Fit: scale to the view's width (not above 100%), then draw again at that zoom.
+                let w = ui.available_width() - 16.0;
+                if std::mem::take(&mut v.fit) && size.x > 0.0 {
+                    let z = (w / size.x).clamp(0.2, 1.0);
+                    if (z - v.zoom).abs() > 0.01 {
+                        v.zoom = z;
+                        v.drawn = None;
+                        ctx.request_repaint();
+                    }
+                }
+                v.tex = Some((ctx.load_texture(format!("er-{}", v.db), img, egui::TextureOptions::LINEAR), size));
+            }
+            Err(e) => v.error = Some(e),
+        }
+    }
+    if save {
+        if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}-er.png", v.db)).add_filter("PNG", &["png"]).save_file() {
+            let bg = [p.bg.r(), p.bg.g(), p.bg.b()];
+            let r = crate::mermaid::render_image(&v.text, p.dark, bg, 2.0).and_then(|(img, _)| {
+                let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                image::RgbaImage::from_raw(img.resolution()[0] as u32, img.resolution()[1] as u32, raw).ok_or("image".to_string())?.save(&path).map_err(|e| e.to_string())
+            });
+            match r {
+                Ok(()) => kit::toast(ctx, kit::Kind::Ok, format!("{} {}", crate::i18n::t("Đã lưu"), path.display())),
+                Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+            }
+        }
+    }
+    if let Some((tex, size)) = &v.tex {
+        let sz = *size * v.zoom;
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).show(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                let r = ui.add(egui::Image::new((tex.id(), sz)).sense(egui::Sense::drag()));
+                // Drag to pan, Ctrl+wheel to zoom.
+                if r.dragged() {
+                    let d = r.drag_delta();
+                    ui.scroll_with_delta(d);
+                }
+                if r.hovered() {
+                    let z = ui.input(|i| i.zoom_delta());
+                    if (z - 1.0).abs() > 0.001 {
+                        v.zoom = (v.zoom * z).clamp(0.2, 4.0);
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// Schema comparison: pick source and target (connection + database), compare, then copy or open
+/// the SQL that adds what the target lacks. Returns SQL to open in a query tab on the target.
+fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut CompareView, conns: &[(String, String, String)]) -> Option<String> {
+    let mut open = None;
+    let done = |req: &mut Option<Pending>, out: &mut Option<Vec<Value>>, err: &mut Option<String>| {
+        if let Some(r) = req.as_ref().and_then(Pending::poll) {
+            *req = None;
+            match r {
+                Ok(t) => *out = Some(t.as_array().cloned().unwrap_or_default()),
+                Err(e) => *err = Some(e),
+            }
+        }
+    };
+    let fresh = v.src_req.is_some() || v.dst_req.is_some();
+    done(&mut v.src_req, &mut v.src_tables, &mut v.error);
+    done(&mut v.dst_req, &mut v.dst_tables, &mut v.error);
+    if fresh && v.src_req.is_none() && v.dst_req.is_none() {
+        if let (Some(a), Some(b)) = (&v.src_tables, &v.dst_tables) {
+            v.diffs = crate::dbx::diff(a, b);
+            let engine = conns.iter().find(|c| c.0 == v.dst.0).map(|c| c.2.as_str()).unwrap_or("");
+            v.sql = crate::dbx::diff_sql(engine, a, &v.diffs);
+        }
+    }
+    ui.label(RichText::new(crate::i18n::t("So sánh schema")).family(crate::theme::semibold()).size(15.0));
+    ui.add_space(6.0);
+    let pick = |ui: &mut egui::Ui, label: &'static str, sel: &mut (String, String), id: &str| {
+        ui.horizontal(|ui| {
+            ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(crate::i18n::t(label)).color(p.fg2)));
+            let name = conns.iter().find(|c| c.0 == sel.0).map(|c| c.1.clone()).unwrap_or_default();
+            egui::ComboBox::from_id_salt(id).selected_text(name).width(220.0).show_ui(ui, |ui| {
+                for (cid, cname, _) in conns {
+                    ui.selectable_value(&mut sel.0, cid.clone(), cname);
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut sel.1).hint_text("database").desired_width(180.0));
+        });
+    };
+    pick(ui, "Nguồn", &mut v.src, "cmp-src");
+    pick(ui, "Đích", &mut v.dst, "cmp-dst");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let can = !v.src.1.trim().is_empty() && !v.dst.1.trim().is_empty() && v.src_req.is_none() && v.dst_req.is_none();
+        if ui.add_enabled(can, kit::primary(crate::i18n::t("So sánh"), p)).clicked() {
+            v.error = None;
+            v.diffs.clear();
+            v.sql.clear();
+            v.src_tables = None;
+            v.dst_tables = None;
+            v.src_req = Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&v.src.0), enc(v.src.1.trim()))));
+            v.dst_req = Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&v.dst.0), enc(v.dst.1.trim()))));
+        }
+        if ui.button("⇅").on_hover_text(crate::i18n::t("Đổi nguồn và đích")).clicked() {
+            std::mem::swap(&mut v.src, &mut v.dst);
+        }
+        if v.src_req.is_some() || v.dst_req.is_some() {
+            ui.spinner();
+        }
+    });
+    if let Some(e) = &v.error {
+        ui.label(RichText::new(e).color(red()));
+    }
+    let (Some(src), Some(_)) = (&v.src_tables, &v.dst_tables) else { return None };
+    ui.add_space(8.0);
+    use crate::dbx::Diff;
+    if v.diffs.is_empty() {
+        ui.label(RichText::new(format!("✓ {}", crate::i18n::t("Hai schema giống nhau"))).color(Color32::from_rgb(0x2e, 0xa0, 0x43)));
+        return None;
+    }
+    let (green, red_c, amber) = (Color32::from_rgb(0x2e, 0xa0, 0x43), red(), Color32::from_rgb(0xd2, 0x99, 0x22));
+    ui.columns(2, |cols| {
+        egui::ScrollArea::vertical().id_salt("cmp-list").max_height(cols[0].available_height()).show(&mut cols[0], |ui| {
+            for d in &v.diffs {
+                let (sign, col, text) = match d {
+                    Diff::TableMissing(t) => ("+", green, format!("{t}  — {}", crate::i18n::t("bảng chỉ có ở nguồn"))),
+                    Diff::TableExtra(t) => ("−", red_c, format!("{t}  — {}", crate::i18n::t("bảng chỉ có ở đích"))),
+                    Diff::ColumnMissing(t, c, ty) => ("+", green, format!("{t}.{c} {ty}")),
+                    Diff::ColumnExtra(t, c) => ("−", red_c, format!("{t}.{c}  — {}", crate::i18n::t("cột chỉ có ở đích"))),
+                    Diff::TypeDiffers(t, c, a, b) => ("~", amber, format!("{t}.{c}: {b} → {a}")),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(sign).monospace().strong().color(col));
+                    ui.label(RichText::new(text).monospace().size(12.5));
+                });
+            }
+        });
+        let ui = &mut cols[1];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::i18n::t("SQL cho đích")).family(crate::theme::semibold()));
+            if ui.button(crate::i18n::t("Chép")).clicked() {
+                ui.ctx().copy_text(v.sql.clone());
+            }
+            if ui.button(crate::i18n::t("Mở trong tab Query")).on_hover_text(crate::i18n::t("Xem lại rồi tự chạy; không có gì bị xoá")).clicked() {
+                open = Some(v.sql.clone());
+            }
+        });
+        egui::ScrollArea::vertical().id_salt("cmp-sql").show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut v.sql.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+        });
+    });
+    let _ = src;
+    open
 }

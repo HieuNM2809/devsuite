@@ -28,10 +28,12 @@ that window costs about 315 MB while the tab is open.
 | `preview.rs` | Code's Markdown and image preview |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
 | `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs`, `code.rs` | One file per tool |
+| `gitmerge.rs` | Git's 3-way merge editor: conflict blocks side by side, pick ours / theirs / both, editable result |
+| `secure.rs` | Lock with Windows Hello, settings backup and restore through OneDrive |
 | `syntax.rs` | Code's syntax colors: one hand-written single-pass lexer for 28 languages (no regex, no syntect), cached per text so typing only re-lexes when the text changes |
 
 Each tool is created the first time its tab opens. Its settings are saved next to the
-WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json`, `native-terminal.json` and `native-code.json` (open folder, tabs, unsaved drafts).
+WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json`, `native-terminal.json`, `native-mermaid-history.json` and `native-code.json` (open folder, tabs, unsaved drafts).
 
 ## Look and motion
 
@@ -87,8 +89,12 @@ Until these exist natively, use the WebView app for them.
 
 ### Code (compared with Monaco in the WebView app)
 
-- IntelliSense, error markers, format document, multiple cursors, minimap, sticky scroll, bracket
+- IntelliSense (no language server yet), error markers, format document, sticky scroll, bracket
   pair colors, code folding.
+
+The minimap (View: toggle Minimap) and multiple cursors are native: Ctrl+D selects the word and
+then its next match, Alt+click adds a cursor, Ctrl+Alt+Up/Down adds one on the line above / below,
+Esc goes back to one.
 - Side-by-side diff (the native diff tab is a colored unified diff), split editors, dragging tabs.
 - Very large files (several MB) are slow to edit: colors are turned off above 2 MB.
 
@@ -96,7 +102,25 @@ Until these exist natively, use the WebView app for them.
 ### Terminal
 
 - The AI agent launcher bar.
-- Mouse reporting for full-screen apps (vim, htop mouse clicks), clickable links.
+- Mouse reporting for full-screen apps (vim, htop mouse clicks).
+
+Split panes are native (split button or Alt+Shift+D, side by side or stacked), and so are saved SSH
+connections: the shell menu lists them together with the hosts in `~/.ssh/config` (read only). No
+password is stored; ssh asks for it in the terminal.
+
+Command blocks come from shell integration (OSC 133 marks). PowerShell starts with a small hook
+(`-EncodedCommand`, run after the user's profile) that wraps `prompt` and `PSConsoleHostReadLine`;
+Command Prompt gets the marks through `PROMPT`. Git Bash starts with `--rcfile` pointing at
+`bash-integration.sh` in the data folder. That file loads the usual login files, then sets `PROMPT_COMMAND` and `PS0`. Each command gets a coloured bar (running, ok,
+failed) and a rule above it. Hovering a block shows its exit code and time with Copy command, Copy
+output and Run again. Failed commands keep a red "✗ code" tag. Ctrl+Shift+Up / Down jumps between
+commands. The history button lists the tab's commands. A tab whose command finished while it was in
+the background gets a green or red dot, and a command that ran 10 s or more shows a toast when it
+finishes out of view. New tabs and splits open in the folder the shell reports (OSC 9;9 / OSC 7).
+WSL has no hook yet.
+
+Links are underlined under the pointer: Ctrl+click opens a URL in the browser, or a file path
+(relative to the shell folder, with `:line:col` or without) in Code at that line.
 
 Search in the output is native: Ctrl+Shift+F opens a find bar over the scrollback and the screen
 (Enter / Shift+Enter for next / previous, match case), and matches are highlighted.
@@ -107,6 +131,10 @@ Search in the output is native: Ctrl+Shift+F opens a find bar over the scrollbac
 - Review mode with comments, and the pre-commit code analysis.
 - Open a file in Code from a commit.
 - Side-by-side diff, staging single lines, interactive rebase.
+
+Native extras: drag a commit in the graph onto another to cherry-pick it, rebase onto it or merge
+its branch (each asks first), and resolve conflicts in the 3-way merge editor ("Gộp…" on a
+conflicted file, or the button on the merge banner); saving it runs `git add`.
 
 ### Linux
 
@@ -151,6 +179,25 @@ as a `curl` command.
 - Nothing is missing from the WebView version. The renderer is a Rust reimplementation, so a few
   diagrams can look slightly different from mermaid.js.
 
+Native extras: hover a shape to outline it and click it to select its line in the editor; the AI
+button writes or changes a diagram from a description through the Claude CLI signed in on the PC
+(or `ANTHROPIC_API_KEY`), and a render error offers "Sửa bằng AI". The quadrant chart is recolored
+on dark pages so its labels stay readable.
+
+## Security and backup
+
+- Lock: Settings > Bảo mật locks DevSuite when it starts and / or after 5–60 idle minutes;
+  Ctrl+Alt+L locks now. Unlocking asks Windows Hello (face, fingerprint or PIN). The options are
+  off when Windows Hello is not set up.
+- Passwords: the Database tool's key (`secret.key` of Strata) moves into Windows Credential
+  Manager (`Strata/secret.key`) the first time it is read, and the file then only says so. Linux
+  host passwords stay DPAPI-encrypted.
+- Backup: Settings > Sao lưu copies the tool settings, Linux hosts and DB connections (without
+  passwords) to `OneDrive\DevSuite Backup\<computer>\<date>`, by hand or once a day on exit; the
+  newest 20 per computer are kept. Restore applies a backup on the next start (DevSuite restarts),
+  keeps the replaced files in `%APPDATA%\DevSuite\before-restore`, and only adds DB connections
+  this PC does not have.
+
 ## Testing without a visible window
 
 These environment switches let the app be checked without taking over the screen:
@@ -163,11 +210,19 @@ These environment switches let the app be checked without taking over the screen
 | `DEVSUITE_NATIVE_DB_OPEN=<db>/<table>[;<sql>]` | Opens that table (and runs the query) on the first connection |
 | `DEVSUITE_NATIVE_API_SEND=<url>` | Opens a new GET request for that URL in the API tab and sends it |
 | `DEVSUITE_NATIVE_TERM_RUN=<command>` | Types that command into the first terminal tab |
+| `DEVSUITE_NATIVE_TERM_PROFILE=<id>` | First Terminal tab uses that shell (pwsh, powershell, cmd, gitbash, wsl) |
+| `DEVSUITE_NATIVE_TERM_HOVER=1` | The last finished command block is drawn as hovered (its buttons show) |
+| `DEVSUITE_NATIVE_SHOT_DELAY=<s>` | Seconds before the screenshot is taken (default 5) |
 | `DEVSUITE_NATIVE_TERM_FIND=<text>` | Opens the Terminal find bar searching for that text |
 | `DEVSUITE_NATIVE_PALETTE=1` | Opens the command palette at start |
 | `DEVSUITE_NATIVE_MERMAID=<template>` | Starts the Mermaid tab on that template (Flowchart, Sequence, ER, Gantt, …) |
 | `DEVSUITE_NATIVE_CODE_OPEN=<folder or file>` | Opens it in the Code tab and does not save the Code session |
-| `DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term` | With `CODE_OPEN`: shows those panes and overlays for a screenshot |
+| `DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,multi=<word>` | With `CODE_OPEN`: shows those panes and overlays for a screenshot |
+| `DEVSUITE_NATIVE_GIT_REPO=<path>` / `DEVSUITE_NATIVE_GIT_DEMO=merge=<file>\|drop=<a>..<b>` | Opens a repo without saving the list; shows the merge editor or the drop menu |
+| `DEVSUITE_NATIVE_TERM_SPLIT=1` / `DEVSUITE_NATIVE_TERM_SSHFORM=1` | Terminal split view / the SSH form |
+| `DEVSUITE_NATIVE_MERMAID_AI=<text>` | Opens the Mermaid AI dialog with that text (sends nothing) |
+| `DEVSUITE_NATIVE_LOCK=1` | Shows the lock screen without asking Windows Hello |
+| `DEVSUITE_NATIVE_BACKUP_DIR=<folder>` | Backs up there instead of OneDrive |
 
 ## Build
 

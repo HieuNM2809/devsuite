@@ -70,6 +70,8 @@ struct Saved {
     font: Option<f32>,
     #[serde(default)]
     wrap: bool,
+    #[serde(default = "yes")]
+    minimap: bool,
     #[serde(default)]
     auto_save: AutoSave,
     #[serde(default)]
@@ -80,6 +82,10 @@ struct Saved {
     panel: bool,
     #[serde(default)]
     drafts: Vec<Draft>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn saved_path() -> PathBuf {
@@ -119,6 +125,8 @@ struct Doc {
     pos: (usize, usize, usize),
     last_cursor: Option<(usize, usize)>,
     saving: bool,
+    /// Extra cursors (anchor, head) besides the TextEdit's own, as char indexes.
+    extra: Vec<(usize, usize)>,
 }
 
 impl Doc {
@@ -145,6 +153,7 @@ impl Doc {
             pos: (1, 1, 0),
             last_cursor: None,
             saving: false,
+            extra: vec![],
         }
     }
     fn is_text(&self) -> bool {
@@ -251,6 +260,7 @@ enum Cmd {
     Search,
     Scm,
     Wrap,
+    Minimap,
     FontUp,
     FontDown,
     GotoLine,
@@ -283,6 +293,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("View: Tìm trong thư mục", "Ctrl+Shift+F", Cmd::Search),
     ("View: Source Control", "Ctrl+Shift+G", Cmd::Scm),
     ("View: Bật/tắt Word Wrap", "Alt+Z", Cmd::Wrap),
+    ("View: Bật/tắt Minimap", "", Cmd::Minimap),
     ("View: Tăng cỡ chữ", "Ctrl+=", Cmd::FontUp),
     ("View: Giảm cỡ chữ", "Ctrl+-", Cmd::FontDown),
     ("Editor: Đi tới dòng…", "Ctrl+G", Cmd::GotoLine),
@@ -311,6 +322,11 @@ pub struct Code {
     term: Option<Terminal>,
     font: f32,
     wrap: bool,
+    minimap: bool,
+    /// Scroll the editor to this offset on the next frame (minimap click).
+    mm_scroll: Option<f32>,
+    /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
+    demo_multi: Option<String>,
     auto_save: AutoSave,
     recent: Vec<PathBuf>,
     jobs: Vec<(Job, Pending)>,
@@ -543,6 +559,9 @@ impl Code {
             term: None,
             font: s.font.unwrap_or(14.0).clamp(8.0, 32.0),
             wrap: s.wrap,
+            minimap: s.minimap,
+            mm_scroll: None,
+            demo_multi: None,
             auto_save: s.auto_save,
             recent: s.recent.clone(),
             jobs: vec![],
@@ -597,6 +616,7 @@ impl Code {
                     "quick" => c.quick_open(ctx),
                     "palette" => c.quick = Some(Quick { mode: QMode::Commands, q: String::new(), sel: 0, focus: true }),
                     "term" => c.panel = true,
+                    "multi" => c.demo_multi = Some(v.into()),
                     "preview" => {
                         if let Some(src) = c.active {
                             let id = c.new_id();
@@ -643,6 +663,7 @@ impl Code {
             recent: self.recent.clone(),
             font: Some(self.font),
             wrap: self.wrap,
+            minimap: self.minimap,
             auto_save: self.auto_save,
             pane: self.pane,
             side: Some(self.side),
@@ -680,6 +701,11 @@ impl Code {
     // ------------------------------------------------------------------ folders and files
 
     /// Opens a path from another tool: a folder becomes the workspace, a file opens in a tab.
+    /// Recently opened folders (command palette).
+    pub fn recent_dirs(&self) -> Vec<PathBuf> {
+        self.recent.clone()
+    }
+
     pub fn open_path(&mut self, ctx: &egui::Context, p: &Path) {
         if p.is_dir() {
             self.open_folder(ctx, p.to_path_buf());
@@ -691,6 +717,16 @@ impl Code {
             }
             self.open_file(ctx, p, false, None);
         }
+    }
+
+    /// Opens a file at a 1-based line and column (a link clicked in the terminal).
+    pub fn open_at(&mut self, ctx: &egui::Context, p: &Path, line: usize, col: usize) {
+        if self.root.is_none() {
+            if let Some(d) = p.parent() {
+                self.open_folder(ctx, d.to_path_buf());
+            }
+        }
+        self.open_file(ctx, p, false, Some((line.max(1), col.max(1), 0)));
     }
 
     fn open_folder(&mut self, ctx: &egui::Context, dir: PathBuf) {
@@ -1343,6 +1379,10 @@ impl Code {
             Cmd::Scm => self.show_pane(ctx, Pane::Scm),
             Cmd::Wrap => {
                 self.wrap = !self.wrap;
+                self.persist();
+            }
+            Cmd::Minimap => {
+                self.minimap = !self.minimap;
                 self.persist();
             }
             Cmd::FontUp | Cmd::FontDown => {
@@ -2160,7 +2200,7 @@ impl Code {
         let idx = self.docs.iter().position(|d| d.id == id).unwrap();
         match &self.docs[idx].body {
             Body::Loading => {
-                ui.centered_and_justified(|ui| ui.spinner());
+                egui::Frame::new().inner_margin(egui::Margin { left: 56, right: 24, top: 14, bottom: 0 }).show(ui, |ui| crate::kit::skeleton(ui, p, 16));
             }
             Body::Binary(msg) => {
                 let msg = msg.clone();
@@ -2467,7 +2507,7 @@ impl Code {
     fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) {
         let Body::Diff(lines) = &self.docs[idx].body else { return };
         if lines.is_empty() {
-            ui.centered_and_justified(|ui| ui.spinner());
+            egui::Frame::new().inner_margin(egui::Margin { left: 56, right: 24, top: 14, bottom: 0 }).show(ui, |ui| crate::kit::skeleton(ui, p, 16));
             return;
         }
         let font = egui::FontId::monospace(self.font - 1.0);
@@ -2493,6 +2533,16 @@ impl Code {
         let font = egui::FontId::monospace(self.font);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = self.wrap;
+        if self.docs[idx].text.is_empty() || self.demo_multi.is_none() {
+        } else if let Some(w) = self.demo_multi.take() {
+            let d = &mut self.docs[idx];
+            let hits: Vec<usize> = d.text.match_indices(&w).take(4).map(|(b, _)| char_of(&d.text, b)).collect();
+            let n = w.chars().count();
+            if let Some((last, rest)) = hits.split_last() {
+                d.extra = rest.iter().map(|&a| (a, a + n)).collect();
+                d.reveal = Some((*last, last + n, true));
+            }
+        }
         let doc = &mut self.docs[idx];
         let ed_id = egui::Id::NULL.with(("code-ed", doc.id));
         let lines = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
@@ -2500,8 +2550,16 @@ impl Code {
 
         // Our keys (indent, outdent, auto-indent, comment) before the TextEdit sees them.
         if ui.memory(|m| m.has_focus(ed_id)) {
+            multi_keys(ctx, ed_id, doc);
             editor_keys(ctx, ed_id, doc);
         }
+        let alt_down = ctx.input(|i| i.modifiers.alt);
+        let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
+        let mm_w = if self.minimap { 96.0 } else { 0.0 };
+        let full = ui.available_rect_before_wrap();
+        let ed_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - mm_w, full.bottom()));
+        let mm_jump = self.mm_scroll.take();
+        let mut sa_out = None;
         // Programmatic selection (open at a line, find, go to line).
         let reveal = doc.reveal.take();
         if let Some((a, b, focus)) = reveal {
@@ -2514,12 +2572,17 @@ impl Code {
         }
         let find_ranges: Vec<(usize, usize)> = self.find.as_ref().map(|f| f.matches.clone()).unwrap_or_default();
         let find_cur = self.find.as_ref().map(|f| f.cur);
-        let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, .. } = doc;
+        let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
         let lang = *lang;
         let (dark, fg) = (p.dark, p.fg);
         let mut changed = false;
         let mut cursor_rect = None;
-        egui::ScrollArea::both().id_salt(("code-scroll", ed_id)).auto_shrink(false).show(ui, |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(ed_rect), |ui| {
+        let mut sa = egui::ScrollArea::both().id_salt(("code-scroll", ed_id)).auto_shrink(false);
+        if let Some(y) = mm_jump {
+            sa = sa.vertical_scroll_offset(y);
+        }
+        let sa_o = sa.show(ui, |ui| {
             let bg_slot = ui.painter().add(egui::Shape::Noop);
             let font2 = font.clone();
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
@@ -2546,6 +2609,18 @@ impl Code {
                 })
                 .inner;
             changed = out.response.changed();
+            // Alt+click adds a cursor; a plain click drops the extra ones.
+            if out.response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
+                if alt_down {
+                    if let Some(p0) = prev_primary {
+                        if !extra.contains(&p0) {
+                            extra.push(p0);
+                        }
+                    }
+                } else {
+                    extra.clear();
+                }
+            }
             let clip = ui.clip_rect();
             let galley = &out.galley;
             let gp = out.galley_pos;
@@ -2578,7 +2653,20 @@ impl Code {
                     }
                 }
             }
+            // Extra cursors: selection under the text, caret on top.
+            let mut carets = vec![];
+            for &(a, b) in extra.iter() {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let ra = galley.pos_from_cursor(CCursor::new(lo)).translate(gp.to_vec2());
+                let rb = galley.pos_from_cursor(CCursor::new(hi)).translate(gp.to_vec2());
+                if lo != hi && (ra.top() - rb.top()).abs() < 1.0 {
+                    under.push(egui::Shape::rect_filled(egui::Rect::from_min_max(ra.min, egui::pos2(rb.max.x, ra.min.y + row_h)), 2.0, p.accent.gamma_multiply(0.28)));
+                }
+                let c = galley.pos_from_cursor(CCursor::new(b)).translate(gp.to_vec2());
+                carets.push(egui::Shape::line_segment([egui::pos2(c.left(), c.top()), egui::pos2(c.left(), c.top() + row_h)], egui::Stroke::new(2.0, p.accent)));
+            }
             ui.painter().set(bg_slot, egui::Shape::Vec(under));
+            ui.painter().extend(carets);
 
             // Gutter: fixed at the left edge, over horizontally scrolled text.
             let g_rect = egui::Rect::from_min_max(egui::pos2(clip.left(), clip.top()), egui::pos2(clip.left() + gutter_w, clip.bottom()));
@@ -2645,7 +2733,74 @@ impl Code {
                 ui.scroll_to_rect(egui::Rect::from_x_y_ranges(x, y), Some(egui::Align::Center));
             }
         });
+        sa_out = Some((sa_o.state.clamped_offset(), sa_o.content_size, sa_o.inner_rect));
+        });
         let _ = cursor_rect;
+        if let (true, Some((off, content, inner))) = (mm_w > 0.0, sa_out) {
+            let mm = egui::Rect::from_min_max(egui::pos2(full.right() - mm_w, full.top()), full.max);
+            let resp = ui.interact(mm, ed_id.with("minimap"), egui::Sense::click_and_drag());
+            let painter = ui.painter_at(mm);
+            painter.rect_filled(mm, 0.0, p.bg);
+            painter.vline(mm.left() + 0.5, mm.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.5)));
+            let scale = ((mm.height() - 8.0) / lines as f32).min(3.0);
+            let map_h = scale * lines as f32;
+            let top = mm.top() + 4.0;
+            // Viewport band.
+            let total = content.y.max(1.0);
+            let vt = top + off.y / total * map_h;
+            let vh = (inner.height() / total * map_h).max(8.0);
+            let band = egui::Rect::from_min_max(egui::pos2(mm.left() + 1.0, vt), egui::pos2(mm.right(), vt + vh));
+            painter.rect_filled(band, 0.0, if resp.hovered() || resp.dragged() { p.fg.gamma_multiply(0.12) } else { p.fg.gamma_multiply(0.07) });
+            // Lines as thin bars: indent and length, one in every `step` when they do not fit.
+            let step = (1.0 / scale).ceil().max(1.0) as usize;
+            let bar_h = (scale * 0.7).clamp(1.0, 2.0);
+            let ink = p.fg2.gamma_multiply(0.8);
+            for (i, l) in text.split('\n').enumerate().step_by(step) {
+                let y = top + i as f32 * scale;
+                let lead = l.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+                let len = l.trim().chars().count();
+                if len == 0 {
+                    continue;
+                }
+                let x0 = (mm.left() + 6.0 + lead as f32 * 0.8).min(mm.right() - 4.0);
+                let x1 = (x0 + len as f32 * 0.8).min(mm.right() - 4.0);
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + bar_h)), 0.0, ink);
+            }
+            // Git changes and find matches on the edges.
+            for [kind, start, n] in gutter.iter().copied() {
+                let c = match kind {
+                    0 => Color32::from_rgb(0x3f, 0xb9, 0x50),
+                    1 => Color32::from_rgb(0x4f, 0x8c, 0xff),
+                    _ => Color32::from_rgb(0xe5, 0x53, 0x4b),
+                };
+                let y0 = top + start.saturating_sub(1) as f32 * scale;
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(mm.left() + 1.0, y0), egui::pos2(mm.left() + 3.5, y0 + (n.max(1) as f32 * scale).max(2.0))), 0.0, c);
+            }
+            if !find_ranges.is_empty() {
+                let mut li = 0usize;
+                let mut last_b = 0usize;
+                let mut last_line = usize::MAX;
+                for (a, _) in find_ranges.iter().take(5000) {
+                    let b = byte_of(text, *a);
+                    if b >= last_b {
+                        li += text[last_b..b].bytes().filter(|x| *x == b'\n').count();
+                        last_b = b;
+                    }
+                    if li != last_line {
+                        last_line = li;
+                        let y = top + li as f32 * scale;
+                        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(mm.right() - 5.0, y), egui::pos2(mm.right() - 1.0, y + scale.max(2.0))), 0.0, Color32::from_rgb(0xf2, 0x9e, 0x4c));
+                    }
+                }
+            }
+            if resp.dragged() || resp.clicked() {
+                if let Some(pt) = resp.interact_pointer_pos() {
+                    let frac = ((pt.y - top) / map_h.max(1.0)).clamp(0.0, 1.0);
+                    self.mm_scroll = Some((frac * total - inner.height() / 2.0).max(0.0));
+                    ctx.request_repaint();
+                }
+            }
+        }
         if let Some((a, b)) = *last_cursor {
             let ba = byte_of(text, a.min(b));
             let ls = line_start(text, byte_of(text, a));
@@ -3235,6 +3390,221 @@ async fn backend_call(method: &str, path: &str, body: Option<Value>) -> Result<V
 
 // ------------------------------------------------------------------ editing keys
 
+fn line_col(t: &str, c: usize) -> (usize, usize) {
+    let b = byte_of(t, c);
+    let ls = line_start(t, b);
+    (t[..ls].bytes().filter(|x| *x == b'\n').count(), t[ls..b].chars().count())
+}
+
+fn word_at(t: &str, c: usize) -> (usize, usize) {
+    let chars: Vec<char> = t.chars().collect();
+    let w = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let (mut a, mut b) = (c.min(chars.len()), c.min(chars.len()));
+    while a > 0 && w(chars[a - 1]) {
+        a -= 1;
+    }
+    while b < chars.len() && w(chars[b]) {
+        b += 1;
+    }
+    (a, b)
+}
+
+enum MOp {
+    Ins(Vec<String>),
+    Back,
+    Del,
+    Move(Key),
+}
+
+/// Multi-cursor keys: Ctrl+D (next match), Ctrl+Alt+Up/Down (cursor above/below), Esc,
+/// and, while there are extra cursors, typing / deleting / moving at every cursor.
+fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
+    let has_extra = !d.extra.is_empty();
+    let (ctrl_d, up, down, esc) = ctx.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::COMMAND, Key::D),
+            i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowUp),
+            i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowDown),
+            has_extra && i.consume_key(Modifiers::NONE, Key::Escape),
+        )
+    });
+    let st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let Some(r) = st.cursor.char_range() else { return };
+    let prim = (r.secondary.index.0, r.primary.index.0);
+    if esc {
+        d.extra.clear();
+        return;
+    }
+    if ctrl_d {
+        let (a, b) = (prim.0.min(prim.1), prim.0.max(prim.1));
+        if a == b {
+            let (wa, wb) = word_at(&d.text, a);
+            if wa < wb {
+                set_sel(ctx, id, wa, wb);
+            }
+            return;
+        }
+        let needle: String = d.text.chars().skip(a).take(b - a).collect();
+        let from = d.extra.iter().map(|x| x.0.max(x.1)).chain([b]).max().unwrap_or(b);
+        let bf = byte_of(&d.text, from);
+        let hit = d.text[bf..].find(&needle).map(|i| bf + i).or_else(|| d.text.find(&needle));
+        if let Some(hb) = hit {
+            let ha = char_of(&d.text, hb);
+            let hr = (ha, ha + (b - a));
+            if hr != (a, b) && !d.extra.iter().any(|x| (x.0.min(x.1), x.0.max(x.1)) == hr) {
+                d.extra.push(prim);
+                d.reveal = Some((hr.0, hr.1, true));
+            }
+        }
+        return;
+    }
+    if up || down {
+        let (l, c) = line_col(&d.text, prim.1);
+        let total = d.text.bytes().filter(|x| *x == b'\n').count();
+        let nl = if up { l.checked_sub(1) } else { (l < total).then_some(l + 1) };
+        if let Some(nl) = nl {
+            let nc = char_at_line(&d.text, nl + 1, c + 1);
+            if !d.extra.contains(&prim) {
+                d.extra.push(prim);
+            }
+            set_sel(ctx, id, nc, nc);
+        }
+        return;
+    }
+    if !has_extra {
+        return;
+    }
+    // Collect the edits this frame and take them away from the TextEdit.
+    let n_cur = d.extra.len() + 1;
+    let unit = d.indent.clone();
+    let mut ops = vec![];
+    let mut copy = false;
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            let op = match e {
+                egui::Event::Text(t) => Some(MOp::Ins(vec![t.clone()])),
+                egui::Event::Paste(t) => {
+                    let ls: Vec<String> = t.replace("\r\n", "\n").split('\n').map(str::to_string).collect();
+                    Some(MOp::Ins(if ls.len() == n_cur { ls } else { vec![t.replace("\r\n", "\n")] }))
+                }
+                egui::Event::Copy => {
+                    copy = true;
+                    return false;
+                }
+                egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
+                    Key::Backspace => Some(MOp::Back),
+                    Key::Delete => Some(MOp::Del),
+                    Key::Enter => Some(MOp::Ins(vec!["\n".into()])),
+                    Key::Tab if modifiers.is_none() => Some(MOp::Ins(vec![unit.clone()])),
+                    Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End => Some(MOp::Move(*key)),
+                    _ => None,
+                },
+                egui::Event::Key { key: Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, .. } => return false,
+                _ => None,
+            };
+            match op {
+                Some(o) => {
+                    ops.push(o);
+                    false
+                }
+                None => true,
+            }
+        });
+    });
+    // All cursors, primary last-but-tracked, sorted by position.
+    let mut curs: Vec<(usize, usize, bool)> = d.extra.iter().map(|&(a, b)| (a, b, false)).chain([(prim.0, prim.1, true)]).collect();
+    if copy {
+        curs.sort_by_key(|c| c.0.min(c.1));
+        let parts: Vec<String> = curs.iter().map(|&(a, b, _)| d.text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect()).collect();
+        ctx.copy_text(parts.join("\n"));
+    }
+    if ops.is_empty() {
+        return;
+    }
+    let mut edited = false;
+    for op in ops {
+        curs.sort_by_key(|c| c.0.min(c.1));
+        let mut shift: i64 = 0;
+        for (k, c) in curs.iter_mut().enumerate() {
+            let (mut s, mut e) = (c.0.min(c.1), c.0.max(c.1));
+            s = (s as i64 + shift) as usize;
+            e = (e as i64 + shift) as usize;
+            let nchars = d.text.chars().count();
+            let caret;
+            match &op {
+                MOp::Ins(parts) => {
+                    let t = if parts.len() == 1 { &parts[0] } else { &parts[k.min(parts.len() - 1)] };
+                    let (bs, be) = (byte_of(&d.text, s), byte_of(&d.text, e));
+                    d.text.replace_range(bs..be, t);
+                    let tl = t.chars().count();
+                    shift += tl as i64 - (e - s) as i64;
+                    caret = s + tl;
+                    edited = true;
+                }
+                MOp::Back | MOp::Del => {
+                    let (ds, de) = if s < e {
+                        (s, e)
+                    } else if matches!(op, MOp::Back) {
+                        (s.saturating_sub(1), s)
+                    } else {
+                        (s, (s + 1).min(nchars))
+                    };
+                    if ds < de {
+                        let (bs, be) = (byte_of(&d.text, ds), byte_of(&d.text, de));
+                        d.text.replace_range(bs..be, "");
+                        shift -= (de - ds) as i64;
+                        edited = true;
+                    }
+                    caret = ds;
+                }
+                MOp::Move(key) => {
+                    let h = c.1 as i64 + shift;
+                    let h = h.max(0) as usize;
+                    caret = match key {
+                        Key::ArrowLeft => if s < e { s } else { h.saturating_sub(1) },
+                        Key::ArrowRight => if s < e { e } else { (h + 1).min(nchars) },
+                        Key::Home => {
+                            let b = byte_of(&d.text, h);
+                            char_of(&d.text, line_start(&d.text, b))
+                        }
+                        Key::End => {
+                            let b = byte_of(&d.text, h);
+                            char_of(&d.text, line_end(&d.text, b))
+                        }
+                        _ => {
+                            let (l, col) = line_col(&d.text, h);
+                            let total = d.text.bytes().filter(|x| *x == b'\n').count();
+                            match key {
+                                Key::ArrowUp if l > 0 => char_at_line(&d.text, l, col + 1),
+                                Key::ArrowDown if l < total => char_at_line(&d.text, l + 2, col + 1),
+                                _ => h,
+                            }
+                        }
+                    };
+                }
+            }
+            c.0 = caret;
+            c.1 = caret;
+        }
+        // Cursors that met merge into one.
+        curs.sort_by_key(|c| (c.1, !c.2));
+        curs.dedup_by(|b, a| {
+            if a.1 == b.1 {
+                a.2 |= b.2;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let p = curs.iter().find(|c| c.2).copied().unwrap_or(curs[0]);
+    d.extra = curs.iter().filter(|c| !c.2).map(|c| (c.0, c.1)).collect();
+    set_sel(ctx, id, p.0, p.1);
+    if edited {
+        mark_edit(d);
+    }
+}
+
 fn sel_range(ctx: &egui::Context, id: egui::Id, t: &str) -> (usize, usize) {
     let st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let r = st.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(t.chars().count())));
@@ -3365,4 +3735,42 @@ fn toggle_comment(ctx: &egui::Context, id: egui::Id, d: &mut Doc, (a, b): (usize
         set_sel(ctx, id, cs, cs + new.chars().count());
     }
     mark_edit(d);
+}
+
+#[cfg(test)]
+mod multi_tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { events, ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| multi_keys(ui.ctx(), id, d));
+    }
+
+    #[test]
+    fn types_at_every_cursor() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "let a = 1;\nlet a = 2;\nlet a = 3;\n".into();
+        set_sel(&ctx, id, 4, 5);
+        d.extra = vec![(15, 16), (26, 27)];
+        frame(&ctx, id, &mut d, vec![egui::Event::Text("bb".into())]);
+        assert_eq!(d.text, "let bb = 1;\nlet bb = 2;\nlet bb = 3;\n");
+        frame(&ctx, id, &mut d, vec![egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(d.text, "let b = 1;\nlet b = 2;\nlet b = 3;\n");
+        assert_eq!(d.extra.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_d_adds_next_match() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "foo bar foo baz foo".into();
+        set_sel(&ctx, id, 0, 3);
+        let ev = egui::Event::Key { key: Key::D, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        frame(&ctx, id, &mut d, vec![ev]);
+        assert_eq!(d.extra, vec![(0, 3)]);
+        assert_eq!(d.reveal.map(|r| (r.0, r.1)), Some((8, 11)));
+    }
 }

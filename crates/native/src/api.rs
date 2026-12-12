@@ -26,6 +26,8 @@ fn method_color(m: &str) -> Color32 {
         "PUT" => Color32::from_rgb(0x2f, 0x6f, 0xe4),
         "PATCH" => Color32::from_rgb(0x8a, 0x57, 0xe5),
         "DELETE" => Color32::from_rgb(0xcf, 0x22, 0x2e),
+        "WS" => Color32::from_rgb(0x0e, 0x9f, 0x9a),
+        "SSE" => Color32::from_rgb(0xe0, 0x6c, 0x1f),
         _ => Color32::from_rgb(0x6e, 0x77, 0x81),
     }
 }
@@ -59,6 +61,8 @@ enum ResTab {
     Cookies,
     Headers,
     Tests,
+    Timing,
+    Diff,
 }
 
 /// One assertion result: (label, passed, actual value).
@@ -87,6 +91,14 @@ struct Tab {
     token_req: Option<Pending>,
     /// The request as built when last sent, for the console.
     spec: Option<Value>,
+    /// The response before the current one, for the diff.
+    prev: Option<Value>,
+    /// What the diff compares with: 0 = the previous response in this tab, then history entries.
+    diff_with: usize,
+    diff_cache: Option<(String, Vec<(crate::apix::Op, String)>)>,
+    /// A live WebSocket / SSE session (realtime tabs).
+    live: Option<crate::apix::Live>,
+    live_filter: String,
 }
 
 impl Tab {
@@ -108,6 +120,11 @@ impl Tab {
             split: 0.42,
             token_req: None,
             spec: None,
+            prev: None,
+            diff_with: 0,
+            diff_cache: None,
+            live: None,
+            live_filter: String::new(),
         }
     }
 }
@@ -148,6 +165,7 @@ enum Modal {
     Rename { id: String, name: String },
     NewFolder { parent: String, name: String },
     Delete { id: String, name: String },
+    Import { text: String },
 }
 
 enum TreeOp {
@@ -171,8 +189,14 @@ pub struct Api {
     /// Test switch DEVSUITE_NATIVE_API_SEND=<url>: once the workspace is loaded, opens a new
     /// GET request for that URL and sends it.
     demo: Option<String>,
-    /// Requests sent in this session, newest last: (request, status or error, ms).
-    history: Vec<(Value, String, u64)>,
+    /// Requests sent, newest last, kept on disk (native-api-history.json).
+    history: Vec<crate::apix::Hist>,
+    /// Test switches only: nothing is written to the Relay workspace.
+    no_save: bool,
+    /// Test switch: sends the demo request this many more times (timing / diff screens).
+    demo_repeat: u32,
+    /// Test switch: a message to send once the demo WebSocket is open.
+    demo_ws: Option<String>,
     /// Relay's left rail: 0 collections, 1 environments, 2 history.
     nav: u8,
     /// The environment open in the editor ("" = globals).
@@ -226,7 +250,10 @@ impl Api {
             active: 0,
             filter: String::new(),
             demo: std::env::var("DEVSUITE_NATIVE_API_SEND").ok(),
-            history: vec![],
+            history: crate::apix::load_history(),
+            no_save: std::env::vars().any(|(k, _)| k.starts_with("DEVSUITE_NATIVE_API_")),
+            demo_repeat: 0,
+            demo_ws: None,
             nav: 0,
             env_edit: None,
             state_dirty: false,
@@ -260,9 +287,9 @@ impl Api {
                     Ok(v) => (v["status"].to_string(), v["ms"].as_u64().unwrap_or(0)),
                     Err(_) => ("Error".to_string(), 0),
                 };
-                self.history.push((t.req.clone(), st, ms));
-                if self.history.len() > 100 {
-                    self.history.remove(0);
+                crate::apix::push_history(&mut self.history, crate::apix::Hist { at: crate::apix::now_ms(), req: t.req.clone(), status: st, ms, resp: r.as_ref().ok().map(crate::apix::keep_response) });
+                if !self.no_save {
+                    crate::apix::save_history(&self.history);
                 }
                 self.log.push(LogEntry { at: chrono::Local::now().format("%H:%M:%S").to_string(), spec: t.spec.take().unwrap_or(Value::Null), response: r.clone(), open: false });
                 if self.log.len() > 200 {
@@ -281,6 +308,8 @@ impl Api {
                         if !t.tests.is_empty() && t.res_tab == ResTab::Body && t.tests.iter().any(|x| !x.1) {
                             t.res_tab = ResTab::Tests;
                         }
+                        t.prev = t.response.take().or_else(|| t.prev.take());
+                        t.diff_cache = None;
                         t.response = Some(v);
                         t.error = None;
                     }
@@ -308,6 +337,20 @@ impl Api {
             }
         }
         self.runner_tick(ctx);
+        if self.demo_repeat > 0 && !self.tabs.is_empty() && self.tabs.iter().all(|t| t.sending.is_none()) && self.tabs.last().is_some_and(|t| t.response.is_some()) {
+            self.demo_repeat -= 1;
+            let n = self.tabs.len() - 1;
+            self.send(ctx, n);
+        }
+        if let Some(msg) = self.demo_ws.clone() {
+            if let Some(l) = self.tabs.last_mut().and_then(|t| t.live.as_mut()) {
+                if l.state == crate::apix::LiveState::Open {
+                    l.send(&msg);
+                    l.send("plain text works too");
+                    self.demo_ws = None;
+                }
+            }
+        }
     }
 
     fn open(&mut self, req: &Value) {
@@ -321,6 +364,91 @@ impl Api {
         self.env_edit = None;
     }
 
+    /// Saved requests for the command palette: (id, name, "METHOD · Collection / Folder").
+    pub fn palette_requests(&self) -> Vec<(String, String, String)> {
+        fn walk(items: &[Value], path: &str, out: &mut Vec<(String, String, String)>) {
+            for n in items {
+                let name = n["name"].as_str().unwrap_or("").to_string();
+                match n["type"].as_str().unwrap_or("request") {
+                    "request" | "ws" => {
+                        let method = if n["type"] == "ws" { "WS".to_string() } else { n["method"].as_str().unwrap_or("GET").to_uppercase() };
+                        out.push((n["id"].as_str().unwrap_or("").to_string(), name, format!("{method} · {path}")));
+                    }
+                    _ => {
+                        let sub = if path.is_empty() { name } else { format!("{path} / {name}") };
+                        walk(n["items"].as_array().map(Vec::as_slice).unwrap_or(&[]), &sub, out);
+                    }
+                }
+            }
+        }
+        let mut out = vec![];
+        if let Some(c) = self.state.as_ref().and_then(|s| s["collections"].as_array()) {
+            walk(c, "", &mut out);
+        }
+        out
+    }
+
+    /// Opens a saved request from the command palette.
+    pub fn palette_open(&mut self, id: &str) {
+        let node = self.state.as_ref().and_then(|s| s["collections"].as_array()).and_then(|c| find_node(c, id)).cloned();
+        if let Some(n) = node {
+            self.nav = 0;
+            self.open(&n);
+        }
+    }
+
+    fn new_live(&mut self) {
+        let mut req = json!({ "type": "ws", "name": "WebSocket", "url": "wss://", "headers": [], "protocols": "", "message": "{\n  \"type\": \"ping\"\n}", "msgFormat": "json" });
+        if let Some(r) = req.as_object_mut() {
+            r.remove("id");
+        }
+        self.tabs.push(Tab::new(None, req));
+        self.active = self.tabs.len() - 1;
+        self.env_edit = None;
+    }
+
+    /// Imports a cURL command, a Postman collection or environment, or an OpenAPI document.
+    fn import_now(&mut self, ctx: &egui::Context, text: &str, file: &str) -> Result<String, String> {
+        let text = text.trim();
+        if text.len() > 5 && text[..5].eq_ignore_ascii_case("curl ") {
+            self.new_request();
+            let t = self.tabs.last_mut().unwrap();
+            apply_curl(&mut t.req, text)?;
+            return Ok("Imported the cURL command into a new tab".into());
+        }
+        let got = crate::apix::import_text(text, file)?;
+        let state = self.state.as_mut().ok_or("The Relay workspace is not loaded yet")?;
+        let msg = match got {
+            crate::apix::Imported::Collection(c) => {
+                if !state["collections"].is_array() {
+                    state["collections"] = json!([]);
+                }
+                let msg = format!("Imported \"{}\" ({} requests)", c["name"].as_str().unwrap_or(""), count_requests(&c));
+                state["collections"].as_array_mut().unwrap().push(c);
+                self.nav = 0;
+                msg
+            }
+            crate::apix::Imported::Environment(e) => {
+                if !state["environments"].is_array() {
+                    state["environments"] = json!([]);
+                }
+                let msg = format!("Imported the environment \"{}\"", e["name"].as_str().unwrap_or(""));
+                state["environments"].as_array_mut().unwrap().push(e);
+                msg
+            }
+            crate::apix::Imported::Globals(rows) => {
+                if !state["globals"].is_array() {
+                    state["globals"] = json!([]);
+                }
+                let n = rows.len();
+                state["globals"].as_array_mut().unwrap().extend(rows);
+                format!("Imported {n} global variables")
+            }
+        };
+        self.save_state(ctx);
+        Ok(msg)
+    }
+
     fn new_request(&mut self) {
         self.tabs.push(Tab::new(None, blank_request("Untitled Request")));
         self.active = self.tabs.len() - 1;
@@ -328,6 +456,11 @@ impl Api {
     }
 
     fn save_state(&mut self, ctx: &egui::Context) {
+        if self.no_save {
+            self.state_dirty = false;
+            self.status = Some(("Test mode: changes are not saved to Relay".into(), false));
+            return;
+        }
         let Some(state) = self.state.as_ref() else { return };
         self.state_dirty = false;
         self.status = Some(("Saving…".into(), false));
@@ -518,6 +651,13 @@ impl Api {
                 if view == "console" {
                     self.console = true;
                 }
+                if view == "timing" || view == "diff" {
+                    self.demo_repeat = 5;
+                    t.res_tab = if view == "timing" { ResTab::Timing } else { ResTab::Diff };
+                }
+                if view == "history" {
+                    self.nav = 2;
+                }
                 if view == "runner" {
                     let req = self.tabs.last().unwrap().req.clone();
                     let mut reqs = vec![];
@@ -534,13 +674,65 @@ impl Api {
                 }
             }
         }
+        if self.state.is_some() {
+            if let Ok(path) = std::env::var("DEVSUITE_NATIVE_API_IMPORT") {
+                // Test switch: imports a file in memory (never saved), shows the tree.
+                std::env::remove_var("DEVSUITE_NATIVE_API_IMPORT");
+                let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| self.import_now(&ctx, &t, &name)) {
+                    Ok(m) => {
+                        kit::toast(&ctx, kit::Kind::Ok, m);
+                        if let Some(a) = self.state.as_mut().and_then(|s| s["collections"].as_array_mut()) {
+                            for c in a.iter_mut() {
+                                c["open"] = json!(false);
+                            }
+                        }
+                        if let Some(c) = self.state.as_mut().and_then(|s| s["collections"].as_array_mut()).and_then(|a| a.last_mut()) {
+                            c["open"] = json!(true);
+                            for it in c["items"].as_array_mut().into_iter().flatten().take(3) {
+                                it["open"] = json!(true);
+                            }
+                            let first = c["items"].as_array().and_then(|a| a.first()).and_then(|f| f["items"].as_array().and_then(|x| x.get(1)).cloned());
+                            if let Some(r) = first {
+                                self.open(&r);
+                            }
+                        }
+                    }
+                    Err(e) => self.status = Some((e, true)),
+                }
+            }
+            if let Ok(view) = std::env::var("DEVSUITE_NATIVE_API_LIVE") {
+                // Test switch: ws | sse against local demo servers.
+                std::env::remove_var("DEVSUITE_NATIVE_API_LIVE");
+                let (ws, sse) = crate::apix::demo_servers();
+                self.new_live();
+                let t = self.tabs.last_mut().unwrap();
+                if view == "sse" {
+                    t.req["url"] = json!(format!("http://127.0.0.1:{sse}/events"));
+                    t.req["name"] = json!("Price stream");
+                } else {
+                    t.req["url"] = json!(format!("ws://127.0.0.1:{ws}/echo"));
+                    t.req["name"] = json!("Echo socket");
+                    t.req["message"] = json!("{\n  \"type\": \"subscribe\",\n  \"channel\": \"orders\"\n}");
+                    self.demo_ws = Some("{\"type\":\"subscribe\",\"channel\":\"orders\"}".into());
+                }
+                let url = t.req["url"].as_str().unwrap_or("").to_string();
+                t.live = Some(crate::apix::Live::connect(&ctx, &url, vec![], ""));
+            }
+            if std::env::var("DEVSUITE_NATIVE_API_VIEW").as_deref() == Ok("import") && self.modal.is_none() && self.tabs.is_empty() {
+                self.modal = Some(Modal::Import { text: String::new() });
+            }
+        }
         // Relay's top bar and status bar.
         let mut import = false;
         let mut new = false;
         egui::Panel::top("api-header").frame(egui::Frame::NONE).show(ui, |ui| {
             crate::kit::app_header(ui, p, "push", "Relay", Color32::from_rgb(0x7c, 0x5c, 0xff), |ui| {
                 new = crate::kit::flat_btn(ui, p, "plus", "New request").clicked();
-                import = crate::kit::flat_btn(ui, p, "import", "Import cURL").clicked();
+                import = crate::kit::flat_btn(ui, p, "import", "Import").on_hover_text("Postman collection or environment, OpenAPI / Swagger (JSON, YAML), cURL").clicked();
+                if crate::kit::flat_btn(ui, p, "link", "WebSocket / SSE").clicked() {
+                    self.new_live();
+                }
                 let w = (ui.available_width() * 0.4).min(380.0);
                 ui.add_space(((ui.available_width() - w) / 2.0 - 220.0).max(8.0));
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search requests…").desired_width(w));
@@ -571,9 +763,11 @@ impl Api {
             self.new_request();
         }
         if import {
-            self.new_request();
-            if let Some(t) = self.tabs.last_mut() {
-                t.curl_paste = Some(String::new());
+            self.modal = Some(Modal::Import { text: String::new() });
+        }
+        for t in &mut self.tabs {
+            if let Some(l) = t.live.as_mut() {
+                l.poll();
             }
         }
         egui::Panel::left("api-nav").resizable(false).exact_size(72.0).frame(egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(6, 8))).show(ui, |ui| {
@@ -647,8 +841,13 @@ impl Api {
             };
             let spec = build(&self.tabs[i].req, &vars, &auth);
             let mut out = Out::default();
+            let hist = &self.history;
             egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 6 }).show(ui, |ui| {
-                request_ui(ui, p, &mut self.tabs[i], &vars, &spec, &crumbs, &mut out);
+                if self.tabs[i].req["type"] == "ws" {
+                    live_ui(ui, p, &mut self.tabs[i], &vars, &crumbs, &mut out);
+                } else {
+                    request_ui(ui, p, &mut self.tabs[i], &vars, &spec, &crumbs, hist, &mut out);
+                }
             });
             if ui.input(|x| x.modifiers.command && x.key_pressed(egui::Key::S)) {
                 out.save = true;
@@ -729,8 +928,17 @@ impl Api {
                         self.new_request();
                         ui.close();
                     }
+                    if ui.button("New WebSocket / SSE").clicked() {
+                        self.new_live();
+                        ui.close();
+                    }
                     if ui.button("New collection").clicked() {
                         new_col = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Import…").clicked() {
+                        self.modal = Some(Modal::Import { text: String::new() });
                         ui.close();
                     }
                 });
@@ -774,7 +982,7 @@ impl Api {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (i, t) in self.tabs.iter().enumerate() {
                         let on = i == self.active;
-                        let m = t.req["method"].as_str().unwrap_or("GET");
+                        let m = if t.req["type"] == "ws" { live_kind(t.req["url"].as_str().unwrap_or("")) } else { t.req["method"].as_str().unwrap_or("GET") };
                         let name = t.req["name"].as_str().unwrap_or("");
                         let name: String = if name.chars().count() > 26 { name.chars().take(25).chain(['…']).collect() } else { name.to_string() };
                         let mf = egui::FontId::new(10.5, crate::theme::bold());
@@ -1028,44 +1236,86 @@ impl Api {
     fn history_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("History").family(crate::theme::bold()).size(14.0));
+            crate::kit::badge(ui, p, &self.history.len().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.history.is_empty() && kit::icon_btn(ui, p, "trash", "Clear history").clicked() {
                     self.history.clear();
+                    crate::apix::save_history(&self.history);
                 }
             });
         });
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(f32::INFINITY));
         ui.add_space(6.0);
         if self.history.is_empty() {
-            ui.label(RichText::new("Requests you send will show up here.").color(p.fg3));
+            ui.label(RichText::new("Requests you send will show up here, grouped by day.").color(p.fg3));
             return;
         }
         let mut reopen = None;
+        let mut remove = None;
         let f = self.filter.to_lowercase();
+        let now = crate::apix::now_ms();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (req, st, ms) in self.history.iter().rev() {
-                let url = req["url"].as_str().unwrap_or("");
-                if !f.is_empty() && !url.to_lowercase().contains(&f) {
+            let mut day = String::new();
+            for (k, h) in self.history.iter().enumerate().rev() {
+                let url = h.req["url"].as_str().unwrap_or("");
+                if !f.is_empty() && !url.to_lowercase().contains(&f) && !h.req["name"].as_str().unwrap_or("").to_lowercase().contains(&f) {
                     continue;
                 }
-                let m = req["method"].as_str().unwrap_or("GET");
+                let d = crate::apix::day_label(h.at, now);
+                if d != day {
+                    ui.add_space(if day.is_empty() { 0.0 } else { 6.0 });
+                    let n = self.history.iter().filter(|x| crate::apix::day_label(x.at, now) == d).count();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&d).size(11.5).family(crate::theme::semibold()).color(p.fg2));
+                        ui.label(RichText::new(n.to_string()).size(10.5).color(p.fg3));
+                    });
+                    day = d;
+                }
+                let live = h.req["type"] == "ws";
+                let m = if live { live_kind(url) } else { h.req["method"].as_str().unwrap_or("GET") };
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.bg3);
                 }
                 ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m));
-                let ok = st.starts_with('2');
-                ui.painter().text(egui::pos2(r.right() - 6.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("{st} · {ms} ms"), egui::FontId::proportional(11.0), if ok { crate::kit::GREEN } else { crate::kit::RED });
+                ui.painter().text(egui::pos2(r.left() + 46.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, crate::apix::time_label(h.at), egui::FontId::proportional(10.5), p.fg3);
+                let ok = h.status.starts_with('2');
+                ui.painter().text(egui::pos2(r.right() - 6.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("{} · {} ms", h.status, h.ms), egui::FontId::proportional(11.0), if ok { crate::kit::GREEN } else { crate::kit::RED });
                 let url: String = if url.chars().count() > 40 { url.chars().take(39).chain(['…']).collect() } else { url.to_string() };
                 ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 29.0), egui::Align2::LEFT_CENTER, url, egui::FontId::proportional(12.0), p.fg2);
+                let resp = resp.on_hover_text("Open in a new tab with its response");
                 if resp.clicked() {
-                    reopen = Some(req.clone());
+                    reopen = Some(k);
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Open").clicked() {
+                        reopen = Some(k);
+                        ui.close();
+                    }
+                    if ui.button("Copy URL").clicked() {
+                        ui.ctx().copy_text(h.req["url"].as_str().unwrap_or("").to_string());
+                        ui.close();
+                    }
+                    if ui.button(RichText::new("Remove from history").color(RED)).clicked() {
+                        remove = Some(k);
+                        ui.close();
+                    }
+                });
             }
         });
-        if let Some(req) = reopen {
+        if let Some(k) = remove {
+            self.history.remove(k);
+            crate::apix::save_history(&self.history);
+        }
+        if let Some(k) = reopen {
+            let (req, resp) = (self.history[k].req.clone(), self.history[k].resp.clone());
             self.new_request();
             if let Some(t) = self.tabs.last_mut() {
                 t.req = req;
+                if let Some(obj) = t.req.as_object_mut() {
+                    obj.remove("id");
+                }
+                t.response = resp;
             }
         }
     }
@@ -1251,7 +1501,57 @@ impl Api {
             }
             out
         }).unwrap_or_default();
+        let mut import: Vec<(String, String)> = vec![];
         let r = egui::Modal::new(egui::Id::NULL.with("api-modal")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| match &mut m {
+            Modal::Import { text } => {
+                ui.set_width(620.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Import").family(crate::theme::semibold()).size(16.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::icon_btn(ui, p, "x", "Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 96.0), egui::Sense::click());
+                let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+                ui.painter().rect(r, 10.0, if hovering || resp.hovered() { p.sel } else { p.bg2 }, Stroke::new(1.0, if hovering { p.accent } else { crate::theme::border2(p) }), egui::StrokeKind::Inside);
+                crate::icons::paint(ui, egui::Rect::from_center_size(r.center() - egui::vec2(0.0, 22.0), egui::vec2(20.0, 20.0)), "import", 20.0, p.accent);
+                ui.painter().text(r.center() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, "Drop files here or click to choose", egui::FontId::new(13.5, crate::theme::semibold()), p.fg);
+                ui.painter().text(r.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, "Postman collection v2.0 / v2.1 or environment · OpenAPI 3 / Swagger 2 (JSON or YAML)", egui::FontId::proportional(11.5), p.fg3);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if let Some(files) = rfd::FileDialog::new().set_title("Import into Relay").add_filter("Collections and API specs", &["json", "yaml", "yml"]).add_filter("All files", &["*"]).pick_files() {
+                        for path in files {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            match std::fs::read(&path) {
+                                Ok(b) => import.push((String::from_utf8_lossy(&b).into_owned(), name)),
+                                Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, format!("{name}: {e}")),
+                            }
+                        }
+                    }
+                }
+                for f in ui.ctx().input(|i| i.raw.dropped_files.clone()) {
+                    let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let data = f.bytes();
+                    match data {
+                        Ok(b) => import.push((String::from_utf8_lossy(&b).into_owned(), name)),
+                        Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, format!("{name}: {e}")),
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Or paste a cURL command, or the JSON / YAML text").size(12.0).color(p.fg2));
+                ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).hint_text("curl https://api.example.com/users -H 'Authorization: Bearer …'"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!text.trim().is_empty(), kit::primary("Import", p)).clicked() {
+                        import.push((std::mem::take(text), String::new()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            }
             Modal::Code { lang } => {
                 ui.set_width(820.0);
                 ui.horizontal(|ui| {
@@ -1369,6 +1669,23 @@ impl Api {
         if r.should_close() {
             close = true;
         }
+        if !import.is_empty() {
+            let mut msgs = vec![];
+            let mut bad = false;
+            for (text, name) in import {
+                match self.import_now(ctx, &text, &name) {
+                    Ok(m) => msgs.push(m),
+                    Err(e) => {
+                        bad = true;
+                        msgs.push(if name.is_empty() { e } else { format!("{name}: {e}") });
+                    }
+                }
+            }
+            kit::toast(ctx, if bad { kit::Kind::Error } else { kit::Kind::Ok }, msgs.join(" · "));
+            if !bad {
+                close = true;
+            }
+        }
         if let Some((target, name)) = save_into {
             self.save_new_into(ctx, &target, &name);
         }
@@ -1428,7 +1745,7 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
         if !f.is_empty() && !name.to_lowercase().contains(f) && !url.to_lowercase().contains(f) {
             return;
         }
-        let m = if kind == "ws" { "WS" } else { node["method"].as_str().unwrap_or("GET") };
+        let m = if kind == "ws" { live_kind(url) } else { node["method"].as_str().unwrap_or("GET") };
         let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
         let on = open_id == Some(id.as_str());
         if on {
@@ -1440,7 +1757,7 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
         ui.painter().text(egui::pos2(x + 16.0, r.center().y), egui::Align2::RIGHT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m));
         ui.painter().text(egui::pos2(x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), p.fg);
         let resp = resp.on_hover_text(url);
-        if resp.clicked() && kind == "request" {
+        if resp.clicked() {
             ops.push(TreeOp::Open(node.clone()));
         }
         resp.context_menu(|ui| {
@@ -1801,7 +2118,7 @@ fn section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
 }
 
 /// Editor + response for one tab.
-fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, String>, spec: &Value, crumbs: &[String], out: &mut Out) {
+fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, String>, spec: &Value, crumbs: &[String], hist: &[crate::apix::Hist], out: &mut Out) {
     let before = t.req.clone();
     // Title row: breadcrumb and name, then Save / code / cURL.
     ui.horizontal(|ui| {
@@ -2013,7 +2330,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         return;
     }
     match t.response.clone() {
-        Some(r) => response_ui(ui, p, t, &r),
+        Some(r) => response_ui(ui, p, t, &r, hist),
         None => {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -2095,7 +2412,7 @@ fn parse_cookies(r: &Value) -> Vec<Vec<String>> {
     out
 }
 
-fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value) {
+fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate::apix::Hist]) {
     let status = r["status"].as_u64().unwrap_or(0);
     let c = status_color(status);
     let cookies = parse_cookies(r);
@@ -2106,11 +2423,13 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value) {
         if cookies.is_empty() { "Cookies".into() } else { format!("Cookies ({})", cookies.len()) },
         format!("Headers ({nh})"),
         if t.tests.is_empty() { "Test Results".into() } else { format!("Test Results ({pass}/{})", t.tests.len()) },
+        "Timing".to_string(),
+        "Diff".to_string(),
     ];
     let raw = r["body"].as_str().unwrap_or("").to_string();
     ui.horizontal(|ui| {
         ui.push_id("res-tabs", |ui| {
-            kit::tabs(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3])]);
+            kit::tabs(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3]), (ResTab::Timing, &labels[4]), (ResTab::Diff, &labels[5])]);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if kit::icon_btn(ui, p, "save", "Save response to a file").clicked() {
@@ -2218,6 +2537,8 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value) {
                 });
             });
         }
+        ResTab::Timing => timing_ui(ui, p, t, r, hist),
+        ResTab::Diff => diff_ui(ui, p, t, r, hist),
         ResTab::Tests => {
             if t.tests.is_empty() {
                 ui.label(RichText::new("No tests. Add checks in the request's Tests tab (status, time, header, JSON value…).").color(p.fg3));
@@ -3292,6 +3613,7 @@ async fn send_request(spec: Value) -> Result<Value, String> {
     if !body.is_empty() {
         rq = rq.body(body);
     }
+    let dns = crate::apix::dns_ms(spec["url"].as_str().unwrap_or("")).await;
     let start = std::time::Instant::now();
     let r = rq.send().await.map_err(|e| {
         let mut s = e.to_string();
@@ -3302,13 +3624,16 @@ async fn send_request(spec: Value) -> Result<Value, String> {
         }
         s
     })?;
+    let wait = start.elapsed().as_secs_f64() * 1000.0;
     let status = r.status();
     let url = r.url().to_string();
     let headers: Vec<(String, String)> = r.headers().iter().map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
     let bytes = r.bytes().await.map_err(|e| e.to_string())?;
-    let ms = start.elapsed().as_millis() as u64;
+    let total = start.elapsed().as_secs_f64() * 1000.0;
+    let ms = total as u64;
     Ok(json!({ "status": status.as_u16(), "reason": status.canonical_reason().unwrap_or(""), "url": url, "headers": headers,
-               "body": String::from_utf8_lossy(&bytes), "size": bytes.len(), "ms": ms }))
+               "body": String::from_utf8_lossy(&bytes), "size": bytes.len(), "ms": ms,
+               "timing": { "dns": dns, "wait": wait, "download": (total - wait).max(0.0) } }))
 }
 
 /// JSON with colored keys, strings, numbers and literals.
@@ -3661,17 +3986,17 @@ impl Api {
                 let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
                 let greet = if hour < 12 { "Good morning" } else if hour < 18 { "Good afternoon" } else { "Good evening" };
                 ui.painter().text(r.left_top() + egui::vec2(112.0, 46.0), egui::Align2::LEFT_CENTER, format!("{greet}, DevSuite"), egui::FontId::new(24.0, crate::theme::bold()), Color32::WHITE);
-                ui.painter().text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, "Send HTTP requests, organize them in collections, import curl commands.", egui::FontId::proportional(13.0), Color32::WHITE);
+                ui.painter().text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, "Send HTTP requests, WebSocket and SSE, import Postman, OpenAPI or cURL.", egui::FontId::proportional(13.0), Color32::WHITE);
                 let mut b = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(r.left_top() + egui::vec2(112.0, 94.0), egui::vec2(400.0, 32.0))));
                 b.horizontal(|ui| {
                     new = ui.add(egui::Button::new(RichText::new("+  New request").family(crate::theme::semibold()).color(c1)).fill(Color32::WHITE)).clicked();
-                    import = ui.add(egui::Button::new(RichText::new("Import cURL").family(crate::theme::semibold()).color(Color32::WHITE)).fill(Color32::from_white_alpha(45)).stroke(egui::Stroke::NONE)).clicked();
+                    import = ui.add(egui::Button::new(RichText::new("Import").family(crate::theme::semibold()).color(Color32::WHITE)).fill(Color32::from_white_alpha(45)).stroke(egui::Stroke::NONE)).clicked();
                 });
                 ui.add_space(16.0);
                 // Counts
                 ui.horizontal(|ui| {
                     let cw = (w - 3.0 * 12.0) / 4.0;
-                    for (n, label, icon) in [(n_col, "Collections", "commits"), (n_req, "Requests", "push"), (n_env, "Environments", "remote"), (self.history.len(), "Sent (this session)", "history")] {
+                    for (n, label, icon) in [(n_col, "Collections", "commits"), (n_req, "Requests", "push"), (n_env, "Environments", "remote"), (self.history.len(), "Sent", "history")] {
                         egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(14).show(ui, |ui| {
                             ui.set_width(cw - 30.0);
                             ui.label(RichText::new(n.to_string()).size(24.0).family(crate::theme::bold()));
@@ -3696,7 +4021,8 @@ impl Api {
                             ui.vertical_centered(|ui| ui.label(RichText::new("Requests you send will show up here.").color(p.fg3)));
                             ui.add_space(18.0);
                         }
-                        for (req, st, ms) in self.history.iter().rev().take(8) {
+                        for h in self.history.iter().rev().take(8) {
+                            let (req, st, ms) = (&h.req, &h.status, h.ms);
                             let m = req["method"].as_str().unwrap_or("GET");
                             let resp = ui.horizontal(|ui| {
                                 ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(m).size(11.0).family(crate::theme::semibold()).color(method_color(m))));
@@ -3720,7 +4046,7 @@ impl Api {
                             ui.label(RichText::new("Quick actions").family(crate::theme::semibold()));
                         });
                         ui.separator();
-                        for (icon, title, desc, act) in [("plus", "New request", "Open an empty request tab", 0), ("import", "Import cURL", "Paste a curl command from bash, cmd or PowerShell", 1), ("copy", "Copy as cURL", "Every request tab has a copy button next to Save", 2)] {
+                        for (icon, title, desc, act) in [("plus", "New request", "Open an empty request tab", 0), ("import", "Import", "Postman, OpenAPI / Swagger (JSON, YAML) or a curl command", 1), ("copy", "Copy as cURL", "Every request tab has a copy button next to Save", 2)] {
                             let r = ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                                 ui.painter().rect_filled(ir, 8.0, crate::kit::accent_bg(p));
@@ -3747,10 +4073,7 @@ impl Api {
             self.new_request();
         }
         if import {
-            self.new_request();
-            if let Some(t) = self.tabs.last_mut() {
-                t.curl_paste = Some(String::new());
-            }
+            self.modal = Some(Modal::Import { text: String::new() });
         }
         if let Some(req) = reopen {
             self.new_request();
@@ -3761,4 +4084,463 @@ impl Api {
             }
         }
     }
+}
+
+/// "WS" for ws:// and wss:// URLs, "SSE" for http(s) event streams.
+fn live_kind(url: &str) -> &'static str {
+    let u = url.trim_start().to_ascii_lowercase();
+    if u.starts_with("http://") || u.starts_with("https://") {
+        "SSE"
+    } else {
+        "WS"
+    }
+}
+
+/// A realtime tab: WebSocket (send and receive) or Server-Sent Events (receive).
+fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, String>, crumbs: &[String], out: &mut Out) {
+    let before = t.req.clone();
+    let url_raw = t.req["url"].as_str().unwrap_or("").to_string();
+    let kind = live_kind(&url_raw);
+    let sse = kind == "SSE";
+    let state = t.live.as_ref().map(|l| l.state);
+    let connected = state.is_some_and(|s| s != crate::apix::LiveState::Closed);
+    ui.horizontal(|ui| {
+        for c in crumbs {
+            ui.label(RichText::new(c).size(13.0).color(p.fg3));
+            ui.label(RichText::new("/").size(13.0).color(p.fg3));
+        }
+        let mut name = t.req["name"].as_str().unwrap_or("").to_string();
+        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 260.0).max(120.0))).changed() {
+            t.req["name"] = json!(name);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if t.dirty || t.id.is_none() { "Save ●" } else { "Save" };
+            if kit::btn(ui, p, "save", label).on_hover_text("Ctrl+S: save to Relay").clicked() {
+                out.save = true;
+            }
+            ui.label(RichText::new(if sse { "Server-Sent Events" } else { "WebSocket" }).size(12.0).color(method_color(kind)));
+        });
+    });
+    ui.add_space(6.0);
+    let mut go = false;
+    ui.horizontal(|ui| {
+        let btn_w = 118.0;
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+            ui.set_width(ui.available_width() - btn_w - 18.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(kind).family(crate::theme::bold()).size(12.0).color(method_color(kind)));
+                let mut url = url_raw.clone();
+                let r = ui.add(egui::TextEdit::singleline(&mut url).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 26.0)).font(egui::FontId::monospace(13.0)).hint_text("wss://example.com/socket  or  https://example.com/events").desired_width(f32::INFINITY));
+                if r.changed() {
+                    t.req["url"] = json!(url);
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !connected {
+                    go = true;
+                }
+            });
+        });
+        let b = if connected { egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE)).fill(RED).min_size(egui::vec2(btn_w, 34.0)).corner_radius(8) } else { kit::primary("Connect", p).min_size(egui::vec2(btn_w, 34.0)) };
+        if ui.add(b).clicked() {
+            if connected {
+                if let Some(l) = t.live.as_mut() {
+                    l.close();
+                }
+            } else {
+                go = true;
+            }
+        }
+    });
+    if go {
+        let url = resolve(t.req["url"].as_str().unwrap_or("").trim(), vars);
+        let headers: Vec<(String, String)> = t.req["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.is_empty())).map(|h| (resolve(h["key"].as_str().unwrap_or(""), vars), resolve(h["value"].as_str().unwrap_or(""), vars))).collect();
+        let protocols = resolve(t.req["protocols"].as_str().unwrap_or(""), vars);
+        t.live = Some(crate::apix::Live::connect(ui.ctx(), &url, headers, &protocols));
+    }
+    ui.add_space(4.0);
+    // Status line.
+    ui.horizontal(|ui| {
+        let (txt, c) = match state {
+            Some(crate::apix::LiveState::Connecting) => ("Connecting…", Color32::from_rgb(0xd2, 0x99, 0x22)),
+            Some(crate::apix::LiveState::Open) => ("Connected", GREEN),
+            _ => ("Not connected", p.fg3),
+        };
+        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.0, c);
+        ui.label(RichText::new(txt).size(12.0).color(c));
+        if let Some(l) = &t.live {
+            let (n_in, n_out) = (l.log.iter().filter(|m| m.kind == 1).count(), l.log.iter().filter(|m| m.kind == 2).count());
+            ui.label(RichText::new(format!("· {n_in} received{}", if sse { String::new() } else { format!(" · {n_out} sent") })).size(12.0).color(p.fg3));
+        }
+    });
+    ui.add_space(6.0);
+    // Message composer (WebSocket) and headers.
+    let sel = if t.req_tab == ReqTab::Headers { 1 } else { 0 };
+    let nh = t.req["headers"].as_array().map_or(0, |a| a.iter().filter(|h| h["key"].as_str().is_some_and(|k| !k.is_empty())).count());
+    let heads = [if sse { "Info".to_string() } else { "Message".to_string() }, if nh > 0 { format!("Headers ({nh})") } else { "Headers".to_string() }];
+    if let Some(k) = kit::segmented(ui, p, "live-tab", sel, &[&heads[0], &heads[1]]) {
+        t.req_tab = if k == 1 { ReqTab::Headers } else { ReqTab::Body };
+    }
+    ui.add_space(4.0);
+    if t.req_tab == ReqTab::Headers {
+        let mut rows = t.req["headers"].take();
+        if !rows.is_array() {
+            rows = json!([]);
+        }
+        kv_table(ui, p, &mut rows, "live-h", false, &mut t.bulk, ("Key", "Value"));
+        t.req["headers"] = rows;
+        if !sse {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Subprotocols").color(p.fg2));
+                let mut pr = t.req["protocols"].as_str().unwrap_or("").to_string();
+                if ui.add(egui::TextEdit::singleline(&mut pr).hint_text("e.g. graphql-ws, mqtt").desired_width(320.0)).changed() {
+                    t.req["protocols"] = json!(pr);
+                }
+            });
+        }
+        ui.label(RichText::new("Headers are sent with the handshake; {{variables}} are filled from the active environment.").size(11.5).color(p.fg3));
+    } else if sse {
+        ui.label(RichText::new("Server-Sent Events only receive: connect, and each event shows up below with its event name. Use Headers for a token.").size(12.0).color(p.fg2));
+    } else {
+        let mut msg = t.req["message"].as_str().unwrap_or("").to_string();
+        let fmt = t.req["msgFormat"].as_str().unwrap_or("json").to_string();
+        let mut send = false;
+        ui.horizontal_top(|ui| {
+            let w = ui.available_width() - 130.0;
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
+                ui.set_width(w);
+                egui::ScrollArea::vertical().id_salt("live-msg").max_height(130.0).show(ui, |ui| {
+                    let is_json = fmt == "json";
+                    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                        let mut job = if is_json { json_job(buf.as_str(), p) } else { egui::text::LayoutJob::simple(buf.as_str().to_string(), egui::FontId::monospace(12.5), p.fg, wrap) };
+                        job.wrap.max_width = wrap;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    let r = ui.add(egui::TextEdit::multiline(&mut msg).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).frame(egui::Frame::NONE).layouter(&mut layouter));
+                    if r.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                        send = true;
+                    }
+                });
+            });
+            ui.vertical(|ui| {
+                let open = state == Some(crate::apix::LiveState::Open);
+                if ui.add_enabled(open, kit::primary("Send", p).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Ctrl+Enter").on_disabled_hover_text("Connect first").clicked() {
+                    send = true;
+                }
+                egui::ComboBox::from_id_salt("live-fmt").width(100.0).selected_text(if fmt == "json" { "JSON" } else { "Text" }).show_ui(ui, |ui| {
+                    if ui.selectable_label(fmt == "json", "JSON").clicked() {
+                        t.req["msgFormat"] = json!("json");
+                    }
+                    if ui.selectable_label(fmt != "json", "Text").clicked() {
+                        t.req["msgFormat"] = json!("text");
+                    }
+                });
+                if fmt == "json" && ui.button("Format").clicked() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&msg) {
+                        msg = serde_json::to_string_pretty(&v).unwrap_or(msg.clone());
+                    }
+                }
+            });
+        });
+        if t.req["message"].as_str() != Some(msg.as_str()) {
+            t.req["message"] = json!(msg);
+        }
+        if send {
+            let text = resolve(&msg, vars);
+            if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
+                kit::toast(ui.ctx(), kit::Kind::Error, "The message is not valid JSON (switch the format to Text to send it as is)");
+            } else if let Some(l) = t.live.as_mut() {
+                if !l.send(&text) {
+                    kit::toast(ui.ctx(), kit::Kind::Error, "Not connected");
+                }
+            }
+        }
+    }
+    if t.req != before {
+        t.dirty = true;
+    }
+    ui.add_space(8.0);
+    // Message log.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Messages").family(crate::theme::semibold()));
+        ui.add(egui::TextEdit::singleline(&mut t.live_filter).hint_text("Filter").desired_width(200.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(l) = t.live.as_mut() {
+                if kit::icon_btn(ui, p, "trash", "Clear messages").clicked() {
+                    l.log.clear();
+                }
+                if kit::icon_btn(ui, p, "copy", "Copy all messages").clicked() {
+                    let all: Vec<String> = l.log.iter().map(|m| format!("{} {} {}", crate::apix::time_label(m.at), ["·", "↓", "↑", "!"][m.kind as usize], m.text)).collect();
+                    ui.ctx().copy_text(all.join("\n"));
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(ui.available_height() - 4.0);
+        let Some(l) = t.live.as_mut() else {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(if sse { "Connect to start receiving events" } else { "Connect, then send messages; replies show up here" }).color(p.fg3)));
+            return;
+        };
+        let f = t.live_filter.to_lowercase();
+        egui::ScrollArea::vertical().id_salt("live-log").auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for m in l.log.iter_mut() {
+                if !f.is_empty() && !m.text.to_lowercase().contains(&f) && !m.tag.to_lowercase().contains(&f) {
+                    continue;
+                }
+                let (arrow, c) = match m.kind {
+                    1 => ("↓", GREEN),
+                    2 => ("↑", p.accent),
+                    3 => ("!", RED),
+                    _ => ("•", p.fg3),
+                };
+                let one: String = m.text.lines().next().unwrap_or("").chars().take(220).collect();
+                let resp = ui.horizontal(|ui| {
+                    ui.add_sized([12.0, 18.0], egui::Label::new(RichText::new(arrow).size(13.0).family(crate::theme::bold()).color(c)));
+                    ui.label(RichText::new(crate::apix::time_label(m.at)).size(11.0).monospace().color(p.fg3));
+                    if !m.tag.is_empty() {
+                        egui::Frame::new().fill(method_color("SSE").gamma_multiply(0.15)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, -1)).show(ui, |ui| {
+                            ui.label(RichText::new(&m.tag).size(10.5).color(method_color("SSE")));
+                        });
+                    }
+                    let col = if m.kind == 0 { p.fg2 } else if m.kind == 3 { RED } else { p.fg };
+                    ui.add(egui::Label::new(RichText::new(one).monospace().size(12.0).color(col)).truncate());
+                });
+                let row = resp.response.interact(egui::Sense::click());
+                if row.hovered() {
+                    ui.painter().rect_filled(row.rect, 3.0, p.bg3.gamma_multiply(0.5));
+                }
+                if row.clicked() && (m.kind == 1 || m.kind == 2) {
+                    m.open = !m.open;
+                }
+                if m.open {
+                    let pretty = serde_json::from_str::<Value>(&m.text).ok().and_then(|v| serde_json::to_string_pretty(&v).ok()).unwrap_or_else(|| m.text.clone());
+                    egui::Frame::new().fill(p.bg).corner_radius(4).inner_margin(egui::Margin { left: 26, right: 6, top: 4, bottom: 4 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            let job = if pretty.trim_start().starts_with(['{', '[']) { json_job(&pretty, p) } else { egui::text::LayoutJob::simple(pretty.clone(), egui::FontId::monospace(12.5), p.fg, ui.available_width() - 30.0) };
+                            ui.add(egui::Label::new(job).selectable(true));
+                            if kit::icon_btn(ui, p, "copy", "Copy").clicked() {
+                                ui.ctx().copy_text(m.text.clone());
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    });
+    if ui.input(|x| x.modifiers.command && x.key_pressed(egui::Key::S)) {
+        out.save = true;
+    }
+}
+
+/// How long each part of the request took, and this request's times across the history.
+fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::apix::Hist]) {
+    let tm = &r["timing"];
+    let total = r["ms"].as_f64().unwrap_or(0.0);
+    egui::ScrollArea::vertical().id_salt("res-timing").auto_shrink(false).show(ui, |ui| {
+        if tm.is_object() {
+            let dns = tm["dns"].as_f64();
+            let wait = tm["wait"].as_f64().unwrap_or(total);
+            let dl = tm["download"].as_f64().unwrap_or(0.0);
+            let rows: Vec<(&str, &str, Option<f64>, Color32)> = vec![
+                ("DNS lookup", "Looked up just before the request", dns, Color32::from_rgb(0x0e, 0x9f, 0x9a)),
+                ("Waiting (TTFB)", "Connect, TLS and the server's work, until the response headers", Some(wait), Color32::from_rgb(0xd2, 0x99, 0x22)),
+                ("Content download", "Reading the response body", Some(dl), Color32::from_rgb(0x2f, 0x6f, 0xe4)),
+            ];
+            let span = rows.iter().filter_map(|x| x.2).sum::<f64>().max(1.0);
+            ui.label(RichText::new(format!("Total {total:.0} ms")).family(crate::theme::semibold()).size(14.0));
+            ui.add_space(6.0);
+            let mut x0 = 0.0;
+            for (label, help, v, c) in rows {
+                ui.horizontal(|ui| {
+                    ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(label).size(12.5))).on_hover_text(help);
+                    let w = (ui.available_width() - 90.0).max(100.0);
+                    let (rr, _) = ui.allocate_exact_size(egui::vec2(w, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rr, 3.0, p.bg2);
+                    match v {
+                        Some(v) => {
+                            let a = rr.left() + (x0 / span * w as f64) as f32;
+                            let b = (a + (v / span * w as f64) as f32).max(a + 2.0);
+                            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(a, rr.top()), egui::pos2(b.min(rr.right()), rr.bottom())), 3.0, c);
+                            x0 += v;
+                            ui.label(RichText::new(format!("{v:.1} ms")).size(12.0).monospace());
+                        }
+                        None => {
+                            ui.label(RichText::new("—").color(p.fg3));
+                        }
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new("The DNS time is measured on a separate lookup just before sending; when the system has the name cached it is close to 0.").size(11.0).color(p.fg3));
+        } else {
+            ui.label(RichText::new(format!("Total {total:.0} ms (send again for the breakdown)")).color(p.fg2));
+        }
+        ui.add_space(14.0);
+        // This request across the history.
+        let runs: Vec<&crate::apix::Hist> = {
+            let mut v: Vec<&crate::apix::Hist> = hist.iter().filter(|h| crate::apix::same_request(&h.req, &t.req)).collect();
+            let n = v.len();
+            v.drain(..n.saturating_sub(60));
+            v
+        };
+        ui.label(RichText::new("This request over time").family(crate::theme::semibold()).size(14.0));
+        if runs.len() < 2 {
+            ui.label(RichText::new("Send it a few more times to see a chart of its response times.").size(12.0).color(p.fg3));
+            return;
+        }
+        let mut ms: Vec<u64> = runs.iter().map(|h| h.ms).collect();
+        ms.sort_unstable();
+        let avg = ms.iter().sum::<u64>() as f64 / ms.len() as f64;
+        let p95 = ms[((ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(ms.len() - 1)];
+        ui.horizontal(|ui| {
+            for (k, v) in [("runs", ms.len().to_string()), ("min", format!("{} ms", ms[0])), ("avg", format!("{avg:.0} ms")), ("p95", format!("{p95} ms")), ("max", format!("{} ms", ms[ms.len() - 1]))] {
+                ui.label(RichText::new(k).size(11.5).color(p.fg3));
+                ui.label(RichText::new(v).size(12.5).family(crate::theme::semibold()));
+                ui.add_space(8.0);
+            }
+        });
+        ui.add_space(4.0);
+        let h = 140.0;
+        let (rr, chart) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h + 18.0), egui::Sense::hover());
+        let plot = egui::Rect::from_min_max(egui::pos2(rr.left() + 40.0, rr.top()), egui::pos2(rr.right(), rr.top() + h));
+        let max = (*ms.last().unwrap()).max(1) as f32;
+        let painter = ui.painter();
+        for frac in [0.0f32, 0.5, 1.0] {
+            let y = plot.bottom() - frac * h;
+            painter.hline(plot.x_range(), y, Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+            painter.text(egui::pos2(plot.left() - 6.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", max * frac), egui::FontId::proportional(10.0), p.fg3);
+        }
+        let avg_y = plot.bottom() - avg as f32 / max * h;
+        painter.hline(plot.x_range(), avg_y, Stroke::new(1.0, p.accent.gamma_multiply(0.7)));
+        painter.text(egui::pos2(plot.right(), avg_y - 2.0), egui::Align2::RIGHT_BOTTOM, "avg", egui::FontId::proportional(10.0), p.accent);
+        let n = runs.len() as f32;
+        let slot = plot.width() / n;
+        let bw = (slot * 0.7).clamp(2.0, 26.0);
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        let mut tip = None;
+        for (k, run) in runs.iter().enumerate() {
+            let cx = plot.left() + slot * (k as f32 + 0.5);
+            let bh = (run.ms as f32 / max * h).max(1.5);
+            let bar = egui::Rect::from_min_max(egui::pos2(cx - bw / 2.0, plot.bottom() - bh), egui::pos2(cx + bw / 2.0, plot.bottom()));
+            let ok = run.status.starts_with('2');
+            let hot = hover.is_some_and(|hp| hp.x >= cx - slot / 2.0 && hp.x < cx + slot / 2.0 && hp.y >= plot.top() && hp.y <= plot.bottom());
+            let c = if ok { GREEN } else { RED };
+            ui.painter().rect_filled(bar, 2.0, if hot { c } else { c.gamma_multiply(0.75) });
+            if hot {
+                tip = Some(format!("{} · {}\n{} · {} ms", crate::apix::day_label(run.at, crate::apix::now_ms()), crate::apix::time_label(run.at), run.status, run.ms));
+            }
+        }
+        ui.painter().text(egui::pos2(plot.left(), rr.bottom()), egui::Align2::LEFT_BOTTOM, "older", egui::FontId::proportional(10.0), p.fg3);
+        ui.painter().text(egui::pos2(plot.right(), rr.bottom()), egui::Align2::RIGHT_BOTTOM, "newest", egui::FontId::proportional(10.0), p.fg3);
+        if let Some(tip) = tip {
+            chart.on_hover_text_at_pointer(tip);
+        }
+    });
+}
+
+/// Line diff of this response against an earlier one (this tab's previous, or the history).
+fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate::apix::Hist]) {
+    let now = crate::apix::now_ms();
+    let mut choices: Vec<(String, Value)> = vec![];
+    if let Some(prev) = &t.prev {
+        choices.push((format!("Previous response in this tab · {} · {} ms", prev["status"], prev["ms"]), prev.clone()));
+    }
+    let kept = crate::apix::keep_response(r);
+    for h in hist.iter().rev().filter(|h| crate::apix::same_request(&h.req, &t.req)) {
+        let Some(resp) = &h.resp else { continue };
+        if *resp == kept || t.prev.as_ref().is_some_and(|x| crate::apix::keep_response(x) == *resp) {
+            continue;
+        }
+        choices.push((format!("{} {} · {} · {} ms", crate::apix::day_label(h.at, now), crate::apix::time_label(h.at), h.status, h.ms), resp.clone()));
+        if choices.len() >= 40 {
+            break;
+        }
+    }
+    if choices.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new("Nothing to compare yet: send this request again (or open it from History) and the changes between the two responses show up here.").color(p.fg3));
+        return;
+    }
+    t.diff_with = t.diff_with.min(choices.len() - 1);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Compare with").color(p.fg2));
+        egui::ComboBox::from_id_salt("diff-with").width(360.0).selected_text(&choices[t.diff_with].0).show_ui(ui, |ui| {
+            for (k, (label, _)) in choices.iter().enumerate() {
+                if ui.selectable_label(t.diff_with == k, label).clicked() {
+                    t.diff_with = k;
+                }
+            }
+        });
+    });
+    let old = &choices[t.diff_with].1;
+    let key = format!("{}|{}|{}|{}|{}", t.diff_with, old["ms"], old["body"].as_str().map_or(0, str::len), r["ms"], r["body"].as_str().map_or(0, str::len));
+    if t.diff_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+        let (a, b) = (crate::apix::diff_text(old), crate::apix::diff_text(r));
+        let lines = crate::apix::diff_lines(&a, &b).into_iter().map(|(o, l)| (o, l.to_string())).collect();
+        t.diff_cache = Some((key, lines));
+    }
+    let lines = &t.diff_cache.as_ref().unwrap().1;
+    use crate::apix::Op;
+    let adds = lines.iter().filter(|x| x.0 == Op::Add).count();
+    let dels = lines.iter().filter(|x| x.0 == Op::Del).count();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("+{adds}")).family(crate::theme::semibold()).color(GREEN));
+        ui.label(RichText::new(format!("−{dels}")).family(crate::theme::semibold()).color(RED));
+        ui.label(RichText::new("lines · JSON keys are sorted first, so only real changes show").size(11.5).color(p.fg3));
+    });
+    ui.add_space(4.0);
+    if adds + dels == 0 {
+        ui.label(RichText::new("The two responses are the same.").color(p.fg2));
+        return;
+    }
+    // Changed lines with 3 lines of context; long unchanged runs fold.
+    let near: Vec<bool> = {
+        let mut v = vec![false; lines.len()];
+        for (k, (o, _)) in lines.iter().enumerate() {
+            if *o != Op::Same {
+                for x in k.saturating_sub(3)..(k + 4).min(lines.len()) {
+                    v[x] = true;
+                }
+            }
+        }
+        v
+    };
+    let font = egui::FontId::monospace(12.0);
+    egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("res-diff").auto_shrink(false).show(ui, |ui| {
+            let w = ui.available_width().max(600.0);
+            let mut k = 0;
+            let mut shown = 0;
+            while k < lines.len() && shown < 6000 {
+                if !near[k] {
+                    let start = k;
+                    while k < lines.len() && !near[k] {
+                        k += 1;
+                    }
+                    ui.label(RichText::new(format!("    ··· {} unchanged lines", k - start)).size(11.0).color(p.fg3));
+                    continue;
+                }
+                let (o, l) = &lines[k];
+                let (sign, bg, fg) = match o {
+                    Op::Add => ("+", GREEN.gamma_multiply(0.16), p.fg),
+                    Op::Del => ("−", RED.gamma_multiply(0.16), p.fg),
+                    Op::Same => (" ", Color32::TRANSPARENT, p.fg2),
+                };
+                let (rr, _) = ui.allocate_exact_size(egui::vec2(w, 17.0), egui::Sense::hover());
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rr, 0.0, bg);
+                }
+                ui.painter().text(egui::pos2(rr.left() + 4.0, rr.center().y), egui::Align2::LEFT_CENTER, sign, font.clone(), if *o == Op::Add { GREEN } else if *o == Op::Del { RED } else { p.fg3 });
+                ui.painter().text(egui::pos2(rr.left() + 20.0, rr.center().y), egui::Align2::LEFT_CENTER, l, font.clone(), fg);
+                k += 1;
+                shown += 1;
+            }
+        });
+    });
 }

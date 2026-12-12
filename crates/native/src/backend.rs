@@ -144,6 +144,14 @@ pub async fn relay_session() -> Result<(String, String), String> {
     Ok((url, sid))
 }
 
+/// Runs a long-lived task (a live connection) on the backend runtime.
+pub fn spawn_task<F>(fut: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    inner().rt.spawn(fut)
+}
+
 /// Runs any async job on the backend runtime; the UI repaints when it is done.
 pub fn spawn<F>(ctx: &egui::Context, fut: F) -> Pending
 where

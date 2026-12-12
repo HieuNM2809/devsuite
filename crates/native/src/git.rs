@@ -74,6 +74,9 @@ struct Repo {
     view: Option<FileView>,
     amend: bool,
     review: Option<Review>,
+    merge: Option<crate::gitmerge::Merge>,
+    drag: Option<String>,
+    drop_menu: Option<(String, String, Pos2)>,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -164,6 +167,9 @@ impl Repo {
             view: None,
             amend: false,
             review: None,
+            merge: None,
+            drag: None,
+            drop_menu: None,
         };
         r.refresh(ctx);
         r
@@ -207,6 +213,21 @@ impl Repo {
         self.diff_sel = Some(sel);
         self.diff = None;
         self.diff_req = Some(backend::post(ctx, "/git/diff", json!({ "repo": self.path, "args": args })));
+    }
+
+    fn open_merge(&mut self, path: &str) {
+        match crate::gitmerge::Merge::open(&self.path, path) {
+            Ok(m) => {
+                self.merge = Some(m);
+                self.review = None;
+            }
+            Err(e) => self.output = Some((e, true)),
+        }
+    }
+
+    fn first_conflict(&self) -> Option<String> {
+        let st = &self.snap.as_ref()?["status"];
+        ["unstaged", "staged"].iter().flat_map(|k| st[*k].as_array().into_iter().flatten()).find(|f| f["conflict"].as_bool().unwrap_or(false)).and_then(|f| f["path"].as_str()).map(str::to_string)
     }
 
     fn open_view(&mut self, ctx: &egui::Context, kind: ViewKind, path: String) {
@@ -418,6 +439,12 @@ impl Git {
         let active = s.active.min(repos.len().saturating_sub(1));
         let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
         let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None };
+        // Test switch: DEVSUITE_NATIVE_GIT_REPO=<path> shows that repository without saving the list.
+        if let Ok(path) = std::env::var("DEVSUITE_NATIVE_GIT_REPO") {
+            g.repos.push(Repo::new(ctx, path));
+            g.active = g.repos.len() - 1;
+            g.opening = false;
+        }
         // Test switch: DEVSUITE_NATIVE_GIT_DEMO=blame=<path> | history=<path> | branch | reset | open
         if let (Ok(d), Some(r)) = (std::env::var("DEVSUITE_NATIVE_GIT_DEMO"), g.repos.get_mut(g.active)) {
             match d.split_once('=') {
@@ -426,6 +453,12 @@ impl Git {
                 _ if d == "branch" => r.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() })),
                 _ if d == "reset" => r.prompt = Some(Prompt::new(PKind::Reset { to: "HEAD~1".into() })),
                 _ if d == "open" => g.opening = true,
+                Some(("merge", f)) => r.open_merge(f),
+                Some(("drop", s)) => {
+                    if let Some((a, b)) = s.split_once("..") {
+                        r.drop_menu = Some((a.into(), b.into(), Pos2::new(700.0, 260.0)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -459,6 +492,11 @@ impl Git {
         self.opening = false;
         self.save();
         Ok(())
+    }
+
+    /// Recently opened repositories (command palette).
+    pub fn recent_repos(&self) -> Vec<String> {
+        self.recent.clone()
     }
 
     /// Opens a folder from another tool (e.g. "Open in Git").
@@ -747,6 +785,11 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                         if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Huỷ bỏ"))).clicked() {
                             repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ {} và quay về trạng thái trước?", name.to_lowercase())), crate::i18n::t("Huỷ bỏ"), &[cmd, "--abort"]));
                         }
+                        if conflicts > 0 && ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Mở trình gộp 3 bên"))).clicked() {
+                            if let Some(f) = repo.first_conflict() {
+                                repo.open_merge(&f);
+                            }
+                        }
                         if cmd == "rebase" && ui.add_enabled(!busy, egui::Button::new("Skip")).clicked() {
                             repo.git(ctx, "Rebase skip", &["rebase", "--skip"]);
                         }
@@ -764,7 +807,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     });
     prompt_ui(ctx, p, repo);
     let Some(snap) = repo.snap.clone() else {
-        ui.centered_and_justified(|ui| ui.spinner());
+        kit::loading(ui, p, crate::i18n::t("Đang đọc repository…"));
         return;
     };
 
@@ -772,6 +815,31 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     egui::Panel::left("git-refs").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| refs_ui(ui, p, repo, &snap, ctx));
     });
+    if repo.merge.is_some() {
+        let busy = repo.op_req.is_some();
+        let mut out = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
+            if let Some(m) = repo.merge.as_mut() {
+                out = crate::gitmerge::ui(ui, p, m, busy);
+            }
+        });
+        match out {
+            Some(crate::gitmerge::Out::Close) => repo.merge = None,
+            Some(crate::gitmerge::Out::Save(text)) => {
+                let path = repo.merge.as_ref().map(|m| m.path.clone()).unwrap_or_default();
+                let full = PathBuf::from(&repo.path).join(path.replace('/', "\\"));
+                match std::fs::write(&full, text) {
+                    Ok(()) => {
+                        repo.merge = None;
+                        repo.git(ctx, &crate::i18n::t("Đã giải quyết"), &["add", "--", &path]);
+                    }
+                    Err(e) => repo.output = Some((format!("{}: {e}", full.display()), true)),
+                }
+            }
+            None => {}
+        }
+        return;
+    }
     if repo.review.is_some() {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| review_ui(ui, p, repo, ctx, actions));
         return;
@@ -1035,6 +1103,7 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     let mut click = None;
     let mut action: Option<(String, Vec<String>)> = None;
     let mut prompt: Option<Prompt> = None;
+    let (mut drag_start, mut drop_target) = (None::<String>, None::<String>);
     ui.spacing_mut().item_spacing.y = 0.0;
     // Column header, like the WebView app's commit table.
     let (col_author, col_date, col_sha) = (350.0, 200.0, 70.0);
@@ -1054,9 +1123,21 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
         for i in range {
             let r = &rows[idx[i]];
             let sha = r["sha"].as_str().unwrap_or("");
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), if sha == "WIP" { egui::Sense::click() } else { egui::Sense::click_and_drag() });
             let painter = ui.painter_at(rect);
             let sel = repo.selected.as_deref() == Some(sha);
+            if sha != "WIP" {
+                if resp.drag_started() {
+                    drag_start = Some(sha.to_string());
+                }
+                if repo.drag.is_some() && resp.contains_pointer() {
+                    drop_target = Some(sha.to_string());
+                    if repo.drag.as_deref() != Some(sha) {
+                        painter.rect_filled(rect, 0.0, p.accent.gamma_multiply(0.18));
+                        painter.rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                    }
+                }
+            }
             if sel {
                 painter.rect_filled(rect, 0.0, p.sel);
             } else if resp.hovered() {
@@ -1182,6 +1263,31 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             }
         }
     });
+    if let Some(s) = drag_start {
+        repo.drag = Some(s);
+        repo.drop_menu = None;
+    }
+    if let Some(src) = repo.drag.clone() {
+        let subj = rows.iter().find(|r| r["sha"] == src.as_str()).and_then(|r| r["subject"].as_str()).unwrap_or("").to_string();
+        if let Some(pos) = ctx.pointer_hover_pos() {
+            egui::Area::new(egui::Id::NULL.with("git-drag-ghost")).fixed_pos(pos + egui::vec2(14.0, 8.0)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new(format!("{}  {}", short(&src), subj)).size(12.5));
+                    ui.label(RichText::new(crate::i18n::t("Thả lên một commit khác để cherry-pick, rebase hoặc merge")).size(11.0).color(p.fg3));
+                });
+            });
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if ctx.input(|i| i.pointer.any_released()) {
+            repo.drag = None;
+            if let (Some(t), Some(pos)) = (drop_target, ctx.pointer_hover_pos()) {
+                if t != src {
+                    repo.drop_menu = Some((src, t, pos));
+                }
+            }
+        }
+    }
+    drop_menu_ui(ctx, p, repo, &rows, by_sha);
     if let Some(s) = click {
         repo.select(ctx, &s);
     }
@@ -1191,6 +1297,53 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git(ctx, &label, &a);
+    }
+}
+
+/// The menu shown after dropping one commit on another (GitKraken-style).
+fn drop_menu_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo, rows: &[Value], by_sha: &Value) {
+    let Some((src, dst, pos)) = repo.drop_menu.clone() else { return };
+    let head = repo.head_name();
+    let subj = |sha: &str| rows.iter().find(|r| r["sha"] == sha).and_then(|r| r["subject"].as_str()).unwrap_or("").to_string();
+    let branch_at = |sha: &str| by_sha.get(sha).and_then(Value::as_array).and_then(|a| a.iter().find(|t| t["type"] == "local" || t["type"] == "head").and_then(|t| t["name"].as_str()).map(str::to_string));
+    let (src_branch, dst_branch) = (branch_at(&src), branch_at(&dst));
+    let dst_label = dst_branch.clone().unwrap_or_else(|| short(&dst).to_string());
+    let mut pick: Option<Prompt> = None;
+    let mut close = false;
+    let r = egui::Area::new(egui::Id::NULL.with("git-drop-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(RichText::new(format!("{} → {}", short(&src), dst_label)).family(crate::theme::semibold()));
+            ui.label(RichText::new(subj(&src)).size(12.0).color(p.fg2));
+            ui.separator();
+            if ui.button(crate::i18n::tf(format!("Cherry-pick {} vào {head}", short(&src)))).clicked() {
+                pick = Some(Prompt::confirm(crate::i18n::tf(format!("Cherry-pick {} \"{}\" vào {head}?", short(&src), subj(&src))), "Cherry-pick", &["cherry-pick", &src]));
+            }
+            if ui.button(crate::i18n::tf(format!("Rebase {head} lên {dst_label}"))).clicked() {
+                pick = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase {head} lên {dst_label}? Các commit của {head} sẽ được viết lại.")), "Rebase", &["rebase", &dst]));
+            }
+            if let Some(b) = src_branch.as_ref().filter(|b| **b != head) {
+                if ui.button(crate::i18n::tf(format!("Rebase {b} lên {dst_label}"))).clicked() {
+                    pick = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase {b} lên {dst_label}? Git sẽ checkout {b} trước.")), "Rebase", &["rebase", &dst, b]));
+                }
+                if ui.button(crate::i18n::tf(format!("Merge {b} vào {head}"))).clicked() {
+                    pick = Some(Prompt::confirm(crate::i18n::tf(format!("Merge {b} vào {head}?")), "Merge", &["merge", "--no-edit", b]));
+                }
+            } else if ui.button(crate::i18n::tf(format!("Merge {} vào {head}", short(&src)))).clicked() {
+                pick = Some(Prompt::confirm(crate::i18n::tf(format!("Merge {} vào {head}?", short(&src))), "Merge", &["merge", "--no-edit", &src]));
+            }
+            ui.separator();
+            if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                close = true;
+            }
+        });
+    });
+    if pick.is_some() {
+        repo.prompt = pick;
+        close = true;
+    }
+    if close || r.response.clicked_elsewhere() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        repo.drop_menu = None;
     }
 }
 
@@ -1273,6 +1426,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     let mut view: Option<(ViewKind, String)> = None;
     let mut prompt: Option<Prompt> = None;
     let mut ignore: Option<String> = None;
+    let mut merge_open: Option<String> = None;
     if repo.diff_sel.is_none() && repo.diff_req.is_none() {
         if let Some(f) = unstaged.first() {
             auto = Some(DiffSel::Unstaged { path: f["path"].as_str().unwrap_or("").into(), untracked: f["untracked"].as_bool().unwrap_or(false) });
@@ -1303,6 +1457,9 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                 ui.horizontal(|ui| {
                     let conflict = f["conflict"].as_bool().unwrap_or(false);
                     status_badge(ui, if untracked { "?" } else { f["st"].as_str().unwrap_or("M") });
+                    if conflict && ui.small_button(crate::i18n::t("Gộp…")).on_hover_text(crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
+                        merge_open = Some(path.clone());
+                    }
                     let r = ui.selectable_label(repo.diff_sel.as_ref() == Some(&me), &path);
                     if r.clicked() {
                         sel = Some(me.clone());
@@ -1320,6 +1477,10 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                             ui.close();
                         }
                         if conflict {
+                            if ui.button(crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
+                                merge_open = Some(path.clone());
+                                ui.close();
+                            }
                             if ui.button(crate::i18n::t("Dùng bản của mình (ours)")).clicked() {
                                 action = Some((crate::i18n::t("Dùng ours").into(), vec!["checkout".into(), "--ours".into(), "--".into(), path.clone()]));
                                 ui.close();
@@ -1413,6 +1574,9 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             Err(e) => (crate::i18n::tf(format!("Không ghi được .gitignore: {e}")), true),
         });
         repo.refresh(ctx);
+    }
+    if let Some(path) = merge_open {
+        repo.open_merge(&path);
     }
     if prompt.is_some() {
         repo.prompt = prompt;

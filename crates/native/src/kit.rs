@@ -111,7 +111,7 @@ pub fn empty_state(ui: &mut egui::Ui, p: &Palette, icon: &str, title: impl Into<
 
 // ---------- toasts ----------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 #[allow(dead_code)]
 pub enum Kind {
     Info,
@@ -130,10 +130,106 @@ fn toasts_id() -> egui::Id {
     egui::Id::NULL.with("kit-toasts")
 }
 
+// ---------- notification centre ----------
+
+/// One entry of the notification centre: every toast, plus messages tools log without a toast.
+#[derive(Clone)]
+pub struct Note {
+    pub kind: Kind,
+    pub text: String,
+    /// Unix time, seconds.
+    pub at: i64,
+    /// The tool that was open when it was logged.
+    pub tool: String,
+}
+
+#[derive(Clone, Default)]
+struct Notes {
+    list: Vec<Note>,
+    unread: usize,
+}
+
+fn notes_id() -> egui::Id {
+    egui::Id::NULL.with("kit-notes")
+}
+
+/// The tool name new notes are tagged with (set by the shell each frame).
+pub fn set_note_source(ctx: &egui::Context, tool: &str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("kit-note-src"), tool.to_string()));
+}
+
+/// Adds a message to the notification centre without showing a toast.
+pub fn log(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
+    let text = text.into();
+    let tool = ctx.data(|d| d.get_temp::<String>(egui::Id::NULL.with("kit-note-src"))).unwrap_or_default();
+    let at = chrono::Local::now().timestamp();
+    ctx.data_mut(|d| {
+        let n = d.get_temp_mut_or_default::<Notes>(notes_id());
+        // The same message twice in a row counts once.
+        if n.list.last().is_some_and(|l| l.text == text && at - l.at < 5) {
+            return;
+        }
+        n.list.push(Note { kind, text, at, tool });
+        n.unread += 1;
+        if n.list.len() > 200 {
+            n.list.remove(0);
+        }
+    });
+}
+
+/// The notification centre: newest last, and how many are unread.
+pub fn notes(ctx: &egui::Context) -> (Vec<Note>, usize) {
+    ctx.data(|d| d.get_temp::<Notes>(notes_id())).map(|n| (n.list, n.unread)).unwrap_or_default()
+}
+
+pub fn notes_read(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Notes>(notes_id()).unread = 0);
+}
+
+pub fn notes_clear(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Notes>(notes_id()));
+}
+
+// ---------- loading ----------
+
+/// Grey placeholder bars that shimmer while data loads, instead of a bare spinner.
+pub fn skeleton(ui: &mut egui::Ui, p: &Palette, rows: usize) {
+    let t = ui.input(|i| i.time) as f32;
+    let w = ui.available_width();
+    let base = if p.dark { p.bg3 } else { p.bg2 };
+    let hi = mix(base, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05);
+    for i in 0..rows {
+        // Varied widths, like lines of real content.
+        let f = [0.92, 0.7, 0.84, 0.55, 0.78, 0.63][i % 6];
+        let (r, _) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::hover());
+        let bar = egui::Rect::from_min_size(r.min + egui::vec2(0.0, 5.0), egui::vec2(w * f, 12.0));
+        let phase = ((t * 0.9 - i as f32 * 0.08).rem_euclid(1.0) - 0.5).abs() * 2.0;
+        ui.painter().rect_filled(bar, 4.0, mix(hi, base, phase));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+}
+
+/// A centred loading card: skeleton lines and a line of text.
+pub fn loading(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.2).max(16.0));
+        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(420.0));
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(text).color(p.fg2));
+            });
+            ui.add_space(8.0);
+            skeleton(ui, p, 5);
+        });
+    });
+}
+
 /// Shows a toast in the bottom-right corner for a few seconds (errors stay longer).
 pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
     let now = ctx.input(|i| i.time);
     let text = text.into();
+    log(ctx, kind, text.clone());
     ctx.data_mut(|d| {
         let list = d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id());
         list.retain(|t| t.text != text);
@@ -257,43 +353,34 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     resp
 }
 
-/// Underlined tabs (`.code-sidetabs`, Linux's tabs in the WebView app): returns true when the
-/// selection changed.
+/// Tabs inside a tool (request / response parts, views): the same segmented control as
+/// `segmented`, so every tool switches views the same way. Returns true when the selection changed.
 pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
-    let mut changed = false;
-    let bar_layer = ui.painter().clone();
-    let bar_slot = bar_layer.add(egui::Shape::Noop);
-    let mut bar_at: Option<(egui::Id, egui::Rect)> = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (v, label) in items {
-            let on = *value == *v;
-            let font = egui::FontId::proportional(13.0);
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 22.0;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-            let (h, d) = anim(ui, &resp);
-            if !on && h > 0.0 {
-                ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 3.0)), 6.0, fx_fill(p, h, d));
-            }
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, font, if on { p.fg } else { mix(p.fg2, p.fg, h) });
-            if on {
-                bar_at = Some((ui.scope_id(), rect));
-            }
-            if resp.clicked() && !on {
-                *value = *v;
-                changed = true;
-            }
+    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+    // Sibling tab bars share a scope id: tell them apart by their labels (counts left out, so the
+    // pill does not jump when a count changes).
+    let key: String = labels.iter().map(|l| l.split(" (").next().unwrap_or(l)).collect::<Vec<_>>().join("|");
+    let sel = items.iter().position(|i| i.0 == *value).unwrap_or(usize::MAX);
+    match seg_impl(ui, p, ui.scope_id().with(key), sel, &labels, 32.0, 13.0) {
+        Some(i) => {
+            *value = items[i].0;
+            true
         }
-    });
-    // The underline slides to the active tab.
-    if let Some((id, rect)) = bar_at {
-        let ctx = ui.ctx();
-        let l = ctx.animate_value_with_time(id.with("tab-bar-l"), rect.left() + 4.0, 0.18);
-        let r = ctx.animate_value_with_time(id.with("tab-bar-r"), rect.right() - 4.0, 0.18);
-        let bar = egui::Rect::from_min_max(egui::pos2(l, rect.bottom() - 2.0), egui::pos2(r, rect.bottom()));
-        bar_layer.set(bar_slot, egui::Shape::rect_filled(bar, 1.0, p.accent));
+        None => false,
     }
-    changed
+}
+
+/// A small segmented control for a choice between a few values (settings, toggles in a toolbar).
+pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
+    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+    let sel = items.iter().position(|i| i.0 == *value).unwrap_or(usize::MAX);
+    match seg_impl(ui, p, ui.scope_id().with(("seg-small", labels.join("|"))), sel, &labels, 28.0, 12.5) {
+        Some(i) => {
+            *value = items[i].0;
+            true
+        }
+        None => false,
+    }
 }
 
 /// The status bar at the bottom of a tool (Strata / Relay style): left and right items.
@@ -383,32 +470,41 @@ pub fn btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Res
 /// A segmented control: the items sit in a rounded track and the selected one is a raised pill
 /// that slides between them. Returns the newly picked index.
 pub fn segmented(ui: &mut egui::Ui, p: &Palette, id: &str, selected: usize, items: &[&str]) -> Option<usize> {
-    let font = egui::FontId::new(13.0, crate::theme::semibold());
-    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + 26.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 6.0;
-    let (track, _) = ui.allocate_exact_size(Vec2::new(total, 32.0), Sense::hover());
-    ui.painter().rect_filled(track, 9.0, p.bg3);
-    let mut x = track.left() + 3.0;
+    seg_impl(ui, p, egui::Id::NULL.with(("seg", id)), selected, items, 32.0, 13.0)
+}
+
+/// The one segmented look of the app: a grey rounded track, the selected item a white (or
+/// raised, in dark themes) pill with accent text, the others grey text that darkens on hover.
+fn seg_impl(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, items: &[&str], h: f32, size: f32) -> Option<usize> {
+    let font = egui::FontId::new(size, crate::theme::semibold());
+    let padx = if h < 30.0 { 22.0 } else { 26.0 };
+    let widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + padx).collect();
+    let inset = 3.0;
+    let total: f32 = widths.iter().sum::<f32>() + inset * 2.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
+    let track_fill = if p.dark { p.bg3 } else { mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
+    ui.painter().rect_filled(track, (h / 3.4).round(), track_fill);
+    let mut x = track.left() + inset;
     let mut cells = Vec::new();
     for w in &widths {
-        cells.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + 3.0), Vec2::new(*w, 26.0)));
+        cells.push(egui::Rect::from_min_size(egui::pos2(x, track.top() + inset), Vec2::new(*w, h - inset * 2.0)));
         x += w;
     }
-    let key = egui::Id::NULL.with(("seg", id));
+    let radius = (h / 4.4).round();
     if let Some(r) = cells.get(selected) {
         let ctx = ui.ctx();
         let l = ctx.animate_value_with_time(key.with("l"), r.left(), 0.2);
         let rr = ctx.animate_value_with_time(key.with("r"), r.right(), 0.2);
         let pill = egui::Rect::from_min_max(egui::pos2(l, r.top()), egui::pos2(rr, r.bottom()));
-        ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha(if p.dark { 60 } else { 22 }));
-        ui.painter().rect_filled(pill, 7.0, if p.dark { bg4(p) } else { Color32::WHITE });
+        ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), radius, Color32::from_black_alpha(if p.dark { 60 } else { 18 }));
+        ui.painter().rect_filled(pill, radius, if p.dark { bg4(p) } else { Color32::WHITE });
     }
     let mut picked = None;
     for (i, r) in cells.iter().enumerate() {
         let resp = ui.interact(*r, key.with(i), Sense::click());
-        let (h, _) = anim(ui, &resp);
+        let (hv, _) = anim(ui, &resp);
         let on = i == selected;
-        let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
+        let fg = if on { p.accent } else { mix(p.fg2, p.fg, hv) };
         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, items[i], font.clone(), fg);
         if resp.clicked() && !on {
             picked = Some(i);
