@@ -1,18 +1,27 @@
 //! Linux, native: SSH hosts, a live overview (CPU, memory, disks, processes, services, Docker,
-//! ports), running a command, and service start/stop/restart. Uses the in-process backend.
+//! ports), running a command (saved snippets, per-server history), and service / container
+//! start/stop/restart. Uses the in-process backend.
 
 use crate::backend::{self, Pending};
 use crate::theme::Palette;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, text::CCursor, text::CCursorRange, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 /// Samples kept for the sparklines: 10 minutes at the 5 s refresh.
 const HIST_MAX: usize = 120;
 /// The full process list, read-only; `=` drops the header, `-ww` keeps long command lines whole.
-const PS_CMD: &str = "LC_ALL=C ps -e -ww -o pid=,user=,pcpu=,pmem=,rss=,etime=,args=";
+/// BusyBox (Alpine) refuses the GNU flags: its plain `ps` table (with a header) is read instead.
+const PS_CMD: &str = "LC_ALL=C ps -e -ww -o pid=,user=,pcpu=,pmem=,rss=,etime=,args= 2>/dev/null || ps";
+/// Auto refresh choices in seconds; 0 is off.
+const REFRESH: [u32; 5] = [0, 2, 5, 10, 30];
+/// Commands kept per server in the Run command history.
+const CMD_HISTORY_MAX: usize = 100;
+/// The id of the Run command field (for ↑ / ↓ and moving the cursor).
+const CMD_ID: &str = "linux-cmd";
 /// Log files offered under the path field.
 const LOG_FILES: [&str; 10] = [
     "/var/log/syslog",
@@ -38,15 +47,15 @@ enum PSort {
     Cmd,
 }
 
-/// One line of `ps`.
+/// One line of `ps`. BusyBox's plain `ps` has no CPU, memory or RSS: those are None.
 #[derive(Clone, Debug, PartialEq)]
 struct Proc {
     pid: u32,
     user: String,
-    cpu: f32,
-    mem: f32,
+    cpu: Option<f32>,
+    mem: Option<f32>,
     /// Bytes.
-    rss: u64,
+    rss: Option<u64>,
     /// Elapsed since start, as ps prints it ("1-02:03:04").
     time: String,
     cmd: String,
@@ -58,6 +67,92 @@ enum SvcState {
     Active,
     Failed,
     Inactive,
+}
+
+/// Columns of the process table; the narrow and BusyBox layouts leave some out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PCol {
+    Pid,
+    User,
+    Cpu,
+    Mem,
+    Rss,
+    Time,
+    Cmd,
+    Act,
+}
+
+/// Which containers the Docker list shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DockFilter {
+    All,
+    Running,
+    Stopped,
+}
+
+/// A saved Run command: a name and the shell command.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+struct Snippet {
+    name: String,
+    cmd: String,
+}
+
+/// native-linux-snippets.json: saved commands, and the Run command history per server id
+/// (oldest first, at most `CMD_HISTORY_MAX`).
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+struct Snippets {
+    #[serde(default)]
+    snippets: Vec<Snippet>,
+    #[serde(default)]
+    history: HashMap<String, Vec<String>>,
+}
+
+/// native-linux.json: the auto refresh interval and the collapsed server groups.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Prefs {
+    #[serde(default = "default_refresh")]
+    refresh: u32,
+    #[serde(default)]
+    collapsed: Vec<String>,
+}
+
+fn default_refresh() -> u32 {
+    5
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { refresh: default_refresh(), collapsed: vec![] }
+    }
+}
+
+fn snippets_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-linux-snippets.json")
+}
+
+fn prefs_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-linux.json")
+}
+
+fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> T {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+fn save_json<T: Serialize>(path: &std::path::Path, v: &T) {
+    // A screenshot run never writes the user's settings.
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string_pretty(v) {
+        let _ = std::fs::write(path, t);
+    }
+}
+
+/// The snippet editor: which one (None for a new one), its name and command.
+struct SnipEdit {
+    index: Option<usize>,
+    name: String,
+    cmd: String,
 }
 
 /// Where the Logs tab reads from; also the index into `log_targets`.
@@ -86,6 +181,10 @@ struct Confirm {
     sudo: bool,
     /// A stronger variant behind a checkbox (kill -9): label, command, chosen.
     alt: Option<(&'static str, String, bool)>,
+    /// The server it was asked for (id, name): it runs there even if another one is picked
+    /// meanwhile. Filled in by `Linux::ask`.
+    host: String,
+    host_name: String,
 }
 
 #[derive(Default, Clone)]
@@ -119,7 +218,10 @@ pub struct Linux {
     overview: Option<Value>,
     overview_req: Option<Pending>,
     overview_at: Option<std::time::Instant>,
-    auto: bool,
+    /// Auto refresh in seconds, 0 = off (one of `REFRESH`).
+    refresh: u32,
+    /// Server groups folded in the list.
+    collapsed: HashSet<String>,
     tab: Tab,
     error: Option<String>,
     form: Option<Form>,
@@ -157,12 +259,23 @@ pub struct Linux {
     log_req: Option<Pending>,
     log_at: Option<std::time::Instant>,
     confirm: Option<Confirm>,
-    /// A confirmed action running: its command and the request.
-    act_req: Option<(String, Pending)>,
+    /// A confirmed action running: its command, the server id and the request.
+    act_req: Option<(String, String, Pending)>,
+    snips: Snippets,
+    snip_edit: Option<SnipEdit>,
+    /// Position in the server's history while ↑ / ↓ recall it (None: the line being typed).
+    hist_pos: Option<usize>,
+    /// What was typed before ↑ recalled the history.
+    draft: String,
+    docker_filter: DockFilter,
+    /// The server waiting for "Xoá server" to be confirmed: id, name.
+    del_ask: Option<(String, String)>,
+    del_req: Option<Pending>,
 }
 
 impl Linux {
     pub fn new(ctx: &egui::Context) -> Self {
+        let prefs: Prefs = load_json(&prefs_path());
         Self {
             hosts: vec![],
             hosts_req: Some(backend::get(ctx, "/linux/hosts")),
@@ -170,7 +283,8 @@ impl Linux {
             overview: None,
             overview_req: None,
             overview_at: None,
-            auto: true,
+            refresh: if REFRESH.contains(&prefs.refresh) { prefs.refresh } else { default_refresh() },
+            collapsed: prefs.collapsed.into_iter().collect(),
             tab: Tab::Overview,
             error: None,
             form: None,
@@ -206,7 +320,24 @@ impl Linux {
             log_at: None,
             confirm: None,
             act_req: None,
+            snips: load_json(&snippets_path()),
+            snip_edit: None,
+            hist_pos: None,
+            draft: String::new(),
+            docker_filter: DockFilter::All,
+            del_ask: None,
+            del_req: None,
         }
+    }
+
+    fn save_prefs(&self) {
+        let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
+        collapsed.sort();
+        save_json(&prefs_path(), &Prefs { refresh: self.refresh, collapsed });
+    }
+
+    fn save_snips(&self) {
+        save_json(&snippets_path(), &self.snips);
     }
 
     /// Forgets what was read from the previous server (pending reads are dropped with it).
@@ -221,6 +352,8 @@ impl Linux {
         self.log_req = None;
         self.log_at = None;
         self.log_follow = false;
+        self.hist_pos = None;
+        self.draft.clear();
     }
 
     fn load_procs(&mut self, ctx: &egui::Context) {
@@ -249,10 +382,18 @@ impl Linux {
     }
 
     /// Runs a confirmed state-changing command in the background; the result comes as a toast.
-    fn act(&mut self, ctx: &egui::Context, cmd: String, sudo: bool) {
-        if let Some(id) = &self.selected {
-            self.act_req = Some((cmd.clone(), backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": cmd, "sudo": sudo }))));
+    fn act(&mut self, ctx: &egui::Context, host: String, cmd: String, sudo: bool) {
+        if !host.is_empty() {
+            self.act_req = Some((cmd.clone(), host.clone(), backend::post(ctx, "/linux/exec", json!({ "id": host, "cmd": cmd, "sudo": sudo }))));
         }
+    }
+
+    /// Opens the confirmation for the server selected now.
+    fn ask(&mut self, mut c: Confirm) {
+        let Some(h) = self.host() else { return };
+        c.host = h["id"].as_str().unwrap_or("").to_string();
+        c.host_name = h["name"].as_str().unwrap_or("").to_string();
+        self.confirm = Some(c);
     }
 
     fn host(&self) -> Option<&Value> {
@@ -339,18 +480,27 @@ impl Linux {
                 }
             }
         }
-        if let Some((what, r)) = self.act_req.as_ref().and_then(|(w, q)| q.poll().map(|r| (w.clone(), r))) {
+        if let Some((what, host, r)) = self.act_req.as_ref().and_then(|(w, h, q)| q.poll().map(|r| (w.clone(), h.clone(), r))) {
             self.act_req = None;
             match r {
                 Ok(v) if v["code"].as_i64().unwrap_or(-1) == 0 => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Xong: {what}"))),
                 Ok(v) => crate::kit::toast(ctx, crate::kit::Kind::Error, format!("{what}: {}", exec_error(&v))),
                 Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, format!("{what}: {}", crate::i18n::tf(e))),
             }
-            // Show the new state of services and processes.
-            self.load_overview(ctx);
-            if self.procs_at.is_some() {
-                self.load_procs(ctx);
+            // Show the new state of services and processes (if that server is still shown).
+            if self.selected.as_deref() == Some(host.as_str()) {
+                self.load_overview(ctx);
+                if self.procs_at.is_some() {
+                    self.load_procs(ctx);
+                }
             }
+        }
+        if let Some(r) = self.del_req.as_ref().and_then(Pending::poll) {
+            self.del_req = None;
+            if let Err(e) = r {
+                crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(e));
+            }
+            self.hosts_req = Some(backend::get(ctx, "/linux/hosts"));
         }
         if let Some(r) = self.save_req.as_ref().and_then(Pending::poll) {
             self.save_req = None;
@@ -373,9 +523,10 @@ impl Linux {
                 Err(e) => self.cmd_out = Some(json!({ "code": -1, "stdout": "", "stderr": crate::i18n::tf(e) })),
             }
         }
-        // Auto refresh every 5 s while the overview is shown.
-        if self.auto && self.error.is_none() && self.form.is_none() && self.overview_req.is_none() && self.selected.is_some() {
-            let due = self.overview_at.map_or(true, |t| t.elapsed().as_secs() >= 5);
+        // Auto refresh at the chosen interval.
+        let every = self.refresh as u64;
+        if every > 0 && self.error.is_none() && self.form.is_none() && self.overview_req.is_none() && self.selected.is_some() {
+            let due = self.overview_at.map_or(true, |t| t.elapsed().as_secs() >= every);
             if due {
                 self.load_overview(ctx);
             } else {
@@ -386,7 +537,7 @@ impl Linux {
         // log re-reads every 3 s. Both only while their tab is shown, and both are read-only.
         if self.form.is_none() && self.selected.is_some() {
             let due = |at: Option<std::time::Instant>, secs: u64| at.map_or(true, |t| t.elapsed().as_secs() >= secs);
-            if self.tab == Tab::Processes && self.procs_req.is_none() && self.procs_err.is_none() && (self.procs_at.is_none() || (self.auto && due(self.procs_at, 5))) {
+            if self.tab == Tab::Processes && self.procs_req.is_none() && self.procs_err.is_none() && (self.procs_at.is_none() || (every > 0 && due(self.procs_at, every))) {
                 self.load_procs(ctx);
             }
             if self.tab == Tab::Logs && self.log_follow && self.log_req.is_none() {
@@ -413,63 +564,93 @@ impl Linux {
         self.poll(&ctx);
 
         // Host list
-        egui::Panel::left("linux-hosts").resizable(true).default_size(230.0).frame(egui::Frame::new().fill(p.panel).inner_margin(10)).show(ui, |ui| {
+        egui::Panel::left("linux-hosts").resizable(true).default_size(230.0).min_size(170.0).frame(egui::Frame::new().fill(p.panel).inner_margin(10)).show(ui, |ui| {
             let (_, add) = crate::kit::section(ui, p, "linux-servers", "Servers", self.hosts.len(), true, Some(crate::i18n::t("Thêm server")));
             if add {
                 self.form = Some(Form { port: "22".into(), ..Default::default() });
             }
             ui.add_space(6.0);
             if self.hosts.is_empty() && self.hosts_req.is_none() {
-                ui.label(RichText::new(crate::i18n::t("Chưa có server nào. Bấm + để thêm server SSH.")).color(p.fg2));
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chưa có server nào. Bấm + để thêm server SSH.")).color(p.fg2)).wrap());
             }
             if self.hosts.len() > 1 || !self.search.is_empty() {
                 ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(crate::i18n::t("Tìm…")).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
             }
             let q = self.search.trim().to_lowercase();
+            let counts = group_counts(&self.hosts, &q);
             let mut pick = None;
+            let mut toggle = None;
             let mut last_group = String::new();
-            for h in &self.hosts {
-                if !host_matches(h, &q) {
-                    continue;
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for h in &self.hosts {
+                    if !host_matches(h, &q) {
+                        continue;
+                    }
+                    let group = h["group"].as_str().unwrap_or("").to_string();
+                    // While searching every match shows, folded group or not.
+                    let folded = q.is_empty() && self.collapsed.contains(&group);
+                    if group != last_group && !group.is_empty() {
+                        ui.add_space(4.0);
+                        // A foldable header, same spaced capitals as the SERVERS header above.
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(r, 5.0, p.bg3);
+                        }
+                        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 9.0, r.center().y), egui::vec2(12.0, 12.0)), if folded { "chevron-right" } else { "chevron-down" }, 12.0, p.fg3);
+                        let n = counts.get(&group).copied().unwrap_or(0).to_string();
+                        let name = crate::kit::elide(ui, &group.to_uppercase(), r.width() - 48.0, 11.0);
+                        let spaced: String = name.chars().flat_map(|c| [c, '\u{200A}']).collect();
+                        ui.painter().text(egui::pos2(r.left() + 20.0, r.center().y), egui::Align2::LEFT_CENTER, spaced, egui::FontId::new(11.0, crate::theme::semibold()), p.fg2);
+                        ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, n, egui::FontId::proportional(11.0), p.fg3);
+                        if resp.on_hover_text(if folded { crate::i18n::t("Mở nhóm") } else { crate::i18n::t("Thu gọn nhóm") }).clicked() && q.is_empty() {
+                            toggle = Some(group.clone());
+                        }
+                        last_group = group;
+                    }
+                    if folded {
+                        continue;
+                    }
+                    let id = h["id"].as_str().unwrap_or("");
+                    let on = self.selected.as_deref() == Some(id);
+                    // Server row: icon, name, user@host underneath.
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+                    let row_bg = if on { p.sel } else if resp.hovered() { p.bg3 } else { p.panel };
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, row_bg);
+                    }
+                    // On the selection fill the accent icon and grey address lose contrast: use fg / fg2.
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(18.0, 18.0)), "server", 18.0, if on { p.fg } else { p.fg2 });
+                    // Long names and addresses end in "…" inside a narrow list.
+                    let room = rect.width() - 40.0;
+                    let name = crate::kit::elide(ui, h["name"].as_str().unwrap_or(""), room, 13.0);
+                    let addr = crate::kit::elide(ui, &format!("{}@{}", h["user"].as_str().unwrap_or(""), h["host"].as_str().unwrap_or("")), room, 11.5);
+                    ui.painter().text(egui::pos2(rect.left() + 34.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), p.fg);
+                    ui.painter().text(egui::pos2(rect.left() + 34.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, addr, egui::FontId::proportional(11.5), if on { p.fg2 } else { p.fg3 });
+                    // Connection dot on the icon, only for servers read in this session (nothing is probed).
+                    let state = self.conn.get(id).copied();
+                    if let Some(c) = state {
+                        let at = egui::pos2(rect.left() + 23.0, rect.center().y + 6.0);
+                        ui.painter().circle_filled(at, 4.6, row_bg);
+                        ui.painter().circle_filled(at, 3.3, match c { Conn::Up => crate::kit::GREEN, Conn::Busy => warn(p), Conn::Down => crate::kit::RED });
+                    }
+                    let tip = format!("{}\n{}@{}:{}", h["name"].as_str().unwrap_or(""), h["user"].as_str().unwrap_or(""), h["host"].as_str().unwrap_or(""), h["port"].as_u64().unwrap_or(22));
+                    let resp = match state {
+                        Some(Conn::Up) => resp.on_hover_text(format!("{tip}\n{}", crate::i18n::t("Đã kết nối"))),
+                        Some(Conn::Busy) => resp.on_hover_text(format!("{tip}\n{}", crate::i18n::t("Đang kết nối…"))),
+                        Some(Conn::Down) => resp.on_hover_text(format!("{tip}\n{}", crate::i18n::t("Không kết nối được server"))),
+                        None => resp.on_hover_text(tip),
+                    };
+                    if resp.clicked() {
+                        pick = Some(id.to_string());
+                    }
                 }
-                let group = h["group"].as_str().unwrap_or("").to_string();
-                if group != last_group && !group.is_empty() {
-                    ui.add_space(4.0);
-                    // Same spaced capitals as the SERVERS header above.
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
-                    let spaced: String = group.to_uppercase().chars().flat_map(|c| [c, '\u{200A}']).collect();
-                    ui.painter().text(egui::pos2(r.left() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, spaced, egui::FontId::new(11.0, crate::theme::semibold()), p.fg2);
-                    last_group = group;
+            });
+            if let Some(g) = toggle {
+                if !self.collapsed.remove(&g) {
+                    self.collapsed.insert(g);
                 }
-                let id = h["id"].as_str().unwrap_or("");
-                let on = self.selected.as_deref() == Some(id);
-                // Server row: icon, name, user@host underneath.
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-                let row_bg = if on { p.sel } else if resp.hovered() { p.bg3 } else { p.panel };
-                if on || resp.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, row_bg);
-                }
-                // On the selection fill the accent icon and grey address lose contrast: use fg / fg2.
-                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(18.0, 18.0)), "server", 18.0, if on { p.fg } else { p.fg2 });
-                ui.painter().text(egui::pos2(rect.left() + 34.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, h["name"].as_str().unwrap_or(""), egui::FontId::proportional(13.0), p.fg);
-                ui.painter().text(egui::pos2(rect.left() + 34.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, format!("{}@{}", h["user"].as_str().unwrap_or(""), h["host"].as_str().unwrap_or("")), egui::FontId::proportional(11.5), if on { p.fg2 } else { p.fg3 });
-                // Connection dot on the icon, only for servers read in this session (nothing is probed).
-                let state = self.conn.get(id).copied();
-                if let Some(c) = state {
-                    let at = egui::pos2(rect.left() + 23.0, rect.center().y + 6.0);
-                    ui.painter().circle_filled(at, 4.6, row_bg);
-                    ui.painter().circle_filled(at, 3.3, match c { Conn::Up => crate::kit::GREEN, Conn::Busy => AMBER, Conn::Down => crate::kit::RED });
-                }
-                let resp = match state {
-                    Some(Conn::Up) => resp.on_hover_text(crate::i18n::t("Đã kết nối")),
-                    Some(Conn::Busy) => resp.on_hover_text(crate::i18n::t("Đang kết nối…")),
-                    Some(Conn::Down) => resp.on_hover_text(crate::i18n::t("Không kết nối được server")),
-                    None => resp,
-                };
-                if resp.clicked() {
-                    pick = Some(id.to_string());
-                }
+                self.save_prefs();
             }
             if let Some(id) = pick {
                 if self.selected.as_deref() != Some(&id) {
@@ -501,33 +682,44 @@ impl Linux {
                     self.save_req = Some(backend::post(&ctx, "/linux/hosts", body));
                 }
                 if let Some(e) = &self.error {
-                    ui.label(RichText::new(crate::i18n::tf(e.clone())).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
                 }
                 return;
             }
             let Some(h) = self.host().cloned() else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Chọn hoặc thêm một server.")).color(p.fg2)));
+                if self.hosts.is_empty() && self.hosts_req.is_none() {
+                    let mut add = false;
+                    crate::kit::empty_state(ui, p, "server", RichText::new(crate::i18n::t("Chưa có server nào")).family(crate::theme::semibold()).size(15.0), crate::i18n::t("Thêm một server SSH để xem CPU, bộ nhớ, dịch vụ, Docker và chạy lệnh."), |ui| {
+                        add = ui.add(crate::kit::primary(crate::i18n::t("Thêm server"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
+                    });
+                    if add {
+                        self.form = Some(Form { port: "22".into(), ..Default::default() });
+                    }
+                } else if self.hosts_req.is_some() {
+                    crate::kit::loading(ui, p, crate::i18n::t("Đang tải…"));
+                } else {
+                    ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Chọn hoặc thêm một server.")).color(p.fg2)));
+                }
                 return;
             };
             self.header(ui, p, &h, &ctx, actions);
             // Without an overview the error gets its own card below; with one it is a line.
             if let (Some(e), true) = (&self.error, self.overview.is_some()) {
-                ui.label(RichText::new(crate::i18n::tf(e.clone())).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
             }
             if let Some(n) = &self.note {
                 ui.label(RichText::new(n).color(p.fg2));
             }
-            if let Some((what, _)) = &self.act_req {
+            if let Some((what, _, _)) = &self.act_req {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                    ui.label(RichText::new(what).monospace().size(12.0).color(p.fg2));
+                    ui.add(egui::Label::new(RichText::new(what).monospace().size(12.0).color(p.fg2)).truncate());
                 });
             }
-            ui.add_space(6.0);
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             let Some(o) = self.overview.clone() else {
-                if self.overview_req.is_some() {
-                    ui.label(RichText::new(crate::i18n::t("Đang kết nối…")).color(p.fg2));
+                if self.overview_req.is_some() && !matches!(self.tab, Tab::Command | Tab::Logs) {
+                    crate::kit::loading(ui, p, crate::i18n::t("Đang kết nối…"));
                 } else if let Some(e) = self.error.clone() {
                     let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
                     let mut retry = false;
@@ -538,14 +730,14 @@ impl Linux {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
                             // Dark themes: a stronger tile and a lighter red keep the icon readable.
                             ui.painter().rect_filled(r, 9.0, crate::kit::mix(p.bg2, red, if p.dark { 0.32 } else { 0.15 }));
-                            crate::icons::paint(ui, r, "alert", 18.0, if p.dark { Color32::from_rgb(0xff, 0x8a, 0x80) } else { red });
+                            crate::icons::paint(ui, r, "alert", 18.0, bad(p));
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(crate::i18n::t("Không kết nối được server")).family(crate::theme::semibold()).size(14.0).color(p.fg));
                                 ui.add_space(2.0);
                                 ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).size(12.5).color(p.fg2)).wrap());
                                 ui.add_space(10.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     retry = crate::kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked();
                                     ui.label(RichText::new(crate::i18n::t("Kiểm tra địa chỉ, cổng và server SSH có đang chạy.")).size(12.0).color(p.fg3));
                                 });
@@ -571,11 +763,11 @@ impl Linux {
                 }
                 Tab::Processes => self.processes_ui(ui, p, &ctx),
                 Tab::Services => self.services_ui(ui, p, &o, &ctx),
-                Tab::Network => match network_ui(ui, p, &o) {
+                Tab::Network => match network_ui(ui, p, &o, &mut self.docker_filter) {
                     Some(("log", name)) => self.open_log(&ctx, LogKind::Docker, name),
-                    Some((_, name)) => {
-                        let image = o["docker"].as_array().and_then(|a| a.iter().find(|d| d["name"] == name.as_str())).and_then(|d| d["image"].as_str()).unwrap_or("").to_string();
-                        self.confirm = Some(Confirm { title: crate::i18n::tf(format!("Khởi động lại container {name}?")), detail: image, ok: crate::i18n::t("Khởi động lại"), cmd: format!("docker restart -- {}", sh_quote(&name)), sudo: false, alt: None });
+                    Some((verb, name)) => {
+                        let d = o["docker"].as_array().and_then(|a| a.iter().find(|d| d["name"] == name.as_str())).cloned().unwrap_or(Value::Null);
+                        self.ask(docker_confirm(verb, &name, &d));
                     }
                     None => {}
                 },
@@ -584,27 +776,29 @@ impl Linux {
             }
         });
         self.confirm_ui(&ctx, p);
+        self.delete_ui(&ctx, p);
+        self.snippet_ui(&ctx, p);
     }
 
     /// The confirmation of a kill / stop / restart; runs it on OK.
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(c) = self.confirm.as_mut() else { return };
         let mut answer = None;
-        let m = egui::Modal::new(egui::Id::NULL.with("linux-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.label(RichText::new(&c.title).family(crate::theme::semibold()).size(15.0));
+        let m = egui::Modal::new(egui::Id::NULL.with("linux-confirm")).frame(modal_frame(p)).show(ctx, |ui| {
+            ui.set_width(modal_width(ctx, 500.0));
+            ui.add(egui::Label::new(RichText::new(&c.title).family(crate::theme::semibold()).size(15.0).color(p.fg)).wrap());
             if !c.detail.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&c.detail).monospace().size(12.0).color(p.fg2)).truncate());
             }
             ui.add_space(10.0);
-            ui.label(RichText::new(crate::i18n::t("Lệnh sẽ chạy trên server:")).size(12.0).color(p.fg3));
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Lệnh sẽ chạy trên server {}:", c.host_name))).size(12.0).color(p.fg3)).wrap());
             let cmd = match &c.alt {
                 Some((_, alt, true)) => alt.clone(),
                 _ => c.cmd.clone(),
             };
-            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if c.sudo { "sudo " } else { "" })).monospace().size(12.5)).wrap());
+                ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if c.sudo { "sudo " } else { "" })).monospace().size(12.5).color(p.fg)).wrap());
             });
             ui.add_space(6.0);
             if let Some((label, _, on)) = c.alt.as_mut() {
@@ -631,7 +825,7 @@ impl Linux {
                         Some((_, alt, true)) => alt,
                         _ => c.cmd,
                     };
-                    self.act(ctx, cmd, c.sudo);
+                    self.act(ctx, c.host, cmd, c.sudo);
                 }
             }
             Some(false) => self.confirm = None,
@@ -639,31 +833,157 @@ impl Linux {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, p: &Palette, h: &Value, ctx: &egui::Context, actions: &mut Vec<crate::Action>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(h["name"].as_str().unwrap_or("")).family(crate::theme::bold()).size(14.5));
-            ui.label(RichText::new(format!("{}@{}:{}", h["user"].as_str().unwrap_or(""), h["host"].as_str().unwrap_or(""), h["port"].as_u64().unwrap_or(22))).size(12.5).color(p.fg3));
+    /// "Xoá server": asks first, then removes it from the saved list (nothing runs on the server).
+    fn delete_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((id, name)) = self.del_ask.clone() else { return };
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("linux-delete")).frame(modal_frame(p)).show(ctx, |ui| {
+            ui.set_width(modal_width(ctx, 440.0));
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Xoá server {name}?"))).family(crate::theme::semibold()).size(15.0).color(p.fg)).wrap());
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Server được bỏ khỏi danh sách cùng mật khẩu đã lưu. Không có gì thay đổi trên server.")).size(12.5).color(p.fg2)).wrap());
             ui.add_space(12.0);
-            // Tabs in the header row, underlined like the WebView app's.
-            crate::kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, crate::i18n::t("Tổng quan")), (Tab::Processes, crate::i18n::t("Tiến trình")), (Tab::Services, crate::i18n::t("Dịch vụ")), (Tab::Network, crate::i18n::t("Mạng & Docker")), (Tab::Logs, crate::i18n::t("Nhật ký")), (Tab::Command, crate::i18n::t("Chạy lệnh"))]);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá server")).color(Color32::WHITE)).fill(crate::kit::RED).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
+                    answer = Some(true);
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.del_ask = None;
+                self.del_req = Some(backend::post(ctx, "/linux/hosts/delete", json!({ "id": id })));
+                self.hosts.retain(|x| x["id"] != id.as_str());
+                self.conn.remove(&id);
+                self.hist.remove(&id);
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.reset_host_state();
+                    self.selected = None;
+                    self.overview = None;
+                    self.error = None;
+                    self.cmd_out = None;
+                }
+            }
+            Some(false) => self.del_ask = None,
+            None => {}
+        }
+    }
+
+    /// Adds or edits a saved command.
+    fn snippet_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(e) = self.snip_edit.as_mut() else { return };
+        let mut answer: Option<&str> = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("linux-snippet")).frame(modal_frame(p)).show(ctx, |ui| {
+            ui.set_width(modal_width(ctx, 520.0));
+            ui.label(RichText::new(if e.index.is_some() { crate::i18n::t("Sửa lệnh đã lưu") } else { crate::i18n::t("Lưu lệnh") }).family(crate::theme::semibold()).size(15.0).color(p.fg));
+            ui.add_space(8.0);
+            ui.label(RichText::new(crate::i18n::t("Tên")).size(12.0).color(p.fg2));
+            let r = ui.add(egui::TextEdit::singleline(&mut e.name).hint_text(crate::i18n::t("Ví dụ: Dung lượng thư mục log")).desired_width(f32::INFINITY));
+            if e.name.is_empty() && !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(crate::i18n::t("Lệnh")).size(12.0).color(p.fg2));
+            ui.add(egui::TextEdit::multiline(&mut e.cmd).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(f32::INFINITY));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!e.cmd.trim().is_empty(), crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
+                    answer = Some("save");
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    answer = Some("cancel");
+                }
+                if e.index.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                            answer = Some("delete");
+                        }
+                    });
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some("cancel");
+        }
+        match answer {
+            Some("save") => {
+                if let Some(e) = self.snip_edit.take() {
+                    upsert_snippet(&mut self.snips.snippets, e.index, &e.name, &e.cmd);
+                    self.save_snips();
+                }
+            }
+            Some("delete") => {
+                if let Some(i) = self.snip_edit.take().and_then(|e| e.index) {
+                    if i < self.snips.snippets.len() {
+                        self.snips.snippets.remove(i);
+                        self.save_snips();
+                    }
+                }
+            }
+            Some(_) => self.snip_edit = None,
+            None => {}
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, p: &Palette, h: &Value, ctx: &egui::Context, actions: &mut Vec<crate::Action>) {
+        let tabs = [(Tab::Overview, crate::i18n::t("Tổng quan")), (Tab::Processes, crate::i18n::t("Tiến trình")), (Tab::Services, crate::i18n::t("Dịch vụ")), (Tab::Network, crate::i18n::t("Mạng & Docker")), (Tab::Logs, crate::i18n::t("Nhật ký")), (Tab::Command, crate::i18n::t("Chạy lệnh"))];
+        let name = h["name"].as_str().unwrap_or("").to_string();
+        let addr = format!("{}@{}:{}", h["user"].as_str().unwrap_or(""), h["host"].as_str().unwrap_or(""), h["port"].as_u64().unwrap_or(22));
+        // The tabs share the row with the name and buttons when there is room; otherwise they get
+        // their own row below.
+        let measure = |ui: &egui::Ui, t: &str, font: egui::FontId| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font, p.fg).size().x);
+        let tabs_w: f32 = tabs.iter().map(|(_, t)| measure(ui, t, egui::FontId::new(13.0, crate::theme::semibold())) + 26.0).sum::<f32>() + 8.0;
+        let name_w = measure(ui, &name, egui::FontId::new(14.5, crate::theme::bold()));
+        // Buttons on the right: Terminal SSH, Edit, refresh, more, with spacing.
+        const BUTTONS_W: f32 = 300.0;
+        let one_row = ui.available_width() >= name_w + 150.0 + tabs_w + BUTTONS_W;
+        ui.horizontal(|ui| {
+            let name_room = (ui.available_width() - BUTTONS_W).max(60.0);
+            ui.add(egui::Label::new(RichText::new(crate::kit::elide(ui, &name, name_room, 14.5)).family(crate::theme::bold()).size(14.5).color(p.fg))).on_hover_text(&name);
+            let room = if one_row { 150.0f32.max(ui.available_width() - tabs_w - BUTTONS_W - 12.0) } else { ui.available_width() - BUTTONS_W };
+            let short = crate::kit::elide(ui, &addr, room.min(260.0), 12.5);
+            if !short.is_empty() {
+                ui.label(RichText::new(short).size(12.5).color(p.fg3)).on_hover_text(&addr);
+            }
+            if one_row {
+                ui.add_space(12.0);
+                crate::kit::tabs(ui, p, &mut self.tab, &tabs);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Less used actions go in a menu so the tabs keep their room. Every button on
                 // this row is 30 px tall, outlined like Edit.
                 let more = crate::kit::btn(ui, p, "chevron-down", "").on_hover_text(crate::i18n::t("Thêm"));
                 let mut wt = false;
                 let mut delete = false;
-                egui::Popup::menu(&more).show(|ui| {
-                    ui.checkbox(&mut self.auto, crate::i18n::t("Tự làm mới mỗi 5 giây"));
+                let mut refresh = self.refresh;
+                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_min_width(250.0);
+                    ui.label(RichText::new(crate::i18n::t("Tự làm mới")).size(12.0).color(p.fg2));
+                    let labels: Vec<(u32, String)> = REFRESH.iter().map(|&s| (s, refresh_label(s))).collect();
+                    let items: Vec<(u32, &str)> = labels.iter().map(|(s, l)| (*s, l.as_str())).collect();
+                    crate::kit::seg(ui, p, &mut refresh, &items);
+                    ui.add_space(4.0);
+                    ui.separator();
                     if ui.button(crate::i18n::t("Mở ssh trong Windows Terminal")).clicked() {
                         wt = true;
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(RichText::new(crate::i18n::t("Xoá server")).color(crate::kit::RED)).clicked() {
+                    if ui.button(RichText::new(crate::i18n::t("Xoá server…")).color(bad(p))).clicked() {
                         delete = true;
                         ui.close();
                     }
                 });
+                if refresh != self.refresh {
+                    self.refresh = refresh;
+                    self.save_prefs();
+                }
                 if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới")).clicked() {
                     self.error = None;
                     self.load_overview(ctx);
@@ -678,11 +998,8 @@ impl Linux {
                     }
                 }
                 if delete {
-                    self.reset_host_state();
-                    if let Some(id) = self.selected.take() {
-                        let _ = backend::post(ctx, "/linux/hosts/delete", json!({ "id": id }));
-                        self.overview = None;
-                        self.hosts.retain(|x| x["id"] != id.as_str());
+                    if let Some(id) = self.selected.clone() {
+                        self.del_ask = Some((id, name.clone()));
                     }
                 }
                 if crate::kit::btn(ui, p, "edit", crate::i18n::t("Sửa")).clicked() {
@@ -721,6 +1038,13 @@ impl Linux {
                 }
             });
         });
+        if !one_row {
+            ui.add_space(6.0);
+            // Narrower than the tab bar itself: it scrolls sideways.
+            egui::ScrollArea::horizontal().id_salt("linux-tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                crate::kit::tabs(ui, p, &mut self.tab, &tabs);
+            });
+        }
     }
 
     /// Every process (not just the overview's top 30), sortable by column and filterable.
@@ -728,9 +1052,12 @@ impl Linux {
         let q = self.pfilter.trim().to_lowercase();
         let mut rows: Vec<&Proc> = self.procs.iter().filter(|x| proc_matches(x, &q)).collect();
         sort_procs(&mut rows, self.psort, self.pdesc);
+        // BusyBox's ps has no CPU / memory columns.
+        let basic = !self.procs.is_empty() && self.procs.iter().all(|x| x.cpu.is_none());
         let mut refresh = false;
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.pfilter).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(280.0));
+            let w = (ui.available_width() * 0.45).clamp(140.0, 280.0);
+            ui.add(egui::TextEdit::singleline(&mut self.pfilter).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
             let (shown, total) = (rows.len(), self.procs.len());
             ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
             if self.procs_req.is_some() {
@@ -741,7 +1068,10 @@ impl Linux {
             });
         });
         if let Some(e) = &self.procs_err {
-            ui.label(RichText::new(crate::i18n::tf(e.clone())).color(crate::kit::RED));
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
+        }
+        if basic {
+            ui.label(RichText::new(crate::i18n::t("ps của server này (BusyBox) không có cột CPU và bộ nhớ.")).size(12.0).color(p.fg3));
         }
         ui.add_space(4.0);
         if self.procs.is_empty() && self.procs_req.is_some() {
@@ -751,62 +1081,80 @@ impl Linux {
         let (by, desc) = (self.psort, self.pdesc);
         let mut kill: Option<(u32, String)> = None;
         let mut sort_click = None;
+        let cols = proc_cols(ui.available_width() - 24.0, basic);
+        let warn_c = warn(p);
         card(ui, p, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("linux-procs")
-                .striped(true)
-                .column(Column::exact(70.0))
-                .column(Column::exact(100.0))
-                .column(Column::exact(70.0))
-                .column(Column::exact(70.0))
-                .column(Column::exact(90.0))
-                .column(Column::exact(100.0))
-                .column(Column::remainder().clip(true))
-                .column(Column::exact(60.0))
-                .header(28.0, |mut h| {
-                    let cols = [("PID", Some(PSort::Pid)), (crate::i18n::t("Người dùng"), Some(PSort::User)), ("CPU %", Some(PSort::Cpu)), ("MEM %", Some(PSort::Mem)), ("RSS", Some(PSort::Rss)), (crate::i18n::t("Đã chạy"), None), (crate::i18n::t("Lệnh"), Some(PSort::Cmd)), ("", None)];
-                    for (t, s) in cols {
-                        h.col(|ui| {
-                            let on = s == Some(by);
-                            let text = if on { format!("{t} {}", if desc { "↓" } else { "↑" }) } else { t.to_string() };
-                            let r = ui.add(egui::Label::new(RichText::new(text).family(crate::theme::semibold()).color(if on { p.accent } else { p.fg2 })).sense(if s.is_some() { egui::Sense::click() } else { egui::Sense::hover() }));
-                            if r.clicked() {
-                                sort_click = s;
+            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true);
+            for c in &cols {
+                tb = tb.column(match c {
+                    PCol::Pid => Column::exact(64.0),
+                    PCol::User => Column::exact(96.0).clip(true),
+                    PCol::Cpu | PCol::Mem => Column::exact(64.0),
+                    PCol::Rss => Column::exact(84.0),
+                    PCol::Time => Column::exact(96.0).clip(true),
+                    PCol::Cmd => Column::remainder().clip(true),
+                    PCol::Act => Column::exact(56.0),
+                });
+            }
+            tb.header(28.0, |mut h| {
+                for c in &cols {
+                    let (t, s) = match c {
+                        PCol::Pid => ("PID", Some(PSort::Pid)),
+                        PCol::User => (crate::i18n::t("Người dùng"), Some(PSort::User)),
+                        PCol::Cpu => ("CPU %", Some(PSort::Cpu)),
+                        PCol::Mem => ("MEM %", Some(PSort::Mem)),
+                        PCol::Rss => ("RSS", Some(PSort::Rss)),
+                        PCol::Time => (crate::i18n::t("Đã chạy"), None),
+                        PCol::Cmd => (crate::i18n::t("Lệnh"), Some(PSort::Cmd)),
+                        PCol::Act => ("", None),
+                    };
+                    h.col(|ui| {
+                        let on = s == Some(by);
+                        let text = if on { format!("{t} {}", if desc { "↓" } else { "↑" }) } else { t.to_string() };
+                        let r = ui.add(egui::Label::new(RichText::new(text).family(crate::theme::semibold()).color(if on { p.accent } else { p.fg2 })).truncate().sense(if s.is_some() { egui::Sense::click() } else { egui::Sense::hover() }));
+                        if r.clicked() {
+                            sort_click = s;
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(30.0, rows.len(), |mut row| {
+                    let x = rows[row.index()];
+                    for c in &cols {
+                        row.col(|ui| match c {
+                            PCol::Pid => {
+                                ui.label(x.pid.to_string());
+                            }
+                            PCol::User => {
+                                ui.add(egui::Label::new(&x.user).truncate());
+                            }
+                            PCol::Cpu => {
+                                let hot = x.cpu.is_some_and(|v| v >= 50.0);
+                                ui.label(RichText::new(x.cpu.map_or("—".into(), |v| format!("{v:.1}"))).color(if hot { warn_c } else { p.fg }));
+                            }
+                            PCol::Mem => {
+                                let hot = x.mem.is_some_and(|v| v >= 20.0);
+                                ui.label(RichText::new(x.mem.map_or("—".into(), |v| format!("{v:.1}"))).color(if hot { warn_c } else { p.fg }));
+                            }
+                            PCol::Rss => {
+                                ui.label(x.rss.map_or("—".into(), crate::onedrive::fmt_size));
+                            }
+                            PCol::Time => {
+                                ui.add(egui::Label::new(RichText::new(&x.time).color(p.fg2)).truncate());
+                            }
+                            PCol::Cmd => {
+                                ui.add(egui::Label::new(RichText::new(&x.cmd).monospace()).truncate()).on_hover_text(&x.cmd);
+                            }
+                            PCol::Act => {
+                                if ui.small_button(crate::i18n::t("Dừng")).clicked() {
+                                    kill = Some((x.pid, x.cmd.clone()));
+                                }
                             }
                         });
                     }
-                })
-                .body(|body| {
-                    body.rows(30.0, rows.len(), |mut row| {
-                        let x = rows[row.index()];
-                        row.col(|ui| {
-                            ui.label(x.pid.to_string());
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(&x.user).truncate());
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(format!("{:.1}", x.cpu)).color(if x.cpu >= 50.0 { AMBER } else { p.fg }));
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(format!("{:.1}", x.mem)).color(if x.mem >= 20.0 { AMBER } else { p.fg }));
-                        });
-                        row.col(|ui| {
-                            ui.label(crate::onedrive::fmt_size(x.rss));
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(&x.time).color(p.fg2));
-                        });
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&x.cmd).monospace()).truncate()).on_hover_text(&x.cmd);
-                        });
-                        row.col(|ui| {
-                            if ui.small_button(crate::i18n::t("Dừng")).clicked() {
-                                kill = Some((x.pid, x.cmd.clone()));
-                            }
-                        });
-                    });
                 });
+            });
         });
         if let Some(s) = sort_click {
             if s == self.psort {
@@ -818,13 +1166,15 @@ impl Linux {
             }
         }
         if let Some((pid, cmd)) = kill {
-            self.confirm = Some(Confirm {
+            self.ask(Confirm {
                 title: crate::i18n::tf(format!("Dừng tiến trình {pid}?")),
                 detail: cmd,
                 ok: crate::i18n::t("Dừng"),
                 cmd: format!("kill {pid}"),
                 sudo: true,
                 alt: Some((crate::i18n::t("Buộc dừng ngay (SIGKILL, kill -9)"), format!("kill -9 {pid}"), false)),
+                host: String::new(),
+                host_name: String::new(),
             });
         }
         if refresh {
@@ -835,25 +1185,38 @@ impl Linux {
 
     fn services_ui(&mut self, ui: &mut egui::Ui, p: &Palette, o: &Value, ctx: &egui::Context) {
         let all = o["services"].as_array().cloned().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(crate::i18n::t("Lọc dịch vụ…")).desired_width(260.0));
+        ui.horizontal_wrapped(|ui| {
+            let w = (ui.available_width() * 0.45).clamp(140.0, 260.0);
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(crate::i18n::t("Lọc dịch vụ…")).desired_width(w));
             crate::kit::seg(ui, p, &mut self.svc_state, &[(SvcState::All, crate::i18n::t("Tất cả")), (SvcState::Active, "active"), (SvcState::Failed, "failed"), (SvcState::Inactive, "inactive")]);
         });
         ui.add_space(4.0);
+        if all.is_empty() {
+            let help = if o["systemd"].as_bool().unwrap_or(true) { crate::i18n::t("Không đọc được danh sách dịch vụ.") } else { crate::i18n::t("Server này không dùng systemd (ví dụ Alpine với OpenRC).") };
+            crate::kit::empty_state(ui, p, "settings", RichText::new(crate::i18n::t("Không có dịch vụ")).family(crate::theme::semibold()), help, |_| {});
+            return;
+        }
         let f = self.filter.trim().to_lowercase();
         let svcs: Vec<&Value> = all.iter().filter(|s| svc_matches(s, &f, self.svc_state)).collect();
         let mut act: Option<(String, &str)> = None;
+        // The description is left out first when there is no room (it shows on hover instead).
+        let wide = ui.available_width() >= 900.0;
+        let (good_c, bad_c, warn_c) = (good(p), bad(p), warn(p));
         card(ui, p, |ui| {
-            TableBuilder::new(ui)
-                .id_salt("linux-services")
-                .striped(true)
-                .column(Column::exact(230.0).clip(true))
-                .column(Column::exact(90.0))
-                .column(Column::exact(90.0))
-                .column(Column::remainder().clip(true))
-                .column(Column::exact(250.0))
+            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true);
+            tb = if wide { tb.column(Column::exact(230.0).clip(true)) } else { tb.column(Column::remainder().at_least(120.0).clip(true)) };
+            tb = tb.column(Column::exact(80.0)).column(Column::exact(80.0));
+            if wide {
+                tb = tb.column(Column::remainder().clip(true));
+            }
+            tb.column(Column::exact(250.0))
                 .header(28.0, |mut h| {
-                    for t in [crate::i18n::t("Dịch vụ"), "Active", crate::i18n::t("Trạng thái"), crate::i18n::t("Mô tả"), ""] {
+                    let mut titles = vec![crate::i18n::t("Dịch vụ"), "Active", crate::i18n::t("Trạng thái")];
+                    if wide {
+                        titles.push(crate::i18n::t("Mô tả"));
+                    }
+                    titles.push("");
+                    for t in titles {
                         h.col(|ui| {
                             ui.label(RichText::new(t).family(crate::theme::semibold()).color(p.fg2));
                         });
@@ -864,13 +1227,17 @@ impl Linux {
                         let s = svcs[row.index()];
                         let name = s["name"].as_str().unwrap_or("").to_string();
                         let active = s["active"].as_str().unwrap_or("");
+                        let desc = s["desc"].as_str().unwrap_or("");
                         row.col(|ui| {
-                            ui.label(RichText::new(&name).family(crate::theme::semibold()));
+                            let r = ui.add(egui::Label::new(RichText::new(&name).family(crate::theme::semibold())).truncate());
+                            if !wide && !desc.is_empty() {
+                                r.on_hover_text(desc);
+                            }
                         });
                         row.col(|ui| {
                             let c = match active {
-                                "active" => Color32::from_rgb(0x2e, 0xa0, 0x43),
-                                "failed" => Color32::from_rgb(0xcf, 0x22, 0x2e),
+                                "active" => good_c,
+                                "failed" => bad_c,
                                 _ => p.fg3,
                             };
                             ui.label(RichText::new(active).color(c));
@@ -878,16 +1245,18 @@ impl Linux {
                         row.col(|ui| {
                             let sub = s["sub"].as_str().unwrap_or("");
                             let c = match sub {
-                                "running" => Color32::from_rgb(0x2e, 0xa0, 0x43),
-                                "failed" => Color32::from_rgb(0xcf, 0x22, 0x2e),
+                                "running" => good_c,
+                                "failed" => bad_c,
                                 "exited" | "dead" => p.fg3,
-                                _ => AMBER,
+                                _ => warn_c,
                             };
                             ui.label(RichText::new(sub).color(c));
                         });
-                        row.col(|ui| {
-                            ui.label(RichText::new(s["desc"].as_str().unwrap_or("")).color(p.fg2));
-                        });
+                        if wide {
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new(desc).color(p.fg2)).truncate());
+                            });
+                        }
                         row.col(|ui| {
                             ui.horizontal(|ui| {
                                 for a in ["start", "stop", "restart", "status", "log"] {
@@ -912,48 +1281,189 @@ impl Linux {
                         "stop" => (crate::i18n::tf(format!("Dừng dịch vụ {name}?")), crate::i18n::t("Dừng dịch vụ")),
                         _ => (crate::i18n::tf(format!("Khởi động lại dịch vụ {name}?")), crate::i18n::t("Khởi động lại")),
                     };
-                    self.confirm = Some(Confirm { title, detail: desc, ok, cmd: service_cmd(a, &name), sudo: true, alt: None });
+                    self.ask(Confirm { title, detail: desc, ok, cmd: service_cmd(a, &name), sudo: true, alt: None, host: String::new(), host_name: String::new() });
                 }
             }
         }
     }
 
+    /// The selected server's Run command history, oldest first.
+    fn cmd_history(&self) -> &[String] {
+        self.selected.as_ref().and_then(|id| self.snips.history.get(id)).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Puts `text` in the command field with the cursor at its end.
+    fn set_cmd(&mut self, ctx: &egui::Context, text: String) {
+        let n = text.chars().count();
+        self.cmd = text;
+        let id = egui::Id::NULL.with(CMD_ID);
+        let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(n))));
+        st.store(ctx, id);
+    }
+
     fn command_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let mut go = false;
+        let id = egui::Id::NULL.with(CMD_ID);
+        // ↑ / ↓ in the field walk this server's history, like a shell.
+        if ui.memory(|m| m.has_focus(id)) {
+            let (up, down) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
+            if up || down {
+                let hist = self.cmd_history().to_vec();
+                let next = hist_step(hist.len(), self.hist_pos, up);
+                if next != self.hist_pos {
+                    if self.hist_pos.is_none() {
+                        self.draft = self.cmd.clone();
+                    }
+                    self.hist_pos = next;
+                    let text = next.map_or_else(|| self.draft.clone(), |i| hist[i].clone());
+                    self.set_cmd(ctx, text);
+                }
+            }
+        }
+        let mut pick: Option<String> = None;
+        let mut edit: Option<SnipEdit> = None;
+        let mut clear_hist = false;
+        let mut save_snip = false;
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.cmd).hint_text(crate::i18n::t("Lệnh shell, ví dụ: df -h")).font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 170.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = true;
-            }
-            ui.checkbox(&mut self.sudo, "sudo");
-            if ui.add_enabled(self.cmd_req.is_none(), egui::Button::new(crate::i18n::t("Chạy"))).clicked() {
-                go = true;
-            }
+            let picker = crate::kit::btn(ui, p, "history", "").on_hover_text(crate::i18n::t("Lệnh đã lưu và lịch sử (↑ / ↓ trong ô lệnh)"));
+            egui::Popup::menu(&picker).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                let w = modal_width(ctx, 460.0);
+                ui.set_width(w);
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::i18n::t("LỆNH ĐÃ LƯU")).size(11.0).family(crate::theme::semibold()).color(p.fg2));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(crate::i18n::t("+ Thêm")).clicked() {
+                                edit = Some(SnipEdit { index: None, name: String::new(), cmd: self.cmd.trim().to_string() });
+                                ui.close();
+                            }
+                        });
+                    });
+                    if self.snips.snippets.is_empty() {
+                        ui.label(RichText::new(crate::i18n::t("Chưa có lệnh nào được lưu.")).size(12.0).color(p.fg3));
+                    }
+                    for (i, s) in self.snips.snippets.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let e = crate::kit::btn(ui, p, "edit", "").on_hover_text(crate::i18n::t("Sửa"));
+                            let room = ui.available_width();
+                            let label = format!("{}  ·  {}", crate::kit::elide(ui, &s.name, room * 0.4, 13.0), s.cmd.lines().next().unwrap_or(""));
+                            let r = ui.add(egui::Button::new(RichText::new(crate::kit::elide(ui, &label, room - 16.0, 13.0)).color(p.fg)).frame(false).min_size(egui::vec2(room, 30.0)));
+                            if r.on_hover_text(&s.cmd).clicked() {
+                                pick = Some(s.cmd.clone());
+                                ui.close();
+                            }
+                            if e.clicked() {
+                                edit = Some(SnipEdit { index: Some(i), name: s.name.clone(), cmd: s.cmd.clone() });
+                                ui.close();
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    let hist = self.cmd_history();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::i18n::t("LỊCH SỬ TRÊN SERVER NÀY")).size(11.0).family(crate::theme::semibold()).color(p.fg2));
+                        if !hist.is_empty() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(crate::i18n::t("Xoá lịch sử")).clicked() {
+                                    clear_hist = true;
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                    if hist.is_empty() {
+                        ui.label(RichText::new(crate::i18n::t("Chưa chạy lệnh nào.")).size(12.0).color(p.fg3));
+                    }
+                    for c in hist.iter().rev() {
+                        let r = ui.add(egui::Button::new(RichText::new(crate::kit::elide(ui, c, w - 24.0, 12.5)).monospace().size(12.5).color(p.fg)).frame(false).min_size(egui::vec2(w - 8.0, 26.0)));
+                        if r.on_hover_text(c).clicked() {
+                            pick = Some(c.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(self.cmd_req.is_none() && !self.cmd.trim().is_empty(), crate::kit::primary(crate::i18n::t("Chạy"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
+                    go = true;
+                }
+                if crate::kit::btn(ui, p, "save", "").on_hover_text(crate::i18n::t("Lưu thành lệnh mẫu")).clicked() {
+                    save_snip = true;
+                }
+                ui.checkbox(&mut self.sudo, "sudo");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.cmd).id(id).hint_text(crate::i18n::t("Lệnh shell, ví dụ: df -h")).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if r.changed() {
+                    self.hist_pos = None;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+            });
         });
-        if go && !self.cmd.trim().is_empty() {
-            let (c, s) = (self.cmd.clone(), self.sudo);
+        if let Some(c) = pick {
+            self.hist_pos = None;
+            self.set_cmd(ctx, c);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if save_snip {
+            edit = Some(SnipEdit { index: None, name: String::new(), cmd: self.cmd.trim().to_string() });
+        }
+        if edit.is_some() {
+            self.snip_edit = edit;
+        }
+        if clear_hist {
+            if let Some(sel) = &self.selected {
+                self.snips.history.remove(sel);
+                self.save_snips();
+            }
+        }
+        if go && !self.cmd.trim().is_empty() && self.cmd_req.is_none() {
+            let (c, s) = (self.cmd.trim().to_string(), self.sudo);
+            if let Some(sel) = self.selected.clone() {
+                push_history(self.snips.history.entry(sel).or_default(), &c);
+                self.save_snips();
+            }
+            self.hist_pos = None;
+            self.draft.clear();
             self.run(ctx, c, s);
         }
         ui.add_space(6.0);
         if self.cmd_req.is_some() {
-            ui.label(RichText::new(crate::i18n::t("Đang chạy…")).color(p.fg2));
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                ui.label(RichText::new(crate::i18n::t("Đang chạy…")).color(p.fg2));
+            });
         }
         if let Some(o) = &self.cmd_out {
             let code = o["code"].as_i64().unwrap_or(-1);
-            ui.label(RichText::new(format!("exit {code}")).color(if code == 0 { Color32::from_rgb(0x2e, 0xa0, 0x43) } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }));
             let mut text = format!("{}{}", o["stdout"].as_str().unwrap_or(""), o["stderr"].as_str().unwrap_or(""));
-            card(ui, p, |ui| {
-                egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
+            let mut copy = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("exit {code}")).family(crate::theme::semibold()).color(if code == 0 { good(p) } else { bad(p) }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    copy = crate::kit::btn(ui, p, "copy", "").on_hover_text("Copy").clicked();
                 });
             });
+            if copy {
+                ctx.copy_text(text.clone());
+            }
+            card(ui, p, |ui| {
+                egui::ScrollArea::both().id_salt("linux-cmd-out").auto_shrink(false).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).text_color(p.fg).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
+                });
+            });
+        } else if self.cmd_req.is_none() {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu.")).size(12.5).color(p.fg3)).wrap());
         }
     }
 
     /// The end of a log file, a unit's journal or a container's log; Follow re-reads it every 3 s.
     fn logs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, o: &Value, ctx: &egui::Context) {
         let mut go = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let before = self.log_kind;
             crate::kit::seg(ui, p, &mut self.log_kind, &[(LogKind::File, "File"), (LogKind::Journal, "journalctl"), (LogKind::Docker, "Docker")]);
             if self.log_kind != before {
@@ -969,7 +1479,7 @@ impl Linux {
                 LogKind::Journal => crate::i18n::t("Unit, ví dụ nginx (trống: toàn bộ journal)"),
                 LogKind::Docker => crate::i18n::t("Tên container"),
             };
-            let r = ui.add(egui::TextEdit::singleline(&mut self.log_targets[k]).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(320.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.log_targets[k]).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(ui.available_width().clamp(160.0, 320.0)));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = true;
             }
@@ -1012,7 +1522,7 @@ impl Linux {
         let shown: std::borrow::Cow<str> = if q.is_empty() { std::borrow::Cow::Borrowed(self.log_text.as_str()) } else { std::borrow::Cow::Owned(filter_lines(&self.log_text, &q)) };
         let mut copy = false;
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.log_filter).hint_text(crate::i18n::t("Lọc…")).desired_width(260.0));
+            ui.add(egui::TextEdit::singleline(&mut self.log_filter).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.4).clamp(120.0, 260.0)));
             if !self.log_text.is_empty() {
                 let (n, total) = (shown.lines().count(), self.log_text.lines().count());
                 ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng"))).size(12.0).color(p.fg3));
@@ -1031,10 +1541,10 @@ impl Linux {
             ctx.copy_text(shown.to_string());
         }
         if let Some(e) = &self.log_err {
-            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(crate::kit::RED)).wrap());
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
         }
         if !self.log_hint.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&self.log_hint).size(12.0).color(AMBER)).wrap());
+            ui.add(egui::Label::new(RichText::new(&self.log_hint).size(12.0).color(warn(p))).wrap());
         }
         ui.add_space(4.0);
         if self.log_text.is_empty() && self.log_req.is_none() {
@@ -1048,8 +1558,8 @@ impl Linux {
             let mut job = egui::text::LayoutJob::default();
             for line in buf.as_str().split_inclusive('\n') {
                 let c = match line_level(line) {
-                    2 => crate::kit::RED,
-                    1 => AMBER,
+                    2 => bad(p),
+                    1 => warn(p),
                     _ => p.fg,
                 };
                 job.append(line, 0.0, egui::text::TextFormat::simple(egui::FontId::monospace(12.0), c));
@@ -1070,8 +1580,9 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     ui.label(RichText::new(if f.id.is_empty() { crate::i18n::t("Thêm server SSH") } else { crate::i18n::t("Sửa server") }).family(crate::theme::semibold()).size(18.0));
     ui.add_space(8.0);
     card(ui, p, |ui| {
+        // Inputs shrink with a narrow window instead of running past the card.
+        let w = (ui.available_width() - 150.0).clamp(140.0, 320.0);
         egui::Grid::new("linux-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            let w = 320.0;
             ui.label(crate::i18n::t("Tên hiển thị"));
             ui.add(egui::TextEdit::singleline(&mut f.name).hint_text("optional").desired_width(w));
             ui.end_row();
@@ -1079,7 +1590,7 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.add(egui::TextEdit::singleline(&mut f.host).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Cổng"));
-            ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(80.0));
+            ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(80.0f32.min(w)));
             ui.end_row();
             ui.label(crate::i18n::t("Người dùng"));
             ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(w));
@@ -1102,14 +1613,19 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.add(egui::TextEdit::singleline(&mut f.group).hint_text(crate::i18n::t("Production / Staging (tuỳ chọn)")).desired_width(w));
             ui.end_row();
         });
-        ui.label(RichText::new(crate::i18n::t("Mật khẩu được mã hoá bằng Windows DPAPI: chỉ tài khoản Windows này giải mã được.")).size(12.0).color(p.fg3));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Mật khẩu được mã hoá bằng Windows DPAPI: chỉ tài khoản Windows này giải mã được.")).size(12.0).color(p.fg3)).wrap());
     });
+    let ready = !f.host.trim().is_empty() && !f.user.trim().is_empty();
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy, egui::Button::new(RichText::new(crate::i18n::t("Lưu")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+        if ui.add_enabled(!busy && ready, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
             *save = true;
         }
-        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+        if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
             *close = true;
+        }
+        if busy {
+            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
         }
     });
 }
@@ -1128,13 +1644,13 @@ fn meter(ui: &mut egui::Ui, p: &Palette, title: &str, pct: f32, detail: String, 
         ui.set_width(220.0);
         ui.label(RichText::new(title.to_uppercase()).size(11.5).color(p.fg3));
         ui.label(RichText::new(format!("{pct:.0}%")).size(24.0).family(crate::theme::semibold()));
-        let color = if pct > 90.0 { Color32::from_rgb(0xcf, 0x22, 0x2e) } else if pct > 70.0 { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.accent };
+        let color = if pct > 90.0 { bad(p) } else if pct > 70.0 { warn(p) } else { p.accent };
         ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_height(6.0));
         if let Some(vals) = spark {
             ui.add_space(4.0);
             sparkline(ui, p, vals);
         }
-        ui.label(RichText::new(detail).size(12.0).color(p.fg3));
+        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.fg3)).truncate());
     });
 }
 
@@ -1203,37 +1719,42 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 2]]) {
             for d in o["disks"].as_array().cloned().unwrap_or_default() {
                 let pct = d["pct"].as_u64().unwrap_or(0) as f32;
                 ui.horizontal(|ui| {
-                    ui.add_sized([180.0, 20.0], egui::Label::new(RichText::new(d["mount"].as_str().unwrap_or("")).family(crate::theme::semibold())).truncate());
-                    let color = if pct > 90.0 { Color32::from_rgb(0xcf, 0x22, 0x2e) } else if pct > 75.0 { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.accent };
-                    ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width(260.0).desired_height(8.0));
-                    ui.label(RichText::new(crate::i18n::tf(format!(
+                    // Mount and bar give up room to the numbers in a narrow window.
+                    let w = ui.available_width();
+                    let mount = d["mount"].as_str().unwrap_or("");
+                    ui.add_sized([(w * 0.25).clamp(70.0, 180.0), 20.0], egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).truncate()).on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
+                    let color = if pct > 90.0 { bad(p) } else if pct > 75.0 { warn(p) } else { p.accent };
+                    ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width((w * 0.3).clamp(60.0, 260.0)).desired_height(8.0));
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!(
                         "{pct:.0}% · trống {} / {} · {}",
                         crate::onedrive::fmt_size(d["avail"].as_u64().unwrap_or(0)),
                         crate::onedrive::fmt_size(d["size"].as_u64().unwrap_or(0)),
                         d["type"].as_str().unwrap_or("")
                     )))
-                    .color(p.fg2));
+                    .color(p.fg2))
+                    .truncate());
                 });
             }
         });
         let failed: Vec<String> = o["services"].as_array().map(|a| a.iter().filter(|s| s["active"] == "failed").filter_map(|s| s["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         if !failed.is_empty() {
-            ui.label(RichText::new(format!("Failed services: {}", failed.join(", "))).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Dịch vụ lỗi: {}", failed.join(", ")))).color(bad(p))).wrap());
         }
         let users: Vec<String> = o["users"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if !users.is_empty() {
             ui.label(RichText::new(crate::i18n::t("Đang đăng nhập")).family(crate::theme::semibold()));
             card(ui, p, |ui| {
                 for u in users {
-                    ui.label(RichText::new(u).monospace());
+                    ui.add(egui::Label::new(RichText::new(u).monospace()).truncate());
                 }
             });
         }
     });
 }
 
-/// Interfaces, containers and ports. Returns a container action: ("log" | "restart", name).
-fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value) -> Option<(&'static str, String)> {
+/// Interfaces, containers and ports. Returns a container action: ("log" | "start" | "stop" |
+/// "restart" | "rm", name).
+fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter) -> Option<(&'static str, String)> {
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.label(RichText::new(crate::i18n::t("Card mạng")).family(crate::theme::semibold()));
@@ -1241,29 +1762,66 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value) -> Option<(&'static str
             for n in o["net"].as_array().cloned().unwrap_or_default() {
                 let addrs: Vec<String> = n["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.add_sized([120.0, 20.0], egui::Label::new(RichText::new(n["iface"].as_str().unwrap_or("")).family(crate::theme::semibold())));
-                    ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(n["state"].as_str().unwrap_or("")).color(p.fg2)));
-                    ui.label(RichText::new(addrs.join("  ")).monospace());
+                    ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(n["iface"].as_str().unwrap_or("")).family(crate::theme::semibold())).truncate());
+                    let state = n["state"].as_str().unwrap_or("");
+                    ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(state).color(if state == "UP" { good(p) } else { p.fg2 })));
+                    let all = addrs.join("  ");
+                    ui.add(egui::Label::new(RichText::new(&all).monospace()).truncate()).on_hover_text(addrs.join("\n"));
                 });
             }
         });
         let docker = o["docker"].as_array().cloned().unwrap_or_default();
         if !docker.is_empty() {
-            ui.label(RichText::new("Container Docker").family(crate::theme::semibold()));
+            let running = docker.iter().filter(|d| d["state"] == "running" || (d["state"].is_null() && d["status"].as_str().unwrap_or("").starts_with("Up"))).count();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Container Docker").family(crate::theme::semibold()));
+                ui.label(RichText::new(crate::i18n::tf(format!("{running} đang chạy / {}", docker.len()))).size(12.0).color(p.fg3));
+                ui.add_space(8.0);
+                crate::kit::seg(ui, p, filter, &[(DockFilter::All, crate::i18n::t("Tất cả")), (DockFilter::Running, crate::i18n::t("Đang chạy")), (DockFilter::Stopped, crate::i18n::t("Đã dừng"))]);
+            });
+            ui.add_space(4.0);
             card(ui, p, |ui| {
-                for d in docker {
+                let shown: Vec<&Value> = docker.iter().filter(|d| docker_matches(d, *filter)).collect();
+                if shown.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Không có container nào ở trạng thái này.")).color(p.fg2));
+                }
+                for d in shown {
+                    let name = d["name"].as_str().unwrap_or("").to_string();
+                    let state = docker_state(d);
+                    let status = d["status"].as_str().unwrap_or("");
+                    let color = match docker_level(&state, status) {
+                        0 => good(p),
+                        1 => warn(p),
+                        2 => bad(p),
+                        _ => p.fg3,
+                    };
                     ui.horizontal(|ui| {
-                        ui.add_sized([200.0, 20.0], egui::Label::new(RichText::new(d["name"].as_str().unwrap_or("")).family(crate::theme::semibold())).truncate());
-                        ui.add_sized([260.0, 20.0], egui::Label::new(RichText::new(d["image"].as_str().unwrap_or("")).color(p.fg2)).truncate());
-                        let status = d["status"].as_str().unwrap_or("");
-                        ui.label(RichText::new(status).color(if status.starts_with("Up") { Color32::from_rgb(0x2e, 0xa0, 0x43) } else { AMBER }));
+                        // Name, image and status share what the action buttons leave.
+                        let w = ui.available_width();
+                        let acts = docker_actions(&state);
+                        let acts_w = 46.0 * (acts.len() + 1) as f32;
+                        let rest = (w - acts_w).max(120.0);
+                        let name_w = (rest * 0.3).clamp(80.0, 220.0);
+                        let status_w = (rest * 0.3).clamp(70.0, 200.0);
+                        let image_w = rest - name_w - status_w - 24.0;
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                        ui.add_sized([name_w, 20.0], egui::Label::new(RichText::new(&name).family(crate::theme::semibold())).truncate()).on_hover_text(format!("{name}\n{}", d["id"].as_str().unwrap_or("")));
+                        if image_w >= 50.0 {
+                            ui.add_sized([image_w, 20.0], egui::Label::new(RichText::new(d["image"].as_str().unwrap_or("")).color(p.fg2)).truncate());
+                        }
+                        ui.add_sized([status_w, 20.0], egui::Label::new(RichText::new(status).color(color)).truncate()).on_hover_text(format!("{state}\n{status}"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let name = d["name"].as_str().unwrap_or("").to_string();
-                            if ui.small_button("restart").clicked() {
-                                act = Some(("restart", name.clone()));
+                            if ui.small_button("rm").on_hover_text(crate::i18n::t("Xoá container")).clicked() {
+                                act = Some(("rm", name.clone()));
+                            }
+                            for &a in acts.iter().rev() {
+                                if ui.small_button(a).clicked() {
+                                    act = Some((a, name.clone()));
+                                }
                             }
                             if ui.small_button("log").clicked() {
-                                act = Some(("log", name));
+                                act = Some(("log", name.clone()));
                             }
                         });
                     });
@@ -1274,14 +1832,179 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value) -> Option<(&'static str
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for x in o["ports"].as_array().cloned().unwrap_or_default() {
-                    egui::Frame::new().fill(p.bg2).corner_radius(10).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{} {}", x["proto"].as_str().unwrap_or(""), x["local"].as_str().unwrap_or(""))).monospace().size(12.0));
+                    egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+                        ui.label(RichText::new(format!("{} {}", x["proto"].as_str().unwrap_or(""), x["local"].as_str().unwrap_or(""))).monospace().size(12.0).color(p.fg));
                     });
                 }
             });
         });
     });
     act
+}
+
+/// The confirmation for a container action, with the exact command (the name shell-quoted).
+/// Removing a running container needs `rm -f`, offered behind the checkbox.
+fn docker_confirm(verb: &str, name: &str, d: &Value) -> Confirm {
+    let image = d["image"].as_str().unwrap_or("").to_string();
+    let live = matches!(docker_state(d).as_str(), "running" | "paused" | "restarting");
+    let (title, ok) = match verb {
+        "start" => (crate::i18n::tf(format!("Khởi động container {name}?")), crate::i18n::t("Khởi động")),
+        "stop" => (crate::i18n::tf(format!("Dừng container {name}?")), crate::i18n::t("Dừng")),
+        "rm" => (crate::i18n::tf(format!("Xoá container {name}?")), crate::i18n::t("Xoá")),
+        _ => (crate::i18n::tf(format!("Khởi động lại container {name}?")), crate::i18n::t("Khởi động lại")),
+    };
+    let alt = (verb == "rm" && live).then(|| (crate::i18n::t("Buộc xoá container đang chạy (docker rm -f)"), docker_cmd("rm -f", name), false));
+    Confirm { title, detail: image, ok, cmd: docker_cmd(verb, name), sudo: false, alt, host: String::new(), host_name: String::new() }
+}
+
+/// `docker <verb> -- '<name>'`.
+fn docker_cmd(verb: &str, name: &str) -> String {
+    format!("docker {verb} -- {}", sh_quote(name))
+}
+
+/// A container's state word; rows from an older backend have only the status.
+fn docker_state(d: &Value) -> String {
+    match d["state"].as_str() {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ if d["status"].as_str().unwrap_or("").starts_with("Up") => "running".into(),
+        _ => String::new(),
+    }
+}
+
+/// The exit code in a status like "Exited (137) 3 days ago".
+fn exit_code(status: &str) -> Option<i32> {
+    let rest = status.trim().strip_prefix("Exited (")?;
+    rest.split(')').next()?.trim().parse().ok()
+}
+
+/// The colour of a container: 0 running (green), 1 between states (amber), 2 dead or exited with
+/// an error (red), 3 stopped cleanly or never started (grey).
+fn docker_level(state: &str, status: &str) -> u8 {
+    match state {
+        "running" => 0,
+        "paused" | "restarting" | "removing" => 1,
+        "dead" => 2,
+        "exited" if exit_code(status).is_some_and(|c| c != 0) => 2,
+        _ => 3,
+    }
+}
+
+/// The actions a row offers besides log and rm.
+fn docker_actions(state: &str) -> &'static [&'static str] {
+    match state {
+        "running" | "restarting" => &["stop", "restart"],
+        "paused" => &["restart"],
+        _ => &["start"],
+    }
+}
+
+fn docker_matches(d: &Value, f: DockFilter) -> bool {
+    match f {
+        DockFilter::All => true,
+        DockFilter::Running => docker_state(d) == "running",
+        DockFilter::Stopped => docker_state(d) != "running",
+    }
+}
+
+/// Green / amber / red for text on the theme's background (the light theme takes darker shades).
+fn good(p: &Palette) -> Color32 {
+    if p.dark { crate::kit::GREEN } else { Color32::from_rgb(0x1a, 0x7f, 0x37) }
+}
+
+fn warn(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xe3, 0xb3, 0x41) } else { Color32::from_rgb(0x9a, 0x67, 0x00) }
+}
+
+fn bad(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xff, 0x7b, 0x72) } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }
+}
+
+fn modal_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)
+}
+
+/// `want` wide, or less in a small window.
+fn modal_width(ctx: &egui::Context, want: f32) -> f32 {
+    (ctx.content_rect().width() - 80.0).clamp(240.0, want)
+}
+
+/// "Tắt" or "5 s".
+fn refresh_label(secs: u32) -> String {
+    if secs == 0 { crate::i18n::t("Tắt").to_string() } else { format!("{secs} s") }
+}
+
+/// Process table columns for a table `width` wide; BusyBox (`basic`) has no CPU, memory or RSS.
+fn proc_cols(width: f32, basic: bool) -> Vec<PCol> {
+    let mut v = vec![PCol::Pid];
+    if width >= 520.0 {
+        v.push(PCol::User);
+    }
+    if !basic {
+        v.push(PCol::Cpu);
+        if width >= 520.0 {
+            v.push(PCol::Mem);
+        }
+        if width >= 720.0 {
+            v.push(PCol::Rss);
+        }
+    }
+    if width >= 720.0 || (basic && width >= 520.0) {
+        v.push(PCol::Time);
+    }
+    v.extend([PCol::Cmd, PCol::Act]);
+    v
+}
+
+/// Server count per group among the servers matching `q`.
+fn group_counts(hosts: &[Value], q: &str) -> HashMap<String, usize> {
+    let mut m = HashMap::new();
+    for h in hosts.iter().filter(|h| host_matches(h, q)) {
+        *m.entry(h["group"].as_str().unwrap_or("").to_string()).or_insert(0) += 1;
+    }
+    m
+}
+
+/// Adds a command run to a server's history: newest last, no repeats, at most `CMD_HISTORY_MAX`.
+fn push_history(h: &mut Vec<String>, cmd: &str) {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return;
+    }
+    h.retain(|c| c != cmd);
+    h.push(cmd.to_string());
+    if h.len() > CMD_HISTORY_MAX {
+        h.drain(..h.len() - CMD_HISTORY_MAX);
+    }
+}
+
+/// ↑ / ↓ in a history of `len` commands: None is the line being typed, below the newest.
+fn hist_step(len: usize, pos: Option<usize>, up: bool) -> Option<usize> {
+    match (pos, up) {
+        (_, true) if len == 0 => None,
+        (None, true) => Some(len - 1),
+        (Some(i), true) => Some(i.min(len - 1).saturating_sub(1)),
+        (None, false) => None,
+        (Some(i), false) => (i + 1 < len).then_some(i + 1),
+    }
+}
+
+/// Saves a snippet: replaces the one at `index`, or adds it. An empty name takes the command's
+/// first line. Returns false (nothing saved) for an empty command.
+fn upsert_snippet(list: &mut Vec<Snippet>, index: Option<usize>, name: &str, cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    let name = match name.trim() {
+        "" => cmd.lines().next().unwrap_or(cmd).chars().take(40).collect(),
+        n => n.to_string(),
+    };
+    let s = Snippet { name, cmd: cmd.to_string() };
+    match index.filter(|&i| i < list.len()) {
+        Some(i) => list[i] = s,
+        None => list.push(s),
+    }
+    true
 }
 
 fn fmt_uptime(s: f64) -> String {
@@ -1356,21 +2079,54 @@ fn fields(line: &str, n: usize) -> Option<(Vec<&str>, &str)> {
     Some((out, rest.trim_end()))
 }
 
-/// Parses `PS_CMD`'s output; lines that do not start with a PID (a header) are skipped.
+/// Parses `PS_CMD`'s output. The GNU form has no header: pid user pcpu pmem rss etime args.
+/// Output starting with a "PID …" header is BusyBox's plain `ps` (the GNU flags failed): its
+/// columns are found by name, and what it lacks (CPU, memory, often RSS) is None.
 fn parse_ps(out: &str) -> Vec<Proc> {
+    let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    if first.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("PID")) {
+        return parse_ps_header(out);
+    }
     out.lines()
         .filter_map(|l| {
             let (f, cmd) = fields(l, 6)?;
             Some(Proc {
                 pid: f[0].parse().ok()?,
                 user: f[1].to_string(),
-                cpu: f[2].parse().unwrap_or(0.0),
-                mem: f[3].parse().unwrap_or(0.0),
-                rss: f[4].parse::<u64>().unwrap_or(0) * 1024,
+                cpu: f[2].parse().ok(),
+                mem: f[3].parse().ok(),
+                rss: f[4].parse::<u64>().ok().map(|k| k * 1024),
                 time: f[5].to_string(),
                 cmd: cmd.to_string(),
             })
         })
+        .collect()
+}
+
+/// A `ps` table with a header ("PID USER TIME COMMAND", "PID USER VSZ STAT COMMAND", …); the
+/// last column is the command and keeps its spaces.
+fn parse_ps_header(out: &str) -> Vec<Proc> {
+    let mut lines = out.lines().filter(|l| !l.trim().is_empty());
+    let Some(head) = lines.next() else { return vec![] };
+    let cols: Vec<String> = head.split_whitespace().map(str::to_ascii_uppercase).collect();
+    let at = |names: &[&str]| cols.iter().position(|c| names.contains(&c.as_str()));
+    let (pid, user, cpu, mem, rss, time) = (at(&["PID"]), at(&["USER", "UID"]), at(&["%CPU"]), at(&["%MEM"]), at(&["RSS"]), at(&["ELAPSED", "TIME"]));
+    let Some(pid) = pid else { return vec![] };
+    lines
+        .filter_map(|l| {
+            let (f, cmd) = fields(l, cols.len() - 1)?;
+            let get = |i: Option<usize>| i.and_then(|i| f.get(i).copied());
+            Some(Proc {
+                pid: f.get(pid)?.parse().ok()?,
+                user: get(user).unwrap_or("").to_string(),
+                cpu: get(cpu).and_then(|x| x.parse().ok()),
+                mem: get(mem).and_then(|x| x.parse().ok()),
+                rss: get(rss).and_then(|x| x.parse::<u64>().ok()).map(|k| k * 1024),
+                time: get(time).unwrap_or("").to_string(),
+                cmd: cmd.to_string(),
+            })
+        })
+        .filter(|p| !p.cmd.is_empty())
         .collect()
 }
 
@@ -1385,8 +2141,8 @@ fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
         let o = match by {
             PSort::Pid => a.pid.cmp(&b.pid),
             PSort::User => a.user.cmp(&b.user),
-            PSort::Cpu => a.cpu.total_cmp(&b.cpu),
-            PSort::Mem => a.mem.total_cmp(&b.mem),
+            PSort::Cpu => a.cpu.unwrap_or(-1.0).total_cmp(&b.cpu.unwrap_or(-1.0)),
+            PSort::Mem => a.mem.unwrap_or(-1.0).total_cmp(&b.mem.unwrap_or(-1.0)),
             PSort::Rss => a.rss.cmp(&b.rss),
             PSort::Cmd => a.cmd.cmp(&b.cmd),
         };
@@ -1497,21 +2253,21 @@ mod tests {
 
     #[test]
     fn parses_ps() {
-        let out = "  PID USER %CPU %MEM RSS ELAPSED COMMAND\n    1 root      0.0  0.1  11920 10-02:03:04 /sbin/init splash\n  523 www-data 12.5  3.2 204800    05:06 nginx: worker process\n    2 root 0.0 0.0 0 1-00:00:00 [kthreadd]\n   42 root\n\n";
+        let out = "    1 root      0.0  0.1  11920 10-02:03:04 /sbin/init splash\n  523 www-data 12.5  3.2 204800    05:06 nginx: worker process\n    2 root 0.0 0.0 0 1-00:00:00 [kthreadd]\n   42 root\n\n";
         let p = parse_ps(out);
         assert_eq!(p.len(), 3);
-        assert_eq!(p[0], Proc { pid: 1, user: "root".into(), cpu: 0.0, mem: 0.1, rss: 11920 * 1024, time: "10-02:03:04".into(), cmd: "/sbin/init splash".into() });
+        assert_eq!(p[0], Proc { pid: 1, user: "root".into(), cpu: Some(0.0), mem: Some(0.1), rss: Some(11920 * 1024), time: "10-02:03:04".into(), cmd: "/sbin/init splash".into() });
         assert_eq!(p[1].user, "www-data");
-        assert_eq!(p[1].cpu, 12.5);
-        assert_eq!(p[1].mem, 3.2);
-        assert_eq!(p[1].rss, 204800 * 1024);
+        assert_eq!(p[1].cpu, Some(12.5));
+        assert_eq!(p[1].mem, Some(3.2));
+        assert_eq!(p[1].rss, Some(204800 * 1024));
         assert_eq!(p[1].time, "05:06");
         assert_eq!(p[1].cmd, "nginx: worker process");
         assert_eq!(p[2].cmd, "[kthreadd]");
     }
 
     fn proc(pid: u32, user: &str, cpu: f32, mem: f32, cmd: &str) -> Proc {
-        Proc { pid, user: user.into(), cpu, mem, rss: (mem * 1000.0) as u64, time: "00:01".into(), cmd: cmd.into() }
+        Proc { pid, user: user.into(), cpu: Some(cpu), mem: Some(mem), rss: Some((mem * 1000.0) as u64), time: "00:01".into(), cmd: cmd.into() }
     }
 
     #[test]
@@ -1587,6 +2343,149 @@ mod tests {
         assert_eq!(spark_points(&[100.0], r, 3), vec![egui::pos2(100.0, 0.0)]);
         assert_eq!(spark_points(&[1.0, 2.0, 0.0, 150.0], r, 2), vec![egui::pos2(0.0, 50.0), egui::pos2(100.0, 0.0)]);
         assert!(spark_points(&[], r, 3).is_empty());
+    }
+
+    #[test]
+    fn parses_busybox_ps() {
+        // BusyBox 1.3x (Alpine) after the GNU flags failed.
+        let out = "PID   USER     TIME  COMMAND\n    1 root      0:00 /sbin/init\n   12 nginx     0:01 nginx: master process /usr/sbin/nginx -g daemon off;\n    2 root      0:00 [kthreadd]\n";
+        let p = parse_ps(out);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[1], Proc { pid: 12, user: "nginx".into(), cpu: None, mem: None, rss: None, time: "0:01".into(), cmd: "nginx: master process /usr/sbin/nginx -g daemon off;".into() });
+        assert_eq!(p[2].cmd, "[kthreadd]");
+        // Older BusyBox: VSZ and STAT, no time.
+        let old = "  PID USER       VSZ STAT COMMAND\n    1 root      1508 S    init\n  220 www-data   980 S<   httpd -f\n";
+        let p = parse_ps(old);
+        assert_eq!(p[0].pid, 1);
+        assert_eq!(p[0].cmd, "init");
+        assert_eq!(p[0].time, "");
+        assert!(p.iter().all(|x| x.cpu.is_none() && x.rss.is_none()));
+        // Unknown output gives nothing (the tab shows the error instead).
+        assert!(parse_ps("ps: unrecognized option\nBusyBox v1.36.1 multi-call binary.\n").is_empty());
+        assert!(parse_ps("").is_empty());
+        // No CPU sorts below any CPU.
+        let a = Proc { pid: 1, user: "a".into(), cpu: None, mem: None, rss: None, time: String::new(), cmd: "x".into() };
+        let b = Proc { cpu: Some(0.0), pid: 2, ..a.clone() };
+        let mut v = vec![&a, &b];
+        sort_procs(&mut v, PSort::Cpu, true);
+        assert_eq!(v[0].pid, 2);
+    }
+
+    #[test]
+    fn process_columns_fit_the_width() {
+        use PCol::*;
+        assert_eq!(proc_cols(1000.0, false), vec![Pid, User, Cpu, Mem, Rss, Time, Cmd, Act]);
+        assert_eq!(proc_cols(600.0, false), vec![Pid, User, Cpu, Mem, Cmd, Act]);
+        assert_eq!(proc_cols(400.0, false), vec![Pid, Cpu, Cmd, Act]);
+        assert_eq!(proc_cols(1000.0, true), vec![Pid, User, Time, Cmd, Act]);
+        assert_eq!(proc_cols(400.0, true), vec![Pid, Cmd, Act]);
+    }
+
+    #[test]
+    fn docker_commands_and_states() {
+        assert_eq!(docker_cmd("start", "web"), "docker start -- 'web'");
+        assert_eq!(docker_cmd("rm -f", "a b"), "docker rm -f -- 'a b'");
+        assert_eq!(docker_cmd("stop", "x';reboot;'"), r"docker stop -- 'x'\'';reboot;'\'''");
+        assert_eq!(exit_code("Exited (137) 3 days ago"), Some(137));
+        assert_eq!(exit_code("Exited (0) 1 hour ago"), Some(0));
+        assert_eq!(exit_code("Up 2 hours"), None);
+        assert_eq!(docker_level("running", "Up 2 hours"), 0);
+        assert_eq!(docker_level("paused", "Up 2 hours (Paused)"), 1);
+        assert_eq!(docker_level("restarting", "Restarting (1) 5 seconds ago"), 1);
+        assert_eq!(docker_level("exited", "Exited (137) 3 days ago"), 2);
+        assert_eq!(docker_level("dead", "Dead"), 2);
+        assert_eq!(docker_level("exited", "Exited (0) 1 hour ago"), 3);
+        assert_eq!(docker_level("created", "Created"), 3);
+        assert_eq!(docker_actions("running"), ["stop", "restart"]);
+        assert_eq!(docker_actions("exited"), ["start"]);
+        assert_eq!(docker_actions("created"), ["start"]);
+        // An older backend row (no state) is read from the status.
+        assert_eq!(docker_state(&json!({ "status": "Up 3 minutes" })), "running");
+        assert_eq!(docker_state(&json!({ "status": "Exited (0) 1 hour ago" })), "");
+        let up = json!({ "name": "web", "state": "running", "status": "Up 1 hour" });
+        let down = json!({ "name": "db", "state": "exited", "status": "Exited (1) 2 hours ago" });
+        assert!(docker_matches(&up, DockFilter::Running) && !docker_matches(&up, DockFilter::Stopped));
+        assert!(docker_matches(&down, DockFilter::Stopped) && docker_matches(&down, DockFilter::All));
+    }
+
+    #[test]
+    fn docker_confirmations_show_the_exact_command() {
+        let up = json!({ "name": "my web", "image": "nginx:1.27", "state": "running", "status": "Up 1 hour" });
+        let c = docker_confirm("rm", "my web", &up);
+        assert_eq!(c.cmd, "docker rm -- 'my web'");
+        assert_eq!(c.detail, "nginx:1.27");
+        assert!(!c.sudo);
+        let (_, alt, on) = c.alt.unwrap();
+        assert_eq!(alt, "docker rm -f -- 'my web'");
+        assert!(!on);
+        let down = json!({ "name": "db", "state": "exited", "status": "Exited (0) 1 hour ago" });
+        assert!(docker_confirm("rm", "db", &down).alt.is_none());
+        assert_eq!(docker_confirm("start", "db", &down).cmd, "docker start -- 'db'");
+        assert_eq!(docker_confirm("stop", "my web", &up).cmd, "docker stop -- 'my web'");
+        assert_eq!(docker_confirm("restart", "my web", &up).cmd, "docker restart -- 'my web'");
+    }
+
+    #[test]
+    fn command_history() {
+        let mut h = Vec::new();
+        push_history(&mut h, " df -h ");
+        push_history(&mut h, "uptime");
+        push_history(&mut h, "  ");
+        push_history(&mut h, "df -h");
+        assert_eq!(h, ["uptime", "df -h"]);
+        for i in 0..150 {
+            push_history(&mut h, &format!("echo {i}"));
+        }
+        assert_eq!(h.len(), CMD_HISTORY_MAX);
+        assert_eq!(h.last().unwrap(), "echo 149");
+        assert_eq!(h[0], "echo 50");
+        // ↑ from the typed line goes to the newest, stops at the oldest; ↓ walks back to the line.
+        assert_eq!(hist_step(3, None, true), Some(2));
+        assert_eq!(hist_step(3, Some(2), true), Some(1));
+        assert_eq!(hist_step(3, Some(0), true), Some(0));
+        assert_eq!(hist_step(3, Some(0), false), Some(1));
+        assert_eq!(hist_step(3, Some(2), false), None);
+        assert_eq!(hist_step(3, None, false), None);
+        assert_eq!(hist_step(0, None, true), None);
+        // A position past a shortened history is pulled back in.
+        assert_eq!(hist_step(2, Some(5), true), Some(0));
+    }
+
+    #[test]
+    fn snippets() {
+        let mut v = Vec::new();
+        assert!(!upsert_snippet(&mut v, None, "x", "   "));
+        assert!(upsert_snippet(&mut v, None, "", "  du -sh /var/log/*\nls"));
+        assert_eq!(v[0], Snippet { name: "du -sh /var/log/*".into(), cmd: "du -sh /var/log/*\nls".into() });
+        assert!(upsert_snippet(&mut v, None, " Disk ", "df -h"));
+        assert!(upsert_snippet(&mut v, Some(0), "Logs", "du -sh /var/log"));
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].name, "Logs");
+        assert_eq!(v[1].name, "Disk");
+        // A stale index adds instead.
+        assert!(upsert_snippet(&mut v, Some(9), "New", "id"));
+        assert_eq!(v.len(), 3);
+        // The file round trip, and a file with only snippets.
+        let mut s = Snippets { snippets: v.clone(), history: HashMap::new() };
+        s.history.insert("abc".into(), vec!["uptime".into()]);
+        let back: Snippets = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let only: Snippets = serde_json::from_str(r#"{"snippets":[{"name":"a","cmd":"b"}]}"#).unwrap();
+        assert!(only.history.is_empty());
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(p, Prefs::default());
+        assert_eq!(p.refresh, 5);
+    }
+
+    #[test]
+    fn counts_servers_per_group() {
+        let hosts = vec![json!({ "name": "a", "group": "Prod" }), json!({ "name": "b", "group": "Prod" }), json!({ "name": "c", "group": "" }), json!({ "name": "web", "group": "Dev" })];
+        let all = group_counts(&hosts, "");
+        assert_eq!(all["Prod"], 2);
+        assert_eq!(all[""], 1);
+        let some = group_counts(&hosts, "web");
+        assert_eq!(some.get("Prod"), None);
+        assert_eq!(some["Dev"], 1);
     }
 
     #[test]

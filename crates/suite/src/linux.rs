@@ -363,12 +363,12 @@ sleep 0.4
 s stat2; head -1 /proc/stat
 s mem; cat /proc/meminfo
 s df; { df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null || df -PTk 2>/dev/null; } | awk 'NR==1 || ($2!="tmpfs" && $2!="devtmpfs" && $2!="squashfs" && $7 !~ /^\/etc\//)'
-s ps; ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu 2>/dev/null | head -n 31
+s ps; { ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu 2>/dev/null || ps 2>/dev/null; } | head -n 31
 s svc; systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null
 s net; ip -brief addr 2>/dev/null || ip -o -4 addr 2>/dev/null | awk '{print $2, "UP", $4}'
 s who; who 2>/dev/null
 s ports; (ss -Htuln 2>/dev/null || netstat -tuln 2>/dev/null | tail -n +3) | head -n 60
-s docker; command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null
+s docker; command -v docker >/dev/null 2>&1 && { docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}' 2>/dev/null || docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}||{{.Status}}' 2>/dev/null; }
 s end
 "#;
 
@@ -423,17 +423,7 @@ pub fn parse_overview(out: &str) -> Value {
             })
         })
         .collect();
-    let procs: Vec<Value> = g("ps")
-        .lines()
-        .skip(1)
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() >= 7).then(|| {
-                json!({ "pid": f[0].parse::<u32>().unwrap_or(0), "user": f[1], "cpu": f[2].parse::<f64>().unwrap_or(0.0), "mem": f[3].parse::<f64>().unwrap_or(0.0),
-                        "rss": f[4].parse::<u64>().unwrap_or(0) * 1024, "time": f[5], "cmd": f[6..].join(" ") })
-            })
-        })
-        .collect();
+    let procs = parse_ps_table(g("ps"));
     let services: Vec<Value> = g("svc")
         .lines()
         .filter_map(|l| {
@@ -463,13 +453,7 @@ pub fn parse_overview(out: &str) -> Value {
             }
         })
         .collect();
-    let docker: Vec<Value> = g("docker")
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.splitn(3, '|').collect();
-            (f.len() == 3).then(|| json!({ "name": f[0], "image": f[1], "status": f[2] }))
-        })
-        .collect();
+    let docker = parse_docker(g("docker"));
     let load: Vec<f64> = g("load").split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
     json!({
         "hostname": g("host").trim(), "os": g("os").trim(), "kernel": g("kernel").trim(), "arch": g("arch").trim(),
@@ -482,6 +466,78 @@ pub fn parse_overview(out: &str) -> Value {
         "users": g("who").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
         "systemd": !g("svc").is_empty(),
     })
+}
+
+/// A `ps` table with a header line: GNU `ps -eo pid,user,pcpu,pmem,rss,etime,comm`, or BusyBox's
+/// plain `ps` ("PID USER TIME COMMAND" / "PID USER VSZ STAT COMMAND") when the GNU flags fail.
+/// The columns are found by their header; the last one (the command) keeps its spaces. Values a
+/// table does not have (BusyBox has no %CPU) are null.
+pub fn parse_ps_table(text: &str) -> Vec<Value> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(head) = lines.next() else { return vec![] };
+    let cols: Vec<String> = head.split_whitespace().map(str::to_ascii_uppercase).collect();
+    if cols.len() < 2 || cols[0] != "PID" {
+        return vec![];
+    }
+    let at = |names: &[&str]| cols.iter().position(|c| names.contains(&c.as_str()));
+    let (user, cpu, mem, rss, time) = (at(&["USER", "UID"]), at(&["%CPU"]), at(&["%MEM"]), at(&["RSS"]), at(&["ELAPSED", "TIME"]));
+    lines
+        .filter_map(|l| {
+            let mut f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < cols.len() {
+                return None;
+            }
+            let cmd = f.split_off(cols.len() - 1).join(" ");
+            let pid = f[0].parse::<u32>().ok()?;
+            let get = |i: Option<usize>| i.and_then(|i| f.get(i).copied());
+            let num = |i: Option<usize>| get(i).and_then(|x| x.parse::<f64>().ok());
+            Some(json!({ "pid": pid, "user": get(user).unwrap_or(""), "cpu": num(cpu), "mem": num(mem),
+                         "rss": get(rss).and_then(|x| x.parse::<u64>().ok()).map(|k| k * 1024), "time": get(time).unwrap_or(""), "cmd": cmd }))
+        })
+        .collect()
+}
+
+/// `docker ps -a` lines "id|name|image|state|status"; an empty state (Docker before 1.13 has no
+/// {{.State}}) is read from the status ("Up 2 hours" is running). Old "name|image|status" lines
+/// are read too.
+pub fn parse_docker(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim_end_matches('\r');
+            let f: Vec<&str> = l.splitn(5, '|').collect();
+            let (id, name, image, state, status) = match f.len() {
+                5 => (f[0], f[1], f[2], f[3], f[4]),
+                3 => ("", f[0], f[1], "", f[2]),
+                _ => return None,
+            };
+            if name.trim().is_empty() {
+                return None;
+            }
+            let state = if state.trim().is_empty() { docker_state_of(status) } else { state.trim().to_ascii_lowercase() };
+            Some(json!({ "id": id.trim(), "name": name.trim(), "image": image.trim(), "state": state, "status": status.trim() }))
+        })
+        .collect()
+}
+
+/// The state word of a `docker ps` status: "Up 3 hours (Paused)" is paused, "Exited (0) …" exited.
+fn docker_state_of(status: &str) -> String {
+    let s = status.trim().to_ascii_lowercase();
+    let st = if s.starts_with("up") {
+        if s.contains("(paused)") { "paused" } else { "running" }
+    } else if s.starts_with("exited") {
+        "exited"
+    } else if s.starts_with("created") {
+        "created"
+    } else if s.starts_with("restarting") {
+        "restarting"
+    } else if s.starts_with("removal") {
+        "removing"
+    } else if s.starts_with("dead") {
+        "dead"
+    } else {
+        ""
+    };
+    st.to_string()
 }
 
 async fn overview(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response {
@@ -623,6 +679,55 @@ mod tests {
         assert_eq!(v["mem"]["used"], 600 * 1024);
         assert_eq!(v["disks"][0]["mount"], "/");
         assert_eq!(v["services"][0]["name"], "nginx");
+    }
+
+    #[test]
+    fn ps_tables_gnu_and_busybox() {
+        let gnu = "  PID USER     %CPU %MEM   RSS     ELAPSED COMMAND\n    1 root      0.0  0.1 11920 10-02:03:04 systemd\n  523 www-data 12.5  3.2 204800 05:06 nginx: worker\n";
+        let v = super::parse_ps_table(gnu);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1]["user"], "www-data");
+        assert_eq!(v[1]["cpu"], 12.5);
+        assert_eq!(v[1]["rss"], 204800 * 1024);
+        assert_eq!(v[1]["time"], "05:06");
+        assert_eq!(v[1]["cmd"], "nginx: worker");
+        // BusyBox 1.3x (Alpine): no %CPU / %MEM / RSS.
+        let bb = "PID   USER     TIME  COMMAND\n    1 root      0:00 /sbin/init\n   12 nginx     0:01 nginx: master process /usr/sbin/nginx -g daemon off;\n";
+        let v = super::parse_ps_table(bb);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1]["pid"], 12);
+        assert_eq!(v[1]["user"], "nginx");
+        assert!(v[1]["cpu"].is_null());
+        assert!(v[1]["rss"].is_null());
+        assert_eq!(v[1]["time"], "0:01");
+        assert_eq!(v[1]["cmd"], "nginx: master process /usr/sbin/nginx -g daemon off;");
+        // Older BusyBox: VSZ and STAT.
+        let old = "  PID USER       VSZ STAT COMMAND\n    1 root      1508 S    init\n    2 root         0 SW<  [kthreadd]\n";
+        let v = super::parse_ps_table(old);
+        assert_eq!(v[1]["cmd"], "[kthreadd]");
+        assert!(super::parse_ps_table("").is_empty());
+        assert!(super::parse_ps_table("ps: bad -o argument 'pcpu'\n").is_empty());
+    }
+
+    #[test]
+    fn docker_lines() {
+        let out = "3f2a|web|nginx:1.27|running|Up 2 hours\nb7c1|db|postgres:16|exited|Exited (137) 3 days ago\n9e00|old|busybox||Created\nzz|cache|redis:7||Up 5 minutes (Paused)\nlegacy|alpine|Exited (0) 1 hour ago\n\ngarbage\n";
+        let v = super::parse_docker(out);
+        assert_eq!(v.len(), 5);
+        assert_eq!(v[0]["id"], "3f2a");
+        assert_eq!(v[0]["state"], "running");
+        assert_eq!(v[1]["state"], "exited");
+        assert_eq!(v[1]["status"], "Exited (137) 3 days ago");
+        assert_eq!(v[2]["name"], "old");
+        assert_eq!(v[2]["state"], "created");
+        assert_eq!(v[3]["state"], "paused");
+        assert_eq!(v[4]["name"], "legacy");
+        assert_eq!(v[4]["image"], "alpine");
+        assert_eq!(v[4]["state"], "exited");
+        assert_eq!(super::docker_state_of("Restarting (1) 5 seconds ago"), "restarting");
+        assert_eq!(super::docker_state_of("Removal In Progress"), "removing");
+        assert_eq!(super::docker_state_of("Dead"), "dead");
+        assert_eq!(super::docker_state_of("??"), "");
     }
 
     #[test]
