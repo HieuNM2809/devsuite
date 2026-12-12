@@ -1558,6 +1558,9 @@ impl eframe::App for App {
         shell::shortcuts_ui(&ctx, &p, &mut self.shortcuts, &mut self.shortcuts_q);
         let side_w = self.side_w();
         shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
+        if let Some(tb) = self.toolbox.as_mut() {
+            tb.tick(&ctx);
+        }
         kit::toasts_ui(&ctx, &p);
         if let Some(t) = theme::editor_window(&ctx, &mut self.theme_editor_open, &self.palette) {
             self.settings.preset = t.id.into();

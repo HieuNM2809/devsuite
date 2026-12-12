@@ -69,6 +69,7 @@ macro_rules! pages {
 pages! {
     Json,     tb_json,     "json",     "braces",   "JSON",                "Định dạng, kiểm tra, truy vấn, đổi CSV, sinh kiểu", Dev;
     Calc,     tb_calc,     "calc",     "calculator", "Máy tính lập trình", "Biểu thức, hệ cơ số, bit, dung lượng, thời gian", Dev;
+    Format,   tb_format,   "format",   "brackets", "Định dạng mã",        "SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
     Text,     tb_text,     "text",     "text",     "Xử lý văn bản",       "Đổi chữ hoa/thường, bỏ dấu, sắp xếp dòng, tìm thay, lorem", Text;
@@ -80,6 +81,7 @@ pages! {
     Color,    tb_color,    "color",    "color",    "Màu sắc",             "Chọn màu, đổi định dạng, độ tương phản",    Design;
     Image,    tb_image,    "image",    "image",    "Ảnh",                 "Xem, đổi cỡ, cắt, đổi định dạng, data URI, SVG", Design;
     Qr,       tb_qr,       "qr",       "qr",       "Mã QR",               "Tạo mã QR cho văn bản, Wi-Fi, danh bạ", Design;
+    Timer,    tb_timer,    "timer",    "timer",    "Hẹn giờ",             "Bấm giờ, đếm ngược, Pomodoro", Notes;
     Notes,    tb_notes,    "notes",    "note",     "Ghi chú",             "Ghi chú Markdown và việc cần làm",          Notes;
     Snippets, tb_snippets, "snippets", "snippet",  "Đoạn mã",             "Kho đoạn mã, lệnh hay dùng",                Notes;
 }
@@ -160,6 +162,13 @@ impl Toolbox {
             if std::fs::write(&tmp, t).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
             }
+        }
+    }
+
+    /// Runs every frame, shown or not: timers must ring while another tool is in front.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.pages.tb_timer.as_mut() {
+            t.tick(ctx);
         }
     }
 
