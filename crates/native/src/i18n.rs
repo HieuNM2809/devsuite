@@ -1244,7 +1244,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thiếu dấu ':' sau khóa (hoặc thụt lề không đúng)", "Missing ':' after key (or bad indentation)"),
             ("Khóa trùng: {key}", "Duplicate key: {key}"),
             ("Thừa ký tự sau giá trị", "Extra characters after value"),
-            ("Thiếu '{c}' (khối [ ] hoặc {{ }} trải nhiều dòng chưa hỗ trợ)", "Missing '{c}' (multi-line [ ] or {{ }} not supported)"),
+            ("Thiếu '{c}' (khối [ ] hoặc ngoặc nhọn trải nhiều dòng chưa hỗ trợ)", "Missing '{c}' ([ ] or braces spanning several lines are not supported)"),
             ("Chưa hỗ trợ chỉ số thụt lề trong khối | >", "Indentation indicators in | > blocks not supported"),
             ("Tiêu đề khối | > không hợp lệ", "Invalid | > block header"),
             ("Dòng trong khối nhiều dòng thụt lề ít hơn dòng đầu", "Line in block scalar is indented less than the first line"),

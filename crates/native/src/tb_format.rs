@@ -2168,7 +2168,7 @@ impl Yp {
             return Err(self.err(no, col + *k, t("Lồng quá sâu")));
         }
         skip(k);
-        let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' (khối [ ] hoặc {{ }} trải nhiều dòng chưa hỗ trợ)")));
+        let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' (khối [ ] hoặc ngoặc nhọn trải nhiều dòng chưa hỗ trợ)")));
         match s.get(*k) {
             Some('[') => {
                 *k += 1;
