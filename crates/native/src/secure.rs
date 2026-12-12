@@ -2,20 +2,28 @@
 //!
 //! * Lock: the window can be locked (on start, after some idle minutes, or on demand) and is
 //!   unlocked with Windows Hello (face, fingerprint or PIN), asked through the system dialog.
-//!   While locked nothing of the tools is drawn.
+//!   While locked nothing of the tools is drawn and their native child windows (Calendar's
+//!   WebView2, docked Arke) are hidden. Idle time runs on a clock that keeps counting through
+//!   sleep and ignores wall-clock changes. A lock still on when the app closes is on again at the
+//!   next start. Without Windows Hello the app cannot lock, and says so instead of failing silently.
 //! * Backup: the app's settings are copied into the user's OneDrive folder
-//!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs.
-//!   Database connections go along without their passwords. A restore is applied on the next
-//!   start, after the running app has saved its own state, and the current files are kept in
-//!   `before-restore` first.
+//!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs; the
+//!   20 newest of each computer are kept. Secrets never go along: DB connections lose their
+//!   passwords, Linux hosts their DPAPI-encrypted secrets (bound to this PC, useless elsewhere).
+//!   A backup counts only once its manifest is written, last and atomically. A restore is checked
+//!   before anything is touched, applied on the next start, keeps the current files in
+//!   `before-restore` (10 kept) and swaps each file in atomically; Linux hosts and DB connections
+//!   are only added when this PC lacks them.
 
-use crate::i18n::t;
+use crate::i18n::{t, tf};
+use crate::kit;
 use crate::theme::Palette;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 // ---------- Windows Hello ----------
@@ -26,7 +34,7 @@ static HELLO: AtomicU8 = AtomicU8::new(0);
 /// Checks in the background whether Windows Hello is set up (once).
 pub fn probe_hello() {
     if HELLO.compare_exchange(0, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        std::thread::spawn(|| HELLO.store(if hello::available() { 1 } else { 2 }, Ordering::SeqCst));
+        std::thread::spawn(|| HELLO.store(if os::available() { 1 } else { 2 }, Ordering::SeqCst));
     }
 }
 
@@ -44,17 +52,45 @@ pub fn hello_now() -> bool {
     if let Some(s) = hello_state() {
         return s;
     }
-    let ok = hello::available();
+    // COM is set up on a helper thread: the UI thread's apartment belongs to winit.
+    let ok = std::thread::spawn(os::available).join().unwrap_or(false);
     HELLO.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
     ok
 }
 
+/// How a Windows Hello check ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    Verified,
+    Canceled,
+    /// Not set up, turned off by policy, or no device (Remote Desktop).
+    Unavailable,
+    Busy,
+    TooManyTries,
+    Failed,
+}
+
+fn verdict_text(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Verified => "",
+        Verdict::Canceled => t("Đã huỷ xác minh. Bấm nút để thử lại."),
+        Verdict::Unavailable => t("Windows Hello không dùng được lúc này: chưa thiết lập, bị chính sách tắt hoặc thiếu thiết bị."),
+        Verdict::Busy => t("Windows Hello đang bận. Thử lại sau giây lát."),
+        Verdict::TooManyTries => t("Sai quá nhiều lần. Đợi một lúc rồi thử lại."),
+        Verdict::Failed => t("Chưa xác minh được, thử lại."),
+    }
+}
+
 #[cfg(windows)]
-mod hello {
-    use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability};
-    use windows::Win32::Foundation::HWND;
+mod os {
+    use super::Verdict;
+    use windows::Security::Credentials::UI::{UserConsentVerificationResult as R, UserConsentVerifier, UserConsentVerifierAvailability};
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
-    use windows_core::HSTRING;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetLastInputInfo, LASTINPUTINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumThreadWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, ShowWindow, GA_PARENT, GW_OWNER, SW_HIDE, SW_SHOWNA};
+    use windows_core::{BOOL, HSTRING};
     use windows_future::IAsyncOperation;
 
     fn com() {
@@ -68,178 +104,433 @@ mod hello {
         UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.join()).is_ok_and(|a| a == UserConsentVerifierAvailability::Available)
     }
 
-    /// This app's window (called on the UI thread).
-    pub fn window() -> isize {
+    /// Shows the Windows Hello dialog over `hwnd`. Only `Verified` unlocks.
+    pub fn verify(hwnd: isize, message: &str) -> Result<Verdict, String> {
+        com();
+        let f = windows_core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|e| e.to_string())?;
+        let op: IAsyncOperation<R> = unsafe { f.RequestVerificationForWindowAsync(HWND(hwnd as *mut _), &HSTRING::from(message)) }.map_err(|e| e.to_string())?;
+        let r = op.join().map_err(|e| e.to_string())?;
+        Ok(if r == R::Verified {
+            Verdict::Verified
+        } else if r == R::Canceled {
+            Verdict::Canceled
+        } else if r == R::DeviceBusy {
+            Verdict::Busy
+        } else if r == R::RetriesExhausted {
+            Verdict::TooManyTries
+        } else if r == R::DeviceNotPresent || r == R::NotConfiguredForUser || r == R::DisabledByPolicy {
+            Verdict::Unavailable
+        } else {
+            Verdict::Failed
+        })
+    }
+
+    /// Milliseconds since Windows started (GetTickCount64): counts sleep and hibernation, and
+    /// changing the wall clock does not move it.
+    pub fn now_ms() -> u64 {
+        windows_core::link!("kernel32.dll" "system" fn GetTickCount64() -> u64);
+        unsafe { GetTickCount64() }
+    }
+
+    /// When the user last gave input to Windows (keys, mouse, pen, touch), on the `now_ms` clock,
+    /// if this app owns the foreground window: covers input egui never sees (docked Arke, IME).
+    pub fn input_in_front(now: u64) -> Option<u64> {
         unsafe {
-            let w = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
-            if !w.0.is_null() {
-                return w.0 as isize;
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
             }
-            windows::Win32::UI::WindowsAndMessaging::FindWindowW(None, windows_core::w!("DevSuite")).map_or(0, |w| w.0 as isize)
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32));
+            if pid != GetCurrentProcessId() {
+                return None;
+            }
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            GetLastInputInfo(&mut li).as_bool().then(|| super::input_at(now, li.dwTime))
         }
     }
 
-    /// Shows the Windows Hello dialog over `hwnd`; Ok(true) when the user was verified.
-    pub fn verify(hwnd: isize, message: &str) -> Result<bool, String> {
-        com();
-        let f = windows_core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(|e| e.to_string())?;
-        let op: IAsyncOperation<UserConsentVerificationResult> = unsafe { f.RequestVerificationForWindowAsync(HWND(hwnd as *mut _), &HSTRING::from(message)) }.map_err(|e| e.to_string())?;
-        let r = op.join().map_err(|e| e.to_string())?;
-        Ok(r == UserConsentVerificationResult::Verified)
+    /// This app's window: the active window of the UI thread, else its visible unowned top-level
+    /// window (never a window found by title, which could be another program's). UI thread only.
+    pub fn window() -> isize {
+        unsafe {
+            let w = GetActiveWindow();
+            if !w.0.is_null() {
+                return w.0 as isize;
+            }
+            let mut found = 0isize;
+            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(top_cb), LPARAM(&mut found as *mut isize as isize));
+            found
+        }
+    }
+
+    unsafe extern "system" fn top_cb(h: HWND, lp: LPARAM) -> BOOL {
+        if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() {
+            *(lp.0 as *mut isize) = h.0 as isize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    struct Kids {
+        parent: isize,
+        out: Vec<isize>,
+    }
+
+    unsafe extern "system" fn kid_cb(h: HWND, lp: LPARAM) -> BOOL {
+        let k = &mut *(lp.0 as *mut Kids);
+        if GetAncestor(h, GA_PARENT).0 as isize == k.parent && IsWindowVisible(h).as_bool() {
+            k.out.push(h.0 as isize);
+        }
+        BOOL(1)
+    }
+
+    /// Hides the visible native child windows of this app's window: they sit above everything
+    /// egui draws, so the lock screen would not cover them. Returns the ones hidden.
+    pub fn hide_children() -> Vec<isize> {
+        let parent = window();
+        if parent == 0 {
+            return vec![];
+        }
+        let mut k = Kids { parent, out: vec![] };
+        unsafe {
+            let _ = EnumChildWindows(Some(HWND(parent as *mut _)), Some(kid_cb), LPARAM(&mut k as *mut Kids as isize));
+            for h in &k.out {
+                let _ = ShowWindow(HWND(*h as *mut _), SW_HIDE);
+            }
+        }
+        k.out
+    }
+
+    /// Shows again the windows `hide_children` hid.
+    pub fn show_children(list: &[isize]) {
+        let parent = window();
+        for h in list {
+            let w = HWND(*h as *mut _);
+            unsafe {
+                // Only windows still docked here: a closed one's handle may name another window by now.
+                if IsWindow(Some(w)).as_bool() && GetAncestor(w, GA_PARENT).0 as isize == parent {
+                    let _ = ShowWindow(w, SW_SHOWNA);
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
-mod hello {
+mod os {
+    use super::Verdict;
     pub fn available() -> bool {
         false
+    }
+    pub fn verify(_: isize, _: &str) -> Result<Verdict, String> {
+        Err("Windows Hello is only on Windows".into())
+    }
+    pub fn now_ms() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+    pub fn input_in_front(_: u64) -> Option<u64> {
+        None
     }
     pub fn window() -> isize {
         0
     }
-    pub fn verify(_: isize, _: &str) -> Result<bool, String> {
-        Err("Windows Hello is only on Windows".into())
+    pub fn hide_children() -> Vec<isize> {
+        vec![]
     }
+    pub fn show_children(_: &[isize]) {}
+}
+
+/// `GetLastInputInfo`'s 32-bit tick (it wraps every 49.7 days) on the 64-bit `now_ms` clock.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn input_at(now: u64, tick: u32) -> u64 {
+    let age = (now as u32).wrapping_sub(tick);
+    // A tick a little ahead of `now` (input between the two reads) wraps to a huge age: it is now.
+    if age > u32::MAX / 2 {
+        now
+    } else {
+        now.saturating_sub(age as u64)
+    }
+}
+
+/// Idle long enough to lock: `min` minutes (0: never) since `last`, both on the `now_ms` clock.
+fn idle_due(now: u64, last: u64, min: u32) -> bool {
+    min > 0 && now.saturating_sub(last) >= min as u64 * 60_000
+}
+
+/// Input from the user this frame: keys, text, IME, pointer, wheel, touch. A focus change alone
+/// (another window closing) is not.
+fn user_input(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.is_moving() || i.events.iter().any(|e| !matches!(e, egui::Event::WindowFocused(_))))
+}
+
+/// Present while the app is locked, so closing and reopening the app is no way around the lock.
+fn lock_flag() -> PathBuf {
+    data_dir().join("native-lock.flag")
+}
+
+fn set_flag(on: bool) {
+    // Test runs (screenshots) leave the user's flag alone.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || std::env::var_os("DEVSUITE_NATIVE_LOCK").is_some() {
+        return;
+    }
+    // Best effort: without the flag a restart only skips the lock, as it always did.
+    let _ = if on { std::fs::create_dir_all(data_dir()).and_then(|_| std::fs::write(lock_flag(), b"")) } else { std::fs::remove_file(lock_flag()) };
+}
+
+fn no_hello() -> String {
+    t("Không khoá được DevSuite: Windows Hello chưa được thiết lập trên máy này.").to_string()
 }
 
 /// The lock screen and its timers.
 pub struct Lock {
     pub locked: bool,
+    /// When the lock screen appeared: the automatic prompt waits a moment.
     since: Instant,
-    rx: Option<Receiver<Result<bool, String>>>,
+    /// Wall-clock time of locking, shown on the screen.
+    at: String,
+    rx: Option<Receiver<Result<Verdict, String>>>,
     err: Option<String>,
-    last_input: Instant,
+    /// Last input from the user, on the `now_ms` clock (sleep counts as idle).
+    last_input: u64,
     asked: bool,
     /// Test switch: no automatic Windows Hello prompt.
     no_prompt: bool,
+    /// For a toast on the next frame (`lock` has no context).
+    notice: Option<String>,
+    /// The idle lock found no Windows Hello: said once per run.
+    idle_warned: bool,
+    /// Native child windows hidden while locked.
+    hidden: Vec<isize>,
 }
 
 impl Lock {
     pub fn new(locked: bool) -> Self {
         let test = std::env::var_os("DEVSUITE_NATIVE_LOCK").is_some();
-        Self { locked: locked || test, since: Instant::now(), rx: None, err: None, last_input: Instant::now(), asked: false, no_prompt: test }
+        let was = !test && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && lock_flag().is_file();
+        let mut s = Self { locked: false, since: Instant::now(), at: String::new(), rx: None, err: None, last_input: os::now_ms(), asked: false, no_prompt: test, notice: None, idle_warned: false, hidden: vec![] };
+        if test {
+            s.locked = true;
+            s.at = chrono::Local::now().format("%H:%M").to_string();
+        } else if locked || was {
+            if hello_now() {
+                s.engage();
+            } else {
+                // Locking with nothing to unlock would shut the user out: stay open, but say so.
+                s.notice = Some(no_hello());
+                set_flag(false);
+            }
+        }
+        s
     }
 
     pub fn lock(&mut self) {
+        if self.locked {
+            return;
+        }
         if hello_now() {
-            self.locked = true;
-            self.since = Instant::now();
-            self.asked = false;
-            self.err = None;
+            self.engage();
+        } else {
+            self.notice = Some(no_hello());
         }
     }
 
-    fn ask(&mut self) {
+    fn engage(&mut self) {
+        self.locked = true;
+        self.since = Instant::now();
+        self.at = chrono::Local::now().format("%H:%M").to_string();
+        self.asked = false;
+        self.err = None;
+        set_flag(true);
+        self.hidden.extend(os::hide_children());
+    }
+
+    fn unlock(&mut self) {
+        self.locked = false;
+        self.err = None;
+        self.asked = false;
+        self.last_input = os::now_ms();
+        set_flag(false);
+        os::show_children(&std::mem::take(&mut self.hidden));
+    }
+
+    fn ask(&mut self, ctx: &egui::Context) {
         if self.rx.is_some() {
             return;
         }
-        let hwnd = hello::window();
+        let hwnd = os::window();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.asked = true;
         self.err = None;
         let msg = t("Mở khoá DevSuite").to_string();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(hello::verify(hwnd, &msg));
+            let _ = tx.send(os::verify(hwnd, &msg));
+            ctx.request_repaint();
         });
     }
 
     /// Runs every frame. Returns true while locked: the caller then draws nothing else.
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, idle_min: u32) -> bool {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
-            self.last_input = Instant::now();
+        let now = os::now_ms();
+        // Checked before this frame's input counts: the input that wakes a sleeping or minimised
+        // window would otherwise reset the timer before it was ever looked at.
+        if !self.locked && idle_due(now, self.last_input, idle_min) {
+            if hello_now() {
+                self.engage();
+            } else if !self.idle_warned {
+                self.idle_warned = true;
+                self.notice = Some(no_hello());
+            }
+        }
+        if user_input(&ctx) {
+            self.last_input = now;
+        }
+        if let Some(at) = os::input_in_front(now) {
+            self.last_input = self.last_input.max(at);
+        }
+        if let Some(n) = self.notice.take() {
+            kit::toast(&ctx, kit::Kind::Error, n);
         }
         if !self.locked {
             if idle_min > 0 {
-                if self.last_input.elapsed() > Duration::from_secs(idle_min as u64 * 60) {
-                    self.lock();
-                } else {
-                    ctx.request_repaint_after(Duration::from_secs(20));
-                }
+                let left = (idle_min as u64 * 60_000).saturating_sub(now.saturating_sub(self.last_input));
+                // Due but not locked means no Windows Hello: no need to look often.
+                let wait = if left == 0 { 20_000 } else { left.clamp(500, 20_000) };
+                ctx.request_repaint_after(Duration::from_millis(wait));
             }
-            if !self.locked {
+            return false;
+        }
+        // Again every frame: Arke docks on its own thread and may show up after the lock.
+        self.hidden.extend(os::hide_children());
+        ctx.request_repaint_after(Duration::from_secs(1));
+        match self.rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(Ok(Verdict::Verified))) => {
+                self.rx = None;
+                HELLO.store(1, Ordering::SeqCst);
+                self.unlock();
                 return false;
             }
-        }
-        if let Some(r) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.rx = None;
-            match r {
-                Ok(true) => {
-                    self.locked = false;
-                    self.last_input = Instant::now();
-                    return false;
-                }
-                Ok(false) => self.err = Some(t("Chưa xác minh được, thử lại.").into()),
-                Err(e) => self.err = Some(e),
+            Some(Ok(r)) => {
+                self.rx = None;
+                self.err = Some(match r {
+                    Ok(v) => {
+                        if v == Verdict::Unavailable {
+                            HELLO.store(2, Ordering::SeqCst);
+                        }
+                        verdict_text(v).to_string()
+                    }
+                    Err(e) => tf(format!("Không mở được Windows Hello: {e}")),
+                });
             }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.rx = None;
+                self.err = Some(t("Windows Hello không trả lời. Thử lại.").into());
+            }
+            _ => {}
         }
-        // Ask once by itself, a moment after the screen shows.
-        if !self.asked && !self.no_prompt && self.since.elapsed() > Duration::from_millis(500) && ctx.input(|i| i.focused) {
-            self.ask();
-        }
-        if self.rx.is_some() || !self.asked {
-            ctx.request_repaint_after(Duration::from_millis(150));
+        // Ask once by itself, a moment after the screen shows, when the window has the focus.
+        if !self.asked && !self.no_prompt && ctx.input(|i| i.focused) {
+            let wait = Duration::from_millis(500).saturating_sub(self.since.elapsed());
+            if wait.is_zero() {
+                self.ask(&ctx);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
         }
         let avail = hello_state();
+        let busy = self.rx.is_some();
+        let mut go = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            let r = ui.max_rect();
-            // Soft rings behind the lock.
-            let c = r.center() - egui::vec2(0.0, 90.0);
-            for (i, a) in [(128.0, 10u8), (96.0, 16), (66.0, 26)] {
-                ui.painter().circle_filled(c, i, p.accent.gamma_multiply(a as f32 / 255.0));
-            }
-            lock_icon(ui.painter(), c, p);
-            let mut col = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(r.center() + egui::vec2(0.0, 154.0), egui::vec2(460.0, 200.0))).layout(egui::Layout::top_down(egui::Align::Center)));
-            col.label(RichText::new(t("DevSuite đang khoá")).family(crate::theme::semibold()).size(22.0).color(p.fg));
-            col.add_space(4.0);
-            col.label(RichText::new(t("Xác minh bằng Windows Hello (khuôn mặt, vân tay hoặc PIN) để tiếp tục.")).size(13.0).color(p.fg2));
-            col.add_space(16.0);
-            let busy = self.rx.is_some();
-            let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá") };
-            let b = col.add_enabled(!busy && avail != Some(false), egui::Button::new(RichText::new(label).size(14.0).color(egui::Color32::WHITE)).fill(p.accent).corner_radius(8).min_size(egui::vec2(180.0, 36.0)));
-            if b.clicked() || (!busy && col.input(|i| i.key_pressed(egui::Key::Enter))) {
-                self.ask();
-            }
-            if avail == Some(false) {
-                col.add_space(8.0);
-                col.label(RichText::new(t("Windows Hello chưa được thiết lập trên máy này.")).size(12.0).color(crate::kit::RED));
-            }
-            if let Some(e) = &self.err {
-                col.add_space(8.0);
-                col.label(RichText::new(e).size(12.0).color(crate::kit::RED));
-            }
+            ui.vertical_centered(|ui| {
+                ui.add_space(((ui.available_height() - 340.0) * 0.45).max(24.0));
+                let (badge, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
+                let glow = if p.dark { [0.10, 0.16] } else { [0.06, 0.10] };
+                ui.painter().circle_filled(badge.center(), 64.0, p.accent.gamma_multiply(glow[0]));
+                ui.painter().circle_filled(badge.center(), 54.0, p.accent.gamma_multiply(glow[1]));
+                ui.painter().rect_filled(badge, 22.0, kit::accent_bg(p));
+                crate::icons::paint(ui, badge, "lock", 38.0, p.accent);
+                ui.add_space(26.0);
+                ui.label(RichText::new(t("DevSuite đang khoá")).family(crate::theme::semibold()).size(22.0).color(p.fg));
+                ui.add_space(6.0);
+                ui.label(RichText::new(t("Xác minh bằng Windows Hello (khuôn mặt, vân tay hoặc PIN) để tiếp tục.")).size(13.0).color(p.fg2));
+                if !self.at.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(tf(format!("Đã khoá lúc {}", self.at))).size(11.5).color(p.fg3));
+                }
+                ui.add_space(22.0);
+                let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá bằng Windows Hello") };
+                if ui.add_enabled(!busy, kit::primary(label, p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
+                    go = true;
+                }
+                if busy {
+                    ui.add_space(10.0);
+                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                }
+                if let Some(e) = &self.err {
+                    ui.add_space(14.0);
+                    error_line(ui, p, e);
+                }
+                if avail == Some(false) {
+                    if self.err.is_none() {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(t("Windows Hello chưa được thiết lập trên máy này.")).size(12.5).color(p.fg2));
+                    }
+                    ui.add_space(8.0);
+                    if kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows")).clicked() {
+                        let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
+                    }
+                }
+                ui.add_space(18.0);
+                ui.label(RichText::new(t("Nhấn Enter để mở khoá")).size(11.5).color(p.fg3));
+            });
         });
+        if go || (!busy && ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
+            self.ask(&ctx);
+        }
         true
     }
 }
 
-/// A padlock drawn with shapes.
-fn lock_icon(painter: &egui::Painter, c: egui::Pos2, p: &Palette) {
-    let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 10.0), egui::vec2(52.0, 40.0));
-    let stroke = egui::Stroke::new(6.0, p.accent);
-    let r = 15.0;
-    let top = body.top();
-    let pts: Vec<egui::Pos2> = (0..=24).map(|i| {
-        let a = std::f32::consts::PI * (i as f32 / 24.0);
-        egui::pos2(c.x - r * a.cos(), top - 2.0 - r * a.sin())
-    }).collect();
-    painter.line_segment([egui::pos2(c.x - r, top), egui::pos2(c.x - r, top - 2.0)], stroke);
-    painter.line_segment([egui::pos2(c.x + r, top), egui::pos2(c.x + r, top - 2.0)], stroke);
-    painter.add(egui::Shape::line(pts, stroke));
-    painter.rect_filled(body, 8.0, p.accent);
-    painter.circle_filled(body.center() - egui::vec2(0.0, 3.0), 5.0, p.bg);
-    painter.rect_filled(egui::Rect::from_center_size(body.center() + egui::vec2(0.0, 5.0), egui::vec2(4.0, 10.0)), 2.0, p.bg);
+/// A red-tinted box for an error, readable on light and dark themes.
+fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    let w = ui.available_width().min(400.0);
+    egui::Frame::new()
+        .fill(kit::mix(p.bg, kit::RED, if p.dark { 0.16 } else { 0.08 }))
+        .stroke(egui::Stroke::new(1.0, kit::mix(p.border, kit::RED, 0.45)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(w - 24.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 16.0, kit::RED);
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg)).wrap());
+            });
+        });
 }
 
 // ---------- Backup ----------
 
-/// Settings files copied, relative to the data folder.
-const FILES: [&str; 7] = ["native.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "linux/hosts.json"];
+/// Settings files copied as they are, relative to the data folder.
+const FILES: [&str; 6] = ["native.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json"];
+/// Linux hosts in the data folder (each host's `secret` is a DPAPI blob of this PC).
+const HOSTS: &str = "linux/hosts.json";
+/// The same list in a backup, without secrets, under another name: an older DevSuite copies
+/// `linux/hosts.json` over its own and would lose its passwords.
+const HOSTS_BAK: &str = "linux-hosts.json";
 const MANIFEST: &str = "devsuite-backup.json";
 const STRATA: &str = "strata-connections.json";
+/// Backup format written here; older ones are read too.
+const VERSION: u64 = 2;
 /// Backups kept per computer.
 const KEEP: usize = 20;
+/// `before-restore` copies kept.
+const KEEP_BEFORE: usize = 10;
+/// Larger files in a backup are not settings: refused.
+const MAX_FILE: u64 = 64 << 20;
 
 fn data_dir() -> PathBuf {
     std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").map(PathBuf::from).unwrap_or_else(devsuite_server::default_data_dir)
@@ -257,8 +548,14 @@ pub fn backup_root() -> Option<PathBuf> {
     ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(|p| p.is_dir()).map(|p| p.join("DevSuite Backup"))
 }
 
+/// This computer's folder name (only safe characters).
 fn machine() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
+    let m: String = std::env::var("COMPUTERNAME").unwrap_or_default().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+    if m.is_empty() {
+        "PC".into()
+    } else {
+        m
+    }
 }
 
 #[derive(Clone)]
@@ -268,151 +565,522 @@ pub struct Backup {
     /// "2026-12-12 09:30".
     pub at: String,
     pub files: usize,
+    /// Size on disk.
+    pub bytes: u64,
 }
 
-/// Database connections without any password field.
-fn strip_passwords(v: &mut Value) {
+/// Field names holding a secret: passwords, passphrases, tokens, keys, DPAPI/AES blobs
+/// (`secret`), `has_password`. Paths to key files stay.
+fn secret_key(k: &str) -> bool {
+    let k: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    if k.ends_with("path") || k.ends_with("file") {
+        return false;
+    }
+    k == "pwd" || ["password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "credential"].iter().any(|w| k.contains(w))
+}
+
+/// "scheme://user:pass@host/…?password=…" without its password parts; None when nothing changes.
+fn redact_url(s: &str) -> Option<String> {
+    let i = s.find("://")?;
+    let rest = &s[i + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..i + 3]);
+    match auth.rfind('@') {
+        Some(at) => {
+            out.push_str(auth[..at].split(':').next().unwrap_or(""));
+            out.push_str(&auth[at..]);
+        }
+        None => out.push_str(auth),
+    }
+    let tail = &rest[end..];
+    match tail.find('?') {
+        Some(q) => {
+            out.push_str(&tail[..=q]);
+            let after = &tail[q + 1..];
+            let (query, frag) = match after.find('#') {
+                Some(h) => (&after[..h], &after[h..]),
+                None => (after, ""),
+            };
+            let kept: Vec<&str> = query.split('&').filter(|kv| !secret_key(kv.split('=').next().unwrap_or(""))).collect();
+            out.push_str(&kept.join("&"));
+            if out.ends_with('?') {
+                out.pop();
+            }
+            out.push_str(frag);
+        }
+        None => out.push_str(tail),
+    }
+    (out != s).then_some(out)
+}
+
+/// Removes every secret from a tree that leaves this PC (connections, hosts).
+fn scrub(v: &mut Value) {
     match v {
         Value::Object(m) => {
-            m.retain(|k, _| !k.eq_ignore_ascii_case("password") && k != "passphrase");
-            m.values_mut().for_each(strip_passwords);
+            m.retain(|k, _| !secret_key(k));
+            m.values_mut().for_each(scrub);
         }
-        Value::Array(a) => a.iter_mut().for_each(strip_passwords),
+        Value::Array(a) => a.iter_mut().for_each(scrub),
+        Value::String(s) => {
+            if let Some(r) = redact_url(s) {
+                *s = r;
+            }
+        }
         _ => {}
+    }
+}
+
+fn pretty(v: &Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(v).unwrap_or_default()
+}
+
+/// A backup or before-restore folder name: "2026-12-12_093000", maybe with "-2" after it.
+fn is_stamp(name: &str) -> bool {
+    let b = name.as_bytes();
+    let pat = b"dddd-dd-dd_dddddd";
+    if b.len() < pat.len() || !b.iter().zip(pat).all(|(c, p)| if *p == b'd' { c.is_ascii_digit() } else { c == p }) {
+        return false;
+    }
+    let tail = &name[pat.len()..];
+    tail.is_empty() || tail.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The names beyond the `keep` newest (stamps sort by time).
+fn beyond_keep(mut names: Vec<String>, keep: usize) -> Vec<String> {
+    names.sort_by(|a, b| b.cmp(a));
+    let k = keep.min(names.len());
+    names.split_off(k)
+}
+
+/// Deletes the oldest stamp-named folders of `dir` beyond `keep` (backups count only with their
+/// manifest), never `spare` (a backup waiting to be restored).
+fn prune(dir: &Path, keep: usize, backups: bool, spare: Option<&Path>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let names: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str().map(String::from)).filter(|n| is_stamp(n) && (!backups || dir.join(n).join(MANIFEST).is_file())).collect();
+    for n in beyond_keep(names, keep) {
+        let p = dir.join(&n);
+        if spare.is_some_and(|s| s == p) {
+            continue;
+        }
+        // Left for the next run on error: a busy folder is not worth failing a backup.
+        let _ = std::fs::remove_dir_all(&p);
+    }
+}
+
+/// Removes folders of a backup that never got its manifest (the app stopped half-way), once
+/// they are an hour old (younger ones may still be written by another DevSuite).
+fn cleanup_partial(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|m| m.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(3600));
+        if old && p.is_dir() && e.file_name().to_str().is_some_and(is_stamp) && !p.join(MANIFEST).exists() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// Creates `parent/name`, or `name-2`, `name-3`… when it exists (two backups in one second).
+fn new_dir(parent: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(parent)?;
+    let mut n = 1;
+    loop {
+        let p = if n == 1 { parent.join(name) } else { parent.join(format!("{name}-{n}")) };
+        match std::fs::create_dir(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn tmp_of(p: &Path) -> PathBuf {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    p.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+}
+
+/// Writes `bytes` to a temporary file next to `to` (flushed to disk); the caller renames it.
+fn write_tmp(to: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = tmp_of(to);
+    let r = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    match r {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Temporary file then rename: a crash or a full disk never leaves a half-written file.
+fn write_atomic(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_tmp(to, bytes)?;
+    std::fs::rename(&tmp, to).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => dir_size(&e.path()),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// "512 B", "12.3 KB", "1.2 MB".
+fn fmt_size(b: u64) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
     }
 }
 
 /// Copies the settings into a new dated folder under `root`. Returns that folder.
 pub fn make(root: &Path) -> Result<PathBuf, String> {
-    let data = data_dir();
     let now = chrono::Local::now();
-    let dir = root.join(machine()).join(now.format("%Y-%m-%d_%H%M%S").to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut files = vec![];
-    for f in FILES {
-        let src = data.join(f);
-        if src.is_file() {
-            let dst = dir.join(f);
-            if let Some(d) = dst.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    let spare = pending_target();
+    make_in(root, &data_dir(), &strata_file(), &machine(), &now.format("%Y-%m-%d_%H%M%S").to_string(), &now.format("%Y-%m-%d %H:%M").to_string(), spare.as_deref())
+}
+
+fn make_in(root: &Path, data: &Path, strata: &Path, machine: &str, stamp: &str, at: &str, spare: Option<&Path>) -> Result<PathBuf, String> {
+    let mine = root.join(machine);
+    let dir = new_dir(&mine, stamp).map_err(|e| tf(format!("Không tạo được thư mục sao lưu: {e}")))?;
+    cleanup_partial(&mine);
+    if let Err(e) = fill(&dir, data, strata, machine, at) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    prune(&mine, KEEP, true, spare);
+    Ok(dir)
+}
+
+fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Result<(), String> {
+    let mut files: Vec<String> = vec![];
+    let mut skipped: Vec<&str> = vec![];
+    let put = |files: &mut Vec<String>, name: &str, bytes: &[u8]| -> Result<(), String> {
+        let to = dir.join(name);
+        if let Some(d) = to.parent() {
+            std::fs::create_dir_all(d).map_err(|e| tf(format!("Không ghi được {name}: {e}")))?;
+        }
+        std::fs::write(&to, bytes).map_err(|e| tf(format!("Không ghi được {name}: {e}")))?;
+        files.push(name.to_string());
+        Ok(())
+    };
+    // (file in the data folder, name in the backup, secrets removed)
+    let mut items: Vec<(PathBuf, &str, bool)> = FILES.iter().map(|f| (data.join(f), *f, false)).collect();
+    items.push((data.join(HOSTS), HOSTS_BAK, true));
+    items.push((strata.to_path_buf(), STRATA, true));
+    for (src, name, secret) in items {
+        let raw = match std::fs::read(&src) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                skipped.push(name);
+                continue;
             }
-            std::fs::copy(&src, &dst).map_err(|e| format!("{f}: {e}"))?;
-            files.push(f.to_string());
+        };
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(mut v) if secret => {
+                scrub(&mut v);
+                put(&mut files, name, &pretty(&v))?;
+            }
+            Ok(_) => put(&mut files, name, &raw)?,
+            // A file caught half-written (or broken) would later overwrite good settings.
+            Err(_) => skipped.push(name),
         }
     }
-    if let Some(mut v) = std::fs::read_to_string(strata_file()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        strip_passwords(&mut v);
-        std::fs::write(dir.join(STRATA), serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| e.to_string())?;
-        files.push(STRATA.into());
+    let m = json!({ "version": VERSION, "machine": machine, "at": at, "app": env!("CARGO_PKG_VERSION"), "files": files, "skipped": skipped });
+    // Last: a backup exists only once its manifest does.
+    write_atomic(&dir.join(MANIFEST), &pretty(&m)).map_err(|e| tf(format!("Không ghi được {MANIFEST}: {e}")))
+}
+
+struct Manifest {
+    version: u64,
+    machine: String,
+    at: String,
+    files: Vec<String>,
+}
+
+fn read_manifest(dir: &Path) -> Result<Manifest, String> {
+    let s = std::fs::read_to_string(dir.join(MANIFEST)).map_err(|_| t("Không tìm thấy bản sao lưu để khôi phục").to_string())?;
+    let v: Value = serde_json::from_str(&s).map_err(|_| damaged(MANIFEST))?;
+    Ok(Manifest {
+        version: v["version"].as_u64().unwrap_or(0),
+        machine: v["machine"].as_str().unwrap_or_default().to_string(),
+        at: v["at"].as_str().unwrap_or_default().to_string(),
+        files: v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+    })
+}
+
+/// The backups of one computer's folder, newest first.
+fn list_machine(dir: &Path) -> Vec<Backup> {
+    let mut out = vec![];
+    let Ok(items) = std::fs::read_dir(dir) else { return out };
+    for b in items.flatten() {
+        let p = b.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Ok(m) = read_manifest(&p) else { continue };
+        out.push(Backup { bytes: dir_size(&p), dir: p, machine: m.machine, at: m.at, files: m.files.len() });
     }
-    let m = json!({ "version": 1, "machine": machine(), "at": now.format("%Y-%m-%d %H:%M").to_string(), "app": env!("CARGO_PKG_VERSION"), "files": files });
-    std::fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&m).unwrap_or_default()).map_err(|e| e.to_string())?;
-    // Keep the newest few of this computer.
-    let mine: Vec<Backup> = list(root).into_iter().filter(|b| b.machine == machine()).collect();
-    for old in mine.iter().skip(KEEP) {
-        let _ = std::fs::remove_dir_all(&old.dir);
-    }
-    Ok(dir)
+    out.sort_by(|a, b| b.dir.file_name().cmp(&a.dir.file_name()));
+    out
 }
 
 /// Every backup under `root`, newest first.
 pub fn list(root: &Path) -> Vec<Backup> {
     let mut out = vec![];
     let Ok(machines) = std::fs::read_dir(root) else { return out };
-    for m in machines.flatten().filter(|e| e.path().is_dir()) {
-        let Ok(items) = std::fs::read_dir(m.path()) else { continue };
-        for b in items.flatten() {
-            let Some(v) = std::fs::read_to_string(b.path().join(MANIFEST)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
-            out.push(Backup {
-                dir: b.path(),
-                machine: v["machine"].as_str().unwrap_or_default().to_string(),
-                at: v["at"].as_str().unwrap_or_default().to_string(),
-                files: v["files"].as_array().map_or(0, |a| a.len()),
-            });
-        }
+    for m in machines.flatten().filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')) {
+        out.extend(list_machine(&m.path()));
     }
     out.sort_by(|a, b| b.dir.file_name().cmp(&a.dir.file_name()));
     out
 }
 
-/// The newest backup of this computer was made within `hours`.
+/// Made `at` ("%Y-%m-%d %H:%M") within `hours` before `now`; a time well in the future (clock
+/// changed) does not count.
+fn is_recent(at: &str, now: chrono::NaiveDateTime, hours: i64) -> bool {
+    chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M").is_ok_and(|t| {
+        let m = (now - t).num_minutes();
+        m >= -5 && m < hours * 60
+    })
+}
+
+/// A backup of this computer was made within `hours`.
 pub fn recent(root: &Path, hours: i64) -> bool {
-    list(root).into_iter().find(|b| b.machine == machine()).and_then(|b| chrono::NaiveDateTime::parse_from_str(&b.at, "%Y-%m-%d %H:%M").ok()).is_some_and(|t| (chrono::Local::now().naive_local() - t).num_hours() < hours)
+    let now = chrono::Local::now().naive_local();
+    list_machine(&root.join(machine())).iter().any(|b| is_recent(&b.at, now, hours))
+}
+
+/// Deletes a backup folder (only a real backup inside the backup root).
+fn delete_in(root: &Path, b: &Backup) -> Result<(), String> {
+    let inside = b.dir.parent().and_then(Path::parent) == Some(root);
+    let named = b.dir.file_name().and_then(|n| n.to_str()).is_some_and(is_stamp);
+    if !inside || !named || !b.dir.join(MANIFEST).is_file() {
+        return Err(t("Không xoá: thư mục này không phải bản sao lưu của DevSuite.").into());
+    }
+    std::fs::remove_dir_all(&b.dir).map_err(|e| tf(format!("Không xoá được bản sao lưu: {e}")))
 }
 
 fn pending_file() -> PathBuf {
     data_dir().join("restore-pending.txt")
 }
 
-/// Marks a backup to be restored on the next start.
+fn pending_target() -> Option<PathBuf> {
+    std::fs::read_to_string(pending_file()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Marks a backup to be restored on the next start, after checking it can be.
 pub fn stage_restore(b: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(pending_file(), b.to_string_lossy().as_bytes()).map_err(|e| e.to_string())
+    plan(b, &data_dir(), &strata_file())?;
+    write_atomic(&pending_file(), b.to_string_lossy().as_bytes()).map_err(|e| tf(format!("Không ghi được {}: {e}", pending_file().display())))
 }
 
 /// Applies a staged restore (before anything is loaded). Returns a note for the user.
 pub fn apply_pending() -> Option<Result<String, String>> {
-    let pf = pending_file();
-    let src = PathBuf::from(std::fs::read_to_string(&pf).ok()?.trim());
-    let _ = std::fs::remove_file(&pf);
+    let src = pending_target()?;
+    // Gone first: a restore that crashes the app must not run again at every start.
+    let _ = std::fs::remove_file(pending_file());
     Some(restore(&src, &data_dir(), &strata_file()))
 }
 
-fn restore(src: &Path, data: &Path, strata: &Path) -> Result<String, String> {
-    if !src.join(MANIFEST).is_file() {
-        return Err(t("Không tìm thấy bản sao lưu để khôi phục").into());
+/// What a restore writes, worked out and checked before anything is touched.
+struct Plan {
+    /// Target file, its new contents, and its name in the before-restore folder.
+    writes: Vec<(PathBuf, Vec<u8>, String)>,
+    files: usize,
+    hosts: usize,
+    conns: usize,
+}
+
+fn damaged(name: &str) -> String {
+    tf(format!("Bản sao lưu bị hỏng: {name} không đọc được hoặc không đúng định dạng."))
+}
+
+fn cannot_merge(path: &Path) -> String {
+    tf(format!("Không đọc được {} hiện tại nên không gộp được. Hãy sửa hoặc xoá file đó rồi thử lại.", path.display()))
+}
+
+/// A JSON file of a backup: its bytes and value.
+fn read_json(path: &Path, name: &str) -> Result<(Vec<u8>, Value), String> {
+    let meta = std::fs::metadata(path).map_err(|_| tf(format!("Bản sao lưu chưa đầy đủ: thiếu {name}. Có thể OneDrive chưa tải xong, hãy thử lại sau.")))?;
+    if meta.len() > MAX_FILE {
+        return Err(damaged(name));
     }
-    // The current files first, so the restore can be undone by hand.
-    let keep = data.join("before-restore").join(chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string());
+    let raw = std::fs::read(path).map_err(|e| tf(format!("Không đọc được {name}: {e}")))?;
+    let v = serde_json::from_slice(&raw).map_err(|_| damaged(name))?;
+    Ok((raw, v))
+}
+
+/// A current file to merge into: None when missing or empty.
+fn read_current(path: &Path) -> Result<Option<Value>, String> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(tf(format!("Không đọc được {}: {e}", path.display()))),
+        Ok(raw) if raw.iter().all(u8::is_ascii_whitespace) => Ok(None),
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|_| cannot_merge(path)),
+    }
+}
+
+/// Adds the items of `theirs` whose "id" is not in `ours`. Returns how many.
+fn merge_by_id(ours: &mut Vec<Value>, theirs: &[Value]) -> usize {
     let mut n = 0;
-    for f in FILES {
-        let from = src.join(f);
-        if !from.is_file() {
+    for c in theirs {
+        let id = &c["id"];
+        if !id.is_string() || ours.iter().any(|o| o["id"] == *id) {
             continue;
         }
-        let to = data.join(f);
-        if to.is_file() {
-            let k = keep.join(f);
-            if let Some(d) = k.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::copy(&to, &k);
-        }
-        if let Some(d) = to.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&from, &to).map_err(|e| format!("{f}: {e}"))?;
+        ours.push(c.clone());
         n += 1;
     }
-    // Connections: only the ones missing here are added (they come without passwords).
-    let mut added = 0;
-    if let Some(theirs) = std::fs::read_to_string(src.join(STRATA)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        let mut ours = match std::fs::read_to_string(strata) {
-            Ok(s) if !s.trim().is_empty() => serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())?,
-            _ => json!({ "version": theirs["version"].clone(), "connections": [] }),
+    n
+}
+
+fn plan(src: &Path, data: &Path, strata: &Path) -> Result<Plan, String> {
+    let m = read_manifest(src)?;
+    if m.version == 0 {
+        return Err(damaged(MANIFEST));
+    }
+    if m.version > VERSION {
+        return Err(tf(format!("Bản sao lưu được tạo bởi DevSuite mới hơn (định dạng {}). Hãy cập nhật DevSuite trước.", m.version)));
+    }
+    let listed = |n: &str| m.files.iter().any(|x| x == n);
+    let mut p = Plan { writes: vec![], files: 0, hosts: 0, conns: 0 };
+    // Only names this version knows: a manifest never chooses where files go.
+    for f in FILES.into_iter().filter(|f| listed(f)) {
+        let (raw, v) = read_json(&src.join(f), f)?;
+        if !(v.is_object() || v.is_array()) {
+            return Err(damaged(f));
+        }
+        p.writes.push((data.join(f), raw, f.to_string()));
+        p.files += 1;
+    }
+    // Hosts: `linux-hosts.json` since format 2, `linux/hosts.json` (with secrets) before.
+    if let Some(name) = [HOSTS_BAK, HOSTS].into_iter().find(|n| listed(n)) {
+        let (_, mut theirs) = read_json(&src.join(name), name)?;
+        scrub(&mut theirs);
+        let theirs = theirs.as_array().cloned().ok_or_else(|| damaged(name))?;
+        let target = data.join(HOSTS);
+        let mut ours = match read_current(&target)? {
+            None => vec![],
+            Some(Value::Array(a)) => a,
+            Some(_) => return Err(cannot_merge(&target)),
         };
-        if let (Some(list), Some(new)) = (ours["connections"].as_array().cloned(), theirs["connections"].as_array()) {
-            let mut list = list;
-            for c in new {
-                if !list.iter().any(|o| o["id"] == c["id"]) {
-                    list.push(c.clone());
-                    added += 1;
-                }
+        let n = merge_by_id(&mut ours, &theirs);
+        if n > 0 {
+            p.writes.push((target, pretty(&Value::Array(ours)), HOSTS.to_string()));
+            p.hosts = n;
+        }
+    }
+    if listed(STRATA) {
+        let (_, mut theirs) = read_json(&src.join(STRATA), STRATA)?;
+        // Again here: an encrypted password from another PC would stop Strata opening any connection.
+        scrub(&mut theirs);
+        let new = theirs["connections"].as_array().cloned().unwrap_or_default();
+        let mut ours = read_current(strata)?.unwrap_or_else(|| json!({ "version": theirs["version"].as_u64().unwrap_or(1), "connections": [] }));
+        let Some(list) = ours.get_mut("connections").and_then(Value::as_array_mut) else { return Err(cannot_merge(strata)) };
+        let n = merge_by_id(list, &new);
+        if n > 0 {
+            p.writes.push((strata.to_path_buf(), pretty(&ours), STRATA.to_string()));
+            p.conns = n;
+        }
+    }
+    Ok(p)
+}
+
+/// Copies back what `done` replaced (or removes what was new), after a failed restore.
+fn put_back(done: &[(PathBuf, Vec<u8>, String)], keep: Option<&Path>) {
+    for (to, _, name) in done {
+        match keep.map(|k| k.join(name)).filter(|k| k.is_file()) {
+            Some(k) => {
+                let _ = std::fs::copy(&k, to);
             }
-            if added > 0 {
-                if strata.is_file() {
-                    let _ = std::fs::create_dir_all(&keep);
-                    let _ = std::fs::copy(strata, keep.join(STRATA));
-                }
-                ours["connections"] = Value::Array(list);
-                if let Some(d) = strata.parent() {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(strata, serde_json::to_string_pretty(&ours).unwrap_or_default()).map_err(|e| e.to_string())?;
+            None => {
+                let _ = std::fs::remove_file(to);
             }
         }
     }
-    Ok(crate::i18n::tf(format!("Đã khôi phục {n} file cài đặt, thêm {added} kết nối DB")))
+}
+
+/// Writes a plan: every file it replaces is copied into a new folder of `keep_root` first, then
+/// each new file goes in through a temporary file and a rename. Returns that folder.
+fn apply(plan: &Plan, keep_root: &Path) -> Result<Option<PathBuf>, String> {
+    let olds: Vec<&(PathBuf, Vec<u8>, String)> = plan.writes.iter().filter(|w| w.0.is_file()).collect();
+    let keep = if olds.is_empty() {
+        None
+    } else {
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+        let fail = |e: String| tf(format!("Không giữ được bản sao của cài đặt hiện tại ({e}), nên chưa khôi phục gì."));
+        let k = new_dir(keep_root, &stamp).map_err(|e| fail(e.to_string()))?;
+        for (to, _, name) in olds {
+            let dst = k.join(name);
+            let r = dst.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(to, &dst));
+            if let Err(e) = r {
+                let _ = std::fs::remove_dir_all(&k);
+                return Err(fail(e.to_string()));
+            }
+        }
+        Some(k)
+    };
+    let mut tmps = vec![];
+    for (to, bytes, _) in &plan.writes {
+        match write_tmp(to, bytes) {
+            Ok(t) => tmps.push(t),
+            Err(e) => {
+                tmps.iter().for_each(|t| {
+                    let _ = std::fs::remove_file(t);
+                });
+                return Err(tf(format!("Không ghi được {}: {e}", to.display())));
+            }
+        }
+    }
+    for (i, tmp) in tmps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, &plan.writes[i].0) {
+            tmps[i..].iter().for_each(|t| {
+                let _ = std::fs::remove_file(t);
+            });
+            put_back(&plan.writes[..i], keep.as_deref());
+            return Err(match &keep {
+                Some(k) => tf(format!("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại từ {}.", k.display())),
+                None => tf(format!("Không ghi được {}: {e}", plan.writes[i].0.display())),
+            });
+        }
+    }
+    Ok(keep)
+}
+
+fn restore(src: &Path, data: &Path, strata: &Path) -> Result<String, String> {
+    let p = plan(src, data, strata)?;
+    let keep_root = data.join("before-restore");
+    apply(&p, &keep_root)?;
+    prune(&keep_root, KEEP_BEFORE, false, None);
+    Ok(tf(format!("Đã khôi phục {} file cài đặt, thêm {} máy Linux và {} kết nối DB", p.files, p.hosts, p.conns)))
+}
+
+/// What restoring `dir` would do, or why it cannot be restored.
+fn check(dir: &Path) -> Result<String, String> {
+    plan(dir, &data_dir(), &strata_file()).map(|p| tf(format!("Sẽ thay {} file cài đặt, thêm {} máy Linux và {} kết nối DB.", p.files, p.hosts, p.conns)))
 }
 
 /// Starts a new copy of the app (after this one has saved and closed).
@@ -422,43 +1090,358 @@ pub fn relaunch() {
     }
 }
 
+// ---------- Backup list ----------
+
+#[derive(Clone)]
+enum Confirm {
+    /// The backup, and what restoring it would do or why it cannot be restored.
+    Restore(Backup, Result<String, String>),
+    Delete(Backup),
+}
+
+/// The backup list of Settings (date, computer, files, size; restore and delete) and its
+/// confirmation dialog. Settings is a popup that closes on any click outside it, so the dialog
+/// is drawn at the top level, every frame, by `dialog`.
+#[derive(Default)]
+#[allow(dead_code)] // Called from main.rs (Settings → Backup, App::ui) once wired in.
+pub struct BackupPanel {
+    root: PathBuf,
+    listed: Option<Instant>,
+    list: Vec<Backup>,
+    confirm: Option<Confirm>,
+}
+
+#[allow(dead_code)] // See `BackupPanel`.
+impl BackupPanel {
+    /// Draws the list. True when "Back up now" was pressed: the app saves its own state, then
+    /// calls `make`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, root: &Path) -> bool {
+        if self.root != root || self.listed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            self.root = root.to_path_buf();
+            self.list = list(root);
+            self.listed = Some(Instant::now());
+        }
+        let mut now = false;
+        ui.horizontal(|ui| {
+            now = kit::btn(ui, p, "save", t("Sao lưu ngay")).clicked();
+            if let Some(b) = self.list.first() {
+                ui.label(RichText::new(tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
+            }
+        });
+        ui.add_space(4.0);
+        if self.list.is_empty() {
+            ui.label(RichText::new(t("Chưa có bản sao lưu nào.")).size(12.0).color(p.fg3));
+        } else {
+            let here = machine();
+            let mut pick = None;
+            egui::ScrollArea::vertical().id_salt("backup-list").max_height(210.0).show(ui, |ui| {
+                for b in &self.list {
+                    if let Some(c) = backup_row(ui, p, b, b.machine == here) {
+                        pick = Some(c);
+                    }
+                }
+            });
+            if let Some(c) = pick {
+                self.confirm = Some(c);
+                ui.close();
+            }
+            ui.label(RichText::new(tf(format!("Giữ {} bản mới nhất của mỗi máy; bản cũ hơn được tự xoá.", KEEP))).size(11.0).color(p.fg3));
+        }
+        if now {
+            self.listed = None;
+        }
+        now
+    }
+
+    /// The restore / delete confirmation. True when a restore was staged: the app then closes
+    /// and starts again.
+    pub fn dialog(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
+        let Some(c) = self.confirm.clone() else { return false };
+        let (b, title, text, danger) = match &c {
+            Confirm::Restore(b, _) => (b, t("Khôi phục bản sao lưu?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Máy Linux và kết nối DB chỉ được thêm nếu máy này chưa có, không kèm mật khẩu."), false),
+            Confirm::Delete(b) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá khỏi OneDrive. OneDrive còn giữ nó trong Thùng rác một thời gian."), true),
+        };
+        let ok = !matches!(&c, Confirm::Restore(_, Err(_)));
+        let mut act = 0u8;
+        let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("{} · {}", b.at, details(b))).color(p.fg2));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg3)).wrap());
+            match &c {
+                Confirm::Restore(_, Ok(s)) => {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(s).size(12.5).color(p.fg2));
+                }
+                Confirm::Restore(_, Err(e)) => {
+                    ui.add_space(8.0);
+                    error_line(ui, p, e);
+                }
+                Confirm::Delete(_) => {}
+            }
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let go = if danger {
+                    egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).stroke(egui::Stroke::new(1.0, kit::RED)).corner_radius(5)
+                } else {
+                    kit::primary(t("Khôi phục và mở lại"), p)
+                };
+                if ui.add_enabled(ok, go).clicked() {
+                    act = 1;
+                }
+                if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                    act = 2;
+                }
+            });
+        });
+        if r.should_close() && act == 0 {
+            act = 2;
+        }
+        match act {
+            1 => {
+                self.confirm = None;
+                self.listed = None;
+                match c {
+                    Confirm::Restore(b, _) => match stage_restore(&b.dir) {
+                        Ok(()) => return true,
+                        Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+                    },
+                    Confirm::Delete(b) => match delete_in(&self.root, &b) {
+                        Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xoá bản sao lưu {}", b.at))),
+                        Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+                    },
+                }
+            }
+            2 => self.confirm = None,
+            _ => {}
+        }
+        false
+    }
+}
+
+/// "PC-01 · 7 file · 12.3 KB".
+fn details(b: &Backup) -> String {
+    format!("{} · {}", b.machine, tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
+}
+
+/// One backup: date over computer, files and size; restore and delete on the right.
+fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<Confirm> {
+    let w = ui.available_width().max(240.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::hover());
+    if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 6.0, p.bg3);
+    }
+    let x = rect.left() + 8.0;
+    ui.painter().text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, &b.at, egui::FontId::proportional(13.0), p.fg);
+    let mut info = details(b);
+    if here {
+        info = tf(format!("{info} (máy này)"));
+    }
+    let info = kit::elide(ui, &info, w - 80.0, 11.5);
+    ui.painter().text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, info, egui::FontId::proportional(11.5), if here { p.fg2 } else { p.fg3 });
+    let del = egui::Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), egui::vec2(24.0, 24.0));
+    let res = del.translate(egui::vec2(-28.0, 0.0));
+    let mut out = None;
+    for (r, icon, tip, which) in [(res, "history", t("Khôi phục bản sao lưu này…"), 0), (del, "trash", t("Xoá bản sao lưu này…"), 1)] {
+        let resp = ui.interact(r, ui.scope_id().with(("backup-row", &b.dir, which)), egui::Sense::click());
+        let (h, _) = kit::anim(ui, &resp);
+        if h > 0.0 {
+            ui.painter().rect_filled(r, 6.0, kit::mix(p.bg3, crate::theme::bg4(p), h));
+        }
+        let col = if which == 1 { kit::mix(p.fg2, kit::RED, h) } else { kit::mix(p.fg2, p.accent, h) };
+        crate::icons::paint(ui, r, icon, 15.0, col);
+        if resp.on_hover_text(tip).clicked() {
+            out = Some(if which == 0 { Confirm::Restore(b.clone(), check(&b.dir)) } else { Confirm::Delete(b.clone()) });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn base(name: &str) -> PathBuf {
+        let b = std::env::temp_dir().join(format!("devsuite-bk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&b);
+        b
+    }
+
     #[test]
-    fn backup_and_restore() {
-        let base = std::env::temp_dir().join(format!("devsuite-bk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+    fn idle_math() {
+        assert!(idle_due(10 * 60_000, 0, 10));
+        assert!(!idle_due(10 * 60_000 - 1, 0, 10));
+        assert!(!idle_due(u64::MAX, 0, 0));
+        // `last` after `now` (input counted this frame) is never idle.
+        assert!(!idle_due(5, 10, 1));
+        assert_eq!(input_at(5000, 4000), 4000);
+        // The 32-bit tick wrapped since that input.
+        assert_eq!(input_at((1u64 << 32) + 16, u32::MAX - 15), (1u64 << 32) + 16 - 32);
+        // Input between the two reads: a tick just ahead of `now`.
+        assert_eq!(input_at(5000, 5001), 5000);
+    }
+
+    #[test]
+    fn names_and_rotation() {
+        assert!(is_stamp("2026-12-12_093000"));
+        assert!(is_stamp("2026-12-12_093000-2"));
+        assert!(!is_stamp("2026-12-12_093000-"));
+        assert!(!is_stamp("2026-12-12"));
+        assert!(!is_stamp(".tmp-2026-12-12_093000"));
+        assert!(!is_stamp("2026-12-12_0930ab"));
+        let names = vec!["2026-01-03_000000".to_string(), "2026-01-01_000000".into(), "2026-01-02_000000".into(), "2026-01-02_000000-2".into()];
+        assert_eq!(beyond_keep(names.clone(), 2), vec!["2026-01-02_000000".to_string(), "2026-01-01_000000".into()]);
+        assert!(beyond_keep(names, 10).is_empty());
+        assert_eq!(fmt_size(0), "0 B");
+        assert_eq!(fmt_size(1023), "1023 B");
+        assert_eq!(fmt_size(1536), "1.5 KB");
+        assert_eq!(fmt_size(5 * 1024 * 1024), "5.0 MB");
+        let now = chrono::NaiveDateTime::parse_from_str("2026-12-12 10:00", "%Y-%m-%d %H:%M").unwrap();
+        assert!(is_recent("2026-12-12 09:30", now, 20));
+        assert!(!is_recent("2026-12-11 13:00", now, 20));
+        assert!(!is_recent("2026-12-14 10:00", now, 20));
+        assert!(!is_recent("garbage", now, 20));
+    }
+
+    #[test]
+    fn secrets_are_removed() {
+        for k in ["password", "Password", "has_password", "passphrase", "secret", "sslpassword", "apiKey", "token", "privateKey", "pwd"] {
+            assert!(secret_key(k), "{k}");
+        }
+        for k in ["private_key_path", "keyPath", "name", "host", "auth", "user"] {
+            assert!(!secret_key(k), "{k}");
+        }
+        assert_eq!(redact_url("mongodb://bob:s3cr3t@db.local:27017/app?authSource=admin&password=x").as_deref(), Some("mongodb://bob@db.local:27017/app?authSource=admin"));
+        assert_eq!(redact_url("redis://:pw@h:6379").as_deref(), Some("redis://@h:6379"));
+        assert_eq!(redact_url("x://h/p?token=1").as_deref(), Some("x://h/p"));
+        assert_eq!(redact_url("postgres://db/x"), None);
+        assert_eq!(redact_url("https://h/a@b?q=1"), None);
+        assert_eq!(redact_url("C:\\data"), None);
+        let mut v = json!({ "version": 1, "connections": [{ "id": "a", "password": "enc:v1:xx", "has_password": true, "url": "mysql://u:p@h/db",
+            "ssh": { "password": "p", "passphrase": "q", "private_key_path": "C:/k" }, "options": { "sslpassword": "s", "connect_timeout": "5" } }] });
+        scrub(&mut v);
+        let s = v.to_string();
+        assert!(!s.contains("password") && !s.contains("passphrase") && !s.contains(":p@"), "{s}");
+        assert!(s.contains("private_key_path") && s.contains("connect_timeout") && s.contains("mysql://u@h/db"), "{s}");
+    }
+
+    #[test]
+    fn merge_adds_only_missing() {
+        let mut ours = vec![json!({ "id": "a", "name": "mine" })];
+        let n = merge_by_id(&mut ours, &[json!({ "id": "a", "name": "theirs" }), json!({ "id": "b" }), json!({ "name": "no id" })]);
+        assert_eq!(n, 1);
+        assert_eq!(ours.len(), 2);
+        assert_eq!(ours[0]["name"], "mine");
+    }
+
+    /// Writes this PC's data: settings, a host with a DPAPI secret, a connection with a password.
+    fn seed(data: &Path, strata: &Path) {
         std::fs::create_dir_all(data.join("linux")).unwrap();
         std::fs::create_dir_all(strata.parent().unwrap()).unwrap();
         std::fs::write(data.join("native.json"), r#"{"preset":"dark"}"#).unwrap();
-        std::fs::write(data.join("linux/hosts.json"), "[]").unwrap();
-        std::fs::write(&strata, r#"{"version":1,"connections":[{"id":"a","name":"A","password":"enc:v1:xx","ssh":{"password":"p"}}]}"#).unwrap();
-        std::env::set_var("DEVSUITE_NATIVE_DATA_DIR", &data);
-        std::env::set_var("DEVSUITE_NATIVE_STRATA_DIR", strata.parent().unwrap());
-        let dir = make(&root).unwrap();
-        let saved = std::fs::read_to_string(dir.join(STRATA)).unwrap();
-        assert!(!saved.contains("password") && saved.contains("\"A\""), "{saved}");
-        assert_eq!(list(&root).len(), 1);
-        assert!(recent(&root, 1));
-        // Another computer: no connections yet, other settings.
+        std::fs::write(data.join("native-git.json"), "{ broken").unwrap();
+        std::fs::write(data.join(HOSTS), r#"[{"id":"h1","name":"web","host":"10.0.0.1","user":"root","secret":"01000000d08c9ddf"}]"#).unwrap();
+        std::fs::write(strata, r#"{"version":1,"connections":[{"id":"a","name":"A","kind":"mysql","password":"enc:v1:xx","has_password":true,"ssh":{"password":"p"}}]}"#).unwrap();
+    }
+
+    #[test]
+    fn backup_and_restore() {
+        let base = base("rt");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        // No secret leaves the PC; the broken file is left out instead of copied.
+        let conns = std::fs::read_to_string(dir.join(STRATA)).unwrap();
+        assert!(!conns.contains("password") && conns.contains("\"A\""), "{conns}");
+        let hosts = std::fs::read_to_string(dir.join(HOSTS_BAK)).unwrap();
+        assert!(!hosts.contains("secret") && hosts.contains("web"), "{hosts}");
+        assert!(!dir.join(HOSTS).exists() && !dir.join("native-git.json").exists());
+        let all = list(&root);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].machine.as_str(), all[0].files), ("PC1", 3));
+        assert!(all[0].bytes > 0);
+
+        // Another computer: its own host and settings.
         let other = base.join("other");
         let ostrata = other.join("strata.json");
-        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(other.join("linux")).unwrap();
         std::fs::write(other.join("native.json"), r#"{"preset":"white"}"#).unwrap();
+        std::fs::write(other.join(HOSTS), r#"[{"id":"h9","name":"db","secret":"abcd"}]"#).unwrap();
         let note = restore(&dir, &other, &ostrata).unwrap();
-        assert!(note.contains('2') && note.contains('1'), "{note}");
+        assert!(note.contains("1 file") && note.contains("1 máy") && note.contains("1 kết nối"), "{note}");
         assert!(std::fs::read_to_string(other.join("native.json")).unwrap().contains("dark"));
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(other.join(HOSTS)).unwrap()).unwrap();
+        assert_eq!(h.as_array().unwrap().len(), 2);
+        // Its own host keeps its secret; the added one comes without.
+        assert_eq!(h[0]["secret"], "abcd");
+        assert!(h[1].get("secret").is_none());
         assert!(std::fs::read_to_string(&ostrata).unwrap().contains("\"a\""));
-        // The replaced file was kept.
+        // The replaced files were kept.
         let kept = std::fs::read_dir(other.join("before-restore")).unwrap().next().unwrap().unwrap().path();
         assert!(std::fs::read_to_string(kept.join("native.json")).unwrap().contains("white"));
-        // Restoring again adds no duplicate connection.
+        assert!(std::fs::read_to_string(kept.join(HOSTS)).unwrap().contains("h9"));
+        // Again: nothing doubles.
         restore(&dir, &other, &ostrata).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&ostrata).unwrap()).unwrap();
         assert_eq!(v["connections"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bad_backups_change_nothing() {
+        let base = base("bad");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("native.json"), r#"{"preset":"white"}"#).unwrap();
+        let ostrata = other.join("strata.json");
+        // A listed file not synced yet.
+        std::fs::remove_file(dir.join(HOSTS_BAK)).unwrap();
+        assert!(restore(&dir, &other, &ostrata).is_err());
+        // A damaged file.
+        std::fs::write(dir.join(HOSTS_BAK), "[").unwrap();
+        assert!(restore(&dir, &other, &ostrata).is_err());
+        // A newer format.
+        std::fs::write(dir.join(HOSTS_BAK), "[]").unwrap();
+        let m = std::fs::read_to_string(dir.join(MANIFEST)).unwrap().replace("\"version\": 2", "\"version\": 99");
+        std::fs::write(dir.join(MANIFEST), m).unwrap();
+        assert!(restore(&dir, &other, &ostrata).is_err());
+        // Nothing was touched.
+        assert!(std::fs::read_to_string(other.join("native.json")).unwrap().contains("white"));
+        assert!(!other.join("before-restore").exists() && !ostrata.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rotation_and_delete() {
+        let base = base("rot");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        let first = make_in(&root, &data, &strata, "PC1", "2026-01-01_000000", "2026-01-01 00:00", None).unwrap();
+        for i in 1..=KEEP + 2 {
+            // The oldest is waiting to be restored: it stays.
+            make_in(&root, &data, &strata, "PC1", &format!("2026-01-01_0000{i:02}"), "2026-01-01 00:00", Some(&first)).unwrap();
+        }
+        let mine = list(&root);
+        assert_eq!(mine.len(), KEEP + 1);
+        assert!(mine.iter().any(|b| b.dir == first));
+        // Same second: a second folder, not an overwrite.
+        let a = make_in(&root, &data, &strata, "PC2", "2026-01-02_000000", "2026-01-02 00:00", None).unwrap();
+        let b = make_in(&root, &data, &strata, "PC2", "2026-01-02_000000", "2026-01-02 00:00", None).unwrap();
+        assert_ne!(a, b);
+        // A folder without manifest is no backup.
+        std::fs::create_dir_all(root.join("PC2").join("2026-01-03_000000")).unwrap();
+        assert_eq!(list(&root).iter().filter(|x| x.machine == "PC2").count(), 2);
+        let bk = list(&root).into_iter().find(|x| x.dir == a).unwrap();
+        delete_in(&root, &bk).unwrap();
+        assert!(!a.exists());
+        let fake = Backup { dir: base.join("data"), machine: String::new(), at: String::new(), files: 0, bytes: 0 };
+        assert!(delete_in(&root, &fake).is_err());
+        assert!(data.join("native.json").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
