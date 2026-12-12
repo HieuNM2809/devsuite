@@ -67,11 +67,16 @@ macro_rules! pages {
 }
 
 pages! {
+    Json,     tb_json,     "json",     "braces",   "JSON",                "Định dạng, kiểm tra, truy vấn, đổi CSV, sinh kiểu", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
+    Regex,    tb_regex,    "regex",    "regex",    "Kiểm tra Regex",      "Thử biểu thức chính quy, thay thế, tách, giải thích", Text;
     Diff,     tb_diff,     "diff",     "diff",     "So sánh văn bản",     "Diff hai đoạn văn bản hoặc hai tệp",        Text;
     Sysmon,   tb_sysmon,   "sysmon",   "activity", "Giám sát hệ thống",   "CPU, bộ nhớ, tiến trình, cổng đang mở",     System;
+    Env,      tb_env,      "env",      "sliders",  "Biến môi trường",     "Biến môi trường, PATH, tìm lệnh, phiên bản công cụ", System;
     Color,    tb_color,    "color",    "color",    "Màu sắc",             "Chọn màu, đổi định dạng, độ tương phản",    Design;
+    Image,    tb_image,    "image",    "image",    "Ảnh",                 "Xem, đổi cỡ, cắt, đổi định dạng, data URI, SVG", Design;
+    Qr,       tb_qr,       "qr",       "qr",       "Mã QR",               "Tạo mã QR cho văn bản, Wi-Fi, danh bạ", Design;
     Notes,    tb_notes,    "notes",    "note",     "Ghi chú",             "Ghi chú Markdown và việc cần làm",          Notes;
     Snippets, tb_snippets, "snippets", "snippet",  "Đoạn mã",             "Kho đoạn mã, lệnh hay dùng",                Notes;
 }
