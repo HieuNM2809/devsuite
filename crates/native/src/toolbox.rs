@@ -70,6 +70,7 @@ pages! {
     Json,     tb_json,     "json",     "braces",   "JSON",                "Định dạng, kiểm tra, truy vấn, đổi CSV, sinh kiểu", Dev;
     Calc,     tb_calc,     "calc",     "calculator", "Máy tính lập trình", "Biểu thức, hệ cơ số, bit, dung lượng, thời gian", Dev;
     Format,   tb_format,   "format",   "brackets", "Định dạng mã",        "SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON", Dev;
+    Fake,     tb_fake,     "fake",     "table",    "Dữ liệu mẫu",         "Sinh dữ liệu giả: JSON, CSV, SQL INSERT, Markdown", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
     Text,     tb_text,     "text",     "text",     "Xử lý văn bản",       "Đổi chữ hoa/thường, bỏ dấu, sắp xếp dòng, tìm thay, lorem", Text;
