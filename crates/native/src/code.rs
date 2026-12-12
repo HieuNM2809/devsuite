@@ -102,6 +102,22 @@ enum Body {
     Image,
     /// Rendered view of another tab (Markdown, Mermaid, SVG).
     Preview(u64),
+    /// Side by side: the file at HEAD against the open tab `src` (live).
+    Changes(Box<Changes>),
+}
+
+struct Changes {
+    src: u64,
+    /// HEAD's text; `None` while loading.
+    head: Option<String>,
+    error: Option<String>,
+    rows: Vec<DRow>,
+    /// Hash of the texts the rows were made from.
+    key: u64,
+    starts: Vec<usize>,
+    /// Scroll to this row on the next frame.
+    jump: Option<usize>,
+    cur: usize,
 }
 
 struct Doc {
@@ -131,6 +147,8 @@ struct Doc {
     extra: Vec<(usize, usize)>,
     /// Scroll the caret into view on the next frame: the TextEdit only does it for its own edits.
     follow: bool,
+    /// Editor groups showing this tab (bit 0: left, bit 1: right); 0 until placed.
+    groups: u8,
 }
 
 impl Doc {
@@ -159,6 +177,7 @@ impl Doc {
             saving: false,
             extra: vec![],
             follow: false,
+            groups: 0,
         }
     }
     fn is_text(&self) -> bool {
@@ -203,6 +222,7 @@ enum Job {
     Top,
     Status,
     Diff { id: u64 },
+    Show { id: u64 },
     Commit,
     Branch,
     Files,
@@ -217,7 +237,7 @@ enum Modal {
     Rename { path: PathBuf, name: String },
     Delete { path: PathBuf, dir: bool },
     CloseDirty { id: u64 },
-    ReplaceAll,
+    ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -290,6 +310,12 @@ enum Cmd {
     AutoSave,
     Preview,
     TrimOnSave,
+    Split,
+    MoveToOtherGroup,
+    FocusLeft,
+    FocusRight,
+    Outline,
+    OpenChanges,
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -311,6 +337,10 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("View: Source Control", "Ctrl+Shift+G", Cmd::Scm),
     ("View: Bật/tắt Word Wrap", "Alt+Z", Cmd::Wrap),
     ("View: Bật/tắt Minimap", "", Cmd::Minimap),
+    ("View: Tách editor sang phải", "Ctrl+\\", Cmd::Split),
+    ("View: Chuyển editor sang nhóm bên kia", "Ctrl+Alt+→", Cmd::MoveToOtherGroup),
+    ("View: Focus nhóm editor bên trái", "", Cmd::FocusLeft),
+    ("View: Focus nhóm editor bên phải", "", Cmd::FocusRight),
     ("View: Tăng cỡ chữ", "Ctrl+=", Cmd::FontUp),
     ("View: Giảm cỡ chữ", "Ctrl+-", Cmd::FontDown),
     ("Editor: Đi tới dòng…", "Ctrl+G", Cmd::GotoLine),
@@ -327,9 +357,11 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Thụt lề dòng", "Ctrl+]", Cmd::IndentLine),
     ("Editor: Giảm thụt lề dòng", "Ctrl+[", Cmd::OutdentLine),
     ("Editor: Nối dòng", "Ctrl+J", Cmd::JoinLines),
+    ("Editor: Đi tới symbol…", "Ctrl+Shift+O", Cmd::Outline),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
     ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
     ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
+    ("Git: Mở thay đổi của file (so với HEAD)", "", Cmd::OpenChanges),
     ("Git: Mở repository trong Git", "", Cmd::OpenInGit),
     ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
     ("Markdown: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
@@ -350,8 +382,17 @@ pub struct Code {
     font: f32,
     wrap: bool,
     minimap: bool,
-    /// Scroll the editor to this offset on the next frame (minimap click).
-    mm_scroll: Option<f32>,
+    /// Scroll the editor of this group to this offset on the next frame (minimap click).
+    mm_scroll: Option<(usize, f32)>,
+    /// Two editor groups side by side.
+    split: bool,
+    /// The focused group (0: left, 1: right); `active` is its tab, `other` the other group's.
+    fg: usize,
+    other: Option<u64>,
+    /// Where the groups were drawn last frame (tab drops, focus clicks).
+    group_rects: [egui::Rect; 2],
+    /// A tab being dragged: (doc, from group).
+    drag_tab: Option<(u64, usize)>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
     demo_multi: Option<String>,
     auto_save: AutoSave,
@@ -414,6 +455,39 @@ fn mtime_ms(p: &Path) -> Option<u64> {
 
 fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+}
+
+/// Trailing whitespace is meaningful in Markdown (two spaces: a line break) and in diffs and
+/// patches (an empty context line is one space): those keep it on save.
+fn trims_on_save(lang: Lang, path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    !matches!(lang, Lang::Markdown | Lang::Diff) && !matches!(ext.as_str(), "md" | "markdown" | "diff" | "patch")
+}
+
+/// The tab to show once `id` leaves `list`: the next one, else the previous one.
+fn neighbor(list: &[u64], id: u64) -> Option<u64> {
+    match list.iter().position(|x| *x == id) {
+        Some(i) => list.get(i + 1).or(i.checked_sub(1).and_then(|j| list.get(j))).copied(),
+        None => list.first().copied(),
+    }
+}
+
+/// The TextEdit of tab `id` in editor group `g` (each group keeps its own caret and scroll).
+fn ed_key(id: u64, g: usize) -> egui::Id {
+    if g == 0 {
+        egui::Id::NULL.with(("code-ed", id))
+    } else {
+        egui::Id::NULL.with(("code-ed", id, g))
+    }
+}
+
+fn text_hash(parts: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn byte_of(t: &str, ci: usize) -> usize {
@@ -623,6 +697,11 @@ impl Code {
             wrap: s.wrap,
             minimap: s.minimap,
             mm_scroll: None,
+            split: false,
+            fg: 0,
+            other: None,
+            group_rects: [egui::Rect::NOTHING; 2],
+            drag_tab: None,
             demo_multi: None,
             auto_save: s.auto_save,
             trim_ws: s.trim_ws,
@@ -920,7 +999,8 @@ impl Code {
         }
         // A new preview tab takes the place of the old one (unless that one was edited).
         if preview {
-            if let Some(i) = self.docs.iter().position(|x| x.preview && !x.dirty) {
+            let bit = 1u8 << self.fg;
+            if let Some(i) = self.docs.iter().position(|x| x.preview && !x.dirty && (x.groups == 0 || x.groups == bit)) {
                 self.docs[i] = d;
                 return id;
             }
@@ -937,14 +1017,14 @@ impl Code {
 
     /// `auto`: an auto save, which leaves the trailing whitespace of the caret's line alone.
     fn save_ex(&mut self, ctx: &egui::Context, id: u64, auto: bool) {
-        let trim = self.trim_ws;
+        let (trim, fg) = (self.trim_ws, self.fg);
         let Some(d) = self.doc_mut(id) else { return };
         if !d.is_text() || d.saving {
             return;
         }
         // Two spaces end a line break in Markdown: its whitespace is kept.
-        if trim && d.path.is_some() && d.lang != Lang::Markdown {
-            let ed = egui::Id::NULL.with(("code-ed", id));
+        if trim && d.path.as_deref().is_some_and(|p| trims_on_save(d.lang, p)) {
+            let ed = ed_key(id, fg);
             let sel = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
             let keep = auto.then(|| line_col(&d.text, sel.1.min(d.text.chars().count())).0);
             if let Some((text, new_sel)) = trim_trailing(&d.text, sel, keep) {
@@ -959,7 +1039,7 @@ impl Code {
             let dir = self.root.clone();
             let p = backend::spawn(ctx, async move {
                 let r = tokio::task::spawn_blocking(move || {
-                    let mut f = rfd::FileDialog::new().set_title("Save As").set_file_name(format!("{name}.txt"));
+                    let mut f = rfd::FileDialog::new().set_title(crate::i18n::t("Lưu thành")).set_file_name(format!("{name}.txt"));
                     if let Some(d) = dir {
                         f = f.set_directory(d);
                     }
@@ -994,9 +1074,14 @@ impl Code {
             self.modal = Some(Modal::CloseDirty { id });
             return;
         }
+        let list = self.group_ids(self.fg);
         self.docs.remove(i);
+        if self.other == Some(id) {
+            self.other = None;
+        }
         if self.active == Some(id) {
-            self.active = self.docs.get(i.min(self.docs.len().saturating_sub(1))).map(|d| d.id);
+            self.active = neighbor(&list, id);
+            self.normalize_groups();
             if let Some(a) = self.active {
                 if let Some(d) = self.doc_mut(a) {
                     let c = d.last_cursor.map(|c| c.0).unwrap_or(0);
@@ -1011,12 +1096,125 @@ impl Code {
     }
 
     fn cycle(&mut self, step: i32) {
-        if self.docs.is_empty() {
+        let list = self.group_ids(self.fg);
+        if list.is_empty() {
             return;
         }
-        let i = self.active.and_then(|a| self.docs.iter().position(|d| d.id == a)).unwrap_or(0) as i32;
-        let n = self.docs.len() as i32;
-        self.active = Some(self.docs[((i + step).rem_euclid(n)) as usize].id);
+        let i = self.active.and_then(|a| list.iter().position(|d| *d == a)).unwrap_or(0) as i32;
+        let n = list.len() as i32;
+        self.active = Some(list[((i + step).rem_euclid(n)) as usize]);
+    }
+
+    // ------------------------------------------------------------------ editor groups
+
+    /// The tabs of group `g`, in tab order.
+    fn group_ids(&self, g: usize) -> Vec<u64> {
+        let bit = 1u8 << g;
+        self.docs.iter().filter(|d| d.groups & bit != 0 || (d.groups == 0 && g == self.fg)).map(|d| d.id).collect()
+    }
+
+    /// Makes group `g` the focused one: `active` and `other` trade places.
+    fn focus_group(&mut self, g: usize) {
+        if self.split && g != self.fg && g < 2 {
+            std::mem::swap(&mut self.active, &mut self.other);
+            self.fg = g;
+        }
+    }
+
+    /// Keeps the groups consistent: every tab in a group, no empty group while split, the
+    /// active tab shown in the focused group.
+    fn normalize_groups(&mut self) {
+        let bit = 1u8 << self.fg;
+        for d in self.docs.iter_mut().filter(|d| d.groups == 0) {
+            d.groups = bit;
+        }
+        let exists = |c: &Code, id: Option<u64>| id.filter(|a| c.docs.iter().any(|d| d.id == *a));
+        if self.split {
+            let has = |g: usize| self.docs.iter().any(|d| d.groups & (1 << g) != 0);
+            if !has(0) || !has(1) {
+                self.active = exists(self, self.active).or(exists(self, self.other));
+                self.split = false;
+            }
+        }
+        if !self.split {
+            for d in self.docs.iter_mut() {
+                d.groups = 1;
+            }
+            self.fg = 0;
+            self.other = None;
+        }
+        let bit = 1u8 << self.fg;
+        self.active = exists(self, self.active);
+        if let Some(d) = self.active.and_then(|a| self.docs.iter_mut().find(|d| d.id == a)) {
+            d.groups |= bit;
+        }
+        if self.active.is_none() {
+            self.active = self.group_ids(self.fg).first().copied();
+        }
+        if self.split {
+            let og = 1 - self.fg;
+            let list = self.group_ids(og);
+            if self.other.is_none_or(|o| !list.contains(&o)) {
+                self.other = list.first().copied();
+            }
+        }
+    }
+
+    /// Ctrl+\: shows the active tab in the other group too (opening the right group if needed).
+    fn split_editor(&mut self) {
+        self.normalize_groups();
+        let Some(a) = self.active else { return };
+        let to = if self.split { 1 - self.fg } else { 1 };
+        self.split = true;
+        if let Some(d) = self.doc_mut(a) {
+            d.groups |= 1 << to;
+        }
+        self.focus_group(to);
+        self.active = Some(a);
+        self.normalize_groups();
+    }
+
+    /// Moves a tab from group `from` to group `to` (opening the split if needed).
+    fn move_to_group(&mut self, id: u64, from: usize, to: usize) {
+        if from == to || to > 1 {
+            return;
+        }
+        let list = self.group_ids(from);
+        let Some(d) = self.doc_mut(id) else { return };
+        d.groups = (d.groups & !(1 << from)) | (1 << to);
+        self.split = true;
+        let next = neighbor(&list, id);
+        if from == self.fg {
+            if self.active == Some(id) {
+                self.active = next;
+            }
+        } else if self.other == Some(id) {
+            self.other = next;
+        }
+        self.focus_group(to);
+        self.active = Some(id);
+        self.normalize_groups();
+        self.persist();
+    }
+
+    /// Closes a tab in the focused group: only takes it out of the group while the other group
+    /// still shows it, else closes it (asking about unsaved changes).
+    fn close_tab(&mut self, id: u64) {
+        let bit = 1u8 << self.fg;
+        let shared = self.split && self.docs.iter().any(|d| d.id == id && d.groups & bit != 0 && d.groups & !bit != 0);
+        if !shared {
+            self.close(id, false);
+            return;
+        }
+        let list = self.group_ids(self.fg);
+        if let Some(d) = self.doc_mut(id) {
+            d.groups &= !bit;
+        }
+        if self.active == Some(id) {
+            self.active = neighbor(&list, id);
+        }
+        self.normalize_groups();
+        self.persist();
     }
 
     fn reveal_in_tree(&mut self, p: &Path) {
@@ -1079,9 +1277,16 @@ impl Code {
         self.jobs.push((Job::Search, backend::get(ctx, &url)));
     }
 
-    fn replace_in_folder(&mut self, ctx: &egui::Context) {
+    /// The preview of "replace all", for the confirmation.
+    fn replace_modal(&self) -> Modal {
+        let files: Vec<(PathBuf, Vec<(usize, String)>)> = self.s_results.iter().map(|f| (f.path.clone(), f.hits.iter().map(|h| (h.line, h.text.clone())).collect())).collect();
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
-        let paths: Vec<String> = self.s_results.iter().filter(|f| !dirty.iter().any(|d| same_path(d, &f.path))).map(|f| f.path.to_string_lossy().into_owned()).collect();
+        let plan = plan_replace(&files, &dirty, &self.sq, &self.srep, self.s_re, self.s_case, self.s_word);
+        let on = vec![true; plan.as_ref().map(Vec::len).unwrap_or(0)];
+        Modal::ReplaceAll { plan, on }
+    }
+
+    fn replace_in_folder(&mut self, ctx: &egui::Context, paths: Vec<String>) {
         let body = json!({ "q": self.sq, "replacement": self.srep, "paths": paths, "case": self.s_case, "word": self.s_word, "regex": self.s_re });
         self.jobs.push((Job::Replace, backend::post(ctx, "/fs/replace", body)));
     }
@@ -1161,6 +1366,9 @@ impl Code {
                         d.mtime = v["mtime"].as_u64().unwrap_or(0);
                         d.indent = detect_indent(&d.text);
                         d.body = Body::Text;
+                        if d.lang == Lang::Plain {
+                            d.lang = Lang::detect(None, &d.text);
+                        }
                         if let Some(t) = draft.filter(|t| *t != d.text) {
                             d.text = t;
                             d.dirty = true;
@@ -1330,6 +1538,18 @@ impl Code {
                     d.body = Body::Diff(lines);
                 }
             }
+            Job::Show { id } => {
+                let Some(d) = self.doc_mut(id) else { return };
+                let Body::Changes(c) = &mut d.body else { return };
+                match r {
+                    Ok(v) if v["binary"].as_bool() == Some(true) => c.error = Some(crate::i18n::t("File nhị phân: không so sánh được.").into()),
+                    Ok(v) if v["tooLarge"].as_bool() == Some(true) => c.error = Some(crate::i18n::t("File quá lớn để so sánh.").into()),
+                    // Not in HEAD (a new file): everything is added.
+                    Ok(v) => c.head = Some(v["content"].as_str().unwrap_or("").replace("\r\n", "\n")),
+                    Err(e) => c.error = Some(e),
+                }
+                c.key = 0;
+            }
             Job::Commit => match r {
                 Ok(_) => {
                     self.scm_msg.clear();
@@ -1433,9 +1653,28 @@ impl Code {
             Cmd::CloseFolder => self.close_folder(),
             Cmd::CloseEditor => {
                 if let Some(a) = self.active {
-                    self.close(a, false);
+                    self.close_tab(a);
                 }
             }
+            Cmd::Split => self.split_editor(),
+            Cmd::MoveToOtherGroup => {
+                if let Some(a) = self.active {
+                    let from = self.fg;
+                    self.move_to_group(a, from, if self.split { 1 - from } else { 1 });
+                }
+            }
+            Cmd::FocusLeft | Cmd::FocusRight => {
+                self.focus_group(if matches!(c, Cmd::FocusLeft) { 0 } else { 1 });
+                if let Some(a) = self.active.filter(|_| self.active_doc().is_some_and(|d| d.is_text())) {
+                    ctx.memory_mut(|m| m.request_focus(ed_key(a, self.fg)));
+                }
+            }
+            Cmd::Outline => {
+                if self.active_doc().is_some_and(|d| d.is_text()) {
+                    self.quick = Some(Quick { mode: QMode::Files, q: "@".into(), sel: 0, focus: true });
+                }
+            }
+            Cmd::OpenChanges => self.open_changes(ctx),
             Cmd::CloseAll => {
                 for id in self.docs.iter().map(|d| d.id).collect::<Vec<_>>() {
                     self.close(id, false);
@@ -1512,10 +1751,11 @@ impl Code {
             }
             Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines => {
                 if let Some(a) = self.active {
+                    let fg = self.fg;
                     if let Some(d) = self.doc_mut(a) {
                         // From the palette the editor has lost the keyboard: work on its last selection, then give the keyboard back.
                         if let (true, Some((head, anchor))) = (d.is_text(), d.last_cursor) {
-                            let ed = egui::Id::NULL.with(("code-ed", d.id));
+                            let ed = ed_key(d.id, fg);
                             line_cmd(ctx, ed, d, c, (anchor, head));
                             ctx.memory_mut(|m| m.request_focus(ed));
                         }
@@ -1549,6 +1789,33 @@ impl Code {
                 self.persist();
             }
         }
+    }
+
+    /// Opens (or shows) the side-by-side diff of the active file against its git HEAD.
+    fn open_changes(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.active_doc() else { return };
+        if matches!(src.body, Body::Changes(_)) {
+            return;
+        }
+        let (Some(path), true) = (src.path.clone(), src.is_text()) else {
+            self.toast(crate::i18n::t("Chỉ so sánh được file văn bản đã lưu trên đĩa"), false);
+            return;
+        };
+        let src_id = src.id;
+        if let Some(d) = self.docs.iter().find(|d| matches!(&d.body, Body::Changes(c) if c.src == src_id)) {
+            self.active = Some(d.id);
+            return;
+        }
+        let id = self.new_id();
+        let mut d = Doc::new(id, None, format!("{} (HEAD ↔ Working)", file_name(&path)));
+        d.lang = Lang::from_path(&path);
+        d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0 }));
+        let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
+        self.docs.insert(at, d);
+        self.active = Some(id);
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let p = backend::post(ctx, "/git/show", json!({ "repo": dir, "rev": "HEAD", "path": format!("./{}", file_name(&path)) }));
+        self.jobs.push((Job::Show { id }, p));
     }
 
     /// Opens (or shows) the rendered view of the active Markdown / Mermaid / SVG tab, next to it.
@@ -1618,6 +1885,20 @@ impl Code {
             }
             if i.consume_key(cs, Key::V) {
                 cmds.push(Some(Cmd::Preview));
+            }
+            if i.consume_key(cs, Key::O) {
+                cmds.push(Some(Cmd::Outline));
+            }
+            if i.consume_key(ctrl, Key::Backslash) {
+                cmds.push(Some(Cmd::Split));
+            }
+            let ca = Modifiers::COMMAND | Modifiers::ALT;
+            if i.consume_key(ca, Key::ArrowRight) {
+                if !self.split || self.fg == 0 {
+                    cmds.push(Some(Cmd::MoveToOtherGroup));
+                }
+            } else if i.consume_key(ca, Key::ArrowLeft) && self.split && self.fg == 1 {
+                cmds.push(Some(Cmd::MoveToOtherGroup));
             }
             if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S) {
                 cmds.push(Some(Cmd::SaveAll));
@@ -2086,7 +2367,7 @@ impl Code {
             self.run_search(ctx);
         }
         if replace && !self.s_results.is_empty() {
-            self.modal = Some(Modal::ReplaceAll);
+            self.modal = Some(self.replace_modal());
         }
         let mut open: Option<(PathBuf, usize, usize, usize)> = None;
         let root = self.root.clone();
@@ -2251,35 +2532,116 @@ impl Code {
 
     fn center_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         if self.docs.is_empty() {
+            self.split = false;
+            self.fg = 0;
+            self.other = None;
+            self.drag_tab = None;
             self.welcome_ui(ui, p, ctx, actions);
             return;
         }
-        if self.active.is_none_or(|a| !self.docs.iter().any(|d| d.id == a)) {
-            self.active = self.docs.first().map(|d| d.id);
-        }
-        self.tabs_ui(ui, p, ctx);
-        let Some(id) = self.active else { return };
-        // Breadcrumb.
-        let crumb = self.active_doc().map(|d| match &d.path {
-            Some(path) => self.rel(path).split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ›  "),
-            None => d.name.clone(),
-        });
-        let can_preview = self.active_doc().is_some_and(previewable);
-        let mut want_preview = false;
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            ui.label(RichText::new(crumb.unwrap_or_default()).size(12.0).color(p.fg3));
-            if can_preview {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if ui.add(egui::Button::new(RichText::new(crate::i18n::t("⧉ Mở preview")).size(12.0)).corner_radius(6)).on_hover_text("Ctrl+Shift+V").clicked() {
-                        want_preview = true;
-                    }
-                });
+        self.normalize_groups();
+        let full = ui.available_rect_before_wrap();
+        let rects = if self.split {
+            let mid = full.center().x.round();
+            [egui::Rect::from_min_max(full.min, egui::pos2(mid, full.bottom())), egui::Rect::from_min_max(egui::pos2(mid + 1.0, full.top()), full.max)]
+        } else {
+            [full, egui::Rect::NOTHING]
+        };
+        // A click in the other group focuses it.
+        if self.split && self.quick.is_none() && self.modal.is_none() && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pt) = ctx.input(|i| i.pointer.interact_pos()) {
+                let g = 1 - self.fg;
+                if rects[g].contains(pt) {
+                    self.focus_group(g);
+                }
             }
+        }
+        self.group_rects = rects;
+        for g in 0..if self.split { 2 } else { 1 } {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rects[g]).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                ui.set_clip_rect(rects[g].intersect(ui.clip_rect()));
+                self.group_ui(ui, p, ctx, g);
+            });
+        }
+        if self.split {
+            ui.painter().vline(rects[0].right() + 0.5, full.y_range(), egui::Stroke::new(1.0, p.border));
+        }
+        self.tab_drop(ui, p, ctx, full);
+    }
+
+    /// Where a dragged tab goes: the other group, or a new right group when dropped on the
+    /// right third of a single group.
+    fn drop_target(&self, pt: egui::Pos2, full: egui::Rect) -> Option<usize> {
+        let (id, from) = self.drag_tab?;
+        if self.split {
+            let to = (0..2).find(|g| self.group_rects[*g].contains(pt))?;
+            (to != from).then_some(to)
+        } else {
+            let _ = id;
+            (self.docs.len() > 1 && full.contains(pt) && pt.x > full.right() - full.width() / 3.0).then_some(1)
+        }
+    }
+
+    fn tab_drop(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, full: egui::Rect) {
+        let Some((id, from)) = self.drag_tab else { return };
+        let pt = ctx.input(|i| i.pointer.latest_pos());
+        let target = pt.and_then(|pt| self.drop_target(pt, full));
+        if let Some(to) = target {
+            let r = if self.split { self.group_rects[to] } else { egui::Rect::from_min_max(egui::pos2(full.center().x, full.top()), full.max) };
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("code-tab-drop")));
+            painter.rect(r.shrink(2.0), 6.0, p.accent.gamma_multiply(0.12), egui::Stroke::new(1.5, p.accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        }
+        if let Some(pt) = pt {
+            let name = self.docs.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+            egui::Area::new(egui::Id::NULL.with("code-tab-ghost")).order(egui::Order::Tooltip).fixed_pos(pt + egui::vec2(12.0, 8.0)).interactable(false).show(ctx, |ui| {
+                egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                    ui.label(RichText::new(name).size(12.5).color(p.fg));
+                });
+            });
+        }
+        if ctx.input(|i| !i.pointer.any_down()) {
+            self.drag_tab = None;
+            if let Some(to) = target {
+                self.move_to_group(id, from, to);
+            }
+        }
+    }
+
+    fn group_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, g: usize) {
+        self.tabs_ui(ui, p, ctx, g);
+        let Some(id) = (if g == self.fg { self.active } else { self.other }) else { return };
+        let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
+        // Breadcrumb, and the tab's actions on the right.
+        let crumb = match &doc.path {
+            Some(path) => self.rel(path).split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ›  "),
+            None => doc.name.clone(),
+        };
+        let can_preview = previewable(doc);
+        let can_diff = doc.is_text() && doc.path.is_some() && (!doc.gutter.is_empty() || doc.dirty);
+        let mut want: Option<Cmd> = None;
+        ui.horizontal(|ui| {
+            ui.set_height(28.0);
+            ui.add_space(14.0);
+            let room = (ui.available_width() - 120.0).max(40.0);
+            ui.label(RichText::new(crate::kit::elide(ui, &crumb, room, 12.0)).size(12.0).color(p.fg3)).on_hover_text(&crumb);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if crate::kit::icon_btn(ui, p, "split", crate::i18n::t("Tách editor sang phải (Ctrl+\\)")).clicked() {
+                    want = Some(Cmd::Split);
+                }
+                if can_diff && crate::kit::icon_btn(ui, p, "changes", crate::i18n::t("Mở thay đổi (so với HEAD)")).clicked() {
+                    want = Some(Cmd::OpenChanges);
+                }
+                if can_preview && crate::kit::icon_btn(ui, p, "eye", crate::i18n::t("Mở preview (Ctrl+Shift+V)")).clicked() {
+                    want = Some(Cmd::Preview);
+                }
+            });
         });
-        if want_preview {
-            self.open_preview();
+        if let Some(c) = want {
+            self.focus_group(g);
+            self.active = Some(id);
+            self.run(ctx, c, &mut vec![]);
             return;
         }
         let rect = ui.available_rect_before_wrap();
@@ -2303,15 +2665,18 @@ impl Code {
                     }
                 });
             }
-            Body::Diff(_) => self.diff_ui(ui, p, idx),
+            Body::Diff(_) => self.diff_ui(ui, p, idx, g),
+            Body::Changes(_) => self.changes_ui(ui, p, ctx, idx, g),
             Body::Image => self.image_ui(ui, p, idx),
             Body::Preview(src) => {
                 let src = *src;
-                self.preview_ui(ui, p, ctx, src);
+                self.preview_ui(ui, p, ctx, src, g);
             }
             Body::Text => {
-                self.editor_ui(ui, p, ctx, idx);
-                self.find_ui(ui, p, ctx, idx, rect);
+                self.editor_ui(ui, p, ctx, idx, g);
+                if g == self.fg {
+                    self.find_ui(ui, p, ctx, idx, rect);
+                }
             }
         }
     }
@@ -2418,32 +2783,44 @@ impl Code {
         });
     }
 
-    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+    fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, g: usize) {
+        let shown_id = if g == self.fg { self.active } else { self.other };
+        let grp = g;
+        let focused = g == self.fg;
+        let bit = 1u8 << g;
+        let dragging = self.drag_tab.map(|x| x.0);
+        let mut drag_start = None;
         let mut activate = None;
         let mut close = None;
         let mut pin = None;
         let mut menu: Option<(u64, &'static str)> = None;
         egui::Frame::new().fill(p.panel).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::horizontal().id_salt("code-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for d in &self.docs {
-                        let on = Some(d.id) == self.active;
+                    for d in self.docs.iter().filter(|d| d.groups & bit != 0) {
+                        let on = Some(d.id) == shown_id;
                         let font = egui::FontId::proportional(13.0);
                         let badge = match d.body {
-                            Body::Diff(_) => Some(("±", Color32::from_rgb(0xa3, 0x71, 0xf7))),
+                            Body::Diff(_) | Body::Changes(_) => Some(("±", Color32::from_rgb(0xa3, 0x71, 0xf7))),
                             _ => None,
                         };
                         // Long names are cut; the full path is on hover.
                         let shown = crate::kit::elide(ui, &d.name, 220.0, 13.0);
                         let name_g = ui.painter().layout_no_wrap(shown.clone(), font.clone(), if on { p.fg } else { p.fg2 });
                         let w = 30.0 + name_g.size().x + 30.0;
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click_and_drag());
                         let hover = resp.hovered();
-                        if on {
+                        if resp.drag_started() {
+                            drag_start = Some(d.id);
+                        }
+                        if dragging == Some(d.id) {
+                            ui.painter().rect_filled(rect, 0.0, p.bg3);
+                        } else if on {
                             ui.painter().rect_filled(rect, 0.0, p.bg);
-                            ui.painter().hline(rect.x_range(), rect.top() + 1.0, egui::Stroke::new(2.0, p.accent));
+                            // The focused group's tab has the accent; the other group's a quiet line.
+                            ui.painter().hline(rect.x_range(), rect.top() + 1.0, egui::Stroke::new(2.0, if focused { p.accent } else { p.fg3.gamma_multiply(0.6) }));
                         } else if hover {
                             ui.painter().rect_filled(rect, 0.0, p.bg2);
                         }
@@ -2477,7 +2854,7 @@ impl Code {
                         if resp.middle_clicked() {
                             close = Some(d.id);
                         }
-                        if on && self.active_changed_scroll(ctx) {
+                        if on && focused && self.active_changed_scroll(ctx) {
                             resp.scroll_to_me(None);
                         }
                         let id = d.id;
@@ -2485,6 +2862,14 @@ impl Code {
                         resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
                             ui.set_min_width(190.0);
                             for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng tất cả"), "all")] {
+                                if ui.button(label).clicked() {
+                                    menu = Some((id, what));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let other = if grp == 0 { crate::i18n::t("Chuyển sang nhóm bên phải") } else { crate::i18n::t("Chuyển sang nhóm bên trái") };
+                            for (label, what) in [(crate::i18n::t("Tách sang phải"), "split"), (other, "move")] {
                                 if ui.button(label).clicked() {
                                     menu = Some((id, what));
                                     ui.close();
@@ -2505,6 +2890,12 @@ impl Code {
             });
         });
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+        if let Some(id) = drag_start {
+            self.drag_tab = Some((id, g));
+        }
+        if activate.is_some() || close.is_some() || pin.is_some() || menu.is_some() {
+            self.focus_group(g);
+        }
         if let Some(id) = activate {
             self.active = Some(id);
             if let Some(d) = self.doc_mut(id) {
@@ -2521,20 +2912,33 @@ impl Code {
             }
         }
         if let Some(id) = close {
-            self.close(id, false);
+            self.close_tab(id);
         }
         if let Some((id, what)) = menu {
             match what {
-                "close" => self.close(id, false),
+                "close" => self.close_tab(id),
                 "others" => {
-                    for x in self.docs.iter().map(|d| d.id).filter(|x| *x != id).collect::<Vec<_>>() {
-                        self.close(x, false);
+                    self.active = Some(id);
+                    for x in self.group_ids(g).into_iter().filter(|x| *x != id) {
+                        self.close_tab(x);
                         if self.modal.is_some() {
                             break;
                         }
                     }
                 }
-                "all" => self.run(ctx, Cmd::CloseAll, &mut vec![]),
+                "all" => {
+                    for x in self.group_ids(g) {
+                        self.close_tab(x);
+                        if self.modal.is_some() {
+                            break;
+                        }
+                    }
+                }
+                "split" => {
+                    self.active = Some(id);
+                    self.split_editor();
+                }
+                "move" => self.move_to_group(id, g, 1 - g.min(1)),
                 "copy" => {
                     if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
                         ctx.copy_text(p.display().to_string());
@@ -2598,7 +3002,7 @@ impl Code {
         }
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, src: u64) {
+    fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, src: u64, g: usize) {
         let Some(d) = self.docs.iter().find(|d| d.id == src) else {
             ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("File nguồn đã đóng.")).color(p.fg3)));
             return;
@@ -2607,7 +3011,7 @@ impl Code {
         let base = path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
         let is_svg = path.as_ref().and_then(|x| x.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let mut env = crate::preview::Env { p, base: base.clone(), images: &mut self.images, click: None, size: 14.5 };
-        egui::ScrollArea::vertical().id_salt(("code-preview", src)).auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("code-preview", src, g)).auto_shrink(false).show(ui, |ui| {
             let w = ui.available_width().min(940.0);
             let pad = ((ui.available_width() - w) / 2.0).max(24.0);
             egui::Frame::new().inner_margin(egui::Margin { left: pad as i8, right: 24, top: 20, bottom: 40 }).show(ui, |ui| {
@@ -2650,7 +3054,7 @@ impl Code {
         self.images.trim();
     }
 
-    fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) {
+    fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize, g: usize) {
         let Body::Diff(lines) = &self.docs[idx].body else { return };
         if lines.is_empty() {
             egui::Frame::new().inner_margin(egui::Margin { left: 56, right: 24, top: 14, bottom: 0 }).show(ui, |ui| crate::kit::skeleton(ui, p, 16));
@@ -2659,7 +3063,7 @@ impl Code {
         let font = egui::FontId::monospace(self.font - 1.0);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
         let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
-        egui::ScrollArea::both().id_salt(("code-diff", self.docs[idx].id)).auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
+        egui::ScrollArea::both().id_salt(("code-diff", self.docs[idx].id, g)).auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
             for (k, l) in &lines[range] {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1600.0), row_h), egui::Sense::hover());
                 let (bg, fg) = match k {
@@ -2675,11 +3079,168 @@ impl Code {
         });
     }
 
-    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize) {
+    /// Side by side: HEAD on the left, the open tab (live, unsaved edits included) on the right.
+    fn changes_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, g: usize) {
+        let id = self.docs[idx].id;
+        let Body::Changes(c) = &self.docs[idx].body else { return };
+        let src_id = c.src;
+        let Some(si) = self.docs.iter().position(|d| d.id == src_id) else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("File nguồn đã đóng.")).color(p.fg3)));
+            return;
+        };
+        if let Some(e) = &c.error {
+            let e = e.clone();
+            crate::kit::empty_state(ui, p, "alert", crate::i18n::t("Không so sánh được"), &e, |_| {});
+            return;
+        }
+        let Some(head) = &c.head else {
+            egui::Frame::new().inner_margin(egui::Margin { left: 56, right: 24, top: 14, bottom: 0 }).show(ui, |ui| crate::kit::skeleton(ui, p, 16));
+            return;
+        };
+        // Rows follow the live text.
+        let key = text_hash(&[head, &self.docs[si].text]);
+        if key != c.key {
+            let new_text = self.docs[si].text.clone();
+            let Body::Changes(c) = &mut self.docs[idx].body else { return };
+            let head = c.head.clone().unwrap_or_default();
+            let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), new_text.split('\n').collect());
+            c.rows = side_by_side(&a, &b);
+            c.starts = change_starts(&c.rows, &a, &b);
+            // Opening: show the first change.
+            if c.key == 0 {
+                c.jump = c.starts.first().copied();
+                c.cur = 0;
+            }
+            c.key = key;
+            if c.cur >= c.starts.len() {
+                c.cur = 0;
+            }
+        }
+        let src_text = &self.docs[si].text;
+        let Body::Changes(c) = &self.docs[idx].body else { return };
+        let head = c.head.as_deref().unwrap_or("");
+        let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), src_text.split('\n').collect());
+        let (mut adds, mut dels) = (0usize, 0usize);
+        for r in &c.rows {
+            match r.kind(&a, &b) {
+                b'+' => adds += 1,
+                b'-' => dels += 1,
+                b'~' => {
+                    adds += 1;
+                    dels += 1;
+                }
+                _ => {}
+            }
+        }
+        let n_changes = c.starts.len();
+        let mut step: i32 = 0;
+        let mut open_line: Option<usize> = None;
+        let jump = c.jump;
+        // Header: the two sides, the counts, previous / next change.
+        let full = ui.available_rect_before_wrap();
+        let half = (full.width() / 2.0).floor();
+        ui.horizontal(|ui| {
+            ui.set_height(30.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(14.0);
+            ui.label(RichText::new("HEAD").size(12.0).family(crate::theme::semibold()).color(p.fg2));
+            ui.add_space((half - 14.0 - 60.0).max(8.0));
+            ui.label(RichText::new(crate::i18n::t("Working tree")).size(12.0).family(crate::theme::semibold()).color(p.fg2));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Thay đổi tiếp theo")).clicked() {
+                    step = 1;
+                }
+                if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Thay đổi trước")).clicked() {
+                    step = -1;
+                }
+                ui.add_space(6.0);
+                if n_changes == 0 {
+                    ui.label(RichText::new(crate::i18n::t("Không có khác biệt")).size(12.0).color(p.fg3));
+                } else {
+                    ui.label(RichText::new(format!("−{dels}")).size(12.0).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                    ui.label(RichText::new(format!("+{adds}")).size(12.0).color(Color32::from_rgb(0x3f, 0xb9, 0x50)));
+                }
+            });
+        });
+        ui.painter().hline(full.x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+        let font = egui::FontId::monospace(self.font - 1.0);
+        let num_font = egui::FontId::monospace((self.font - 2.5).max(8.0));
+        let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 3.0;
+        let (add_bg, del_bg, add_strong, del_strong) = if p.dark {
+            (Color32::from_rgba_unmultiplied(46, 160, 67, 34), Color32::from_rgba_unmultiplied(248, 81, 73, 34), Color32::from_rgb(0x3f, 0xb9, 0x50), Color32::from_rgb(0xe5, 0x53, 0x4b))
+        } else {
+            (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0x1a, 0x7f, 0x37), Color32::from_rgb(0xcf, 0x22, 0x2e))
+        };
+        let digits = a.len().max(b.len()).to_string().len().max(3) as f32;
+        let num_w = 14.0 + digits * (self.font - 2.5).max(8.0) * 0.62;
+        let mut sa = egui::ScrollArea::vertical().id_salt(("code-changes", id, g)).auto_shrink(false);
+        if let Some(r) = jump {
+            sa = sa.vertical_scroll_offset((r as f32 * row_h - full.height() / 3.0).max(0.0));
+        }
+        let rows = &c.rows;
+        sa.show_rows(ui, row_h, rows.len(), |ui, range| {
+            for r in &rows[range] {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                let k = r.kind(&a, &b);
+                let mid = rect.left() + (rect.width() / 2.0).floor();
+                let sides = [
+                    (egui::Rect::from_min_max(rect.min, egui::pos2(mid, rect.bottom())), r.old.map(|i| (i, a[i])), matches!(k, b'-' | b'~'), del_bg, del_strong, "−"),
+                    (egui::Rect::from_min_max(egui::pos2(mid + 1.0, rect.top()), rect.max), r.new.map(|i| (i, b[i])), matches!(k, b'+' | b'~'), add_bg, add_strong, "+"),
+                ];
+                for (sr, line, marked, bg, strong, sign) in sides {
+                    let painter = ui.painter().with_clip_rect(sr.intersect(ui.clip_rect()));
+                    match line {
+                        None => {
+                            // Nothing on this side: a quiet filler.
+                            painter.rect_filled(sr, 0.0, p.bg2.gamma_multiply(if p.dark { 0.6 } else { 0.8 }));
+                        }
+                        Some((i, text)) => {
+                            if marked {
+                                painter.rect_filled(sr, 0.0, bg);
+                                painter.text(egui::pos2(sr.left() + num_w + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, sign, font.clone(), strong);
+                            }
+                            painter.text(egui::pos2(sr.left() + num_w - 6.0, sr.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), num_font.clone(), if marked { strong.gamma_multiply(0.9) } else { p.fg3 });
+                            painter.text(egui::pos2(sr.left() + num_w + 18.0, sr.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if marked { p.fg } else { p.fg2 });
+                        }
+                    }
+                }
+                ui.painter().vline(mid + 0.5, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+                if resp.hovered() && r.new.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.double_clicked() {
+                    open_line = r.new.or(r.old).map(|i| i + 1);
+                }
+            }
+        });
+        // Write back: next / previous change, or a double click opens the file there.
+        let Body::Changes(c) = &mut self.docs[idx].body else { return };
+        c.jump = None;
+        if step != 0 && !c.starts.is_empty() {
+            let n = c.starts.len() as i32;
+            c.cur = ((c.cur as i32 + step).rem_euclid(n)) as usize;
+            c.jump = Some(c.starts[c.cur]);
+            ctx.request_repaint();
+        }
+        if let Some(l) = open_line {
+            self.focus_group(g);
+            self.active = Some(src_id);
+            if let Some(d) = self.doc_mut(src_id) {
+                let ch = char_at_line(&d.text, l, 1);
+                d.reveal = Some((ch, ch, true));
+            }
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, g: usize) {
         let font = egui::FontId::monospace(self.font);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = self.wrap;
-        if self.docs[idx].text.is_empty() || self.demo_multi.is_none() {
+        // Programmatic selection, scrolling and the find bar belong to the focused group.
+        let is_fg = g == self.fg;
+        if self.docs[idx].text.is_empty() || self.demo_multi.is_none() || !is_fg {
         } else if let Some(w) = self.demo_multi.take() {
             let d = &mut self.docs[idx];
             let hits: Vec<usize> = d.text.match_indices(&w).take(4).map(|(b, _)| char_of(&d.text, b)).collect();
@@ -2690,7 +3251,7 @@ impl Code {
             }
         }
         let doc = &mut self.docs[idx];
-        let ed_id = egui::Id::NULL.with(("code-ed", doc.id));
+        let ed_id = ed_key(doc.id, g);
         let lines = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
         let gutter_w = 30.0 + 8.0 * (self.font / 13.0) * lines.to_string().len().max(3) as f32;
 
@@ -2699,7 +3260,7 @@ impl Code {
         let mut keyed = false;
         // Ctrl+K went to the palette: once it is gone (something else had the keyboard, now
         // nothing has), the editor takes the keyboard back. A click anywhere decides instead.
-        if let Some((rid, seen)) = self.refocus {
+        if let (Some((rid, seen)), true) = (self.refocus, is_fg) {
             let focused = ctx.memory(|m| m.focused());
             if rid != doc.id || ctx.input(|i| i.pointer.any_pressed()) || focused == Some(ed_id) {
                 self.refocus = None;
@@ -2719,16 +3280,23 @@ impl Code {
             keyed |= pair_keys(ctx, ed_id, doc);
             keyed |= editor_keys(ctx, ed_id, doc);
         }
-        let follow = std::mem::take(&mut doc.follow);
+        let has_focus = ui.memory(|m| m.has_focus(ed_id));
+        let follow = if is_fg || has_focus { std::mem::take(&mut doc.follow) } else { false };
         let alt_down = ctx.input(|i| i.modifiers.alt);
         let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
         let mm_w = if self.minimap { 96.0 } else { 0.0 };
         let full = ui.available_rect_before_wrap();
         let ed_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - mm_w, full.bottom()));
-        let mm_jump = self.mm_scroll.take();
+        let mm_jump = match self.mm_scroll {
+            Some((mg, y)) if mg == g => {
+                self.mm_scroll = None;
+                Some(y)
+            }
+            _ => None,
+        };
         let mut sa_out = None;
         // Programmatic selection (open at a line, find, go to line).
-        let reveal = doc.reveal.take();
+        let reveal = if is_fg { doc.reveal.take() } else { None };
         if let Some((a, b, focus)) = reveal {
             let mut st = egui::TextEdit::load_state(ctx, ed_id).unwrap_or_default();
             st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
@@ -2737,7 +3305,7 @@ impl Code {
                 ui.memory_mut(|m| m.request_focus(ed_id));
             }
         }
-        let find_ranges: Vec<(usize, usize)> = self.find.as_ref().map(|f| f.matches.clone()).unwrap_or_default();
+        let find_ranges: Vec<(usize, usize)> = self.find.as_ref().filter(|_| is_fg).map(|f| f.matches.clone()).unwrap_or_default();
         let find_cur = self.find.as_ref().map(|f| f.cur);
         let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
         let lang = *lang;
@@ -2805,7 +3373,9 @@ impl Code {
                     under.push(egui::Shape::rect_filled(line, 0.0, if dark { Color32::from_white_alpha(9) } else { Color32::from_black_alpha(9) }));
                 }
                 let (a, b) = (cr.primary.index.0, cr.secondary.index.0);
-                *last_cursor = Some((a, b));
+                if is_fg || has_focus {
+                    *last_cursor = Some((a, b));
+                }
             }
             if !find_ranges.is_empty() {
                 let top = galley.cursor_from_pos(egui::vec2(0.0, clip.top() - gp.y - row_h)).index.0;
@@ -2997,7 +3567,7 @@ impl Code {
             if resp.dragged() || resp.clicked() {
                 if let Some(pt) = resp.interact_pointer_pos() {
                     let frac = ((pt.y - top) / map_h.max(1.0)).clamp(0.0, 1.0);
-                    self.mm_scroll = Some((frac * total - inner.height() / 2.0).max(0.0));
+                    self.mm_scroll = Some((g, (frac * total - inner.height() / 2.0).max(0.0)));
                     ctx.request_repaint();
                 }
             }
@@ -3253,10 +3823,29 @@ impl Code {
             Cmd(usize),
             Lang(Lang),
             Recent(PathBuf),
+            Sym(usize, SymKind),
         }
         let mut items: Vec<(String, String, String, It)> = vec![];
         let text = q.q.clone();
         match q.mode {
+            QMode::Files if text.starts_with('@') => match self.active_doc().filter(|d| d.is_text()) {
+                None => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0))),
+                Some(d) => {
+                    let syms = symbols(&d.text, d.lang);
+                    let f = text[1..].trim();
+                    let mut v: Vec<(i32, &Sym)> = syms.iter().filter_map(|s| fuzzy(f, &s.name).map(|k| (k, s))).collect();
+                    if !f.is_empty() {
+                        v.sort_by(|a, b| b.0.cmp(&a.0));
+                    }
+                    if syms.is_empty() {
+                        items.push((crate::i18n::tf(format!("Không tìm thấy symbol trong file ({})", d.lang.name())), String::new(), String::new(), It::Line(0)));
+                    }
+                    for (_, s) in v {
+                        let indent = if f.is_empty() { "    ".repeat(s.depth.min(6)) } else { String::new() };
+                        items.push((format!("{indent}{}", s.name), s.kind.label().to_string(), format!(":{}", s.line), It::Sym(s.line, s.kind)));
+                    }
+                }
+            },
             QMode::Files if text.starts_with(':') => {
                 if let Ok(n) = text[1..].trim().parse::<usize>() {
                     items.push((crate::i18n::tf(format!("Đi tới dòng {n}")), String::new(), String::new(), It::Line(n)));
@@ -3306,6 +3895,7 @@ impl Code {
                 }
             }
         }
+        let cur_lang = self.active_doc().map(|d| d.lang);
         let q = self.quick.as_mut().unwrap();
         q.sel = q.sel.min(items.len().saturating_sub(1));
         // The popup sizes itself from the previous frame: draw once more when the list changes.
@@ -3320,7 +3910,8 @@ impl Code {
         let r = ctx.content_rect();
         let w = 620.0_f32.min(r.width() - 120.0);
         let placeholder = match q.mode {
-            QMode::Files => crate::i18n::t("Tìm file theo tên… (gõ : để đi tới dòng)"),
+            QMode::Files if q.q.starts_with('@') => crate::i18n::t("@ Đi tới symbol trong file…"),
+            QMode::Files => crate::i18n::t("Tìm file theo tên… (gõ : để đi tới dòng, @ để đi tới symbol)"),
             QMode::Commands => crate::i18n::t("> Lệnh…"),
             QMode::Lang => crate::i18n::t("Chọn ngôn ngữ"),
         };
@@ -3374,13 +3965,28 @@ impl Code {
                             file_icon(ui, egui::pos2(x + 7.0, cy), label, None);
                             x += 22.0;
                         }
+                        if let It::Sym(_, kind) = it {
+                            let lead = label.chars().take_while(|c| *c == ' ').count() as f32 * 3.0;
+                            let (letter, color) = kind.badge();
+                            let br = egui::Rect::from_center_size(egui::pos2(x + lead + 8.0, cy), egui::vec2(16.0, 16.0));
+                            ui.painter().rect_filled(br, 4.0, color.gamma_multiply(if p.dark { 0.25 } else { 0.15 }));
+                            ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::monospace(10.5), color);
+                            x += lead + 24.0;
+                        }
+                        if let It::Lang(l) = it {
+                            if cur_lang == Some(*l) {
+                                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + 6.0, cy), egui::vec2(12.0, 12.0)), "check", 12.0, p.accent);
+                            }
+                            x += 20.0;
+                        }
                         let kw = if key.is_empty() { 0.0 } else { ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, key, egui::FontId::monospace(11.5), p.fg2).width() + 12.0 };
-                        let (shown, shown_desc) = name_and_dir(ui, label, desc, rect.right() - 10.0 - kw - x, 13.5, 12.0);
+                        let (shown, shown_desc) = name_and_dir(ui, if matches!(it, It::Sym(..)) { label.trim_start() } else { label }, desc, rect.right() - 10.0 - kw - x, 13.5, 12.0);
                         let lr = ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.5), p.fg);
                         ui.painter().text(egui::pos2(lr.right() + 6.0, cy), egui::Align2::LEFT_CENTER, &shown_desc, egui::FontId::proportional(12.0), p.fg3);
                         let full = match it {
                             It::File(f) => self.root.as_ref().map(|r| r.join(f.replace('/', "\\")).display().to_string()),
                             It::Recent(r) => Some(r.display().to_string()),
+                            It::Sym(..) => (shown != label.trim_start()).then(|| label.trim_start().to_string()),
                             _ => (shown != *label || shown_desc != *desc).then(|| label.clone()),
                         };
                         let resp = match full {
@@ -3425,6 +4031,16 @@ impl Code {
                 }
             }
             Some(It::Recent(r)) => self.open_folder(ctx, r),
+            Some(It::Sym(line, _)) => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        let c = char_at_line(&d.text, line, 1);
+                        // The name, not the indentation.
+                        let lead = d.text.chars().skip(c).take_while(|ch| *ch == ' ' || *ch == '\t').count();
+                        d.reveal = Some((c + lead, c + lead, true));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3434,7 +4050,7 @@ impl Code {
         let mut result: Option<bool> = None;
         let mut dont_save = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("code-modal")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(if matches!(modal, Modal::ReplaceAll { .. }) { 680.0_f32.min(ctx.content_rect().width() - 80.0) } else { 420.0 });
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             match modal {
                 Modal::Create { dir, is_dir, name } => {
@@ -3470,12 +4086,64 @@ impl Code {
                     ui.label(crate::i18n::tf(format!("Lưu thay đổi của \"{name}\"?")));
                     ui.label(RichText::new(crate::i18n::t("Thay đổi sẽ mất nếu không lưu.")).color(p.fg2));
                 }
-                Modal::ReplaceAll => {
-                    let n: usize = self.s_results.iter().map(|f| f.hits.len()).sum();
+                Modal::ReplaceAll { plan, on } => {
                     ui.label(RichText::new(crate::i18n::t("Thay thế trong thư mục")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {} file?", self.sq, self.srep, self.s_results.len())));
-                    ui.label(RichText::new(crate::i18n::t("File đang mở chưa lưu sẽ được bỏ qua.")).color(p.fg2));
+                    match plan {
+                        Err(e) => {
+                            ui.label(RichText::new(e.as_str()).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                        }
+                        Ok(plan) => {
+                            let (n, files) = plan.iter().zip(on.iter()).filter(|(f, on)| **on && !f.dirty).fold((0, 0), |(n, k), (f, _)| (n + f.count, k + 1));
+                            ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {files} file?", self.sq, self.srep)));
+                            ui.label(RichText::new(crate::i18n::t("Bỏ chọn file không muốn đổi. File đang mở chưa lưu sẽ được bỏ qua.")).size(12.0).color(p.fg2));
+                            ui.add_space(8.0);
+                            let mono = egui::FontId::monospace(12.0);
+                            let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
+                            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("code-replace-plan").max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                                    for (f, on) in plan.iter().zip(on.iter_mut()) {
+                                        let name = file_name(&f.path);
+                                        let dir = self.root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+                                        ui.horizontal(|ui| {
+                                            ui.set_height(26.0);
+                                            ui.add_enabled_ui(!f.dirty, |ui| ui.checkbox(on, ""));
+                                            file_icon(ui, ui.cursor().min + egui::vec2(7.0, 13.0), &name, None);
+                                            ui.add_space(18.0);
+                                            ui.label(RichText::new(&name).size(13.0).color(if *on && !f.dirty { p.fg } else { p.fg3 }));
+                                            ui.label(RichText::new(&dir).size(11.5).color(p.fg3));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.add_space(4.0);
+                                                ui.label(RichText::new(f.count.to_string()).size(11.5).color(p.fg2));
+                                                if f.dirty {
+                                                    ui.label(RichText::new(crate::i18n::t("chưa lưu: bỏ qua")).size(11.5).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+                                                }
+                                            });
+                                        });
+                                        if !*on || f.dirty {
+                                            continue;
+                                        }
+                                        for l in f.lines.iter().take(30) {
+                                            for (text, bg, sign) in [(&l.before, del_bg, "−"), (&l.after, add_bg, "+")] {
+                                                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), egui::Sense::hover());
+                                                ui.painter().rect_filled(rect, 0.0, bg);
+                                                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                                                let num = if sign == "−" { l.line.to_string() } else { String::new() };
+                                                painter.text(egui::pos2(rect.left() + 52.0, rect.center().y), egui::Align2::RIGHT_CENTER, num, egui::FontId::monospace(11.0), p.fg3);
+                                                painter.text(egui::pos2(rect.left() + 60.0, rect.center().y), egui::Align2::LEFT_CENTER, sign, mono.clone(), p.fg2);
+                                                painter.text(egui::pos2(rect.left() + 76.0, rect.center().y), egui::Align2::LEFT_CENTER, text.trim_start().replace('\t', "    "), mono.clone(), p.fg);
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+                                        if f.lines.len() > 30 {
+                                            ui.label(RichText::new(crate::i18n::tf(format!("… và {} dòng nữa", f.lines.len() - 30))).size(11.5).color(p.fg3));
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            });
+                        }
+                    }
                 }
             }
             ui.add_space(14.0);
@@ -3486,17 +4154,21 @@ impl Code {
                         Modal::Rename { .. } => (crate::i18n::t("Đổi tên"), false),
                         Modal::Delete { .. } => (crate::i18n::t("Xoá"), true),
                         Modal::CloseDirty { .. } => (crate::i18n::t("Lưu"), false),
-                        Modal::ReplaceAll => (crate::i18n::t("Thay tất cả"), true),
+                        Modal::ReplaceAll { .. } => (crate::i18n::t("Thay tất cả"), true),
+                    };
+                    let can = match modal {
+                        Modal::ReplaceAll { plan, on } => plan.as_ref().is_ok_and(|p| !replace_targets(p, on).is_empty()),
+                        _ => true,
                     };
                     let fill = if danger { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.accent };
-                    if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(fill).corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
+                    if ui.add_enabled(can, egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(fill).corner_radius(6).min_size(egui::vec2(86.0, 30.0))).clicked() {
                         result = Some(true);
                     }
-                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new(crate::i18n::t("Không lưu")).corner_radius(6).min_size(egui::vec2(86.0, 28.0))).clicked() {
+                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new(crate::i18n::t("Không lưu")).corner_radius(6).min_size(egui::vec2(86.0, 30.0))).clicked() {
                         dont_save = true;
                         result = Some(true);
                     }
-                    if ui.add(egui::Button::new(crate::i18n::t("Huỷ")).corner_radius(6).min_size(egui::vec2(76.0, 28.0))).clicked() {
+                    if ui.add(egui::Button::new(crate::i18n::t("Huỷ")).corner_radius(6).min_size(egui::vec2(76.0, 30.0))).clicked() {
                         result = Some(false);
                     }
                 });
@@ -3584,7 +4256,14 @@ impl Code {
                     }
                 }
             }
-            Modal::ReplaceAll => self.replace_in_folder(ctx),
+            Modal::ReplaceAll { plan, on } => {
+                if let Ok(plan) = plan {
+                    let paths = replace_targets(&plan, &on);
+                    if !paths.is_empty() {
+                        self.replace_in_folder(ctx, paths);
+                    }
+                }
+            }
         }
     }
 }
@@ -4462,6 +5141,660 @@ fn pair_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
     d.text = text;
     mark_edit(d);
     true
+}
+
+// ------------------------------------------------------------------ outline (symbols)
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SymKind {
+    Function,
+    Method,
+    Class,
+    Struct,
+    Enum,
+    Interface,
+    Type,
+    Module,
+    Impl,
+    Const,
+    Macro,
+    Heading,
+}
+
+impl SymKind {
+    /// Badge letter and colour, like VS Code's symbol icons.
+    fn badge(self) -> (&'static str, Color32) {
+        let purple = Color32::from_rgb(0xa3, 0x71, 0xf7);
+        let orange = Color32::from_rgb(0xe3, 0x8b, 0x2f);
+        let blue = Color32::from_rgb(0x4f, 0x8c, 0xff);
+        let teal = Color32::from_rgb(0x2a, 0xa1, 0x98);
+        match self {
+            SymKind::Function => ("ƒ", purple),
+            SymKind::Method => ("m", purple),
+            SymKind::Class => ("C", orange),
+            SymKind::Struct => ("S", orange),
+            SymKind::Enum => ("E", orange),
+            SymKind::Interface => ("I", blue),
+            SymKind::Type => ("T", blue),
+            SymKind::Module => ("{}", teal),
+            SymKind::Impl => ("⊢", teal),
+            SymKind::Const => ("K", blue),
+            SymKind::Macro => ("!", teal),
+            SymKind::Heading => ("#", teal),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SymKind::Function => "function",
+            SymKind::Method => "method",
+            SymKind::Class => "class",
+            SymKind::Struct => "struct",
+            SymKind::Enum => "enum",
+            SymKind::Interface => "interface",
+            SymKind::Type => "type",
+            SymKind::Module => "module",
+            SymKind::Impl => "impl",
+            SymKind::Const => "const",
+            SymKind::Macro => "macro",
+            SymKind::Heading => "heading",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Sym {
+    name: String,
+    kind: SymKind,
+    /// 1-based.
+    line: usize,
+    depth: usize,
+}
+
+struct SymRules {
+    /// (pattern, kind, capture group of the name; 0: the `impl` header text).
+    rules: Vec<(regex::Regex, SymKind, usize)>,
+}
+
+fn sym_rules(lang: Lang) -> Option<&'static SymRules> {
+    use std::sync::OnceLock;
+    static RUST: OnceLock<SymRules> = OnceLock::new();
+    static JS: OnceLock<SymRules> = OnceLock::new();
+    static PY: OnceLock<SymRules> = OnceLock::new();
+    static GO: OnceLock<SymRules> = OnceLock::new();
+    static CS: OnceLock<SymRules> = OnceLock::new();
+    let re = |s: &str| regex::Regex::new(s).expect("symbol regex");
+    const VIS: &str = r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?";
+    let cell = match lang {
+        Lang::Rust => &RUST,
+        Lang::JavaScript | Lang::TypeScript => &JS,
+        Lang::Python => &PY,
+        Lang::Go => &GO,
+        Lang::CSharp | Lang::Java | Lang::Kotlin => &CS,
+        _ => return None,
+    };
+    Some(cell.get_or_init(|| match lang {
+        Lang::Rust => SymRules {
+            rules: vec![
+                (re(&format!(r#"{VIS}(?:(?:const|async|unsafe|extern\s+"[^"]*")\s+)*fn\s+([A-Za-z_]\w*)"#)), SymKind::Function, 1),
+                (re(&format!(r"{VIS}struct\s+([A-Za-z_]\w*)")), SymKind::Struct, 1),
+                (re(&format!(r"{VIS}union\s+([A-Za-z_]\w*)")), SymKind::Struct, 1),
+                (re(&format!(r"{VIS}enum\s+([A-Za-z_]\w*)")), SymKind::Enum, 1),
+                (re(&format!(r"{VIS}(?:unsafe\s+)?trait\s+([A-Za-z_]\w*)")), SymKind::Interface, 1),
+                (re(&format!(r"{VIS}type\s+([A-Za-z_]\w*)")), SymKind::Type, 1),
+                (re(&format!(r"{VIS}mod\s+([A-Za-z_]\w*)")), SymKind::Module, 1),
+                (re(&format!(r"{VIS}(?:const|static)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:")), SymKind::Const, 1),
+                (re(r"^\s*macro_rules!\s*([A-Za-z_]\w*)"), SymKind::Macro, 1),
+                (re(r"^\s*(?:unsafe\s+)?impl\b(?:\s*<[^{]*?>)?\s+([^{]+?)\s*(?:\bwhere\b.*)?\{?\s*$"), SymKind::Impl, 1),
+            ],
+        },
+        Lang::JavaScript | Lang::TypeScript => SymRules {
+            rules: vec![
+                (re(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)"), SymKind::Function, 1),
+                (re(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)"), SymKind::Class, 1),
+                (re(r"^\s*(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)"), SymKind::Interface, 1),
+                (re(r"^\s*(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^=]*>)?\s*="), SymKind::Type, 1),
+                (re(r"^\s*(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)"), SymKind::Enum, 1),
+                (re(r"^\s*(?:export\s+)?(?:declare\s+)?(?:namespace|module)\s+([A-Za-z_$][\w$.]*)\s*\{"), SymKind::Module, 1),
+                (re(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"), SymKind::Function, 1),
+                (re(r"^\s+(?:(?:public|private|protected|static|async|readonly|override|abstract|get|set)\s+)*\*?([A-Za-z_$#][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{=;]+)?\{\s*$"), SymKind::Method, 1),
+            ],
+        },
+        Lang::Python => SymRules {
+            rules: vec![
+                (re(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)"), SymKind::Function, 1),
+                (re(r"^\s*class\s+([A-Za-z_]\w*)"), SymKind::Class, 1),
+            ],
+        },
+        Lang::Go => SymRules {
+            rules: vec![
+                (re(r"^func\s+\(\s*\w*\s+\*?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\s*([A-Za-z_]\w*)"), SymKind::Method, 2),
+                (re(r"^func\s+([A-Za-z_]\w*)"), SymKind::Function, 1),
+                (re(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s+struct\b"), SymKind::Struct, 1),
+                (re(r"^type\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s+interface\b"), SymKind::Interface, 1),
+                (re(r"^type\s+([A-Za-z_]\w*)"), SymKind::Type, 1),
+                (re(r"^\s*([A-Za-z_]\w*)\s+(?:\[[^\]]*\])?\s*struct\s*\{"), SymKind::Struct, 1),
+            ],
+        },
+        _ => SymRules {
+            // C#, Java, Kotlin.
+            rules: vec![
+                (re(r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|static|abstract|sealed|partial|final|readonly|data|open|ref|unsafe|file)\s+)*(?:class|record(?:\s+(?:class|struct))?|object)\s+([A-Za-z_]\w*)"), SymKind::Class, 1),
+                (re(r"^\s*(?:(?:public|private|protected|internal|static|readonly|ref|unsafe)\s+)*struct\s+([A-Za-z_]\w*)"), SymKind::Struct, 1),
+                (re(r"^\s*(?:(?:public|private|protected|internal|static|sealed|fun)\s+)*(?:interface|@interface)\s+([A-Za-z_]\w*)"), SymKind::Interface, 1),
+                (re(r"^\s*(?:(?:public|private|protected|internal|static)\s+)*enum(?:\s+class)?\s+([A-Za-z_]\w*)"), SymKind::Enum, 1),
+                (re(r"^\s*(?:(?:public|private|protected|internal|file)\s+)*namespace\s+([A-Za-z_][\w.]*)"), SymKind::Module, 1),
+                (re(r"^\s*(?:(?:public|private|protected|internal|override|open|suspend|inline|operator|abstract)\s+)*fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)\s*\("), SymKind::Function, 1),
+                (re(r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|static|abstract|virtual|override|async|final|synchronized|sealed|extern|new|native|default|unsafe|partial)\s+)+(?:[\w<>\[\],.?]+(?:<[^()]*>)?\s+)?([A-Za-z_]\w*)\s*(?:<[^()]*>)?\s*\("), SymKind::Method, 1),
+            ],
+        },
+    }))
+}
+
+const SYM_SKIP: [&str; 14] = ["if", "for", "while", "switch", "catch", "return", "function", "else", "new", "using", "lock", "foreach", "do", "constructor"];
+
+/// The symbols of a file, from one regular expression per line and kind (no parser): good
+/// enough for an outline and "go to symbol". Markdown gives its headings.
+fn symbols(text: &str, lang: Lang) -> Vec<Sym> {
+    let mut out = vec![];
+    if lang == Lang::Markdown {
+        let mut fence: Option<&str> = None;
+        for (i, l) in text.lines().enumerate() {
+            let t = l.trim_start();
+            if let Some(f) = fence {
+                if t.starts_with(f) {
+                    fence = None;
+                }
+                continue;
+            }
+            if t.starts_with("```") || t.starts_with("~~~") {
+                fence = Some(&t[..3]);
+                continue;
+            }
+            if l.len() - t.len() > 3 {
+                continue;
+            }
+            let level = t.bytes().take_while(|b| *b == b'#').count();
+            if (1..=6).contains(&level) && t[level..].starts_with([' ', '\t']) {
+                let name = t[level..].trim().trim_end_matches('#').trim_end().to_string();
+                if !name.is_empty() {
+                    out.push(Sym { name, kind: SymKind::Heading, line: i + 1, depth: level - 1 });
+                }
+            }
+        }
+        return out;
+    }
+    let Some(rules) = sym_rules(lang) else { return out };
+    let mut in_block = false;
+    for (i, l) in text.lines().enumerate() {
+        let t = l.trim_start();
+        // Comments: a line comment, or a /* */ block (by lines).
+        if in_block {
+            if t.contains("*/") {
+                in_block = false;
+            }
+            continue;
+        }
+        if t.starts_with("/*") {
+            in_block = !t.contains("*/");
+            continue;
+        }
+        if t.is_empty() || t.starts_with("//") || t.starts_with('*') || (lang == Lang::Python && t.starts_with('#')) || t.starts_with("#[") || t.starts_with('@') && lang != Lang::Java {
+            continue;
+        }
+        if l.len() > 400 {
+            continue;
+        }
+        let indent: usize = l.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
+        for (re, kind, g) in &rules.rules {
+            let Some(c) = re.captures(l) else { continue };
+            let mut kind = *kind;
+            let name = match (lang, kind) {
+                (Lang::Go, SymKind::Method) => format!("{}.{}", &c[1], &c[2]),
+                _ => c.get(*g).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
+            };
+            if name.is_empty() || SYM_SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            // C#/Java: a call or an assignment is not a declaration.
+            if kind == SymKind::Method && matches!(lang, Lang::CSharp | Lang::Java | Lang::Kotlin) {
+                let head = &l[..l.find('(').unwrap_or(l.len())];
+                if head.contains('=') || head.contains('.') || t.starts_with("return ") || t.starts_with("throw ") {
+                    continue;
+                }
+            }
+            if kind == SymKind::Method && matches!(lang, Lang::JavaScript | Lang::TypeScript) && t.starts_with("} ") {
+                continue;
+            }
+            // Nested functions are methods (Rust impl/trait items, Python methods).
+            if kind == SymKind::Function && indent > 0 && matches!(lang, Lang::Rust | Lang::Python) {
+                kind = SymKind::Method;
+            }
+            out.push(Sym { name, kind, line: i + 1, depth: (indent / 4).min(8) });
+            break;
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ side-by-side diff
+
+/// One row of a side-by-side diff: line indexes (0-based) in the old and the new text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DRow {
+    old: Option<usize>,
+    new: Option<usize>,
+}
+
+impl DRow {
+    /// b' ' same, b'-' removed, b'+' added, b'~' changed.
+    fn kind(&self, a: &[&str], b: &[&str]) -> u8 {
+        match (self.old, self.new) {
+            (Some(x), Some(y)) if a.get(x) == b.get(y) => b' ',
+            (Some(_), Some(_)) => b'~',
+            (Some(_), None) => b'-',
+            _ => b'+',
+        }
+    }
+}
+
+/// Edit script between two line lists (Myers, O((N+M)·D)); `None` past `limit` edits.
+fn myers(a: &[&str], b: &[&str], limit: usize) -> Option<Vec<(Option<usize>, Option<usize>)>> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = (n + m) as usize;
+    let off = max as isize + 1;
+    let mut v = vec![0isize; 2 * max + 3];
+    let mut trace: Vec<Vec<isize>> = vec![];
+    let mut done = false;
+    for d in 0..=(max as isize) {
+        if d as usize > limit {
+            return None;
+        }
+        trace.push(v[(off - d - 1).max(0) as usize..=(off + d + 1) as usize].to_vec());
+        let mut k = -d;
+        while k <= d {
+            let mut x = if k == -d || (k != d && v[(off + k - 1) as usize] < v[(off + k + 1) as usize]) { v[(off + k + 1) as usize] } else { v[(off + k - 1) as usize] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(off + k) as usize] = x;
+            if x >= n && y >= m {
+                done = true;
+                break;
+            }
+            k += 2;
+        }
+        if done {
+            break;
+        }
+    }
+    // Walk back through the saved rows.
+    let mut ops = vec![];
+    let (mut x, mut y) = (n, m);
+    for d in (0..trace.len() as isize).rev() {
+        let row = &trace[d as usize];
+        // row[i] = v[off - d - 1 + i]
+        let at = |k: isize| row[(k + d + 1) as usize];
+        let k = x - y;
+        if d == 0 {
+            while x > 0 && y > 0 {
+                ops.push((Some((x - 1) as usize), Some((y - 1) as usize)));
+                x -= 1;
+                y -= 1;
+            }
+            break;
+        }
+        let pk = if k == -d || (k != d && at(k - 1) < at(k + 1)) { k + 1 } else { k - 1 };
+        let px = at(pk);
+        let py = px - pk;
+        while x > px && y > py {
+            ops.push((Some((x - 1) as usize), Some((y - 1) as usize)));
+            x -= 1;
+            y -= 1;
+        }
+        if x == px {
+            ops.push((None, Some((y - 1) as usize)));
+        } else {
+            ops.push((Some((x - 1) as usize), None));
+        }
+        x = px;
+        y = py;
+    }
+    ops.reverse();
+    Some(ops)
+}
+
+/// Rows for a side-by-side view of `old` → `new`: removed lines next to the added lines that
+/// took their place.
+fn side_by_side(a: &[&str], b: &[&str]) -> Vec<DRow> {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let ops = myers(am, bm, 4000).unwrap_or_else(|| am.iter().enumerate().map(|(i, _)| (Some(i), None)).chain(bm.iter().enumerate().map(|(j, _)| (None, Some(j)))).collect());
+    let mut rows: Vec<DRow> = (0..pre).map(|i| DRow { old: Some(i), new: Some(i) }).collect();
+    let (mut dels, mut adds): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let flush = |rows: &mut Vec<DRow>, dels: &mut Vec<usize>, adds: &mut Vec<usize>| {
+        for k in 0..dels.len().max(adds.len()) {
+            rows.push(DRow { old: dels.get(k).copied(), new: adds.get(k).copied() });
+        }
+        dels.clear();
+        adds.clear();
+    };
+    for op in ops {
+        match op {
+            (Some(x), Some(y)) => {
+                flush(&mut rows, &mut dels, &mut adds);
+                rows.push(DRow { old: Some(x + pre), new: Some(y + pre) });
+            }
+            (Some(x), None) => dels.push(x + pre),
+            (None, Some(y)) => adds.push(y + pre),
+            _ => {}
+        }
+    }
+    flush(&mut rows, &mut dels, &mut adds);
+    for k in 0..suf {
+        rows.push(DRow { old: Some(a.len() - suf + k), new: Some(b.len() - suf + k) });
+    }
+    rows
+}
+
+/// First rows of each block of changes (for next / previous change).
+fn change_starts(rows: &[DRow], a: &[&str], b: &[&str]) -> Vec<usize> {
+    let mut out = vec![];
+    let mut prev_same = true;
+    for (i, r) in rows.iter().enumerate() {
+        let same = r.kind(a, b) == b' ';
+        if !same && prev_same {
+            out.push(i);
+        }
+        prev_same = same;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ replace in files (plan)
+
+struct PlanLine {
+    line: usize,
+    before: String,
+    after: String,
+}
+
+struct PlanFile {
+    path: PathBuf,
+    lines: Vec<PlanLine>,
+    count: usize,
+    /// Open with unsaved changes: left alone.
+    dirty: bool,
+}
+
+/// The same pattern the backend's /fs/search and /fs/replace build.
+fn search_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, String> {
+    let mut pat = if regex { q.to_string() } else { regex::escape(q) };
+    if word {
+        pat = format!(r"\b{pat}\b");
+    }
+    regex::RegexBuilder::new(&pat).case_insensitive(!case).build().map_err(|e| e.to_string())
+}
+
+/// What "replace all" will do to each matched line, for the preview. Literal replacement unless
+/// `regex` (then `$1` group references work), like the backend.
+fn plan_replace(files: &[(PathBuf, Vec<(usize, String)>)], dirty: &[PathBuf], q: &str, rep: &str, regex: bool, case: bool, word: bool) -> Result<Vec<PlanFile>, String> {
+    if q.is_empty() {
+        return Err("empty search".into());
+    }
+    let re = search_regex(q, regex, case, word)?;
+    let mut out = vec![];
+    for (path, hits) in files {
+        let mut lines = vec![];
+        let mut count = 0;
+        for (line, text) in hits {
+            let n = re.find_iter(text).count();
+            if n == 0 {
+                continue;
+            }
+            count += n;
+            let after = if regex { re.replace_all(text, rep) } else { re.replace_all(text, regex::NoExpand(rep)) };
+            lines.push(PlanLine { line: *line, before: text.clone(), after: after.into_owned() });
+        }
+        if count > 0 {
+            out.push(PlanFile { path: path.clone(), lines, count, dirty: dirty.iter().any(|d| same_path(d, path)) });
+        }
+    }
+    Ok(out)
+}
+
+/// The files to send to /fs/replace: ticked and not dirty.
+fn replace_targets(plan: &[PlanFile], on: &[bool]) -> Vec<String> {
+    plan.iter().zip(on.iter().chain(std::iter::repeat(&true))).filter(|(f, on)| **on && !f.dirty).map(|(f, _)| f.path.to_string_lossy().into_owned()).collect()
+}
+
+#[cfg(test)]
+mod trim_save_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_and_patches_keep_trailing_spaces() {
+        assert!(trims_on_save(Lang::Rust, Path::new("a.rs")));
+        assert!(trims_on_save(Lang::Plain, Path::new("notes.txt")));
+        assert!(!trims_on_save(Lang::Markdown, Path::new("README.md")));
+        assert!(!trims_on_save(Lang::Diff, Path::new("fix.diff")));
+        assert!(!trims_on_save(Lang::Plain, Path::new("fix.patch")));
+        assert!(!trims_on_save(Lang::Plain, Path::new("FIX.PATCH")));
+        assert!(!trims_on_save(Lang::Diff, Path::new("changes")));
+    }
+
+    #[test]
+    fn neighbor_tab_after_close() {
+        assert_eq!(neighbor(&[1, 2, 3], 2), Some(3));
+        assert_eq!(neighbor(&[1, 2, 3], 3), Some(2));
+        assert_eq!(neighbor(&[1], 1), None);
+        assert_eq!(neighbor(&[4, 5], 9), Some(4));
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    fn names(text: &str, lang: Lang) -> Vec<(String, SymKind)> {
+        symbols(text, lang).into_iter().map(|s| (s.name, s.kind)).collect()
+    }
+
+    #[test]
+    fn rust_symbols() {
+        let src = "use x;\n// fn not_me() {}\npub struct Foo<T> {\n    a: u8,\n}\nimpl<T: Clone> Display for Foo<T> {\n    pub(crate) async fn bar(&self) {}\n}\nconst fn c() {}\npub const MAX: usize = 3;\nenum E { A }\ntrait Tr {}\nmod m;\nmacro_rules! mac { () => {} }\ntype R = u8;\n#[cfg(test)]\nfn main() { let s = \"fn fake\"; }\n";
+        let got = names(src, Lang::Rust);
+        assert_eq!(
+            got,
+            vec![
+                ("Foo".into(), SymKind::Struct),
+                ("Display for Foo<T>".into(), SymKind::Impl),
+                ("bar".into(), SymKind::Method),
+                ("c".into(), SymKind::Function),
+                ("MAX".into(), SymKind::Const),
+                ("E".into(), SymKind::Enum),
+                ("Tr".into(), SymKind::Interface),
+                ("m".into(), SymKind::Module),
+                ("mac".into(), SymKind::Macro),
+                ("R".into(), SymKind::Type),
+                ("main".into(), SymKind::Function),
+            ]
+        );
+        let s = symbols(src, Lang::Rust);
+        assert_eq!(s[0].line, 3);
+        assert_eq!(s[2].depth, 1);
+    }
+
+    #[test]
+    fn js_ts_symbols() {
+        let src = "export default async function load(a) {\n}\nexport class Store extends Base {\n  constructor(x) {\n  }\n  async fetchAll(id: string): Promise<void> {\n    if (x) {\n    }\n  }\n}\nconst add = (a, b) => a + b;\nexport const h = async x => x;\nlet n = 5;\ninterface Props { a: string }\nexport type Id = string;\nenum Color { Red }\n";
+        assert_eq!(
+            names(src, Lang::TypeScript),
+            vec![
+                ("load".into(), SymKind::Function),
+                ("Store".into(), SymKind::Class),
+                ("fetchAll".into(), SymKind::Method),
+                ("add".into(), SymKind::Function),
+                ("h".into(), SymKind::Function),
+                ("Props".into(), SymKind::Interface),
+                ("Id".into(), SymKind::Type),
+                ("Color".into(), SymKind::Enum),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_symbols() {
+        let src = "import os\n# def commented(): pass\nclass A(B):\n    def m(self):\n        pass\n    async def n(self):\n        pass\ndef top():\n    pass\n";
+        let s = symbols(src, Lang::Python);
+        assert_eq!(s.iter().map(|x| (x.name.as_str(), x.kind, x.depth)).collect::<Vec<_>>(), vec![("A", SymKind::Class, 0), ("m", SymKind::Method, 1), ("n", SymKind::Method, 1), ("top", SymKind::Function, 0)]);
+    }
+
+    #[test]
+    fn go_symbols() {
+        let src = "package main\ntype Server struct {\n}\ntype Handler interface {\n}\ntype ID int\nfunc (s *Server) Start(port int) error {\n}\nfunc main() {\n}\n";
+        assert_eq!(
+            names(src, Lang::Go),
+            vec![("Server".into(), SymKind::Struct), ("Handler".into(), SymKind::Interface), ("ID".into(), SymKind::Type), ("Server.Start".into(), SymKind::Method), ("main".into(), SymKind::Function)]
+        );
+    }
+
+    #[test]
+    fn csharp_and_java_symbols() {
+        let cs = "namespace App.Core\n{\n    public sealed class Repo : IRepo\n    {\n        [HttpGet]\n        public async Task<List<int>> GetAll(int id)\n        {\n            var x = Foo(1);\n            return Bar(x);\n        }\n        public Repo(string s) { }\n        private readonly int _x = Make();\n    }\n    public interface IRepo { }\n    internal enum Kind { A }\n    public record Point(int X, int Y);\n}\n";
+        assert_eq!(
+            names(cs, Lang::CSharp),
+            vec![
+                ("App.Core".into(), SymKind::Module),
+                ("Repo".into(), SymKind::Class),
+                ("GetAll".into(), SymKind::Method),
+                ("Repo".into(), SymKind::Method),
+                ("IRepo".into(), SymKind::Interface),
+                ("Kind".into(), SymKind::Enum),
+                ("Point".into(), SymKind::Class),
+            ]
+        );
+        let java = "public class Main {\n    @Override\n    public static void main(String[] args) {\n        System.out.println(\"x\");\n    }\n    private List<String> names() { return null; }\n}\n";
+        assert_eq!(names(java, Lang::Java), vec![("Main".into(), SymKind::Class), ("main".into(), SymKind::Method), ("names".into(), SymKind::Method)]);
+    }
+
+    #[test]
+    fn markdown_headings() {
+        let md = "# Title\ntext\n## Part one ##\n```\n# not a heading\n```\n#nospace\n    # code\n### Deep\n";
+        let s = symbols(md, Lang::Markdown);
+        assert_eq!(s.iter().map(|x| (x.name.as_str(), x.line, x.depth)).collect::<Vec<_>>(), vec![("Title", 1, 0), ("Part one", 3, 1), ("Deep", 9, 2)]);
+    }
+
+    #[test]
+    fn plain_text_has_none() {
+        assert!(symbols("fn x() {}", Lang::Plain).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+
+    fn kinds(a: &str, b: &str) -> String {
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+        side_by_side(&a, &b).iter().map(|r| r.kind(&a, &b) as char).collect()
+    }
+
+    #[test]
+    fn same_text() {
+        assert_eq!(kinds("a\nb\nc", "a\nb\nc"), "   ");
+    }
+
+    #[test]
+    fn added_removed_changed() {
+        assert_eq!(kinds("a\nb\nc", "a\nx\nb\nc"), " +  ");
+        assert_eq!(kinds("a\nb\nc", "a\nc"), " - ");
+        assert_eq!(kinds("a\nb\nc", "a\nB\nc"), " ~ ");
+        assert_eq!(kinds("", "a\nb"), "++");
+        assert_eq!(kinds("a\nb", ""), "--");
+        // Two removed, one added in their place: one changed row and one removed row.
+        assert_eq!(kinds("a\nb\nc\nd", "a\nX\nd"), " ~- ");
+    }
+
+    #[test]
+    fn rows_cover_both_sides_in_order() {
+        let a: Vec<&str> = "1\n2\n3\n4\n5\n6\n7\n8".lines().collect();
+        let b: Vec<&str> = "0\n1\n3\n4\nfour\n6\n8\n9".lines().collect();
+        let rows = side_by_side(&a, &b);
+        let olds: Vec<usize> = rows.iter().filter_map(|r| r.old).collect();
+        let news: Vec<usize> = rows.iter().filter_map(|r| r.new).collect();
+        assert_eq!(olds, (0..a.len()).collect::<Vec<_>>());
+        assert_eq!(news, (0..b.len()).collect::<Vec<_>>());
+        for r in &rows {
+            if r.kind(&a, &b) == b' ' {
+                assert_eq!(a[r.old.unwrap()], b[r.new.unwrap()]);
+            }
+        }
+        // +0, -2, 5→four, -7, +9.
+        assert_eq!(change_starts(&rows, &a, &b).len(), 5);
+    }
+
+    #[test]
+    fn myers_gives_up_past_the_limit() {
+        let a: Vec<String> = (0..50).map(|i| format!("a{i}")).collect();
+        let b: Vec<String> = (0..50).map(|i| format!("b{i}")).collect();
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.iter().map(String::as_str).collect(), b.iter().map(String::as_str).collect());
+        assert!(myers(&a, &b, 10).is_none());
+        let rows = side_by_side(&a, &b);
+        assert_eq!(rows.len(), 50);
+        assert!(rows.iter().all(|r| r.kind(&a, &b) == b'~'));
+    }
+}
+
+#[cfg(test)]
+mod replace_plan_tests {
+    use super::*;
+
+    fn files() -> Vec<(PathBuf, Vec<(usize, String)>)> {
+        vec![
+            (PathBuf::from("C:/p/a.rs"), vec![(1, "let foo = Foo::new(); foo.run();".into()), (7, "nothing here".into())]),
+            (PathBuf::from("C:/p/b.rs"), vec![(3, "fn foo_bar() {}".into())]),
+        ]
+    }
+
+    #[test]
+    fn literal_case_insensitive() {
+        let plan = plan_replace(&files(), &[], "foo", "x$1", false, false, false).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].count, 3);
+        assert_eq!(plan[0].lines.len(), 1);
+        assert_eq!(plan[0].lines[0].after, "let x$1 = x$1::new(); x$1.run();");
+        assert_eq!(plan[1].lines[0].after, "fn x$1_bar() {}");
+    }
+
+    #[test]
+    fn case_and_whole_word() {
+        let plan = plan_replace(&files(), &[], "foo", "y", false, true, true).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].count, 2);
+        assert_eq!(plan[0].lines[0].after, "let y = Foo::new(); y.run();");
+    }
+
+    #[test]
+    fn regex_groups() {
+        let plan = plan_replace(&files(), &[], r"(\w+)::new", "$1::default", true, true, false).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].lines[0].after, "let foo = Foo::default(); foo.run();");
+        assert!(plan_replace(&files(), &[], "(", "", true, true, false).is_err());
+        assert!(plan_replace(&files(), &[], "", "", false, false, false).is_err());
+    }
+
+    #[test]
+    fn targets_skip_unticked_and_dirty() {
+        let dirty = vec![PathBuf::from("C:/p/b.rs")];
+        let plan = plan_replace(&files(), &dirty, "foo", "z", false, false, false).unwrap();
+        assert!(plan[1].dirty && !plan[0].dirty);
+        assert_eq!(replace_targets(&plan, &[true, true]), vec!["C:/p/a.rs".to_string()]);
+        assert!(replace_targets(&plan, &[false, true]).is_empty());
+        assert_eq!(replace_targets(&plan, &[]), vec!["C:/p/a.rs".to_string()]);
+    }
 }
 
 #[cfg(test)]
