@@ -84,6 +84,15 @@ struct Repo {
     merge: Option<crate::gitmerge::Merge>,
     drag: Option<String>,
     drop_menu: Option<(String, String, Pos2)>,
+    /// The git directory (`.git`, or where a worktree's `.git` file points).
+    git_dir: PathBuf,
+    /// History search also looks in whole commit messages (`git log --grep`).
+    deep: bool,
+    /// When the filter was last typed in (seconds, egui time), to wait before searching.
+    filter_at: f64,
+    deep_req: Option<(String, Pending)>,
+    /// The last message search: (query, matching SHAs).
+    deep_hits: Option<(String, std::collections::HashSet<String>)>,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -102,6 +111,8 @@ enum PKind {
     Reset { to: String },
     Remote,
     Stash,
+    /// Set a branch's upstream without pushing; `a` is the remote branch picked.
+    Upstream { branch: String },
     /// `input` goes to git's stdin (a patch for `git apply`).
     Confirm { text: String, label: String, args: Vec<String>, input: Option<String> },
 }
@@ -299,9 +310,57 @@ fn json_lines(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default()
 }
 
-/// A merge / rebase / cherry-pick / revert that stopped half way: (name, git command).
-fn op_state(repo: &str) -> Option<(&'static str, &'static str)> {
-    let g = PathBuf::from(repo).join(".git");
+/// The path in a `.git` file ("gitdir: <path>"), as linked worktrees and submodules have.
+fn parse_gitdir(text: &str) -> Option<&str> {
+    text.trim_start_matches('\u{feff}').lines().find_map(|l| l.trim().strip_prefix("gitdir:")).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The repository's git directory: `<repo>/.git` when it is a folder; in a linked worktree (or a
+/// submodule) `.git` is a file pointing at it, relative to the work tree when not absolute.
+fn git_dir(repo: &str) -> PathBuf {
+    let dot = PathBuf::from(repo).join(".git");
+    if dot.is_file() {
+        if let Some(d) = std::fs::read_to_string(&dot).ok().as_deref().and_then(parse_gitdir) {
+            let d = PathBuf::from(d);
+            return if d.is_absolute() { d } else { PathBuf::from(repo).join(d) };
+        }
+    }
+    dot
+}
+
+/// Commit SHAs, one per line (`git log --format=%H`).
+fn parse_shas(out: &str) -> std::collections::HashSet<String> {
+    out.lines().map(str::trim).filter(|l| l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string).collect()
+}
+
+/// `git log` arguments that find commits whose whole message (subject and body) contains `q`,
+/// case-insensitive and taken literally, on every branch.
+fn grep_args(q: &str, max: usize) -> Vec<String> {
+    vec!["log".into(), "--all".into(), "--regexp-ignore-case".into(), "--fixed-strings".into(), format!("--grep={q}"), "--format=%H".into(), format!("--max-count={max}")]
+}
+
+/// Remote branch names of a snapshot ("origin/main"), without the "origin/HEAD" pointers.
+fn remote_branch_names(snap: &Value) -> Vec<String> {
+    snap["refs"]["remotes"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()).filter(|n| !n.ends_with("/HEAD") && n.contains('/')).map(str::to_string).collect()
+}
+
+/// The upstream to offer for `branch`: its current one, else `<remote>/<branch>`, else a remote
+/// branch of the same name on any remote, else the first remote branch.
+fn default_upstream(branch: &str, current: Option<&str>, remote: &str, remotes: &[String]) -> String {
+    let has = |n: &str| remotes.iter().any(|r| r == n);
+    if let Some(c) = current.filter(|c| has(c)) {
+        return c.to_string();
+    }
+    let same = format!("{remote}/{branch}");
+    if has(&same) {
+        return same;
+    }
+    remotes.iter().find(|r| r.split_once('/').is_some_and(|(_, b)| b == branch)).or_else(|| remotes.first()).cloned().unwrap_or_default()
+}
+
+/// A merge / rebase / cherry-pick / revert that stopped half way: (name, git command). `g` is
+/// the git directory (see `git_dir`).
+fn op_state(g: &std::path::Path) -> Option<(&'static str, &'static str)> {
     if g.join("rebase-merge").exists() || g.join("rebase-apply").exists() {
         Some(("Rebase", "rebase"))
     } else if g.join("MERGE_HEAD").exists() {
@@ -343,7 +402,13 @@ impl Repo {
             merge: None,
             drag: None,
             drop_menu: None,
+            git_dir: PathBuf::new(),
+            deep: false,
+            filter_at: 0.0,
+            deep_req: None,
+            deep_hits: None,
         };
+        r.git_dir = git_dir(&r.path);
         r.refresh(ctx);
         r
     }
@@ -541,12 +606,47 @@ impl Repo {
         self.op_req = Some((label.to_string(), backend::post(ctx, "/git/exec", body)));
     }
 
+    /// Searches whole commit messages (`git log --grep` through `/git/exec`) once the filter has
+    /// rested a moment, when that search is on. One search at a time; a newer filter is searched
+    /// after the running one returns.
+    fn deep_search(&mut self, ctx: &egui::Context) {
+        let q = self.filter.trim().to_string();
+        if !self.deep || q.chars().count() < 2 || self.deep_req.is_some() || self.deep_hits.as_ref().is_some_and(|(h, _)| *h == q) {
+            return;
+        }
+        let wait = 0.35 - (ctx.input(|i| i.time) - self.filter_at);
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        let req = backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": grep_args(&q, 5000) }));
+        self.deep_req = Some((q, req));
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
+        let found = self.deep_req.as_ref().and_then(|(q, p)| p.poll().map(|r| (q.clone(), r)));
+        if let Some((q, r)) = found {
+            self.deep_req = None;
+            let hits = match r {
+                Ok(v) if v["code"].as_i64() == Some(0) => parse_shas(v["stdout"].as_str().unwrap_or("")),
+                Ok(v) => {
+                    self.output = Some((crate::i18n::tf(format!("Tìm trong message lỗi: {}", v["stderr"].as_str().unwrap_or("").trim())), true));
+                    Default::default()
+                }
+                Err(e) => {
+                    self.output = Some((crate::i18n::tf(format!("Tìm trong message lỗi: {e}")), true));
+                    Default::default()
+                }
+            };
+            self.deep_hits = Some((q, hits));
+        }
         if let Some(r) = self.snap_req.as_ref().and_then(Pending::poll) {
             self.snap_req = None;
             match r {
                 Ok(v) => {
                     self.snap = Some(v);
+                    // New commits may match: search again.
+                    self.deep_hits = None;
                     let first = self.snap.as_ref().and_then(|s| s["rows"][0]["sha"].as_str()).map(str::to_string);
                     let still = self.selected.as_ref().is_some_and(|sel| self.snap.as_ref().and_then(|s| s["rows"].as_array()).is_some_and(|a| a.iter().any(|x| x["sha"] == sel.as_str())));
                     if !still {
@@ -718,7 +818,11 @@ impl Git {
     }
 
     fn save(&self) {
-        let s = Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone() };
+        // Screenshot runs leave the saved list alone.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        let s =Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone() };
         let _ = std::fs::write(saved_path(), serde_json::to_string_pretty(&s).unwrap_or_default());
     }
 
@@ -772,7 +876,7 @@ impl Git {
                         self.open_err = Some(e);
                     }
                 }
-                Ok(v) => self.open_err = Some(format!("Clone failed: {}", v["stderr"].as_str().unwrap_or("").trim())),
+                Ok(v) => self.open_err = Some(crate::i18n::tf(format!("Clone thất bại: {}", v["stderr"].as_str().unwrap_or("").trim()))),
                 Err(e) => self.open_err = Some(crate::i18n::tf(format!("Clone thất bại: {e}"))),
             }
         }
@@ -786,7 +890,8 @@ impl Git {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (i, r) in self.repos.iter().enumerate() {
                     let on = i == self.active && !self.opening;
-                    let name = r.name();
+                    // Long folder names are cut; the full path shows on hover.
+                    let name = kit::elide(ui, &r.name(), 220.0, 13.0);
                     let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), p.fg).size().x);
                     let (rect, b) = ui.allocate_exact_size(egui::vec2(tw + 46.0, 32.0), egui::Sense::click());
                     if on {
@@ -869,7 +974,7 @@ impl Git {
                     go = Some(self.open_path.clone());
                 }
                 let dir = PathBuf::from(self.open_path.trim());
-                if dir.is_dir() && !dir.join(".git").exists() && ui.button("Init here").on_hover_text("git init in this folder").clicked() {
+                if dir.is_dir() && !dir.join(".git").exists() && ui.button(crate::i18n::t("Khởi tạo ở đây")).on_hover_text(crate::i18n::t("git init trong thư mục này")).clicked() {
                     match devsuite_server::git::run_git(self.open_path.trim(), &["init".into()], None) {
                         Ok(o) if o.code == 0 => go = Some(self.open_path.clone()),
                         Ok(o) => self.open_err = Some(o.stderr),
@@ -885,7 +990,7 @@ impl Git {
             ui.add_space(4.0);
             ui.add(egui::TextEdit::singleline(&mut self.clone_url).hint_text("https://github.com/owner/repo.git").desired_width(520.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("into").color(p.fg2));
+                ui.label(RichText::new(crate::i18n::t("vào thư mục")).color(p.fg2));
                 ui.add(egui::TextEdit::singleline(&mut self.clone_dir).desired_width(360.0));
                 let url = self.clone_url.trim().to_string();
                 let name = url.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("").trim_end_matches(".git").to_string();
@@ -1031,7 +1136,32 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
             icons::show(ui, "search", 14.0, p.fg3);
-            ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(crate::i18n::t("Lọc theo nội dung, tác giả, SHA…")).desired_width(320.0));
+            let hint = if repo.deep { crate::i18n::t("Tìm trong tiêu đề, nội dung message, tác giả, SHA…") } else { crate::i18n::t("Lọc theo tiêu đề, tác giả, SHA…") };
+            let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(hint).desired_width(320.0));
+            if fr.changed() {
+                repo.filter_at = ui.input(|i| i.time);
+            }
+            if !repo.filter.is_empty() && kit::icon_btn(ui, p, "x", crate::i18n::t("Xoá bộ lọc")).clicked() {
+                repo.filter.clear();
+            }
+            let was = repo.deep;
+            kit::seg(ui, p, &mut repo.deep, &[(false, crate::i18n::t("Tiêu đề")), (true, crate::i18n::t("Cả nội dung"))]);
+            if repo.deep != was {
+                // Search at once when switched on.
+                repo.filter_at = 0.0;
+            }
+            repo.deep_search(ctx);
+            let q = repo.filter.trim();
+            if repo.deep && q.chars().count() >= 2 {
+                if repo.deep_req.is_some() {
+                    ui.spinner();
+                } else if let Some((_, hits)) = repo.deep_hits.as_ref().filter(|(h, _)| h == q) {
+                    // Matches outside the loaded commits cannot be shown: say how many.
+                    let loaded = repo.snap.as_ref().and_then(|s| s["rows"].as_array()).map_or(0, |a| a.iter().filter(|r| r["sha"].as_str().is_some_and(|s| hits.contains(s))).count());
+                    let text = if hits.len() > loaded { crate::i18n::tf(format!("{} khớp nội dung, {} ngoài phần đã tải", hits.len(), hits.len() - loaded)) } else { crate::i18n::tf(format!("{} khớp nội dung", hits.len())) };
+                    ui.label(RichText::new(text).size(12.0).color(p.fg3));
+                }
+            }
             // Commits only: the WIP row is not one.
             let shown = repo.snap.as_ref().and_then(|s| s["rows"].as_array()).map_or(0, |a| a.iter().filter(|r| !r["wip"].as_bool().unwrap_or(false)).count());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1053,7 +1183,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         if hide {
             repo.output = None;
         }
-        if let Some((name, cmd)) = op_state(&repo.path) {
+        if let Some((name, cmd)) = op_state(&repo.git_dir) {
             let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
             egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1183,6 +1313,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     let mut prompt: Option<Prompt> = None;
     let mut compare: Option<(String, String)> = None;
     let remote = repo.remote();
+    let remote_branches = remote_branch_names(snap);
     let n = |k: &str| refs[k].as_array().map_or(0, Vec::len);
     let changes = snap["status"]["unstaged"].as_array().map_or(0, Vec::len) + snap["status"]["staged"].as_array().map_or(0, Vec::len);
     let on_wip = repo.selected.as_deref() == Some("WIP");
@@ -1263,6 +1394,21 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                 if ui.button(crate::i18n::tf(format!("Push lên {remote}"))).clicked() {
                     action = Some(("Push".into(), vec!["push".into(), "-u".into(), remote.clone(), name.clone()]));
                     ui.close();
+                }
+                let upstream = b["upstream"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
+                let set = ui.add_enabled(!remote_branches.is_empty(), egui::Button::new(if upstream.is_some() { crate::i18n::t("Đổi upstream…") } else { crate::i18n::t("Đặt upstream…") }));
+                let set = if remote_branches.is_empty() { set.on_disabled_hover_text(crate::i18n::t("Chưa có branch nào trên remote — Fetch trước")) } else { set.on_hover_text(crate::i18n::t("Chọn branch remote để theo dõi, không push (git branch --set-upstream-to)")) };
+                if set.clicked() {
+                    let mut pr = Prompt::new(PKind::Upstream { branch: name.clone() });
+                    pr.a = default_upstream(&name, upstream.as_deref(), &remote, &remote_branches);
+                    prompt = Some(pr);
+                    ui.close();
+                }
+                if let Some(up) = &upstream {
+                    if ui.button(crate::i18n::tf(format!("Bỏ theo dõi {up}"))).on_hover_text("git branch --unset-upstream").clicked() {
+                        action = Some((crate::i18n::t("Bỏ upstream").into(), vec!["branch".into(), "--unset-upstream".into(), name.clone()]));
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 if !head && ui.button(crate::i18n::tf(format!("Xoá {name}…"))).clicked() {
@@ -1397,12 +1543,15 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
 
 fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context) {
     let rows = snap["rows"].as_array().cloned().unwrap_or_default();
-    let f = repo.filter.to_lowercase();
+    let f = repo.filter.trim().to_lowercase();
+    // Commits whose whole message matched (`git log --grep`), when that search is on.
+    let deep = repo.deep_hits.as_ref().filter(|(q, _)| repo.deep && q.to_lowercase() == f).map(|(_, h)| h);
     let idx: Vec<usize> = (0..rows.len())
         .filter(|&i| {
             f.is_empty() || {
                 let r = &rows[i];
-                r["subject"].as_str().unwrap_or("").to_lowercase().contains(&f) || r["author"].as_str().unwrap_or("").to_lowercase().contains(&f) || r["sha"].as_str().unwrap_or("").starts_with(&f)
+                let sha = r["sha"].as_str().unwrap_or("");
+                r["subject"].as_str().unwrap_or("").to_lowercase().contains(&f) || r["author"].as_str().unwrap_or("").to_lowercase().contains(&f) || sha.starts_with(&f) || deep.is_some_and(|h| h.contains(sha))
             }
         })
         .collect();
@@ -1431,6 +1580,27 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
         painter.text(Pos2::new(right - col_author, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tác giả"), font.clone(), p.fg3);
         painter.text(Pos2::new(right - col_date, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Ngày"), font.clone(), p.fg3);
         painter.text(Pos2::new(right - col_sha, hr.center().y), egui::Align2::LEFT_CENTER, "SHA", font, p.fg3);
+    }
+    if idx.is_empty() {
+        let title = |t: &str| RichText::new(t.to_string()).family(crate::theme::semibold()).size(15.0);
+        if !f.is_empty() {
+            let searching = repo.deep && repo.deep_req.is_some();
+            let help = if searching {
+                crate::i18n::t("Đang tìm trong nội dung message…")
+            } else if repo.deep {
+                crate::i18n::t("Không commit nào đã tải có tiêu đề, nội dung, tác giả hay SHA chứa chuỗi này. Bấm Tải thêm để xem commit cũ hơn.")
+            } else {
+                crate::i18n::t("Chọn \"Cả nội dung\" để tìm cả trong phần thân của message commit.")
+            };
+            let mut clear = false;
+            kit::empty_state(ui, p, "search", title(crate::i18n::t("Không có commit nào khớp")), help, |ui| clear = kit::btn(ui, p, "x", crate::i18n::t("Xoá bộ lọc")).clicked());
+            if clear {
+                repo.filter.clear();
+            }
+        } else {
+            kit::empty_state(ui, p, "commits", title(crate::i18n::t("Chưa có commit nào")), crate::i18n::t("Stage file ở mục Thay đổi chưa commit rồi tạo commit đầu tiên."), |_| {});
+        }
+        return;
     }
     egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, idx.len(), |ui, range| {
         for i in range {
@@ -1739,6 +1909,9 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     let files = d["files"].as_array().cloned().unwrap_or_default();
     let mut pick = None;
     let mut view: Option<(ViewKind, String)> = None;
+    if files.is_empty() {
+        ui.label(RichText::new(crate::i18n::t("Commit này không đổi file nào.")).size(12.0).color(p.fg3));
+    }
     egui::ScrollArea::vertical().id_salt("commit-files").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
         for f in &files {
             let path = f["path"].as_str().unwrap_or("").to_string();
@@ -1824,6 +1997,10 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                 }
             });
         });
+        if items.is_empty() {
+            let text = if staged_list { crate::i18n::t("Chưa stage file nào — nhấp đúp vào một file ở trên.") } else { crate::i18n::t("Không có thay đổi chưa stage.") };
+            ui.label(RichText::new(text).size(12.0).color(p.fg3));
+        }
         egui::ScrollArea::vertical().id_salt(title).max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
             for f in items {
                 let path = f["path"].as_str().unwrap_or("").to_string();
@@ -2012,6 +2189,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
 fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
     // Another command still running: wait for it rather than refuse the click.
     let busy = repo.op_req.is_some();
+    let remotes = repo.snap.as_ref().map(remote_branch_names).unwrap_or_default();
     let Some(pr) = repo.prompt.as_mut() else { return };
     let mut go: Option<(String, Vec<String>, Option<String>)> = None;
     let mut cancel = false;
@@ -2028,6 +2206,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
             PKind::Reset { .. } => crate::i18n::t("Reset branch hiện tại"),
             PKind::Remote => crate::i18n::t("Thêm remote"),
             PKind::Stash => crate::i18n::t("Stash thay đổi"),
+            PKind::Upstream { .. } => crate::i18n::t("Đặt upstream"),
             PKind::Confirm { label, .. } => label.as_str(),
         };
         ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
@@ -2042,7 +2221,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         };
         let (ok, label, args, danger): (bool, String, Vec<String>, bool) = match &pr.kind {
             PKind::Branch { from } => {
-                ui.label(RichText::new(format!("Starting at {}", if from == "HEAD" { "the current commit".into() } else { short(from).to_string() })).color(p.fg2));
+                ui.label(RichText::new(if from == "HEAD" { crate::i18n::t("Bắt đầu từ commit hiện tại").to_string() } else { crate::i18n::tf(format!("Bắt đầu từ {}", short(from))) }).color(p.fg2));
                 field(ui, &mut pr.a, "feature/my-branch", true);
                 ui.checkbox(&mut pr.flag, crate::i18n::t("Checkout sau khi tạo"));
                 let n = pr.a.trim().to_string();
@@ -2050,7 +2229,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 (!n.is_empty() && !n.contains(' '), crate::i18n::t("Tạo branch").into(), args, false)
             }
             PKind::Tag { at } => {
-                ui.label(RichText::new(format!("At {}", if at == "HEAD" { "the current commit".into() } else { short(at).to_string() })).color(p.fg2));
+                ui.label(RichText::new(if at == "HEAD" { crate::i18n::t("Tại commit hiện tại").to_string() } else { crate::i18n::tf(format!("Tại {}", short(at))) }).color(p.fg2));
                 field(ui, &mut pr.a, "v1.0.0", true);
                 field(ui, &mut pr.b, crate::i18n::t("Message (tuỳ chọn: tạo annotated tag)"), false);
                 let n = pr.a.trim().to_string();
@@ -2091,6 +2270,17 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                     args.extend(["-m".to_string(), pr.a.trim().to_string()]);
                 }
                 (true, "Stash".into(), args, false)
+            }
+            PKind::Upstream { branch } => {
+                ui.label(RichText::new(crate::i18n::tf(format!("Branch {branch} sẽ theo dõi branch remote này (pull, push, ↑↓). Không có gì được push."))).color(p.fg2));
+                ui.add_space(4.0);
+                egui::ComboBox::from_id_salt("git-upstream").width(ui.available_width()).selected_text(pr.a.clone()).show_ui(ui, |ui| {
+                    for r in &remotes {
+                        ui.selectable_value(&mut pr.a, r.clone(), r);
+                    }
+                });
+                let up = pr.a.clone();
+                (!up.is_empty(), crate::i18n::t("Đặt upstream").into(), vec!["branch".into(), format!("--set-upstream-to={up}"), branch.clone()], false)
             }
             PKind::Confirm { text, label, args, .. } => {
                 ui.label(text);
@@ -2228,7 +2418,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     }
                     painter.text(egui::pos2(rect.left() + ann_w + 40.0, rect.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), p.fg3);
                     painter.text(egui::pos2(rect.left() + ann_w + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), p.fg);
-                    let resp = resp.on_hover_text(format!("{}\n{} — {}\nDouble-click to open the commit", c["summary"].as_str().unwrap_or(""), c["author"].as_str().unwrap_or(""), fmt_date(c["time"].as_i64().unwrap_or(0))));
+                    let resp = resp.on_hover_text(format!("{}\n{} — {}\n{}", c["summary"].as_str().unwrap_or(""), c["author"].as_str().unwrap_or(""), fmt_date(c["time"].as_i64().unwrap_or(0)), crate::i18n::t("Nhấp đúp để mở commit")));
                     if resp.double_clicked() {
                         select = c["sha"].as_str().map(str::to_string).filter(|s| !s.starts_with("0000000"));
                     }
@@ -2433,7 +2623,7 @@ fn status_badge(ui: &mut egui::Ui, st: &str) {
     let (c, t) = match st {
         "A" | "?" => (Color32::from_rgb(0x2e, 0xa0, 0x43), if st == "?" { "U" } else { "A" }),
         "D" => (red(), "D"),
-        "R" | "C" => (Color32::from_rgb(0x8957e5u32 as u8, 0x57, 0xe5), st),
+        "R" | "C" => (Color32::from_rgb(0x89, 0x57, 0xe5), st),
         _ => (Color32::from_rgb(0xd2, 0x99, 0x22), "M"),
     };
     let _ = green();
@@ -2715,13 +2905,13 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
                     }
                     let next = idx.and_then(|i| files.get(i + 1));
-                    if kit::btn(ui, p, "chevron-down", "").on_hover_text(crate::i18n::t("File sau")).clicked() {
+                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("File sau")).clicked() {
                         if let Some(f) = next {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
                     }
                     let prev = idx.and_then(|i| i.checked_sub(1)).and_then(|i| files.get(i));
-                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("File trước")).clicked() {
+                    if kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("File trước")).clicked() {
                         if let Some(f) = prev {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
@@ -2893,6 +3083,67 @@ mod tests {
         assert_eq!(plural(26, "commit", true), "26 commits");
         assert_eq!(plural(0, "file", true), "0 files");
         assert_eq!(plural(3, "file", false), "3 file");
+    }
+
+    #[test]
+    fn gitdir_file_lines() {
+        assert_eq!(parse_gitdir("gitdir: D:/repo/.git/worktrees/feat\n"), Some("D:/repo/.git/worktrees/feat"));
+        assert_eq!(parse_gitdir("\u{feff}gitdir:   ../.git/modules/sub  \r\n"), Some("../.git/modules/sub"));
+        assert_eq!(parse_gitdir("gitdir:\n"), None);
+        assert_eq!(parse_gitdir("ref: refs/heads/main\n"), None);
+    }
+
+    #[test]
+    fn op_state_in_a_linked_worktree() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (main, wt) = (root.join("main"), root.join("wt"));
+        let wt_git = main.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        // A plain repository: .git is the folder.
+        assert_eq!(git_dir(&main.to_string_lossy()), main.join(".git"));
+        assert_eq!(op_state(&git_dir(&main.to_string_lossy())), None);
+        // The worktree's .git file, absolute then relative.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.to_string_lossy().replace('\\', "/"))).unwrap();
+        let wt_s = wt.to_string_lossy().into_owned();
+        std::fs::write(wt_git.join("MERGE_HEAD"), "0123\n").unwrap();
+        assert_eq!(op_state(&git_dir(&wt_s)), Some(("Merge", "merge")));
+        std::fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+        assert_eq!(op_state(&git_dir(&wt_s)), Some(("Merge", "merge")));
+        std::fs::remove_file(wt_git.join("MERGE_HEAD")).unwrap();
+        std::fs::create_dir_all(wt_git.join("rebase-merge")).unwrap();
+        assert_eq!(op_state(&git_dir(&wt_s)), Some(("Rebase", "rebase")));
+        // The main checkout knows nothing of the worktree's rebase.
+        assert_eq!(op_state(&git_dir(&main.to_string_lossy())), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn message_search() {
+        let a = "a".repeat(40);
+        let b = "0123456789abcdef0123456789ABCDEF01234567";
+        let hits = parse_shas(&format!("{a}\n{b}\r\n\nnot-a-sha\n{}\n", "g".repeat(40)));
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains(&a) && hits.contains(b));
+        let args = grep_args("fix: [login]", 100);
+        assert!(args.contains(&"--grep=fix: [login]".to_string()));
+        assert!(args.contains(&"--fixed-strings".to_string()) && args.contains(&"--regexp-ignore-case".to_string()) && args.contains(&"--all".to_string()));
+        assert_eq!(args.last().unwrap(), "--max-count=100");
+    }
+
+    #[test]
+    fn upstream_choice() {
+        let snap = json!({ "refs": { "remotes": [{ "name": "origin/HEAD" }, { "name": "origin/main" }, { "name": "origin/feat" }, { "name": "fork/topic" }] } });
+        let r = remote_branch_names(&snap);
+        assert_eq!(r, ["origin/main", "origin/feat", "fork/topic"]);
+        assert_eq!(default_upstream("feat", None, "origin", &r), "origin/feat");
+        assert_eq!(default_upstream("feat", Some("fork/topic"), "origin", &r), "fork/topic");
+        // A gone upstream is not offered.
+        assert_eq!(default_upstream("feat", Some("origin/old"), "origin", &r), "origin/feat");
+        assert_eq!(default_upstream("topic", None, "origin", &r), "fork/topic");
+        assert_eq!(default_upstream("new", None, "origin", &r), "origin/main");
+        assert_eq!(default_upstream("new", None, "origin", &[]), "");
     }
 
     #[test]
