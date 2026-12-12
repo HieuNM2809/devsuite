@@ -1574,7 +1574,7 @@ impl State {
             tf(format!("{} byte UTF-8", st.bytes)),
         ];
         if st.words > 0 {
-            left.push(tf(format!("Đọc ~{}", ops::duration_vi(st.reading_secs))));
+            left.push(tf(format!("Đọc ~{}", tf(ops::duration_vi(st.reading_secs)))));
         }
         let mut right = Vec::new();
         if self.job.is_some() {
@@ -1607,8 +1607,8 @@ fn stats_report(st: &ops::Stats) -> String {
         tf(format!("Dòng: {}", st.lines)),
         tf(format!("Đoạn: {}", st.paragraphs)),
         tf(format!("Byte (UTF-8): {}", st.bytes)),
-        tf(format!("Thời gian đọc: {}", ops::duration_vi(st.reading_secs))),
-        tf(format!("Thời gian nói: {}", ops::duration_vi(st.speaking_secs))),
+        tf(format!("Thời gian đọc: {}", tf(ops::duration_vi(st.reading_secs)))),
+        tf(format!("Thời gian nói: {}", tf(ops::duration_vi(st.speaking_secs)))),
     ]
     .join("\n")
 }
@@ -1623,8 +1623,8 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats) {
         (st.lines.to_string(), t("Dòng")),
         (st.paragraphs.to_string(), t("Đoạn")),
         (st.bytes.to_string(), t("Byte UTF-8")),
-        (ops::duration_vi(st.reading_secs), t("Thời gian đọc")),
-        (ops::duration_vi(st.speaking_secs), t("Thời gian nói")),
+        (tf(ops::duration_vi(st.reading_secs)), t("Thời gian đọc")),
+        (tf(ops::duration_vi(st.speaking_secs)), t("Thời gian nói")),
     ];
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width();
