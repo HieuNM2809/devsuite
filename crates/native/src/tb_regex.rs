@@ -1272,7 +1272,7 @@ impl State {
                     .unwrap_or(1);
                 let h = "#".repeat(hashes.max(1));
                 let items = [
-                    (t("Mẫu"), self.pattern.clone()),
+                    (t("Mẫu nguyên văn"), self.pattern.clone()),
                     (t("Mẫu kèm cờ nội tuyến"), format!("{}{}", inline, self.pattern)),
                     (t("Mã Rust"), format!("regex::Regex::new(r{h}\"{}{}\"{h})", inline, self.pattern)),
                     (t("Dạng /mẫu/cờ"), format!("/{}/{}", self.pattern.replace('/', "\\/"), self.flags.letters().replace(['U', 'x'], ""))),
