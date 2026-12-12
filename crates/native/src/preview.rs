@@ -1213,9 +1213,10 @@ fn tex_pretty(tex: &str) -> String {
                 let small: Option<String> = if a.is_empty() { None } else { a.chars().map(map).collect() };
                 match small {
                     Some(s) => out.push_str(&s),
+                    None if a.chars().count() > 1 => out.push_str(&format!("{ch}({a})")),
                     None => {
                         out.push(ch);
-                        out.push_str(&tex_wrap(&a));
+                        out.push_str(&a);
                     }
                 }
                 i = k;
@@ -2721,4 +2722,91 @@ mod tests {
         assert_eq!(fit_columns(&[50.0, 400.0, 300.0], 400.0, 60.0), vec![50.0, 175.0, 175.0]);
         assert_eq!(fit_columns(&[50.0, 60.0], 400.0, 60.0), vec![50.0, 60.0]);
     }
+    #[test]
+    fn emoji_shortcodes() {
+        assert_eq!(emojify("Done :tada: :rocket:!"), "Done 🎉 🚀!");
+        assert_eq!(emojify(":white_check_mark: ok :+1: :-1:"), "✅ ok 👍 👎");
+        assert_eq!(emojify("at 10:30:45 and :not_a_code: stay"), "at 10:30:45 and :not_a_code: stay");
+        assert_eq!(emojify("a:b:tada:"), "a:b🎉");
+        assert_eq!(emojify("::"), "::");
+        assert!(matches!(emojify("no colons"), std::borrow::Cow::Borrowed(_)));
+        assert!(EMOJI.len() >= 200);
+        // Code spans and URLs keep their colons.
+        let b = parse("Ship it :rocket: `:rocket:` https://x.io/:tada:\n");
+        let Block::Para(runs) = &b[0] else { panic!("{:?}", b[0]) };
+        assert_eq!(runs[0].text, "Ship it 🚀 ");
+        assert!(runs.iter().any(|r| r.code && r.text == ":rocket:"));
+        assert!(text(runs).ends_with("https://x.io/:tada:"));
+    }
+
+    #[test]
+    fn math_spans_are_detected() {
+        let b = parse("Energy $E = mc^2$ costs $5 and $10.\n");
+        let Block::Para(runs) = &b[0] else { panic!("{:?}", b[0]) };
+        let math: Vec<&str> = runs.iter().filter(|r| r.math).map(|r| r.text.as_str()).collect();
+        assert_eq!(math, ["E = mc²"]);
+        assert!(text(runs).ends_with(" costs $5 and $10."));
+        // Code keeps dollars; display math is a block.
+        let b = parse("`$x$` and\n\n$$\n\\frac{a}{b} \\leq \\sqrt{x}\n$$\n");
+        assert!(matches!(&b[0], Block::Para(r) if r.iter().all(|r| !r.math)));
+        assert_eq!(b[1], Block::Math { tex: "\\frac{a}{b} \\leq \\sqrt{x}".into(), text: "a/b ≤ √x".into() });
+        let b = parse("```math\n\\alpha_1 + \\beta^{n+1}\n```\n");
+        assert_eq!(b, vec![Block::Math { tex: "\\alpha_1 + \\beta^{n+1}".into(), text: "α₁ + βⁿ⁺¹".into() }]);
+        // In a table cell, display math stays inline.
+        let b = parse("| a |\n|---|\n| $$x^2$$ |\n");
+        let Block::Table { rows, .. } = &b[0] else { panic!("{:?}", b[0]) };
+        assert!(rows[0][0].iter().any(|r| r.math && r.text == "x²"));
+    }
+
+    #[test]
+    fn tex_to_text() {
+        assert_eq!(tex_pretty("\\sum_{i=1}^{n} x_i"), "∑ᵢ₌₁ⁿ xᵢ");
+        assert_eq!(tex_pretty("\\frac{a+b}{2}"), "(a+b)/2");
+        assert_eq!(tex_pretty("x^{ab}"), "x^(ab)");
+        assert_eq!(tex_pretty("\\mathbb{R}^3 \\to \\mathbb{R}"), "ℝ³ → ℝ");
+        assert_eq!(tex_pretty("\\text{if } x \\neq 0"), "if  x ≠ 0");
+        assert_eq!(tex_pretty("\\unknown{x}"), "\\unknownx");
+        assert_eq!(tex_pretty("\\left( a \\right)"), "( a )");
+    }
+
+    #[test]
+    fn image_paths_resolve() {
+        let base = Path::new("C:/repo/docs");
+        assert_eq!(resolve(Some(base), "img/a.png"), Some(PathBuf::from("C:/repo/docs/img/a.png")));
+        assert_eq!(resolve(Some(base), "./img/a%20b.png?raw=true#x"), Some(PathBuf::from("C:/repo/docs/img/a b.png")));
+        assert_eq!(resolve(Some(base), "../assets/logo.svg"), Some(PathBuf::from("C:/repo/assets/logo.svg")));
+        assert_eq!(resolve(None, "img/a.png"), None);
+        assert_eq!(resolve(Some(base), ""), None);
+        // A leading "/" is the repository root, as on GitHub.
+        let root = std::env::temp_dir().join(format!("devsuite-preview-test-{}", std::process::id()));
+        let docs = root.join("docs");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        assert_eq!(resolve(Some(&docs), "/assets/x.png"), Some(normalize(&root.join("assets/x.png"))));
+        let _ = std::fs::remove_dir_all(&root);
+        // Web addresses: only http(s) is ever fetched.
+        assert_eq!(fetch_url("//img.shields.io/badge.svg"), Some("https://img.shields.io/badge.svg".into()));
+        assert_eq!(fetch_url("HTTPS://x.io/a.png"), Some("HTTPS://x.io/a.png".into()));
+        assert_eq!(fetch_url("ftp://x.io/a.png"), None);
+        assert!(is_data("DATA:image/png;base64,AAAA") && !is_data("img/data:x.png"));
+    }
+
+    #[test]
+    fn data_urls_decode() {
+        assert_eq!(data_url("data:image/png;base64,aGk="), Some((false, b"hi".to_vec())));
+        assert_eq!(data_url("data:image/png;base64,aGk"), Some((false, b"hi".to_vec())));
+        assert_eq!(data_url("data:image/svg+xml;utf8,%3Csvg%3E"), Some((true, b"<svg>".to_vec())));
+        assert_eq!(data_url("data:nocomma"), None);
+        assert!(looks_svg(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<svg xmlns=\"\"/>"));
+        assert!(!looks_svg(b"\x89PNG\r\n"));
+    }
+
+    #[test]
+    fn outline_lists_headings_and_web_images() {
+        let b = parse("# Title\n\n![b](https://x.io/b.svg) ![l](local.png)\n\n## Install  now\n\n<details><summary>S</summary>\n\n### Hidden\n\n</details>\n\n- ![c](//x.io/c.png)\n- ![b](https://x.io/b.svg)\n");
+        let o = outline(&b);
+        assert_eq!(o.toc, vec![(1, "Title".to_string(), "title".to_string()), (2, "Install now".to_string(), "install--now".to_string())]);
+        assert_eq!(o.web, vec!["https://x.io/b.svg".to_string(), "https://x.io/c.png".to_string()]);
+    }
+
 }
