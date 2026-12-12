@@ -40,6 +40,7 @@ mod vnengine;
 #[allow(dead_code)] mod tb_notes;
 #[allow(dead_code)] mod tb_diff;
 #[allow(dead_code)] mod tb_regex;
+#[allow(dead_code)] mod tb_qr;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
