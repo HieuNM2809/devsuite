@@ -53,6 +53,7 @@ mod toolbox;
 #[allow(dead_code)] mod tb_format;
 #[allow(dead_code)] mod tb_net;
 #[allow(dead_code)] mod tb_units;
+#[allow(dead_code)] mod tb_unicode;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
