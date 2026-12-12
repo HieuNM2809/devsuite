@@ -1,0 +1,1684 @@
+//! Tiện ích → System monitor: CPU and memory with sparklines, disks, a sortable / filterable
+//! process list, the listening ports with their owning process ("what is using port 3000?"),
+//! and End process behind a confirmation that refuses system-critical processes and DevSuite.
+//!
+//! A worker thread samples every 2 s (Win32: GetSystemTimes, GlobalMemoryStatusEx, ToolHelp32,
+//! GetProcessTimes, K32GetProcessMemoryInfo, GetExtendedTcpTable / GetExtendedUdpTable,
+//! GetDiskFreeSpaceExW) while the page is drawn, and idles once it has not been for a few seconds.
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32, RichText};
+use egui_extras::{Column, TableBuilder};
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_secs(2);
+/// The page counts as hidden when it has not been drawn for this long.
+const SEEN: Duration = Duration::from_secs(5);
+/// Samples kept for the sparklines (2 minutes at 2 s).
+const HIST: usize = 60;
+const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
+const PURPLE: Color32 = Color32::from_rgb(0x89, 0x57, 0xe5);
+const TCP_LISTEN: u32 = 2;
+
+// ---------- data ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub path: String,
+    pub threads: u32,
+    /// Share of the whole machine (all cores), 0–100.
+    pub cpu: f32,
+    /// Working set, bytes.
+    pub mem: u64,
+    /// Creation time (FILETIME), so a reused PID is never mistaken for the old process.
+    pub created: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port {
+    pub proto: Proto,
+    pub v6: bool,
+    pub addr: String,
+    pub port: u16,
+    /// The remote end of a connected TCP socket.
+    pub remote: Option<(String, u16)>,
+    /// MIB_TCP_STATE (0 for UDP).
+    pub state: u32,
+    pub pid: u32,
+    pub name: String,
+}
+
+impl Port {
+    /// Listening TCP sockets and every UDP socket (UDP has no "listen", a bound socket receives).
+    fn listening(&self) -> bool {
+        self.proto == Proto::Udp || self.state == TCP_LISTEN
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Disk {
+    pub root: String,
+    pub label: String,
+    pub fs: String,
+    pub removable: bool,
+    pub total: u64,
+    pub free: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snap {
+    pub cpu: f32,
+    pub cores: usize,
+    pub cpu_hist: Vec<f32>,
+    pub mem_total: u64,
+    pub mem_avail: u64,
+    pub mem_hist: Vec<f32>,
+    pub commit_total: u64,
+    pub commit_avail: u64,
+    pub uptime_ms: u64,
+    pub procs: Vec<Proc>,
+    pub ports: Vec<Port>,
+    pub disks: Vec<Disk>,
+    pub took_ms: u32,
+    pub err: Option<String>,
+}
+
+// ---------- pure helpers (tested) ----------
+
+/// Machine CPU % from two GetSystemTimes readings `(idle, kernel, user)`; kernel time includes idle.
+pub fn sys_cpu_pct(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> f32 {
+    let idle = cur.0.saturating_sub(prev.0);
+    let total = cur.1.saturating_sub(prev.1) + cur.2.saturating_sub(prev.2);
+    if total == 0 {
+        return 0.0;
+    }
+    (total.saturating_sub(idle) as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// A process's CPU % of the whole machine: its kernel+user time growth over `wall` (same unit,
+/// 100 ns) on `cores` logical processors.
+pub fn proc_cpu_pct(prev: u64, cur: u64, wall: u64, cores: usize) -> f32 {
+    if wall == 0 || cores == 0 || cur < prev {
+        return 0.0;
+    }
+    ((cur - prev) as f64 / (wall as f64 * cores as f64) * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// A port from a MIB row's DWORD: its first two bytes in memory, in network order.
+pub fn port_from_dword(dw: u32) -> u16 {
+    let b = dw.to_ne_bytes();
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+/// An IPv4 address from a MIB row's DWORD (its bytes in memory are a.b.c.d).
+pub fn ipv4_from_dword(dw: u32) -> Ipv4Addr {
+    Ipv4Addr::from(dw.to_ne_bytes())
+}
+
+/// `addr:port`, IPv6 in brackets.
+pub fn endpoint(addr: &str, v6: bool, port: u16) -> String {
+    if v6 { format!("[{addr}]:{port}") } else { format!("{addr}:{port}") }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Any,
+    Loopback,
+    Specific,
+}
+
+/// Who can reach a socket bound to `addr`.
+pub fn bind_scope(addr: &str) -> Scope {
+    match addr {
+        "0.0.0.0" | "::" => Scope::Any,
+        "::1" => Scope::Loopback,
+        a if a.starts_with("127.") => Scope::Loopback,
+        _ => Scope::Specific,
+    }
+}
+
+pub fn tcp_state(s: u32) -> &'static str {
+    match s {
+        1 => "CLOSED",
+        2 => "LISTEN",
+        3 => "SYN_SENT",
+        4 => "SYN_RCVD",
+        5 => "ESTABLISHED",
+        6 => "FIN_WAIT1",
+        7 => "FIN_WAIT2",
+        8 => "CLOSE_WAIT",
+        9 => "CLOSING",
+        10 => "LAST_ACK",
+        11 => "TIME_WAIT",
+        12 => "DELETE_TCB",
+        _ => "",
+    }
+}
+
+pub fn proto_name(p: Proto, v6: bool) -> &'static str {
+    match (p, v6) {
+        (Proto::Tcp, false) => "TCP",
+        (Proto::Tcp, true) => "TCPv6",
+        (Proto::Udp, false) => "UDP",
+        (Proto::Udp, true) => "UDPv6",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PSort {
+    Name,
+    Pid,
+    Cpu,
+    Mem,
+    Threads,
+}
+
+/// `q` lower-cased and trimmed: a name / path substring, or a PID (exact).
+pub fn proc_matches(x: &Proc, q: &str) -> bool {
+    q.is_empty() || x.pid.to_string() == q || x.name.to_lowercase().contains(q) || x.path.to_lowercase().contains(q)
+}
+
+/// Sorts by a column; ties keep PID order so rows do not jump between refreshes.
+pub fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
+    v.sort_by(|a, b| {
+        let o = match by {
+            PSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            PSort::Pid => a.pid.cmp(&b.pid),
+            PSort::Cpu => a.cpu.total_cmp(&b.cpu),
+            PSort::Mem => a.mem.cmp(&b.mem),
+            PSort::Threads => a.threads.cmp(&b.threads),
+        };
+        (if desc { o.reverse() } else { o }).then(a.pid.cmp(&b.pid))
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortSort {
+    Proto,
+    Addr,
+    Port,
+    State,
+    Pid,
+    Name,
+}
+
+/// The port a search asks about: "3000" or ":3000".
+pub fn exact_port(q: &str) -> Option<u16> {
+    let q = q.trim();
+    let q = q.strip_prefix(':').unwrap_or(q);
+    if q.is_empty() || !q.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    q.parse().ok()
+}
+
+/// `q` lower-cased and trimmed. Digits match a port by prefix (as you type 3, 30, 3000) or a PID
+/// exactly; other text matches the process name, an address, the protocol or the TCP state.
+pub fn port_matches(x: &Port, q: &str) -> bool {
+    let q = q.trim();
+    let q = q.strip_prefix(':').unwrap_or(q);
+    if q.is_empty() {
+        return true;
+    }
+    if q.bytes().all(|b| b.is_ascii_digit()) {
+        return x.port.to_string().starts_with(q) || x.remote.as_ref().is_some_and(|r| r.1.to_string().starts_with(q)) || x.pid.to_string() == q;
+    }
+    x.name.to_lowercase().contains(q)
+        || x.addr.contains(q)
+        || endpoint(&x.addr, x.v6, x.port).contains(q)
+        || x.remote.as_ref().is_some_and(|r| endpoint(&r.0, x.v6, r.1).contains(q))
+        || proto_name(x.proto, x.v6).to_lowercase() == q
+        || tcp_state(x.state).to_lowercase().contains(q)
+}
+
+pub fn sort_ports(v: &mut [&Port], by: PortSort, desc: bool) {
+    v.sort_by(|a, b| {
+        let o = match by {
+            PortSort::Proto => proto_name(a.proto, a.v6).cmp(proto_name(b.proto, b.v6)),
+            PortSort::Addr => a.addr.cmp(&b.addr),
+            PortSort::Port => a.port.cmp(&b.port),
+            PortSort::State => tcp_state(a.state).cmp(tcp_state(b.state)),
+            PortSort::Pid => a.pid.cmp(&b.pid),
+            PortSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        };
+        (if desc { o.reverse() } else { o }).then(a.port.cmp(&b.port)).then(a.proto.cmp_key().cmp(&b.proto.cmp_key())).then(a.v6.cmp(&b.v6)).then(a.pid.cmp(&b.pid))
+    });
+}
+
+impl Proto {
+    fn cmp_key(self) -> u8 {
+        match self {
+            Proto::Tcp => 0,
+            Proto::Udp => 1,
+        }
+    }
+}
+
+/// Why a process must not be ended from here, or None. `own` is DevSuite's own PID.
+pub fn protect_reason(pid: u32, name: &str, own: u32) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    if pid == own || n.starts_with("devsuite") {
+        return Some("Đây là DevSuite: không thể tự dừng từ trang này.");
+    }
+    const CRITICAL: &[&str] = &[
+        "[system process]",
+        "system",
+        "system idle process",
+        "idle",
+        "registry",
+        "secure system",
+        "memory compression",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsaiso.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "fontdrvhost.exe",
+        "wudfhost.exe",
+        "ntoskrnl.exe",
+    ];
+    if pid == 0 || pid == 4 || CRITICAL.contains(&n.as_str()) {
+        return Some("Tiến trình hệ thống quan trọng: dừng nó có thể làm Windows treo, mất phiên đăng nhập hoặc khởi động lại.");
+    }
+    None
+}
+
+pub fn push_hist(h: &mut Vec<f32>, v: f32) {
+    h.push(v);
+    if h.len() > HIST {
+        h.drain(..h.len() - HIST);
+    }
+}
+
+/// Uptime as `3d 04:12` / `04:12:09`.
+pub fn fmt_uptime(ms: u64) -> String {
+    let s = ms / 1000;
+    let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
+    if d > 0 { format!("{d}d {h:02}:{m:02}") } else { format!("{h:02}:{m:02}:{:02}", s % 60) }
+}
+
+fn pct(used: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { (used as f64 / total as f64 * 100.0) as f32 }
+}
+
+fn size(n: u64) -> String {
+    crate::onedrive::fmt_size(n)
+}
+
+// ---------- Win32 sampling ----------
+
+#[cfg(windows)]
+mod sys {
+    use super::*;
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+    };
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    fn ft(f: FILETIME) -> u64 {
+        (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+    }
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// (created, kernel + user) of an open process.
+    fn times(h: HANDLE) -> Option<(u64, u64)> {
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }.ok()?;
+        Some((ft(c), ft(k) + ft(u)))
+    }
+
+    fn image_path(h: HANDLE) -> String {
+        let mut buf = vec![0u16; 1024];
+        let mut n = buf.len() as u32;
+        match unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) } {
+            Ok(()) => String::from_utf16_lossy(&buf[..n as usize]),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn wide_str(w: &[u16]) -> String {
+        let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..end])
+    }
+
+    pub struct Sampler {
+        cores: usize,
+        prev_sys: Option<(u64, u64, u64)>,
+        prev_cpu: HashMap<(u32, u64), u64>,
+        paths: HashMap<(u32, u64), String>,
+        last: Option<Instant>,
+        tick: u64,
+        disks: Vec<Disk>,
+        cpu_hist: Vec<f32>,
+        mem_hist: Vec<f32>,
+    }
+
+    impl Sampler {
+        pub fn new() -> Self {
+            // No "There is no disk in the drive" boxes from an empty card reader.
+            unsafe {
+                let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, None);
+            }
+            Sampler {
+                cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
+                prev_sys: None,
+                prev_cpu: HashMap::new(),
+                paths: HashMap::new(),
+                last: None,
+                tick: 0,
+                disks: Vec::new(),
+                cpu_hist: Vec::new(),
+                mem_hist: Vec::new(),
+            }
+        }
+
+        pub fn sample(&mut self) -> Snap {
+            let mut s = Snap { cores: self.cores, ..Default::default() };
+            let now = Instant::now();
+            let wall = self.last.map_or(0, |l| (now - l).as_nanos() as u64 / 100);
+            self.last = Some(now);
+
+            let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            if unsafe { GetSystemTimes(Some(&mut i as *mut _), Some(&mut k as *mut _), Some(&mut u as *mut _)) }.is_ok() {
+                let cur = (ft(i), ft(k), ft(u));
+                if let Some(prev) = self.prev_sys {
+                    s.cpu = sys_cpu_pct(prev, cur);
+                    push_hist(&mut self.cpu_hist, s.cpu);
+                }
+                self.prev_sys = Some(cur);
+            }
+
+            let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
+                s.mem_total = m.ullTotalPhys;
+                s.mem_avail = m.ullAvailPhys;
+                s.commit_total = m.ullTotalPageFile;
+                s.commit_avail = m.ullAvailPageFile;
+                push_hist(&mut self.mem_hist, pct(m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys));
+            }
+            s.uptime_ms = unsafe { GetTickCount64() };
+
+            match self.processes(wall) {
+                Ok(p) => s.procs = p,
+                Err(e) => s.err = Some(e),
+            }
+            let names: HashMap<u32, &str> = s.procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+            s.ports = ports(&names);
+
+            // Disks change slowly: every 5th sample (10 s).
+            if self.tick % 5 == 0 {
+                self.disks = disks();
+            }
+            self.tick += 1;
+            s.disks = self.disks.clone();
+            s.cpu_hist = self.cpu_hist.clone();
+            s.mem_hist = self.mem_hist.clone();
+            s
+        }
+
+        fn processes(&mut self, wall: u64) -> Result<Vec<Proc>, String> {
+            let snap = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| e.message())?);
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut out = Vec::with_capacity(400);
+            let mut next_cpu = HashMap::with_capacity(400);
+            let mut ok = unsafe { Process32FirstW(snap.0, &mut e) }.is_ok();
+            while ok {
+                let pid = e.th32ProcessID;
+                let mut p = Proc { pid, ppid: e.th32ParentProcessID, name: wide_str(&e.szExeFile), threads: e.cntThreads, ..Default::default() };
+                if pid != 0 {
+                    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) }.or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) });
+                    if let Ok(h) = h {
+                        let h = Handle(h);
+                        if let Some((created, used)) = times(h.0) {
+                            p.created = created;
+                            if let Some(prev) = self.prev_cpu.get(&(pid, created)) {
+                                p.cpu = proc_cpu_pct(*prev, used, wall, self.cores);
+                            }
+                            next_cpu.insert((pid, created), used);
+                        }
+                        let mut mc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+                        if unsafe { K32GetProcessMemoryInfo(h.0, &mut mc, mc.cb) }.as_bool() {
+                            p.mem = mc.WorkingSetSize as u64;
+                        }
+                        p.path = self.paths.entry((pid, p.created)).or_insert_with(|| image_path(h.0)).clone();
+                    }
+                }
+                out.push(p);
+                ok = unsafe { Process32NextW(snap.0, &mut e) }.is_ok();
+            }
+            self.paths.retain(|k, _| next_cpu.contains_key(k));
+            self.prev_cpu = next_cpu;
+            Ok(out)
+        }
+    }
+
+    /// One IP Helper table in a u32-aligned buffer, grown until it fits.
+    fn table(f: impl Fn(*mut core::ffi::c_void, *mut u32) -> u32) -> Option<Vec<u32>> {
+        let mut size = 4096u32;
+        for _ in 0..5 {
+            let mut buf = vec![0u32; size as usize / 4 + 1];
+            let mut sz = (buf.len() * 4) as u32;
+            match f(buf.as_mut_ptr() as _, &mut sz) {
+                0 => return Some(buf),
+                ERROR_INSUFFICIENT_BUFFER => size = sz + 4096,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The rows after a table's dwNumEntries.
+    fn rows<T: Copy>(buf: &[u32]) -> Vec<T> {
+        let n = buf.first().copied().unwrap_or(0) as usize;
+        let room = (buf.len().saturating_sub(1) * 4) / std::mem::size_of::<T>().max(1);
+        let ptr = buf[1..].as_ptr() as *const T;
+        (0..n.min(room)).map(|i| unsafe { std::ptr::read_unaligned(ptr.add(i)) }).collect()
+    }
+
+    fn ports(names: &HashMap<u32, &str>) -> Vec<Port> {
+        let name = |pid: u32| names.get(&pid).map_or_else(String::new, |s| s.to_string());
+        let mut out = Vec::new();
+        if let Some(b) = table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) }) {
+            for r in rows::<MIB_TCPROW_OWNER_PID>(&b) {
+                let listen = r.dwState == TCP_LISTEN;
+                out.push(Port {
+                    proto: Proto::Tcp,
+                    v6: false,
+                    addr: ipv4_from_dword(r.dwLocalAddr).to_string(),
+                    port: port_from_dword(r.dwLocalPort),
+                    remote: (!listen).then(|| (ipv4_from_dword(r.dwRemoteAddr).to_string(), port_from_dword(r.dwRemotePort))),
+                    state: r.dwState,
+                    pid: r.dwOwningPid,
+                    name: name(r.dwOwningPid),
+                });
+            }
+        }
+        if let Some(b) = table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) }) {
+            for r in rows::<MIB_TCP6ROW_OWNER_PID>(&b) {
+                let listen = r.dwState == TCP_LISTEN;
+                out.push(Port {
+                    proto: Proto::Tcp,
+                    v6: true,
+                    addr: std::net::Ipv6Addr::from(r.ucLocalAddr).to_string(),
+                    port: port_from_dword(r.dwLocalPort),
+                    remote: (!listen).then(|| (std::net::Ipv6Addr::from(r.ucRemoteAddr).to_string(), port_from_dword(r.dwRemotePort))),
+                    state: r.dwState,
+                    pid: r.dwOwningPid,
+                    name: name(r.dwOwningPid),
+                });
+            }
+        }
+        if let Some(b) = table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET, UDP_TABLE_OWNER_PID, 0) }) {
+            for r in rows::<MIB_UDPROW_OWNER_PID>(&b) {
+                out.push(Port { proto: Proto::Udp, v6: false, addr: ipv4_from_dword(r.dwLocalAddr).to_string(), port: port_from_dword(r.dwLocalPort), remote: None, state: 0, pid: r.dwOwningPid, name: name(r.dwOwningPid) });
+            }
+        }
+        if let Some(b) = table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET6, UDP_TABLE_OWNER_PID, 0) }) {
+            for r in rows::<MIB_UDP6ROW_OWNER_PID>(&b) {
+                out.push(Port {
+                    proto: Proto::Udp,
+                    v6: true,
+                    addr: std::net::Ipv6Addr::from(r.ucLocalAddr).to_string(),
+                    port: port_from_dword(r.dwLocalPort),
+                    remote: None,
+                    state: 0,
+                    pid: r.dwOwningPid,
+                    name: name(r.dwOwningPid),
+                });
+            }
+        }
+        out
+    }
+
+    /// Fixed, removable and RAM disks. Network drives are left out: a disconnected one can block
+    /// GetDiskFreeSpaceExW for many seconds.
+    fn disks() -> Vec<Disk> {
+        let mask = unsafe { GetLogicalDrives() };
+        let mut out = Vec::new();
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let root = format!("{}:\\", (b'A' + i as u8) as char);
+            let h = HSTRING::from(root.as_str());
+            let kind = unsafe { GetDriveTypeW(&h) };
+            if !matches!(kind, 2 | 3 | 6) {
+                continue;
+            }
+            let (mut free, mut total) = (0u64, 0u64);
+            if unsafe { GetDiskFreeSpaceExW(&h, Some(&mut free as *mut u64), Some(&mut total as *mut u64), None) }.is_err() || total == 0 {
+                continue;
+            }
+            let (mut label, mut fs) = ([0u16; 261], [0u16; 64]);
+            let _ = unsafe { GetVolumeInformationW(&h, Some(&mut label), None, None, None, Some(&mut fs)) };
+            out.push(Disk { root, label: wide_str(&label), fs: wide_str(&fs), removable: kind == 2, total, free });
+        }
+        out
+    }
+
+    fn err_text(e: &windows::core::Error) -> String {
+        match e.code().0 as u32 {
+            0x8007_0005 => t("Không đủ quyền: tiến trình này chạy với quyền cao hơn (thử chạy DevSuite bằng quyền Administrator).").to_string(),
+            0x8007_0057 => t("Tiến trình không còn chạy.").to_string(),
+            _ => e.message(),
+        }
+    }
+
+    /// Ends `pid`, after checking it is still the process created at `created` (PIDs are reused).
+    pub fn kill(pid: u32, created: u64) -> Result<(), String> {
+        let h = Handle(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|e| err_text(&e))?);
+        if created != 0 && times(h.0).map(|t| t.0) != Some(created) {
+            return Err(t("Tiến trình đã thoát; PID này nay thuộc một tiến trình khác.").to_string());
+        }
+        unsafe { TerminateProcess(h.0, 1) }.map_err(|e| err_text(&e))
+    }
+}
+
+#[cfg(not(windows))]
+mod sys {
+    use super::*;
+    pub struct Sampler;
+    impl Sampler {
+        pub fn new() -> Self {
+            Sampler
+        }
+        pub fn sample(&mut self) -> Snap {
+            Snap { err: Some(t("Trình giám sát hệ thống chỉ hỗ trợ Windows.").to_string()), ..Default::default() }
+        }
+    }
+    pub fn kill(_pid: u32, _created: u64) -> Result<(), String> {
+        Err(t("Trình giám sát hệ thống chỉ hỗ trợ Windows.").to_string())
+    }
+}
+
+// ---------- worker ----------
+
+struct Shared {
+    snap: Mutex<Option<Arc<Snap>>>,
+    seen: Mutex<Instant>,
+    force: AtomicBool,
+    paused: AtomicBool,
+    stop: AtomicBool,
+}
+
+fn start(ctx: &egui::Context) -> Arc<Shared> {
+    let sh = Arc::new(Shared { snap: Mutex::new(None), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), stop: AtomicBool::new(false) });
+    let (s2, ctx) = (sh.clone(), ctx.clone());
+    let _ = std::thread::Builder::new().name("tb-sysmon".into()).spawn(move || worker(s2, ctx));
+    sh
+}
+
+/// Samples every TICK while the page is drawn (the first two 0.5 s apart, so per-process CPU
+/// shows at once); idles when the page is hidden or paused; ends when the page is dropped.
+fn worker(sh: Arc<Shared>, ctx: egui::Context) {
+    let mut sampler = sys::Sampler::new();
+    let mut last: Option<Instant> = None;
+    let mut n = 0u32;
+    while !sh.stop.load(Ordering::Relaxed) {
+        let visible = sh.seen.lock().map(|s| s.elapsed() < SEEN).unwrap_or(false);
+        let every = if n < 2 { Duration::from_millis(500) } else { TICK };
+        let due = last.is_none_or(|l| l.elapsed() >= every);
+        let force = sh.force.swap(false, Ordering::Relaxed);
+        if visible && (force || (due && !sh.paused.load(Ordering::Relaxed))) {
+            let t0 = Instant::now();
+            let mut s = sampler.sample();
+            s.took_ms = t0.elapsed().as_millis() as u32;
+            if let Ok(mut g) = sh.snap.lock() {
+                *g = Some(Arc::new(s));
+            }
+            last = Some(Instant::now());
+            n += 1;
+            ctx.request_repaint();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ---------- page ----------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Overview,
+    Procs,
+    Ports,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PortView {
+    Listen,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ProtoFilter {
+    Any,
+    Tcp,
+    Udp,
+}
+
+/// The End process dialog.
+struct Confirm {
+    pid: u32,
+    name: String,
+    path: String,
+    created: u64,
+    mem: u64,
+    cpu: f32,
+    ports: Vec<String>,
+    refuse: Option<&'static str>,
+    err: Option<String>,
+}
+
+pub struct State {
+    tab: Tab,
+    shared: Option<Arc<Shared>>,
+    paused: bool,
+    pfilter: String,
+    psort: PSort,
+    pdesc: bool,
+    sel: Option<u32>,
+    scroll_sel: bool,
+    qport: String,
+    port_sort: PortSort,
+    port_desc: bool,
+    port_view: PortView,
+    proto: ProtoFilter,
+    confirm: Option<Confirm>,
+    focus_search: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            tab: Tab::Overview,
+            shared: None,
+            paused: false,
+            pfilter: String::new(),
+            psort: PSort::Cpu,
+            pdesc: true,
+            sel: None,
+            scroll_sel: false,
+            qport: String::new(),
+            port_sort: PortSort::Port,
+            port_desc: false,
+            port_view: PortView::Listen,
+            proto: ProtoFilter::Any,
+            confirm: None,
+            focus_search: false,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(s) = &self.shared {
+            s.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn card(ui: &mut egui::Ui, p: &Palette, w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+        ui.set_width(w);
+        add(ui)
+    });
+}
+
+fn load_color(p: &Palette, pct: f32) -> Color32 {
+    if pct > 90.0 {
+        kit::RED
+    } else if pct > 75.0 {
+        AMBER
+    } else {
+        p.accent
+    }
+}
+
+/// The history as a line with a light fill, newest on the right, 0–100 % high.
+fn sparkline(ui: &mut egui::Ui, p: &Palette, vals: &[f32], color: Color32) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, p.bg2);
+    let r = rect.shrink(1.0);
+    let step = r.width() / (HIST - 1) as f32;
+    let n = vals.len().min(HIST);
+    let pts: Vec<egui::Pos2> = vals[vals.len() - n..].iter().enumerate().map(|(i, v)| egui::pos2(r.right() - (n - 1 - i) as f32 * step, r.bottom() - v.clamp(0.0, 100.0) / 100.0 * r.height())).collect();
+    if pts.len() >= 2 {
+        let fill = color.gamma_multiply(0.18);
+        let mut mesh = egui::Mesh::default();
+        for w in pts.windows(2) {
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(w[0], fill);
+            mesh.colored_vertex(w[1], fill);
+            mesh.colored_vertex(egui::pos2(w[1].x, r.bottom()), fill);
+            mesh.colored_vertex(egui::pos2(w[0].x, r.bottom()), fill);
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
+        ui.painter().line(pts, egui::Stroke::new(1.5, color));
+    }
+    if !vals.is_empty() {
+        let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+        let max = vals.iter().copied().fold(0.0f32, f32::max);
+        resp.on_hover_text(tf(format!("{} lần đo gần nhất: trung bình {avg:.0}%, cao nhất {max:.0}%", vals.len())));
+    }
+}
+
+fn bar(ui: &mut egui::Ui, p: &Palette, frac: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, p.bg3);
+    let mut f = rect;
+    f.set_width(rect.width() * frac.clamp(0.0, 1.0));
+    if f.width() > 0.5 {
+        ui.painter().rect_filled(f, 3.0, color);
+    }
+}
+
+/// A sortable header cell; returns true when clicked.
+fn head(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, desc: bool, right: bool) -> bool {
+    let text = if on { format!("{label} {}", if desc { "↓" } else { "↑" }) } else { label.to_string() };
+    let lbl = egui::Label::new(RichText::new(text).size(12.5).family(crate::theme::semibold()).color(if on { p.accent } else { p.fg2 })).sense(egui::Sense::click()).selectable(false);
+    let r = if right { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(lbl)).inner } else { ui.add(lbl) };
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn right_label(ui: &mut egui::Ui, text: RichText) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(text).selectable(false));
+    });
+}
+
+impl State {
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let sh = self.shared.get_or_insert_with(|| start(&ctx)).clone();
+        if let Ok(mut s) = sh.seen.lock() {
+            *s = Instant::now();
+        }
+        sh.paused.store(self.paused, Ordering::Relaxed);
+        let snap = sh.snap.lock().ok().and_then(|g| g.clone());
+
+        if self.confirm.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            if self.tab == Tab::Overview {
+                self.tab = Tab::Procs;
+            }
+            self.focus_search = true;
+        }
+
+        self.toolbar(ui, p, &sh, snap.as_deref());
+        let body = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10));
+        body.show(ui, |ui| {
+            let Some(s) = snap.as_deref() else {
+                kit::loading(ui, p, t("Đang đọc số liệu hệ thống…"));
+                return;
+            };
+            if let Some(e) = &s.err {
+                if s.procs.is_empty() {
+                    kit::empty_state(ui, p, "alert", t("Không đọc được số liệu hệ thống"), e, |_| {});
+                    return;
+                }
+                ui.label(RichText::new(e).color(kit::RED));
+            }
+            match self.tab {
+                Tab::Overview => self.overview_ui(ui, p, s),
+                Tab::Procs => self.procs_ui(ui, p, s),
+                Tab::Ports => self.ports_ui(ui, p, s),
+            }
+        });
+        if let Some(s) = snap.as_deref() {
+            self.confirm_ui(&ctx, p, &sh, s);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, sh: &Shared, s: Option<&Snap>) {
+        let np = s.map_or(0, |s| s.procs.len());
+        let nl = s.map_or(0, |s| s.ports.iter().filter(|x| x.listening()).count());
+        let (l0, l1, l2) = (t("Tổng quan").to_string(), tf(format!("Tiến trình ({np})")), tf(format!("Cổng ({nl})")));
+        kit::toolbar_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str())]);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới ngay")).clicked() {
+                        sh.force.store(true, Ordering::Relaxed);
+                    }
+                    let mut live = !self.paused;
+                    if kit::seg(ui, p, &mut live, &[(true, t("Tự động")), (false, t("Tạm dừng"))]) {
+                        self.paused = !live;
+                    }
+                    if let Some(s) = s {
+                        if ui.available_width() > 120.0 {
+                            let txt = if self.paused { t("Đã tạm dừng").to_string() } else { tf(format!("Mỗi 2 giây · {} ms", s.took_ms)) };
+                            ui.label(RichText::new(txt).size(11.5).color(p.fg3)).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở."));
+                        }
+                    }
+                });
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.border));
+    }
+
+    // ----- overview -----
+
+    fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Snap) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let avail = ui.available_width();
+            // Three cards a row when they fit, else one per row.
+            let w = if avail >= 3.0 * 250.0 { ((avail - 2.0 * 10.0) / 3.0 - 26.0).min(340.0) } else if avail >= 2.0 * 250.0 { (avail - 10.0) / 2.0 - 26.0 } else { avail - 26.0 };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                card(ui, p, w, |ui| {
+                    ui.label(RichText::new("CPU").size(11.5).color(p.fg3));
+                    ui.label(RichText::new(format!("{:.0}%", s.cpu)).size(24.0).family(crate::theme::semibold()).color(load_color(p, s.cpu)));
+                    sparkline(ui, p, &s.cpu_hist, p.accent);
+                    ui.label(RichText::new(tf(format!("{} bộ xử lý logic", s.cores))).size(12.0).color(p.fg3));
+                });
+                let used = s.mem_total.saturating_sub(s.mem_avail);
+                let mp = pct(used, s.mem_total);
+                card(ui, p, w, |ui| {
+                    ui.label(RichText::new(t("BỘ NHỚ")).size(11.5).color(p.fg3));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{mp:.0}%")).size(24.0).family(crate::theme::semibold()).color(load_color(p, mp)));
+                        ui.label(RichText::new(format!("{} / {}", size(used), size(s.mem_total))).size(12.5).color(p.fg2));
+                    });
+                    sparkline(ui, p, &s.mem_hist, PURPLE);
+                    let cu = s.commit_total.saturating_sub(s.commit_avail);
+                    ui.label(RichText::new(tf(format!("Còn trống {} · Commit {} / {}", size(s.mem_avail), size(cu), size(s.commit_total)))).size(12.0).color(p.fg3));
+                });
+                card(ui, p, w, |ui| {
+                    ui.label(RichText::new(t("HỆ THỐNG")).size(11.5).color(p.fg3));
+                    ui.add_space(2.0);
+                    let threads: u64 = s.procs.iter().map(|x| x.threads as u64).sum();
+                    let listen = s.ports.iter().filter(|x| x.proto == Proto::Tcp && x.state == TCP_LISTEN).count();
+                    let conns = s.ports.iter().filter(|x| x.proto == Proto::Tcp && x.state == 5).count();
+                    egui::Grid::new("sysmon-sys").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                        for (k, v) in [
+                            (t("Đã chạy"), fmt_uptime(s.uptime_ms)),
+                            (t("Tiến trình"), s.procs.len().to_string()),
+                            (t("Luồng"), threads.to_string()),
+                            (t("Cổng TCP đang nghe"), listen.to_string()),
+                            (t("Kết nối TCP"), conns.to_string()),
+                        ] {
+                            ui.label(RichText::new(k).color(p.fg2));
+                            ui.label(RichText::new(v).family(crate::theme::semibold()));
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(16.0);
+            ui.label(RichText::new(t("Ổ đĩa")).family(crate::theme::semibold()).size(14.0));
+            ui.add_space(6.0);
+            if s.disks.is_empty() {
+                ui.label(RichText::new(t("Không có ổ đĩa cục bộ nào.")).color(p.fg3));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                for d in &s.disks {
+                    let used = d.total.saturating_sub(d.free);
+                    let dp = pct(used, d.total);
+                    card(ui, p, w, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(d.root.trim_end_matches('\\')).family(crate::theme::semibold()).size(14.0));
+                            let mut sub = d.label.clone();
+                            if !d.fs.is_empty() {
+                                sub = if sub.is_empty() { d.fs.clone() } else { format!("{sub} · {}", d.fs) };
+                            }
+                            if d.removable {
+                                sub = if sub.is_empty() { t("Ổ rời").to_string() } else { format!("{sub} · {}", t("Ổ rời")) };
+                            }
+                            ui.add(egui::Label::new(RichText::new(sub).color(p.fg2)).truncate());
+                        });
+                        ui.add_space(4.0);
+                        bar(ui, p, dp / 100.0, load_color(p, dp));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(tf(format!("Trống {} / {} ({:.0}% đã dùng)", size(d.free), size(d.total), dp))).size(12.0).color(p.fg3));
+                    });
+                }
+            });
+
+            ui.add_space(16.0);
+            let mut go: Option<u32> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                let mut by_cpu: Vec<&Proc> = s.procs.iter().filter(|x| x.pid != 0).collect();
+                sort_procs(&mut by_cpu, PSort::Cpu, true);
+                let mut by_mem: Vec<&Proc> = s.procs.iter().collect();
+                sort_procs(&mut by_mem, PSort::Mem, true);
+                for (title, list, cpu) in [(t("Dùng CPU nhiều nhất"), by_cpu, true), (t("Dùng bộ nhớ nhiều nhất"), by_mem, false)] {
+                    card(ui, p, if w * 2.0 + 36.0 <= avail { (avail - 10.0) / 2.0 - 26.0 } else { w }, |ui| {
+                        ui.label(RichText::new(title).family(crate::theme::semibold()));
+                        ui.add_space(4.0);
+                        for x in list.iter().take(6) {
+                            let val = if cpu { format!("{:.1}%", x.cpu) } else { size(x.mem) };
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.set_min_height(24.0);
+                                    ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                                    right_label(ui, RichText::new(val).monospace().color(p.fg2));
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if r.on_hover_text(tf(format!("PID {} · bấm để xem trong danh sách tiến trình", x.pid))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                go = Some(x.pid);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(pid) = go {
+                self.tab = Tab::Procs;
+                self.pfilter.clear();
+                self.sel = Some(pid);
+                self.scroll_sel = true;
+            }
+        });
+    }
+
+    // ----- processes -----
+
+    fn procs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Snap) {
+        let q = self.pfilter.trim().to_lowercase();
+        let mut rows: Vec<&Proc> = s.procs.iter().filter(|x| proc_matches(x, &q)).collect();
+        sort_procs(&mut rows, self.psort, self.pdesc);
+        let search_id = egui::Id::NULL.with("sysmon-proc-search");
+        let mut end: Option<u32> = None;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 230.0).clamp(140.0, 340.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && rows.len() == 1 {
+                self.sel = Some(rows[0].pid);
+            }
+            if !self.pfilter.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá bộ lọc")).clicked() {
+                self.pfilter.clear();
+            }
+            ui.label(RichText::new(tf(format!("{} / {} tiến trình", rows.len(), s.procs.len()))).size(12.0).color(p.fg3));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has = self.sel.is_some_and(|pid| s.procs.iter().any(|x| x.pid == pid));
+                ui.add_enabled_ui(has, |ui| {
+                    if kit::btn(ui, p, "x", t("Dừng tiến trình")).on_hover_text(t("Dừng tiến trình đang chọn (Delete)")).clicked() {
+                        end = self.sel;
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+
+        // Keyboard: ↑/↓ move the selection (also while typing in the filter), Delete ends it.
+        if self.confirm.is_none() && !rows.is_empty() {
+            let (up, down, del) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Delete)));
+            let focus = ui.ctx().memory(|m| m.focused());
+            if (up || down) && focus.is_none_or(|f| f == search_id) {
+                let cur = self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid));
+                let i = match (cur, down) {
+                    (None, _) => 0,
+                    (Some(i), true) => (i + 1).min(rows.len() - 1),
+                    (Some(i), false) => i.saturating_sub(1),
+                };
+                self.sel = Some(rows[i].pid);
+                self.scroll_sel = true;
+            }
+            if del && focus.is_none() {
+                end = self.sel;
+            }
+        }
+
+        if rows.is_empty() {
+            kit::empty_state(ui, p, "search", t("Không có tiến trình nào khớp"), t("Thử tên khác, một phần đường dẫn hoặc đúng số PID."), |ui| {
+                if kit::btn(ui, p, "x", t("Xoá bộ lọc")).clicked() {
+                    self.pfilter.clear();
+                }
+            });
+        } else {
+            let wide = ui.available_width() >= 700.0;
+            let (by, desc) = (self.psort, self.pdesc);
+            let mut sort_click = None;
+            let mut click: Option<u32> = None;
+            let mut menu: Option<(u32, MenuAct)> = None;
+            let sel_idx = if std::mem::take(&mut self.scroll_sel) { self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid)) } else { None };
+            let max_cpu_col = p.fg;
+            let mut tb = TableBuilder::new(ui)
+                .id_salt("sysmon-procs")
+                .striped(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(if wide { 220.0 } else { 160.0 }).at_least(110.0).resizable(true).clip(true))
+                .column(Column::exact(70.0))
+                .column(Column::exact(64.0))
+                .column(Column::exact(86.0));
+            if wide {
+                tb = tb.column(Column::exact(60.0)).column(Column::remainder().at_least(80.0).clip(true));
+            } else {
+                tb = tb.column(Column::remainder().at_least(10.0));
+            }
+            if let Some(i) = sel_idx {
+                tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+            }
+            tb.header(28.0, |mut h| {
+                let cols: Vec<(&str, PSort, bool)> = if wide {
+                    vec![(t("Tên"), PSort::Name, false), ("PID", PSort::Pid, true), ("CPU", PSort::Cpu, true), (t("Bộ nhớ"), PSort::Mem, true), (t("Luồng"), PSort::Threads, true)]
+                } else {
+                    vec![(t("Tên"), PSort::Name, false), ("PID", PSort::Pid, true), ("CPU", PSort::Cpu, true), (t("Bộ nhớ"), PSort::Mem, true)]
+                };
+                for (label, key, right) in cols {
+                    h.col(|ui| {
+                        if head(ui, p, label, by == key, desc, right) {
+                            sort_click = Some(key);
+                        }
+                    });
+                }
+                h.col(|ui| {
+                    if wide {
+                        ui.label(RichText::new(t("Đường dẫn")).size(12.5).family(crate::theme::semibold()).color(p.fg2));
+                    }
+                });
+            })
+            .body(|body| {
+                body.rows(28.0, rows.len(), |mut row| {
+                    let x = rows[row.index()];
+                    row.set_selected(self.sel == Some(x.pid));
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                    });
+                    row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
+                    row.col(|ui| {
+                        let c = if x.cpu >= 50.0 { kit::RED } else if x.cpu >= 15.0 { AMBER } else if x.cpu < 0.05 { p.fg3 } else { max_cpu_col };
+                        right_label(ui, RichText::new(format!("{:.1}", x.cpu)).monospace().color(c));
+                    });
+                    row.col(|ui| right_label(ui, RichText::new(if x.mem == 0 { "—".to_string() } else { size(x.mem) }).monospace()));
+                    if wide {
+                        row.col(|ui| right_label(ui, RichText::new(x.threads.to_string()).monospace().color(p.fg2)));
+                        row.col(|ui| {
+                            ui.add_space(8.0);
+                            ui.add(egui::Label::new(RichText::new(&x.path).size(12.0).color(p.fg3)).truncate().selectable(false));
+                        });
+                    } else {
+                        row.col(|_| {});
+                    }
+                    let r = row.response();
+                    if r.clicked() {
+                        click = Some(x.pid);
+                    }
+                    r.context_menu(|ui| {
+                        if let Some(a) = proc_menu(ui, x) {
+                            menu = Some((x.pid, a));
+                        }
+                    });
+                });
+            });
+            if let Some(pid) = click {
+                self.sel = Some(pid);
+            }
+            if let Some(k) = sort_click {
+                if k == self.psort {
+                    self.pdesc = !self.pdesc;
+                } else {
+                    self.psort = k;
+                    // Numbers start biggest first, names A to Z.
+                    self.pdesc = !matches!(k, PSort::Name | PSort::Pid);
+                }
+            }
+            if let Some((pid, a)) = menu {
+                self.sel = Some(pid);
+                match a {
+                    MenuAct::End => end = Some(pid),
+                    MenuAct::Ports => {
+                        self.tab = Tab::Ports;
+                        self.port_view = PortView::All;
+                        self.qport = pid.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(pid) = end {
+            self.ask_end(s, pid);
+        }
+    }
+
+    // ----- ports -----
+
+    fn ports_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Snap) {
+        let q = self.qport.trim().to_lowercase();
+        let mut rows: Vec<&Port> = s
+            .ports
+            .iter()
+            .filter(|x| self.port_view == PortView::All && x.proto == Proto::Tcp || x.listening())
+            .filter(|x| match self.proto {
+                ProtoFilter::Any => true,
+                ProtoFilter::Tcp => x.proto == Proto::Tcp,
+                ProtoFilter::Udp => x.proto == Proto::Udp,
+            })
+            .filter(|x| port_matches(x, &q))
+            .collect();
+        sort_ports(&mut rows, self.port_sort, self.port_desc);
+        let search_id = egui::Id::NULL.with("sysmon-port-search");
+        ui.horizontal_wrapped(|ui| {
+            let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).id(search_id).hint_text(t("Cổng, tiến trình hoặc PID… vd: 3000")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
+            if !self.qport.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
+                self.qport.clear();
+            }
+            kit::seg(ui, p, &mut self.port_view, &[(PortView::Listen, t("Đang nghe")), (PortView::All, t("Mọi kết nối"))]);
+            kit::seg(ui, p, &mut self.proto, &[(ProtoFilter::Any, t("Tất cả")), (ProtoFilter::Tcp, "TCP"), (ProtoFilter::Udp, "UDP")]);
+            ui.label(RichText::new(tf(format!("{} dòng", rows.len()))).size(12.0).color(p.fg3));
+        });
+        ui.add_space(6.0);
+
+        let mut end: Option<u32> = None;
+        // "What is using port 3000?": the answer above the table.
+        if let Some(port) = exact_port(&self.qport) {
+            let mut users: Vec<&Port> = s.ports.iter().filter(|x| x.port == port && x.listening()).collect();
+            users.sort_by_key(|x| (x.pid, x.proto.cmp_key(), x.v6));
+            let mut seen = Vec::new();
+            users.retain(|x| {
+                let k = (x.pid, x.proto);
+                if seen.contains(&k) {
+                    false
+                } else {
+                    seen.push(k);
+                    true
+                }
+            });
+            let (fill, stroke) = if users.is_empty() { (kit::GREEN.gamma_multiply(0.12), kit::GREEN) } else { (kit::accent_bg(p), p.accent) };
+            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke.gamma_multiply(0.6))).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if users.is_empty() {
+                    ui.label(RichText::new(tf(format!("Cổng {port} đang trống: không có tiến trình nào đang nghe."))).family(crate::theme::semibold()));
+                } else {
+                    ui.label(RichText::new(tf(format!("Cổng {port} đang được dùng bởi:"))).family(crate::theme::semibold()));
+                    for x in users {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_min_height(30.0);
+                            let name = if x.name.is_empty() { t("(không rõ)") } else { x.name.as_str() };
+                            ui.label(RichText::new(name).family(crate::theme::semibold()).size(14.0));
+                            ui.label(RichText::new(format!("PID {}", x.pid)).monospace().color(p.fg2));
+                            ui.label(RichText::new(format!("{} {}", proto_name(x.proto, x.v6), endpoint(&x.addr, x.v6, x.port))).monospace().size(12.0).color(p.fg3));
+                            if let Some(path) = s.procs.iter().find(|pr| pr.pid == x.pid).map(|pr| pr.path.as_str()).filter(|s| !s.is_empty()) {
+                                ui.add(egui::Label::new(RichText::new(path).size(12.0).color(p.fg3)).truncate());
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if kit::btn(ui, p, "x", t("Dừng…")).clicked() {
+                                    end = Some(x.pid);
+                                }
+                                if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép PID")).clicked() {
+                                    ui.ctx().copy_text(x.pid.to_string());
+                                    kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép PID"));
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        if rows.is_empty() {
+            if exact_port(&self.qport).is_none() {
+                let (title, help) = if q.is_empty() { (t("Không có cổng nào"), t("Chưa có tiến trình nào đang nghe cổng.")) } else { (t("Không có cổng nào khớp"), t("Thử số cổng, tên tiến trình hoặc PID.")) };
+                kit::empty_state(ui, p, "search", title, help, |_| {});
+            }
+        } else {
+            let all = self.port_view == PortView::All;
+            let (by, desc) = (self.port_sort, self.port_desc);
+            let mut sort_click = None;
+            let mut menu: Option<(u32, MenuAct)> = None;
+            let mut copy: Option<String> = None;
+            let mut tb = TableBuilder::new(ui)
+                .id_salt("sysmon-ports")
+                .striped(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::exact(62.0))
+                .column(Column::initial(150.0).at_least(80.0).resizable(true).clip(true))
+                .column(Column::exact(64.0));
+            if all {
+                tb = tb.column(Column::initial(170.0).at_least(80.0).resizable(true).clip(true)).column(Column::exact(104.0));
+            }
+            tb = tb.column(Column::exact(70.0)).column(Column::remainder().at_least(80.0).clip(true));
+            tb.header(28.0, |mut h| {
+                let mut cols: Vec<(&str, PortSort, bool)> = vec![(t("Giao thức"), PortSort::Proto, false), (t("Địa chỉ"), PortSort::Addr, false), (t("Cổng"), PortSort::Port, true)];
+                if all {
+                    cols.push((t("Đầu xa"), PortSort::Addr, false));
+                    cols.push((t("Trạng thái"), PortSort::State, false));
+                }
+                cols.push(("PID", PortSort::Pid, true));
+                cols.push((t("Tiến trình"), PortSort::Name, false));
+                for (i, (label, key, right)) in cols.into_iter().enumerate() {
+                    h.col(|ui| {
+                        // The remote column shares the address sort but shows no arrow.
+                        let on = by == key && !(all && i == 3);
+                        if head(ui, p, label, on, desc, right) {
+                            sort_click = Some(key);
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(28.0, rows.len(), |mut row| {
+                    let x = rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(RichText::new(proto_name(x.proto, x.v6)).size(12.0).color(if x.proto == Proto::Tcp { p.accent } else { PURPLE }));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&x.addr).monospace().size(12.5)).truncate().selectable(false));
+                        match bind_scope(&x.addr) {
+                            Scope::Any => {
+                                ui.label(RichText::new(t("mọi giao diện")).size(11.0).color(p.fg3));
+                            }
+                            Scope::Loopback => {
+                                ui.label(RichText::new(t("chỉ máy này")).size(11.0).color(p.fg3));
+                            }
+                            Scope::Specific => {}
+                        }
+                    });
+                    row.col(|ui| right_label(ui, RichText::new(x.port.to_string()).monospace().family(crate::theme::semibold())));
+                    if all {
+                        row.col(|ui| {
+                            let r = x.remote.as_ref().map_or_else(String::new, |r| endpoint(&r.0, x.v6, r.1));
+                            ui.add(egui::Label::new(RichText::new(r).monospace().size(12.5).color(p.fg2)).truncate().selectable(false));
+                        });
+                        row.col(|ui| {
+                            let st = if x.proto == Proto::Udp { "" } else { tcp_state(x.state) };
+                            ui.label(RichText::new(st).size(11.5).color(if x.state == TCP_LISTEN { kit::GREEN } else { p.fg2 }));
+                        });
+                    }
+                    row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
+                    row.col(|ui| {
+                        ui.add_space(8.0);
+                        let name = if x.name.is_empty() { t("(không rõ)") } else { x.name.as_str() };
+                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                    });
+                    row.response().context_menu(|ui| {
+                        if ui.button(t("Sao chép địa chỉ")).clicked() {
+                            copy = Some(endpoint(&x.addr, x.v6, x.port));
+                            ui.close();
+                        }
+                        if ui.button(t("Sao chép PID")).clicked() {
+                            copy = Some(x.pid.to_string());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(t("Xem tiến trình")).clicked() {
+                            menu = Some((x.pid, MenuAct::Ports));
+                            ui.close();
+                        }
+                        if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::RED)).clicked() {
+                            menu = Some((x.pid, MenuAct::End));
+                            ui.close();
+                        }
+                    });
+                });
+            });
+            if let Some(c) = copy {
+                ui.ctx().copy_text(c);
+                kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
+            }
+            if let Some(k) = sort_click {
+                if k == self.port_sort {
+                    self.port_desc = !self.port_desc;
+                } else {
+                    self.port_sort = k;
+                    self.port_desc = false;
+                }
+            }
+            match menu {
+                Some((pid, MenuAct::End)) => end = Some(pid),
+                Some((pid, MenuAct::Ports)) => {
+                    // From a port to its process.
+                    self.tab = Tab::Procs;
+                    self.pfilter.clear();
+                    self.sel = Some(pid);
+                    self.scroll_sel = true;
+                }
+                None => {}
+            }
+        }
+        if let Some(pid) = end {
+            self.ask_end(s, pid);
+        }
+    }
+
+    // ----- End process -----
+
+    fn ask_end(&mut self, s: &Snap, pid: u32) {
+        let Some(x) = s.procs.iter().find(|x| x.pid == pid) else { return };
+        let mut ports: Vec<String> = s.ports.iter().filter(|o| o.pid == pid && o.listening()).map(|o| format!("{} {}", proto_name(o.proto, false), o.port)).collect();
+        ports.sort();
+        ports.dedup();
+        self.confirm = Some(Confirm {
+            pid,
+            name: x.name.clone(),
+            path: x.path.clone(),
+            created: x.created,
+            mem: x.mem,
+            cpu: x.cpu,
+            ports,
+            refuse: protect_reason(pid, &x.name, std::process::id()),
+            err: None,
+        });
+    }
+
+    fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette, sh: &Shared, s: &Snap) {
+        let Some(c) = self.confirm.as_mut() else { return };
+        // The process may be gone by itself meanwhile.
+        let alive = s.procs.iter().any(|x| x.pid == c.pid && (c.created == 0 || x.created == c.created));
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("sysmon-end")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
+            ui.label(RichText::new(if c.refuse.is_some() { t("Không thể dừng tiến trình này") } else { t("Dừng tiến trình?") }).family(crate::theme::semibold()).size(15.0));
+            ui.add_space(8.0);
+            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&c.name).family(crate::theme::semibold()).size(14.0));
+                    ui.label(RichText::new(format!("PID {}", c.pid)).monospace().color(p.fg2));
+                });
+                if !c.path.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&c.path).monospace().size(11.5).color(p.fg3)).wrap());
+                }
+                ui.label(RichText::new(tf(format!("CPU {:.1}% · Bộ nhớ {}", c.cpu, size(c.mem)))).size(12.0).color(p.fg2));
+                if !c.ports.is_empty() {
+                    ui.label(RichText::new(tf(format!("Đang nghe: {}", c.ports.join(", ")))).size(12.0).color(p.fg2));
+                }
+            });
+            ui.add_space(10.0);
+            if let Some(why) = c.refuse {
+                ui.label(RichText::new(t(why)).color(kit::RED));
+            } else if !alive {
+                ui.label(RichText::new(t("Tiến trình này đã thoát.")).color(p.fg2));
+            } else {
+                ui.label(RichText::new(t("Tiến trình bị dừng ngay lập tức; dữ liệu chưa lưu của nó sẽ mất.")).color(p.fg2));
+            }
+            if let Some(e) = &c.err {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(kit::RED));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if c.refuse.is_none() && alive {
+                    let b = egui::Button::new(RichText::new(t("Dừng tiến trình")).color(Color32::WHITE)).fill(kit::RED).min_size(egui::vec2(0.0, 30.0)).corner_radius(7);
+                    if ui.add(b).clicked() {
+                        answer = Some(true);
+                    }
+                }
+                let close = if c.refuse.is_some() || !alive { t("Đóng") } else { t("Huỷ") };
+                if kit::btn(ui, p, "", close).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                // Checked again here, against the name the process has now.
+                if let Some(why) = protect_reason(c.pid, &c.name, std::process::id()) {
+                    c.refuse = Some(why);
+                    return;
+                }
+                match sys::kill(c.pid, c.created) {
+                    Ok(()) => {
+                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dừng {} (PID {})", c.name, c.pid)));
+                        if self.sel == Some(c.pid) {
+                            self.sel = None;
+                        }
+                        self.confirm = None;
+                        sh.force.store(true, Ordering::Relaxed);
+                    }
+                    Err(e) => c.err = Some(e),
+                }
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MenuAct {
+    End,
+    Ports,
+}
+
+/// The right-click menu of a process row; copies happen here, other actions are returned.
+fn proc_menu(ui: &mut egui::Ui, x: &Proc) -> Option<MenuAct> {
+    let mut act = None;
+    if ui.button(t("Sao chép tên")).clicked() {
+        ui.ctx().copy_text(x.name.clone());
+        ui.close();
+    }
+    if ui.button(t("Sao chép PID")).clicked() {
+        ui.ctx().copy_text(x.pid.to_string());
+        ui.close();
+    }
+    if !x.path.is_empty() {
+        if ui.button(t("Sao chép đường dẫn")).clicked() {
+            ui.ctx().copy_text(x.path.clone());
+            ui.close();
+        }
+        #[cfg(windows)]
+        if ui.button(t("Mở thư mục chứa")).clicked() {
+            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", x.path)).spawn();
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button(t("Xem cổng và kết nối")).clicked() {
+        act = Some(MenuAct::Ports);
+        ui.close();
+    }
+    if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::RED)).clicked() {
+        act = Some(MenuAct::End);
+        ui.close();
+    }
+    act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(pid: u32, name: &str, cpu: f32, mem: u64) -> Proc {
+        Proc { pid, name: name.into(), path: format!("C:\\bin\\{name}"), cpu, mem, threads: pid % 7, ..Default::default() }
+    }
+
+    fn po(proto: Proto, port: u16, pid: u32, name: &str, state: u32) -> Port {
+        Port { proto, v6: false, addr: "0.0.0.0".into(), port, remote: None, state, pid, name: name.into() }
+    }
+
+    #[test]
+    fn system_cpu_percent() {
+        // 1000 ticks passed (kernel 800 of which 750 idle, user 200): 250 busy = 25 %.
+        assert_eq!(sys_cpu_pct((0, 0, 0), (750, 800, 200)), 25.0);
+        assert_eq!(sys_cpu_pct((100, 100, 100), (100, 100, 100)), 0.0);
+        assert_eq!(sys_cpu_pct((0, 0, 0), (0, 500, 500)), 100.0);
+        // Counters never run backwards, but a bad reading must not panic or go negative.
+        assert_eq!(sys_cpu_pct((900, 900, 900), (0, 1000, 1000)), 100.0);
+    }
+
+    #[test]
+    fn process_cpu_percent() {
+        // 1 s of CPU in 1 s of wall time on 4 cores = 25 % of the machine.
+        assert_eq!(proc_cpu_pct(0, 10_000_000, 10_000_000, 4), 25.0);
+        assert_eq!(proc_cpu_pct(5, 5, 10_000_000, 4), 0.0);
+        assert_eq!(proc_cpu_pct(10, 5, 10_000_000, 4), 0.0);
+        assert_eq!(proc_cpu_pct(0, 100, 0, 4), 0.0);
+        assert_eq!(proc_cpu_pct(0, 100, 10, 0), 0.0);
+        assert_eq!(proc_cpu_pct(0, 1_000, 10, 1), 100.0);
+    }
+
+    #[test]
+    fn port_and_address_from_mib_dwords() {
+        assert_eq!(port_from_dword(u32::from_ne_bytes([0x0b, 0xb8, 0, 0])), 3000);
+        assert_eq!(port_from_dword(u32::from_ne_bytes([0x00, 0x50, 0, 0])), 80);
+        assert_eq!(port_from_dword(u32::from_ne_bytes([0xff, 0xff, 0, 0])), 65535);
+        assert_eq!(ipv4_from_dword(u32::from_ne_bytes([127, 0, 0, 1])).to_string(), "127.0.0.1");
+        assert_eq!(ipv4_from_dword(0).to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn endpoints_and_names() {
+        assert_eq!(endpoint("0.0.0.0", false, 3000), "0.0.0.0:3000");
+        assert_eq!(endpoint("::1", true, 5173), "[::1]:5173");
+        assert_eq!(proto_name(Proto::Tcp, true), "TCPv6");
+        assert_eq!(proto_name(Proto::Udp, false), "UDP");
+        assert_eq!(tcp_state(2), "LISTEN");
+        assert_eq!(tcp_state(5), "ESTABLISHED");
+        assert_eq!(tcp_state(99), "");
+        assert_eq!(bind_scope("0.0.0.0"), Scope::Any);
+        assert_eq!(bind_scope("::"), Scope::Any);
+        assert_eq!(bind_scope("127.0.0.1"), Scope::Loopback);
+        assert_eq!(bind_scope("::1"), Scope::Loopback);
+        assert_eq!(bind_scope("192.168.1.5"), Scope::Specific);
+    }
+
+    #[test]
+    fn process_filter() {
+        let x = pr(1234, "node.exe", 1.0, 10);
+        assert!(proc_matches(&x, ""));
+        assert!(proc_matches(&x, "node"));
+        assert!(proc_matches(&x, "bin\\"));
+        assert!(proc_matches(&x, "1234"));
+        assert!(!proc_matches(&x, "123"));
+        assert!(!proc_matches(&x, "python"));
+    }
+
+    #[test]
+    fn process_sort() {
+        let a = pr(30, "b.exe", 5.0, 100);
+        let b = pr(10, "A.exe", 5.0, 300);
+        let c = pr(20, "c.exe", 50.0, 200);
+        let mut v = vec![&a, &b, &c];
+        sort_procs(&mut v, PSort::Cpu, true);
+        // Ties (a, b at 5 %) stay in PID order.
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [20, 10, 30]);
+        sort_procs(&mut v, PSort::Name, false);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [10, 30, 20]);
+        sort_procs(&mut v, PSort::Mem, true);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [10, 20, 30]);
+        sort_procs(&mut v, PSort::Pid, false);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [10, 20, 30]);
+    }
+
+    #[test]
+    fn port_search() {
+        let x = po(Proto::Tcp, 3000, 42, "node.exe", 2);
+        assert_eq!(exact_port("3000"), Some(3000));
+        assert_eq!(exact_port(" :3000 "), Some(3000));
+        assert_eq!(exact_port("70000"), None);
+        assert_eq!(exact_port("node"), None);
+        assert_eq!(exact_port(""), None);
+        assert!(port_matches(&x, ""));
+        assert!(port_matches(&x, "30"));
+        assert!(port_matches(&x, ":3000"));
+        assert!(!port_matches(&x, "3001"));
+        assert!(port_matches(&x, "42"));
+        assert!(!port_matches(&x, "4"));
+        assert!(port_matches(&x, "node"));
+        assert!(port_matches(&x, "tcp"));
+        assert!(port_matches(&x, "listen"));
+        assert!(port_matches(&x, "0.0.0.0:3000"));
+        let mut y = po(Proto::Tcp, 51000, 7, "chrome.exe", 5);
+        y.remote = Some(("127.0.0.1".into(), 5432));
+        assert!(port_matches(&y, "5432"));
+        assert!(port_matches(&y, "127.0.0.1:5432"));
+        assert!(!port_matches(&y, "udp"));
+    }
+
+    #[test]
+    fn port_sort() {
+        let a = po(Proto::Udp, 53, 9, "dns.exe", 0);
+        let b = po(Proto::Tcp, 3000, 2, "node.exe", 2);
+        let c = po(Proto::Tcp, 53, 5, "Alpha.exe", 2);
+        let mut v = vec![&a, &b, &c];
+        sort_ports(&mut v, PortSort::Port, false);
+        // Same port: TCP before UDP.
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [5, 9, 2]);
+        sort_ports(&mut v, PortSort::Port, true);
+        assert_eq!(v[0].port, 3000);
+        sort_ports(&mut v, PortSort::Name, false);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [5, 9, 2]);
+        sort_ports(&mut v, PortSort::Pid, false);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [2, 5, 9]);
+    }
+
+    #[test]
+    fn protected_processes() {
+        let own = 777;
+        assert!(protect_reason(own, "anything.exe", own).is_some());
+        assert!(protect_reason(10, "DevSuite.exe", own).is_some());
+        assert!(protect_reason(11, "devsuite-native.exe", own).is_some());
+        assert!(protect_reason(0, "[System Process]", own).is_some());
+        assert!(protect_reason(4, "System", own).is_some());
+        assert!(protect_reason(600, "csrss.exe", own).is_some());
+        assert!(protect_reason(601, "LSASS.EXE", own).is_some());
+        assert!(protect_reason(602, "svchost.exe", own).is_some());
+        assert!(protect_reason(603, "node.exe", own).is_none());
+        assert!(protect_reason(604, "explorer.exe", own).is_none());
+    }
+
+    #[test]
+    fn history_and_uptime() {
+        let mut h = Vec::new();
+        for i in 0..(HIST + 5) {
+            push_hist(&mut h, i as f32);
+        }
+        assert_eq!(h.len(), HIST);
+        assert_eq!(h[0], 5.0);
+        assert_eq!(*h.last().unwrap(), (HIST + 4) as f32);
+        assert_eq!(fmt_uptime(3_723_000), "01:02:03");
+        assert_eq!(fmt_uptime((2 * 86_400 + 4 * 3600 + 12 * 60) * 1000), "2d 04:12");
+        assert_eq!(pct(1, 4), 25.0);
+        assert_eq!(pct(1, 0), 0.0);
+    }
+}

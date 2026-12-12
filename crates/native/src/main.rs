@@ -31,6 +31,13 @@ mod shell;
 mod secure;
 mod vietkey;
 mod vnengine;
+#[allow(dead_code)] mod tb_snippets;
+#[allow(dead_code)] mod tb_encode;
+#[allow(dead_code)] mod tb_color;
+#[allow(dead_code)] mod tb_sysmon;
+#[allow(dead_code)] mod tb_time;
+#[allow(dead_code)] mod tb_notes;
+#[allow(dead_code)] mod tb_diff;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -248,26 +255,67 @@ fn settings_path() -> PathBuf {
 
 // ---------- Docked Arke ----------
 
+/// Where docking stands, as the dock thread last saw it.
+const ARKE_IDLE: u8 = 0;
+const ARKE_STARTING: u8 = 1;
+const ARKE_DOCKED: u8 = 2;
+/// The user closed Arke's window.
+const ARKE_CLOSED: u8 = 3;
+/// Starting or docking failed; the error is in `ArkeDock::error`.
+const ARKE_FAILED: u8 = 4;
+
+/// What the Arke tab shows under (or instead of) Arke's window.
+#[derive(Debug, PartialEq)]
+enum ArkeView {
+    /// No arke.exe on this computer.
+    Missing,
+    Starting,
+    Docked,
+    /// Arke is in its own window (popped out): a click docks it again.
+    PoppedOut,
+    /// Not running (never started, closed, or failed with `detail`).
+    NotRunning { closed: bool, detail: Option<String> },
+}
+
+/// The view for a state. Errors that only mean "nothing to dock yet" (DevSuite's own window not
+/// found, e.g. while it is still being created) read as "not running" with no detail.
+fn arke_view(has_exe: bool, phase: u8, popped: bool, error: &str) -> ArkeView {
+    if !has_exe {
+        return ArkeView::Missing;
+    }
+    match phase {
+        ARKE_STARTING => ArkeView::Starting,
+        ARKE_DOCKED => ArkeView::Docked,
+        _ if popped => ArkeView::PoppedOut,
+        ARKE_CLOSED => ArkeView::NotRunning { closed: true, detail: None },
+        ARKE_FAILED if !error.is_empty() && !error.contains("window not found") => ArkeView::NotRunning { closed: false, detail: Some(error.to_string()) },
+        _ => ArkeView::NotRunning { closed: false, detail: None },
+    }
+}
+
 /// Arke docking runs on its own thread: starting Arke can take seconds and must not block drawing.
 struct ArkeDock {
     exe: Option<PathBuf>,
     tx: Sender<devsuite_server::arke_dock::DockReq>,
-    /// Status for the user; empty while Arke is docked and fine.
-    status: Arc<Mutex<String>>,
-    /// Arke's window is docked (as far as the last request knows).
-    docked: Arc<Mutex<bool>>,
+    /// One of the ARKE_* states.
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    /// The last error, as the backend gave it.
+    error: Arc<Mutex<String>>,
     shown: bool,
+    /// Popped out by the user: not docked again until asked.
+    popped: bool,
     last: Option<egui::Rect>,
     pending: Option<PathBuf>,
 }
 
 impl ArkeDock {
     fn new() -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
         let exe = devsuite_server::arke::find_arke(&devsuite_server::default_data_dir());
         let (tx, rx): (Sender<devsuite_server::arke_dock::DockReq>, Receiver<_>) = channel();
-        let status = Arc::new(Mutex::new(String::new()));
-        let docked = Arc::new(Mutex::new(false));
-        let (st, dk, exe2) = (status.clone(), docked.clone(), exe.clone());
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(ARKE_IDLE));
+        let error = Arc::new(Mutex::new(String::new()));
+        let (ph, er, exe2) = (phase.clone(), error.clone(), exe.clone());
         std::thread::spawn(move || {
             loop {
                 let mut req = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -289,33 +337,29 @@ impl ArkeDock {
                         req = next;
                     }
                 }
-                let Some(exe) = exe2.as_ref() else {
-                    *st.lock().unwrap() = crate::i18n::t("Chưa cài Arke. Hãy tải Arke ở tab Arke của bản WebView.").into();
-                    continue;
-                };
+                let Some(exe) = exe2.as_ref() else { continue };
                 if req.action == "show" {
-                    *st.lock().unwrap() = crate::i18n::t("Đang mở Arke…").into();
+                    ph.store(ARKE_STARTING, SeqCst);
                 }
                 match devsuite_server::arke_dock::dock(exe, &req) {
                     Ok(v) => {
                         if req.action == "show" {
-                            *dk.lock().unwrap() = true;
-                            st.lock().unwrap().clear();
+                            ph.store(ARKE_DOCKED, SeqCst);
+                            er.lock().unwrap().clear();
                         } else if v.get("docked") == Some(&serde_json::Value::Bool(false)) {
-                            *dk.lock().unwrap() = false;
-                            *st.lock().unwrap() = crate::i18n::t("Arke đã đóng.").into();
+                            ph.store(ARKE_CLOSED, SeqCst);
                         } else if req.action == "close" || req.action == "release" {
-                            *dk.lock().unwrap() = false;
+                            ph.store(ARKE_IDLE, SeqCst);
                         }
                     }
                     Err(e) => {
-                        *dk.lock().unwrap() = false;
-                        *st.lock().unwrap() = e;
+                        *er.lock().unwrap() = e;
+                        ph.store(ARKE_FAILED, SeqCst);
                     }
                 }
             }
         });
-        Self { exe, tx, status, docked, shown: false, last: None, pending: None }
+        Self { exe, tx, phase, error, shown: false, popped: false, last: None, pending: None }
     }
 
     fn send(&self, action: &str, rect: Option<egui::Rect>, ppp: f32, path: Option<PathBuf>) {
@@ -338,47 +382,67 @@ impl ArkeDock {
         }
     }
 
+    fn view(&self) -> ArkeView {
+        arke_view(self.exe.is_some(), self.phase.load(std::sync::atomic::Ordering::SeqCst), self.popped, &self.error.lock().unwrap())
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let ppp = ui.ctx().pixels_per_point();
-        // Toolbar
+        let view = self.view();
+        let docked = view == ArkeView::Docked;
         let mut redock = false;
         let mut popout = false;
-        egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Arke").family(crate::theme::semibold()).size(15.0));
-                if let Some(e) = &self.exe {
-                    ui.label(RichText::new(e.display().to_string()).small().color(p.fg3));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if kit::btn(ui, p, "external", crate::i18n::t("Tách ra")).on_hover_text(crate::i18n::t("Trả Arke về cửa sổ riêng")).clicked() {
+        kit::app_header(ui, p, "arke", "Arke", p.accent, |ui| {
+            if let Some(e) = &self.exe {
+                let path = e.display().to_string();
+                let room = (ui.available_width() - 240.0).max(40.0);
+                ui.label(RichText::new(kit::elide(ui, &path, room, 11.5)).size(11.5).color(p.fg3)).on_hover_text(path);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Only with a docked window to act on.
+                ui.add_enabled_ui(docked, |ui| {
+                    if kit::btn(ui, p, "external", crate::i18n::t("Tách ra")).on_hover_text(crate::i18n::t("Trả Arke về cửa sổ riêng")).on_disabled_hover_text(crate::i18n::t("Arke chưa được gắn vào.")).clicked() {
                         popout = true;
                     }
-                    if kit::btn(ui, p, "refresh", crate::i18n::t("Gắn lại")).on_hover_text(crate::i18n::t("Tách rồi gắn Arke lại")).clicked() {
+                    if kit::btn(ui, p, "refresh", crate::i18n::t("Gắn lại")).on_hover_text(crate::i18n::t("Tách rồi gắn Arke lại")).on_disabled_hover_text(crate::i18n::t("Arke chưa được gắn vào.")).clicked() {
                         redock = true;
                     }
                 });
             });
         });
         let rect = ui.available_rect_before_wrap();
-        // Shown under Arke's window, so only visible when Arke is not docked.
-        let status = self.status.lock().unwrap().clone();
-        let docked = *self.docked.lock().unwrap();
+        // Drawn under Arke's window, so only seen while Arke is not docked.
         let mut start = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(rect.height() / 2.0 - 30.0);
-                if !docked {
-                    ui.label(RichText::new(if status.is_empty() { crate::i18n::t("Arke chưa được gắn vào.") } else { &status }).color(p.fg2));
-                    if !status.starts_with("Starting") && ui.button("Start Arke").clicked() {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match &view {
+            ArkeView::Docked => {}
+            ArkeView::Starting => kit::loading(ui, p, crate::i18n::t("Đang mở Arke…")),
+            ArkeView::Missing => kit::empty_state(ui, p, "arke", RichText::new(crate::i18n::t("Chưa cài Arke")).size(16.0).family(theme::semibold()), crate::i18n::t("Hãy tải Arke ở tab Arke của bản WebView."), |_| {}),
+            ArkeView::PoppedOut => kit::empty_state(ui, p, "external", RichText::new(crate::i18n::t("Arke đang ở cửa sổ riêng")).size(16.0).family(theme::semibold()), crate::i18n::t("Gắn lại để dùng Arke ngay trong DevSuite."), |ui| {
+                if ui.add(kit::primary(crate::i18n::t("Gắn lại"), p).min_size(egui::vec2(120.0, 30.0))).clicked() {
+                    start = true;
+                }
+            }),
+            ArkeView::NotRunning { closed, detail } => {
+                let title = if *closed { crate::i18n::t("Arke đã đóng.") } else { crate::i18n::t("Arke chưa chạy") };
+                kit::empty_state(ui, p, "arke", RichText::new(title).size(16.0).family(theme::semibold()), crate::i18n::t("Mở Arke để dùng ngay trong DevSuite."), |ui| {
+                    if ui.add(kit::primary(crate::i18n::t("Mở Arke"), p).min_size(egui::vec2(120.0, 30.0))).clicked() {
                         start = true;
                     }
-                }
-            });
+                    if let Some(d) = detail {
+                        ui.add_space(10.0);
+                        ui.add(egui::Label::new(RichText::new(d).size(11.5).color(p.fg3)).wrap());
+                    }
+                });
+            }
         });
+        if self.exe.is_none() {
+            return;
+        }
         if popout {
             self.send("release", None, ppp, None);
             self.shown = false;
+            self.popped = true;
             return;
         }
         if redock {
@@ -386,11 +450,14 @@ impl ArkeDock {
             self.shown = false;
         }
         let path = self.pending.take();
-        if !self.shown || start || path.is_some() {
+        if start || path.is_some() {
+            self.popped = false;
+        }
+        if (!self.shown && !self.popped) || start || path.is_some() {
             self.send("show", Some(rect), ppp, path);
             self.shown = true;
             self.last = Some(rect);
-        } else if self.last != Some(rect) {
+        } else if self.shown && self.last != Some(rect) {
             self.send("bounds", Some(rect), ppp, None);
             self.last = Some(rect);
         }
@@ -431,12 +498,14 @@ struct App {
     sys_dark: Option<bool>,
     sys_accent: Option<[u8; 3]>,
     lock: secure::Lock,
-    /// A backup waiting for "restore and restart".
-    restore_ask: Option<secure::Backup>,
     /// Start again after closing (a restore was staged).
     restart: bool,
-    /// Backups listed in Settings, refreshed every few seconds.
-    backups: (Option<std::time::Instant>, Vec<secure::Backup>),
+    /// Settings → Backup: the list and its confirmation dialog.
+    backups: secure::BackupPanel,
+    /// The palette asked for the settings popup: opened by the sidebar next frame.
+    open_settings: bool,
+    /// The custom theme editor window (not saved).
+    theme_editor_open: bool,
 }
 
 impl App {
@@ -468,7 +537,7 @@ impl App {
         let sys_accent = if settings.system_accent { shell::windows_accent() } else { None };
         let mut palette_ui = palette::PaletteUi::new(std::env::var_os("DEVSUITE_NATIVE_PALETTE").is_some());
         palette_ui.recent = settings.palette_recent.clone();
-        let locked = settings.lock_on_start && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && secure::hello_now();
+        let locked = settings.lock_on_start && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none();
         let mut app = Self {
             fade: false,
             shot,
@@ -494,9 +563,10 @@ impl App {
             sys_dark: cc.egui_ctx.system_theme().map(|t| t == egui::Theme::Dark),
             sys_accent,
             lock: secure::Lock::new(locked),
-            restore_ask: None,
             restart: false,
-            backups: (None, vec![]),
+            backups: secure::BackupPanel::default(),
+            open_settings: false,
+            theme_editor_open: false,
         };
         secure::probe_hello();
         match restored {
@@ -678,7 +748,9 @@ impl App {
                     "compact" => icons::paint(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, press), egui::vec2(22.0, 22.0)), t.icon(), 22.0, fg),
                     "wide" => {
                         icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y + press), egui::vec2(19.0, 19.0)), t.icon(), 19.0, fg);
-                        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(13.0, if on { theme::semibold() } else { egui::FontFamily::Proportional }), fg);
+                        let font = egui::FontId::new(13.0, if on { theme::semibold() } else { egui::FontFamily::Proportional });
+                        let text = kit::elide_with(label, rect.width() - 38.0 - 30.0, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), fg).size().x));
+                        ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
                         if split == Some(t) || (split.is_some() && t == self.settings.tool) {
                             let side = if split == Some(t) { "R" } else { "L" };
                             ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, side, egui::FontId::new(10.5, theme::semibold()), p.accent);
@@ -689,7 +761,9 @@ impl App {
                     _ => {
                         let ic = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 7.0 - press), egui::vec2(22.0, 22.0));
                         icons::paint(ui, ic, t.icon(), 22.0, fg);
-                        ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), fg);
+                        // Long names ("Vietnamese") shrink a little, then are cut, to stay inside the rail.
+                        let (size, text) = fit_label(label, rect.width() - 4.0, |t, s| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(s), fg).size().x));
+                        ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), fg);
                     }
                 }
                 // In split view, a dot marks the tool of the other pane.
@@ -697,7 +771,7 @@ impl App {
                     ui.painter().circle_filled(rect.right_top() + egui::vec2(-7.0, 7.0), 3.0, p.accent);
                 }
                 let key = if i < 10 { format!(" (Ctrl+{})", (i + 1) % 10) } else { String::new() };
-                let resp = resp.on_hover_text(format!("{}{key}\n{}", t.label(), crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, ẩn")));
+                let resp = resp.on_hover_text(format!("{}{key}\n{}", t.display(), crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, ẩn")));
                 if resp.drag_started() {
                     self.drag = Some(t);
                 }
@@ -765,13 +839,17 @@ impl App {
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                let btn = kit::icon_btn(ui, &p, "settings", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"));
+                let btn = rail_btn(ui, &p, "settings", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"), false);
+                // Asked for by the command palette.
+                if std::mem::take(&mut self.open_settings) {
+                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&btn));
+                }
                 egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
                 // Notification centre, with the unread count.
                 let (_, unread) = kit::notes(ui.ctx());
-                let bell = kit::icon_btn_on(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), self.notes);
+                let bell = rail_btn(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), self.notes);
                 if unread > 0 {
-                    let c = bell.rect.right_top() + egui::vec2(-6.0, 6.0);
+                    let c = bell.rect.right_top() + egui::vec2(-9.0, 7.0);
                     let txt = if unread > 9 { "9+".to_string() } else { unread.to_string() };
                     ui.painter().circle_filled(c, 7.0, kit::RED);
                     ui.painter().text(c, egui::Align2::CENTER_CENTER, txt, egui::FontId::new(9.5, theme::semibold()), Color32::WHITE);
@@ -779,13 +857,13 @@ impl App {
                 if bell.clicked() {
                     self.notes = !self.notes;
                 }
-                if kit::icon_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)")).clicked() {
+                if rail_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)"), self.shortcuts).clicked() {
                     self.shortcuts = true;
                 }
                 // Gõ Việt: V / E, click to switch (right-click opens its tab).
                 if vietkey::running() {
                     let on = vietkey::is_on();
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(30.0, 22.0), egui::Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::click());
                     let (h, _) = kit::anim(ui, &resp);
                     let fill = if on { p.accent } else { kit::mix(p.bg3, theme::bg4(&p), h) };
                     ui.painter().rect_filled(r.shrink(1.0 - h), 6.0, fill);
@@ -798,7 +876,7 @@ impl App {
                         self.select(Tool::Vietkey);
                     }
                 }
-                if split.is_some() && kit::icon_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)")).clicked() {
+                if split.is_some() && rail_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)"), true).clicked() {
                     self.close_split();
                 }
             });
@@ -824,18 +902,28 @@ impl App {
             }
             ui.separator();
             head(ui, crate::i18n::t("Giao diện"));
-            for preset in theme::PRESETS {
+            // The presets, then the user's own themes (marked ★).
+            for preset in theme::all_themes() {
                 let on = preset.id == self.settings.preset;
+                let custom = preset.id.starts_with(theme::CUSTOM_PREFIX);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     ui.painter().rect(r, 3.0, preset.bg, egui::Stroke::new(1.0, preset.border), egui::StrokeKind::Inside);
                     ui.painter().circle_filled(r.center(), 2.5, preset.accent);
-                    if ui.selectable_label(on, preset.label).clicked() && !on {
+                    let label = if custom { format!("★ {}", preset.label) } else { preset.label.to_string() };
+                    if ui.selectable_label(on, label).clicked() && !on {
                         self.settings.preset = preset.id.into();
                         self.settings.bg = None;
+                        if custom {
+                            self.settings.accent = None;
+                        }
                         changed = true;
                     }
                 });
+            }
+            if ui.button(crate::i18n::t("Tuỳ chỉnh giao diện…")).clicked() {
+                self.theme_editor_open = true;
+                ui.close();
             }
             if ui.checkbox(&mut self.settings.follow_system, crate::i18n::t("Sáng/tối theo Windows")).on_hover_text(crate::i18n::t("Windows đang tối thì dùng Dark, đang sáng thì dùng White (nếu giao diện đang chọn khác kiểu)")).changed() {
                 changed = true;
@@ -912,7 +1000,7 @@ impl App {
             ui.label(RichText::new(crate::i18n::t("Công cụ hiện trên thanh bên (kéo để đổi thứ tự):")).size(11.5).color(p.fg3));
             for t in self.settings.order.clone() {
                 let mut on = !self.settings.hidden.contains(&t);
-                if ui.checkbox(&mut on, t.label()).changed() {
+                if ui.checkbox(&mut on, t.display()).changed() {
                     if on {
                         self.settings.hidden.retain(|x| *x != t);
                     } else if self.settings.visible().len() > 1 {
@@ -962,28 +1050,9 @@ impl App {
                 }
                 Some(root) => {
                     ui.label(RichText::new(root.display().to_string()).size(11.5).color(p.fg3)).on_hover_text(crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác"));
-                    if self.backups.0.is_none_or(|t| t.elapsed().as_secs() > 3) {
-                        self.backups = (Some(std::time::Instant::now()), secure::list(&root));
+                    if self.backups.ui(ui, &p, &root) {
+                        self.backup_now(ui.ctx());
                     }
-                    if let Some(b) = self.backups.1.first() {
-                        ui.label(RichText::new(crate::i18n::tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::i18n::t("Sao lưu ngay")).clicked() {
-                            self.backup_now(ui.ctx());
-                            self.backups.0 = None;
-                        }
-                        ui.add_enabled_ui(!self.backups.1.is_empty(), |ui| {
-                            ui.menu_button(crate::i18n::t("Khôi phục…"), |ui| {
-                                for b in self.backups.1.iter().take(12) {
-                                    if ui.button(format!("{}  ·  {}  ·  {} file", b.at, b.machine, b.files)).clicked() {
-                                        self.restore_ask = Some(b.clone());
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-                    });
                     if ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed() {
                         changed = true;
                     }
@@ -1008,47 +1077,6 @@ impl App {
         match secure::backup_root().ok_or_else(|| crate::i18n::t("Không thấy thư mục OneDrive trên máy này.").to_string()).and_then(|r| secure::make(&r)) {
             Ok(d) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao lưu vào {}", d.display()))),
             Err(e) => kit::toast(ctx, kit::Kind::Error, e),
-        }
-    }
-
-    /// "Restore this backup?" — staged now, applied when DevSuite starts again.
-    fn restore_ui(&mut self, ctx: &egui::Context) {
-        let Some(b) = self.restore_ask.clone() else { return };
-        let p = self.palette;
-        let mut act = 0;
-        let r = egui::Modal::new(egui::Id::NULL.with("restore-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new(crate::i18n::t("Khôi phục bản sao lưu?")).family(theme::semibold()).size(16.0));
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("{} · {} · {} file", b.at, b.machine, b.files)).color(p.fg2));
-            ui.add_space(6.0);
-            ui.label(RichText::new(crate::i18n::t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Kết nối DB chỉ được thêm nếu máy này chưa có.")).size(12.5).color(p.fg3));
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Khôi phục và mở lại")).color(Color32::WHITE)).fill(p.accent)).clicked() {
-                    act = 1;
-                }
-                if ui.button(crate::i18n::t("Huỷ")).clicked() {
-                    act = 2;
-                }
-            });
-        });
-        if r.should_close() && act == 0 {
-            act = 2;
-        }
-        match act {
-            1 => {
-                self.restore_ask = None;
-                match secure::stage_restore(&b.dir) {
-                    Ok(()) => {
-                        self.restart = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Err(e) => kit::toast(ctx, kit::Kind::Error, e),
-                }
-            }
-            2 => self.restore_ask = None,
-            _ => {}
         }
     }
 
@@ -1224,12 +1252,13 @@ impl App {
         } else {
             items.push(cmd("vietkey", t("Gõ Việt: chạy bộ gõ"), "", "vk:start").kw("Vietkey telex vni"));
         }
+        items.push(cmd("settings", t("Mở cài đặt"), "", "app:settings").kw("settings preferences cài đặt"));
         items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
         items.push(cmd("cloud", t("Sao lưu cài đặt lên OneDrive"), "", "app:backup"));
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
-            items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.label())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
+            items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.display())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
         }
         if self.split_tool().is_some() {
             items.push(cmd("swap", t("Chia đôi: đổi chỗ hai bên"), "", "split:swap"));
@@ -1328,6 +1357,9 @@ impl App {
         } else if let Some(preset) = id.strip_prefix("theme:").map(theme::by_id) {
             self.settings.preset = preset.id.into();
             self.settings.bg = None;
+            if preset.id.starts_with(theme::CUSTOM_PREFIX) {
+                self.settings.accent = None;
+            }
             self.reapply(ctx);
             self.save_settings();
         } else if let Some(s) = id.strip_prefix("side:") {
@@ -1350,6 +1382,7 @@ impl App {
                     crate::i18n::set_english(self.settings.lang == "en");
                 }
                 "app:shortcuts" => self.shortcuts = true,
+                "app:settings" => self.open_settings = true,
                 "app:notes" => self.notes = true,
                 "app:lock" => self.lock.lock(),
                 "app:backup" => self.backup_now(ctx),
@@ -1420,6 +1453,11 @@ impl eframe::App for App {
         }
         let p = self.palette;
         if self.lock.ui(ui, &p, self.settings.lock_idle) {
+            // Native child windows would draw over the lock screen.
+            if let Some(c) = self.calendar.as_mut() {
+                c.hide();
+            }
+            self.arke.hide();
             return;
         }
         if let Some(c) = self.calendar.as_mut() {
@@ -1433,6 +1471,29 @@ impl eframe::App for App {
                 self.reapply(&ctx);
             }
         }
+        // Ctrl+K command palette (not while Terminal has the keyboard: Ctrl+K belongs to the shell).
+        let kb_tool = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
+        if kb_tool != Tool::Terminal || self.palette_ui.open {
+            self.palette_ui.toggle_key(&ctx);
+        }
+        // F1 / Ctrl+? shortcut sheet, Ctrl+Shift+N notifications.
+        if !self.palette_ui.open {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Questionmark) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Slash)) {
+                self.shortcuts = !self.shortcuts;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
+                self.notes = !self.notes;
+            }
+        }
+        // The palette and the shortcut sheet sit over the tools, which draw first: the keys are
+        // held back from the tools (and the shell's own shortcuts) until the overlay draws.
+        let held: Option<Vec<egui::Event>> = (self.palette_ui.open || self.shortcuts).then(|| {
+            ctx.input_mut(|i| {
+                let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events).into_iter().partition(palette::is_keyboard_event);
+                i.events = rest;
+                keys
+            })
+        });
         // Ctrl+1..9, Ctrl+0: the tools in sidebar order.
         let vis = self.settings.visible();
         let pick = ctx.input(|i| {
@@ -1445,13 +1506,7 @@ impl eframe::App for App {
         if let Some(t) = pick {
             self.select(t);
         }
-        // F1 / Ctrl+? shortcut sheet, Ctrl+Shift+N notifications, Ctrl+\ split view.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Questionmark) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Slash)) {
-            self.shortcuts = !self.shortcuts;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
-            self.notes = !self.notes;
-        }
+        // Ctrl+\ split view.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backslash)) {
             if self.split_tool().is_some() {
                 self.close_split();
@@ -1475,10 +1530,11 @@ impl eframe::App for App {
             let r = egui::Rect::from_min_max(egui::pos2(r.min.x + self.side_w() + 4.0, r.min.y), r.max);
             ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("fade"))).rect_filled(r, 0.0, p.bg.gamma_multiply(fade));
         }
-        // Ctrl+K command palette (not while Terminal has the keyboard: Ctrl+K belongs to the shell).
-        let kb_tool = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
-        if kb_tool != Tool::Terminal || self.palette_ui.open {
-            let items = if self.palette_ui.open || ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) { self.palette_items(&ctx) } else { vec![] };
+        if let Some(keys) = held {
+            ctx.input_mut(|i| i.events.extend(keys));
+        }
+        if self.palette_ui.open {
+            let items = self.palette_items(&ctx);
             if let Some(id) = self.palette_ui.ui(&ctx, &p, &items) {
                 self.run_palette(&ctx, &id, &mut actions);
             }
@@ -1487,7 +1543,17 @@ impl eframe::App for App {
         let side_w = self.side_w();
         shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
         kit::toasts_ui(&ctx, &p);
-        self.restore_ui(&ctx);
+        if let Some(t) = theme::editor_window(&ctx, &mut self.theme_editor_open, &self.palette) {
+            self.settings.preset = t.id.into();
+            self.settings.bg = None;
+            self.settings.accent = None;
+            self.reapply(&ctx);
+            self.save_settings();
+        }
+        if self.backups.dialog(&ctx, &p) {
+            self.restart = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // The Gõ Việt tray menu asked for its settings.
         if vietkey::take_open_request() {
             self.select(Tool::Vietkey);
@@ -1529,6 +1595,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The keyboard hook and the tray icon go with the app.
+        vietkey::stop();
         // Give Arke's window back before this window goes away.
         devsuite_server::arke_dock::shutdown();
         self.save_settings();
@@ -1544,6 +1612,8 @@ impl eframe::App for App {
             }
         }
         if self.restart {
+            // The new copy must not find this one still running.
+            shell::release_single_instance();
             secure::relaunch();
         }
     }
@@ -1570,6 +1640,11 @@ fn save_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 }
 
 fn main() -> eframe::Result {
+    // One DevSuite at a time (two would install two keyboard hooks): a second start brings the
+    // first window forward and ends. Screenshot runs are left alone.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && !shell::single_instance() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0])
             .with_position(if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { egui::pos2(-4000.0, 100.0) } else { egui::pos2(80.0, 40.0) }),
@@ -1581,4 +1656,62 @@ fn main() -> eframe::Result {
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+/// A button at the foot of the sidebar: a 20 px icon, the size of the tool icons above it.
+fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 34.0), egui::Sense::click());
+    let (h, d) = kit::anim(ui, &resp);
+    if on {
+        ui.painter().rect_filled(rect, 8.0, kit::accent_bg(p));
+    } else if h > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, p.bg3.gamma_multiply(h));
+    }
+    let fg = if on { p.accent } else { lerp_color(p.fg3, p.fg, h) };
+    icons::paint(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, d), egui::vec2(RAIL_ICON, RAIL_ICON)), icon, RAIL_ICON, fg);
+    resp.on_hover_text(tip)
+}
+
+const RAIL_ICON: f32 = 20.0;
+
+/// The font size and text of a rail label under its icon: 10.5 px, smaller (down to 9 px) when
+/// that is what it takes to fit `room`, else cut with "…" at 9 px. `measure(text, size)` gives a
+/// width.
+fn fit_label(label: &str, room: f32, measure: impl Fn(&str, f32) -> f32) -> (f32, String) {
+    for size in [10.5f32, 10.0, 9.5, 9.0] {
+        if measure(label, size) <= room {
+            return (size, label.to_string());
+        }
+    }
+    (9.0, kit::elide_with(label, room, |t| measure(t, 9.0)))
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn arke_view_reads_the_dock_state() {
+        assert_eq!(arke_view(false, ARKE_DOCKED, false, ""), ArkeView::Missing);
+        assert_eq!(arke_view(true, ARKE_STARTING, false, ""), ArkeView::Starting);
+        assert_eq!(arke_view(true, ARKE_DOCKED, true, ""), ArkeView::Docked);
+        assert_eq!(arke_view(true, ARKE_IDLE, true, ""), ArkeView::PoppedOut);
+        assert_eq!(arke_view(true, ARKE_IDLE, false, ""), ArkeView::NotRunning { closed: false, detail: None });
+        assert_eq!(arke_view(true, ARKE_CLOSED, false, ""), ArkeView::NotRunning { closed: true, detail: None });
+        // "No window to dock into yet" is not an error the user can act on.
+        assert_eq!(arke_view(true, ARKE_FAILED, false, "DevSuite window not found"), ArkeView::NotRunning { closed: false, detail: None });
+        assert_eq!(arke_view(true, ARKE_FAILED, false, "Could not start Arke: denied"), ArkeView::NotRunning { closed: false, detail: Some("Could not start Arke: denied".into()) });
+    }
+
+    #[test]
+    fn rail_labels_shrink_then_cut() {
+        // About 5.4 px per char at 10.5 px, in proportion below.
+        let measure = |t: &str, s: f32| t.chars().count() as f32 * s * 0.52;
+        assert_eq!(fit_label("Code", 52.0, measure), (10.5, "Code".to_string()));
+        // "Vietnamese": 54.6 px at 10.5, 49.4 at 9.5.
+        assert_eq!(fit_label("Vietnamese", 52.0, measure), (9.5, "Vietnamese".to_string()));
+        let (size, text) = fit_label("A very long tool name", 52.0, measure);
+        assert_eq!(size, 9.0);
+        assert!(text.ends_with('…') && measure(&text, 9.0) <= 52.0);
+    }
 }

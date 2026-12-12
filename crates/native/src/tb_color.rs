@@ -1,0 +1,1645 @@
+//! Toolbox page "Màu sắc": a colour picker (HSV square, hue and alpha strips), an input that reads
+//! hex / rgb() / hsl() / hsv() / oklch() / CSS names, every format with a copy button, a WCAG
+//! contrast checker with the nearest passing colour, a palette generator, saved swatches
+//! (native-tb-color.json) and a screen eyedropper that only reads the one pixel under the cursor.
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ==== model start: pure colour maths, no egui (unit-tested below) ====
+
+/// A colour in sRGB (gamma-encoded), each channel and alpha in 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+pub const WHITE: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+pub const BLACK: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+
+fn clamp01(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+impl Rgba {
+    pub fn new(r: f64, g: f64, b: f64, a: f64) -> Self {
+        Rgba { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) }
+    }
+    pub fn from_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Rgba { r: r as f64 / 255.0, g: g as f64 / 255.0, b: b as f64 / 255.0, a: a as f64 / 255.0 }
+    }
+    pub fn to_u8(self) -> [u8; 4] {
+        let q = |x: f64| (clamp01(x) * 255.0).round() as u8;
+        [q(self.r), q(self.g), q(self.b), q(self.a)]
+    }
+    /// The colour snapped to 8 bits per channel (what is shown and saved).
+    pub fn quantized(self) -> Self {
+        let [r, g, b, a] = self.to_u8();
+        Rgba::from_u8(r, g, b, a)
+    }
+    pub fn with_alpha(self, a: f64) -> Self {
+        Rgba { a: clamp01(a), ..self }
+    }
+    /// Source-over compositing in sRGB, as browsers blend.
+    pub fn over(self, bg: Rgba) -> Rgba {
+        let a = self.a + bg.a * (1.0 - self.a);
+        if a <= 0.0 {
+            return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        }
+        let ch = |f: f64, b: f64| (f * self.a + b * bg.a * (1.0 - self.a)) / a;
+        Rgba::new(ch(self.r, bg.r), ch(self.g, bg.g), ch(self.b, bg.b), a)
+    }
+}
+
+/// HSV(A) as the picker holds it: hue in degrees 0..=360, the rest 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hsva {
+    pub h: f64,
+    pub s: f64,
+    pub v: f64,
+    pub a: f64,
+}
+
+impl Hsva {
+    pub fn to_rgba(self) -> Rgba {
+        let (r, g, b) = hsv_to_rgb(self.h, self.s, self.v);
+        Rgba::new(r, g, b, self.a)
+    }
+    /// The HSV of `c`, keeping `prev`'s hue (and saturation) where `c` has none: greys and black.
+    pub fn from_rgba(c: Rgba, prev: Option<Hsva>) -> Hsva {
+        let (h, s, v) = rgb_to_hsv(c.r, c.g, c.b);
+        match prev {
+            Some(p) if v <= 1e-9 => Hsva { h: p.h, s: p.s, v: 0.0, a: c.a },
+            Some(p) if s <= 1e-9 => Hsva { h: p.h, s: 0.0, v, a: c.a },
+            _ => Hsva { h, s, v, a: c.a },
+        }
+    }
+}
+
+fn norm_hue(h: f64) -> f64 {
+    let h = h % 360.0;
+    if h < 0.0 { h + 360.0 } else { h }
+}
+
+/// The hue (degrees) of an RGB triple, 0 for greys.
+fn hue_of(r: f64, g: f64, b: f64) -> f64 {
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    if d <= 0.0 {
+        return 0.0;
+    }
+    let h = if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    norm_hue(h)
+}
+
+pub fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let s = if max <= 0.0 { 0.0 } else { d / max };
+    (hue_of(r, g, b), s, max)
+}
+
+pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    let h = norm_hue(h);
+    let (s, v) = (clamp01(s), clamp01(v));
+    let f = |n: f64| {
+        let k = (n + h / 60.0) % 6.0;
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    (f(5.0), f(3.0), f(1.0))
+}
+
+pub fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let l = (max + min) / 2.0;
+    let s = if d <= 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
+    (hue_of(r, g, b), clamp01(s), l)
+}
+
+pub fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    let h = norm_hue(h);
+    let (s, l) = (clamp01(s), clamp01(l));
+    let a = s * l.min(1.0 - l);
+    let f = |n: f64| {
+        let k = (n + h / 30.0) % 12.0;
+        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    };
+    (f(0.0), f(8.0), f(4.0))
+}
+
+fn to_linear(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn from_linear(c: f64) -> f64 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// sRGB to OKLab (Björn Ottosson's matrices).
+pub fn rgb_to_oklab(c: Rgba) -> (f64, f64, f64) {
+    let (r, g, b) = (to_linear(c.r), to_linear(c.g), to_linear(c.b));
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// OKLab to linear sRGB (not clamped: may be outside 0..1).
+fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l_ = (l + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m_ = (l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s_ = (l - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    (
+        4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
+        -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,
+        -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_,
+    )
+}
+
+/// (L 0..1, C, H degrees). Greys get hue 0.
+pub fn rgb_to_oklch(c: Rgba) -> (f64, f64, f64) {
+    let (l, a, b) = rgb_to_oklab(c);
+    let ch = (a * a + b * b).sqrt();
+    let h = if ch < 1e-4 { 0.0 } else { norm_hue(b.atan2(a).to_degrees()) };
+    (l, if ch < 1e-6 { 0.0 } else { ch }, h)
+}
+
+/// OKLCH to sRGB. Colours outside sRGB keep their lightness and hue and lose chroma until they fit
+/// (CSS Color 4 style gamut mapping, by bisection).
+pub fn oklch_to_rgba(l: f64, c: f64, h: f64, alpha: f64) -> Rgba {
+    let l = clamp01(l);
+    let c = c.max(0.0);
+    let (cs, sn) = (h.to_radians().cos(), h.to_radians().sin());
+    let lin = |c: f64| oklab_to_linear(l, c * cs, c * sn);
+    let fits = |(r, g, b): (f64, f64, f64)| [r, g, b].iter().all(|x| (-1e-7..=1.0 + 1e-7).contains(x));
+    let mut rgb = lin(c);
+    if !fits(rgb) {
+        let (mut lo, mut hi) = (0.0, c);
+        for _ in 0..30 {
+            let mid = (lo + hi) / 2.0;
+            if fits(lin(mid)) { lo = mid } else { hi = mid }
+        }
+        rgb = lin(lo);
+    }
+    Rgba::new(from_linear(clamp01(rgb.0)), from_linear(clamp01(rgb.1)), from_linear(clamp01(rgb.2)), alpha)
+}
+
+/// The CSS named colours (CSS Color 4), plus their hex value.
+pub const NAMES: &[(&str, u32)] = &[
+    ("aliceblue", 0xf0f8ff), ("antiquewhite", 0xfaebd7), ("aqua", 0x00ffff), ("aquamarine", 0x7fffd4),
+    ("azure", 0xf0ffff), ("beige", 0xf5f5dc), ("bisque", 0xffe4c4), ("black", 0x000000),
+    ("blanchedalmond", 0xffebcd), ("blue", 0x0000ff), ("blueviolet", 0x8a2be2), ("brown", 0xa52a2a),
+    ("burlywood", 0xdeb887), ("cadetblue", 0x5f9ea0), ("chartreuse", 0x7fff00), ("chocolate", 0xd2691e),
+    ("coral", 0xff7f50), ("cornflowerblue", 0x6495ed), ("cornsilk", 0xfff8dc), ("crimson", 0xdc143c),
+    ("cyan", 0x00ffff), ("darkblue", 0x00008b), ("darkcyan", 0x008b8b), ("darkgoldenrod", 0xb8860b),
+    ("darkgray", 0xa9a9a9), ("darkgreen", 0x006400), ("darkgrey", 0xa9a9a9), ("darkkhaki", 0xbdb76b),
+    ("darkmagenta", 0x8b008b), ("darkolivegreen", 0x556b2f), ("darkorange", 0xff8c00), ("darkorchid", 0x9932cc),
+    ("darkred", 0x8b0000), ("darksalmon", 0xe9967a), ("darkseagreen", 0x8fbc8f), ("darkslateblue", 0x483d8b),
+    ("darkslategray", 0x2f4f4f), ("darkslategrey", 0x2f4f4f), ("darkturquoise", 0x00ced1), ("darkviolet", 0x9400d3),
+    ("deeppink", 0xff1493), ("deepskyblue", 0x00bfff), ("dimgray", 0x696969), ("dimgrey", 0x696969),
+    ("dodgerblue", 0x1e90ff), ("firebrick", 0xb22222), ("floralwhite", 0xfffaf0), ("forestgreen", 0x228b22),
+    ("fuchsia", 0xff00ff), ("gainsboro", 0xdcdcdc), ("ghostwhite", 0xf8f8ff), ("gold", 0xffd700),
+    ("goldenrod", 0xdaa520), ("gray", 0x808080), ("green", 0x008000), ("greenyellow", 0xadff2f),
+    ("grey", 0x808080), ("honeydew", 0xf0fff0), ("hotpink", 0xff69b4), ("indianred", 0xcd5c5c),
+    ("indigo", 0x4b0082), ("ivory", 0xfffff0), ("khaki", 0xf0e68c), ("lavender", 0xe6e6fa),
+    ("lavenderblush", 0xfff0f5), ("lawngreen", 0x7cfc00), ("lemonchiffon", 0xfffacd), ("lightblue", 0xadd8e6),
+    ("lightcoral", 0xf08080), ("lightcyan", 0xe0ffff), ("lightgoldenrodyellow", 0xfafad2), ("lightgray", 0xd3d3d3),
+    ("lightgreen", 0x90ee90), ("lightgrey", 0xd3d3d3), ("lightpink", 0xffb6c1), ("lightsalmon", 0xffa07a),
+    ("lightseagreen", 0x20b2aa), ("lightskyblue", 0x87cefa), ("lightslategray", 0x778899), ("lightslategrey", 0x778899),
+    ("lightsteelblue", 0xb0c4de), ("lightyellow", 0xffffe0), ("lime", 0x00ff00), ("limegreen", 0x32cd32),
+    ("linen", 0xfaf0e6), ("magenta", 0xff00ff), ("maroon", 0x800000), ("mediumaquamarine", 0x66cdaa),
+    ("mediumblue", 0x0000cd), ("mediumorchid", 0xba55d3), ("mediumpurple", 0x9370db), ("mediumseagreen", 0x3cb371),
+    ("mediumslateblue", 0x7b68ee), ("mediumspringgreen", 0x00fa9a), ("mediumturquoise", 0x48d1cc), ("mediumvioletred", 0xc71585),
+    ("midnightblue", 0x191970), ("mintcream", 0xf5fffa), ("mistyrose", 0xffe4e1), ("moccasin", 0xffe4b5),
+    ("navajowhite", 0xffdead), ("navy", 0x000080), ("oldlace", 0xfdf5e6), ("olive", 0x808000),
+    ("olivedrab", 0x6b8e23), ("orange", 0xffa500), ("orangered", 0xff4500), ("orchid", 0xda70d6),
+    ("palegoldenrod", 0xeee8aa), ("palegreen", 0x98fb98), ("paleturquoise", 0xafeeee), ("palevioletred", 0xdb7093),
+    ("papayawhip", 0xffefd5), ("peachpuff", 0xffdab9), ("peru", 0xcd853f), ("pink", 0xffc0cb),
+    ("plum", 0xdda0dd), ("powderblue", 0xb0e0e6), ("purple", 0x800080), ("rebeccapurple", 0x663399),
+    ("red", 0xff0000), ("rosybrown", 0xbc8f8f), ("royalblue", 0x4169e1), ("saddlebrown", 0x8b4513),
+    ("salmon", 0xfa8072), ("sandybrown", 0xf4a460), ("seagreen", 0x2e8b57), ("seashell", 0xfff5ee),
+    ("sienna", 0xa0522d), ("silver", 0xc0c0c0), ("skyblue", 0x87ceeb), ("slateblue", 0x6a5acd),
+    ("slategray", 0x708090), ("slategrey", 0x708090), ("snow", 0xfffafa), ("springgreen", 0x00ff7f),
+    ("steelblue", 0x4682b4), ("tan", 0xd2b48c), ("teal", 0x008080), ("thistle", 0xd8bfd8),
+    ("tomato", 0xff6347), ("turquoise", 0x40e0d0), ("violet", 0xee82ee), ("wheat", 0xf5deb3),
+    ("white", 0xffffff), ("whitesmoke", 0xf5f5f5), ("yellow", 0xffff00), ("yellowgreen", 0x9acd32),
+];
+
+fn from_hex24(v: u32) -> Rgba {
+    Rgba::from_u8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255)
+}
+
+/// The CSS name of exactly this opaque colour, if it has one (the first of aliases: "aqua", "gray").
+pub fn name_of(c: Rgba) -> Option<&'static str> {
+    let [r, g, b, a] = c.to_u8();
+    if a != 255 {
+        return None;
+    }
+    let v = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    NAMES.iter().find(|n| n.1 == v).map(|n| n.0)
+}
+
+/// The CSS name closest to `c` by OKLab distance.
+pub fn nearest_name(c: Rgba) -> &'static str {
+    let (l, a, b) = rgb_to_oklab(c);
+    let mut best = ("black", f64::MAX);
+    for (n, v) in NAMES {
+        let (l2, a2, b2) = rgb_to_oklab(from_hex24(*v));
+        let d = (l - l2).powi(2) + (a - a2).powi(2) + (b - b2).powi(2);
+        if d < best.1 {
+            best = (n, d);
+        }
+    }
+    best.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    None,
+    Percent,
+    Deg,
+    Rad,
+    Grad,
+    Turn,
+}
+
+fn parse_num(tok: &str) -> Option<(f64, Unit)> {
+    if tok == "none" {
+        return Some((0.0, Unit::None));
+    }
+    // "grad" before "rad": both end in "rad".
+    let units = [("%", Unit::Percent), ("deg", Unit::Deg), ("grad", Unit::Grad), ("rad", Unit::Rad), ("turn", Unit::Turn)];
+    let (num, unit) = units.iter().find_map(|(s, u)| tok.strip_suffix(s).map(|n| (n, *u))).unwrap_or((tok, Unit::None));
+    let v: f64 = num.trim().parse().ok()?;
+    v.is_finite().then_some((v, unit))
+}
+
+/// An angle in degrees: a bare number or deg / rad / grad / turn.
+fn angle(tok: &str) -> Option<f64> {
+    let (v, u) = parse_num(tok)?;
+    Some(match u {
+        Unit::None | Unit::Deg => v,
+        Unit::Rad => v.to_degrees(),
+        Unit::Grad => v * 0.9,
+        Unit::Turn => v * 360.0,
+        Unit::Percent => return None,
+    })
+}
+
+/// A 0..1 fraction written as a percentage (or a bare number meaning percent, as CSS allows).
+fn percent(tok: &str) -> Option<f64> {
+    match parse_num(tok)? {
+        (v, Unit::Percent | Unit::None) => Some(clamp01(v / 100.0)),
+        _ => None,
+    }
+}
+
+fn alpha(tok: Option<&str>) -> Option<f64> {
+    match tok {
+        None => Some(1.0),
+        Some(t) => match parse_num(t)? {
+            (v, Unit::Percent) => Some(clamp01(v / 100.0)),
+            (v, Unit::None) => Some(clamp01(v)),
+            _ => None,
+        },
+    }
+}
+
+fn channel(tok: &str) -> Option<f64> {
+    match parse_num(tok)? {
+        (v, Unit::Percent) => Some(clamp01(v / 100.0)),
+        (v, Unit::None) => Some(clamp01(v / 255.0)),
+        _ => None,
+    }
+}
+
+/// Splits "a, b, c / d" or "a b c d" (legacy comma form with a fourth value) into three
+/// arguments and the alpha.
+fn split_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
+    let (main, slash) = match inner.split_once('/') {
+        Some((m, a)) => (m, Some(a.trim())),
+        None => (inner, None),
+    };
+    let parts: Vec<&str> = main.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+    match (parts.len(), slash) {
+        (3, s) => Some(([parts[0], parts[1], parts[2]], s.filter(|s| !s.is_empty()))),
+        (4, None) => Some(([parts[0], parts[1], parts[2]], Some(parts[3]))),
+        _ => None,
+    }
+}
+
+fn parse_hex(h: &str) -> Option<Rgba> {
+    if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let d: Vec<u8> = h.chars().map(|c| c.to_digit(16).unwrap() as u8).collect();
+    let (r, g, b, a) = match d.len() {
+        3 => (d[0] * 17, d[1] * 17, d[2] * 17, 255),
+        4 => (d[0] * 17, d[1] * 17, d[2] * 17, d[3] * 17),
+        6 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], 255),
+        8 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], d[6] * 16 + d[7]),
+        _ => return None,
+    };
+    Some(Rgba::from_u8(r, g, b, a))
+}
+
+/// Reads a colour as CSS writes it: #rgb, #rgba, #rrggbb, #rrggbbaa (the # may be left out),
+/// rgb()/rgba(), hsl()/hsla(), hsv()/hsb(), oklch(), a CSS name, `transparent`, or three bare
+/// numbers ("255, 128, 0") as RGB. Case and a trailing ";" do not matter.
+pub fn parse(s: &str) -> Option<Rgba> {
+    let s = s.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "transparent" {
+        return Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+    }
+    if let Some((_, v)) = NAMES.iter().find(|n| n.0 == s) {
+        return Some(from_hex24(*v));
+    }
+    if let Some(h) = s.strip_prefix('#') {
+        return parse_hex(h.trim());
+    }
+    if let Some(open) = s.find('(') {
+        let name = s[..open].trim();
+        let inner = s[open + 1..].trim_end().strip_suffix(')')?;
+        let ([x, y, z], a) = split_args(inner)?;
+        let a = alpha(a)?;
+        return match name {
+            "rgb" | "rgba" => Some(Rgba::new(channel(x)?, channel(y)?, channel(z)?, a)),
+            "hsl" | "hsla" => {
+                let (r, g, b) = hsl_to_rgb(angle(x)?, percent(y)?, percent(z)?);
+                Some(Rgba::new(r, g, b, a))
+            }
+            "hsv" | "hsva" | "hsb" | "hsba" => {
+                let (r, g, b) = hsv_to_rgb(angle(x)?, percent(y)?, percent(z)?);
+                Some(Rgba::new(r, g, b, a))
+            }
+            "oklch" => {
+                let l = match parse_num(x)? {
+                    (v, Unit::Percent) => v / 100.0,
+                    // A bare lightness above 1 can only mean percent.
+                    (v, Unit::None) => if v > 1.0 { v / 100.0 } else { v },
+                    _ => return None,
+                };
+                let c = match parse_num(y)? {
+                    (v, Unit::Percent) => v / 100.0 * 0.4,
+                    (v, Unit::None) => v,
+                    _ => return None,
+                };
+                Some(oklch_to_rgba(l, c, angle(z)?, a))
+            }
+            _ => None,
+        };
+    }
+    if let Some(c) = parse_hex(&s) {
+        return Some(c);
+    }
+    let ([x, y, z], a) = split_args(&s)?;
+    Some(Rgba::new(channel(x)?, channel(y)?, channel(z)?, alpha(a)?))
+}
+
+/// A number with at most `dp` decimals, trailing zeros dropped ("0.5", "12", never "-0").
+pub fn num(x: f64, dp: usize) -> String {
+    let s = format!("{:.*}", dp, x);
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+    if s == "-0" { "0".into() } else { s }
+}
+
+/// A hue rounded for display: 359.96 shows as 0, not 360.
+fn hue_str(h: f64) -> String {
+    let s = num(norm_hue(h), 1);
+    if s == "360" { "0".into() } else { s }
+}
+
+fn alpha_str(a: f64) -> String {
+    num(a, 3)
+}
+
+pub fn fmt_hex(c: Rgba) -> String {
+    let [r, g, b, a] = c.to_u8();
+    if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") }
+}
+
+/// Always eight digits (what the saved swatches keep).
+pub fn fmt_hex8(c: Rgba) -> String {
+    let [r, g, b, a] = c.to_u8();
+    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+}
+
+pub fn fmt_rgb(c: Rgba) -> String {
+    let [r, g, b, a] = c.to_u8();
+    if a == 255 { format!("rgb({r}, {g}, {b})") } else { format!("rgba({r}, {g}, {b}, {})", alpha_str(c.a)) }
+}
+
+pub fn fmt_hsl(c: Rgba) -> String {
+    let q = c.quantized();
+    let (h, s, l) = rgb_to_hsl(q.r, q.g, q.b);
+    let body = format!("{}, {}%, {}%", hue_str(h), num(s * 100.0, 1), num(l * 100.0, 1));
+    if q.a < 1.0 { format!("hsla({body}, {})", alpha_str(q.a)) } else { format!("hsl({body})") }
+}
+
+pub fn fmt_hsv(c: Rgba) -> String {
+    let q = c.quantized();
+    let (h, s, v) = rgb_to_hsv(q.r, q.g, q.b);
+    let body = format!("{}, {}%, {}%", hue_str(h), num(s * 100.0, 1), num(v * 100.0, 1));
+    if q.a < 1.0 { format!("hsva({body}, {})", alpha_str(q.a)) } else { format!("hsv({body})") }
+}
+
+pub fn fmt_oklch(c: Rgba) -> String {
+    let q = c.quantized();
+    let (l, ch, h) = rgb_to_oklch(q);
+    let body = format!("{}% {} {}", num(l * 100.0, 2), num(ch, 4), num(norm_hue(h), 2));
+    if q.a < 1.0 { format!("oklch({body} / {})", alpha_str(q.a)) } else { format!("oklch({body})") }
+}
+
+/// WCAG 2.x relative luminance of an opaque sRGB colour.
+pub fn luminance(c: Rgba) -> f64 {
+    let lin = |x: f64| if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio (1..=21) of text `fg` on `bg`: a see-through background sits on white and
+/// see-through text on that background, as a page would show them.
+pub fn contrast(fg: Rgba, bg: Rgba) -> f64 {
+    let bg = bg.over(WHITE);
+    let fg = fg.over(bg);
+    let (a, b) = (luminance(fg), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The colour nearest to `fg` (smallest OKLCH lightness change, same hue and chroma where sRGB
+/// allows) whose contrast on `bg` reaches `target`. None if `fg` already passes.
+pub fn suggest(fg: Rgba, bg: Rgba, target: f64) -> Option<Rgba> {
+    let bg = bg.over(WHITE);
+    let base = fg.over(bg).with_alpha(1.0);
+    if contrast(base, bg) >= target {
+        return None;
+    }
+    let (l, c, h) = rgb_to_oklch(base);
+    let mut best: Option<(f64, Rgba)> = None;
+    for dir in [1.0f64, -1.0] {
+        let mut k = 1;
+        loop {
+            let nl = clamp01(l + dir * k as f64 * 0.002);
+            let cand = oklch_to_rgba(nl, c, h, 1.0).quantized();
+            if contrast(cand, bg) >= target {
+                let dl = (nl - l).abs();
+                if best.is_none_or(|(d, _)| dl < d) {
+                    best = Some((dl, cand));
+                }
+                break;
+            }
+            if nl <= 0.0 || nl >= 1.0 {
+                break;
+            }
+            k += 1;
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Mixes `a` toward `b` by `t` in sRGB (how tints and shades are usually made).
+pub fn mix(a: Rgba, b: Rgba, t: f64) -> Rgba {
+    let m = |x: f64, y: f64| x + (y - x) * t;
+    Rgba::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
+}
+
+const STEPS: [f64; 6] = [0.15, 0.3, 0.45, 0.6, 0.75, 0.9];
+
+/// Lighter versions of `c`, mixed with white (alpha kept).
+pub fn tints(c: Rgba) -> Vec<Rgba> {
+    STEPS.iter().map(|t| mix(c, WHITE.with_alpha(c.a), *t)).collect()
+}
+
+/// Darker versions of `c`, mixed with black (alpha kept).
+pub fn shades(c: Rgba) -> Vec<Rgba> {
+    STEPS.iter().map(|t| mix(c, BLACK.with_alpha(c.a), *t)).collect()
+}
+
+/// `c` with its HSL hue turned by `deg`, saturation and lightness kept.
+pub fn rotate_hue(c: Rgba, deg: f64) -> Rgba {
+    let (h, s, l) = rgb_to_hsl(c.r, c.g, c.b);
+    let (r, g, b) = hsl_to_rgb(h + deg, s, l);
+    Rgba::new(r, g, b, c.a)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Harmony {
+    Complementary,
+    Split,
+    Triadic,
+    Analogous,
+    Tetradic,
+}
+
+impl Harmony {
+    pub const ALL: [Harmony; 5] = [Harmony::Complementary, Harmony::Split, Harmony::Triadic, Harmony::Analogous, Harmony::Tetradic];
+    pub fn offsets(self) -> &'static [f64] {
+        match self {
+            Harmony::Complementary => &[0.0, 180.0],
+            Harmony::Split => &[0.0, 150.0, 210.0],
+            Harmony::Triadic => &[0.0, 120.0, 240.0],
+            Harmony::Analogous => &[-60.0, -30.0, 0.0, 30.0, 60.0],
+            Harmony::Tetradic => &[0.0, 90.0, 180.0, 270.0],
+        }
+    }
+}
+
+pub fn harmony(c: Rgba, kind: Harmony) -> Vec<Rgba> {
+    kind.offsets().iter().map(|d| if *d == 0.0 { c } else { rotate_hue(c, *d) }).collect()
+}
+
+// ==== model end ====
+
+// ---- persistence (native-tb-color.json) ----
+
+const MAX_SWATCHES: usize = 64;
+
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    #[serde(default)]
+    swatches: Vec<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    background: Option<String>,
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-color.json")
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+fn store_saved(s: &Saved) {
+    // A screenshot run never writes the user's settings.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        std::thread::spawn(move || {
+            let _ = std::fs::write(saved_path(), text);
+        });
+    }
+}
+
+// ---- screen eyedropper: reads the one pixel under the cursor, nothing else ----
+
+#[derive(Clone, Copy)]
+struct Sample {
+    x: i32,
+    y: i32,
+    rgb: [u8; 3],
+}
+
+#[cfg(windows)]
+mod screen {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(p: *mut Point) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetPixel(hdc: *mut c_void, x: i32, y: i32) -> u32;
+    }
+
+    /// The colour of the screen pixel under the mouse pointer (GetDC of the screen + GetPixel).
+    pub fn pixel_at_cursor() -> Option<(i32, i32, [u8; 3])> {
+        // SAFETY: plain Win32 calls with a valid out-pointer; the screen DC is released before return.
+        unsafe {
+            let mut pt = Point { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            let dc = GetDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let c = GetPixel(dc, pt.x, pt.y);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            // CLR_INVALID: outside the clipping region (e.g. a secure desktop).
+            if c == 0xFFFF_FFFF {
+                return None;
+            }
+            Some((pt.x, pt.y, [(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, ((c >> 16) & 0xff) as u8]))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod screen {
+    pub fn pixel_at_cursor() -> Option<(i32, i32, [u8; 3])> {
+        None
+    }
+}
+
+const COUNTDOWN: Duration = Duration::from_secs(3);
+
+/// A running eyedropper: a thread samples the pixel under the cursor every 25 ms (for the live
+/// preview) until it is dropped. `hold`: picks when the button is released; else at `deadline`.
+struct Dropper {
+    run: Arc<AtomicBool>,
+    latest: Arc<Mutex<Option<Sample>>>,
+    hold: bool,
+    deadline: Option<Instant>,
+}
+
+impl Dropper {
+    fn start(ctx: &egui::Context, hold: bool) -> Self {
+        let run = Arc::new(AtomicBool::new(true));
+        let latest = Arc::new(Mutex::new(None));
+        let (r, l, ctx) = (run.clone(), latest.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            while r.load(Ordering::Relaxed) {
+                if let Some((x, y, rgb)) = screen::pixel_at_cursor() {
+                    *l.lock().unwrap() = Some(Sample { x, y, rgb });
+                }
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        Dropper { run, latest, hold, deadline: (!hold).then(|| Instant::now() + COUNTDOWN) }
+    }
+    fn latest(&self) -> Option<Sample> {
+        *self.latest.lock().unwrap()
+    }
+}
+
+impl Drop for Dropper {
+    fn drop(&mut self) {
+        self.run.store(false, Ordering::Relaxed);
+    }
+}
+
+// ---- the page ----
+
+pub struct State {
+    hsva: Hsva,
+    input: String,
+    input_bad: bool,
+    fg: Rgba,
+    bg: Rgba,
+    fg_text: String,
+    bg_text: String,
+    fg_bad: bool,
+    bg_bad: bool,
+    /// The contrast foreground follows the picked colour.
+    fg_link: bool,
+    swatches: Vec<Rgba>,
+    dropper: Option<Dropper>,
+    /// When something worth saving last changed (saved ~0.8 s later).
+    dirty: Option<Instant>,
+    /// (fg, bg) → nearest colours passing 4.5:1 and 7:1.
+    suggest_cache: Option<([u8; 4], [u8; 4], Option<Rgba>, Option<Rgba>)>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let saved = load_saved();
+        let color = saved.color.as_deref().and_then(parse).unwrap_or(Rgba::from_u8(0x3b, 0x82, 0xf6, 255));
+        let bg = saved.background.as_deref().and_then(parse).unwrap_or(WHITE);
+        let swatches = saved.swatches.iter().filter_map(|s| parse(s)).take(MAX_SWATCHES).collect();
+        State {
+            hsva: Hsva::from_rgba(color, None),
+            input: fmt_hex(color),
+            input_bad: false,
+            fg: color,
+            bg,
+            fg_text: fmt_hex(color),
+            bg_text: fmt_hex(bg),
+            fg_bad: false,
+            bg_bad: false,
+            fg_link: true,
+            swatches,
+            dropper: None,
+            dirty: None,
+            suggest_cache: None,
+        }
+    }
+}
+
+fn c32(c: Rgba) -> Color32 {
+    let [r, g, b, a] = c.to_u8();
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+fn copy(ui: &egui::Ui, text: String) {
+    ui.ctx().copy_text(text.clone());
+    kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {text}")));
+}
+
+/// A grey checkerboard (behind see-through colours).
+fn checker(ui: &egui::Ui, rect: Rect, cell: f32) {
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, 0.0, Color32::from_gray(250));
+    let (nx, ny) = ((rect.width() / cell).ceil() as i32, (rect.height() / cell).ceil() as i32);
+    for j in 0..ny {
+        for i in 0..nx {
+            if (i + j) % 2 == 1 {
+                let min = rect.min + vec2(i as f32 * cell, j as f32 * cell);
+                painter.rect_filled(Rect::from_min_size(min, Vec2::splat(cell)), 0.0, Color32::from_gray(204));
+            }
+        }
+    }
+}
+
+/// A horizontal gradient through `colors`, evenly spaced.
+fn hgrad(rect: Rect, colors: &[Color32]) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let n = colors.len().max(2) - 1;
+    for (i, c) in colors.iter().enumerate() {
+        let x = rect.left() + rect.width() * i as f32 / n as f32;
+        mesh.colored_vertex(pos2(x, rect.top()), *c);
+        mesh.colored_vertex(pos2(x, rect.bottom()), *c);
+        if i > 0 {
+            let k = (i * 2) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k, k + 1);
+        }
+    }
+    mesh
+}
+
+/// Arrow keys stay on a focused picker control (instead of moving the focus), and give its step:
+/// 1 % or 10 % with Shift, as (dx, dy) with up positive.
+fn arrow_steps(ui: &egui::Ui, resp: &egui::Response) -> (f64, f64) {
+    if !resp.has_focus() {
+        return (0.0, 0.0);
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false }));
+    ui.input(|i| {
+        let step = if i.modifiers.shift { 0.1 } else { 0.01 };
+        let k = |key: egui::Key| if i.key_pressed(key) { step } else { 0.0 };
+        (k(egui::Key::ArrowRight) - k(egui::Key::ArrowLeft), k(egui::Key::ArrowUp) - k(egui::Key::ArrowDown))
+    })
+}
+
+fn focus_ring(ui: &egui::Ui, p: &Palette, resp: &egui::Response, rect: Rect, radius: f32) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+    }
+}
+
+/// The saturation / value square of the current hue.
+fn sv_square(ui: &mut egui::Ui, p: &Palette, hsva: &mut Hsva) -> bool {
+    let w = ui.available_width();
+    let h = (w * 0.62).clamp(140.0, 220.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+    let n = 24usize;
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=n {
+        for i in 0..=n {
+            let (s, v) = (i as f64 / n as f64, 1.0 - j as f64 / n as f64);
+            let (r, g, b) = hsv_to_rgb(hsva.h, s, v);
+            let pos = rect.min + vec2(rect.width() * i as f32 / n as f32, rect.height() * j as f32 / n as f32);
+            mesh.colored_vertex(pos, c32(Rgba::new(r, g, b, 1.0)));
+            if i > 0 && j > 0 {
+                let k = (j * (n + 1) + i) as u32;
+                let up = k - (n as u32 + 1);
+                mesh.add_triangle(up - 1, up, k - 1);
+                mesh.add_triangle(up, k - 1, k);
+            }
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+    let mut changed = false;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let s = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+        let v = (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0) as f64;
+        changed = (s, v) != (hsva.s, hsva.v);
+        (hsva.s, hsva.v) = (s, v);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    let (dx, dy) = arrow_steps(ui, &resp);
+    if dx != 0.0 || dy != 0.0 {
+        hsva.s = clamp01(hsva.s + dx);
+        hsva.v = clamp01(hsva.v + dy);
+        changed = true;
+    }
+    let at = pos2(rect.left() + rect.width() * hsva.s as f32, rect.top() + rect.height() * (1.0 - hsva.v as f32));
+    ui.painter().circle(at, 7.0, c32(hsva.to_rgba().with_alpha(1.0)), Stroke::new(2.5, Color32::WHITE));
+    ui.painter().circle_stroke(at, 8.5, Stroke::new(1.0, Color32::from_black_alpha(110)));
+    focus_ring(ui, p, &resp, rect, 2.0);
+    resp.on_hover_text(t("Kéo để chọn độ bão hoà và độ sáng; phím mũi tên để chỉnh (Shift: bước lớn)"));
+    changed
+}
+
+/// A hue or alpha strip; `value` is 0..1 along it.
+fn strip(ui: &mut egui::Ui, p: &Palette, alpha_of: Option<Rgba>, value: &mut f64, tip: &str) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click_and_drag());
+    let bar = rect.shrink2(vec2(0.0, 3.0));
+    match alpha_of {
+        None => {
+            let cols: Vec<Color32> = (0..=36).map(|i| {
+                let (r, g, b) = hsv_to_rgb(i as f64 * 10.0, 1.0, 1.0);
+                c32(Rgba::new(r, g, b, 1.0))
+            }).collect();
+            ui.painter().add(egui::Shape::mesh(hgrad(bar, &cols)));
+        }
+        Some(c) => {
+            checker(ui, bar, 7.0);
+            ui.painter().add(egui::Shape::mesh(hgrad(bar, &[c32(c.with_alpha(0.0)), c32(c.with_alpha(1.0))])));
+        }
+    }
+    ui.painter().rect_stroke(bar, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+    let mut changed = false;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let v = ((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64;
+        changed = v != *value;
+        *value = v;
+    }
+    let (dx, dy) = arrow_steps(ui, &resp);
+    if dx + dy != 0.0 {
+        *value = clamp01(*value + dx + dy);
+        changed = true;
+    }
+    let x = bar.left() + bar.width() * *value as f32;
+    let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(8.0, 20.0));
+    ui.painter().rect(knob, 3.0, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(120)), egui::StrokeKind::Outside);
+    focus_ring(ui, p, &resp, rect, 3.0);
+    resp.on_hover_text(tip);
+    changed
+}
+
+/// A colour swatch: checkerboard under see-through colours, accent ring on hover / focus.
+fn swatch(ui: &mut egui::Ui, p: &Palette, c: Rgba, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    if c.a < 1.0 {
+        checker(ui, rect, (size / 4.0).max(4.0));
+    }
+    ui.painter().rect_filled(rect, 5.0, c32(c));
+    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, kit::mix(p.border, p.accent, h)), egui::StrokeKind::Inside);
+    if h > 0.0 {
+        ui.painter().rect_stroke(rect.expand(1.5), 6.5, Stroke::new(1.5 * h, p.accent), egui::StrokeKind::Outside);
+    }
+    focus_ring(ui, p, &resp, rect, 5.0);
+    resp
+}
+
+/// A one-line colour text field, 30 px tall, outlined in red when its text is not a colour.
+fn field(ui: &mut egui::Ui, text: &mut String, w: f32, hint: &str, bad: bool) -> egui::Response {
+    let r = ui.add(
+        egui::TextEdit::singleline(text)
+            .font(egui::TextStyle::Monospace)
+            .hint_text(hint)
+            .desired_width(w)
+            .min_size(vec2(w, 30.0))
+            .margin(egui::Margin::symmetric(8, 4)),
+    );
+    if bad {
+        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+    }
+    r
+}
+
+/// A titled card.
+fn card(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
+        ui.add_space(8.0);
+        add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+fn small(text: &str, p: &Palette) -> RichText {
+    RichText::new(text).size(11.5).color(p.fg2)
+}
+
+impl State {
+    fn color(&self) -> Rgba {
+        self.hsva.to_rgba()
+    }
+
+    fn touch(&mut self) {
+        self.dirty = Some(Instant::now());
+    }
+
+    /// Makes `c` the picked colour (from anywhere but the picker itself).
+    fn set_color(&mut self, c: Rgba) {
+        self.hsva = Hsva::from_rgba(c, Some(self.hsva));
+        self.input = fmt_hex(c);
+        self.input_bad = false;
+        self.touch();
+    }
+
+    /// After the picker moved: the input shows the new colour.
+    fn picked(&mut self) {
+        self.input = fmt_hex(self.color());
+        self.input_bad = false;
+        self.touch();
+    }
+
+    fn save_swatch(&mut self, c: Rgba) {
+        let c = c.quantized();
+        self.swatches.retain(|s| *s != c);
+        self.swatches.insert(0, c);
+        self.swatches.truncate(MAX_SWATCHES);
+        self.touch();
+    }
+
+    fn save_now(&mut self) {
+        self.dirty = None;
+        store_saved(&Saved {
+            swatches: self.swatches.iter().map(|c| fmt_hex8(*c)).collect(),
+            color: Some(fmt_hex8(self.color())),
+            background: Some(fmt_hex8(self.bg)),
+        });
+    }
+
+    fn finish_dropper(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dropper.take() else { return };
+        match d.latest() {
+            Some(s) => {
+                let c = Rgba::from_u8(s.rgb[0], s.rgb[1], s.rgb[2], 255);
+                self.set_color(c);
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lấy màu {} tại ({}, {})", fmt_hex(c), s.x, s.y)));
+            }
+            None => kit::toast(ctx, kit::Kind::Error, t("Không đọc được điểm ảnh dưới con trỏ")),
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        // The countdown eyedropper picks when its time is up; Esc cancels any eyedropper.
+        if let Some(d) = &self.dropper {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.dropper = None;
+                kit::toast(&ctx, kit::Kind::Info, t("Đã huỷ hút màu"));
+            } else if d.deadline.is_some_and(|t| Instant::now() >= t) {
+                self.finish_dropper(&ctx);
+            }
+        }
+        if let Some(at) = self.dirty {
+            if at.elapsed() >= Duration::from_millis(800) {
+                self.save_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(850));
+            }
+        }
+
+        self.toolbar(ui, p);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                let w = ui.available_width();
+                if w >= 760.0 {
+                    let left = 300.0;
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(left);
+                            card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
+                            card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
+                        });
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(w - left - 12.0 - ui.spacing().item_spacing.x);
+                            card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
+                            card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
+                            card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                        });
+                    });
+                } else {
+                    card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
+                    card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
+                    card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
+                    card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                    card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let cur = self.color();
+                swatch(ui, p, cur, 30.0).on_hover_text(fmt_hex(cur));
+                let w = ui.available_width().clamp(140.0, 260.0);
+                let r = field(ui, &mut self.input, w, t("#hex, rgb(), hsl(), oklch(), tên màu…"), self.input_bad);
+                if r.changed() {
+                    if self.input.trim().is_empty() {
+                        self.input_bad = false;
+                    } else if let Some(c) = parse(&self.input) {
+                        let text = self.input.clone();
+                        self.set_color(c);
+                        // Keep what the user typed while they type.
+                        self.input = text;
+                    } else {
+                        self.input_bad = true;
+                    }
+                }
+                if r.lost_focus() && !self.input_bad {
+                    self.input = fmt_hex(self.color());
+                }
+                if self.input_bad {
+                    crate::icons::show(ui, "alert", 15.0, kit::RED).on_hover_text(t("Không nhận dạng được màu. Ví dụ: #1e90ff, rgb(30 144 255), hsl(210 100% 56%), oklch(65% 0.18 250), dodgerblue"));
+                }
+                kit::tb_sep(ui, p);
+                let can_pick = cfg!(windows);
+                ui.add_enabled_ui(can_pick, |ui| {
+                    let hold = kit::btn(ui, p, "eye", t("Giữ để hút màu"));
+                    let hold = hold.on_hover_text(if can_pick {
+                        t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả")
+                    } else {
+                        t("Chỉ có trên Windows")
+                    });
+                    if hold.is_pointer_button_down_on() {
+                        if self.dropper.is_none() {
+                            self.dropper = Some(Dropper::start(&ctx, true));
+                        }
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if self.dropper.as_ref().is_some_and(|d| d.hold) {
+                        self.finish_dropper(&ctx);
+                    }
+                    let timed = kit::btn(ui, p, "history", t("Hút sau 3 giây"));
+                    if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).clicked() && self.dropper.is_none() {
+                        self.dropper = Some(Dropper::start(&ctx, false));
+                    }
+                });
+                if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu")).clicked() {
+                    self.save_swatch(cur);
+                }
+                if let Some(d) = &self.dropper {
+                    ui.add_space(6.0);
+                    let s = d.latest();
+                    let c = s.map_or(cur, |s| Rgba::from_u8(s.rgb[0], s.rgb[1], s.rgb[2], 255));
+                    swatch(ui, p, c, 22.0);
+                    let mut line = s.map_or(String::new(), |s| format!("{}  ({}, {})", fmt_hex(c), s.x, s.y));
+                    let hint = match d.deadline {
+                        Some(t) => tf(format!("Lấy sau {} giây · Esc để huỷ", t.saturating_duration_since(Instant::now()).as_secs() + 1)),
+                        None => t("Thả chuột để lấy màu").to_string(),
+                    };
+                    if !line.is_empty() {
+                        line.push_str("  ·  ");
+                    }
+                    line.push_str(&hint);
+                    ui.label(RichText::new(line).monospace().size(12.0).color(p.fg2));
+                }
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    }
+
+    fn picker(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut hsva = self.hsva;
+        let mut changed = sv_square(ui, p, &mut hsva);
+        ui.add_space(8.0);
+        let mut hue = hsva.h / 360.0;
+        if strip(ui, p, None, &mut hue, t("Sắc độ (hue)")) {
+            hsva.h = hue * 360.0;
+            changed = true;
+        }
+        ui.add_space(4.0);
+        let mut a = hsva.a;
+        if strip(ui, p, Some(hsva.to_rgba()), &mut a, t("Độ trong suốt (alpha)")) {
+            hsva.a = a;
+            changed = true;
+        }
+        if changed {
+            self.hsva = hsva;
+            self.picked();
+        }
+        ui.add_space(10.0);
+        let c = self.color();
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            checker(ui, rect, 7.0);
+            ui.painter().rect_filled(rect, 8.0, c32(c));
+            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(fmt_hex(c)).monospace().size(17.0).color(p.fg));
+                let name = match name_of(c) {
+                    Some(n) => n.to_string(),
+                    None => tf(format!("gần giống {}", nearest_name(c))),
+                };
+                ui.label(small(&name, p));
+                let readable = if contrast(c, WHITE) >= contrast(c, BLACK) { t("Chữ trắng dễ đọc hơn") } else { t("Chữ đen dễ đọc hơn") };
+                ui.label(small(readable, p));
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(small(&format!("H {}°", hue_str(self.hsva.h)), p));
+            ui.label(small(&format!("S {}%", num(self.hsva.s * 100.0, 0)), p));
+            ui.label(small(&format!("V {}%", num(self.hsva.v * 100.0, 0)), p));
+            ui.label(small(&format!("A {}%", num(self.hsva.a * 100.0, 0)), p));
+        });
+    }
+
+    fn formats(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let c = self.color();
+        let mut rows: Vec<(&str, String)> = vec![
+            ("HEX", fmt_hex(c)),
+            ("RGB", fmt_rgb(c)),
+            ("HSL", fmt_hsl(c)),
+            ("HSV", fmt_hsv(c)),
+            ("OKLCH", fmt_oklch(c)),
+        ];
+        if c.to_u8()[3] != 255 {
+            rows.insert(1, ("HEX8", fmt_hex8(c)));
+        }
+        if let Some(n) = name_of(c) {
+            rows.push((t("Tên CSS"), n.to_string()));
+        }
+        for (label, value) in rows {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                let (lr, _) = ui.allocate_exact_size(vec2(64.0, 30.0), Sense::hover());
+                ui.painter().text(pos2(lr.left(), lr.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(11.5, crate::theme::semibold()), p.fg3);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        copy(ui, value.clone());
+                    }
+                    let room = ui.available_width() - 6.0;
+                    let shown = kit::elide(ui, &value, room, 13.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let r = ui.add(egui::Label::new(RichText::new(shown).monospace().size(13.0).color(p.fg)).sense(Sense::click()));
+                        if r.on_hover_text(t("Bấm để sao chép")).clicked() {
+                            copy(ui, value.clone());
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn contrast_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let cur = self.color();
+        if self.fg_link && self.fg.to_u8() != cur.to_u8() {
+            self.fg = cur;
+            self.fg_text = fmt_hex(cur);
+            self.fg_bad = false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for fg_side in [true, false] {
+                ui.label(small(if fg_side { t("Chữ") } else { t("Nền") }, p));
+                let c = if fg_side { self.fg } else { self.bg };
+                swatch(ui, p, c, 30.0).on_hover_text(fmt_hex(c));
+                let (text, bad) = if fg_side { (&mut self.fg_text, self.fg_bad) } else { (&mut self.bg_text, self.bg_bad) };
+                let r = field(ui, text, 110.0, "#000000", bad);
+                if r.changed() {
+                    let parsed = parse(text);
+                    let blank = text.trim().is_empty();
+                    if fg_side {
+                        self.fg_bad = parsed.is_none() && !blank;
+                        if let Some(c) = parsed {
+                            self.fg = c;
+                            self.fg_link = false;
+                        }
+                    } else {
+                        self.bg_bad = parsed.is_none() && !blank;
+                        if let Some(c) = parsed {
+                            self.bg = c;
+                            self.touch();
+                        }
+                    }
+                }
+                if kit::btn(ui, p, "palette", "").on_hover_text(t("Lấy màu đang chọn")).clicked() {
+                    if fg_side {
+                        self.fg = cur;
+                        self.fg_text = fmt_hex(cur);
+                        self.fg_bad = false;
+                    } else {
+                        self.bg = cur;
+                        self.bg_text = fmt_hex(cur);
+                        self.bg_bad = false;
+                        self.fg_link = false;
+                        self.touch();
+                    }
+                }
+                if fg_side {
+                    ui.add_space(4.0);
+                    if kit::btn(ui, p, "swap", "").on_hover_text(t("Đổi chữ và nền")).clicked() {
+                        std::mem::swap(&mut self.fg, &mut self.bg);
+                        self.fg_text = fmt_hex(self.fg);
+                        self.bg_text = fmt_hex(self.bg);
+                        (self.fg_bad, self.bg_bad) = (false, false);
+                        self.fg_link = false;
+                        self.touch();
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+        });
+        ui.checkbox(&mut self.fg_link, t("Màu chữ theo màu đang chọn"));
+        ui.add_space(6.0);
+
+        let (fg, bg) = (self.fg, self.bg);
+        let shown_bg = bg.over(WHITE);
+        let shown_fg = fg.over(shown_bg);
+        egui::Frame::new().fill(c32(shown_bg)).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t("Chữ thường 14px — Aa Bb Cc 0123")).size(14.0).color(c32(shown_fg)));
+            ui.label(RichText::new(t("Chữ lớn 19px đậm — Aa Bb")).size(19.0).family(crate::theme::bold()).color(c32(shown_fg)));
+        });
+        ui.add_space(8.0);
+
+        let ratio = contrast(fg, bg);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{} : 1", num(ratio, 2))).family(crate::theme::bold()).size(22.0).color(p.fg));
+            ui.add_space(8.0);
+            for (label, need) in [(t("AA thường"), 4.5), (t("AA lớn"), 3.0), (t("AAA thường"), 7.0), (t("AAA lớn"), 4.5)] {
+                let ok = ratio >= need;
+                let col = if ok { kit::GREEN } else { kit::RED };
+                egui::Frame::new().fill(col.gamma_multiply(if p.dark { 0.22 } else { 0.13 })).corner_radius(11).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        crate::icons::show(ui, if ok { "check" } else { "alert" }, 13.0, col);
+                        ui.label(RichText::new(label).size(12.0).color(p.fg));
+                    });
+                })
+                .response
+                .on_hover_text(tf(format!("Cần ít nhất {}:1", num(need, 1))));
+            }
+        });
+        ui.label(small(t("Chữ lớn: từ 18pt (24px), hoặc 14pt (18.66px) đậm."), p));
+
+        if ratio >= 7.0 {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "ok", 15.0, kit::GREEN);
+                ui.label(RichText::new(t("Đạt mọi mức WCAG")).color(p.fg2));
+            });
+            return;
+        }
+        let key = (fg.to_u8(), bg.to_u8());
+        let fresh = self.suggest_cache.as_ref().is_some_and(|c| (c.0, c.1) == key);
+        if !fresh {
+            self.suggest_cache = Some((key.0, key.1, suggest(fg, bg, 4.5), suggest(fg, bg, 7.0)));
+        }
+        let (aa, aaa) = self.suggest_cache.as_ref().map_or((None, None), |c| (c.2, c.3));
+        ui.add_space(8.0);
+        ui.label(RichText::new(t("Màu chữ gần nhất đạt chuẩn")).size(12.0).family(crate::theme::semibold()).color(p.fg2));
+        let mut apply = None;
+        for (label, s) in [("AA 4.5:1", aa), ("AAA 7:1", aaa)] {
+            let Some(s) = s else { continue };
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.label(RichText::new(label).size(12.0).color(p.fg3));
+                if swatch(ui, p, s, 24.0).on_hover_text(t("Dùng màu này")).clicked() {
+                    apply = Some(s);
+                }
+                ui.label(RichText::new(fmt_hex(s)).monospace().color(p.fg));
+                ui.label(small(&format!("{} : 1", num(contrast(s, bg), 2)), p));
+                if kit::btn(ui, p, "check", t("Dùng")).clicked() {
+                    apply = Some(s);
+                }
+                if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                    copy(ui, fmt_hex(s));
+                }
+            });
+        }
+        if aa.is_none() && aaa.is_none() {
+            ui.label(small(t("Không tìm được màu chữ đạt chuẩn trên nền này"), p));
+        }
+        if let Some(s) = apply {
+            self.fg = s;
+            self.fg_text = fmt_hex(s);
+            self.fg_bad = false;
+            if self.fg_link {
+                self.set_color(s);
+            }
+        }
+    }
+
+    fn palette_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let c = self.color();
+        let mut rows: Vec<(&str, Vec<Rgba>)> = vec![(t("Sáng dần (tint)"), tints(c)), (t("Tối dần (shade)"), shades(c))];
+        for h in Harmony::ALL {
+            let label = match h {
+                Harmony::Complementary => t("Bổ túc"),
+                Harmony::Split => t("Bổ túc chia đôi"),
+                Harmony::Triadic => t("Bộ ba"),
+                Harmony::Analogous => t("Tương đồng"),
+                Harmony::Tetradic => t("Bộ bốn"),
+            };
+            rows.push((label, harmony(c, h)));
+        }
+        let mut pick = None;
+        for (label, colors) in rows {
+            ui.label(small(label, p));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for s in colors {
+                    let r = swatch(ui, p, s, 30.0);
+                    r.context_menu(|ui| {
+                        if ui.button(t("Sao chép mã")).clicked() {
+                            copy(ui, fmt_hex(s));
+                            ui.close();
+                        }
+                        if ui.button(t("Lưu màu")).clicked() {
+                            pick = Some((s, true));
+                            ui.close();
+                        }
+                    });
+                    if r.on_hover_text(tf(format!("{} — bấm để chọn, chuột phải để sao chép", fmt_hex(s)))).clicked() {
+                        pick = Some((s, false));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        match pick {
+            Some((s, true)) => self.save_swatch(s),
+            Some((s, false)) => self.set_color(s),
+            None => {}
+        }
+    }
+
+    fn saved_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.swatches.is_empty() {
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "palette", 16.0, p.fg3);
+                ui.label(small(t("Chưa có màu nào. Bấm “Lưu màu” để giữ màu đang chọn."), p));
+            });
+        } else {
+            let mut load = None;
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (i, s) in self.swatches.iter().enumerate() {
+                    let r = swatch(ui, p, *s, 28.0);
+                    if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                        remove = Some(i);
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button(t("Sao chép mã")).clicked() {
+                            copy(ui, fmt_hex(*s));
+                            ui.close();
+                        }
+                        if ui.button(t("Xoá")).clicked() {
+                            remove = Some(i);
+                            ui.close();
+                        }
+                    });
+                    if r.on_hover_text(tf(format!("{} — bấm để chọn, chuột phải để xoá", fmt_hex(*s)))).clicked() {
+                        load = Some(*s);
+                    }
+                }
+            });
+            if let Some(s) = load {
+                self.set_color(s);
+            }
+            if let Some(i) = remove {
+                self.swatches.remove(i);
+                self.touch();
+            }
+            ui.add_space(6.0);
+            ui.label(small(&tf(format!("{} màu · Delete để xoá màu đang chọn bằng bàn phím", self.swatches.len())), p));
+        }
+        ui.add_space(6.0);
+        if kit::btn(ui, p, "plus", t("Lưu màu đang chọn")).clicked() {
+            self.save_swatch(self.color());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba::from_u8(r, g, b, 255)
+    }
+
+    fn close(a: f64, b: f64, eps: f64) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    fn near_u8(a: Rgba, b: Rgba, tol: i32) -> bool {
+        a.to_u8().iter().zip(b.to_u8()).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
+    }
+
+    const SAMPLES: [[u8; 4]; 10] = [
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+        [255, 0, 0, 255],
+        [30, 144, 255, 255],
+        [59, 130, 246, 128],
+        [18, 52, 86, 255],
+        [128, 128, 128, 0],
+        [250, 128, 114, 64],
+        [1, 254, 3, 255],
+        [119, 119, 119, 255],
+    ];
+
+    #[test]
+    fn parses_hex_forms() {
+        assert_eq!(parse("#fff").unwrap().to_u8(), [255, 255, 255, 255]);
+        assert_eq!(parse("#f008").unwrap().to_u8(), [255, 0, 0, 136]);
+        assert_eq!(parse("#1E90FF").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert_eq!(parse("#1e90ff80").unwrap().to_u8(), [30, 144, 255, 128]);
+        assert_eq!(parse("1e90ff").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert_eq!(parse("  #abc; ").unwrap().to_u8(), [0xaa, 0xbb, 0xcc, 255]);
+        assert!(parse("#12345").is_none());
+        assert!(parse("#ggg").is_none());
+        assert!(parse("").is_none());
+        assert!(parse("nope").is_none());
+    }
+
+    #[test]
+    fn parses_functions() {
+        assert_eq!(parse("rgb(30, 144, 255)").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert_eq!(parse("rgba(30,144,255,0.5)").unwrap().to_u8(), [30, 144, 255, 128]);
+        assert_eq!(parse("rgb(30 144 255 / 50%)").unwrap().to_u8(), [30, 144, 255, 128]);
+        assert_eq!(parse("rgb(100% 0% 0%)").unwrap().to_u8(), [255, 0, 0, 255]);
+        assert_eq!(parse("RGB(255 0 0)").unwrap().to_u8(), [255, 0, 0, 255]);
+        assert_eq!(parse("hsl(0, 100%, 50%)").unwrap().to_u8(), [255, 0, 0, 255]);
+        assert_eq!(parse("hsl(120deg 100% 25%)").unwrap().to_u8(), [0, 128, 0, 255]);
+        assert_eq!(parse("hsla(0.5turn, 100%, 50%, 0.25)").unwrap().to_u8(), [0, 255, 255, 64]);
+        assert_eq!(parse("hsl(3.14159265rad 100% 50%)").unwrap().to_u8(), [0, 255, 255, 255]);
+        assert_eq!(parse("hsv(240, 100%, 100%)").unwrap().to_u8(), [0, 0, 255, 255]);
+        assert_eq!(parse("hsb(0 0% 50%)").unwrap().to_u8(), [128, 128, 128, 255]);
+        assert_eq!(parse("oklch(100% 0 0)").unwrap().to_u8(), [255, 255, 255, 255]);
+        assert_eq!(parse("oklch(0 0 0)").unwrap().to_u8(), [0, 0, 0, 255]);
+        assert!(near_u8(parse("oklch(62.8% 0.2577 29.23)").unwrap(), rgb(255, 0, 0), 1));
+        assert!(near_u8(parse("oklch(0.628 0.2577 29.23 / 0.5)").unwrap(), rgb(255, 0, 0).with_alpha(0.5), 1));
+        assert_eq!(parse("255, 128, 0").unwrap().to_u8(), [255, 128, 0, 255]);
+        assert!(parse("rgb(1, 2)").is_none());
+        assert!(parse("rgb(1, 2, 3").is_none());
+        assert!(parse("lab(50 20 30)").is_none());
+    }
+
+    #[test]
+    fn parses_names() {
+        assert_eq!(NAMES.len(), 148);
+        assert_eq!(parse("rebeccapurple").unwrap().to_u8(), [0x66, 0x33, 0x99, 255]);
+        assert_eq!(parse("DodgerBlue").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert_eq!(parse("transparent").unwrap().to_u8(), [0, 0, 0, 0]);
+        assert_eq!(name_of(rgb(0, 255, 255)), Some("aqua"));
+        assert_eq!(name_of(rgb(1, 2, 3)), None);
+        assert_eq!(nearest_name(rgb(254, 1, 1)), "red");
+        assert_eq!(nearest_name(rgb(31, 143, 250)), "dodgerblue");
+    }
+
+    #[test]
+    fn formats() {
+        let c = rgb(30, 144, 255);
+        assert_eq!(fmt_hex(c), "#1e90ff");
+        assert_eq!(fmt_hex8(c), "#1e90ffff");
+        assert_eq!(fmt_rgb(c), "rgb(30, 144, 255)");
+        assert_eq!(fmt_rgb(c.with_alpha(128.0 / 255.0)), "rgba(30, 144, 255, 0.502)");
+        assert_eq!(fmt_hsl(rgb(255, 0, 0)), "hsl(0, 100%, 50%)");
+        assert_eq!(fmt_hsv(rgb(0, 0, 255)), "hsv(240, 100%, 100%)");
+        assert_eq!(fmt_hsl(rgb(255, 0, 0).with_alpha(0.5)), "hsla(0, 100%, 50%, 0.502)");
+        assert_eq!(fmt_oklch(WHITE), "oklch(100% 0 0)");
+        assert_eq!(fmt_oklch(rgb(255, 0, 0)), "oklch(62.8% 0.2577 29.23)");
+        assert_eq!(num(-0.0001, 2), "0");
+        assert_eq!(num(12.50, 2), "12.5");
+    }
+
+    #[test]
+    fn round_trips() {
+        for s in SAMPLES {
+            let c = Rgba::from_u8(s[0], s[1], s[2], s[3]);
+            assert_eq!(parse(&fmt_hex(c)).unwrap().to_u8(), s, "hex {s:?}");
+            assert_eq!(parse(&fmt_hex8(c)).unwrap().to_u8(), s, "hex8 {s:?}");
+            assert_eq!(parse(&fmt_rgb(c)).unwrap().to_u8(), s, "rgb {s:?}");
+            assert_eq!(parse(&fmt_hsl(c)).unwrap().to_u8(), s, "hsl {s:?} {}", fmt_hsl(c));
+            assert_eq!(parse(&fmt_hsv(c)).unwrap().to_u8(), s, "hsv {s:?} {}", fmt_hsv(c));
+            assert_eq!(parse(&fmt_oklch(c)).unwrap().to_u8(), s, "oklch {s:?} {}", fmt_oklch(c));
+            if let Some(n) = name_of(c) {
+                assert_eq!(parse(n).unwrap().to_u8(), s);
+            }
+        }
+    }
+
+    #[test]
+    fn conversions() {
+        // HSL / HSV of known colours.
+        let (h, s, l) = rgb_to_hsl(30.0 / 255.0, 144.0 / 255.0, 1.0);
+        assert!(close(h, 209.6, 0.1) && close(s, 1.0, 1e-9) && close(l, 0.5588, 1e-3));
+        let (h, s, v) = rgb_to_hsv(0.5, 0.25, 0.25);
+        assert!(close(h, 0.0, 1e-9) && close(s, 0.5, 1e-9) && close(v, 0.5, 1e-9));
+        assert_eq!(rgb_to_hsv(0.2, 0.2, 0.2), (0.0, 0.0, 0.2));
+        // Every 8-bit-ish colour survives sRGB → HSL/HSV/OKLCH → sRGB.
+        for r in (0..=255).step_by(17) {
+            for g in (0..=255).step_by(51) {
+                for b in (0..=255).step_by(85) {
+                    let c = rgb(r as u8, g as u8, b as u8);
+                    let (h, s, l) = rgb_to_hsl(c.r, c.g, c.b);
+                    let (r2, g2, b2) = hsl_to_rgb(h, s, l);
+                    assert!(close(r2, c.r, 1e-9) && close(g2, c.g, 1e-9) && close(b2, c.b, 1e-9));
+                    let (h, s, v) = rgb_to_hsv(c.r, c.g, c.b);
+                    let (r2, g2, b2) = hsv_to_rgb(h, s, v);
+                    assert!(close(r2, c.r, 1e-9) && close(g2, c.g, 1e-9) && close(b2, c.b, 1e-9));
+                    let (l, ch, h) = rgb_to_oklch(c);
+                    let back = oklch_to_rgba(l, ch, h, 1.0);
+                    assert!(close(back.r, c.r, 1e-6) && close(back.g, c.g, 1e-6) && close(back.b, c.b, 1e-6), "{c:?} {back:?}");
+                }
+            }
+        }
+        // OKLCH reference values (Ottosson / CSS Color 4).
+        let (l, c, h) = rgb_to_oklch(rgb(255, 0, 0));
+        assert!(close(l, 0.62796, 1e-4) && close(c, 0.25768, 1e-4) && close(h, 29.23, 0.02));
+        let (l, c, _) = rgb_to_oklch(WHITE);
+        assert!(close(l, 1.0, 1e-6) && close(c, 0.0, 1e-6));
+        // Out of gamut: lightness and hue kept, chroma reduced into sRGB.
+        let o = oklch_to_rgba(0.7, 0.4, 150.0, 1.0);
+        let (l, _, h) = rgb_to_oklch(o);
+        assert!(close(l, 0.7, 0.01) && close(h, 150.0, 2.0), "{o:?}");
+        // The picker keeps its hue on greys.
+        let prev = Hsva { h: 200.0, s: 0.5, v: 0.5, a: 1.0 };
+        assert_eq!(Hsva::from_rgba(rgb(128, 128, 128), Some(prev)).h, 200.0);
+        assert_eq!(Hsva::from_rgba(BLACK, Some(prev)).s, 0.5);
+    }
+
+    #[test]
+    fn contrast_known_values() {
+        assert!(close(contrast(BLACK, WHITE), 21.0, 1e-9));
+        assert!(close(contrast(WHITE, WHITE), 1.0, 1e-9));
+        assert!(close(contrast(rgb(0x76, 0x76, 0x76), WHITE), 4.54, 0.01));
+        assert!(close(contrast(rgb(0x77, 0x77, 0x77), WHITE), 4.48, 0.01));
+        assert!(close(contrast(rgb(0, 0, 255), WHITE), 8.59, 0.01));
+        assert!(close(contrast(rgb(255, 0, 0), WHITE), 4.0, 0.01));
+        // Symmetric for opaque colours.
+        assert!(close(contrast(WHITE, rgb(0x59, 0x59, 0x59)), contrast(rgb(0x59, 0x59, 0x59), WHITE), 1e-12));
+        // See-through black at 50 % on white looks like #808080.
+        assert!(close(contrast(BLACK.with_alpha(0.5), WHITE), contrast(rgb(128, 128, 128), WHITE), 0.05));
+    }
+
+    #[test]
+    fn suggestions_pass_and_stay_close() {
+        let fg = rgb(0x77, 0x77, 0x77);
+        let s = suggest(fg, WHITE, 4.5).unwrap();
+        assert!(contrast(s, WHITE) >= 4.5);
+        assert!(luminance(s) < luminance(fg));
+        assert!(near_u8(s, fg, 4), "{}", fmt_hex(s));
+        assert!(suggest(BLACK, WHITE, 7.0).is_none());
+        let s = suggest(rgb(255, 0, 0), WHITE, 7.0).unwrap();
+        assert!(contrast(s, WHITE) >= 7.0);
+        let (_, _, h) = rgb_to_oklch(s);
+        assert!(close(h, 29.2, 3.0));
+        // On a dark background the nearest passing colour is lighter.
+        let s = suggest(rgb(0x44, 0x44, 0x44), rgb(0x22, 0x22, 0x22), 4.5).unwrap();
+        assert!(contrast(s, rgb(0x22, 0x22, 0x22)) >= 4.5 && luminance(s) > luminance(rgb(0x44, 0x44, 0x44)));
+    }
+
+    #[test]
+    fn palettes() {
+        let c = rgb(255, 0, 0);
+        assert_eq!(tints(c).len(), 6);
+        assert!(tints(c).windows(2).all(|w| luminance(w[1]) > luminance(w[0])));
+        assert!(shades(c).windows(2).all(|w| luminance(w[1]) < luminance(w[0])));
+        assert_eq!(harmony(c, Harmony::Complementary)[1].to_u8(), [0, 255, 255, 255]);
+        let tri = harmony(c, Harmony::Triadic);
+        assert_eq!(tri[1].to_u8(), [0, 255, 0, 255]);
+        assert_eq!(tri[2].to_u8(), [0, 0, 255, 255]);
+        assert_eq!(harmony(c, Harmony::Analogous).len(), 5);
+        assert_eq!(harmony(c, Harmony::Analogous)[2], c);
+        assert_eq!(rotate_hue(c.with_alpha(0.5), 180.0).a, 0.5);
+    }
+
+    #[test]
+    fn saved_file_round_trips() {
+        let s = Saved { swatches: vec!["#1e90ffff".into()], color: Some("#ff000080".into()), background: None };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.swatches, s.swatches);
+        assert_eq!(parse(back.color.as_deref().unwrap()).unwrap().to_u8(), [255, 0, 0, 128]);
+        let empty: Saved = serde_json::from_str("{}").unwrap();
+        assert!(empty.swatches.is_empty() && empty.color.is_none());
+    }
+}

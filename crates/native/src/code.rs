@@ -82,6 +82,8 @@ struct Saved {
     panel: bool,
     #[serde(default)]
     drafts: Vec<Draft>,
+    #[serde(default)]
+    trim_ws: bool,
 }
 
 fn yes() -> bool {
@@ -287,6 +289,7 @@ enum Cmd {
     Reveal,
     AutoSave,
     Preview,
+    TrimOnSave,
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -297,6 +300,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("File: Lưu tất cả", "Ctrl+Alt+S", Cmd::SaveAll),
     ("File: Đóng thư mục", "", Cmd::CloseFolder),
     ("File: Bật/tắt tự lưu", "", Cmd::AutoSave),
+    ("File: Bật/tắt xoá khoảng trắng cuối dòng khi lưu", "", Cmd::TrimOnSave),
     ("View: Đóng editor", "Ctrl+W", Cmd::CloseEditor),
     ("View: Đóng tất cả editor", "", Cmd::CloseAll),
     ("View: Bật/tắt Terminal", "Ctrl+`", Cmd::ToggleTerminal),
@@ -351,6 +355,11 @@ pub struct Code {
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
     demo_multi: Option<String>,
     auto_save: AutoSave,
+    /// Take trailing spaces and tabs off the lines when saving.
+    trim_ws: bool,
+    /// Ctrl+K took the keyboard from this editor (for the app's palette): give it back once the
+    /// palette is gone. `bool`: something else has had the focus since.
+    refocus: Option<(u64, bool)>,
     recent: Vec<PathBuf>,
     jobs: Vec<(Job, Pending)>,
     images: crate::preview::Images,
@@ -532,6 +541,28 @@ fn ft_badge(name: &str) -> (&'static str, Color32) {
     }
 }
 
+/// The file's icon centered on `c`, as in the Explorer: its typed badge, or for a file without
+/// one the 14 px `file` icon. `badge` overrides the badge (the "±" of a diff tab).
+fn file_icon(ui: &egui::Ui, c: egui::Pos2, name: &str, badge: Option<(&str, Color32)>) {
+    let (b, color) = badge.unwrap_or_else(|| ft_badge(name));
+    if b == "≡" {
+        crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), "file", 14.0, color);
+    } else {
+        let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::monospace(9.5), color);
+        ui.painter().galley(egui::pos2(c.x - g.size().x / 2.0, cap_top(&g, c.y, 9.5)), g, color);
+    }
+}
+
+/// A file name and its folder on one row `room` wide: the name first, the folder in what is left
+/// (6 px after the name), both cut with an ellipsis.
+fn name_and_dir(ui: &egui::Ui, name: &str, dir: &str, room: f32, name_size: f32, dir_size: f32) -> (String, String) {
+    let shown = crate::kit::elide(ui, name, room, name_size);
+    let nw = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), egui::FontId::proportional(name_size), Color32::WHITE).size().x);
+    let left = room - nw - 6.0;
+    let dir = if dir.is_empty() || left < 24.0 { String::new() } else { crate::kit::elide(ui, dir, left, dir_size) };
+    (shown, dir)
+}
+
 /// Top of a one-row galley whose capital letters should be centered on `y`. The row box is not
 /// centered on its letters: Consolas keeps its line gap below them (the text looks high), Segoe
 /// UI its room above (the text looks low). Capitals are about 0.68 of the font size tall.
@@ -594,6 +625,8 @@ impl Code {
             mm_scroll: None,
             demo_multi: None,
             auto_save: s.auto_save,
+            trim_ws: s.trim_ws,
+            refocus: None,
             recent: s.recent.clone(),
             jobs: vec![],
             images: Default::default(),
@@ -683,7 +716,7 @@ impl Code {
     // ------------------------------------------------------------------ session
 
     fn persist(&self) {
-        if self.no_persist {
+        if self.no_persist || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
         let s = Saved {
@@ -700,6 +733,7 @@ impl Code {
             side: Some(self.side),
             panel: self.panel,
             drafts: self.docs.iter().filter(|d| d.dirty && d.is_text()).map(|d| Draft { path: d.path.clone(), name: d.name.clone(), text: d.text.clone() }).collect(),
+            trim_ws: self.trim_ws,
         };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = std::fs::write(saved_path(), t);
@@ -898,9 +932,27 @@ impl Code {
     }
 
     fn save(&mut self, ctx: &egui::Context, id: u64) {
+        self.save_ex(ctx, id, false);
+    }
+
+    /// `auto`: an auto save, which leaves the trailing whitespace of the caret's line alone.
+    fn save_ex(&mut self, ctx: &egui::Context, id: u64, auto: bool) {
+        let trim = self.trim_ws;
         let Some(d) = self.doc_mut(id) else { return };
         if !d.is_text() || d.saving {
             return;
+        }
+        // Two spaces end a line break in Markdown: its whitespace is kept.
+        if trim && d.path.is_some() && d.lang != Lang::Markdown {
+            let ed = egui::Id::NULL.with(("code-ed", id));
+            let sel = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
+            let keep = auto.then(|| line_col(&d.text, sel.1.min(d.text.chars().count())).0);
+            if let Some((text, new_sel)) = trim_trailing(&d.text, sel, keep) {
+                // Not a reason to scroll.
+                let follow = d.follow;
+                commit_edit(ctx, ed, d, sel, text, new_sel);
+                d.follow = follow;
+            }
         }
         let Some(path) = d.path.clone() else {
             let name = d.name.clone();
@@ -928,10 +980,10 @@ impl Code {
         self.jobs.push((Job::Save { id, text }, p));
     }
 
-    fn save_all(&mut self, ctx: &egui::Context) {
+    fn save_all(&mut self, ctx: &egui::Context, auto: bool) {
         let ids: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some()).map(|d| d.id).collect();
         for id in ids {
-            self.save(ctx, id);
+            self.save_ex(ctx, id, auto);
         }
     }
 
@@ -1377,7 +1429,7 @@ impl Code {
                     self.save(ctx, a);
                 }
             }
-            Cmd::SaveAll => self.save_all(ctx),
+            Cmd::SaveAll => self.save_all(ctx, false),
             Cmd::CloseFolder => self.close_folder(),
             Cmd::CloseEditor => {
                 if let Some(a) = self.active {
@@ -1458,17 +1510,7 @@ impl Code {
                     }
                 }
             }
-            Cmd::Comment => {
-                if let Some(a) = self.active {
-                    if let Some(d) = self.doc_mut(a) {
-                        if let Some(r) = d.last_cursor {
-                            let ed = egui::Id::NULL.with(("code-ed", d.id));
-                            toggle_comment(ctx, ed, d, r);
-                        }
-                    }
-                }
-            }
-            Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines => {
+            Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines => {
                 if let Some(a) = self.active {
                     if let Some(d) = self.doc_mut(a) {
                         // From the palette the editor has lost the keyboard: work on its last selection, then give the keyboard back.
@@ -1494,6 +1536,12 @@ impl Code {
                 }
             }
             Cmd::Preview => self.open_preview(),
+            Cmd::TrimOnSave => {
+                self.trim_ws = !self.trim_ws;
+                let l = if self.trim_ws { crate::i18n::t("Xoá khoảng trắng cuối dòng khi lưu: Bật") } else { crate::i18n::t("Xoá khoảng trắng cuối dòng khi lưu: Tắt") };
+                self.toast(l, true);
+                self.persist();
+            }
             Cmd::AutoSave => {
                 self.auto_save = self.auto_save.next();
                 let l = self.auto_save.label();
@@ -1664,10 +1712,11 @@ impl Code {
                     ui.add_space(10.0);
                     ui.label(RichText::new("TERMINAL").size(11.0).family(crate::theme::semibold()).color(p.fg2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("⌄").on_hover_text(crate::i18n::t("Ẩn panel (Ctrl+`)")).clicked() {
+                        ui.add_space(4.0);
+                        if crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Ẩn panel (Ctrl+`)")).clicked() {
                             self.panel = false;
                         }
-                        if ui.small_button("🗑").on_hover_text(crate::i18n::t("Dừng terminal")).clicked() {
+                        if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Dừng terminal")).clicked() {
                             term.close_active();
                             if term.is_empty() {
                                 self.panel = false;
@@ -1710,7 +1759,7 @@ impl Code {
                 if let Some(d) = self.doc_mut(id) {
                     d.edited = None;
                 }
-                self.save(ctx, id);
+                self.save_ex(ctx, id, true);
             }
             if self.docs.iter().any(|d| d.edited.is_some()) {
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -1722,7 +1771,7 @@ impl Code {
             self.window_focused = focused;
             if !focused {
                 if self.auto_save == AutoSave::OnFocusChange {
-                    self.save_all(ctx);
+                    self.save_all(ctx, true);
                 }
                 self.persist();
             } else {
@@ -1788,7 +1837,7 @@ impl Code {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(crate::i18n::t("Chưa mở thư mục")).color(p.fg2));
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Mở thư mục")).color(Color32::WHITE)).fill(p.accent).corner_radius(6)).clicked() {
+                if ui.add(crate::kit::primary(crate::i18n::t("Mở thư mục"), p)).clicked() {
                     self.pick(ctx, true);
                 }
                 if !self.recent.is_empty() {
@@ -1874,17 +1923,11 @@ impl Code {
                 let painter = ui.painter();
                 if e.dir {
                     let open = self.expanded.contains(&e.path);
-                    painter.text(egui::pos2(x0 + 4.0, cy), egui::Align2::CENTER_CENTER, if open { "⏷" } else { "⏵" }, egui::FontId::proportional(10.0), p.fg3);
-                    painter.text(egui::pos2(x0 + 18.0, cy), egui::Align2::CENTER_CENTER, if open { "📂" } else { "📁" }, egui::FontId::proportional(13.0), Color32::from_rgb(0xdc, 0xb6, 0x4f));
+                    // Line icons like the files': chevron and folder, centered on the row.
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x0 + 4.0, cy), egui::vec2(12.0, 12.0)), if open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x0 + 18.0, cy), egui::vec2(14.0, 14.0)), "folder", 14.0, if p.dark { Color32::from_rgb(0xdc, 0xb6, 0x4f) } else { Color32::from_rgb(0xc0, 0x8a, 0x10) });
                 } else {
-                    let (b, c) = ft_badge(&e.name);
-                    if b == "≡" {
-                        // No badge of its own: a file icon, the size of the folder ones.
-                        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x0 + 18.0, cy), egui::vec2(14.0, 14.0)), "file", 14.0, c);
-                    } else {
-                        let g = painter.layout_no_wrap(b.to_string(), egui::FontId::monospace(9.5), c);
-                        painter.galley(egui::pos2(x0 + 18.0 - g.size().x / 2.0, cap_top(&g, cy, 9.5)), g, c);
-                    }
+                    file_icon(ui, egui::pos2(x0 + 18.0, cy), &e.name, None);
                 }
                 let is_dirty = dirty.iter().any(|d| same_path(d, &e.path));
                 let color = if is_dirty { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg };
@@ -2056,15 +2099,15 @@ impl Code {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 }
                 let cy = rect.center().y;
-                ui.painter().text(egui::pos2(rect.left() + 12.0, cy), egui::Align2::CENTER_CENTER, if f.open { "⏷" } else { "⏵" }, egui::FontId::proportional(10.0), p.fg3);
-                let (b, c) = ft_badge(&name);
-                ui.painter().text(egui::pos2(rect.left() + 28.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
-                let g = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), p.fg);
-                let nw = g.size().x;
-                ui.painter().galley(egui::pos2(rect.left() + 40.0, cy - g.size().y / 2.0), g, p.fg);
-                ui.painter().text(egui::pos2(rect.left() + 46.0 + nw, cy), egui::Align2::LEFT_CENTER, &dir, egui::FontId::proportional(11.5), p.fg3);
+                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, cy), egui::vec2(12.0, 12.0)), if f.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
+                file_icon(ui, egui::pos2(rect.left() + 30.0, cy), &name, None);
                 let badge = f.hits.len().to_string();
-                ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, badge, egui::FontId::proportional(11.0), p.fg2);
+                let bw = ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, badge, egui::FontId::proportional(11.0), p.fg2).width();
+                let (nx, room) = (rect.left() + 44.0, rect.right() - 12.0 - bw - 10.0 - (rect.left() + 44.0));
+                let (shown_name, shown_dir) = name_and_dir(ui, &name, &dir, room, 13.0, 11.5);
+                let nr = ui.painter().text(egui::pos2(nx, cy), egui::Align2::LEFT_CENTER, &shown_name, egui::FontId::proportional(13.0), p.fg);
+                ui.painter().text(egui::pos2(nr.right() + 6.0, cy), egui::Align2::LEFT_CENTER, &shown_dir, egui::FontId::proportional(11.5), p.fg3);
+                let resp = resp.on_hover_text(f.path.display().to_string());
                 if resp.clicked() {
                     f.open = !f.open;
                 }
@@ -2170,14 +2213,13 @@ impl Code {
                 }
                 let cy = rect.center().y;
                 let name = file_name(Path::new(&it.rel));
-                let (b, c) = ft_badge(&name);
-                ui.painter().text(egui::pos2(rect.left() + 18.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
-                let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), if st == 'D' { color } else { p.fg });
-                let nw = g.size().x;
-                ui.painter().galley(egui::pos2(rect.left() + 30.0, cy - g.size().y / 2.0), g, p.fg);
+                file_icon(ui, egui::pos2(rect.left() + 18.0, cy), &name, None);
                 let dir = Path::new(&it.rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                ui.painter().with_clip_rect(rect.shrink2(egui::vec2(24.0, 0.0))).text(egui::pos2(rect.left() + 36.0 + nw, cy), egui::Align2::LEFT_CENTER, dir, egui::FontId::proportional(11.5), p.fg3);
+                let (shown_name, shown_dir) = name_and_dir(ui, &name, &dir, rect.right() - 30.0 - (rect.left() + 30.0), 13.0, 11.5);
+                let nr = ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::LEFT_CENTER, &shown_name, egui::FontId::proportional(13.0), if st == 'D' { color } else { p.fg });
+                ui.painter().text(egui::pos2(nr.right() + 6.0, cy), egui::Align2::LEFT_CENTER, &shown_dir, egui::FontId::proportional(11.5), p.fg3);
                 ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, st.to_string(), egui::FontId::monospace(12.0), color);
+                let resp = resp.on_hover_text(it.full.display().to_string());
                 if resp.clicked() {
                     open_diff = Some(i);
                 }
@@ -2389,11 +2431,13 @@ impl Code {
                     for d in &self.docs {
                         let on = Some(d.id) == self.active;
                         let font = egui::FontId::proportional(13.0);
-                        let (badge, bc) = match d.body {
-                            Body::Diff(_) => ("±", Color32::from_rgb(0xa3, 0x71, 0xf7)),
-                            _ => ft_badge(&d.name),
+                        let badge = match d.body {
+                            Body::Diff(_) => Some(("±", Color32::from_rgb(0xa3, 0x71, 0xf7))),
+                            _ => None,
                         };
-                        let name_g = ui.painter().layout_no_wrap(d.name.clone(), font.clone(), if on { p.fg } else { p.fg2 });
+                        // Long names are cut; the full path is on hover.
+                        let shown = crate::kit::elide(ui, &d.name, 220.0, 13.0);
+                        let name_g = ui.painter().layout_no_wrap(shown.clone(), font.clone(), if on { p.fg } else { p.fg2 });
                         let w = 30.0 + name_g.size().x + 30.0;
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
                         let hover = resp.hovered();
@@ -2405,9 +2449,9 @@ impl Code {
                         }
                         ui.painter().vline(rect.right() - 0.5, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
                         let cy = rect.center().y;
-                        ui.painter().text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(9.5), bc);
+                        file_icon(ui, egui::pos2(rect.left() + 17.0, cy), &d.name, badge);
                         let mut job = egui::text::LayoutJob::default();
-                        job.append(&d.name, 0.0, egui::TextFormat { font_id: font.clone(), color: if on { p.fg } else { p.fg2 }, italics: d.preview, ..Default::default() });
+                        job.append(&shown, 0.0, egui::TextFormat { font_id: font.clone(), color: if on { p.fg } else { p.fg2 }, italics: d.preview, ..Default::default() });
                         let g = ui.painter().layout_job(job);
                         ui.painter().galley(egui::pos2(rect.left() + 28.0, cy - g.size().y / 2.0), g, p.fg);
                         let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, cy), egui::vec2(18.0, 18.0));
@@ -2418,7 +2462,7 @@ impl Code {
                             if x_hover {
                                 ui.painter().rect_filled(xr, 4.0, p.bg3);
                             }
-                            ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(11.0), p.fg2);
+                            crate::icons::paint(ui, xr, "close", 12.0, if x_hover { p.fg } else { p.fg2 });
                         }
                         if resp.clicked() {
                             if x_hover {
@@ -2448,7 +2492,7 @@ impl Code {
                             }
                             if has_path {
                                 ui.separator();
-                                for (label, what) in [(crate::i18n::t("Copy đường dẫn"), "copy"), (crate::i18n::t("Hiện trong Explorer"), "reveal")] {
+                                for (label, what) in [(crate::i18n::t("Copy đường dẫn"), "copy"), (crate::i18n::t("Copy đường dẫn tương đối"), "copy-rel"), (crate::i18n::t("Hiện trong Explorer"), "reveal")] {
                                     if ui.button(label).clicked() {
                                         menu = Some((id, what));
                                         ui.close();
@@ -2494,6 +2538,11 @@ impl Code {
                 "copy" => {
                     if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
                         ctx.copy_text(p.display().to_string());
+                    }
+                }
+                "copy-rel" => {
+                    if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
+                        ctx.copy_text(self.rel(&p));
                     }
                 }
                 "reveal" => {
@@ -2648,6 +2697,22 @@ impl Code {
         // Our keys (line commands, multi-cursor, bracket pairs, indent, auto-indent) before the
         // TextEdit sees them, and only while the editor has the keyboard.
         let mut keyed = false;
+        // Ctrl+K went to the palette: once it is gone (something else had the keyboard, now
+        // nothing has), the editor takes the keyboard back. A click anywhere decides instead.
+        if let Some((rid, seen)) = self.refocus {
+            let focused = ctx.memory(|m| m.focused());
+            if rid != doc.id || ctx.input(|i| i.pointer.any_pressed()) || focused == Some(ed_id) {
+                self.refocus = None;
+            } else if focused.is_some() {
+                self.refocus = Some((rid, true));
+            } else if seen {
+                ui.memory_mut(|m| m.request_focus(ed_id));
+                self.refocus = None;
+            }
+        }
+        if ui.memory(|m| m.has_focus(ed_id)) && ctrl_k_guard(ctx, ed_id) {
+            self.refocus = Some((doc.id, false));
+        }
         if ui.memory(|m| m.has_focus(ed_id)) {
             keyed |= line_keys(ctx, ed_id, doc);
             multi_keys(ctx, ed_id, doc);
@@ -2756,6 +2821,36 @@ impl Code {
                         let r = egui::Rect::from_min_max(ra.min, egui::pos2(rb.max.x.max(ra.min.x + 2.0), ra.min.y + row_h));
                         let cur = Some(k) == find_cur;
                         under.push(egui::Shape::rect_filled(r, 2.0, if cur { Color32::from_rgba_unmultiplied(0xf2, 0x9e, 0x4c, if dark { 150 } else { 170 }) } else { Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if dark { 60 } else { 55 }) }));
+                    }
+                }
+            }
+            // The selected word's other places, and the bracket pair at the caret.
+            if let Some(cr) = out.cursor_range {
+                let (h, a) = (cr.primary.index.0, cr.secondary.index.0);
+                let top = galley.cursor_from_pos(egui::vec2(0.0, clip.top() - gp.y - row_h)).index.0;
+                let bot = galley.cursor_from_pos(egui::vec2(f32::INFINITY, clip.bottom() - gp.y + row_h)).index.0;
+                let one_row = |s: usize, e: usize| {
+                    let ra = galley.pos_from_cursor(CCursor::new(s)).translate(gp.to_vec2());
+                    let rb = galley.pos_from_cursor(CCursor::new(e)).translate(gp.to_vec2());
+                    ((ra.top() - rb.top()).abs() < 1.0).then(|| egui::Rect::from_min_max(ra.min, egui::pos2(rb.max.x.max(ra.min.x + 2.0), ra.min.y + row_h)))
+                };
+                if h != a && text.len() <= 4 << 20 {
+                    let fill = if dark { Color32::from_white_alpha(28) } else { Color32::from_black_alpha(22) };
+                    for (s, e) in occurrences(text, (a, h), 5000) {
+                        if e >= top && s <= bot {
+                            if let Some(r) = one_row(s, e) {
+                                under.push(egui::Shape::rect_filled(r, 2.0, fill));
+                            }
+                        }
+                    }
+                } else if h == a {
+                    if let Some((x, y)) = match_bracket(text, h) {
+                        let fill = if dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(12) };
+                        for c in [x, y] {
+                            if let Some(r) = one_row(c, c + 1) {
+                                under.push(egui::Shape::Rect(egui::epaint::RectShape::new(r, 2.0, fill, egui::Stroke::new(1.0, p.fg3), egui::StrokeKind::Inside)));
+                            }
+                        }
                     }
                 }
             }
@@ -3107,7 +3202,7 @@ impl Code {
                 ui.add(egui::Spinner::new().size(11.0));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if item(ui, "⌨".into(), crate::i18n::t("Bật/tắt Terminal (Ctrl+`)")) {
+                if crate::kit::icon_btn_on(ui, p, "terminal", crate::i18n::t("Bật/tắt Terminal (Ctrl+`)"), self.panel).clicked() {
                     self.panel = !self.panel;
                     self.persist();
                 }
@@ -3276,19 +3371,22 @@ impl Code {
                         let cy = rect.center().y;
                         let mut x = rect.left() + 10.0;
                         if let It::File(_) = it {
-                            let (b, c) = ft_badge(label);
-                            ui.painter().text(egui::pos2(x + 6.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
-                            x += 20.0;
+                            file_icon(ui, egui::pos2(x + 7.0, cy), label, None);
+                            x += 22.0;
                         }
-                        let g = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(13.5), p.fg);
-                        let lw = g.size().x;
-                        ui.painter().galley(egui::pos2(x, cy - g.size().y / 2.0), g, p.fg);
-                        if !desc.is_empty() {
-                            ui.painter().with_clip_rect(rect).text(egui::pos2(x + lw + 10.0, cy), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(12.0), p.fg3);
-                        }
-                        if !key.is_empty() {
-                            ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, key, egui::FontId::monospace(11.5), p.fg2);
-                        }
+                        let kw = if key.is_empty() { 0.0 } else { ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, key, egui::FontId::monospace(11.5), p.fg2).width() + 12.0 };
+                        let (shown, shown_desc) = name_and_dir(ui, label, desc, rect.right() - 10.0 - kw - x, 13.5, 12.0);
+                        let lr = ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.5), p.fg);
+                        ui.painter().text(egui::pos2(lr.right() + 6.0, cy), egui::Align2::LEFT_CENTER, &shown_desc, egui::FontId::proportional(12.0), p.fg3);
+                        let full = match it {
+                            It::File(f) => self.root.as_ref().map(|r| r.join(f.replace('/', "\\")).display().to_string()),
+                            It::Recent(r) => Some(r.display().to_string()),
+                            _ => (shown != *label || shown_desc != *desc).then(|| label.clone()),
+                        };
+                        let resp = match full {
+                            Some(t) => resp.on_hover_text(t),
+                            None => resp,
+                        };
                         if resp.clicked() {
                             chosen = Some(it.clone());
                             close = true;
@@ -3726,15 +3824,6 @@ fn set_sel(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
     egui::TextEdit::store_state(ctx, id, st);
 }
 
-/// Line block covered by the selection: byte range from the first line's start to the last line's end.
-fn block(t: &str, a: usize, b: usize) -> (usize, usize) {
-    let (ba, mut bb) = (byte_of(t, a), byte_of(t, b));
-    if bb > ba && t[..bb].ends_with('\n') {
-        bb -= 1;
-    }
-    (line_start(t, ba), line_end(t, bb))
-}
-
 fn mark_edit(d: &mut Doc) {
     d.dirty = d.text != d.saved;
     d.edited = Some(Instant::now());
@@ -3789,41 +3878,6 @@ fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
     d.follow = true;
     mark_edit(d);
     true
-}
-
-fn toggle_comment(ctx: &egui::Context, id: egui::Id, d: &mut Doc, (a, b): (usize, usize)) {
-    let Some(tok) = d.lang.line_comment() else { return };
-    let (a, b) = (a.min(b), a.max(b));
-    let t = &mut d.text;
-    let (s, e) = block(t, a, b);
-    let block_lines: Vec<&str> = t[s..e].split('\n').collect();
-    let all = block_lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(tok.trim_end()));
-    let min_indent = block_lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
-    let new: Vec<String> = block_lines
-        .iter()
-        .map(|l| {
-            if l.trim().is_empty() {
-                l.to_string()
-            } else if all {
-                let n = l.len() - l.trim_start().len();
-                let rest = &l[n + tok.trim_end().len()..];
-                format!("{}{}", &l[..n], rest.strip_prefix(' ').unwrap_or(rest))
-            } else {
-                format!("{}{} {}", &l[..min_indent], tok.trim_end(), &l[min_indent..])
-            }
-        })
-        .collect();
-    let new = new.join("\n");
-    let cs = char_of(t, s);
-    t.replace_range(s..e, &new);
-    if a == b {
-        let c = (cs + new.chars().count()).min(a + if all { 0 } else { tok.trim_end().len() + 1 });
-        let c = if all { a.saturating_sub(tok.trim_end().len() + 1).max(cs) } else { c };
-        set_sel(ctx, id, c, c);
-    } else {
-        set_sel(ctx, id, cs, cs + new.chars().count());
-    }
-    mark_edit(d);
 }
 
 // ------------------------------------------------------------------ line commands
@@ -4022,6 +4076,188 @@ fn join_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize)
     Some((format!("{}{acc}{}", &text[..spans[i].0], &text[spans[j].1..]), (c, c)))
 }
 
+/// Comments the selected lines out with `tok` at their smallest indent, or, when every non-blank
+/// one already starts with it, takes it (and one space after it) away. Blank lines stay as they
+/// are. The selection follows its text. None when there is nothing to change.
+fn comment_lines(text: &str, sel: (usize, usize), tok: &str) -> Option<(String, (usize, usize))> {
+    let tok = tok.trim_end();
+    if tok.is_empty() {
+        return None;
+    }
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    let lines: Vec<&str> = (i..=j).map(|l| &text[spans[l].0..spans[l].1]).collect();
+    // Indents are spaces and tabs, so their bytes are their chars.
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let blank = |l: &str| l.trim().is_empty();
+    let code: Vec<&str> = lines.iter().copied().filter(|l| !blank(l)).collect();
+    if code.is_empty() {
+        return None;
+    }
+    let all = code.iter().all(|l| l[indent(l)..].starts_with(tok));
+    let min = code.iter().map(|l| indent(l)).min().unwrap_or(0);
+    // Per line: the column of the change and the chars added there (negative: taken away).
+    let mut edits = vec![(0usize, 0i64); lines.len()];
+    let mut out = String::with_capacity(text.len() + lines.len() * (tok.len() + 1));
+    out.push_str(&text[..spans[i].0]);
+    for (k, l) in lines.iter().enumerate() {
+        if blank(l) {
+            out.push_str(l);
+        } else if all {
+            let n = indent(l);
+            let cut = tok.len() + usize::from(l[n + tok.len()..].starts_with(' '));
+            out.push_str(&l[..n]);
+            out.push_str(&l[n + cut..]);
+            edits[k] = (n, -(cut as i64));
+        } else {
+            out.push_str(&l[..min]);
+            out.push_str(tok);
+            out.push(' ');
+            out.push_str(&l[min..]);
+            edits[k] = (min, tok.len() as i64 + 1);
+        }
+        out.push_str(&text[spans[i + k].1..spans[i + k].2]);
+    }
+    out.push_str(&text[spans[j].2..]);
+    if out == text {
+        return None;
+    }
+    let new_spans = line_spans(&out);
+    let lo = sel.0.min(sel.1);
+    let map = |c: usize| {
+        let (l, col) = line_col(text, c);
+        let col = match (i..=j).contains(&l).then(|| edits[l - i]) {
+            // The start of a selection at the comment's column takes the new comment in.
+            Some((at, d)) if d > 0 => if col > at || (col == at && !(c == lo && sel.0 != sel.1)) { col + d as usize } else { col },
+            Some((at, d)) if d < 0 => if col <= at { col } else { col.saturating_sub((-d) as usize).max(at) },
+            _ => col,
+        };
+        char_at(&out, &new_spans, l, col)
+    };
+    let sel = (map(sel.0), map(sel.1));
+    Some((out, sel))
+}
+
+/// Takes the spaces and tabs off the ends of the lines, except line `keep` (0-based: the caret's
+/// line during an auto save, where they may be what was just typed). The selection (anchor,
+/// head) stays on its text. None when no line has any.
+fn trim_trailing(text: &str, sel: (usize, usize), keep: Option<usize>) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for (l, &(s, e, n)) in spans.iter().enumerate() {
+        let line = &text[s..e];
+        let t = if keep == Some(l) { line } else { line.trim_end_matches([' ', '\t']) };
+        changed |= t.len() != line.len();
+        out.push_str(t);
+        out.push_str(&text[e..n]);
+    }
+    if !changed {
+        return None;
+    }
+    // Only line ends went: a column past the new end lands on it.
+    let new_spans = line_spans(&out);
+    let map = |c: usize| {
+        let (l, col) = line_col(text, c);
+        char_at(&out, &new_spans, l, col)
+    };
+    let sel = (map(sel.0), map(sel.1));
+    Some((out, sel))
+}
+
+const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+
+/// How far (bytes) a bracket looks for its partner.
+const BRACKET_SCAN: usize = 200_000;
+
+/// The bracket touching the caret (the one before it first) and its partner, as char indexes.
+/// Brackets in strings and comments are counted like the others. None: no bracket there, or no
+/// partner within reach.
+fn match_bracket(text: &str, caret: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let b = byte_of(text, caret);
+    // `at` holds an ASCII bracket, so it is a char of its own at char index `ci`.
+    let partner = |at: usize, ci: usize| -> Option<(usize, usize)> {
+        let ch = *bytes.get(at)?;
+        if let Some(&(o, c)) = BRACKETS.iter().find(|p| p.0 == ch) {
+            let mut depth = 0usize;
+            for k in at..(at + BRACKET_SCAN).min(bytes.len()) {
+                if bytes[k] == o {
+                    depth += 1;
+                } else if bytes[k] == c {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((ci, ci + text[at..k].chars().count()));
+                    }
+                }
+            }
+        } else if let Some(&(o, c)) = BRACKETS.iter().find(|p| p.1 == ch) {
+            let mut depth = 0usize;
+            for k in (at.saturating_sub(BRACKET_SCAN)..=at).rev() {
+                if bytes[k] == c {
+                    depth += 1;
+                } else if bytes[k] == o {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((ci, ci - text[k..at].chars().count()));
+                    }
+                }
+            }
+        }
+        None
+    };
+    (b > 0).then(|| partner(b - 1, caret - 1)).flatten().or_else(|| partner(b, caret))
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The other places of the selected word, as char ranges: whole-word, case-sensitive matches,
+/// at most `max`. Empty unless the selection is exactly one word.
+fn occurrences(text: &str, sel: (usize, usize), max: usize) -> Vec<(usize, usize)> {
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    if a == b || b - a > 200 {
+        return vec![];
+    }
+    let (ba, bb) = (byte_of(text, a), byte_of(text, b));
+    let needle = &text[ba..bb];
+    let whole = |s: usize, e: usize| !text[..s].chars().next_back().is_some_and(is_word) && !text[e..].chars().next().is_some_and(is_word);
+    if !needle.chars().all(is_word) || !whole(ba, bb) {
+        return vec![];
+    }
+    let n = b - a;
+    let mut v = vec![];
+    // Byte offsets to char offsets in one walk.
+    let (mut last_b, mut last_c) = (0usize, 0usize);
+    for (s, _) in text.match_indices(needle) {
+        let e = s + needle.len();
+        if !whole(s, e) {
+            continue;
+        }
+        last_c += text[last_b..s].chars().count();
+        last_b = s;
+        if last_c != a {
+            v.push((last_c, last_c + n));
+            if v.len() >= max {
+                break;
+            }
+        }
+    }
+    v
+}
+
+/// Plain Ctrl+K opens the app's command palette, which reads it after the tools have drawn;
+/// the TextEdit would first take it as "delete to the end of the line". When this frame has
+/// one, the editor gives up the keyboard so the TextEdit leaves the text alone. True: it did.
+fn ctrl_k_guard(ctx: &egui::Context, id: egui::Id) -> bool {
+    let hit = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::K, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.shift)));
+    if hit {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    hit
+}
+
 const PAIRS: [(char, char); 6] = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
 
 /// What typing `ch` does when it is a bracket or a quote: it goes around the selection, steps
@@ -4118,6 +4354,7 @@ fn line_cmd(ctx: &egui::Context, id: egui::Id, d: &mut Doc, c: Cmd, sel: (usize,
         Cmd::IndentLine => indent_lines(t, sel, &d.indent, false),
         Cmd::OutdentLine => indent_lines(t, sel, &d.indent, true),
         Cmd::JoinLines => join_lines(t, sel),
+        Cmd::Comment => d.lang.line_comment().and_then(|tok| comment_lines(t, sel, tok)),
         _ => None,
     };
     let Some((text, new_sel)) = r else { return false };
@@ -4593,5 +4830,138 @@ mod line_tests {
         set_sel(&ctx, id, 0, 0);
         frame(&ctx, id, &mut d, vec![egui::Event::Text("'".into())]);
         assert_eq!(d.text, "");
+    }
+}
+
+#[cfg(test)]
+mod editor_extra_tests {
+    use super::*;
+
+    fn s(t: &str) -> String {
+        t.to_string()
+    }
+
+    #[test]
+    fn brackets_match_both_ways() {
+        let t = "f(a[1], {b})";
+        // After "(", after ")", and between two closing brackets, where the one before wins.
+        assert_eq!(match_bracket(t, 2), Some((1, 11)));
+        assert_eq!(match_bracket(t, 12), Some((11, 1)));
+        assert_eq!(match_bracket(t, 11), Some((10, 8)));
+        assert_eq!(match_bracket(t, 1), Some((1, 11)));
+        // The one before the caret wins: "]" at 5 (caret 6) over nothing after.
+        assert_eq!(match_bracket(t, 6), Some((5, 3)));
+        assert_eq!(match_bracket(t, 9), Some((8, 10)));
+        // Nested and with Vietnamese text in between: char indexes, not bytes.
+        let v = "{ \"chào\" (x) }";
+        assert_eq!(match_bracket(v, 1), Some((0, v.chars().count() - 1)));
+        // No bracket, or an unmatched one.
+        assert_eq!(match_bracket("abc", 1), None);
+        assert_eq!(match_bracket("(abc", 1), None);
+        assert_eq!(match_bracket("", 0), None);
+        assert_eq!(match_bracket("x)", 2), None);
+    }
+
+    #[test]
+    fn occurrences_of_a_whole_word() {
+        let t = "foo bar foo_x foo\nfoo";
+        // "foo" at 0 selected: the other whole words, not "foo_x".
+        assert_eq!(occurrences(t, (0, 3), 100), vec![(14, 17), (18, 21)]);
+        // Either direction of the selection.
+        assert_eq!(occurrences(t, (17, 14), 100), vec![(0, 3), (18, 21)]);
+        // Part of a word, several words, or a caret: nothing.
+        assert!(occurrences(t, (0, 2), 100).is_empty());
+        assert!(occurrences(t, (0, 7), 100).is_empty());
+        assert!(occurrences(t, (1, 1), 100).is_empty());
+        // Case-sensitive, Vietnamese words, and the cap.
+        assert!(occurrences("Foo foo", (0, 3), 100).is_empty());
+        let v = "biến x = biến + biến";
+        let n = "biến".chars().count();
+        assert_eq!(occurrences(v, (0, n), 100), vec![(9, 9 + n), (16, 16 + n)]);
+        assert_eq!(occurrences(v, (0, n), 1), vec![(9, 9 + n)]);
+    }
+
+    #[test]
+    fn trims_trailing_whitespace() {
+        assert_eq!(trim_trailing("a  \n\tb\t\n  \nc", (0, 0), None), Some((s("a\n\tb\n\nc"), (0, 0))));
+        assert_eq!(trim_trailing("a\nb", (1, 1), None), None);
+        // CRLF line endings stay.
+        assert_eq!(trim_trailing("a \r\nb ", (0, 0), None), Some((s("a\r\nb"), (0, 0))));
+        // A caret in the trimmed part lands at the new end of its line; later ones shift.
+        assert_eq!(trim_trailing("ab   \ncd", (4, 7), None), Some((s("ab\ncd"), (2, 4))));
+        // The kept line (auto save on the caret's line) keeps its spaces.
+        assert_eq!(trim_trailing("a  \nb  ", (7, 7), Some(1)), Some((s("a\nb  "), (5, 5))));
+        assert_eq!(trim_trailing("b  ", (3, 3), Some(0)), None);
+        assert_eq!(trim_trailing("chào  \nbạn", (9, 9), None), Some((s("chào\nbạn"), (7, 7))));
+    }
+
+    #[test]
+    fn comments_lines() {
+        // One line: in and out again, the caret with its text.
+        assert_eq!(comment_lines("    foo", (5, 5), "//"), Some((s("    // foo"), (8, 8))));
+        assert_eq!(comment_lines("    // foo", (8, 8), "//"), Some((s("    foo"), (5, 5))));
+        assert_eq!(comment_lines("    //foo", (7, 7), "//"), Some((s("    foo"), (5, 5))));
+        // A block at its smallest indent; blank lines stay blank.
+        assert_eq!(comment_lines("  a\n\n    b", (0, 10), "#"), Some((s("  # a\n\n  #   b"), (0, 14))));
+        // Mixed: comments everything; all commented: takes it off.
+        assert_eq!(comment_lines("// a\nb", (0, 6), "//"), Some((s("// // a\n// b"), (0, 12))));
+        assert_eq!(comment_lines("// a\n// b", (0, 9), "//"), Some((s("a\nb"), (0, 3))));
+        // A token with a trailing space ("REM ") works as its trimmed self.
+        assert_eq!(comment_lines("echo", (0, 0), "REM "), Some((s("REM echo"), (4, 4))));
+        // Nothing to comment.
+        assert_eq!(comment_lines("   \n", (0, 0), "//"), None);
+        assert_eq!(comment_lines("x", (0, 0), ""), None);
+    }
+
+    #[test]
+    fn comment_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "let a = 1;".into();
+        d.lang = Lang::Rust;
+        set_sel(&ctx, id, 4, 4);
+        assert!(line_cmd(&ctx, id, &mut d, Cmd::Comment, (4, 4)));
+        assert_eq!(d.text, "// let a = 1;");
+        assert_eq!(cursor_of(&ctx, id), Some((7, 7)));
+        let one = |c: usize| CCursorRange::one(CCursor::new(c));
+        let mut undo = egui::TextEdit::load_state(&ctx, id).unwrap().undoer();
+        assert_eq!(undo.undo(&(one(7), d.text.clone())).cloned(), Some((one(4), s("let a = 1;"))));
+        // A language without line comments: nothing happens.
+        d.lang = Lang::Plain;
+        assert!(!line_cmd(&ctx, id, &mut d, Cmd::Comment, (7, 7)));
+    }
+
+    #[test]
+    fn ctrl_k_does_not_edit() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("ed");
+        let mut text = s("hello world");
+        let k = |m: Modifiers| egui::Event::Key { key: Key::K, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let frame = |events: Vec<egui::Event>, guard: bool, text: &mut String| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.memory_mut(|m| m.request_focus(id));
+                if guard {
+                    ctrl_k_guard(ui.ctx(), id);
+                }
+                egui::TextEdit::multiline(text).id(id).show(ui);
+            });
+            // The font atlas this drew: there is no renderer to hand it to.
+            out.textures_delta.clear();
+        };
+        frame(vec![], false, &mut text);
+        set_sel(&ctx, id, 5, 5);
+        frame(vec![], false, &mut text);
+        // Unguarded, egui's TextEdit takes Ctrl+K as "delete to the end of the line".
+        let mut probe = text.clone();
+        frame(vec![k(Modifiers::CTRL)], false, &mut probe);
+        assert_eq!(probe, "hello");
+        set_sel(&ctx, id, 5, 5);
+        frame(vec![k(Modifiers::CTRL)], true, &mut text);
+        assert_eq!(text, "hello world");
+        // Other keys still reach it.
+        frame(vec![egui::Event::Text("!".into())], true, &mut text);
+        assert_eq!(text.chars().count(), 12);
     }
 }

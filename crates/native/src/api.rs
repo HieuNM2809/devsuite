@@ -106,6 +106,20 @@ struct Tab {
     view: Option<crate::apix::BodyView>,
     /// Paths open in the response tree.
     tree_open: HashSet<String>,
+    /// Stays the same while the tab is open (indices move when tabs close).
+    uid: u64,
+    /// The current Find match, and whether to scroll to it on the next frame.
+    find_cur: usize,
+    find_go: bool,
+    /// An image response decoded for the Preview: (response key, texture, format, natural size).
+    img: Option<(String, Result<(egui::TextureHandle, String, [u32; 2]), String>)>,
+    /// The JSON body parsed once per response (key without the filter), shared by every view.
+    parsed: Option<(String, Option<std::sync::Arc<Value>>)>,
+    /// The filter and find text in use. On a big body they apply once typing pauses (or on
+    /// Enter): `pending` is what was typed and when.
+    applied: (String, String),
+    pending: Option<((String, String), std::time::Instant)>,
+    apply_now: bool,
 }
 
 impl Tab {
@@ -135,6 +149,17 @@ impl Tab {
             jpath: String::new(),
             view: None,
             tree_open: HashSet::new(),
+            uid: {
+                static UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            find_cur: 0,
+            find_go: false,
+            img: None,
+            parsed: None,
+            applied: (String::new(), String::new()),
+            pending: None,
+            apply_now: false,
         }
     }
 }
@@ -171,11 +196,16 @@ struct Runner {
 
 enum Modal {
     Code { lang: usize },
-    SaveAs { name: String, target: String },
+    /// `close`: the tab closes once saved (Save in the close question).
+    SaveAs { name: String, target: String, close: bool },
     Rename { id: String, name: String },
     NewFolder { parent: String, name: String },
     Delete { id: String, name: String },
     Import { text: String },
+    /// Closing tabs with unsaved changes: Save / Don't save / Cancel.
+    CloseTabs { uids: Vec<u64> },
+    DeleteEnv { id: String, name: String },
+    ClearHistory,
 }
 
 enum TreeOp {
@@ -263,7 +293,7 @@ impl Api {
             filter: String::new(),
             demo: std::env::var("DEVSUITE_NATIVE_API_SEND").ok(),
             history: crate::apix::load_history(),
-            no_save: std::env::vars().any(|(k, _)| k.starts_with("DEVSUITE_NATIVE_API_")),
+            no_save: std::env::vars().any(|(k, _)| k.starts_with("DEVSUITE_NATIVE_API_") || k == "DEVSUITE_NATIVE_SHOT"),
             demo_repeat: 0,
             demo_ws: None,
             nav: 0,
@@ -500,12 +530,12 @@ impl Api {
                     self.status = Some(("Create a collection first".into(), true));
                     return;
                 }
-                self.modal = Some(Modal::SaveAs { name: t.req["name"].as_str().unwrap_or("Untitled Request").to_string(), target });
+                self.modal = Some(Modal::SaveAs { name: t.req["name"].as_str().unwrap_or("Untitled Request").to_string(), target, close: false });
             }
         }
     }
 
-    fn save_new_into(&mut self, ctx: &egui::Context, target: &str, name: &str) {
+    fn save_new_into(&mut self, ctx: &egui::Context, target: &str, name: &str, close: bool) {
         let i = self.active.min(self.tabs.len().saturating_sub(1));
         let Some(state) = self.state.as_mut() else { return };
         let Some(t) = self.tabs.get_mut(i) else { return };
@@ -519,7 +549,73 @@ impl Api {
         parent["items"].as_array_mut().unwrap().push(t.req.clone());
         t.id = Some(id);
         t.dirty = false;
+        let uid = t.uid;
         self.save_state(ctx);
+        if close {
+            self.close_tabs(&[uid]);
+        }
+    }
+
+    /// Closes tabs; when some have unsaved changes, asks first (Save / Don't save / Cancel).
+    fn request_close(&mut self, uids: Vec<u64>) {
+        if self.tabs.iter().any(|t| t.dirty && uids.contains(&t.uid)) {
+            self.modal = Some(Modal::CloseTabs { uids });
+        } else {
+            self.close_tabs(&uids);
+        }
+    }
+
+    fn close_tabs(&mut self, uids: &[u64]) {
+        let gone: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| uids.contains(&t.uid)).map(|(i, _)| i).collect();
+        self.active = active_after(self.tabs.len(), self.active, &gone);
+        self.tabs.retain(|t| !uids.contains(&t.uid));
+    }
+
+    /// "Save" in the close question: saved requests are written back and close; a new request
+    /// asks where to go (and closes once saved); tabs without changes just close.
+    fn close_saving(&mut self, ctx: &egui::Context, uids: &[u64]) {
+        let Some(state) = self.state.as_mut() else {
+            self.status = Some(("The Relay workspace is not loaded: nothing was saved or closed".into(), true));
+            return;
+        };
+        let mut close = vec![];
+        let mut new_ones = vec![];
+        let mut wrote = false;
+        let mut lost = vec![];
+        for t in self.tabs.iter_mut().filter(|t| uids.contains(&t.uid)) {
+            match (&t.id, t.dirty) {
+                (_, false) => close.push(t.uid),
+                (Some(id), true) => {
+                    if replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
+                        t.dirty = false;
+                        wrote = true;
+                        close.push(t.uid);
+                    } else {
+                        lost.push(t.req["name"].as_str().unwrap_or("").to_string());
+                    }
+                }
+                (None, true) => new_ones.push(t.uid),
+            }
+        }
+        if wrote {
+            self.save_state(ctx);
+        }
+        self.close_tabs(&close);
+        if !lost.is_empty() {
+            self.status = Some((format!("No longer in Relay, left open: {}", lost.join(", ")), true));
+        }
+        if let Some(first) = new_ones.first() {
+            if new_ones.len() > 1 {
+                kit::toast(ctx, kit::Kind::Info, format!("{} new requests stay open: save each with Ctrl+S", new_ones.len() - 1));
+            }
+            if let Some(i) = self.tabs.iter().position(|t| t.uid == *first) {
+                self.active = i;
+                self.save_tab(ctx, i);
+                if let Some(Modal::SaveAs { close, .. }) = self.modal.as_mut() {
+                    *close = true;
+                }
+            }
+        }
     }
 
     fn send(&mut self, ctx: &egui::Context, i: usize) {
@@ -869,6 +965,11 @@ impl Api {
             if out.code {
                 self.modal = Some(Modal::Code { lang: 0 });
             }
+            if let Some(lang) = out.copy_as {
+                ctx.copy_text(copy_as(&self.tabs[i].req, &auth, lang));
+                let label = COPY_AS.iter().find(|(_, l)| *l == lang).map_or(lang, |(n, _)| *n);
+                kit::toast(&ctx, kit::Kind::Ok, format!("Copied the request as {label}"));
+            }
             if out.save && self.save.is_none() {
                 self.save_tab(&ctx, i);
             }
@@ -1059,25 +1160,20 @@ impl Api {
                 });
             });
         });
-        if add || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) {
+        if add || (self.modal.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T))) {
             self.new_request();
         }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) && !self.tabs.is_empty() {
-            act = Some(A::Close(self.active));
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) && !self.tabs.is_empty() && self.modal.is_none() {
+            act = Some(A::Close(self.active.min(self.tabs.len() - 1)));
         }
         match act {
-            Some(A::Close(i)) => {
-                self.tabs.remove(i);
-                if self.active > i || self.active >= self.tabs.len() {
-                    self.active = self.active.saturating_sub(1);
-                }
-            }
+            Some(A::Close(i)) => self.request_close(vec![self.tabs[i].uid]),
             Some(A::Others(i)) => {
-                let t = self.tabs.remove(i);
-                self.tabs = vec![t];
-                self.active = 0;
+                let keep = self.tabs[i].uid;
+                self.active = i;
+                self.request_close(self.tabs.iter().map(|t| t.uid).filter(|u| *u != keep).collect());
             }
-            Some(A::All) => self.tabs.clear(),
+            Some(A::All) => self.request_close(self.tabs.iter().map(|t| t.uid).collect()),
             Some(A::Dup(i)) => {
                 let mut req = self.tabs[i].req.clone();
                 req["name"] = json!(format!("{} Copy", req["name"].as_str().unwrap_or("")));
@@ -1228,16 +1324,8 @@ impl Api {
             }
         }
         if delete {
-            if let Some(a) = self.state.as_mut().and_then(|s| s["environments"].as_array_mut()) {
-                a.retain(|e| e["id"] != id.as_str());
-            }
-            if let Some(s) = self.state.as_mut() {
-                if s["activeEnv"] == id.as_str() {
-                    s["activeEnv"] = Value::Null;
-                }
-            }
-            self.env_edit = None;
-            self.save_state(ctx);
+            let name = self.state.as_ref().and_then(|s| s["environments"].as_array()?.iter().find(|e| e["id"] == id.as_str())?["name"].as_str().map(str::to_string)).unwrap_or_default();
+            self.modal = Some(Modal::DeleteEnv { id: id.clone(), name });
         }
         if close {
             self.env_edit = None;
@@ -1251,8 +1339,7 @@ impl Api {
             crate::kit::badge(ui, p, &self.history.len().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.history.is_empty() && kit::icon_btn(ui, p, "trash", "Clear history").clicked() {
-                    self.history.clear();
-                    crate::apix::save_history(&self.history);
+                    self.modal = Some(Modal::ClearHistory);
                 }
             });
         });
@@ -1317,18 +1404,26 @@ impl Api {
         });
         if let Some(k) = remove {
             self.history.remove(k);
-            crate::apix::save_history(&self.history);
+            if !self.no_save {
+                crate::apix::save_history(&self.history);
+            }
         }
         if let Some(k) = reopen {
-            let (req, resp) = (self.history[k].req.clone(), self.history[k].resp.clone());
-            self.new_request();
-            if let Some(t) = self.tabs.last_mut() {
-                t.req = req;
-                if let Some(obj) = t.req.as_object_mut() {
-                    obj.remove("id");
-                }
-                t.response = resp;
+            self.reopen_history(k);
+        }
+    }
+
+    /// A sent request in a new tab (not linked to the saved one), with the response it got.
+    fn reopen_history(&mut self, k: usize) {
+        let Some(h) = self.history.get(k) else { return };
+        let (req, resp) = (h.req.clone(), h.resp.clone());
+        self.new_request();
+        if let Some(t) = self.tabs.last_mut() {
+            t.req = req;
+            if let Some(obj) = t.req.as_object_mut() {
+                obj.remove("id");
             }
+            t.response = resp;
         }
     }
 
@@ -1497,11 +1592,22 @@ impl Api {
     fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(mut m) = self.modal.take() else { return };
         let mut close = false;
-        let mut save_into: Option<(String, String)> = None;
+        let mut save_into: Option<(String, String, bool)> = None;
         let mut rename: Option<(String, String)> = None;
         let mut folder: Option<(String, String)> = None;
         let mut delete: Option<String> = None;
+        // Close question: Some(true) save, Some(false) don't save.
+        let mut close_tabs: Option<(bool, Vec<u64>)> = None;
+        let mut delete_env: Option<String> = None;
+        let mut clear_history = false;
         let i = self.active.min(self.tabs.len().saturating_sub(1));
+        let tab_names: HashMap<u64, (String, bool)> = self.tabs.iter().map(|t| (t.uid, (t.req["name"].as_str().unwrap_or("").to_string(), t.dirty))).collect();
+        let hist_n = self.history.len();
+        let env_vars = |id: &str| self.state.as_ref().and_then(|s| s["environments"].as_array()?.iter().find(|e| e["id"] == id)?["values"].as_array().map(Vec::len)).unwrap_or(0);
+        let env_n = match &m {
+            Modal::DeleteEnv { id, .. } => env_vars(id),
+            _ => 0,
+        };
         let spec = match (&self.state, self.tabs.get(i)) {
             (Some(s), Some(t)) => build(&t.req, &variables(s, t.id.as_deref()), &effective_auth(s, t.id.as_deref(), &t.req["auth"])),
             _ => Value::Null,
@@ -1602,7 +1708,80 @@ impl Api {
                     });
                 });
             }
-            Modal::SaveAs { name, target } => {
+            Modal::CloseTabs { uids } => {
+                ui.set_width(440.0);
+                let dirty: Vec<&str> = uids.iter().filter_map(|u| tab_names.get(u)).filter(|(_, d)| *d).map(|(n, _)| n.as_str()).collect();
+                let title = match dirty.as_slice() {
+                    [one] => format!("Save changes to \"{}\"?", short(one, 40)),
+                    many => format!("Save changes to {} requests?", many.len()),
+                };
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
+                ui.add_space(6.0);
+                if dirty.len() > 1 {
+                    for n in dirty.iter().take(6) {
+                        ui.label(RichText::new(format!("•  {}", short(n, 60))).color(p.fg2));
+                    }
+                    if dirty.len() > 6 {
+                        ui.label(RichText::new(format!("…and {} more", dirty.len() - 6)).color(p.fg3));
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.label(RichText::new("Your changes are lost if you close without saving.").color(p.fg2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(kit::primary("Save", p).min_size(egui::vec2(84.0, 30.0))).clicked() {
+                            close_tabs = Some((true, uids.clone()));
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Don't save").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                            close_tabs = Some((false, uids.clone()));
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Modal::DeleteEnv { id, name } => {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Delete environment").family(crate::theme::semibold()).size(16.0));
+                ui.add_space(6.0);
+                let vars = if env_n == 1 { "1 variable".to_string() } else { format!("{env_n} variables") };
+                ui.label(format!("Delete \"{}\" and its {vars} from Relay? This cannot be undone.", short(name, 50)));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(danger_btn("Delete")).clicked() {
+                            delete_env = Some(id.clone());
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Modal::ClearHistory => {
+                ui.set_width(420.0);
+                ui.label(RichText::new("Clear history").family(crate::theme::semibold()).size(16.0));
+                ui.add_space(6.0);
+                ui.label(format!("Remove all {hist_n} sent requests and their saved responses from the history? This cannot be undone."));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(danger_btn("Clear")).clicked() {
+                            clear_history = true;
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Modal::SaveAs { name, target, close: close_after } => {
                 ui.set_width(460.0);
                 ui.label(RichText::new("Save request").family(crate::theme::semibold()).size(16.0));
                 ui.add_space(8.0);
@@ -1620,7 +1799,7 @@ impl Api {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!name.trim().is_empty(), kit::primary("Save", p)).clicked() {
-                        save_into = Some((target.clone(), name.trim().to_string()));
+                        save_into = Some((target.clone(), name.trim().to_string(), *close_after));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1698,8 +1877,33 @@ impl Api {
                 close = true;
             }
         }
-        if let Some((target, name)) = save_into {
-            self.save_new_into(ctx, &target, &name);
+        if let Some((target, name, close_after)) = save_into {
+            self.save_new_into(ctx, &target, &name, close_after);
+        }
+        match close_tabs {
+            Some((true, uids)) => self.close_saving(ctx, &uids),
+            Some((false, uids)) => self.close_tabs(&uids),
+            None => {}
+        }
+        if let Some(id) = delete_env {
+            if let Some(s) = self.state.as_mut() {
+                if let Some(a) = s["environments"].as_array_mut() {
+                    a.retain(|e| e["id"] != id.as_str());
+                }
+                if s["activeEnv"] == id.as_str() {
+                    s["activeEnv"] = Value::Null;
+                }
+            }
+            if self.env_edit.as_deref() == Some(id.as_str()) {
+                self.env_edit = None;
+            }
+            self.save_state(ctx);
+        }
+        if clear_history {
+            self.history.clear();
+            if !self.no_save {
+                crate::apix::save_history(&self.history);
+            }
         }
         if let Some((id, name)) = rename.filter(|(_, n)| !n.is_empty()) {
             if let Some(state) = self.state.as_mut() {
@@ -1740,10 +1944,36 @@ impl Api {
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
             self.save_state(ctx);
         }
-        if !close {
+        if !close && self.modal.is_none() {
             self.modal = Some(m);
         }
     }
+}
+
+/// At most `n` characters, with "…" when cut.
+fn short(s: &str, n: usize) -> String {
+    if s.chars().count() > n {
+        s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
+    } else {
+        s.to_string()
+    }
+}
+
+/// A red button for a destructive action, as tall as the others.
+fn danger_btn(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(Color32::WHITE)).fill(RED).min_size(egui::vec2(84.0, 30.0))
+}
+
+/// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
+/// stays, else its nearest neighbour to the right, else to the left.
+fn active_after(len: usize, active: usize, gone: &[usize]) -> usize {
+    let left = len - gone.len().min(len);
+    if left == 0 {
+        return 0;
+    }
+    let active = active.min(len - 1);
+    let keep = (active..len).chain((0..active).rev()).find(|i| !gone.contains(i)).unwrap_or(0);
+    (keep - gone.iter().filter(|g| **g < keep).count()).min(left - 1)
 }
 
 fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<TreeOp>, depth: usize, open_id: Option<&str>) {
@@ -2084,6 +2314,8 @@ struct Out {
     send: bool,
     save: bool,
     code: bool,
+    /// "Copy as" picked: the `gen_code` language.
+    copy_as: Option<&'static str>,
 }
 
 /// `{{name}}` in a text: defined ones take the accent, unknown ones red.
@@ -2206,10 +2438,18 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             if kit::icon_btn(ui, p, "brackets", "Code snippet (cURL, fetch, Python, Go…)").clicked() {
                 out.code = true;
             }
-            if kit::icon_btn(ui, p, "copy", "Copy as cURL").clicked() {
-                ui.ctx().copy_text(to_curl(&t.req));
-                kit::toast(ui.ctx(), kit::Kind::Ok, "Copied the request as cURL");
-            }
+            let copy = kit::icon_btn(ui, p, "copy", "Copy as cURL, fetch, Python or PowerShell");
+            egui::Popup::menu(&copy).show(|ui| {
+                ui.label(RichText::new("Copy as").size(11.5).color(p.fg3));
+                for (label, lang) in COPY_AS {
+                    if ui.button(label).clicked() {
+                        out.copy_as = Some(lang);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("With the folder's or collection's auth; {{variables}} stay as written").size(11.0).color(p.fg3));
+            });
             if kit::icon_btn(ui, p, "import", "Import a curl command (you can also paste one into the URL box)").clicked() {
                 t.curl_paste = Some(String::new());
             }
@@ -2485,21 +2725,23 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
         "Diff".to_string(),
     ];
     let raw: &str = r["body"].as_str().unwrap_or("");
+    let b64 = r["bodyB64"].as_str();
+    let ct = r["headers"].as_array().and_then(|a| a.iter().find(|h| h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("content-type")))).and_then(|h| h[1].as_str()).unwrap_or("").to_string();
     ui.horizontal(|ui| {
         ui.push_id("res-tabs", |ui| {
             kit::tabs(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3]), (ResTab::Timing, &labels[4]), (ResTab::Diff, &labels[5])]);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if kit::icon_btn(ui, p, "save", "Save response to a file").clicked() {
-                let ext = if raw.trim_start().starts_with(['{', '[']) { "json" } else if raw.trim_start().starts_with('<') { "html" } else { "txt" };
+                let (bytes, ext) = response_file(r, &ct);
                 if let Some(path) = rfd::FileDialog::new().set_title("Save response").set_file_name(format!("response.{ext}")).save_file() {
-                    match std::fs::write(&path, raw.as_bytes()) {
+                    match std::fs::write(&path, bytes) {
                         Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, format!("Saved {}", path.display())),
                         Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e.to_string()),
                     }
                 }
             }
-            if kit::icon_btn(ui, p, "copy", "Copy body").clicked() {
+            if b64.is_none() && kit::icon_btn(ui, p, "copy", "Copy body").clicked() {
                 ui.ctx().copy_text(raw.to_string());
                 kit::toast(ui.ctx(), kit::Kind::Ok, "Copied the response body");
             }
@@ -2516,43 +2758,122 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
     ui.add_space(4.0);
     match t.res_tab {
         ResTab::Body => {
-            let ct = r["headers"].as_array().and_then(|a| a.iter().find(|h| h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("content-type")))).and_then(|h| h[1].as_str()).unwrap_or("").to_string();
-            // Parsed and formatted once per response and filter, not every frame.
-            let key = format!("{}|{}|{}|{}", r["ms"], r["status"], raw.len(), t.jpath.trim());
-            if t.view.as_ref().is_none_or(|v| v.key != key) {
-                let v = crate::apix::body_view(key, raw, &ct, &t.jpath);
-                t.tree_open = v.json.as_ref().map(crate::apix::default_open).unwrap_or_default();
-                t.view = Some(v);
+            // A big body is filtered and searched once typing pauses, not on every key.
+            let want = (t.jpath.trim().to_string(), t.find.to_lowercase());
+            if want == t.applied {
+                t.pending = None;
+            } else if t.apply_now || raw.len() < BIG_BODY {
+                t.applied = want;
+                t.pending = None;
+            } else {
+                if t.pending.as_ref().is_none_or(|(w, _)| *w != want) {
+                    t.pending = Some((want, std::time::Instant::now()));
+                }
+                let waited = t.pending.as_ref().map_or(std::time::Duration::ZERO, |(_, at)| at.elapsed());
+                if waited >= TYPE_PAUSE {
+                    t.applied = t.pending.take().map(|(w, _)| w).unwrap_or_default();
+                } else {
+                    ui.ctx().request_repaint_after(TYPE_PAUSE - waited);
+                }
             }
-            let find = t.find.to_lowercase();
+            t.apply_now = false;
+            // Parsed once per response; formatted once per response and filter, not every frame.
+            let rkey = format!("{}|{}|{}", r["ms"], r["status"], raw.len() + b64.map_or(0, str::len));
+            let key = format!("{rkey}|{}", t.applied.0);
+            if t.view.as_ref().is_none_or(|v| v.key != key) {
+                if t.parsed.as_ref().is_none_or(|(k, _)| *k != rkey) {
+                    t.parsed = Some((rkey.clone(), if b64.is_some() { None } else { crate::apix::parse_json_body(raw) }));
+                }
+                let parsed = t.parsed.as_ref().and_then(|(_, j)| j.clone());
+                let v = crate::apix::body_view_with(key.clone(), raw, &ct, &t.applied.0, parsed);
+                t.tree_open = v.json.as_deref().map(crate::apix::default_open).unwrap_or_default();
+                t.view = Some(v);
+                t.find_cur = 0;
+            }
+            if let Some(b64) = b64 {
+                image_ui(ui, p, t, &key, b64, &ct);
+                return;
+            }
+            let find = t.applied.1.clone();
+            let cut = raw.floor_char_boundary(2_000_000);
             if let Some(v) = t.view.as_mut().filter(|v| v.find != find) {
                 v.find = find.clone();
-                v.found = [0; 3];
+                v.found = [0; 4];
+                v.hits = Default::default();
                 if !find.is_empty() {
-                    v.found[0] = v.pretty.to_lowercase().matches(&find).count();
-                    v.found[1] = raw.to_lowercase().matches(&find).count();
+                    v.hits[0] = crate::apix::find_ranges(&v.pretty, &find);
+                    v.hits[1] = crate::apix::find_ranges(&raw[..cut], &find);
+                    if let Some(h) = &v.html {
+                        v.hits[3] = crate::apix::find_ranges(h, &find);
+                    }
+                    for k in [0, 1, 3] {
+                        v.found[k] = v.hits[k].len();
+                    }
                     if let Some(j) = &v.json {
                         // Matches deep in the tree open the containers on the way to them.
                         v.found[2] = crate::apix::json_hits(j, "$", &find, &mut t.tree_open);
                     }
                 }
+                t.find_cur = 0;
+                t.find_go = true;
             }
-            let (is_json, note) = t.view.as_ref().map_or((false, None), |v| (v.is_json, v.note.clone()));
-            if !is_json && t.res_view == 2 {
+            let (is_json, has_html, note) = t.view.as_ref().map_or((false, false, None), |v| (v.is_json, v.html.is_some(), v.note.clone()));
+            // The views this body has: 0 Pretty, 1 Raw, 2 Tree (JSON), 3 Preview (HTML as text).
+            let mut views: Vec<(usize, &str)> = vec![(0, "Pretty"), (1, "Raw")];
+            if is_json {
+                views.push((2, "Tree"));
+            }
+            if has_html {
+                views.push((3, "Preview"));
+            }
+            if !views.iter().any(|v| v.0 == t.res_view) {
                 t.res_view = 0;
             }
+            let n = t.view.as_ref().map_or(0, |v| v.found[t.res_view.min(3)]);
             let mut pick = None;
+            let mut step: Option<bool> = None;
             ui.horizontal(|ui| {
-                let items: &[&str] = if is_json { &["Pretty", "Raw", "Tree"] } else { &["Pretty", "Raw"] };
-                pick = kit::segmented(ui, p, "res-view", t.res_view, items);
+                let names: Vec<&str> = views.iter().map(|v| v.1).collect();
+                let sel = views.iter().position(|v| v.0 == t.res_view).unwrap_or(0);
+                pick = kit::segmented(ui, p, "res-view", sel, &names).map(|k| views[k].0);
                 ui.add_space(10.0);
                 crate::icons::show(ui, "search", 13.0, p.fg3);
-                if ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Find in response").desired_width(170.0)).changed() {
+                let fr = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Find in response").desired_width(170.0)).on_hover_text("Enter / F3: next match · Shift+Enter / Shift+F3: previous");
+                if fr.changed() {
                     ui.ctx().request_repaint();
                 }
+                let (f3, shift) = ui.input(|i| (i.key_pressed(egui::Key::F3), i.modifiers.shift));
+                if fr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // On a big body the first Enter applies the text typed; the next ones step.
+                    if t.applied.1 == t.find.to_lowercase() {
+                        step = Some(shift);
+                    } else {
+                        t.apply_now = true;
+                    }
+                    fr.request_focus();
+                } else if f3 {
+                    if t.find.is_empty() {
+                        fr.request_focus();
+                    } else {
+                        step = Some(shift);
+                    }
+                }
                 if !t.find.is_empty() {
-                    let n = t.view.as_ref().map_or(0, |v| v.found[t.res_view.min(2)]);
-                    ui.label(RichText::new(format!("{n} found")).size(12.0).color(if n > 0 { p.fg2 } else { RED }));
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if kit::icon_btn(ui, p, "chevron-left", "Previous match (Shift+Enter)").clicked() {
+                        step = Some(true);
+                    }
+                    if kit::icon_btn(ui, p, "chevron-right", "Next match (Enter)").clicked() {
+                        step = Some(false);
+                    }
+                    ui.add_space(4.0);
+                    let label = match n {
+                        0 => "No matches".to_string(),
+                        _ => format!("{} / {}{}", t.find_cur.min(n - 1) + 1, n, if n >= crate::apix::FIND_CAP { "+" } else { "" }),
+                    };
+                    ui.label(RichText::new(label).size(12.0).color(if n > 0 { p.fg2 } else { RED }));
+                    ui.spacing_mut().item_spacing.x = gap;
                 }
                 if is_json {
                     ui.add_space(8.0);
@@ -2560,6 +2881,12 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                     let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text("Filter the JSON (Pretty and Tree views): $.items[0].name, $.items[*].id, $..id, $['a key']");
                     if fr.changed() {
                         ui.ctx().request_repaint();
+                    }
+                    if fr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        t.apply_now = true;
+                    }
+                    if t.pending.is_some() {
+                        ui.spinner();
                     }
                     if !t.jpath.is_empty() && kit::icon_btn(ui, p, "x", "Clear the filter").clicked() {
                         t.jpath.clear();
@@ -2576,29 +2903,53 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             });
             if let Some(v) = pick {
                 t.res_view = v;
+                t.find_cur = 0;
+                t.find_go = true;
+            }
+            if let Some(back) = step {
+                let n = t.view.as_ref().map_or(0, |v| v.found[t.res_view.min(3)]);
+                if n > 0 {
+                    t.find_cur = crate::apix::find_step(t.find_cur, n, back);
+                    t.find_go = true;
+                }
             }
             let Some(view) = t.view.as_ref() else { return };
             if t.res_view == 2 {
                 if let Some(j) = &view.json {
                     let mut set_filter = None;
-                    tree_ui(ui, p, j, &mut t.tree_open, view.base.as_deref(), &find, &mut set_filter);
+                    let got = tree_ui(ui, p, j, &mut t.tree_open, view.base.as_deref(), &find, &mut set_filter, &mut t.find_cur, &mut t.find_go);
                     if let Some(f) = set_filter {
                         t.jpath = f;
+                    }
+                    // Folding rows changes what can be stepped through.
+                    if let Some(v) = t.view.as_mut().filter(|v| !v.find.is_empty() && v.found[2] != got) {
+                        v.found[2] = got;
+                        ui.ctx().request_repaint();
                     }
                 }
                 return;
             }
-            let cut = raw.floor_char_boundary(2_000_000);
-            let mut text: &str = if t.res_view == 0 { &view.pretty } else { &raw[..cut] };
+            let mut text: &str = match t.res_view {
+                1 => &raw[..cut],
+                3 => view.html.as_deref().unwrap_or(""),
+                _ => &view.pretty,
+            };
             if t.res_view == 1 && cut < raw.len() {
                 ui.label(RichText::new("Shown up to 2 MB; Save keeps the whole body.").size(11.5).color(p.fg3));
             }
+            if t.res_view == 3 {
+                ui.label(RichText::new("The page's text, without its styles, scripts and pictures").size(11.5).color(p.fg3));
+            }
             let is_json = t.res_view == 0 && view.is_json;
+            let hits: &[(usize, usize)] = &view.hits[t.res_view.min(3)];
+            let cur = t.find_cur.min(hits.len().saturating_sub(1));
+            let wrap_text = t.res_view == 3;
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                egui::ScrollArea::both().id_salt("res-body").auto_shrink(false).show(ui, |ui| {
+                let sa = if wrap_text { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+                sa.id_salt(("res-body", t.res_view)).auto_shrink(false).show(ui, |ui| {
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                        let mut job = if !find.is_empty() {
-                            find_job(buf.as_str(), &find, p)
+                        let mut job = if !hits.is_empty() {
+                            find_job(buf.as_str(), hits, cur, p)
                         } else if is_json {
                             json_job(buf.as_str(), p)
                         } else {
@@ -2607,7 +2958,15 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                         job.wrap.max_width = wrap;
                         ui.fonts_mut(|f| f.layout_job(job))
                     };
-                    ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).frame(egui::Frame::NONE).layouter(&mut layouter));
+                    let out = egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(if wrap_text { ui.available_width() } else { f32::INFINITY }).frame(egui::Frame::NONE).layouter(&mut layouter).show(ui);
+                    if t.find_go {
+                        t.find_go = false;
+                        if let Some(&(a, _)) = hits.get(cur) {
+                            let ci = text[..a].chars().count();
+                            let at = out.galley.pos_from_cursor(egui::text::CCursor::new(ci)).translate(out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(at.expand2(egui::vec2(60.0, 0.0)), Some(egui::Align::Center));
+                        }
+                    }
                 });
             });
         }
@@ -2721,9 +3080,24 @@ fn error_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, e: &str, out: &mut Out)
     });
 }
 
+/// A tree row Find matches: its name, or its value when that is not a container.
+fn row_hit(row: &crate::apix::TreeRow, find: &str) -> bool {
+    !find.is_empty()
+        && row.v.is_some_and(|v| {
+            (!row.index && row.key.to_lowercase().contains(find))
+                || match v {
+                    Value::String(s) => s.to_lowercase().contains(find),
+                    Value::Object(_) | Value::Array(_) => false,
+                    o => o.to_string().contains(find),
+                }
+        })
+}
+
 /// The JSON response as a tree: click a row to fold it; right-click to copy its value or path,
-/// or to filter by it.
-fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<String>, base: Option<&str>, find: &str, set_filter: &mut Option<String>) {
+/// or to filter by it. Find marks the matching rows; `cur` is the current one, scrolled to when
+/// `go`. Returns how many rows match.
+#[allow(clippy::too_many_arguments)]
+fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<String>, base: Option<&str>, find: &str, set_filter: &mut Option<String>, cur: &mut usize, go: &mut bool) -> usize {
     let mut expand = false;
     let mut collapse = false;
     ui.horizontal(|ui| {
@@ -2748,26 +3122,28 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
     let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
     let row_h = 20.0;
     let mut toggle: Option<String> = None;
+    let hits: Vec<usize> = if find.is_empty() { vec![] } else { rows.iter().enumerate().filter(|(_, r)| row_hit(r, find)).map(|(i, _)| i).collect() };
+    let cur_row = hits.get((*cur).min(hits.len().saturating_sub(1))).copied();
     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
         if rows.is_empty() {
             ui.label(RichText::new("Empty").color(p.fg3));
         }
-        egui::ScrollArea::vertical().id_salt("res-tree").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+        let mut sa = egui::ScrollArea::vertical().id_salt("res-tree").auto_shrink(false);
+        if std::mem::take(go) {
+            if let Some(k) = cur_row {
+                let step = row_h + ui.spacing().item_spacing.y;
+                sa = sa.vertical_scroll_offset((k as f32 * step - ui.available_height() / 2.0).max(0.0));
+            }
+        }
+        sa.show_rows(ui, row_h, rows.len(), |ui, range| {
             let w = ui.available_width();
-            for row in &rows[range] {
+            for (k, row) in rows[range.clone()].iter().enumerate().map(|(k, r)| (k + range.start, r)) {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
                 let container = row.v.is_some_and(|v| v.is_object() || v.is_array());
-                let hit = !find.is_empty()
-                    && row.v.is_some_and(|v| {
-                        (!row.index && row.key.to_lowercase().contains(find))
-                            || match v {
-                                Value::String(s) => s.to_lowercase().contains(find),
-                                Value::Object(_) | Value::Array(_) => false,
-                                o => o.to_string().contains(find),
-                            }
-                    });
-                if hit {
-                    ui.painter().rect_filled(r, 3.0, Color32::from_rgb(0xff, 0xd6, 0x4a).gamma_multiply(0.35));
+                if Some(k) == cur_row {
+                    ui.painter().rect_filled(r, 3.0, HIT_CUR.gamma_multiply(0.55));
+                } else if hits.binary_search(&k).is_ok() {
+                    ui.painter().rect_filled(r, 3.0, HIT.gamma_multiply(0.35));
                 } else if resp.hovered() {
                     ui.painter().rect_filled(r, 3.0, p.bg3);
                 }
@@ -2834,23 +3210,107 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
             open.insert(path);
         }
     }
+    hits.len()
 }
 
-/// Plain text with every match of `find` (lower-case) highlighted.
-fn find_job(s: &str, find: &str, p: &Palette) -> egui::text::LayoutJob {
+/// Bodies from this size are filtered and searched once typing pauses.
+const BIG_BODY: usize = 1_000_000;
+const TYPE_PAUSE: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// Find's yellow, and the orange of the current match.
+const HIT: Color32 = Color32::from_rgb(0xff, 0xd6, 0x4a);
+const HIT_CUR: Color32 = Color32::from_rgb(0xff, 0x96, 0x32);
+
+/// Plain text with the Find matches (byte ranges of `s`) highlighted, the current one stronger.
+fn find_job(s: &str, hits: &[(usize, usize)], cur: usize, p: &Palette) -> egui::text::LayoutJob {
     let font = egui::FontId::monospace(12.5);
     let mut job = egui::text::LayoutJob::default();
-    let lower = s.to_lowercase();
     let mut at = 0;
-    if lower.len() == s.len() {
-        for (i, _) in lower.match_indices(find) {
-            job.append(&s[at..i], 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
-            job.append(&s[i..i + find.len()], 0.0, egui::TextFormat { font_id: font.clone(), color: Color32::BLACK, background: Color32::from_rgb(0xff, 0xd6, 0x4a), ..Default::default() });
-            at = i + find.len();
+    for (k, &(a, b)) in hits.iter().enumerate() {
+        // The ranges belong to this text; anything else (a stale frame) is left plain.
+        if a < at || b > s.len() || !s.is_char_boundary(a) || !s.is_char_boundary(b) {
+            break;
         }
+        job.append(&s[at..a], 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
+        job.append(&s[a..b], 0.0, egui::TextFormat { font_id: font.clone(), color: Color32::BLACK, background: if k == cur { HIT_CUR } else { HIT }, ..Default::default() });
+        at = b;
     }
     job.append(&s[at..], 0.0, egui::TextFormat { font_id: font, color: p.fg, ..Default::default() });
     job
+}
+
+/// What Save writes for a response, and the file extension its type suggests.
+fn response_file(r: &Value, content_type: &str) -> (Vec<u8>, &'static str) {
+    use base64::Engine;
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if let Some(bytes) = r["bodyB64"].as_str().and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()) {
+        let ext = match ct.as_str() {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+            "image/png" => "png",
+            _ => image::guess_format(&bytes).ok().and_then(|f| f.extensions_str().first().copied()).unwrap_or("bin"),
+        };
+        return (bytes, ext);
+    }
+    let raw = r["body"].as_str().unwrap_or("");
+    let t = raw.trim_start();
+    let ext = if ct.contains("json") || t.starts_with(['{', '[']) {
+        "json"
+    } else if ct.contains("html") {
+        "html"
+    } else if ct.contains("xml") || t.starts_with("<?xml") {
+        "xml"
+    } else if ct.contains("csv") {
+        "csv"
+    } else if t.starts_with('<') {
+        "html"
+    } else {
+        "txt"
+    };
+    (raw.as_bytes().to_vec(), ext)
+}
+
+/// An image response: the picture, fitted to the space (never enlarged), its format and size.
+fn image_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, key: &str, b64: &str, content_type: &str) {
+    use base64::Engine;
+    if t.img.as_ref().is_none_or(|(k, _)| k != key) {
+        let got = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| e.to_string())
+            .and_then(|b| crate::apix::decode_image(&b))
+            .map(|(img, fmt, size)| (ui.ctx().load_texture(format!("api-img-{}", t.uid), img, egui::TextureOptions::LINEAR), fmt, size));
+        t.img = Some((key.to_string(), got));
+    }
+    let Some((_, got)) = &t.img else { return };
+    let bytes = (b64.len() / 4 * 3).saturating_sub(b64.bytes().rev().take_while(|c| *c == b'=').count());
+    match got {
+        Ok((tex, fmt, [w, h])) => {
+            let avail = ui.available_size() - egui::vec2(16.0, 40.0);
+            let size = tex.resolution_vec2();
+            let scale = (avail.x / size.x).min(avail.y / size.y).clamp(0.01, 1.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "file", 13.0, p.fg3);
+                ui.label(RichText::new(format!("{fmt} · {w} × {h} px · {}", crate::onedrive::fmt_size(bytes as u64))).size(12.0).color(p.fg2));
+                if scale < 0.999 {
+                    ui.label(RichText::new(format!("· shown at {:.0}%", scale * 100.0 * size.x / *w as f32)).size(12.0).color(p.fg3));
+                }
+            });
+            ui.add_space(4.0);
+            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::Image::from_texture((tex.id(), size * scale)));
+                });
+            });
+        }
+        Err(e) => {
+            ui.add_space(20.0);
+            kit::empty_state(ui, p, "file", "This image cannot be shown", &format!("{} ({content_type}). Save it to open it in another app.", e.trim_end_matches('.')), |_| {});
+        }
+    }
 }
 
 /// Postman's key/value table: enable box, key, value, description; typing in the last empty row
@@ -3567,11 +4027,16 @@ fn gen_code(spec: &Value, lang: &str) -> String {
     let headers_nomp: Vec<&(String, String)> = headers.iter().filter(|(k, _)| !(multipart.len() > 0 && k.eq_ignore_ascii_case("content-type"))).collect();
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let dq = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    // Basic auth from "Copy as" (variables kept): the snippet encodes it.
+    let basic: Option<String> = spec["basic"].as_array().map(|b| format!("{}:{}", b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or("")));
     match lang {
         "cURL" => {
             let mut o = format!("curl --location --request {method} {}", sq(url));
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  --header {}", sq(&format!("{k}: {v}"))));
+            }
+            if let Some(b) = &basic {
+                o.push_str(&format!(" \\\n  --user {}", sq(b)));
             }
             for m in &multipart {
                 let k = m["key"].as_str().unwrap_or("");
@@ -3591,6 +4056,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             let mut o = String::from("const headers = new Headers();\n");
             for (k, v) in &headers_nomp {
                 o.push_str(&format!("headers.append({}, {});\n", dq(k), dq(v)));
+            }
+            if let Some(b) = &basic {
+                o.push_str(&format!("headers.append(\"Authorization\", \"Basic \" + btoa({}));\n", dq(b)));
             }
             let mut body_line = String::new();
             if !multipart.is_empty() {
@@ -3633,7 +4101,11 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             if !multipart.is_empty() {
                 o.push_str("    ...data.getHeaders(),\n");
             }
-            o.push_str(&format!("  }},\n{data}}});\nconsole.log(JSON.stringify(response.data));"));
+            o.push_str("  },\n");
+            if let Some((u, pw)) = basic.as_deref().and_then(|b| b.split_once(':')) {
+                o.push_str(&format!("  auth: {{ username: {}, password: {} }},\n", dq(u), dq(pw)));
+            }
+            o.push_str(&format!("{data}}});\nconsole.log(JSON.stringify(response.data));"));
             o
         }
         "Python – requests" => {
@@ -3643,6 +4115,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             }
             o.push_str("}\n");
             let mut args = String::from("headers=headers");
+            if let Some((u, pw)) = basic.as_deref().and_then(|b| b.split_once(':')) {
+                args.push_str(&format!(", auth=({}, {})", dq(u), dq(pw)));
+            }
             if !multipart.is_empty() {
                 o.push_str("data = {\n");
                 for m in multipart.iter().filter(|m| m["file"].is_null()) {
@@ -3671,6 +4146,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             for (k, v) in &headers {
                 o.push_str(&format!("  req.Header.Add({}, {})\n", dq(k), dq(v)));
             }
+            if let Some((u, pw)) = basic.as_deref().and_then(|b| b.split_once(':')) {
+                o.push_str(&format!("  req.SetBasicAuth({}, {})\n", dq(u), dq(pw)));
+            }
             o.push_str("\n  res, err := http.DefaultClient.Do(req)\n  if err != nil {\n    panic(err)\n  }\n  defer res.Body.Close()\n  body, _ := io.ReadAll(res.Body)\n  fmt.Println(res.Status)\n  fmt.Println(string(body))\n}");
             o
         }
@@ -3679,6 +4157,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             let mut o = String::from("$headers = @{\n");
             for (k, v) in headers_nomp.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("content-type")) {
                 o.push_str(&format!("    {} = {}\n", psq(k), psq(v)));
+            }
+            if let Some(b) = &basic {
+                o.push_str(&format!("    'Authorization' = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes({}))\n", psq(b)));
             }
             o.push_str("}\n");
             let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
@@ -3710,7 +4191,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             if !body.is_empty() && multipart.is_empty() && file.is_empty() {
                 o.push_str(&format!("printf %s {} | ", sq(body)));
             }
-            o.push_str(&format!("http {}{method} {}", if multipart.is_empty() { "" } else { "--form " }, sq(url)));
+            o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--form " }, sq(url)));
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  {}", sq(&format!("{k}:{v}"))));
             }
@@ -3732,6 +4213,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("content-type")) {
                 o.push_str(&format!("request.Headers.TryAddWithoutValidation({}, {});\n", dq(k), dq(v)));
             }
+            if let Some(b) = &basic {
+                o.push_str(&format!("request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(\"Basic\", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes({})));\n", dq(b)));
+            }
             if !body.is_empty() && multipart.is_empty() {
                 let media = ct.split(';').next().unwrap_or("text/plain").trim().to_string();
                 o.push_str(&format!("request.Content = new StringContent({}, System.Text.Encoding.UTF8, {});\n", dq(body), dq(&media)));
@@ -3744,14 +4228,22 @@ fn gen_code(spec: &Value, lang: &str) -> String {
 
 /// Everything needed to send: method, final URL, headers and the body (text, multipart parts or a file).
 fn build(req: &Value, vars: &HashMap<String, String>, auth: &Value) -> Value {
-    let r = |s: &str| resolve(s, vars);
+    build_with(req, vars, auth, false)
+}
+
+/// `template`: for "Copy as": {{variables}} stay as written (none generated), and Basic auth
+/// stays a user name and password (`spec["basic"]`) for the snippet to encode.
+fn build_with(req: &Value, vars: &HashMap<String, String>, auth: &Value, template: bool) -> Value {
+    let r = |s: &str| if template { s.to_string() } else { resolve(s, vars) };
+    let enc = |s: &str| if template { enc_keep_vars(s) } else { enc(s) };
+    let mut basic = None;
     let mut url = r(req["url"].as_str().unwrap_or(""));
     for pv in req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if let Some(k) = pv["key"].as_str().filter(|k| !k.is_empty()) {
             url = url.replace(&format!(":{k}"), &r(pv["value"].as_str().unwrap_or("")));
         }
     }
-    if !url.contains("://") && !url.is_empty() {
+    if !url.contains("://") && !url.is_empty() && !(template && url.starts_with("{{")) {
         url = format!("http://{url}");
     }
     let mut headers: Vec<(String, String)> = req["headers"]
@@ -3772,12 +4264,16 @@ fn build(req: &Value, vars: &HashMap<String, String>, auth: &Value) -> Value {
             use base64::Engine;
             let u = r(auth["basic"]["username"].as_str().or(auth["username"].as_str()).unwrap_or(""));
             let pw = r(auth["basic"]["password"].as_str().or(auth["password"].as_str()).unwrap_or(""));
-            headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{pw}")))));
+            if template {
+                basic = Some(json!([u, pw]));
+            } else {
+                headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{pw}")))));
+            }
         }
         "apikey" => {
             let k = r(auth["apikey"]["key"].as_str().unwrap_or(""));
             let v = r(auth["apikey"]["value"].as_str().unwrap_or(""));
-            if auth["apikey"]["in"].as_str() == Some("query") {
+            if auth["apikey"]["in"].as_str() == Some("query") && !k.is_empty() {
                 url.push(if url.contains('?') { '&' } else { '?' });
                 url.push_str(&format!("{}={}", enc(&k), enc(&v)));
             } else if !k.is_empty() {
@@ -3858,7 +4354,32 @@ fn build(req: &Value, vars: &HashMap<String, String>, auth: &Value) -> Value {
     for (k, v) in extra {
         spec[k] = v;
     }
+    if let Some(b) = basic {
+        spec["basic"] = b;
+    }
     spec
+}
+
+/// Like `enc`, but {{variables}} stay as written.
+fn enc_keep_vars(s: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for (a, b, _) in crate::apix::var_spans(s) {
+        out.push_str(&enc(&s[at..a]));
+        out.push_str(&s[a..b]);
+        at = b;
+    }
+    out.push_str(&enc(&s[at..]));
+    out
+}
+
+/// Languages offered by "Copy as" (labels and `gen_code` names).
+const COPY_AS: [(&str, &str); 4] = [("cURL", "cURL"), ("fetch (JavaScript)", "JavaScript – fetch"), ("Python requests", "Python – requests"), ("PowerShell Invoke-RestMethod", "PowerShell")];
+
+/// The request as code to paste elsewhere, with the auth that applies to it (its own or the
+/// folder's / collection's); {{variables}} stay as written.
+fn copy_as(req: &Value, auth: &Value, lang: &str) -> String {
+    gen_code(&build_with(req, &HashMap::new(), auth, true), lang)
 }
 
 fn enc(s: &str) -> String {
@@ -3935,9 +4456,17 @@ async fn send_request(spec: Value) -> Result<Value, String> {
     let bytes = r.bytes().await.map_err(|e| e.to_string())?;
     let total = start.elapsed().as_secs_f64() * 1000.0;
     let ms = total as u64;
-    Ok(json!({ "status": status.as_u16(), "reason": status.canonical_reason().unwrap_or(""), "url": url, "headers": headers,
-               "body": String::from_utf8_lossy(&bytes), "size": bytes.len(), "ms": ms,
-               "timing": { "dns": dns, "wait": wait, "download": (total - wait).max(0.0) } }))
+    // An image keeps its bytes (base64) for the Preview and Save; its text would be noise.
+    let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map_or("", |(_, v)| v.as_str());
+    let image = crate::apix::is_image(ct, &bytes);
+    let mut out = json!({ "status": status.as_u16(), "reason": status.canonical_reason().unwrap_or(""), "url": url, "headers": headers,
+               "body": if image { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() }, "size": bytes.len(), "ms": ms,
+               "timing": { "dns": dns, "wait": wait, "download": (total - wait).max(0.0) } });
+    if image {
+        use base64::Engine;
+        out["bodyB64"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+    Ok(out)
 }
 
 /// JSON colors: keys, strings, numbers, literals.
@@ -4172,52 +4701,6 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The request as a bash-style `curl` command (variables left as `{{name}}`).
-fn to_curl(req: &Value) -> String {
-    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let on = |r: &&Value| r["enabled"].as_bool() != Some(false) && r["key"].as_str().is_some_and(|k| !k.is_empty());
-    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let method = req["method"].as_str().unwrap_or("GET");
-    let mut out = format!("curl -X {method} {}", q(req["url"].as_str().unwrap_or("")));
-    for h in req["headers"].as_array().into_iter().flatten().filter(on) {
-        out += &format!(" \\\n  -H {}", q(&format!("{}: {}", s(&h["key"]), s(&h["value"]))));
-    }
-    let a = &req["auth"];
-    match a["type"].as_str() {
-        Some("bearer") => out += &format!(" \\\n  -H {}", q(&format!("Authorization: Bearer {}", s(&a["bearer"]["token"])))),
-        Some("basic") => out += &format!(" \\\n  -u {}", q(&format!("{}:{}", s(&a["basic"]["username"]), s(&a["basic"]["password"])))),
-        Some("apikey") if a["apikey"]["in"].as_str() != Some("query") => out += &format!(" \\\n  -H {}", q(&format!("{}: {}", s(&a["apikey"]["key"]), s(&a["apikey"]["value"])))),
-        _ => {}
-    }
-    let b = &req["body"];
-    match b["mode"].as_str() {
-        Some("raw") => {
-            let has_ct = req["headers"].as_array().into_iter().flatten().any(|h| h["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("content-type")));
-            if b["rawLang"].as_str() == Some("json") && !has_ct {
-                out += " \\\n  -H 'Content-Type: application/json'";
-            }
-            out += &format!(" \\\n  --data-raw {}", q(&s(&b["raw"])));
-        }
-        Some("urlencoded") => {
-            for r in b["urlencoded"].as_array().into_iter().flatten().filter(on) {
-                out += &format!(" \\\n  --data-urlencode {}", q(&format!("{}={}", s(&r["key"]), s(&r["value"]))));
-            }
-        }
-        Some("formdata") => {
-            for r in b["formdata"].as_array().into_iter().flatten().filter(on) {
-                out += &format!(" \\\n  -F {}", q(&format!("{}={}", s(&r["key"]), s(&r["value"]))));
-            }
-        }
-        Some("graphql") => {
-            let vars: Value = serde_json::from_str(b["graphql"]["variables"].as_str().unwrap_or("")).unwrap_or(json!({}));
-            let body = json!({ "query": b["graphql"]["query"], "variables": vars });
-            out += &format!(" \\\n  -H 'Content-Type: application/json' \\\n  --data-raw {}", q(&body.to_string()));
-        }
-        _ => {}
-    }
-    out
-}
-
 #[cfg(test)]
 mod curl_tests {
     use super::*;
@@ -4231,14 +4714,121 @@ mod curl_tests {
         assert_eq!(req["headers"].as_array().unwrap().len(), 2);
         assert_eq!(req["body"]["mode"], "raw");
         assert_eq!(req["body"]["raw"], "{\"a\":1}");
-        let c = to_curl(&req);
-        assert!(c.contains("curl -X POST 'https://api.example.com/items?page=2'"));
+        let c = copy_as(&req, &req["auth"], "cURL");
+        assert!(c.contains("curl --location --request POST 'https://api.example.com/items?page=2'"), "{c}");
         assert!(c.contains("--data-raw '{\"a\":1}'"));
+        // What Copy as cURL writes reads back the same.
+        let mut back = json!({});
+        apply_curl(&mut back, &c).unwrap();
+        assert_eq!((&back["method"], &back["url"], &back["body"]["raw"]), (&req["method"], &req["url"], &req["body"]["raw"]));
+        assert_eq!(back["headers"], req["headers"]);
         let mut r2 = json!({});
         apply_curl(&mut r2, "curl -u bob:pw -d a=1 -d b=2 https://x.test/f").unwrap();
         assert_eq!(r2["body"]["mode"], "urlencoded");
         assert_eq!(r2["auth"]["basic"]["username"], "bob");
         assert_eq!(r2["method"], "POST");
+    }
+
+    fn workspace() -> Value {
+        json!({ "collections": [{ "type": "collection", "id": "c", "name": "Shop", "auth": { "type": "bearer", "bearer": { "token": "{{tok}}" } }, "items": [
+            { "type": "folder", "id": "f", "name": "Keys", "auth": { "type": "apikey", "apikey": { "key": "api_key", "value": "{{key}}", "in": "query" } }, "items": [
+                { "type": "request", "id": "r1", "name": "List", "method": "GET", "url": "{{base}}/items?q=a b", "headers": [], "auth": { "type": "inherit" }, "body": { "mode": "none" } }
+            ] },
+            { "type": "folder", "id": "g", "name": "Plain", "auth": { "type": "inherit" }, "items": [
+                { "type": "request", "id": "r2", "name": "Add", "method": "POST", "url": "https://shop.test/items", "headers": [{ "key": "X-Trace", "value": "it's {{$guid}}", "enabled": true }],
+                  "auth": { "type": "inherit" }, "body": { "mode": "raw", "rawLang": "json", "raw": "{\"name\":\"{{item}}\"}" } }
+            ] }
+        ] }] })
+    }
+
+    fn node(state: &Value, id: &str) -> Value {
+        find_node(state["collections"].as_array().unwrap(), id).unwrap().clone()
+    }
+
+    #[test]
+    fn copy_as_uses_inherited_auth() {
+        let st = workspace();
+        // API key in the query, from the folder; {{variables}} kept, the rest encoded.
+        let r1 = node(&st, "r1");
+        let auth = effective_auth(&st, Some("r1"), &r1["auth"]);
+        let c = copy_as(&r1, &auth, "cURL");
+        assert!(c.starts_with("curl --location --request GET '{{base}}/items?q=a b&api_key={{key}}'"), "{c}");
+        // Bearer from the collection.
+        let r2 = node(&st, "r2");
+        let auth = effective_auth(&st, Some("r2"), &r2["auth"]);
+        let c = copy_as(&r2, &auth, "cURL");
+        assert!(c.contains("--header 'Authorization: Bearer {{tok}}'"), "{c}");
+        assert!(c.contains("--header 'X-Trace: it'\\''s {{$guid}}'"), "dynamic variables are not generated: {c}");
+        assert!(c.contains("--header 'Content-Type: application/json'"));
+        assert!(c.contains("--data-raw '{\"name\":\"{{item}}\"}'"));
+        // A request's own auth wins over the folder's.
+        let own = json!({ "type": "bearer", "bearer": { "token": "mine" } });
+        assert!(copy_as(&r1, &effective_auth(&st, Some("r1"), &own), "cURL").contains("Bearer mine"));
+        // A new tab (not in a collection) has no inherited auth.
+        assert!(!copy_as(&r2, &effective_auth(&st, None, &r2["auth"]), "cURL").contains("Authorization"));
+    }
+
+    #[test]
+    fn copy_as_languages() {
+        let st = workspace();
+        let r2 = node(&st, "r2");
+        let auth = effective_auth(&st, Some("r2"), &r2["auth"]);
+        let js = copy_as(&r2, &auth, "JavaScript – fetch");
+        assert!(js.contains("headers.append(\"Authorization\", \"Bearer {{tok}}\");"), "{js}");
+        assert!(js.contains("const body = \"{\\\"name\\\":\\\"{{item}}\\\"}\";"), "{js}");
+        assert!(js.contains("await fetch(\"https://shop.test/items\", {\n  method: \"POST\","));
+        let py = copy_as(&r2, &auth, "Python – requests");
+        assert!(py.starts_with("import requests\n\nurl = \"https://shop.test/items\""), "{py}");
+        assert!(py.contains("    \"Authorization\": \"Bearer {{tok}}\",\n"));
+        assert!(py.contains("requests.request(\"POST\", url, headers=headers, data=payload)"));
+        let ps = copy_as(&r2, &auth, "PowerShell");
+        assert!(ps.contains("    'X-Trace' = 'it''s {{$guid}}'\n"), "{ps}");
+        assert!(ps.contains("Invoke-RestMethod -Uri 'https://shop.test/items' -Method POST -Headers $headers -Body $body -ContentType 'application/json'"), "{ps}");
+        assert!(ps.contains("$body = @'\n{\"name\":\"{{item}}\"}\n'@"));
+        // Basic auth stays a user and password, encoded by the snippet.
+        let basic = json!({ "type": "basic", "basic": { "username": "{{user}}", "password": "p:w" } });
+        assert!(copy_as(&r2, &basic, "cURL").contains("--user '{{user}}:p:w'"));
+        assert!(copy_as(&r2, &basic, "JavaScript – fetch").contains("btoa(\"{{user}}:p:w\")"));
+        assert!(copy_as(&r2, &basic, "Python – requests").contains("auth=(\"{{user}}\", \"p:w\")"));
+        assert!(copy_as(&r2, &basic, "PowerShell").contains("[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{{user}}:p:w'))"));
+        // Sending still encodes Basic auth itself.
+        let sent = build(&r2, &HashMap::from([("user".to_string(), "bob".to_string())]), &basic);
+        assert!(sent["basic"].is_null());
+        assert!(sent["headers"].as_array().unwrap().iter().any(|h| h[0] == "Authorization" && h[1].as_str().unwrap().starts_with("Basic ")));
+        // Every language listed in the menu has a generator.
+        for (_, lang) in COPY_AS {
+            assert!(LANGS.contains(&lang));
+        }
+        assert_eq!(enc_keep_vars("a b{{x y}}&"), "a%20b{{x y}}%26");
+    }
+
+    #[test]
+    fn save_response_extension() {
+        use base64::Engine;
+        let text = |body: &str, ct: &str| response_file(&json!({ "body": body }), ct);
+        assert_eq!(text("{\"a\":1}", ""), (b"{\"a\":1}".to_vec(), "json"));
+        assert_eq!(text("<p>x</p>", "text/html; charset=utf-8").1, "html");
+        assert_eq!(text("<?xml version=\"1.0\"?><a/>", "").1, "xml");
+        assert_eq!(text("a,b", "text/csv").1, "csv");
+        assert_eq!(text("plain", "").1, "txt");
+        let r = json!({ "body": "", "bodyB64": base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]) });
+        assert_eq!(response_file(&r, "image/jpeg"), (vec![1, 2, 3], "jpg"));
+        assert_eq!(response_file(&r, "image/x-unknown").1, "bin");
+    }
+
+    #[test]
+    fn closing_tabs_keeps_the_active_one() {
+        // Same tab stays active, moved left by the tabs closed before it.
+        assert_eq!(active_after(5, 3, &[0, 1]), 1);
+        // Closed: its right neighbour, else its left one.
+        assert_eq!(active_after(5, 2, &[2]), 2);
+        assert_eq!(active_after(5, 4, &[4]), 3);
+        assert_eq!(active_after(5, 1, &[0, 1, 2]), 0);
+        assert_eq!(active_after(3, 0, &[0, 1, 2]), 0);
+        assert_eq!(active_after(4, 3, &[0, 1, 2]), 0);
+        assert_eq!(active_after(4, 9, &[]), 3);
+        assert_eq!(short("abcdef", 4), "abc…");
+        assert_eq!(short("abc", 4), "abc");
     }
 }
 
@@ -4258,7 +4848,7 @@ impl Api {
         });
         let mut new = false;
         let mut import = false;
-        let mut reopen: Option<Value> = None;
+        let mut reopen: Option<usize> = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 40, right: 40, top: 30, bottom: 20 }).show(ui, |ui| {
                 let w = ui.available_width().min(940.0);
@@ -4318,9 +4908,9 @@ impl Api {
                             ui.vertical_centered(|ui| ui.label(RichText::new("Requests you send will show up here.").color(p.fg3)));
                             ui.add_space(18.0);
                         }
-                        for h in self.history.iter().rev().take(8) {
+                        for (k, h) in self.history.iter().enumerate().rev().take(8) {
                             let (req, st, ms) = (&h.req, &h.status, h.ms);
-                            let m = req["method"].as_str().unwrap_or("GET");
+                            let m = if req["type"] == "ws" { live_kind(req["url"].as_str().unwrap_or("")) } else { req["method"].as_str().unwrap_or("GET") };
                             let resp = ui.horizontal(|ui| {
                                 ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(m).size(11.0).family(crate::theme::semibold()).color(method_color(m))));
                                 let url = req["url"].as_str().unwrap_or("");
@@ -4331,8 +4921,8 @@ impl Api {
                                     ui.label(RichText::new(st).size(11.5).color(if ok { crate::kit::GREEN } else { crate::kit::RED }));
                                 });
                             });
-                            if resp.response.interact(egui::Sense::click()).clicked() {
-                                reopen = Some(req.clone());
+                            if resp.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in a new tab with its response").clicked() {
+                                reopen = Some(k);
                             }
                         }
                         natural[0] = ui.min_rect().height();
@@ -4345,7 +4935,7 @@ impl Api {
                             ui.label(RichText::new("Quick actions").family(crate::theme::semibold()));
                         });
                         ui.separator();
-                        for (icon, title, desc, act) in [("plus", "New request", "Open an empty request tab", 0), ("import", "Import", "Postman, OpenAPI / Swagger (JSON, YAML) or a curl command", 1), ("copy", "Copy as cURL", "Every request tab has a copy button next to Save", 2)] {
+                        for (icon, title, desc, act) in [("plus", "New request", "Open an empty request tab", 0), ("import", "Import", "Postman, OpenAPI / Swagger (JSON, YAML) or a curl command", 1), ("copy", "Copy as code", "In a request tab, the copy button next to Save: cURL, fetch, Python, PowerShell", 2)] {
                             let r = ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                                 ui.painter().rect_filled(ir, 8.0, crate::kit::accent_bg(p));
@@ -4355,7 +4945,8 @@ impl Api {
                                     ui.label(RichText::new(desc).size(11.5).color(p.fg3));
                                 });
                             });
-                            if r.response.interact(egui::Sense::click()).clicked() {
+                            let click = if act < 2 { r.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) } else { r.response };
+                            if click.clicked() {
                                 match act {
                                     0 => new = true,
                                     1 => import = true,
@@ -4381,13 +4972,8 @@ impl Api {
         if import {
             self.modal = Some(Modal::Import { text: String::new() });
         }
-        if let Some(req) = reopen {
-            self.new_request();
-            if let Some(t) = self.tabs.last_mut() {
-                let name = t.req["name"].clone();
-                t.req = req;
-                t.req["name"] = name;
-            }
+        if let Some(k) = reopen {
+            self.reopen_history(k);
         }
     }
 }
