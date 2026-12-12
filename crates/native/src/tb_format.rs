@@ -3624,12 +3624,7 @@ mod tests {
         assert!(markup_pretty(&format!("{}x{}", "<a>".repeat(150), "</a>".repeat(150)), false, Indent::Two).is_ok());
         // Query string and form data keys.
         assert!(deep(qs_to_json(&format!("a{}=1", "[x]".repeat(50_000)), Indent::Two)));
-        let body = format!("--B
-Content-Disposition: form-data; name="a{}"
-
-v
---B--
-", "[x]".repeat(50_000));
+        let body = format!("--B\r\nContent-Disposition: form-data; name=\"a{}\"\r\n\r\nv\r\n--B--\r\n", "[x]".repeat(50_000));
         assert!(deep(qs_to_json(&body, Indent::Two)));
         assert!(qs_to_json(&format!("a{}=1", "[x]".repeat(150)), Indent::Two).is_ok());
     }
