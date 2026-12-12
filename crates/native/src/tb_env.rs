@@ -1,0 +1,1765 @@
+//! Tiện ích → Môi trường: an environment inspector for developers.
+//!
+//! - The environment variables of the DevSuite process, each with where it comes from: the user's
+//!   variables (HKCU\Environment), the machine's (HKLM\...\Session Manager\Environment), both, or
+//!   only this process. Read-only: the registry is opened with KEY_READ and never written.
+//!   Values whose names look like secrets (KEY, TOKEN, SECRET, PASSWORD, PWD) are masked until the
+//!   eye is clicked.
+//! - PATH, one entry per row, flagged when the folder is missing, repeats an earlier entry, or has
+//!   commands that an earlier entry shadows.
+//! - "which": every match of a command along PATH with PATHEXT, the one Windows runs marked.
+//! - Installed developer tools found on PATH with their `--version`, run off the UI thread with a
+//!   timeout.
+//!
+//! Nothing here changes the environment, the registry or PATH. Editing goes through Windows' own
+//! dialog (rundll32 sysdm.cpl,EditEnvironmentVariables).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// ============================== logic (no egui) ==============================
+
+/// Name parts that mark a variable's value as a secret.
+pub const SECRET_MARKS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PWD"];
+/// What a hidden secret shows: always the same length, so it does not give the real one away.
+pub const MASK: &str = "••••••••••";
+/// Windows' PATHEXT when the variable is missing.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+/// Variables Windows builds from the system value followed by the user's, instead of letting the
+/// user's replace the system's.
+const MERGED_VARS: [&str; 3] = ["PATH", "LIBPATH", "OS2LIBPATH"];
+
+pub fn is_secret(name: &str) -> bool {
+    let u = name.to_uppercase();
+    SECRET_MARKS.iter().any(|m| u.contains(m))
+}
+
+/// The value as the list shows it: masked for a secret that is not revealed (an empty value stays
+/// empty, so "set but empty" still reads as such).
+pub fn shown_value<'a>(name: &str, value: &'a str, reveal: bool) -> &'a str {
+    if !reveal && !value.is_empty() && is_secret(name) {
+        MASK
+    } else {
+        value
+    }
+}
+
+/// Does a variable match the search? Names always count; a hidden secret's value does not, so
+/// typing into the search box cannot probe a masked value.
+pub fn var_matches(name: &str, value: &str, query: &str, reveal: bool) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if name.to_lowercase().contains(&q) {
+        return true;
+    }
+    (reveal || !is_secret(name)) && value.to_lowercase().contains(&q)
+}
+
+/// Splits a PATH value at `;`, as Windows does: quotes keep a `;` inside an entry and are dropped,
+/// blanks around entries are trimmed, empty entries are skipped.
+pub fn split_path(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut push = |cur: &mut String| {
+        let e = cur.trim();
+        if !e.is_empty() {
+            out.push(e.to_string());
+        }
+        cur.clear();
+    };
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => push(&mut cur),
+            _ => cur.push(c),
+        }
+    }
+    push(&mut cur);
+    out
+}
+
+/// A folder in the form two PATH entries are compared in: lower case, backslashes, no trailing
+/// backslash (except a drive root like `c:\`).
+pub fn norm_dir(s: &str) -> String {
+    let mut n = s.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+    while n.len() > 3 && n.ends_with('\\') {
+        n.pop();
+    }
+    if n.len() == 2 && n.ends_with(':') {
+        n.push('\\');
+    }
+    n
+}
+
+/// For each entry, the index of the earlier entry it repeats (None for a first occurrence).
+pub fn duplicates(entries: &[String]) -> Vec<Option<usize>> {
+    let mut first: HashMap<String, usize> = HashMap::new();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let k = norm_dir(e);
+            match first.get(&k) {
+                Some(&j) => Some(j),
+                None => {
+                    first.insert(k, i);
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// PATHEXT as lower-case extensions with their dot, in order, without repeats.
+pub fn parse_pathext(s: Option<&str>) -> Vec<String> {
+    let s = s.filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_PATHEXT);
+    let mut out: Vec<String> = Vec::new();
+    for e in s.split(';') {
+        let e = e.trim().to_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        let e = if e.starts_with('.') { e } else { format!(".{e}") };
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The lower-case extension (with its dot) of a file name, if it has one.
+fn ext_of(name: &str) -> Option<String> {
+    let dot = name.rfind('.')?;
+    if dot == 0 || name[dot..].contains(['\\', '/']) {
+        return None;
+    }
+    Some(name[dot..].to_lowercase())
+}
+
+/// A file name Windows runs as a command: its extension is in PATHEXT.
+pub fn is_command(name: &str, pathext: &[String]) -> bool {
+    ext_of(name).is_some_and(|e| pathext.contains(&e))
+}
+
+/// For each PATH entry, the commands in it that an earlier entry shadows: (file name, index of the
+/// entry whose command wins). `listing` holds the file names in each entry's folder; repeated
+/// entries (`dup` Some) are skipped, since every one of their commands would count.
+pub fn shadowed(listing: &[Vec<String>], dup: &[Option<usize>], pathext: &[String]) -> Vec<Vec<(String, usize)>> {
+    let mut winner: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(listing.len());
+    for (i, files) in listing.iter().enumerate() {
+        let mut hidden = Vec::new();
+        if dup.get(i).copied().flatten().is_none() {
+            let mut files: Vec<&String> = files.iter().filter(|f| is_command(f, pathext)).collect();
+            files.sort_by_key(|f| f.to_lowercase());
+            for f in files {
+                let stem = f[..f.rfind('.').unwrap_or(f.len())].to_lowercase();
+                match winner.get(&stem) {
+                    Some(&w) if w != i => hidden.push((f.clone(), w)),
+                    Some(_) => {}
+                    None => {
+                        winner.insert(stem, i);
+                    }
+                }
+            }
+        }
+        out.push(hidden);
+    }
+    out
+}
+
+/// A file a command name resolves to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub path: PathBuf,
+    /// The PATH entry it was found in (None for a name given with a folder).
+    pub dir_index: Option<usize>,
+    /// Windows runs it by that name (its extension is in PATHEXT). A bare `npm` next to `npm.cmd`
+    /// is a shell script for Git Bash: listed, but not what cmd runs.
+    pub runnable: bool,
+}
+
+/// Every file `cmd` resolves to along `dirs`, in the order Windows tries them: folder by folder,
+/// and in each folder the name as typed (when it already has a PATHEXT extension) then the name
+/// with each PATHEXT extension. Repeated folders are searched once. The first runnable hit is the
+/// one that runs.
+pub fn which(cmd: &str, dirs: &[String], pathext: &[String], exists: impl Fn(&Path) -> bool) -> Vec<Hit> {
+    let cmd = cmd.trim().trim_matches('"');
+    if cmd.is_empty() {
+        return Vec::new();
+    }
+    let in_folder = |dir: &Path, idx: Option<usize>, out: &mut Vec<Hit>| {
+        let own = is_command(cmd, pathext);
+        let mut cands: Vec<(PathBuf, bool)> = vec![(dir.join(cmd), own)];
+        for e in pathext {
+            cands.push((dir.join(format!("{cmd}{e}")), true));
+        }
+        for (path, runnable) in cands {
+            if exists(&path) && !out.iter().any(|h| h.path == path) {
+                out.push(Hit { path, dir_index: idx, runnable });
+            }
+        }
+    };
+    let mut out = Vec::new();
+    if cmd.contains(['\\', '/']) {
+        in_folder(Path::new(""), None, &mut out);
+        return out;
+    }
+    let mut seen = HashSet::new();
+    for (i, d) in dirs.iter().enumerate() {
+        if seen.insert(norm_dir(d)) {
+            in_folder(Path::new(d), Some(i), &mut out);
+        }
+    }
+    out
+}
+
+/// Expands `%NAME%` references with `lookup`, as ExpandEnvironmentStrings does: unknown names and
+/// lone `%` stay as they are.
+pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) if b > 0 => {
+                let name = &after[..b];
+                match lookup(name) {
+                    Some(v) => {
+                        out.push_str(&v);
+                        rest = &after[b + 1..];
+                    }
+                    None => {
+                        out.push('%');
+                        out.push_str(name);
+                        rest = &after[b..];
+                    }
+                }
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where a variable of the process comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    User,
+    System,
+    /// Set for the user and the machine: the user's value wins.
+    UserOverSystem,
+    /// PATH and the like: the machine's value followed by the user's.
+    Merged,
+    /// In neither key: set by whatever started DevSuite (Windows itself, a shell, a terminal).
+    Process,
+}
+
+/// How the process's value compares with the registry's now.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SyncState {
+    Same,
+    /// The registry holds this (expanded) value now: it was changed after DevSuite started, or
+    /// whatever started DevSuite set its own.
+    Changed(String),
+    /// In the registry but not in this process yet (added after DevSuite started).
+    NotLoaded,
+}
+
+/// A value read from an Environment key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegVal {
+    pub name: String,
+    pub value: String,
+    /// REG_EXPAND_SZ: `%NAME%` references are expanded when Windows builds the environment.
+    pub expand: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VarRow {
+    pub name: String,
+    pub value: String,
+    pub origin: Origin,
+    pub sync: SyncState,
+}
+
+/// Every variable of the process with its origin, plus the registry variables the process does not
+/// have yet, sorted by name. Names compare without case, as on Windows. `same` says whether a
+/// process value and a registry value mean the same (short and long folder names, case).
+pub fn classify(proc_vars: &[(String, String)], user: &[RegVal], sys: &[RegVal], same: impl Fn(&str, &str) -> bool) -> Vec<VarRow> {
+    let env: HashMap<String, &str> = proc_vars.iter().map(|(k, v)| (k.to_uppercase(), v.as_str())).collect();
+    let lookup = |n: &str| env.get(&n.to_uppercase()).map(|v| v.to_string());
+    let um: HashMap<String, &RegVal> = user.iter().map(|r| (r.name.to_uppercase(), r)).collect();
+    let sm: HashMap<String, &RegVal> = sys.iter().map(|r| (r.name.to_uppercase(), r)).collect();
+    let reg_value = |r: &RegVal| if r.expand { expand_env(&r.value, lookup) } else { r.value.clone() };
+    let origin_of = |key: &str| match (um.contains_key(key), sm.contains_key(key)) {
+        (true, true) if MERGED_VARS.contains(&key) => Some(Origin::Merged),
+        (true, true) => Some(Origin::UserOverSystem),
+        (true, false) => Some(Origin::User),
+        (false, true) => Some(Origin::System),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, value) in proc_vars {
+        let key = name.to_uppercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let origin = origin_of(&key).unwrap_or(Origin::Process);
+        let sync = match origin {
+            Origin::Process | Origin::Merged => SyncState::Same,
+            _ => {
+                let r = um.get(&key).or_else(|| sm.get(&key)).copied();
+                match r.map(reg_value) {
+                    Some(rv) if !same(value, &rv) => SyncState::Changed(rv),
+                    _ => SyncState::Same,
+                }
+            }
+        };
+        out.push(VarRow { name: name.clone(), value: value.clone(), origin, sync });
+    }
+    for r in user.iter().chain(sys.iter()) {
+        let key = r.name.to_uppercase();
+        if seen.insert(key.clone()) {
+            let shown = um.get(&key).copied().unwrap_or(r);
+            out.push(VarRow { name: shown.name.clone(), value: reg_value(shown), origin: origin_of(&key).unwrap_or(Origin::Process), sync: SyncState::NotLoaded });
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Where a PATH entry comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    User,
+    System,
+    Process,
+}
+
+/// The source of each PATH entry: in the machine's registry Path, the user's, or neither (added by
+/// whatever started DevSuite).
+pub fn path_sources(entries: &[String], user: &[String], sys: &[String]) -> Vec<Source> {
+    let us: HashSet<String> = user.iter().map(|e| norm_dir(e)).collect();
+    let ss: HashSet<String> = sys.iter().map(|e| norm_dir(e)).collect();
+    entries
+        .iter()
+        .map(|e| {
+            let k = norm_dir(e);
+            if ss.contains(&k) {
+                Source::System
+            } else if us.contains(&k) {
+                Source::User
+            } else {
+                Source::Process
+            }
+        })
+        .collect()
+}
+
+/// A program's output as text: UTF-16LE (what `wsl --version` prints) or UTF-8, BOM dropped.
+pub fn decode_output(b: &[u8]) -> String {
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
+    let utf16 = b.starts_with(&[0xFF, 0xFE]) || (b.len() >= 4 && b.iter().skip(1).step_by(2).filter(|&&c| c == 0).count() * 2 > b.len() / 2);
+    if utf16 {
+        let b = b.strip_prefix(&[0xFF, 0xFE]).unwrap_or(b);
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units).replace('\0', "")
+    } else {
+        String::from_utf8_lossy(b).into_owned()
+    }
+}
+
+/// The first line with text in it, trimmed.
+pub fn first_line(s: &str) -> &str {
+    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+/// The first dotted version number in a line ("git version 2.45.1.windows.1" gives "2.45.1",
+/// "go version go1.22.0 windows/amd64" gives "1.22.0").
+pub fn extract_version(s: &str) -> Option<String> {
+    let c: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            let mut parts = 1;
+            while end < c.len() && c[end].is_ascii_digit() {
+                end += 1;
+            }
+            while end + 1 < c.len() && c[end] == '.' && c[end + 1].is_ascii_digit() {
+                end += 1;
+                while end < c.len() && c[end].is_ascii_digit() {
+                    end += 1;
+                }
+                parts += 1;
+            }
+            if parts >= 2 {
+                return Some(c[start..end].iter().collect());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// A file (or an app execution alias such as WindowsApps\python.exe) at `p`: not a folder.
+/// `symlink_metadata` so a reparse point that cannot be followed still counts.
+fn file_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
+}
+
+/// A developer tool the Tools view looks for.
+pub struct ToolSpec {
+    pub label: &'static str,
+    pub cmd: &'static str,
+    pub args: &'static [&'static str],
+}
+
+pub const TOOLS: &[ToolSpec] = &[
+    ToolSpec { label: "Git", cmd: "git", args: &["--version"] },
+    ToolSpec { label: "Node.js", cmd: "node", args: &["--version"] },
+    ToolSpec { label: "npm", cmd: "npm", args: &["--version"] },
+    ToolSpec { label: "Python", cmd: "python", args: &["--version"] },
+    ToolSpec { label: "rustc", cmd: "rustc", args: &["--version"] },
+    ToolSpec { label: "Cargo", cmd: "cargo", args: &["--version"] },
+    ToolSpec { label: "Java", cmd: "java", args: &["-version"] },
+    ToolSpec { label: "Go", cmd: "go", args: &["version"] },
+    ToolSpec { label: "Docker", cmd: "docker", args: &["--version"] },
+    ToolSpec { label: ".NET", cmd: "dotnet", args: &["--version"] },
+    ToolSpec { label: "WSL", cmd: "wsl", args: &["--version"] },
+];
+
+/// How long one tool's version command may run.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolStatus {
+    Running,
+    NotFound,
+    /// Ran: `version` when one was found in the output, `line` the first line of it.
+    Done { path: PathBuf, version: Option<String>, line: String, code: Option<i32> },
+    Timeout { path: PathBuf },
+    Failed { path: PathBuf, err: String },
+}
+
+/// Runs `path args` with no window and no input, and gives (exit code, stdout, stderr), or None
+/// when it is still running after `limit` (it is then killed; it is our own child process).
+fn run_with_timeout(path: &Path, args: &[&str], limit: Duration) -> Result<Option<(Option<i32>, Vec<u8>, Vec<u8>)>, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(path);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let ho = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let he = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let start = std::time::Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code(),
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The readers may wait on a grandchild that keeps the pipe: leave them.
+                return Ok(None);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok(Some((code, ho.join().unwrap_or_default(), he.join().unwrap_or_default())))
+}
+
+/// Finds `tool` on PATH and runs its version command.
+fn probe(tool: &ToolSpec, dirs: &[String], pathext: &[String]) -> ToolStatus {
+    let Some(hit) = which(tool.cmd, dirs, pathext, file_exists).into_iter().find(|h| h.runnable) else {
+        return ToolStatus::NotFound;
+    };
+    match run_with_timeout(&hit.path, tool.args, TOOL_TIMEOUT) {
+        Err(err) => ToolStatus::Failed { path: hit.path, err },
+        Ok(None) => ToolStatus::Timeout { path: hit.path },
+        Ok(Some((code, out, err))) => {
+            let mut text = decode_output(&out);
+            if first_line(&text).is_empty() {
+                text = decode_output(&err);
+            }
+            let line = first_line(&text).to_string();
+            let version = if code == Some(0) { extract_version(&line).or_else(|| extract_version(&text)) } else { None };
+            ToolStatus::Done { path: hit.path, version, line, code }
+        }
+    }
+}
+
+/// The values of an Environment key, read-only.
+#[cfg(windows)]
+mod reg {
+    use super::RegVal;
+
+    type Hkey = isize;
+    // The predefined keys are sign-extended 32-bit values.
+    pub const HKCU: Hkey = 0x8000_0001u32 as i32 as isize;
+    pub const HKLM: Hkey = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x2_0019;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(key: Hkey, sub: *const u16, options: u32, sam: u32, out: *mut Hkey) -> i32;
+        fn RegEnumValueW(key: Hkey, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, ty: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+        fn RegCloseKey(key: Hkey) -> i32;
+    }
+
+    /// The string values (REG_SZ, REG_EXPAND_SZ) of `root\sub`.
+    pub fn read(root: Hkey, sub: &str) -> Result<Vec<RegVal>, String> {
+        let wide: Vec<u16> = sub.encode_utf16().chain(Some(0)).collect();
+        let mut key: Hkey = 0;
+        // SAFETY: `wide` is NUL-terminated and `key` is a valid out pointer.
+        let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        let mut out = Vec::new();
+        let mut name = vec![0u16; 16_384];
+        let mut data = vec![0u8; 64 * 1024];
+        let mut index = 0u32;
+        let result = loop {
+            let mut name_len = name.len() as u32;
+            let mut data_len = data.len() as u32;
+            let mut ty = 0u32;
+            // SAFETY: the buffers are as long as the lengths passed; the key is open.
+            let rc = unsafe { RegEnumValueW(key, index, name.as_mut_ptr(), &mut name_len, std::ptr::null_mut(), &mut ty, data.as_mut_ptr(), &mut data_len) };
+            match rc {
+                ERROR_SUCCESS => {}
+                ERROR_NO_MORE_ITEMS => break Ok(out),
+                ERROR_MORE_DATA if data.len() < 16 * 1024 * 1024 => {
+                    data.resize(data.len() * 4, 0);
+                    continue;
+                }
+                rc => break Err(std::io::Error::from_raw_os_error(rc).to_string()),
+            }
+            index += 1;
+            if ty != REG_SZ && ty != REG_EXPAND_SZ {
+                continue;
+            }
+            let n = String::from_utf16_lossy(&name[..name_len as usize]);
+            let units: Vec<u16> = data[..data_len as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            out.push(RegVal { name: n, value: String::from_utf16_lossy(&units[..end]), expand: ty == REG_EXPAND_SZ });
+        };
+        // SAFETY: `key` was opened above.
+        unsafe { RegCloseKey(key) };
+        result
+    }
+}
+
+const USER_KEY: &str = r"Environment";
+const SYSTEM_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+/// (user values, system values, errors) from the two Environment keys.
+fn read_registry() -> (Vec<RegVal>, Vec<RegVal>, Vec<String>) {
+    #[cfg(windows)]
+    {
+        let mut errs = Vec::new();
+        let user = reg::read(reg::HKCU, USER_KEY).unwrap_or_else(|e| {
+            errs.push(format!("HKCU\\{USER_KEY}: {e}"));
+            Vec::new()
+        });
+        let sys = reg::read(reg::HKLM, SYSTEM_KEY).unwrap_or_else(|e| {
+            errs.push(format!("HKLM\\{SYSTEM_KEY}: {e}"));
+            Vec::new()
+        });
+        (user, sys, errs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (USER_KEY, SYSTEM_KEY);
+        (Vec::new(), Vec::new(), Vec::new())
+    }
+}
+
+/// A process value and a registry value mean the same: equal without case, or the same existing
+/// file or folder (TEMP is often an 8.3 short name in the process, a long one in the registry).
+fn same_value(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase() {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() || a.contains(';') || b.contains(';') {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// One PATH entry, analysed.
+#[derive(Clone, Debug)]
+pub struct PathEntry {
+    /// As written in PATH.
+    pub raw: String,
+    /// With `%NAME%` expanded: the folder searched.
+    pub dir: String,
+    pub exists: bool,
+    pub dup_of: Option<usize>,
+    pub shadowed: Vec<(String, usize)>,
+    pub commands: usize,
+    pub source: Source,
+}
+
+/// Everything read in one go, off the UI thread.
+pub struct Snapshot {
+    pub vars: Vec<VarRow>,
+    pub path: Vec<PathEntry>,
+    pub pathext: Vec<String>,
+    pub errors: Vec<String>,
+    pub at: String,
+    pub took_ms: u128,
+}
+
+impl Snapshot {
+    /// The folders searched, in order.
+    pub fn dirs(&self) -> Vec<String> {
+        self.path.iter().map(|e| e.dir.clone()).collect()
+    }
+}
+
+fn load() -> Snapshot {
+    let t0 = std::time::Instant::now();
+    let proc_vars: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+    let env: HashMap<String, String> = proc_vars.iter().map(|(k, v)| (k.to_uppercase(), v.clone())).collect();
+    let lookup = |n: &str| env.get(&n.to_uppercase()).cloned();
+    let (user, sys, errors) = read_registry();
+    let vars = classify(&proc_vars, &user, &sys, same_value);
+
+    let pathext = parse_pathext(env.get("PATHEXT").map(String::as_str));
+    let raws = split_path(env.get("PATH").map(String::as_str).unwrap_or(""));
+    let dirs: Vec<String> = raws.iter().map(|r| expand_env(r, lookup)).collect();
+    let dups = duplicates(&dirs);
+    let reg_path = |vals: &[RegVal]| -> Vec<String> {
+        vals.iter().filter(|r| r.name.eq_ignore_ascii_case("PATH")).flat_map(|r| split_path(&if r.expand { expand_env(&r.value, lookup) } else { r.value.clone() })).collect()
+    };
+    let sources = path_sources(&dirs, &reg_path(&user), &reg_path(&sys));
+    let mut exists = Vec::with_capacity(dirs.len());
+    let listing: Vec<Vec<String>> = dirs
+        .iter()
+        .zip(&dups)
+        .map(|(d, dup)| {
+            let is_dir = Path::new(d).is_dir();
+            exists.push(is_dir);
+            if dup.is_some() || !is_dir {
+                return Vec::new();
+            }
+            std::fs::read_dir(d)
+                .map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| !t.is_dir()).unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let shadow = shadowed(&listing, &dups, &pathext);
+    let path = raws
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw)| PathEntry {
+            raw,
+            dir: dirs[i].clone(),
+            exists: exists[i],
+            dup_of: dups[i],
+            shadowed: shadow[i].clone(),
+            commands: listing[i].iter().filter(|f| is_command(f, &pathext)).count(),
+            source: sources[i],
+        })
+        .collect();
+    Snapshot { vars, path, pathext, errors, at: chrono::Local::now().format("%H:%M:%S").to_string(), took_ms: t0.elapsed().as_millis() }
+}
+
+// ============================== UI ==============================
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+
+const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
+const ROW_H: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Vars,
+    Path,
+    Which,
+    Tools,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum OriginFilter {
+    #[default]
+    All,
+    User,
+    System,
+    Process,
+}
+
+#[derive(Default)]
+pub struct State {
+    tab: Tab,
+    snap: Option<Arc<Snapshot>>,
+    load_rx: Option<Receiver<Snapshot>>,
+
+    search: String,
+    origin: OriginFilter,
+    reveal_all: bool,
+    revealed: HashSet<String>,
+    open_var: Option<String>,
+
+    path_problems: bool,
+    open_path: Option<usize>,
+
+    which_q: String,
+    which_for: String,
+    which_rx: Option<Receiver<(String, Vec<Hit>)>>,
+    which_res: Option<(String, Vec<Hit>)>,
+    which_focus: bool,
+
+    tools: Vec<ToolStatus>,
+    tools_rx: Option<Receiver<(usize, ToolStatus)>>,
+
+    focus_search: bool,
+}
+
+fn copy(ctx: &egui::Context, text: impl Into<String>, what: String) {
+    ctx.copy_text(text.into());
+    kit::toast(ctx, kit::Kind::Ok, what);
+}
+
+fn origin_label(o: Origin) -> &'static str {
+    match o {
+        Origin::User => t("Người dùng"),
+        Origin::System => t("Hệ thống"),
+        Origin::UserOverSystem => t("Người dùng ⟶ ghi đè"),
+        Origin::Merged => t("Hệ thống + Người dùng"),
+        Origin::Process => t("Tiến trình"),
+    }
+}
+
+fn origin_tip(o: Origin) -> &'static str {
+    match o {
+        Origin::User => t("Đặt trong HKCU\\Environment (biến của người dùng)."),
+        Origin::System => t("Đặt trong HKLM\\…\\Session Manager\\Environment (biến của hệ thống)."),
+        Origin::UserOverSystem => t("Có ở cả người dùng và hệ thống: giá trị của người dùng được dùng."),
+        Origin::Merged => t("Windows ghép giá trị hệ thống rồi đến giá trị người dùng."),
+        Origin::Process => t("Không có trong registry: do Windows hoặc chương trình mở DevSuite đặt."),
+    }
+}
+
+fn source_label(s: Source) -> &'static str {
+    match s {
+        Source::User => t("Người dùng"),
+        Source::System => t("Hệ thống"),
+        Source::Process => t("Tiến trình"),
+    }
+}
+
+/// A small rounded label painted at `pos` (left-centre), returning its width.
+fn paint_badge(ui: &egui::Ui, p: &Palette, pos: egui::Pos2, text: &str, color: Color32) -> f32 {
+    let font = egui::FontId::proportional(11.0);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let r = egui::Rect::from_min_size(egui::pos2(pos.x, pos.y - 9.0), egui::vec2(g.size().x + 12.0, 18.0));
+    ui.painter().rect_filled(r, 9.0, kit::mix(p.bg, color, if p.dark { 0.2 } else { 0.12 }));
+    ui.painter().galley(egui::pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, color);
+    r.width()
+}
+
+fn badge_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), Color32::WHITE).size().x) + 12.0
+}
+
+/// Cuts `text` to `width` in `font`.
+fn elide_font(ui: &egui::Ui, text: &str, width: f32, font: &egui::FontId) -> String {
+    kit::elide_with(text, width, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// The search field: a 30 px rounded box with a magnifier and a clear button.
+fn search_box(ui: &mut egui::Ui, p: &Palette, text: &mut String, hint: &str, width: f32, focus: bool) -> egui::Response {
+    let mut resp = None;
+    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+        ui.set_width(width - 16.0);
+        ui.set_height(28.0);
+        ui.horizontal_centered(|ui| {
+            crate::icons::show(ui, "search", 14.0, p.fg3);
+            let clear_w = if text.is_empty() { 0.0 } else { 26.0 };
+            let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
+            if focus {
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                text.clear();
+            }
+            if !text.is_empty() && kit::icon_btn(ui, p, "close", t("Xoá")).clicked() {
+                text.clear();
+            }
+            resp = Some(r);
+        });
+    });
+    resp.expect("search box drawn")
+}
+
+/// A row's background: hover and open states, edge to edge.
+fn row_bg(ui: &egui::Ui, p: &Palette, rect: egui::Rect, resp: &egui::Response, open: bool) {
+    let (h, _) = kit::anim(ui, resp);
+    if open {
+        ui.painter().rect_filled(rect, 6.0, p.sel.gamma_multiply(if p.dark { 0.5 } else { 0.6 }));
+    } else if h > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, p.bg2.gamma_multiply(h));
+    }
+}
+
+/// A child Ui over the right end of a row, laid out right to left, for its buttons.
+fn row_buttons(ui: &mut egui::Ui, rect: egui::Rect, width: f32) -> egui::Ui {
+    let r = egui::Rect::from_min_max(egui::pos2(rect.right() - width, rect.top()), rect.right_bottom());
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    c.spacing_mut().item_spacing.x = 2.0;
+    c
+}
+
+fn open_folder(ctx: &egui::Context, dir: &str) {
+    if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
+        kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được thư mục: {e}")));
+    }
+}
+
+fn reveal_file(ctx: &egui::Context, path: &Path) {
+    #[cfg(windows)]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()
+    };
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+    if let Err(e) = r {
+        kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được thư mục: {e}")));
+    }
+}
+
+fn open_env_dialog(ctx: &egui::Context) {
+    match std::process::Command::new("rundll32.exe").arg("sysdm.cpl,EditEnvironmentVariables").spawn() {
+        Ok(_) => kit::toast(ctx, kit::Kind::Info, t("Sau khi lưu thay đổi, mở lại DevSuite để nhận biến mới.")),
+        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được hộp thoại Biến môi trường: {e}"))),
+    }
+}
+
+impl State {
+    fn reload(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(load());
+            ctx.request_repaint();
+        });
+        self.load_rx = Some(rx);
+        // The which result and the tools depend on PATH: run them again on the new snapshot.
+        self.which_for.clear();
+        self.which_res = None;
+        if !self.tools.is_empty() {
+            self.tools.clear();
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.load_rx {
+            match rx.try_recv() {
+                Ok(s) => {
+                    self.snap = Some(Arc::new(s));
+                    self.load_rx = None;
+                    if self.open_path.is_some_and(|i| i >= self.snap.as_ref().map_or(0, |s| s.path.len())) {
+                        self.open_path = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.load_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.which_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    if r.0 == self.which_for {
+                        self.which_res = Some(r);
+                        self.which_rx = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.which_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.tools_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok((i, s)) => {
+                        if let Some(slot) = self.tools.get_mut(i) {
+                            *slot = s;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.tools_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ctx;
+    }
+
+    fn start_tools(&mut self, ctx: &egui::Context) {
+        let Some(s) = &self.snap else { return };
+        let dirs = Arc::new(s.dirs());
+        let pathext = Arc::new(s.pathext.clone());
+        let (tx, rx) = mpsc::channel();
+        self.tools = vec![ToolStatus::Running; TOOLS.len()];
+        for i in 0..TOOLS.len() {
+            let (tx, dirs, pathext, ctx) = (tx.clone(), dirs.clone(), pathext.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let st = probe(&TOOLS[i], &dirs, &pathext);
+                let _ = tx.send((i, st));
+                ctx.request_repaint();
+            });
+        }
+        self.tools_rx = Some(rx);
+    }
+
+    fn start_which(&mut self, ctx: &egui::Context) {
+        let q = self.which_q.trim().to_string();
+        if q == self.which_for {
+            return;
+        }
+        self.which_for = q.clone();
+        if q.is_empty() {
+            self.which_res = None;
+            self.which_rx = None;
+            return;
+        }
+        let Some(s) = &self.snap else { return };
+        let (dirs, pathext) = (s.dirs(), s.pathext.clone());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let hits = which(&q, &dirs, &pathext, file_exists);
+            let _ = tx.send((q, hits));
+            ctx.request_repaint();
+        });
+        self.which_rx = Some(rx);
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        if self.snap.is_none() && self.load_rx.is_none() {
+            self.reload(&ctx);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            if self.tab == Tab::Path || self.tab == Tab::Tools {
+                self.tab = Tab::Vars;
+            }
+            self.focus_search = true;
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            self.reload(&ctx);
+        }
+
+        self.toolbar(ui, p, &ctx);
+        let Some(snap) = self.snap.clone() else {
+            kit::loading(ui, p, t("Đang đọc biến môi trường…"));
+            return;
+        };
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for e in &snap.errors {
+                ui.label(RichText::new(tf(format!("Không đọc được registry: {e}"))).size(12.0).color(kit::RED));
+            }
+            match self.tab {
+                Tab::Vars => self.vars_ui(ui, p, &ctx, &snap),
+                Tab::Path => self.path_ui(ui, p, &ctx, &snap),
+                Tab::Which => self.which_ui(ui, p, &ctx, &snap),
+                Tab::Tools => self.tools_ui(ui, p, &ctx, &snap),
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let (nv, np) = self.snap.as_ref().map_or((0, 0), |s| (s.vars.len(), s.path.len()));
+        let narrow = ui.available_width() < 640.0;
+        kit::toolbar_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                let l_vars = if nv > 0 { tf(format!("Biến ({nv})")) } else { t("Biến").to_string() };
+                let l_path = if np > 0 { format!("PATH ({np})") } else { "PATH".to_string() };
+                let before = self.tab;
+                kit::tabs(ui, p, &mut self.tab, &[(Tab::Vars, &l_vars), (Tab::Path, &l_path), (Tab::Which, t("Tìm lệnh")), (Tab::Tools, t("Công cụ"))]);
+                if self.tab != before && self.tab == Tab::Which {
+                    self.which_focus = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let open_label = if narrow { "" } else { t("Mở Biến môi trường của Windows") };
+                    if kit::btn(ui, p, "external", open_label).on_hover_text(t("Mở hộp thoại Biến môi trường của Windows để sửa biến (DevSuite chỉ đọc).")).clicked() {
+                        open_env_dialog(ctx);
+                    }
+                    let busy = self.load_rx.is_some();
+                    let r = kit::btn(ui, p, "refresh", "").on_hover_text(t("Đọc lại (F5)"));
+                    if r.clicked() && !busy {
+                        self.reload(ctx);
+                    }
+                    if busy {
+                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    }
+                });
+            });
+        });
+        ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom(), Stroke::new(1.0, p.border));
+    }
+
+    // ---------- variables ----------
+
+    fn vars_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
+        let w = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let sw = if w < 560.0 { w } else { (w - 330.0).clamp(200.0, 460.0) };
+            let focus = std::mem::take(&mut self.focus_search);
+            search_box(ui, p, &mut self.search, t("Tìm theo tên hoặc giá trị (Ctrl+F)"), sw, focus);
+            kit::seg(ui, p, &mut self.origin, &[(OriginFilter::All, t("Tất cả")), (OriginFilter::User, t("Người dùng")), (OriginFilter::System, t("Hệ thống")), (OriginFilter::Process, t("Tiến trình"))]);
+            let (icon, tip) = if self.reveal_all { ("eye-off", t("Ẩn mọi giá trị bí mật")) } else { ("eye", t("Hiện mọi giá trị bí mật")) };
+            if kit::icon_btn_on(ui, p, icon, tip, self.reveal_all).clicked() {
+                self.reveal_all = !self.reveal_all;
+                if !self.reveal_all {
+                    self.revealed.clear();
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let rows: Vec<&VarRow> = snap
+            .vars
+            .iter()
+            .filter(|r| match self.origin {
+                OriginFilter::All => true,
+                OriginFilter::User => matches!(r.origin, Origin::User | Origin::UserOverSystem | Origin::Merged),
+                OriginFilter::System => matches!(r.origin, Origin::System | Origin::UserOverSystem | Origin::Merged),
+                OriginFilter::Process => r.origin == Origin::Process,
+            })
+            .filter(|r| var_matches(&r.name, &r.value, &self.search, self.reveal_all || self.revealed.contains(&r.name)))
+            .collect();
+        let secrets = snap.vars.iter().filter(|r| is_secret(&r.name)).count();
+        let stale = snap.vars.iter().filter(|r| r.sync != SyncState::Same).count();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.label(RichText::new(tf(format!("{} / {} biến", rows.len(), snap.vars.len()))).size(12.0).color(p.fg2));
+            if secrets > 0 {
+                let s = if self.reveal_all { tf(format!("{secrets} bí mật đang hiện")) } else { tf(format!("{secrets} bí mật được ẩn")) };
+                ui.label(RichText::new(s).size(12.0).color(p.fg3));
+            }
+            ui.label(RichText::new(tf(format!("Đọc lúc {} · {} ms", snap.at, snap.took_ms))).size(12.0).color(p.fg3));
+        });
+        if stale > 0 {
+            ui.add_space(4.0);
+            egui::Frame::new().fill(kit::mix(p.bg, AMBER, 0.12)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    crate::icons::show(ui, "info", 14.0, AMBER);
+                    ui.label(RichText::new(tf(format!("{stale} biến khác với registry. DevSuite nhận biến môi trường lúc khởi động: mở lại DevSuite để dùng giá trị mới."))).size(12.0).color(p.fg));
+                });
+            });
+        }
+        ui.add_space(6.0);
+
+        if rows.is_empty() {
+            kit::empty_state(ui, p, "search", RichText::new(t("Không có biến nào khớp")).size(15.0).color(p.fg), t("Thử từ khoá khác hoặc chọn \"Tất cả\"."), |ui| {
+                if kit::btn(ui, p, "close", t("Xoá bộ lọc")).clicked() {
+                    self.search.clear();
+                    self.origin = OriginFilter::All;
+                }
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for r in rows {
+                self.var_row(ui, p, ctx, r);
+            }
+        });
+    }
+
+    fn var_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow) {
+        let w = ui.available_width();
+        let open = self.open_var.as_deref() == Some(r.name.as_str());
+        let secret = is_secret(&r.name);
+        let reveal = self.reveal_all || self.revealed.contains(&r.name);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+        row_bg(ui, p, rect, &resp, open);
+        let mono = egui::FontId::monospace(12.5);
+        let btn_w = if secret { 82.0 } else { 56.0 };
+        let badge = origin_label(r.origin);
+        let show_badge = w > 520.0;
+        let bw = if show_badge { badge_width(ui, badge) + 8.0 } else { 0.0 };
+        let name_w = (w * 0.32).clamp(90.0, 260.0);
+        let x = rect.left() + 8.0;
+        let cy = rect.center().y;
+        let name_col = match r.sync {
+            SyncState::Same => p.fg,
+            _ => AMBER,
+        };
+        let name = elide_font(ui, &r.name, name_w - 12.0, &mono);
+        ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, name, mono.clone(), name_col);
+        let vx = x + name_w;
+        let vw = (rect.right() - btn_w - bw - vx - 8.0).max(0.0);
+        let shown = shown_value(&r.name, &r.value, reveal);
+        let first = shown.lines().next().unwrap_or("");
+        let val = if shown.is_empty() { t("(trống)").to_string() } else { elide_font(ui, first, vw, &mono) };
+        ui.painter().text(egui::pos2(vx, cy), egui::Align2::LEFT_CENTER, val, mono, if shown.is_empty() { p.fg3 } else { p.fg2 });
+        if show_badge {
+            let col = match r.origin {
+                Origin::User | Origin::UserOverSystem => p.accent,
+                Origin::Merged => p.accent,
+                Origin::System => p.fg2,
+                Origin::Process => p.fg3,
+            };
+            let bx = rect.right() - btn_w - bw;
+            let br = egui::Rect::from_min_size(egui::pos2(bx, rect.top()), egui::vec2(bw, ROW_H));
+            paint_badge(ui, p, egui::pos2(bx, cy), badge, col);
+            ui.interact(br, resp.id.with("badge"), Sense::hover()).on_hover_text(origin_tip(r.origin));
+        }
+        let mut b = row_buttons(ui, rect, btn_w);
+        if kit::icon_btn(&mut b, p, "copy", t("Sao chép giá trị")).clicked() {
+            copy(ctx, r.value.clone(), tf(format!("Đã sao chép giá trị của {}", r.name)));
+        }
+        if kit::icon_btn(&mut b, p, "type", t("Sao chép tên")).clicked() {
+            copy(ctx, r.name.clone(), tf(format!("Đã sao chép tên {}", r.name)));
+        }
+        if secret {
+            let (icon, tip) = if reveal { ("eye-off", t("Ẩn giá trị")) } else { ("eye", t("Hiện giá trị")) };
+            if kit::icon_btn_on(&mut b, p, icon, tip, reveal).clicked() {
+                if reveal {
+                    self.revealed.remove(&r.name);
+                    if self.reveal_all {
+                        self.reveal_all = false;
+                        // Keep the others revealed: only this one goes back to hidden.
+                        for v in self.snap.as_ref().map(|s| s.vars.as_slice()).unwrap_or(&[]) {
+                            if is_secret(&v.name) && v.name != r.name {
+                                self.revealed.insert(v.name.clone());
+                            }
+                        }
+                    }
+                } else {
+                    self.revealed.insert(r.name.clone());
+                }
+            }
+        }
+        if resp.clicked() {
+            self.open_var = if open { None } else { Some(r.name.clone()) };
+        }
+        let resp = match &r.sync {
+            SyncState::Changed(_) => resp.on_hover_text(t("Giá trị trong registry khác giá trị DevSuite đang dùng.")),
+            SyncState::NotLoaded => resp.on_hover_text(t("Có trong registry nhưng DevSuite chưa nạp: mở lại DevSuite.")),
+            SyncState::Same => resp,
+        };
+        let _ = resp;
+        if open {
+            self.var_details(ui, p, ctx, r, reveal);
+        }
+    }
+
+    fn var_details(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, reveal: bool) {
+        egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).outer_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&r.name).monospace().strong().color(p.fg));
+                ui.label(RichText::new(origin_label(r.origin)).size(12.0).color(p.fg2)).on_hover_text(origin_tip(r.origin));
+                match &r.sync {
+                    SyncState::Changed(_) => {
+                        ui.label(RichText::new(t("Khác registry")).size(12.0).color(AMBER));
+                    }
+                    SyncState::NotLoaded => {
+                        ui.label(RichText::new(t("Chưa nạp vào DevSuite")).size(12.0).color(AMBER));
+                    }
+                    SyncState::Same => {}
+                }
+            });
+            ui.add_space(4.0);
+            let shown = shown_value(&r.name, &r.value, reveal);
+            let parts = split_path(shown);
+            if shown.contains(';') && parts.len() > 1 {
+                for (i, part) in parts.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{:>2}", i + 1)).monospace().color(p.fg3));
+                        ui.add(egui::Label::new(RichText::new(part).monospace().color(p.fg)).wrap());
+                    });
+                }
+            } else if shown.is_empty() {
+                ui.label(RichText::new(t("(trống)")).color(p.fg3));
+            } else {
+                ui.add(egui::Label::new(RichText::new(shown).monospace().color(p.fg)).wrap());
+            }
+            if let SyncState::Changed(reg) = &r.sync {
+                ui.add_space(6.0);
+                ui.label(RichText::new(t("Giá trị trong registry:")).size(12.0).color(p.fg2));
+                ui.add(egui::Label::new(RichText::new(shown_value(&r.name, reg, reveal)).monospace().color(p.fg2)).wrap());
+            }
+            if r.name.eq_ignore_ascii_case("PATH") {
+                ui.add_space(6.0);
+                if kit::btn(ui, p, "arrow-right", t("Xem trong thẻ PATH")).clicked() {
+                    self.tab = Tab::Path;
+                }
+            }
+            let _ = ctx;
+        });
+    }
+
+    // ---------- PATH ----------
+
+    fn path_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
+        let missing = snap.path.iter().filter(|e| !e.exists).count();
+        let dups = snap.path.iter().filter(|e| e.dup_of.is_some()).count();
+        let shadow = snap.path.iter().filter(|e| !e.shadowed.is_empty()).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
+            if kit::btn(ui, p, "copy", t("Sao chép PATH")).on_hover_text(t("Sao chép mỗi mục trên một dòng")).clicked() {
+                let text = snap.path.iter().map(|e| e.raw.as_str()).collect::<Vec<_>>().join("\r\n");
+                copy(ctx, text, t("Đã sao chép PATH").to_string());
+            }
+            ui.add_space(6.0);
+            let chip = |ui: &mut egui::Ui, n: usize, label: String, col: Color32| {
+                let c = if n == 0 { p.fg3 } else { col };
+                ui.label(RichText::new(label).size(12.0).color(c));
+            };
+            ui.label(RichText::new(tf(format!("{} mục", snap.path.len()))).size(12.0).color(p.fg2));
+            chip(ui, missing, tf(format!("{missing} thư mục không tồn tại")), kit::RED);
+            chip(ui, dups, tf(format!("{dups} mục trùng")), AMBER);
+            chip(ui, shadow, tf(format!("{shadow} mục có lệnh bị che")), AMBER);
+        });
+        ui.add_space(8.0);
+        if snap.path.is_empty() {
+            kit::empty_state(ui, p, "folder", RichText::new(t("PATH đang trống")).size(15.0).color(p.fg), t("Tiến trình DevSuite không có biến PATH."), |_| {});
+            return;
+        }
+        let rows: Vec<usize> = (0..snap.path.len()).filter(|&i| !self.path_problems || { let e = &snap.path[i]; !e.exists || e.dup_of.is_some() || !e.shadowed.is_empty() }).collect();
+        if rows.is_empty() {
+            kit::empty_state(ui, p, "ok", RichText::new(t("PATH không có vấn đề")).size(15.0).color(p.fg), t("Mọi thư mục đều tồn tại, không trùng và không có lệnh bị che."), |_| {});
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for i in rows {
+                self.path_row(ui, p, ctx, snap, i);
+            }
+        });
+    }
+
+    fn path_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot, i: usize) {
+        let e = &snap.path[i];
+        let w = ui.available_width();
+        let open = self.open_path == Some(i);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+        row_bg(ui, p, rect, &resp, open);
+        let cy = rect.center().y;
+        let mono = egui::FontId::monospace(12.5);
+        ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
+        let (icon, col, tip) = if !e.exists {
+            ("alert", kit::RED, t("Thư mục không tồn tại"))
+        } else if e.dup_of.is_some() {
+            ("copy", AMBER, t("Trùng với một mục phía trước"))
+        } else if !e.shadowed.is_empty() {
+            ("eye-off", AMBER, t("Có lệnh bị mục phía trước che"))
+        } else {
+            ("check", kit::GREEN, t("Không có vấn đề"))
+        };
+        let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
+        crate::icons::paint(ui, ir, icon, 14.0, col);
+        ui.interact(ir.expand(4.0), resp.id.with("flag"), Sense::hover()).on_hover_text(tip);
+        let btn_w = 56.0;
+        let show_badge = w > 480.0;
+        let badge = source_label(e.source);
+        let bw = if show_badge { badge_width(ui, badge) + 8.0 } else { 0.0 };
+        let mut flags = Vec::new();
+        if let Some(j) = e.dup_of {
+            flags.push(tf(format!("trùng #{}", j + 1)));
+        }
+        if !e.shadowed.is_empty() {
+            flags.push(tf(format!("{} lệnh bị che", e.shadowed.len())));
+        }
+        let flag_text = flags.join(" · ");
+        let fw = if flag_text.is_empty() || w < 420.0 { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(flag_text.clone(), egui::FontId::proportional(11.5), p.fg3).size().x) + 12.0 };
+        let px = rect.left() + 60.0;
+        let pw = (rect.right() - btn_w - bw - fw - px - 6.0).max(0.0);
+        let text = if e.raw != e.dir { &e.raw } else { &e.dir };
+        let shown = elide_font(ui, text, pw, &mono);
+        let tc = if !e.exists { kit::RED } else if e.dup_of.is_some() { p.fg3 } else { p.fg };
+        ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, shown, mono, tc);
+        if fw > 0.0 {
+            ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &flag_text, egui::FontId::proportional(11.5), AMBER);
+        }
+        if show_badge {
+            let col = match e.source {
+                Source::User => p.accent,
+                Source::System => p.fg2,
+                Source::Process => p.fg3,
+            };
+            paint_badge(ui, p, egui::pos2(rect.right() - btn_w - bw, cy), badge, col);
+        }
+        let mut b = row_buttons(ui, rect, btn_w);
+        if kit::icon_btn(&mut b, p, "copy", t("Sao chép đường dẫn")).clicked() {
+            copy(ctx, e.dir.clone(), t("Đã sao chép đường dẫn").to_string());
+        }
+        b.add_enabled_ui(e.exists, |b| {
+            if kit::icon_btn(b, p, "folder", t("Mở trong Explorer")).clicked() {
+                open_folder(ctx, &e.dir);
+            }
+        });
+        if resp.clicked() {
+            self.open_path = if open { None } else { Some(i) };
+        }
+        if open {
+            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).outer_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(&e.dir).monospace().color(p.fg)).wrap());
+                if e.raw != e.dir {
+                    ui.label(RichText::new(tf(format!("Ghi trong PATH: {}", e.raw))).size(12.0).color(p.fg2));
+                }
+                ui.label(RichText::new(tf(format!("Nguồn: {}", source_label(e.source)))).size(12.0).color(p.fg2));
+                if !e.exists {
+                    ui.label(RichText::new(t("Thư mục không tồn tại: Windows bỏ qua mục này.")).size(12.0).color(kit::RED));
+                }
+                if let Some(j) = e.dup_of {
+                    ui.label(RichText::new(tf(format!("Trùng với mục #{}: lần xuất hiện này không có tác dụng.", j + 1))).size(12.0).color(AMBER));
+                } else if e.exists {
+                    ui.label(RichText::new(tf(format!("{} lệnh chạy được (theo PATHEXT).", e.commands))).size(12.0).color(p.fg2));
+                }
+                if !e.shadowed.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t("Lệnh bị mục phía trước che (Windows chạy bản ở mục kia):")).size(12.0).color(p.fg2));
+                    const MAX: usize = 40;
+                    for (f, wi) in e.shadowed.iter().take(MAX) {
+                        let wdir = snap.path.get(*wi).map(|w| w.dir.as_str()).unwrap_or("");
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(f).monospace().color(p.fg));
+                            ui.label(RichText::new(format!("→ #{} {}", wi + 1, wdir)).size(12.0).color(p.fg3));
+                        });
+                    }
+                    if e.shadowed.len() > MAX {
+                        ui.label(RichText::new(tf(format!("… và {} lệnh nữa", e.shadowed.len() - MAX))).size(12.0).color(p.fg3));
+                    }
+                }
+            });
+        }
+    }
+
+    // ---------- which ----------
+
+    fn which_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
+        let w = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let focus = std::mem::take(&mut self.which_focus) | std::mem::take(&mut self.focus_search);
+            search_box(ui, p, &mut self.which_q, t("Tên lệnh, ví dụ git"), if w < 520.0 { w } else { (w - 300.0).clamp(220.0, 420.0) }, focus);
+            for c in ["git", "node", "python", "cargo", "npm"] {
+                if kit::btn(ui, p, "", c).clicked() {
+                    self.which_q = c.to_string();
+                }
+            }
+        });
+        self.start_which(ctx);
+        ui.add_space(6.0);
+        ui.label(RichText::new(tf(format!("PATHEXT: {}", snap.pathext.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(" ")))).size(12.0).color(p.fg3));
+        ui.add_space(6.0);
+        if self.which_for.is_empty() {
+            kit::empty_state(ui, p, "search", RichText::new(t("Tìm một lệnh trong PATH")).size(15.0).color(p.fg), t("Gõ tên lệnh để xem mọi tệp khớp theo thứ tự PATH và PATHEXT."), |_| {});
+            return;
+        }
+        let Some((q, hits)) = self.which_res.as_ref().filter(|r| r.0 == self.which_for) else {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(t("Đang tìm…")).color(p.fg2));
+            });
+            return;
+        };
+        if hits.is_empty() {
+            kit::empty_state(ui, p, "search", RichText::new(tf(format!("Không tìm thấy \"{q}\" trong PATH"))).size(15.0).color(p.fg), t("Lệnh chưa được cài, hoặc thư mục của nó chưa có trong PATH."), |_| {});
+            return;
+        }
+        let winner = hits.iter().position(|h| h.runnable);
+        let count = hits.len();
+        ui.label(RichText::new(tf(format!("{count} kết quả cho \"{q}\""))).size(12.0).color(p.fg2));
+        ui.add_space(4.0);
+        let hits = hits.clone();
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for (k, h) in hits.iter().enumerate() {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
+                row_bg(ui, p, rect, &resp, false);
+                let cy = rect.center().y;
+                let (label, col) = if Some(k) == winner {
+                    (t("Được dùng"), kit::GREEN)
+                } else if !h.runnable {
+                    (t("Không chạy trực tiếp"), AMBER)
+                } else {
+                    (t("Bị che"), p.fg3)
+                };
+                let lw = paint_badge(ui, p, egui::pos2(rect.left() + 6.0, cy), label, col);
+                let bx = rect.left() + 6.0 + lw.max(if w > 460.0 { 112.0 } else { 0.0 }) + 8.0;
+                let idx = h.dir_index.map(|i| format!("#{}", i + 1)).unwrap_or_default();
+                let mono = egui::FontId::monospace(12.5);
+                let btn_w = 56.0;
+                let iw = if idx.is_empty() { 0.0 } else { 36.0 };
+                let shown = elide_font(ui, &h.path.display().to_string(), (rect.right() - btn_w - iw - bx).max(0.0), &mono);
+                ui.painter().text(egui::pos2(bx, cy), egui::Align2::LEFT_CENTER, shown, mono, if Some(k) == winner { p.fg } else { p.fg2 });
+                if !idx.is_empty() {
+                    ui.painter().text(egui::pos2(rect.right() - btn_w - 4.0, cy), egui::Align2::RIGHT_CENTER, idx, egui::FontId::monospace(11.5), p.fg3);
+                }
+                let mut b = row_buttons(ui, rect, btn_w);
+                if kit::icon_btn(&mut b, p, "copy", t("Sao chép đường dẫn")).clicked() {
+                    copy(ctx, h.path.display().to_string(), t("Đã sao chép đường dẫn").to_string());
+                }
+                if kit::icon_btn(&mut b, p, "folder", t("Hiện trong Explorer")).clicked() {
+                    reveal_file(ctx, &h.path);
+                }
+                if !h.runnable {
+                    resp.on_hover_text(t("Phần mở rộng không có trong PATHEXT: cmd và PowerShell không chạy tệp này theo tên (thường là script cho Git Bash)."));
+                }
+            }
+        });
+    }
+
+    // ---------- tools ----------
+
+    fn tools_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, _snap: &Snapshot) {
+        if self.tools.is_empty() && self.load_rx.is_none() {
+            self.start_tools(ctx);
+        }
+        let running = self.tools.iter().filter(|s| **s == ToolStatus::Running).count();
+        let found = self.tools.iter().filter(|s| matches!(s, ToolStatus::Done { .. } | ToolStatus::Timeout { .. } | ToolStatus::Failed { .. })).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+            let r = ui.add_enabled_ui(running == 0, |ui| kit::btn(ui, p, "refresh", t("Kiểm tra lại"))).inner;
+            if r.clicked() {
+                self.start_tools(ctx);
+            }
+            if running > 0 {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(tf(format!("Đang kiểm tra {running} công cụ…"))).size(12.0).color(p.fg2));
+            } else {
+                ui.label(RichText::new(tf(format!("Tìm thấy {found} / {} công cụ trong PATH", TOOLS.len()))).size(12.0).color(p.fg2));
+            }
+        });
+        ui.add_space(8.0);
+        let mut copy_req = None;
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for (i, spec) in TOOLS.iter().enumerate() {
+                let st = self.tools.get(i).cloned().unwrap_or(ToolStatus::Running);
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+                row_bg(ui, p, rect, &resp, false);
+                let top = rect.top() + 14.0;
+                let bottom = rect.top() + 32.0;
+                let x = rect.left() + 10.0;
+                let cmd_line = format!("{} {}", spec.cmd, spec.args.join(" "));
+                let (dot, ver, ver_col, sub) = match &st {
+                    ToolStatus::Running => (p.fg3, t("Đang kiểm tra…").to_string(), p.fg3, cmd_line.clone()),
+                    ToolStatus::NotFound => (p.fg3, t("Không có trong PATH").to_string(), p.fg3, cmd_line.clone()),
+                    ToolStatus::Done { path, version: Some(v), .. } => (kit::GREEN, v.clone(), p.fg, path.display().to_string()),
+                    ToolStatus::Done { path, version: None, line, code } => {
+                        let msg = if line.is_empty() { tf(format!("Lỗi (mã {})", code.map_or("?".to_string(), |c| c.to_string()))) } else { line.clone() };
+                        (AMBER, msg, AMBER, path.display().to_string())
+                    }
+                    ToolStatus::Timeout { path } => (AMBER, tf(format!("Quá {} giây, đã dừng", TOOL_TIMEOUT.as_secs())), AMBER, path.display().to_string()),
+                    ToolStatus::Failed { path, err } => (kit::RED, tf(format!("Không chạy được: {err}")), kit::RED, path.display().to_string()),
+                };
+                ui.painter().circle_filled(egui::pos2(x + 4.0, top), 4.0, dot);
+                let name_font = egui::FontId::new(13.5, crate::theme::semibold());
+                ui.painter().text(egui::pos2(x + 16.0, top), egui::Align2::LEFT_CENTER, spec.label, name_font, p.fg);
+                let vx = x + 16.0 + (w * 0.22).clamp(70.0, 130.0);
+                let btn_w = 32.0;
+                let vfont = egui::FontId::monospace(12.5);
+                let vtext = elide_font(ui, &ver, (rect.right() - btn_w - vx).max(0.0), &vfont);
+                ui.painter().text(egui::pos2(vx, top), egui::Align2::LEFT_CENTER, vtext, vfont, ver_col);
+                let sfont = egui::FontId::monospace(11.5);
+                let stext = elide_font(ui, &sub, (rect.right() - btn_w - x - 16.0).max(0.0), &sfont);
+                ui.painter().text(egui::pos2(x + 16.0, bottom), egui::Align2::LEFT_CENTER, stext, sfont, p.fg3);
+                if let ToolStatus::Done { line, .. } = &st {
+                    if !line.is_empty() {
+                        let full = format!("{line}\n{sub}");
+                        let mut b = row_buttons(ui, rect, btn_w);
+                        if kit::icon_btn(&mut b, p, "copy", t("Sao chép phiên bản")).clicked() {
+                            copy_req = Some(full.clone());
+                        }
+                        resp.on_hover_text(full);
+                    }
+                }
+            }
+        });
+        if let Some(text) = copy_req {
+            copy(ctx, text, t("Đã sao chép phiên bản").to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn split_path_handles_quotes_blanks_and_empties() {
+        assert_eq!(split_path(r"C:\a;;  C:\b ;"), s(&[r"C:\a", r"C:\b"]));
+        assert_eq!(split_path(r#""C:\with;semi";C:\x"#), s(&[r"C:\with;semi", r"C:\x"]));
+        assert_eq!(split_path(""), Vec::<String>::new());
+        assert_eq!(split_path(";;"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn norm_dir_ignores_case_slashes_and_trailing_backslash() {
+        assert_eq!(norm_dir(r"C:\Program Files\Git\cmd\"), r"c:\program files\git\cmd");
+        assert_eq!(norm_dir("c:/tools/"), r"c:\tools");
+        assert_eq!(norm_dir(r"C:\"), r"c:\");
+        assert_eq!(norm_dir("D:"), r"d:\");
+        assert_eq!(norm_dir(r#""C:\x""#), r"c:\x");
+    }
+
+    #[test]
+    fn duplicates_point_at_the_first_occurrence() {
+        let e = s(&[r"C:\a", r"C:\B", r"c:\A\", "C:/b", r"C:\c"]);
+        assert_eq!(duplicates(&e), vec![None, None, Some(0), Some(1), None]);
+    }
+
+    #[test]
+    fn pathext_parsing() {
+        assert_eq!(parse_pathext(Some(".EXE;.cmd;;BAT;.exe")), s(&[".exe", ".cmd", ".bat"]));
+        let d = parse_pathext(None);
+        assert_eq!(d.first().map(String::as_str), Some(".com"));
+        assert!(d.contains(&".exe".to_string()));
+        assert_eq!(parse_pathext(Some("  ")), d);
+    }
+
+    #[test]
+    fn commands_by_extension() {
+        let px = parse_pathext(Some(".EXE;.CMD"));
+        assert!(is_command("git.EXE", &px));
+        assert!(is_command("npm.cmd", &px));
+        assert!(!is_command("npm", &px));
+        assert!(!is_command("readme.txt", &px));
+        assert!(!is_command(".exe", &px));
+    }
+
+    #[test]
+    fn shadowing_finds_commands_hidden_by_earlier_entries() {
+        let px = parse_pathext(Some(".EXE;.CMD;.BAT"));
+        let listing = vec![
+            s(&["git.exe", "notes.txt"]),        // 0
+            s(&["Git.cmd", "node.exe", "npm"]),  // 1: git hidden by 0
+            s(&["git.exe"]),                     // 2: duplicate of 0, skipped
+            s(&["node.exe", "node.bat", "x.exe"]), // 3: node (both) hidden by 1
+        ];
+        let dup = vec![None, None, Some(0), None];
+        let sh = shadowed(&listing, &dup, &px);
+        assert!(sh[0].is_empty());
+        assert_eq!(sh[1], vec![("Git.cmd".to_string(), 0)]);
+        assert!(sh[2].is_empty());
+        assert_eq!(sh[3], vec![("node.bat".to_string(), 1), ("node.exe".to_string(), 1)]);
+    }
+
+    #[test]
+    fn shadowing_ignores_two_extensions_in_one_folder() {
+        let px = parse_pathext(Some(".EXE;.CMD"));
+        let sh = shadowed(&[s(&["tool.exe", "tool.cmd"])], &[None], &px);
+        assert!(sh[0].is_empty());
+    }
+
+    fn fake_fs(files: &[&str]) -> impl Fn(&Path) -> bool {
+        let set: HashSet<String> = files.iter().map(|f| f.to_lowercase()).collect();
+        move |p: &Path| set.contains(&p.to_string_lossy().to_lowercase())
+    }
+
+    #[test]
+    fn which_follows_path_order_then_pathext_order() {
+        let px = parse_pathext(Some(".COM;.EXE;.BAT;.CMD"));
+        let dirs = s(&[r"C:\a", r"C:\b", r"C:\A\", r"C:\c"]);
+        let fs = fake_fs(&[r"C:\b\git.cmd", r"C:\b\git.exe", r"C:\c\git.exe", r"C:\a\git", r"C:\A\\git.exe"]);
+        let hits = which("git", &dirs, &px, fs);
+        let paths: Vec<String> = hits.iter().map(|h| h.path.display().to_string()).collect();
+        assert_eq!(paths, s(&[r"C:\a\git", r"C:\b\git.exe", r"C:\b\git.cmd", r"C:\c\git.exe"]));
+        assert!(!hits[0].runnable, "a bare file without a PATHEXT extension does not run");
+        assert_eq!(hits.iter().position(|h| h.runnable), Some(1));
+        assert_eq!(hits[1].dir_index, Some(1));
+        assert_eq!(hits[3].dir_index, Some(3));
+    }
+
+    #[test]
+    fn which_with_an_extension_tries_the_exact_name_first() {
+        let px = parse_pathext(Some(".EXE;.CMD"));
+        let dirs = s(&[r"C:\n"]);
+        let hits = which("npm.cmd", &dirs, &px, fake_fs(&[r"C:\n\npm.cmd"]));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].runnable);
+        // An extension outside PATHEXT is found but not runnable.
+        let hits = which("script.ps1", &dirs, &px, fake_fs(&[r"C:\n\script.ps1"]));
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].runnable);
+    }
+
+    #[test]
+    fn which_edge_cases() {
+        let px = parse_pathext(Some(".EXE"));
+        assert!(which("   ", &s(&[r"C:\a"]), &px, |_| true).is_empty());
+        assert!(which("nothing", &s(&[r"C:\a"]), &px, |_| false).is_empty());
+        let hits = which(r"C:\tools\x", &s(&[r"C:\a"]), &px, fake_fs(&[r"C:\tools\x.exe"]));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].dir_index, None);
+    }
+
+    #[test]
+    fn secrets_are_detected_and_masked() {
+        for n in ["GITHUB_TOKEN", "openai_api_key", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "PGPWD", "KeyVault"] {
+            assert!(is_secret(n), "{n}");
+        }
+        for n in ["PATH", "USERNAME", "TEMP", "NUMBER_OF_PROCESSORS"] {
+            assert!(!is_secret(n), "{n}");
+        }
+        assert_eq!(shown_value("API_KEY", "sk-123", false), MASK);
+        assert_eq!(shown_value("API_KEY", "sk-123", true), "sk-123");
+        assert_eq!(shown_value("API_KEY", "", false), "");
+        assert_eq!(shown_value("PATH", "C:\\x", false), "C:\\x");
+        // The mask does not tell the length.
+        assert_eq!(shown_value("TOKEN", "a", false), shown_value("TOKEN", "a much longer secret value", false));
+    }
+
+    #[test]
+    fn search_never_matches_a_hidden_secret_value() {
+        assert!(var_matches("API_KEY", "sk-123", "api", false));
+        assert!(!var_matches("API_KEY", "sk-123", "sk-1", false));
+        assert!(var_matches("API_KEY", "sk-123", "sk-1", true));
+        assert!(var_matches("HOME", "C:\\Users\\me", "users", false));
+        assert!(var_matches("HOME", "x", "  ", false));
+    }
+
+    #[test]
+    fn expand_env_like_windows() {
+        let look = |n: &str| match n.to_uppercase().as_str() {
+            "SYSTEMROOT" => Some(r"C:\Windows".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\me".to_string()),
+            _ => None,
+        };
+        assert_eq!(expand_env(r"%SystemRoot%\system32", look), r"C:\Windows\system32");
+        assert_eq!(expand_env(r"%USERPROFILE%\a;%NOPE%\b", look), r"C:\Users\me\a;%NOPE%\b");
+        assert_eq!(expand_env("100%", look), "100%");
+        assert_eq!(expand_env("%%", look), "%%");
+        assert_eq!(expand_env("%NOPE%SystemRoot%", look), r"%NOPEC:\Windows");
+    }
+
+    fn rv(n: &str, v: &str, expand: bool) -> RegVal {
+        RegVal { name: n.into(), value: v.into(), expand }
+    }
+
+    #[test]
+    fn classify_origins_and_sync() {
+        let proc_vars = vec![
+            ("Path".to_string(), r"C:\Windows;C:\me".to_string()),
+            ("TEMP".to_string(), r"C:\Users\me\Temp".to_string()),
+            ("JAVA_HOME".to_string(), r"C:\jdk17".to_string()),
+            ("OS".to_string(), "Windows_NT".to_string()),
+            ("USERPROFILE".to_string(), r"C:\Users\me".to_string()),
+            ("SESSIONNAME".to_string(), "Console".to_string()),
+        ];
+        let user = vec![rv("Path", r"C:\me", false), rv("TEMP", r"%USERPROFILE%\Temp", true), rv("JAVA_HOME", r"C:\jdk21", false), rv("NEW_ONE", "1", false)];
+        let sys = vec![rv("Path", r"C:\Windows", false), rv("TEMP", r"C:\Windows\Temp", true), rv("OS", "Windows_NT", false)];
+        let rows = classify(&proc_vars, &user, &sys, |a, b| a.eq_ignore_ascii_case(b));
+        let get = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(get("Path").origin, Origin::Merged);
+        assert_eq!(get("Path").sync, SyncState::Same);
+        assert_eq!(get("TEMP").origin, Origin::UserOverSystem);
+        assert_eq!(get("TEMP").sync, SyncState::Same, "the user's expanded value matches");
+        assert_eq!(get("JAVA_HOME").origin, Origin::User);
+        assert_eq!(get("JAVA_HOME").sync, SyncState::Changed(r"C:\jdk21".into()));
+        assert_eq!(get("OS").origin, Origin::System);
+        assert_eq!(get("SESSIONNAME").origin, Origin::Process);
+        assert_eq!(get("NEW_ONE").sync, SyncState::NotLoaded);
+        assert_eq!(get("NEW_ONE").origin, Origin::User);
+        // Sorted by name without case.
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_by_key(|n| n.to_lowercase());
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn path_sources_by_registry() {
+        let e = s(&[r"C:\Windows\system32", r"C:\Users\me\bin\", r"C:\from\shell"]);
+        let src = path_sources(&e, &s(&[r"c:\users\me\bin"]), &s(&[r"C:\WINDOWS\System32"]));
+        assert_eq!(src, vec![Source::System, Source::User, Source::Process]);
+    }
+
+    #[test]
+    fn decode_and_versions() {
+        let wide: Vec<u8> = "WSL version: 2.0.9.0\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(first_line(&decode_output(&wide)), "WSL version: 2.0.9.0");
+        let mut bom = vec![0xFF, 0xFE];
+        bom.extend_from_slice(&wide);
+        assert_eq!(first_line(&decode_output(&bom)), "WSL version: 2.0.9.0");
+        assert_eq!(decode_output(b"\xEF\xBB\xBFv20.11.0\n"), "v20.11.0\n");
+        assert_eq!(first_line("\n\n  git version 2.45.1.windows.1  \n"), "git version 2.45.1.windows.1");
+        let cases = [
+            ("git version 2.45.1.windows.1", "2.45.1"),
+            ("v20.11.0", "20.11.0"),
+            ("Python 3.12.1", "3.12.1"),
+            ("go version go1.22.0 windows/amd64", "1.22.0"),
+            ("openjdk version \"21.0.2\" 2024-01-16", "21.0.2"),
+            ("Docker version 24.0.7, build afdd53b", "24.0.7"),
+            ("rustc 1.80.0 (051478957 2024-07-21)", "1.80.0"),
+            ("10.2.4", "10.2.4"),
+        ];
+        for (line, v) in cases {
+            assert_eq!(extract_version(line).as_deref(), Some(v), "{line}");
+        }
+        assert_eq!(extract_version("Python was not found; run without arguments"), None);
+        assert_eq!(extract_version("build 42"), None);
+    }
+}
