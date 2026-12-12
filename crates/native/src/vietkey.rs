@@ -76,13 +76,43 @@ fn config_path() -> std::path::PathBuf {
 }
 
 fn load() -> Config {
-    std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+    let path = config_path();
+    let Ok(bytes) = std::fs::read(&path) else { return Config::default() };
+    let text = String::from_utf8_lossy(&bytes);
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| {
+        // Unreadable settings are kept aside: the next save would replace them for good, and
+        // the abbreviations in them may still be picked out by hand. (An empty file has nothing
+        // to keep and must not replace an older copy.)
+        if !text.trim().is_empty() {
+            let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+        }
+        Config::default()
+    })
 }
 
-fn save(c: &Config) {
-    if let Ok(t) = serde_json::to_string_pretty(c) {
-        let _ = std::fs::write(config_path(), t);
+/// Writes the settings as they are now. One writer at a time and always the newest settings:
+/// two saves at once (a switch by hotkey while the tab saves) could leave a mixed, unreadable
+/// file, and with it the abbreviations. Written beside the file first and then swapped in, so a
+/// crash or a full disk keeps the old file whole.
+fn save_now() {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let c = lock().cfg.clone();
+    if let Ok(t) = serde_json::to_string_pretty(&c) {
+        let path = config_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            // Not swapped in (something holds the file open): written in place instead.
+            let _ = std::fs::write(&path, t);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
+}
+
+/// Runs slow work (a file, a sound, the UI's own locks, Explorer) on a short-lived thread. The
+/// hook thread must never wait: Windows drops a keyboard hook that answers late, without a word.
+fn later(f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("vietkey-bg".into()).spawn(f);
 }
 
 struct Shared {
@@ -92,8 +122,9 @@ struct Shared {
     exe: String,
     /// Apps seen in front lately, newest first (to pick from when leaving one out).
     recent: Vec<String>,
-    /// Ctrl and Shift are both down with nothing else pressed: release switches.
-    pending: bool,
+    /// The word being typed is stuck to a character before it ("hasaki.vn", "a@vn"): it is part
+    /// of an address or a name, not an abbreviation.
+    glued: bool,
     ctx: Option<egui::Context>,
     /// The tray menu asked to show the settings tab.
     open_tab: bool,
@@ -101,10 +132,27 @@ struct Shared {
 
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], pending: false, ctx: None, open_tab: false }))
+    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], glued: false, ctx: None, open_tab: false }))
+}
+
+/// The shared state. A panic that poisoned the lock must not stop typing for good (or crash the
+/// app on its next frame): the state is taken as it is.
+fn lock() -> std::sync::MutexGuard<'static, Shared> {
+    shared().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wakes the app's window (its own V / E follows a switch made from another app).
+fn repaint() {
+    // The lock is released before egui's own lock is asked for.
+    let ctx = lock().ctx.clone();
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// `stop` was asked (also seen by a thread that is still starting and has no message queue yet).
+static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 
@@ -113,25 +161,36 @@ pub fn running() -> bool {
 }
 
 pub fn config() -> Config {
-    shared().lock().unwrap().cfg.clone()
+    lock().cfg.clone()
 }
 
-pub fn set_config(c: Config) {
+/// Takes new settings without writing the file.
+fn apply_config(c: Config) {
     {
-        let mut s = shared().lock().unwrap();
-        s.cfg = c.clone();
-        s.typer.reset();
+        let mut s = lock();
+        // Only a change in how keys are read ends the word. The tab sets the config on every
+        // keystroke in its abbreviation boxes: ending the word there made Vietnamese impossible
+        // to type into them.
+        let same = s.cfg.on == c.on && s.cfg.method == c.method && s.cfg.modern == c.modern && s.cfg.spell == c.spell;
+        s.cfg = c;
+        if !same {
+            s.typer.reset();
+        }
     }
-    save(&c);
     refresh_tray();
 }
 
+pub fn set_config(c: Config) {
+    apply_config(c);
+    save_now();
+}
+
 pub fn is_on() -> bool {
-    shared().lock().unwrap().cfg.on
+    lock().cfg.on
 }
 
 pub fn toggle() {
-    let mut s = shared().lock().unwrap();
+    let mut s = lock();
     toggle_locked(&mut s);
 }
 
@@ -142,29 +201,33 @@ fn toggle_locked(s: &mut Shared) {
         let (exe, on) = (s.exe.clone(), s.cfg.on);
         s.cfg.app_state.insert(exe, on);
     }
-    #[cfg(windows)]
-    if s.cfg.beep {
-        use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
-        unsafe {
-            let _ = MessageBeep(if s.cfg.on { MB_OK } else { MB_ICONASTERISK });
+    // This runs inside the keyboard hook too, under the lock: the sound, the file and the
+    // repaint (egui holds its lock while it draws) wait elsewhere.
+    let (beep, on) = (s.cfg.beep, s.cfg.on);
+    later(move || {
+        repaint();
+        #[cfg(windows)]
+        if beep {
+            use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+            unsafe {
+                let _ = MessageBeep(if on { MB_OK } else { MB_ICONASTERISK });
+            }
         }
-    }
-    let c = s.cfg.clone();
-    std::thread::spawn(move || save(&c));
-    if let Some(ctx) = &s.ctx {
-        ctx.request_repaint();
-    }
+        #[cfg(not(windows))]
+        let _ = (beep, on);
+        save_now();
+    });
     refresh_tray();
 }
 
 pub fn recent_apps() -> Vec<String> {
-    shared().lock().unwrap().recent.clone()
+    lock().recent.clone()
 }
 
 /// The tray menu's "Settings…" was picked: show the tab (taken once).
 pub fn take_open_request() -> bool {
-    std::mem::take(&mut shared().lock().unwrap().open_tab)
+    std::mem::take(&mut lock().open_tab)
 }
 
 /// Another Vietnamese input method running now (two at once would mark every word twice).
@@ -201,19 +264,27 @@ pub fn other_ime() -> Option<String> {
 
 /// Starts the keyboard hook and the tray icon (once). Not in screenshot or test runs.
 pub fn start(ctx: &egui::Context) {
-    shared().lock().unwrap().ctx = Some(ctx.clone());
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || RUNNING.swap(true, Ordering::SeqCst) {
+    lock().ctx = Some(ctx.clone());
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    STOP.store(false, Ordering::SeqCst);
+    // No thread, no hook: not "running" (it would never be started again).
     #[cfg(windows)]
-    {
-        let _ = std::thread::Builder::new().name("vietkey".into()).spawn(win::run);
+    if std::thread::Builder::new().name("vietkey".into()).spawn(win::run).is_err() {
+        RUNNING.store(false, Ordering::SeqCst);
     }
+    #[cfg(not(windows))]
+    RUNNING.store(false, Ordering::SeqCst);
 }
 
 pub fn stop() {
+    // The flag first, then the thread id: a thread that is still starting reads them the other
+    // way round, so one of the two always sees the stop.
+    STOP.store(true, Ordering::SeqCst);
     #[cfg(windows)]
     {
+        win::remove_icon();
         let tid = THREAD.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -250,9 +321,40 @@ mod win {
     const MAGIC: usize = 0x5649_4554; // "VIET"
     const WM_TRAY: u32 = WM_APP + 1;
     pub const WM_REFRESH: u32 = WM_APP + 2;
+    /// The "TaskbarCreated" message: Explorer started again and its new taskbar has no icons.
+    static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    /// A mouse button went down: the caret may be anywhere, the next key starts a new word. Only
+    /// a flag, read at the next key: the mouse hook runs for every mouse move and never waits.
+    static CLICKED: AtomicBool = AtomicBool::new(false);
+    /// Ctrl and Shift are both down with nothing else pressed or clicked: release switches.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    /// The Z of Alt+Z is still held: its repeats are swallowed, they do not switch again.
+    static HOT_HELD: AtomicBool = AtomicBool::new(false);
 
     fn down(vk: VIRTUAL_KEY) -> bool {
         unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
+    }
+
+    /// `mapped` is what MapVirtualKey gives for the key `code` (A–Z, 0–9) in some layout: is it
+    /// that same letter or digit? Nothing known (0) counts as yes; a dead key (top bit) as no.
+    fn own_char(mapped: u32, code: u16) -> bool {
+        let code = code as u32;
+        mapped == 0 || mapped == code || (code >= 0x41 && mapped == code + 0x20)
+    }
+
+    /// The keys A–Z and 0–9 are those characters only on a Latin layout: on a Russian or Greek
+    /// one they type other letters and must be left alone. Asked of the layout of the window in
+    /// front (a cheap lookup, nothing is translated or changed).
+    fn types_own_char(fg: HWND, code: u16) -> bool {
+        unsafe {
+            let hkl = GetKeyboardLayout(GetWindowThreadProcessId(fg, None));
+            hkl.is_invalid() || own_char(MapVirtualKeyExW(code as u32, MAPVK_VK_TO_CHAR, Some(hkl)), code)
+        }
+    }
+
+    /// Keys that type a character other than a blank: digits, letters, the numpad, punctuation.
+    fn types_char(code: u16) -> bool {
+        matches!(code, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
     }
 
     fn exe_of(hwnd: HWND) -> String {
@@ -276,64 +378,110 @@ mod win {
         INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: MAGIC } } }
     }
 
-    /// Types an edit: backspaces, then the text as Unicode characters, then `then` (a key that
-    /// was held back, like the Space after an abbreviation).
-    fn send(e: &vnengine::Edit, then: Option<VIRTUAL_KEY>) {
-        let mut v = vec![];
+    /// Types an edit: backspaces, then the text as Unicode characters, then `then` (the key that
+    /// was held back, like the Space after an abbreviation). All in one SendInput call, so no
+    /// other input gets between them.
+    fn send(e: &vnengine::Edit, then: Option<&KBDLLHOOKSTRUCT>) {
+        let mut v = Vec::with_capacity(2 * (e.back + e.text.len()) + 2);
+        // Keys go with their scan code: remote desktops, virtual machines and some terminals
+        // read that and not the virtual key.
+        let back = unsafe { MapVirtualKeyW(VK_BACK.0 as u32, MAPVK_VK_TO_VSC) } as u16;
         for _ in 0..e.back {
-            v.push(key_input(VK_BACK, 0, KEYBD_EVENT_FLAGS(0)));
-            v.push(key_input(VK_BACK, 0, KEYEVENTF_KEYUP));
+            v.push(key_input(VK_BACK, back, KEYBD_EVENT_FLAGS(0)));
+            v.push(key_input(VK_BACK, back, KEYEVENTF_KEYUP));
         }
+        // UTF-16 units: a character outside the BMP goes as its two surrogates.
         for u in e.text.encode_utf16() {
             v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE));
             v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
         }
         if let Some(k) = then {
-            v.push(key_input(k, 0, KEYBD_EVENT_FLAGS(0)));
-            v.push(key_input(k, 0, KEYEVENTF_KEYUP));
+            // The same key again (the numpad Enter stays the numpad Enter).
+            let ext = if k.flags.0 & LLKHF_EXTENDED.0 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+            v.push(key_input(VIRTUAL_KEY(k.vkCode as u16), k.scanCode as u16, ext));
+            v.push(key_input(VIRTUAL_KEY(k.vkCode as u16), k.scanCode as u16, ext | KEYEVENTF_KEYUP));
+        }
+        if v.is_empty() {
+            return;
         }
         unsafe {
             SendInput(&v, std::mem::size_of::<INPUT>() as i32);
         }
     }
 
-    /// One key event; true swallows it.
+    /// Alt went down and its Z was swallowed: with no key in between, the Alt going up would open
+    /// the window's menu bar. A key that means nothing stands in (what AutoHotkey does).
+    fn mask_alt() {
+        let v = [key_input(VIRTUAL_KEY(0xE8), 0, KEYBD_EVENT_FLAGS(0)), key_input(VIRTUAL_KEY(0xE8), 0, KEYEVENTF_KEYUP)];
+        unsafe {
+            SendInput(&v, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// One key event; true swallows it. Only key-downs are ever swallowed: every key-up passes
+    /// (one whose key-down was swallowed is a stray key-up, which apps ignore), so no key can be
+    /// left looking held.
     fn handle(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         let vk = VIRTUAL_KEY(kb.vkCode as u16);
-        let Ok(mut s) = shared().lock() else { return false };
+        let mut s = lock();
+        if CLICKED.swap(false, Ordering::SeqCst) {
+            s.typer.reset();
+            s.glued = false;
+        }
         let ctrl_key = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
         let shift_key = matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
+        if is_up && vk == VK_Z {
+            HOT_HELD.store(false, Ordering::SeqCst);
+        }
         match s.cfg.hotkey {
             Hotkey::CtrlShift => {
                 if is_down && ((ctrl_key && down(VK_SHIFT)) || (shift_key && down(VK_CONTROL))) {
-                    s.pending = true;
+                    // Ctrl and Shift alone: with Alt or Win held it is some other shortcut.
+                    PENDING.store(!(down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN)), Ordering::SeqCst);
                 } else if is_down && !ctrl_key && !shift_key {
-                    s.pending = false;
+                    PENDING.store(false, Ordering::SeqCst);
                 }
-                if is_up && (ctrl_key || shift_key) && s.pending {
-                    s.pending = false;
+                if is_up && (ctrl_key || shift_key) && PENDING.swap(false, Ordering::SeqCst) {
                     toggle_locked(&mut s);
                     return false;
                 }
             }
             Hotkey::AltZ => {
-                if is_down && vk == VK_Z && down(VK_MENU) && !down(VK_CONTROL) {
-                    toggle_locked(&mut s);
-                    return true;
+                if is_down && vk == VK_Z {
+                    if HOT_HELD.load(Ordering::SeqCst) {
+                        // The held key repeating: one switch for one press.
+                        return true;
+                    }
+                    // Not with Ctrl (AltGr is Ctrl+Alt) or Win.
+                    if down(VK_MENU) && !down(VK_CONTROL) && !down(VK_LWIN) && !down(VK_RWIN) {
+                        HOT_HELD.store(true, Ordering::SeqCst);
+                        toggle_locked(&mut s);
+                        drop(s);
+                        mask_alt();
+                        return true;
+                    }
                 }
             }
         }
         if !is_down {
             return false;
         }
-        // A new window in front: a new word, and maybe that app's own on / off.
-        let fg = unsafe { GetForegroundWindow() }.0 as isize;
-        if fg != s.fg {
-            s.fg = fg;
+        let fg = unsafe { GetForegroundWindow() };
+        let fgi = fg.0 as isize;
+        if fgi != 0 && fgi == TRAY.load(Ordering::SeqCst) {
+            // Our own hidden window is in front while the tray menu is open: nothing to type
+            // into, and not an app to remember a state for.
             s.typer.reset();
-            let exe = exe_of(HWND(fg as _));
+            return false;
+        }
+        // A new window in front: a new word, and maybe that app's own on / off.
+        if fgi != s.fg {
+            s.fg = fgi;
+            s.typer.reset();
+            s.glued = false;
+            let exe = exe_of(fg);
             if !exe.is_empty() {
                 s.recent.retain(|x| *x != exe);
                 s.recent.insert(0, exe.clone());
@@ -342,9 +490,7 @@ mod win {
                     if let Some(on) = s.cfg.app_state.get(&exe).copied() {
                         if on != s.cfg.on {
                             s.cfg.on = on;
-                            if let Some(c) = &s.ctx {
-                                c.request_repaint();
-                            }
+                            later(repaint);
                             refresh_tray();
                         }
                     }
@@ -352,22 +498,30 @@ mod win {
             }
             s.exe = exe;
         }
+        // Off, or an app that is left out: nothing is touched, abbreviations included.
         if !s.cfg.on || s.cfg.excluded.iter().any(|x| *x == s.exe) {
             return false;
         }
         if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL) {
             return false;
         }
+        // A shortcut, not typing (AltGr is Ctrl+Alt): it passes and ends the word.
         if down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
             s.typer.reset();
+            s.glued = false;
             return false;
         }
         let opts = s.cfg.opts();
         let shift = down(VK_SHIFT);
+        // The Caps Lock light is a toggle: only GetKeyState has it (GetAsyncKeyState has not).
         let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
         let code = vk.0;
-        let letter = (0x41..=0x5A).contains(&code);
-        let vni_digit = (0x30..=0x39).contains(&code) && !shift && opts.method == Method::Vni;
+        let (is_letter, is_digit) = ((0x41..=0x5A).contains(&code), (0x30..=0x39).contains(&code));
+        let own = (is_letter || is_digit) && types_own_char(fg, code);
+        let letter = is_letter && own;
+        // VNI marks are the digits of the top row without Shift (Shift+2 is "@"); the numpad
+        // types plain digits.
+        let vni_digit = is_digit && own && !shift && opts.method == Method::Vni;
         if letter || vni_digit {
             let mut ch = code as u8 as char;
             if letter && !(shift ^ caps) {
@@ -381,18 +535,24 @@ mod win {
             return false;
         }
         if vk == VK_BACK {
+            // Past the start of the word we know: what stands before the caret is not known
+            // any more, most likely the end of another word.
+            if s.typer.shown().is_empty() {
+                s.glued = true;
+            }
             s.typer.backspace(&opts);
             return false;
         }
-        // End of a word: expand an abbreviation, then let the key through after it.
-        let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || (0x30..=0x39).contains(&code);
-        if ends && s.cfg.macros_on {
+        // End of a word: expand an abbreviation, then type the key again after it.
+        let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || is_digit;
+        let glued = std::mem::replace(&mut s.glued, types_char(code));
+        if ends && s.cfg.macros_on && !glued {
             let word = s.typer.shown().to_string();
             if let Some((_, text)) = s.cfg.macros.iter().find(|(k, _)| !k.is_empty() && *k == word) {
                 let e = vnengine::Edit { back: word.chars().count(), text: text.clone() };
                 s.typer.reset();
                 drop(s);
-                send(&e, Some(vk));
+                send(&e, Some(kb));
                 return true;
             }
         }
@@ -403,17 +563,31 @@ mod win {
     unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let kb = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-            if kb.dwExtraInfo != MAGIC && (kb.flags.0 & LLKHF_INJECTED.0) == 0 && handle(w.0 as u32, kb) {
-                return LRESULT(1);
+            if kb.dwExtraInfo != MAGIC && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+                // A panic must not cross into Windows (that ends the whole app): the word is
+                // dropped and the key passes.
+                let eat = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(w.0 as u32, kb))).unwrap_or_else(|_| {
+                    lock().typer.reset();
+                    false
+                });
+                if eat {
+                    return LRESULT(1);
+                }
             }
         }
         unsafe { CallNextHookEx(None, code, w, l) }
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32 && matches!(w.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-            if let Ok(mut s) = shared().try_lock() {
-                s.typer.reset();
+        if code == HC_ACTION as i32 {
+            match w.0 as u32 {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                    CLICKED.store(true, Ordering::SeqCst);
+                    // Ctrl+Shift+click is a shortcut of its own, not the switch.
+                    PENDING.store(false, Ordering::SeqCst);
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => PENDING.store(false, Ordering::SeqCst),
+                _ => {}
             }
         }
         unsafe { CallNextHookEx(None, code, w, l) }
@@ -439,7 +613,7 @@ mod win {
     }
 
     fn tip(on: bool, m: Method) -> [u16; 128] {
-        let text = format!("Gõ Việt — {} ({})", if on { "Tiếng Việt" } else { "English" }, if m == Method::Telex { "Telex" } else { "VNI" });
+        let text = format!("Gõ Việt — {} ({})", if on { crate::i18n::t("Tiếng Việt") } else { "English" }, if m == Method::Telex { "Telex" } else { "VNI" });
         let mut out = [0u16; 128];
         for (i, u) in text.encode_utf16().take(127).enumerate() {
             out[i] = u;
@@ -447,22 +621,66 @@ mod win {
         out
     }
 
-    fn tray(hwnd: HWND, op: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
+    /// Adds, updates or removes the tray icon of the window `h`; false when Explorer said no.
+    /// This asks Explorer, which can be slow or hung, so it never runs on the hook thread while
+    /// the hooks are in (`later`): one at a time, each with the newest state, so the last one
+    /// shown is right.
+    fn tray(h: isize, op: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) -> bool {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // Stopped meanwhile: the window is going, an icon added now would stay behind.
+        if h == 0 || TRAY.load(Ordering::SeqCst) != h {
+            return true;
+        }
+        let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: HWND(h as _), uID: 1, ..Default::default() };
+        if op == NIM_DELETE {
+            unsafe {
+                let _ = Shell_NotifyIconW(op, &d);
+            }
+            TRAY.store(0, Ordering::SeqCst);
+            return true;
+        }
         let (on, m) = {
-            let s = shared().lock().unwrap();
+            let s = lock();
             (s.cfg.on, s.cfg.method)
         };
-        let mut d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
-        if let Some(i) = make_icon(on) {
-            d.hIcon = i;
-        }
+        d.uFlags = NIF_MESSAGE | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
         d.szTip = tip(on, m);
-        unsafe {
-            let _ = Shell_NotifyIconW(op, &d);
-            if !d.hIcon.is_invalid() {
-                let _ = DestroyIcon(d.hIcon);
-            }
+        let icon = make_icon(on);
+        if let Some(i) = icon {
+            d.hIcon = i;
+            d.uFlags |= NIF_ICON;
         }
+        unsafe {
+            // Adding fails when the icon is there already, updating when it is not (Explorer
+            // was not ready, or started again): the other one settles it.
+            let ok = Shell_NotifyIconW(op, &d).as_bool() || Shell_NotifyIconW(if op == NIM_ADD { NIM_MODIFY } else { NIM_ADD }, &d).as_bool();
+            // The shell keeps its own copy of the icon.
+            if let Some(i) = icon {
+                let _ = DestroyIcon(i);
+            }
+            ok
+        }
+    }
+
+    /// Puts the icon in the tray, trying again for a while: at sign-in, or just after Explorer
+    /// started again, the taskbar may not answer yet.
+    fn tray_add(h: isize) {
+        later(move || {
+            for wait in [0, 1, 2, 4, 8] {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                if tray(h, NIM_ADD) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Takes the icon out of the tray now, from the caller's thread: when the app is closing,
+    /// the hook thread may be gone before it gets to it, and the icon would stay as a ghost.
+    pub fn remove_icon() {
+        tray(TRAY.load(Ordering::SeqCst), NIM_DELETE);
     }
 
     fn menu(hwnd: HWND) {
@@ -473,11 +691,11 @@ mod win {
             let Ok(m) = CreatePopupMenu() else { return };
             let flag = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
             let items: [(usize, String, MENU_ITEM_FLAGS); 5] = [
-                (1, format!("Tiếng Việt\t{hot}"), flag(c.on)),
+                (1, format!("{}\t{hot}", crate::i18n::t("Tiếng Việt")), flag(c.on)),
                 (2, "Telex".into(), flag(c.method == Method::Telex)),
                 (3, "VNI".into(), flag(c.method == Method::Vni)),
-                (4, "Kiểm tra chính tả".into(), flag(c.spell)),
-                (5, "Dấu kiểu mới (oà, uý)".into(), flag(c.modern)),
+                (4, crate::i18n::t("Kiểm tra chính tả").into(), flag(c.spell)),
+                (5, crate::i18n::t("Dấu kiểu mới (oà, uý)").into(), flag(c.modern)),
             ];
             for (i, (id, text, f)) in items.iter().enumerate() {
                 let t = label(text);
@@ -487,12 +705,15 @@ mod win {
                 }
             }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-            let t = label("Cài đặt Gõ Việt…");
+            let t = label(crate::i18n::t("Cài đặt Gõ Việt…"));
             let _ = AppendMenuW(m, MF_STRING, 6, PCWSTR(t.as_ptr()));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
+            // The window must be in front for the menu to close on a click elsewhere, and a
+            // message must follow it (the documented way round a TrackPopupMenu quirk).
             let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0;
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(m);
             let mut c = super::config();
             match cmd {
@@ -505,26 +726,35 @@ mod win {
                 4 => c.spell = !c.spell,
                 5 => c.modern = !c.modern,
                 6 => {
-                    let mut s = shared().lock().unwrap();
-                    s.open_tab = true;
-                    if let Some(ctx) = &s.ctx {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
+                    let ctx = {
+                        let mut s = lock();
+                        s.open_tab = true;
+                        s.ctx.clone()
+                    };
+                    // egui's lock is held while the app draws: not for this thread to wait on.
+                    if let Some(ctx) = ctx {
+                        later(move || {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            ctx.request_repaint();
+                        });
                     }
                     return;
                 }
                 _ => return,
             }
-            super::set_config(c);
-            if let Some(ctx) = &shared().lock().unwrap().ctx {
-                ctx.request_repaint();
-            }
+            // The file is written elsewhere: this is the thread of the keyboard hook.
+            super::apply_config(c);
+            later(|| {
+                save_now();
+                repaint();
+            });
         }
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let h = hwnd.0 as isize;
         match msg {
             WM_TRAY => {
                 match (l.0 as u32) & 0xffff {
@@ -535,7 +765,16 @@ mod win {
                 LRESULT(0)
             }
             WM_REFRESH => {
-                tray(hwnd, NIM_MODIFY);
+                later(move || {
+                    tray(h, NIM_MODIFY);
+                });
+                LRESULT(0)
+            }
+            // Only stop() ends this window (taskkill and the like send WM_CLOSE to hidden
+            // windows too, which would take the icon away and leave the hooks in).
+            WM_CLOSE => LRESULT(0),
+            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+                tray_add(h);
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
@@ -544,20 +783,30 @@ mod win {
 
     pub fn run() {
         unsafe {
+            // The first window call gives this thread its message queue; only then can stop()
+            // post to it, so the thread id is published after.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
             let hinst = GetModuleHandleW(None).ok().map(|h| windows::Win32::Foundation::HINSTANCE(h.0));
             let class = w!("DevSuiteVietkeyTray");
             let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinst.unwrap_or_default(), lpszClassName: class, ..Default::default() };
             RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Gõ Việt"), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, hinst, None).ok();
+            TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
+            // A hidden top-level window, not a message-only one: only top-level windows get
+            // broadcasts ("TaskbarCreated") and can come to the front for the tray menu.
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("Gõ Việt"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None).ok();
             if let Some(h) = hwnd {
                 TRAY.store(h.0 as isize, Ordering::SeqCst);
-                tray(h, NIM_ADD);
+                tray_add(h.0 as isize);
+            }
+            for flag in [&CLICKED, &PENDING, &HOT_HELD] {
+                flag.store(false, Ordering::SeqCst);
             }
             let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0).ok();
             let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok();
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // GetMessage gives -1 on an error: that ends the loop too.
+            while !STOP.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -568,13 +817,42 @@ mod win {
                 let _ = UnhookWindowsHookEx(h);
             }
             if let Some(h) = hwnd {
-                let d = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, ..Default::default() };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+                tray(h.0 as isize, NIM_DELETE);
                 let _ = DestroyWindow(h);
             }
             TRAY.store(0, Ordering::SeqCst);
+            lock().typer.reset();
             THREAD.store(0, Ordering::SeqCst);
             RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_key_types_its_own_character_only_on_a_latin_layout() {
+            assert!(own_char(0x41, 0x41)); // US: the A key types A
+            assert!(own_char(0x61, 0x41));
+            assert!(own_char(0x31, 0x31));
+            assert!(own_char(0, 0x41)); // layout not known: taken as Latin
+            assert!(!own_char(0x0424, 0x41)); // Russian: the A key types Ф
+            assert!(!own_char(0x26, 0x31)); // French: the 1 key types & without Shift
+            assert!(!own_char(0x103, 0x31)); // Vietnamese layout of Windows: the 1 key types ă
+            assert!(!own_char(0x8000_0041, 0x41)); // a dead key
+            assert!(!own_char(0x51, 0x31)); // lower case is only looked at for letters
+        }
+
+        #[test]
+        fn keys_that_type_a_character_glue_the_next_word() {
+            for code in [0x30u16, 0x39, 0x41, 0x5A, 0x60, 0x6E, 0x6F, 0xBA, 0xBE, 0xBF, 0xC0, 0xDB, 0xDE, 0xE2] {
+                assert!(types_char(code), "{code:#x}");
+            }
+            // Space, Enter, Tab, Esc, arrows, Home, Delete, F1, the modifiers.
+            for code in [0x20u16, 0x0D, 0x09, 0x1B, 0x25, 0x28, 0x24, 0x2E, 0x70, 0x10, 0x11, 0x12, 0x5B] {
+                assert!(!types_char(code), "{code:#x}");
+            }
         }
     }
 }
@@ -632,26 +910,33 @@ impl VietkeyTab {
         });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)).show(ui, |ui| {
-                ui.set_max_width(1180.0);
-                if let Some(o) = self.other.clone() {
-                    egui::Frame::new().fill(crate::kit::mix(p.bg2, crate::kit::RED, 0.12)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, crate::kit::RED, 0.5))).corner_radius(10).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(crate::i18n::tf(format!("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy."))).color(p.fg));
-                        if running() {
-                            ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
-                        }
+                // The two columns fill the page (no empty strip on the right); on a very wide
+                // window they stop growing and sit in the middle.
+                let full = ui.available_rect_before_wrap();
+                let w = full.width().min(1480.0);
+                let column = egui::Rect::from_min_size(egui::pos2(full.left() + (full.width() - w) / 2.0, full.top()), egui::vec2(w, full.height()));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                    ui.set_max_width(w);
+                    if let Some(o) = self.other.clone() {
+                        egui::Frame::new().fill(crate::kit::mix(p.bg2, crate::kit::RED, 0.12)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, crate::kit::RED, 0.5))).corner_radius(10).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(crate::i18n::tf(format!("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy."))).color(p.fg));
+                            if running() {
+                                ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+                    self.status(ui, p, &mut c);
+                    ui.columns(2, |cols| {
+                        let (l, r) = cols.split_at_mut(1);
+                        let (l, r) = (&mut l[0], &mut r[0]);
+                        Self::method_card(l, p, &mut c);
+                        Self::apps_card(l, p, &mut c, &mut self.new_app);
+                        self.try_card(r, p, &c);
+                        self.macros_card(r, p, &mut c);
+                        self.convert_card(r, p);
                     });
-                    ui.add_space(12.0);
-                }
-                self.status(ui, p, &mut c);
-                ui.columns(2, |cols| {
-                    let (l, r) = cols.split_at_mut(1);
-                    let (l, r) = (&mut l[0], &mut r[0]);
-                    Self::method_card(l, p, &mut c);
-                    Self::apps_card(l, p, &mut c, &mut self.new_app);
-                    self.try_card(r, p, &c);
-                    self.macros_card(r, p, &mut c);
-                    self.convert_card(r, p);
                 });
             });
         });
@@ -664,10 +949,15 @@ impl VietkeyTab {
     }
 
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
-        let (fill, fg, big, line) = if c.on {
-            (Color32::from_rgb(0x2f, 0x6f, 0xe4), Color32::WHITE, "V", crate::i18n::t("Đang gõ tiếng Việt"))
-        } else {
-            (p.bg3, p.fg2, "E", crate::i18n::t("Đang gõ tiếng Anh (bộ gõ tắt)"))
+        // Not running: the card says so and offers to start it; V / E is then only what it will
+        // start with (shown grey), not something that is typing now.
+        let run = running();
+        let big = if c.on { "V" } else { "E" };
+        let (fill, fg) = if run && c.on { (Color32::from_rgb(0x2f, 0x6f, 0xe4), Color32::WHITE) } else { (p.bg3, p.fg2) };
+        let line = match (run, c.on) {
+            (false, _) => crate::i18n::t("Bộ gõ chưa chạy"),
+            (true, true) => crate::i18n::t("Đang gõ tiếng Việt"),
+            (true, false) => crate::i18n::t("Đang gõ tiếng Anh (bộ gõ tắt)"),
         };
         egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -685,22 +975,35 @@ impl VietkeyTab {
                     ui.label(RichText::new(line).size(20.0).family(crate::theme::semibold()).color(p.fg));
                     let hot = if c.hotkey == Hotkey::CtrlShift { "Ctrl+Shift" } else { "Alt+Z" };
                     let method = if c.method == Method::Telex { "Telex" } else { "VNI" };
-                    let state = if running() { crate::i18n::t("đang chạy, có biểu tượng V/E ở khay hệ thống") } else { crate::i18n::t("chưa chạy") };
-                    ui.label(RichText::new(format!("{method} · {} {hot} {} · {state}", crate::i18n::t("bấm"), crate::i18n::t("để chuyển"))).size(12.5).color(p.fg2));
+                    let rest = if run {
+                        format!("{} {hot} {} · {}", crate::i18n::t("bấm"), crate::i18n::t("để chuyển"), crate::i18n::t("đang chạy, có biểu tượng V/E ở khay hệ thống"))
+                    } else if c.on {
+                        crate::i18n::t("Khi chạy sẽ gõ tiếng Việt (V)").to_string()
+                    } else {
+                        crate::i18n::t("Khi chạy sẽ gõ tiếng Anh (E)").to_string()
+                    };
+                    ui.label(RichText::new(format!("{method} · {rest}")).size(12.5).color(p.fg2));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // The main action first (rightmost), both buttons the same height.
+                    let size = egui::vec2(150.0, 34.0);
                     let label = if c.on { crate::i18n::t("Tắt tiếng Việt") } else { crate::i18n::t("Bật tiếng Việt") };
-                    if ui.add(crate::kit::primary(label, p).min_size(egui::vec2(150.0, 34.0))).clicked() {
-                        c.on = !c.on;
-                    }
-                    if running() {
-                        if ui.button(crate::i18n::t("Dừng bộ gõ")).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
+                    if run {
+                        if ui.add(crate::kit::primary(label, p).min_size(size)).clicked() {
+                            c.on = !c.on;
+                        }
+                        if ui.add(egui::Button::new(crate::i18n::t("Dừng bộ gõ")).min_size(egui::vec2(0.0, size.y))).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
                             stop();
                             self.stopped = true;
                         }
-                    } else if ui.button(crate::i18n::t("Chạy bộ gõ")).clicked() {
-                        self.stopped = false;
-                        start(ui.ctx());
+                    } else {
+                        if ui.add(crate::kit::primary(crate::i18n::t("Chạy bộ gõ"), p).min_size(size)).clicked() {
+                            self.stopped = false;
+                            start(ui.ctx());
+                        }
+                        if ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, size.y))).clicked() {
+                            c.on = !c.on;
+                        }
                     }
                 });
             });
@@ -754,8 +1057,12 @@ impl VietkeyTab {
                 let add = ui.button(crate::i18n::t("+ Thêm")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if add {
                     let a = new_app.trim().to_lowercase();
-                    if !a.is_empty() && !c.excluded.contains(&a) {
-                        c.excluded.push(if a.ends_with(".exe") { a } else { format!("{a}.exe") });
+                    if !a.is_empty() {
+                        // ".exe" first: "notepad" must not be added beside "notepad.exe".
+                        let a = if a.ends_with(".exe") { a } else { format!("{a}.exe") };
+                        if !c.excluded.contains(&a) {
+                            c.excluded.push(a);
+                        }
                     }
                     new_app.clear();
                 }
@@ -823,10 +1130,14 @@ impl VietkeyTab {
             ui.checkbox(&mut c.macros_on, crate::i18n::t("Bật gõ tắt (gõ từ tắt rồi Space hoặc dấu câu)"));
             ui.add_space(6.0);
             let mut remove = None;
-            let wide = (ui.available_width() - 200.0).max(140.0);
+            // Both boxes in the same font, so their text sits on one line (the monospace line of
+            // the key box sat higher than the text beside it); the key box is wide enough for
+            // its hint ("abbreviation").
+            let key_w = 110.0;
+            let wide = (ui.available_width() - key_w - 110.0).max(140.0);
             for (i, (k, v)) in c.macros.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.add_sized([90.0, 24.0], egui::TextEdit::singleline(k).font(egui::TextStyle::Monospace));
+                    ui.add_sized([key_w, 24.0], egui::TextEdit::singleline(k));
                     ui.add_sized([wide, 24.0], egui::TextEdit::singleline(v));
                     if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                         remove = Some(i);
@@ -834,7 +1145,7 @@ impl VietkeyTab {
                 });
             }
             ui.horizontal(|ui| {
-                ui.add_sized([90.0, 24.0], egui::TextEdit::singleline(&mut self.new_key).hint_text(crate::i18n::t("từ tắt")).font(egui::TextStyle::Monospace));
+                ui.add_sized([key_w, 24.0], egui::TextEdit::singleline(&mut self.new_key).hint_text(crate::i18n::t("từ tắt")));
                 ui.add_sized([wide, 24.0], egui::TextEdit::singleline(&mut self.new_val).hint_text(crate::i18n::t("thay bằng")));
                 if ui.button(crate::i18n::t("+ Thêm")).clicked() && !self.new_key.trim().is_empty() {
                     c.macros.push((self.new_key.trim().to_string(), self.new_val.clone()));
