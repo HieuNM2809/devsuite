@@ -35,6 +35,14 @@ The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQ
 
 **Elasticsearch:** enter the HTTP address (for example `http://localhost:9200`) and the user and password if security is on. Indices show in the tree. You can open documents in the grid or run `GET /index/_search` style requests in the query tab.
 
+**In the native app:**
+
+- **Ctrl+P** searches the tree. Matches are highlighted and the nodes that hold them open; Esc clears the search.
+- Right-click a table for a **SELECT**, **INSERT** or **CREATE** script. It opens in a new query tab and is not run until you run it.
+- In a result grid, **Ctrl+C** copies the selected cells as TSV and **Ctrl+Shift+C** copies them with the column names.
+- While data, a structure, DDL or a query is loading, the card shows **Cancel** [*Huỷ*]. A write that was already sent is waited for.
+- An Elasticsearch connection opens a cluster view. **Overview** shows health, shard allocation and the node grid (roles, heap, CPU, disk); click an unassigned shard to see why it is not allocated (read only). The console has a snippet menu and keeps a history per connection. A `_bulk` request with deletes asks first. Search results switch between table and JSON, let you pick columns, and export the page as CSV or JSON.
+
 Connections are shared with the standalone Strata app.
 
 ## 2. API (Postman-style)
@@ -57,6 +65,7 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - **Markdown preview** renders the page safely and draws ```` ```mermaid ```` blocks as diagrams. `.mmd` files also preview as diagrams. Images preview directly.
 - Right-click a file to use **Git: File history / Blame**, open it in Git, Mermaid or Arke, or reveal it.
 - **Auto save:** the **Auto Save** item in the status bar switches between *after delay* (saves a second after you stop typing, the default), *on focus change* (saves when you leave the editor, the window or the Code tab) and *off*. Untitled files are not auto-saved: save them once with Ctrl+S.
+- **In the native app:** `Ctrl+\` splits the editor into two groups (drag a tab across, or move it with Ctrl+Alt+arrows). **Ctrl+Shift+O** lists the symbols of the file (functions, types, Markdown headings) to jump to. **Replace all** in the folder first shows a preview per file with checkboxes. The **Open changes** [*Mở thay đổi*] button compares the file with HEAD side by side, including unsaved edits.
 
 ## 4. Git: code review first
 
@@ -119,6 +128,7 @@ Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **G
 - Ctrl+Shift+T opens a new tab and Ctrl+Shift+W closes it. Ctrl+= and Ctrl+− change the font size.
 - Copy by selecting text. Paste with Ctrl+V or right-click.
 - **SSH tabs** opened from the Linux tool appear here too.
+- **In the native app:** double-click a tab to rename it. Right-click in the terminal for copy, paste, select all, **copy the last command's output**, find, clear and split. Ctrl+0 resets the font size. After the last tab closes, buttons on the empty page open a new shell.
 - **AI agents:** the buttons on the right of the tab bar open **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** or **OpenCode** in a new tab, in the current tab's folder (right-click a button to pick another folder). A dimmed button means that CLI is not installed: clicking it opens a PowerShell tab with the install command typed in (for example `npm install -g @anthropic-ai/claude-code`) so you can review it and press Enter. **↻** checks again after installing.
 
 ## 6. Calendar
@@ -204,6 +214,25 @@ If no OneDrive folder is found, install and sign in to the Windows OneDrive app,
 
 Arke runs one window per user: a folder opened from DevSuite becomes a new tab in it.
 
+## 11. Toolbox [*Tiện ích*] (native app)
+
+Small developer utilities, one page each, in the native app's sidebar. The list on the left groups the pages:
+
+| Group | Pages |
+|---|---|
+| Development [*Lập trình*] | JSON, programmer calculator, code formatter, fake data, encoding and hashes, unit converter, time and generators (timestamps, cron, UUID, passwords) |
+| Text [*Văn bản*] | Text tools, Unicode characters, regex tester, text compare |
+| System [*Hệ thống*] | System monitor, log viewer, environment variables and PATH, network (IP/CIDR, DNS, port check) |
+| Design [*Thiết kế*] | Colours, images, QR codes |
+| Notes [*Ghi chép*] | Timers and Pomodoro, cheat sheets, notes and todos, snippets |
+
+- **Find a page:** type in the search box at the top of the list [*Tìm tiện ích…*]. Names and descriptions match in Vietnamese or English, with or without marks. ↑ / ↓ move through the matches, Enter opens the first one, Esc clears.
+- **Ctrl+PageUp / Ctrl+PageDown** go to the previous / next page.
+- **Fold the list:** the menu button at the top right folds the list to icons. It also folds on its own when the window is narrow.
+- Each page remembers its work while DevSuite runs, and saves its settings to `native-tb-<name>.json` in the data folder (for example your notes, snippets, saved colours or timers).
+- Handy keys on the pages: F3 / Shift+F3 next / previous match (regex, log viewer), F7 / Shift+F7 next / previous change (text compare), Ctrl+Enter generate (fake data, time) or copy (snippets), Ctrl+N new note or snippet, Space / L / R start, lap and reset on the stopwatch.
+- Timers keep running while you use another tool, and show a toast when they end.
+
 ---
 
 ## Where data is stored
@@ -215,6 +244,7 @@ Everything is in `%APPDATA%\DevSuite`:
 | `relay\` | API collections, environments and history, plus DevSuite's local Relay account |
 | `linux\` | Servers (`hosts.json`, with DPAPI-encrypted secrets) and pinned host keys (`known_hosts.json`) |
 | `arke.json` | The Arke exe and download folder you chose |
+| `native-*.json` | Native app settings, for example `native-toolbox.json`, `native-tb-<name>.json` (Toolbox pages) and `native-themes.json` (custom themes) |
 | (WebView storage) | UI settings, recent folders, review comments and the Mermaid draft |
 
 Database connections are stored by Strata in its own folder.

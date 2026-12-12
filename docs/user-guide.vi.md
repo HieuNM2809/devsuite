@@ -33,6 +33,14 @@ Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreS
 
 **Elasticsearch:** nhập địa chỉ HTTP (ví dụ `http://localhost:9200`), kèm user và mật khẩu nếu có bật bảo mật. Các index hiện trên cây. Bạn xem document trong bảng hoặc chạy request kiểu `GET /index/_search` trong tab truy vấn.
 
+**Trong bản native:**
+
+- **Ctrl+P** tìm trong cây. Kết quả được tô sáng và các nút chứa nó tự mở ra; Esc để xoá ô tìm.
+- Chuột phải vào bảng để tạo script **SELECT**, **INSERT** hoặc **CREATE**. Script mở trong tab truy vấn mới và chỉ chạy khi bạn bấm chạy.
+- Trong lưới kết quả, **Ctrl+C** sao chép các ô đang chọn dạng TSV, **Ctrl+Shift+C** sao chép kèm tên cột.
+- Khi đang tải dữ liệu, cấu trúc, DDL hoặc truy vấn, thẻ chờ có nút **Huỷ**. Lệnh ghi đã gửi đi thì vẫn chờ cho xong.
+- Kết nối Elasticsearch mở trang xem cụm. **Tổng quan** hiện tình trạng cụm, phân bổ shard và lưới node (vai trò, heap, CPU, ổ đĩa); bấm vào shard chưa được gán để xem lý do (chỉ đọc). Console có menu đoạn mẫu và lưu lịch sử riêng cho từng kết nối. Request `_bulk` có lệnh xoá sẽ hỏi lại trước. Kết quả tìm kiếm chuyển giữa bảng và JSON, chọn được cột, và xuất trang hiện tại ra CSV hoặc JSON.
+
 Kết nối dùng chung với ứng dụng Strata chạy riêng.
 
 ## 2. API (kiểu Postman)
@@ -55,6 +63,7 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - **Xem trước Markdown** hiển thị an toàn và vẽ khối ```` ```mermaid ```` thành sơ đồ. File `.mmd` cũng xem trước dạng sơ đồ. Ảnh xem trực tiếp.
 - Chuột phải vào file để dùng **Git: Lịch sử file / Blame**, mở bằng Git, Mermaid hoặc Arke, hay hiện trong Explorer.
 - **Tự lưu:** mục **Auto Save** trên thanh trạng thái chuyển giữa *after delay* (lưu sau một giây ngừng gõ, mặc định), *on focus change* (lưu khi rời editor, cửa sổ hoặc tab Code) và *off*. File chưa có tên thì không tự lưu: hãy lưu một lần bằng Ctrl+S.
+- **Trong bản native:** `Ctrl+\` tách editor thành hai nhóm (kéo tab sang nhóm kia, hoặc chuyển bằng Ctrl+Alt+phím mũi tên). **Ctrl+Shift+O** liệt kê các symbol trong file (hàm, kiểu, tiêu đề Markdown) để nhảy tới. **Thay tất cả** trong thư mục cho xem trước từng file, có ô tick, trước khi ghi. Nút **Mở thay đổi** so sánh file với HEAD theo hai bên, tính cả phần chưa lưu.
 
 ## 4. Git: tập trung review code
 
@@ -119,6 +128,7 @@ Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**,
 - Ctrl+Shift+T mở tab mới, Ctrl+Shift+W đóng tab. Ctrl+= và Ctrl+− đổi cỡ chữ.
 - Bôi đen để copy. Dán bằng Ctrl+V hoặc chuột phải.
 - **Tab SSH** mở từ công cụ Linux cũng nằm ở đây.
+- **Trong bản native:** nhấp đúp vào tab để đổi tên. Chuột phải trong terminal để sao chép, dán, chọn tất cả, **sao chép đầu ra của lệnh cuối**, tìm, xoá màn hình và chia khung. Ctrl+0 đưa cỡ chữ về mặc định. Khi đã đóng tab cuối cùng, trang trống có nút để mở shell mới.
 - **AI agent:** các nút bên phải thanh tab mở **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** hoặc **OpenCode** trong tab mới, tại thư mục của tab hiện tại (chuột phải vào nút để chọn thư mục khác). Nút mờ là CLI đó chưa cài: bấm vào sẽ mở tab PowerShell có sẵn lệnh cài (ví dụ `npm install -g @anthropic-ai/claude-code`) để bạn xem rồi bấm Enter. **↻** kiểm tra lại sau khi cài.
 
 ## 6. Lịch
@@ -204,6 +214,25 @@ Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng 
 
 Arke chạy một cửa sổ cho mỗi người dùng: thư mục mở từ DevSuite thành tab mới trong cửa sổ đó.
 
+## 11. Tiện ích (bản native)
+
+Các tiện ích nhỏ cho lập trình viên, mỗi tiện ích một trang, nằm trên thanh bên của bản native. Danh sách bên trái chia trang theo nhóm:
+
+| Nhóm | Trang |
+|---|---|
+| Lập trình | JSON, máy tính lập trình, định dạng mã, dữ liệu mẫu, mã hoá và hash, đổi đơn vị, thời gian và tạo mã (timestamp, cron, UUID, mật khẩu) |
+| Văn bản | Xử lý văn bản, ký tự Unicode, kiểm tra regex, so sánh văn bản |
+| Hệ thống | Giám sát hệ thống, xem file log, biến môi trường và PATH, mạng (IP/CIDR, DNS, kiểm tra cổng) |
+| Thiết kế | Màu sắc, ảnh, mã QR |
+| Ghi chép | Hẹn giờ và Pomodoro, tra cứu nhanh, ghi chú và việc cần làm, đoạn mã |
+
+- **Tìm trang:** gõ vào ô **Tìm tiện ích…** ở đầu danh sách. Tên và mô tả khớp cả tiếng Việt lẫn tiếng Anh, gõ có dấu hay không dấu đều được. ↑ / ↓ chuyển giữa các kết quả, Enter mở kết quả đầu tiên, Esc xoá ô tìm.
+- **Ctrl+PageUp / Ctrl+PageDown** chuyển sang trang trước / sau.
+- **Thu gọn danh sách:** nút menu ở góc trên bên phải thu danh sách lại chỉ còn biểu tượng. Khi cửa sổ hẹp, danh sách cũng tự thu gọn.
+- Mỗi trang giữ nguyên công việc khi DevSuite đang chạy, và lưu cài đặt riêng vào `native-tb-<tên>.json` trong thư mục dữ liệu (ví dụ ghi chú, đoạn mã, màu đã lưu hay hẹn giờ).
+- Vài phím tắt trên các trang: F3 / Shift+F3 kết quả kế tiếp / trước (regex, xem log), F7 / Shift+F7 thay đổi kế tiếp / trước (so sánh văn bản), Ctrl+Enter tạo dữ liệu (dữ liệu mẫu, thời gian) hoặc sao chép (đoạn mã), Ctrl+N ghi chú hoặc đoạn mã mới, Space / L / R để chạy/dừng, ghi vòng và đặt lại đồng hồ bấm giờ.
+- Hẹn giờ vẫn chạy khi bạn dùng công cụ khác, và hiện thông báo khi hết giờ.
+
 ---
 
 ## Dữ liệu được lưu ở đâu
@@ -215,6 +244,7 @@ Mọi thứ nằm trong `%APPDATA%\DevSuite`:
 | `relay\` | Collection, environment và lịch sử API, cùng tài khoản Relay cục bộ của DevSuite |
 | `linux\` | Danh sách server (`hosts.json`, secret mã hoá DPAPI) và host key đã ghi nhớ (`known_hosts.json`) |
 | `arke.json` | File exe Arke và thư mục tải về bạn đã chọn |
+| `native-*.json` | Cài đặt của bản native, ví dụ `native-toolbox.json`, `native-tb-<tên>.json` (các trang Tiện ích) và `native-themes.json` (giao diện tuỳ chỉnh) |
 | (bộ nhớ WebView) | Cài đặt giao diện, thư mục gần đây, nhận xét review, bản nháp Mermaid |
 
 Kết nối database do Strata lưu trong thư mục riêng của nó.
