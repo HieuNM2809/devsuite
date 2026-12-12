@@ -1,0 +1,1702 @@
+//! Toolbox page "Đổi đơn vị": a unit converter. Pick a category (data size, data rate, time,
+//! length, mass, temperature, area, volume, speed, CSS, angle, pressure, energy, frequency), type
+//! a value in any unit and every other unit of the category follows live. A quick box reads
+//! free text like "5 GiB in MB", "72 F to C", "1.5h in min" or "5 GB at 100 Mbps" (download
+//! time). The last category, the value of each category and the settings are kept in
+//! native-tb-units.json (never written in a screenshot run).
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::theme::Palette;
+use eframe::egui::{self, vec2, RichText, Sense, Stroke};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+// ==== model: pure conversion maths and parsing, no egui (unit-tested below) ====
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Cat {
+    Data,
+    Rate,
+    Time,
+    Length,
+    Mass,
+    Temp,
+    Area,
+    Volume,
+    Speed,
+    Css,
+    Angle,
+    Pressure,
+    Energy,
+    Freq,
+}
+
+/// Every category, in list order (also the order ambiguous unit names are resolved in).
+pub const CATS: [Cat; 14] = [
+    Cat::Data,
+    Cat::Rate,
+    Cat::Time,
+    Cat::Length,
+    Cat::Mass,
+    Cat::Temp,
+    Cat::Area,
+    Cat::Volume,
+    Cat::Speed,
+    Cat::Css,
+    Cat::Angle,
+    Cat::Pressure,
+    Cat::Energy,
+    Cat::Freq,
+];
+
+/// One unit: its symbol, its (Vietnamese) name, how many base units one of it is, and the other
+/// spellings the quick box accepts. Temperature and the relative CSS units ignore `factor`.
+pub struct Unit {
+    pub sym: &'static str,
+    pub name: &'static str,
+    pub factor: f64,
+    pub aliases: &'static [&'static str],
+}
+
+const fn u(sym: &'static str, name: &'static str, factor: f64, aliases: &'static [&'static str]) -> Unit {
+    Unit { sym, name, factor, aliases }
+}
+
+const KI: f64 = 1024.0;
+
+// Base: byte.
+static DATA: [Unit; 16] = [
+    u("B", "Byte", 1.0, &["byte", "bytes"]),
+    u("kB", "Kilobyte", 1e3, &["KB", "kilobyte", "kilobytes"]),
+    u("MB", "Megabyte", 1e6, &["megabyte", "megabytes"]),
+    u("GB", "Gigabyte", 1e9, &["gigabyte", "gigabytes"]),
+    u("TB", "Terabyte", 1e12, &["terabyte", "terabytes"]),
+    u("PB", "Petabyte", 1e15, &["petabyte", "petabytes"]),
+    u("KiB", "Kibibyte", KI, &["kibibyte", "kibibytes"]),
+    u("MiB", "Mebibyte", KI * KI, &["mebibyte", "mebibytes"]),
+    u("GiB", "Gibibyte", KI * KI * KI, &["gibibyte", "gibibytes"]),
+    u("TiB", "Tebibyte", KI * KI * KI * KI, &["tebibyte", "tebibytes"]),
+    u("PiB", "Pebibyte", KI * KI * KI * KI * KI, &["pebibyte", "pebibytes"]),
+    u("bit", "Bit", 0.125, &["b", "bits"]),
+    u("kbit", "Kilobit", 125.0, &["Kb", "kilobit", "kilobits"]),
+    u("Mbit", "Megabit", 125e3, &["Mb", "megabit", "megabits"]),
+    u("Gbit", "Gigabit", 125e6, &["Gb", "gigabit", "gigabits"]),
+    u("Tbit", "Terabit", 125e9, &["Tb", "terabit", "terabits"]),
+];
+
+// Base: bit per second.
+static RATE: [Unit; 12] = [
+    u("bps", "Bit/giây", 1.0, &["bit/s", "b/s"]),
+    u("kbps", "Kilobit/giây", 1e3, &["Kbps", "kbit/s", "kb/s", "Kb/s"]),
+    u("Mbps", "Megabit/giây", 1e6, &["Mbit/s", "Mb/s"]),
+    u("Gbps", "Gigabit/giây", 1e9, &["Gbit/s", "Gb/s"]),
+    u("Tbps", "Terabit/giây", 1e12, &["Tbit/s", "Tb/s"]),
+    u("B/s", "Byte/giây", 8.0, &["Bps", "byte/s"]),
+    u("kB/s", "Kilobyte/giây", 8e3, &["KB/s", "kBps", "KBps"]),
+    u("MB/s", "Megabyte/giây", 8e6, &["MBps"]),
+    u("GB/s", "Gigabyte/giây", 8e9, &["GBps"]),
+    u("KiB/s", "Kibibyte/giây", 8.0 * KI, &["KiBps"]),
+    u("MiB/s", "Mebibyte/giây", 8.0 * KI * KI, &["MiBps"]),
+    u("GiB/s", "Gibibyte/giây", 8.0 * KI * KI * KI, &["GiBps"]),
+];
+
+// Base: second. A month and a year are Gregorian averages (30.436875 and 365.2425 days).
+static TIME: [Unit; 10] = [
+    u("ns", "Nano giây", 1e-9, &["nanosecond", "nanoseconds"]),
+    u("µs", "Micro giây", 1e-6, &["μs", "us", "microsecond", "microseconds"]),
+    u("ms", "Mili giây", 1e-3, &["millisecond", "milliseconds"]),
+    u("s", "Giây", 1.0, &["sec", "secs", "second", "seconds", "giây"]),
+    u("min", "Phút", 60.0, &["m", "mins", "minute", "minutes", "phút"]),
+    u("h", "Giờ", 3600.0, &["hr", "hrs", "hour", "hours", "giờ"]),
+    u("d", "Ngày", 86400.0, &["day", "days", "ngày"]),
+    u("wk", "Tuần", 604800.0, &["w", "week", "weeks", "tuần"]),
+    u("mo", "Tháng (trung bình)", 2_629_746.0, &["month", "months", "tháng"]),
+    u("yr", "Năm (trung bình)", 31_556_952.0, &["y", "year", "years", "năm"]),
+];
+
+// Base: metre.
+static LENGTH: [Unit; 11] = [
+    u("nm", "Nanomét", 1e-9, &["nanometer", "nanometre"]),
+    u("µm", "Micromét", 1e-6, &["μm", "um", "micron", "micrometer"]),
+    u("mm", "Milimét", 1e-3, &["millimeter", "millimetre"]),
+    u("cm", "Xentimét", 1e-2, &["centimeter", "centimetre"]),
+    u("m", "Mét", 1.0, &["meter", "metre", "meters", "metres", "mét"]),
+    u("km", "Kilômét", 1e3, &["kilometer", "kilometre", "kilometers"]),
+    u("in", "Inch", 0.0254, &["inch", "inches", "\""]),
+    u("ft", "Foot", 0.3048, &["foot", "feet", "'"]),
+    u("yd", "Yard", 0.9144, &["yard", "yards"]),
+    u("mi", "Dặm", 1609.344, &["mile", "miles", "dặm"]),
+    u("nmi", "Hải lý", 1852.0, &["NM", "nautical mile", "nautical miles", "hải lý"]),
+];
+
+// Base: kilogram.
+static MASS: [Unit; 8] = [
+    u("mg", "Miligam", 1e-6, &["milligram", "milligrams"]),
+    u("g", "Gam", 1e-3, &["gram", "grams", "gr"]),
+    u("lạng", "Lạng (100 g)", 0.1, &["lang"]),
+    u("kg", "Kilôgam", 1.0, &["kilo", "kilos", "kilogram", "kilograms", "ký", "cân"]),
+    u("t", "Tấn", 1000.0, &["tonne", "tonnes", "tấn"]),
+    u("oz", "Ounce", 0.028_349_523_125, &["ounce", "ounces"]),
+    u("lb", "Pound", 0.453_592_37, &["lbs", "pound", "pounds"]),
+    u("st", "Stone", 6.350_293_18, &["stone", "stones"]),
+];
+
+// Base: kelvin (see `to_base`).
+static TEMP: [Unit; 4] = [
+    u("°C", "Độ C", 0.0, &["C", "c", "℃", "degC", "celsius", "độ C"]),
+    u("°F", "Độ F", 0.0, &["F", "f", "℉", "degF", "fahrenheit", "độ F"]),
+    u("K", "Kelvin", 0.0, &["k", "kelvin"]),
+    u("°R", "Độ Rankine", 0.0, &["R", "rankine"]),
+];
+
+// Base: square metre.
+static AREA: [Unit; 10] = [
+    u("mm²", "Milimét vuông", 1e-6, &["mm2", "mm^2", "sq mm"]),
+    u("cm²", "Xentimét vuông", 1e-4, &["cm2", "cm^2", "sq cm"]),
+    u("m²", "Mét vuông", 1.0, &["m2", "m^2", "sqm", "sq m"]),
+    u("ha", "Héc-ta", 1e4, &["hectare", "hectares", "hecta"]),
+    u("km²", "Kilômét vuông", 1e6, &["km2", "km^2", "sq km"]),
+    u("in²", "Inch vuông", 0.000_645_16, &["in2", "in^2", "sq in"]),
+    u("ft²", "Foot vuông", 0.092_903_04, &["ft2", "ft^2", "sq ft", "sqft"]),
+    u("yd²", "Yard vuông", 0.836_127_36, &["yd2", "yd^2", "sq yd"]),
+    u("ac", "Mẫu Anh (acre)", 4046.856_422_4, &["acre", "acres"]),
+    u("mi²", "Dặm vuông", 2_589_988.110_336, &["mi2", "mi^2", "sq mi"]),
+];
+
+// Base: litre. The cups, pints, quarts and gallons are US, but for the imperial gallon.
+static VOLUME: [Unit; 11] = [
+    u("mL", "Mililít", 1e-3, &["ml", "cc", "cm3", "cm³", "millilitre", "milliliter"]),
+    u("L", "Lít", 1.0, &["l", "litre", "liter", "litres", "liters", "lít"]),
+    u("m³", "Mét khối", 1e3, &["m3", "m^3", "khối"]),
+    u("tsp", "Thìa cà phê (US)", 0.004_928_921_593_75, &["teaspoon", "teaspoons"]),
+    u("tbsp", "Thìa canh (US)", 0.014_786_764_781_25, &["tablespoon", "tablespoons"]),
+    u("fl oz", "Ounce chất lỏng (US)", 0.029_573_529_562_5, &["floz", "fl. oz", "fluid ounce"]),
+    u("cup", "Cốc (US)", 0.236_588_236_5, &["cups"]),
+    u("pt", "Pint (US)", 0.473_176_473, &["pint", "pints"]),
+    u("qt", "Quart (US)", 0.946_352_946, &["quart", "quarts"]),
+    u("gal", "Gallon (US)", 3.785_411_784, &["gallon", "gallons", "US gal"]),
+    u("imp gal", "Gallon (Anh)", 4.546_09, &["UK gal", "imperial gallon"]),
+];
+
+// Base: metre per second.
+static SPEED: [Unit; 5] = [
+    u("m/s", "Mét/giây", 1.0, &["mps"]),
+    u("km/h", "Kilômét/giờ", 1.0 / 3.6, &["kph", "kmh", "km/hr"]),
+    u("mph", "Dặm/giờ", 0.447_04, &["mi/h"]),
+    u("kn", "Hải lý/giờ (knot)", 1852.0 / 3600.0, &["kt", "knot", "knots"]),
+    u("ft/s", "Foot/giây", 0.3048, &["fps"]),
+];
+
+// Base: CSS pixel. rem, em, %, vw and vh follow the page's settings (`CssCtx`).
+static CSS: [Unit; 11] = [
+    u("px", "Pixel", 1.0, &["pixel", "pixels"]),
+    u("rem", "rem (theo cỡ chữ gốc)", 0.0, &[]),
+    u("em", "em (theo cỡ chữ gốc)", 0.0, &[]),
+    u("%", "% (của cỡ chữ gốc)", 0.0, &["percent"]),
+    u("vw", "vw (1% chiều rộng khung nhìn)", 0.0, &[]),
+    u("vh", "vh (1% chiều cao khung nhìn)", 0.0, &[]),
+    u("pt", "Point", 4.0 / 3.0, &["point", "points"]),
+    u("pc", "Pica", 16.0, &["pica"]),
+    u("in", "Inch", 96.0, &["inch", "inches"]),
+    u("cm", "Xentimét", 96.0 / 2.54, &[]),
+    u("mm", "Milimét", 96.0 / 25.4, &[]),
+];
+
+// Base: degree.
+static ANGLE: [Unit; 6] = [
+    u("deg", "Độ", 1.0, &["°", "degree", "degrees", "độ"]),
+    u("rad", "Radian", 180.0 / std::f64::consts::PI, &["radian", "radians"]),
+    u("grad", "Gradian", 0.9, &["gon", "gradian", "gradians"]),
+    u("turn", "Vòng", 360.0, &["turns", "rev", "revolution", "vòng"]),
+    u("arcmin", "Phút cung", 1.0 / 60.0, &["′"]),
+    u("arcsec", "Giây cung", 1.0 / 3600.0, &["″"]),
+];
+
+// Base: pascal.
+static PRESSURE: [Unit; 10] = [
+    u("Pa", "Pascal", 1.0, &["pascal"]),
+    u("hPa", "Hectopascal", 100.0, &[]),
+    u("kPa", "Kilopascal", 1e3, &[]),
+    u("MPa", "Megapascal", 1e6, &[]),
+    u("bar", "Bar", 1e5, &[]),
+    u("mbar", "Milibar", 100.0, &["millibar"]),
+    u("atm", "Atmosphere", 101_325.0, &["atmosphere"]),
+    u("psi", "Psi", 6894.757_293_168, &["PSI"]),
+    u("mmHg", "Milimét thuỷ ngân", 133.322_387_415, &["torr", "Torr"]),
+    u("inHg", "Inch thuỷ ngân", 3386.388_666, &[]),
+];
+
+// Base: joule.
+static ENERGY: [Unit; 10] = [
+    u("J", "Joule", 1.0, &["joule", "joules"]),
+    u("kJ", "Kilojoule", 1e3, &[]),
+    u("MJ", "Megajoule", 1e6, &[]),
+    u("cal", "Calo", 4.184, &["calorie", "calories"]),
+    u("kcal", "Kilocalo", 4184.0, &["Cal", "kilocalorie", "kilocalories"]),
+    u("Wh", "Oát giờ", 3600.0, &[]),
+    u("kWh", "Kilôoát giờ", 3.6e6, &["số điện"]),
+    u("eV", "Electronvolt", 1.602_176_634e-19, &[]),
+    u("BTU", "BTU", 1055.055_852_62, &["btu", "Btu"]),
+    u("ft·lbf", "Foot-pound", 1.355_817_948_3, &["ft-lbf", "ftlbf", "ft lbf"]),
+];
+
+// Base: hertz.
+static FREQ: [Unit; 6] = [
+    u("Hz", "Hertz", 1.0, &["hz", "hertz"]),
+    u("kHz", "Kilohertz", 1e3, &["khz"]),
+    u("MHz", "Megahertz", 1e6, &["mhz"]),
+    u("GHz", "Gigahertz", 1e9, &["ghz"]),
+    u("THz", "Terahertz", 1e12, &["thz"]),
+    u("rpm", "Vòng/phút", 1.0 / 60.0, &["RPM", "r/min"]),
+];
+
+impl Cat {
+    pub fn units(self) -> &'static [Unit] {
+        match self {
+            Cat::Data => &DATA,
+            Cat::Rate => &RATE,
+            Cat::Time => &TIME,
+            Cat::Length => &LENGTH,
+            Cat::Mass => &MASS,
+            Cat::Temp => &TEMP,
+            Cat::Area => &AREA,
+            Cat::Volume => &VOLUME,
+            Cat::Speed => &SPEED,
+            Cat::Css => &CSS,
+            Cat::Angle => &ANGLE,
+            Cat::Pressure => &PRESSURE,
+            Cat::Energy => &ENERGY,
+            Cat::Freq => &FREQ,
+        }
+    }
+
+    /// The key saved in native-tb-units.json.
+    pub fn key(self) -> &'static str {
+        match self {
+            Cat::Data => "data",
+            Cat::Rate => "rate",
+            Cat::Time => "time",
+            Cat::Length => "length",
+            Cat::Mass => "mass",
+            Cat::Temp => "temp",
+            Cat::Area => "area",
+            Cat::Volume => "volume",
+            Cat::Speed => "speed",
+            Cat::Css => "css",
+            Cat::Angle => "angle",
+            Cat::Pressure => "pressure",
+            Cat::Energy => "energy",
+            Cat::Freq => "freq",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Cat> {
+        CATS.iter().copied().find(|c| c.key() == k)
+    }
+
+    /// The Vietnamese name (pass through `t`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Cat::Data => "Dung lượng dữ liệu",
+            Cat::Rate => "Tốc độ truyền",
+            Cat::Time => "Thời gian",
+            Cat::Length => "Chiều dài",
+            Cat::Mass => "Khối lượng",
+            Cat::Temp => "Nhiệt độ",
+            Cat::Area => "Diện tích",
+            Cat::Volume => "Thể tích",
+            Cat::Speed => "Vận tốc",
+            Cat::Css => "Đơn vị CSS",
+            Cat::Angle => "Góc",
+            Cat::Pressure => "Áp suất",
+            Cat::Energy => "Năng lượng",
+            Cat::Freq => "Tần số",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Cat::Data => "database",
+            Cat::Rate => "pull",
+            Cat::Time => "timer",
+            Cat::Length => "sliders",
+            Cat::Mass => "hash",
+            Cat::Temp => "sun",
+            Cat::Area => "table",
+            Cat::Volume => "droplet",
+            Cat::Speed => "activity",
+            Cat::Css => "brackets",
+            Cat::Angle => "compare",
+            Cat::Pressure => "cloud",
+            Cat::Energy => "zap",
+            Cat::Freq => "refresh",
+        }
+    }
+
+    /// A line under the category's title (empty for none).
+    fn note(self) -> &'static str {
+        match self {
+            Cat::Data => "kB, MB, GB… là đơn vị SI (1000); KiB, MiB, GiB… là IEC (1024). 1 byte = 8 bit.",
+            Cat::Rate => "Nhà mạng dùng bit/giây (Mbps); trình duyệt và trình tải thường hiện byte/giây (MB/s).",
+            Cat::Time => "Tháng và năm lấy trung bình theo lịch Gregory (30,436875 và 365,2425 ngày).",
+            Cat::Volume => "Thìa, cốc, pint, quart và gallon theo đơn vị Mỹ (US), trừ gallon Anh.",
+            Cat::Css => "rem, em và % tính theo cỡ chữ gốc; vw và vh theo khung nhìn. 1 in = 96 px.",
+            _ => "",
+        }
+    }
+
+    /// The unit and value a category starts with.
+    fn default_value(self) -> (&'static str, &'static str) {
+        match self {
+            Cat::Data => ("GiB", "1"),
+            Cat::Rate => ("Mbps", "100"),
+            Cat::Time => ("h", "1"),
+            Cat::Length => ("m", "1"),
+            Cat::Mass => ("kg", "1"),
+            Cat::Temp => ("°C", "25"),
+            Cat::Area => ("m²", "1"),
+            Cat::Volume => ("L", "1"),
+            Cat::Speed => ("km/h", "100"),
+            Cat::Css => ("px", "16"),
+            Cat::Angle => ("deg", "90"),
+            Cat::Pressure => ("atm", "1"),
+            Cat::Energy => ("kWh", "1"),
+            Cat::Freq => ("MHz", "1"),
+        }
+    }
+
+    pub fn index_of(self, sym: &str) -> Option<usize> {
+        self.units().iter().position(|u| u.sym == sym)
+    }
+}
+
+/// The settings the relative CSS units depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CssCtx {
+    /// The root (and parent) font size in px, for rem, em and %.
+    pub font: f64,
+    /// The viewport in px, for vw and vh.
+    pub vw: f64,
+    pub vh: f64,
+}
+
+impl Default for CssCtx {
+    fn default() -> Self {
+        CssCtx { font: 16.0, vw: 1920.0, vh: 1080.0 }
+    }
+}
+
+/// How many base units one `unit` of `cat` is (not for temperature).
+fn factor(cat: Cat, unit: usize, css: &CssCtx) -> f64 {
+    let un = &cat.units()[unit];
+    if cat == Cat::Css {
+        match un.sym {
+            "rem" | "em" => return css.font,
+            "%" => return css.font / 100.0,
+            "vw" => return css.vw / 100.0,
+            "vh" => return css.vh / 100.0,
+            _ => {}
+        }
+    }
+    un.factor
+}
+
+/// `v` of `unit` in the category's base unit (kelvin for temperature).
+pub fn to_base(cat: Cat, unit: usize, v: f64, css: &CssCtx) -> f64 {
+    if cat == Cat::Temp {
+        return match TEMP[unit].sym {
+            "°C" => v + 273.15,
+            "°F" => (v - 32.0) * 5.0 / 9.0 + 273.15,
+            "°R" => v * 5.0 / 9.0,
+            _ => v,
+        };
+    }
+    v * factor(cat, unit, css)
+}
+
+/// The base value `b` in `unit`.
+pub fn from_base(cat: Cat, unit: usize, b: f64, css: &CssCtx) -> f64 {
+    if cat == Cat::Temp {
+        return match TEMP[unit].sym {
+            "°C" => b - 273.15,
+            "°F" => (b - 273.15) * 9.0 / 5.0 + 32.0,
+            "°R" => b * 9.0 / 5.0,
+            _ => b,
+        };
+    }
+    let f = factor(cat, unit, css);
+    if f == 0.0 { f64::NAN } else { b / f }
+}
+
+/// `v` of unit `from` in unit `to` (same category).
+pub fn convert(cat: Cat, from: usize, to: usize, v: f64, css: &CssCtx) -> f64 {
+    if from == to {
+        return v;
+    }
+    from_base(cat, to, to_base(cat, from, v, css), css)
+}
+
+// ---- numbers ----
+
+/// Reads a number as people type it: "1234.5", "1,234.5", "1 234,5", "1.234,5", "-2e-3", "1_000".
+/// A lone comma is a decimal comma unless it is followed by exactly three digits ("1,234").
+pub fn parse_number(s: &str) -> Option<f64> {
+    let s: String = s.trim().chars().filter(|c| !matches!(c, '_' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\'')).collect();
+    if s.is_empty() {
+        return None;
+    }
+    let s = s.replace('−', "-");
+    let commas = s.matches(',').count();
+    let dots = s.matches('.').count();
+    let norm = if commas > 0 && dots > 0 {
+        // The one that comes last is the decimal mark.
+        if s.rfind(',') > s.rfind('.') { s.replace('.', "").replace(',', ".") } else { s.replace(',', "") }
+    } else if commas == 1 {
+        let after = s.split(',').nth(1).unwrap_or("");
+        let thousands = after.len() == 3 && after.chars().all(|c| c.is_ascii_digit());
+        if thousands { s.replace(',', "") } else { s.replace(',', ".") }
+    } else if commas > 1 {
+        s.replace(',', "")
+    } else if dots > 1 {
+        s.replace('.', "")
+    } else {
+        s
+    };
+    // Only plain decimal notation (no "inf", "nan", hex…).
+    if !norm.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
+        return None;
+    }
+    norm.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// How the integer part of a number is grouped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Comma,
+    Space,
+    None,
+}
+
+impl Group {
+    fn key(self) -> &'static str {
+        match self {
+            Group::Comma => "comma",
+            Group::Space => "space",
+            Group::None => "none",
+        }
+    }
+
+    fn from_key(k: &str) -> Group {
+        match k {
+            "space" => Group::Space,
+            "none" => Group::None,
+            _ => Group::Comma,
+        }
+    }
+
+    fn sep(self) -> &'static str {
+        match self {
+            Group::Comma => ",",
+            Group::Space => "\u{202f}",
+            Group::None => "",
+        }
+    }
+}
+
+/// `x` rounded to `n` significant digits (removes binary noise like 0.30000000000000004).
+fn round_sig(x: f64, n: usize) -> f64 {
+    format!("{:.*e}", n.saturating_sub(1), x).parse().unwrap_or(x)
+}
+
+fn trim_zeros(s: &str) -> &str {
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
+}
+
+/// Scientific notation with up to `sig` significant digits: "1.602177e-19".
+fn sci(x: f64, sig: usize) -> String {
+    let s = format!("{:.*e}", sig.saturating_sub(1), x);
+    match s.split_once('e') {
+        Some((m, e)) => format!("{}e{}", trim_zeros(m), e),
+        None => s,
+    }
+}
+
+/// Formats `x` for people: at most `dp` decimals (more for small numbers, so they keep 4
+/// significant digits), no float noise, trailing zeros dropped, the integer part grouped with
+/// `group`; scientific notation when it is very large or very small.
+pub fn fmt_num(x: f64, dp: usize, group: Group) -> String {
+    if !x.is_finite() {
+        return "—".into();
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    let a = x.abs();
+    if !(1e-6..1e15).contains(&a) {
+        return sci(x, (dp + 1).clamp(4, 12));
+    }
+    let x = round_sig(x, 15);
+    let lead = a.log10().floor() as i32;
+    let dec = if lead < 0 { (dp as i32).max(-lead + 3) } else { dp as i32 }.clamp(0, 15) as usize;
+    let s = format!("{:.*}", dec, x);
+    let s = trim_zeros(&s);
+    let (sign, s) = match s.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", s),
+    };
+    if s == "0" {
+        return "0".into();
+    }
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    let mut out = String::from(sign);
+    let sep = group.sep();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+/// A duration for people: "850 ms", "42.5 s", "6 min 40 s", "1 d 2 h 3 min" (the three largest
+/// parts).
+pub fn fmt_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "—".into();
+    }
+    if secs < 1.0 {
+        return format!("{} ms", fmt_num(secs * 1000.0, 2, Group::Comma));
+    }
+    if secs < 60.0 {
+        return format!("{} s", fmt_num(secs, 2, Group::Comma));
+    }
+    let total = secs.round() as u64;
+    let parts = [(total / 86400, "d"), (total % 86400 / 3600, "h"), (total % 3600 / 60, "min"), (total % 60, "s")];
+    let first = parts.iter().position(|p| p.0 > 0).unwrap_or(3);
+    parts[first..(first + 3).min(4)]
+        .iter()
+        .filter(|p| p.0 > 0)
+        .map(|(n, u)| format!("{} {u}", fmt_num(*n as f64, 0, Group::Comma)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How long `bytes` take at `bps` bits per second.
+pub fn download_secs(bytes: f64, bps: f64) -> f64 {
+    if bps <= 0.0 { f64::INFINITY } else { bytes * 8.0 / bps }
+}
+
+// ---- the quick box ----
+
+/// Every unit a name can mean, best first: symbols, then other spellings, then the same ignoring
+/// case (and a trailing plural "s"); within each, in category order.
+pub fn lookup(name: &str) -> Vec<(Cat, usize)> {
+    let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = n.trim_end_matches('.');
+    if n.is_empty() {
+        return Vec::new();
+    }
+    fn add(out: &mut Vec<(Cat, usize)>, pred: impl Fn(&Unit) -> bool) {
+        for c in CATS {
+            for (i, un) in c.units().iter().enumerate() {
+                if pred(un) && !out.contains(&(c, i)) {
+                    out.push((c, i));
+                }
+            }
+        }
+    }
+    let mut out: Vec<(Cat, usize)> = Vec::new();
+    add(&mut out, |un| un.sym == n);
+    add(&mut out, |un| un.aliases.contains(&n));
+    let lower = n.to_lowercase();
+    let same = |un: &Unit, l: &str| un.sym.to_lowercase() == l || un.aliases.iter().any(|a| a.to_lowercase() == l);
+    add(&mut out, |un| same(un, &lower));
+    if out.is_empty() && lower.len() > 2 && lower.ends_with('s') {
+        let one = &lower[..lower.len() - 1];
+        add(&mut out, |un| same(un, one));
+    }
+    out
+}
+
+/// Splits "1.5h" or "5 GiB" into the number and the rest.
+fn split_quantity(s: &str) -> Option<(f64, &str)> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let mut digits = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            digits = true;
+            i += 1;
+        } else if matches!(c, b'.' | b',' | b'_') && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            i += 1;
+        } else if (c == b'e' || c == b'E') && digits {
+            // An exponent only when digits follow ("5e3"), not "5 eV".
+            let mut j = i + 1;
+            if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+                j += 1;
+            }
+            if j < b.len() && b[j].is_ascii_digit() {
+                i = j;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    let v = parse_number(&s[..i])?;
+    Some((v, s[i..].trim()))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Quick {
+    /// "5 GiB in MB".
+    Convert { cat: Cat, from: usize, to: usize, value: f64, result: f64 },
+    /// "5 GiB": just a quantity.
+    Show { cat: Cat, unit: usize, value: f64 },
+    /// "5 GB at 100 Mbps".
+    Download { size: f64, size_unit: usize, rate: f64, rate_unit: usize, secs: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QErr {
+    NoNumber,
+    NoUnit,
+    Unknown(String),
+    Mismatch(String, String),
+}
+
+impl QErr {
+    fn text(&self) -> String {
+        match self {
+            QErr::NoNumber => t("Bắt đầu bằng một số, ví dụ 5 GiB in MB").into(),
+            QErr::NoUnit => t("Thiếu đơn vị sau số").into(),
+            QErr::Unknown(u) => tf(format!("Không biết đơn vị “{u}”")),
+            QErr::Mismatch(a, b) => tf(format!("Không đổi được {a} sang {b}: khác loại đại lượng")),
+        }
+    }
+}
+
+/// Finds the separators in `s` ("in", "to", "->"…), rightmost first, as (start, end) byte ranges.
+fn separators(s: &str, words: &[&str], symbols: &[&str]) -> Vec<(usize, usize)> {
+    let lower = s.to_lowercase();
+    let mut out = Vec::new();
+    // `to_lowercase` can change byte lengths for some letters; only use it when it did not.
+    let hay = if lower.len() == s.len() { lower.as_str() } else { s };
+    for w in words {
+        let pat = format!(" {w} ");
+        let mut from = 0;
+        while let Some(i) = hay[from..].find(&pat) {
+            let at = from + i;
+            out.push((at, at + pat.len()));
+            from = at + 1;
+        }
+    }
+    for sym in symbols {
+        let mut from = 0;
+        while let Some(i) = s[from..].find(sym) {
+            let at = from + i;
+            out.push((at, at + sym.len()));
+            from = at + sym.len();
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+const CONVERT_WORDS: [&str; 7] = ["in", "to", "into", "as", "sang", "ra", "thành"];
+const CONVERT_SYMBOLS: [&str; 4] = ["->", "→", "=>", "="];
+const AT_WORDS: [&str; 4] = ["at", "over", "với", "ở"];
+const AT_SYMBOLS: [&str; 1] = ["@"];
+
+/// Reads the quick box: "5 GiB in MB", "72 F to C", "1.5h in min", "5 GB at 100 Mbps", "5 GiB".
+/// None for an empty box.
+pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Pad so " in " also matches right after the unit and before the target.
+    let padded = format!(" {s} ");
+    let mut first_err: Option<QErr> = None;
+
+    // A download time: <size> at <rate>.
+    for (a, b) in separators(&padded, &AT_WORDS, &AT_SYMBOLS) {
+        let (left, right) = (&padded[..a], &padded[b..]);
+        let (Some((size, su)), Some((rate, ru))) = (split_quantity(left), split_quantity(right)) else { continue };
+        let size_unit = lookup(su).into_iter().find(|c| c.0 == Cat::Data);
+        let rate_unit = lookup(ru).into_iter().find(|c| c.0 == Cat::Rate);
+        if let (Some((_, si)), Some((_, ri))) = (size_unit, rate_unit) {
+            let secs = download_secs(to_base(Cat::Data, si, size, css), to_base(Cat::Rate, ri, rate, css));
+            return Some(Ok(Quick::Download { size, size_unit: si, rate, rate_unit: ri, secs }));
+        }
+    }
+
+    // A conversion: <value><unit> in <unit>.
+    for (a, b) in separators(&padded, &CONVERT_WORDS, &CONVERT_SYMBOLS) {
+        let (left, right) = (padded[..a].trim(), padded[b..].trim());
+        let Some((value, from_name)) = split_quantity(left) else {
+            first_err.get_or_insert(QErr::NoNumber);
+            continue;
+        };
+        if from_name.is_empty() {
+            first_err.get_or_insert(QErr::NoUnit);
+            continue;
+        }
+        let froms = lookup(from_name);
+        let tos = lookup(right);
+        if froms.is_empty() {
+            first_err.get_or_insert(QErr::Unknown(from_name.to_string()));
+            continue;
+        }
+        if tos.is_empty() {
+            first_err.get_or_insert(QErr::Unknown(right.to_string()));
+            continue;
+        }
+        let pair = froms.iter().find_map(|f| tos.iter().find(|t| t.0 == f.0).map(|t| (f.0, f.1, t.1)));
+        match pair {
+            Some((cat, from, to)) => {
+                let result = convert(cat, from, to, value, css);
+                return Some(Ok(Quick::Convert { cat, from, to, value, result }));
+            }
+            None => {
+                first_err.get_or_insert(QErr::Mismatch(from_name.to_string(), right.to_string()));
+            }
+        }
+    }
+
+    // Just a quantity.
+    match split_quantity(s) {
+        Some((value, name)) if !name.is_empty() => match lookup(name).first() {
+            Some(&(cat, unit)) => Some(Ok(Quick::Show { cat, unit, value })),
+            None => Some(Err(first_err.unwrap_or(QErr::Unknown(name.to_string())))),
+        },
+        Some(_) => Some(Err(first_err.unwrap_or(QErr::NoUnit))),
+        None => Some(Err(first_err.unwrap_or(QErr::NoNumber))),
+    }
+}
+
+/// For "5 GiB" alone: the value in up to three other units where it reads best (1 ≤ |v| < 10 000).
+pub fn nice_units(cat: Cat, unit: usize, value: f64, css: &CssCtx) -> Vec<(usize, f64)> {
+    let mut v: Vec<(usize, f64)> = (0..cat.units().len())
+        .filter(|&i| i != unit)
+        .map(|i| (i, convert(cat, unit, i, value, css)))
+        .filter(|(_, x)| x.is_finite())
+        .collect();
+    let nice = |x: f64| (1.0..10_000.0).contains(&x.abs());
+    let mut out: Vec<(usize, f64)> = v.iter().copied().filter(|(_, x)| nice(*x)).take(3).collect();
+    if out.is_empty() {
+        v.truncate(3);
+        out = v;
+    }
+    out
+}
+
+// ==== persistence (native-tb-units.json) ====
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct SavedValue {
+    unit: String,
+    value: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Saved {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    values: BTreeMap<String, SavedValue>,
+    #[serde(default = "default_dp")]
+    precision: usize,
+    #[serde(default)]
+    grouping: String,
+    #[serde(default)]
+    css: CssCtx,
+    #[serde(default)]
+    download: Option<SavedDownload>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedDownload {
+    size: String,
+    size_unit: String,
+    rate: String,
+    rate_unit: String,
+}
+
+fn default_dp() -> usize {
+    6
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { category: String::new(), values: BTreeMap::new(), precision: default_dp(), grouping: String::new(), css: CssCtx::default(), download: None }
+    }
+}
+
+fn shot_mode() -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
+}
+
+fn saved_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-units.json")
+}
+
+fn load_saved() -> Saved {
+    // A screenshot run shows the defaults, whatever the user last typed.
+    if shot_mode() {
+        return Saved::default();
+    }
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+fn store_saved(s: &Saved) {
+    // A screenshot run never writes the user's settings.
+    if shot_mode() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        std::thread::spawn(move || {
+            let _ = std::fs::write(saved_path(), text);
+        });
+    }
+}
+
+// ==== UI ====
+
+/// The value a category's table is built from: which row was typed in, and its text.
+#[derive(Clone)]
+struct Source {
+    unit: usize,
+    text: String,
+}
+
+pub struct State {
+    cat: Cat,
+    src: HashMap<Cat, Source>,
+    dp: usize,
+    group: Group,
+    css: CssCtx,
+    quick: String,
+    dl_size: String,
+    dl_size_unit: usize,
+    dl_rate: String,
+    dl_rate_unit: usize,
+    /// When something worth saving last changed (saved ~0.8 s later).
+    dirty: Option<Instant>,
+    /// Focus this row's field next frame (after "open in table").
+    focus_row: Option<usize>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let saved = load_saved();
+        let mut src = HashMap::new();
+        for c in CATS {
+            let (sym, val) = c.default_value();
+            let mut s = Source { unit: c.index_of(sym).unwrap_or(0), text: val.to_string() };
+            if let Some(v) = saved.values.get(c.key()) {
+                if let Some(i) = c.index_of(&v.unit) {
+                    s = Source { unit: i, text: v.value.clone() };
+                }
+            }
+            src.insert(c, s);
+        }
+        let dl = saved.download.clone();
+        let (dl_size, dl_size_unit, dl_rate, dl_rate_unit) = match dl {
+            Some(d) => (d.size, Cat::Data.index_of(&d.size_unit).unwrap_or(3), d.rate, Cat::Rate.index_of(&d.rate_unit).unwrap_or(2)),
+            None => ("4".to_string(), Cat::Data.index_of("GB").unwrap_or(3), "100".to_string(), Cat::Rate.index_of("Mbps").unwrap_or(2)),
+        };
+        let mut css = saved.css;
+        if !(css.font > 0.0 && css.vw > 0.0 && css.vh > 0.0) {
+            css = CssCtx::default();
+        }
+        State {
+            cat: Cat::from_key(&saved.category).unwrap_or(Cat::Data),
+            src,
+            dp: saved.precision.min(12),
+            group: Group::from_key(&saved.grouping),
+            css,
+            quick: String::new(),
+            dl_size,
+            dl_size_unit,
+            dl_rate,
+            dl_rate_unit,
+            dirty: None,
+            focus_row: None,
+        }
+    }
+}
+
+fn copy(ctx: &egui::Context, text: String) {
+    ctx.copy_text(text.clone());
+    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {text}")));
+}
+
+#[allow(clippy::too_many_arguments)]
+/// A one-line text field, 30 px tall, outlined in red when `bad` and in the accent when `on`.
+fn field(ui: &mut egui::Ui, p: &Palette, id: impl std::hash::Hash + std::fmt::Debug, text: &mut String, w: f32, hint: &str, bad: bool, on: bool) -> egui::Response {
+    let r = ui.add(
+        egui::TextEdit::singleline(text)
+            .id_salt(id)
+            .font(egui::TextStyle::Monospace)
+            .hint_text(hint)
+            .desired_width(w)
+            .min_size(vec2(w, 30.0))
+            .margin(egui::Margin::symmetric(8, 4)),
+    );
+    if bad {
+        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+    } else if on && !r.has_focus() {
+        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.0, p.accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+    }
+    r
+}
+
+/// A titled card.
+fn card(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
+        ui.add_space(8.0);
+        add(ui);
+    });
+    ui.add_space(12.0);
+}
+
+/// A unit picker (combo box) for the download card, 30 px tall.
+fn unit_combo(ui: &mut egui::Ui, id: &str, cat: Cat, sel: &mut usize) -> bool {
+    let before = *sel;
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 30.0;
+        egui::ComboBox::from_id_salt(id).selected_text(cat.units()[*sel].sym).width(84.0).show_ui(ui, |ui| {
+            for (i, un) in cat.units().iter().enumerate() {
+                ui.selectable_value(sel, i, format!("{}  ·  {}", un.sym, t(un.name)));
+            }
+        });
+    });
+    *sel != before
+}
+
+/// A number setting (CSS base font and viewport), 30 px tall.
+fn num_drag(ui: &mut egui::Ui, v: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) -> bool {
+    ui.add_sized([86.0, 30.0], egui::DragValue::new(v).range(range).speed(speed).suffix(suffix)).changed()
+}
+
+impl State {
+    fn touch(&mut self) {
+        self.dirty = Some(Instant::now());
+    }
+
+    fn save_now(&mut self) {
+        self.dirty = None;
+        let values = CATS
+            .iter()
+            .filter_map(|c| self.src.get(c).map(|s| (c.key().to_string(), SavedValue { unit: c.units()[s.unit].sym.to_string(), value: s.text.clone() })))
+            .collect();
+        store_saved(&Saved {
+            category: self.cat.key().to_string(),
+            values,
+            precision: self.dp,
+            grouping: self.group.key().to_string(),
+            css: self.css,
+            download: Some(SavedDownload {
+                size: self.dl_size.clone(),
+                size_unit: Cat::Data.units()[self.dl_size_unit].sym.to_string(),
+                rate: self.dl_rate.clone(),
+                rate_unit: Cat::Rate.units()[self.dl_rate_unit].sym.to_string(),
+            }),
+        });
+    }
+
+    fn fmt(&self, x: f64) -> String {
+        fmt_num(x, self.dp, self.group)
+    }
+
+    /// The number as copied: the same rounding, no grouping.
+    fn raw(&self, x: f64) -> String {
+        fmt_num(x, self.dp, Group::None)
+    }
+
+    /// Puts a quick-box result into the table (and the download card).
+    fn apply_quick(&mut self, q: &Quick) {
+        match *q {
+            Quick::Convert { cat, from, value, to, .. } => {
+                self.cat = cat;
+                self.src.insert(cat, Source { unit: from, text: self.raw(value) });
+                self.focus_row = Some(to);
+            }
+            Quick::Show { cat, unit, value } => {
+                self.cat = cat;
+                self.src.insert(cat, Source { unit, text: self.raw(value) });
+                self.focus_row = Some(unit);
+            }
+            Quick::Download { size, size_unit, rate, rate_unit, .. } => {
+                self.cat = Cat::Rate;
+                self.dl_size = self.raw(size);
+                self.dl_size_unit = size_unit;
+                self.dl_rate = self.raw(rate);
+                self.dl_rate_unit = rate_unit;
+            }
+        }
+        self.touch();
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if let Some(at) = self.dirty {
+            if at.elapsed() >= Duration::from_millis(800) {
+                self.save_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(850));
+            }
+        }
+
+        self.toolbar(ui, p);
+        let w = ui.available_width();
+        if w >= 640.0 {
+            let list_w = 196.0;
+            let h = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(vec2(list_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(vec2(list_w, h));
+                    egui::ScrollArea::vertical().id_salt("tbu-cats").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add_space(6.0);
+                        self.cat_list(ui, p);
+                    });
+                });
+                let x = ui.cursor().left();
+                ui.painter().vline(x, ui.max_rect().top()..=ui.max_rect().top() + h, Stroke::new(1.0, p.border));
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    self.content(ui, p, false);
+                });
+            });
+        } else {
+            self.content(ui, p, true);
+        }
+    }
+
+    fn cat_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        for c in CATS {
+            let sel = c == self.cat;
+            let r = kit::tree_row(ui, p, c.icon(), t(c.name()), "", sel, sel);
+            if r.clicked() && !sel {
+                self.cat = c;
+                self.touch();
+            }
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let result = quick(&self.quick, &self.css);
+        kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::show(ui, "search", 15.0, p.fg3);
+                let w = (ui.available_width() * 0.45).clamp(200.0, 380.0);
+                let bad = matches!(result, Some(Err(_)));
+                let r = field(ui, p, "tbu-quick", &mut self.quick, w, t("Đổi nhanh: 5 GiB in MB · 72 F to C · 1.5h in min"), bad, false);
+                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps. Enter để mở trong bảng, Esc để xoá."));
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.quick.clear();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                match &result {
+                    Some(Ok(q)) => {
+                        let (text, copy_text) = self.quick_text(q);
+                        ui.label(RichText::new(&text).monospace().size(12.5).color(p.accent));
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
+                            copy(&ctx, copy_text);
+                        }
+                        let open = kit::btn(ui, p, "table", t("Mở trong bảng")).on_hover_text(t("Đưa giá trị này vào bảng đổi đơn vị (Enter)"));
+                        if open.clicked() || enter {
+                            let q = q.clone();
+                            self.apply_quick(&q);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        crate::icons::show(ui, "alert", 15.0, kit::RED);
+                        ui.label(RichText::new(e.text()).size(12.0).color(p.fg2));
+                    }
+                    None => {}
+                }
+                kit::tb_sep(ui, p);
+                ui.label(RichText::new(t("Số lẻ")).size(12.0).color(p.fg2));
+                let mut dp = self.dp;
+                if kit::seg(ui, p, &mut dp, &[(0, "0"), (2, "2"), (4, "4"), (6, "6"), (8, "8"), (12, "12")]) {
+                    self.dp = dp;
+                    self.touch();
+                }
+                ui.label(RichText::new(t("Nhóm số")).size(12.0).color(p.fg2));
+                let mut g = self.group;
+                if kit::seg(ui, p, &mut g, &[(Group::Comma, "1,234"), (Group::Space, "1 234"), (Group::None, "1234")]) {
+                    self.group = g;
+                    self.touch();
+                }
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    }
+
+    /// The quick result as shown, and as copied.
+    fn quick_text(&self, q: &Quick) -> (String, String) {
+        match *q {
+            Quick::Convert { cat, from, to, value, result } => {
+                let (fu, tu) = (cat.units()[from].sym, cat.units()[to].sym);
+                (format!("{} {fu} = {} {tu}", self.fmt(value), self.fmt(result)), self.raw(result))
+            }
+            Quick::Show { cat, unit, value } => {
+                let parts: Vec<String> = nice_units(cat, unit, value, &self.css).into_iter().map(|(i, x)| format!("{} {}", self.fmt(x), cat.units()[i].sym)).collect();
+                let first = parts.first().cloned().unwrap_or_default();
+                (format!("{} {} = {}", self.fmt(value), cat.units()[unit].sym, parts.join(" · ")), first)
+            }
+            Quick::Download { size, size_unit, rate, rate_unit, secs } => {
+                let d = fmt_duration(secs);
+                (
+                    tf(format!("{} {} ở {} {} ≈ {d}", self.fmt(size), DATA[size_unit].sym, self.fmt(rate), RATE[rate_unit].sym)),
+                    d,
+                )
+            }
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) {
+        egui::ScrollArea::vertical().id_salt("tbu-content").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if narrow {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("Loại")).size(12.0).color(p.fg2));
+                        ui.scope(|ui| {
+                            ui.spacing_mut().interact_size.y = 30.0;
+                            let w = (ui.available_width() - 8.0).clamp(140.0, 260.0);
+                            egui::ComboBox::from_id_salt("tbu-cat").selected_text(t(self.cat.name())).width(w).show_ui(ui, |ui| {
+                                for c in CATS {
+                                    if ui.selectable_label(c == self.cat, t(c.name())).clicked() && c != self.cat {
+                                        self.cat = c;
+                                        self.touch();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(10.0);
+                }
+                let cat = self.cat;
+                ui.horizontal(|ui| {
+                    crate::icons::show(ui, cat.icon(), 18.0, p.accent);
+                    ui.label(RichText::new(t(cat.name())).family(crate::theme::semibold()).size(16.0).color(p.fg));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::btn(ui, p, "refresh", t("Đặt lại")).on_hover_text(t("Đưa loại này về giá trị mặc định")).clicked() {
+                            let (sym, val) = cat.default_value();
+                            self.src.insert(cat, Source { unit: cat.index_of(sym).unwrap_or(0), text: val.to_string() });
+                            if cat == Cat::Css {
+                                self.css = CssCtx::default();
+                            }
+                            self.touch();
+                        }
+                    });
+                });
+                let note = cat.note();
+                if !note.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(t(note)).size(12.0).color(p.fg2));
+                }
+                ui.add_space(10.0);
+                if cat == Cat::Css {
+                    self.css_settings(ui, p);
+                }
+                self.table(ui, p);
+                if matches!(cat, Cat::Rate | Cat::Data) {
+                    ui.add_space(12.0);
+                    card(ui, p, t("Thời gian tải"), |ui| self.download_card(ui, p));
+                }
+            });
+        });
+    }
+
+    fn css_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        card(ui, p, t("Thiết lập CSS"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut changed = false;
+                ui.label(RichText::new(t("Cỡ chữ gốc")).size(12.0).color(p.fg2));
+                changed |= num_drag(ui, &mut self.css.font, 1.0..=400.0, 0.2, " px");
+                ui.add_space(10.0);
+                ui.label(RichText::new(t("Khung nhìn")).size(12.0).color(p.fg2));
+                changed |= num_drag(ui, &mut self.css.vw, 1.0..=20_000.0, 2.0, " px");
+                ui.label(RichText::new("×").color(p.fg3));
+                changed |= num_drag(ui, &mut self.css.vh, 1.0..=20_000.0, 2.0, " px");
+                ui.add_space(6.0);
+                for (label, w, h) in [("1920×1080", 1920.0, 1080.0), ("1440×900", 1440.0, 900.0), ("390×844", 390.0, 844.0)] {
+                    if kit::btn(ui, p, "", label).on_hover_text(t("Dùng khung nhìn này")).clicked() {
+                        self.css.vw = w;
+                        self.css.vh = h;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.touch();
+                }
+            });
+        });
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let cat = self.cat;
+        let units = cat.units();
+        let src = self.src.get(&cat).cloned().unwrap_or(Source { unit: 0, text: String::new() });
+        let src_value = parse_number(&src.text);
+        let bad = !src.text.trim().is_empty() && src_value.is_none();
+        let base = src_value.map(|v| to_base(cat, src.unit, v, &self.css));
+        let focus_row = self.focus_row.take();
+        let mut new_src: Option<Source> = None;
+
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (i, un) in units.iter().enumerate() {
+                let is_src = i == src.unit;
+                let value = base.map(|b| if is_src { src_value.unwrap_or(0.0) } else { from_base(cat, i, b, &self.css) });
+                let mut text = if is_src {
+                    src.text.clone()
+                } else {
+                    match value {
+                        Some(v) => self.fmt(v),
+                        None => String::new(),
+                    }
+                };
+                let row = ui.horizontal(|ui| {
+                    let sp = ui.spacing().item_spacing.x;
+                    let w = ui.available_width();
+                    let name_w = (w * 0.34).clamp(72.0, 220.0);
+                    let sym_w = 62.0;
+                    let field_w = (w - name_w - sym_w - 24.0 - sp * 3.0).max(60.0);
+                    let (nr, _) = ui.allocate_exact_size(vec2(name_w, 30.0), Sense::hover());
+                    let name = t(un.name);
+                    let shown = kit::elide(ui, name, name_w - 4.0, 13.0);
+                    let color = if is_src { p.fg } else { p.fg2 };
+                    let font = if is_src { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
+                    ui.painter().text(egui::pos2(nr.left(), nr.center().y), egui::Align2::LEFT_CENTER, &shown, font, color);
+                    if shown != name {
+                        ui.interact(nr, ui.scope_id().with(("tbu-name", i)), Sense::hover()).on_hover_text(name);
+                    }
+                    let hint = if base.is_none() && !bad { "0" } else { "" };
+                    let r = field(ui, p, ("tbu-row", cat.key(), i), &mut text, field_w, hint, is_src && bad, is_src);
+                    if focus_row == Some(i) {
+                        r.request_focus();
+                    }
+                    if r.changed() {
+                        new_src = Some(Source { unit: i, text: text.clone() });
+                    }
+                    let (sr, _) = ui.allocate_exact_size(vec2(sym_w, 30.0), Sense::hover());
+                    ui.painter().text(egui::pos2(sr.left() + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, un.sym, egui::FontId::monospace(12.5), if is_src { p.accent } else { p.fg3 });
+                    let tip = t("Sao chép số (Shift: kèm đơn vị)");
+                    let c = kit::icon_btn(ui, p, "copy", tip);
+                    if c.clicked() {
+                        if let Some(v) = value {
+                            let mut s = self.raw(v);
+                            if ui.input(|i| i.modifiers.shift) {
+                                s = format!("{s} {}", un.sym);
+                            }
+                            copy(ui.ctx(), s);
+                        }
+                    }
+                });
+                if i + 1 < units.len() {
+                    let r = row.response.rect;
+                    ui.painter().hline(r.x_range(), r.bottom() + ui.spacing().item_spacing.y / 2.0, Stroke::new(1.0, p.border.gamma_multiply(0.5)));
+                }
+            }
+        });
+        if bad {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 14.0, kit::RED);
+                ui.label(RichText::new(t("Không đọc được số. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3")).size(12.0).color(p.fg2));
+            });
+        }
+        if let Some(s) = new_src {
+            self.src.insert(cat, s);
+            self.touch();
+        }
+    }
+
+    fn download_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(t("Tải")).size(12.0).color(p.fg2));
+            let bad = parse_number(&self.dl_size).is_none() && !self.dl_size.trim().is_empty();
+            changed |= field(ui, p, "tbu-dl-size", &mut self.dl_size, 90.0, "4", bad, false).changed();
+            changed |= unit_combo(ui, "tbu-dl-size-unit", Cat::Data, &mut self.dl_size_unit);
+            ui.label(RichText::new(t("ở tốc độ")).size(12.0).color(p.fg2));
+            let bad = parse_number(&self.dl_rate).is_none() && !self.dl_rate.trim().is_empty();
+            changed |= field(ui, p, "tbu-dl-rate", &mut self.dl_rate, 90.0, "100", bad, false).changed();
+            changed |= unit_combo(ui, "tbu-dl-rate-unit", Cat::Rate, &mut self.dl_rate_unit);
+        });
+        if changed {
+            self.touch();
+        }
+        ui.add_space(8.0);
+        let size = parse_number(&self.dl_size);
+        let rate = parse_number(&self.dl_rate);
+        match (size, rate) {
+            (Some(s), Some(r)) if r > 0.0 && s >= 0.0 => {
+                let secs = download_secs(to_base(Cat::Data, self.dl_size_unit, s, &self.css), to_base(Cat::Rate, self.dl_rate_unit, r, &self.css));
+                let d = fmt_duration(secs);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("≈ {d}")).family(crate::theme::semibold()).size(18.0).color(p.accent));
+                    ui.label(RichText::new(format!("({} s)", self.fmt(secs))).monospace().size(12.0).color(p.fg3));
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        copy(ui.ctx(), d.clone());
+                    }
+                });
+                ui.label(RichText::new(t("Theo lý thuyết, chưa tính phần đệm giao thức (thực tế thường chậm hơn 5–10%).")).size(11.5).color(p.fg3));
+            }
+            (_, Some(r)) if r <= 0.0 => {
+                ui.label(RichText::new(t("Tốc độ phải lớn hơn 0")).size(12.0).color(p.fg2));
+            }
+            _ => {
+                ui.label(RichText::new(t("Nhập dung lượng và tốc độ để tính thời gian tải")).size(12.0).color(p.fg2));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn css() -> CssCtx {
+        CssCtx::default()
+    }
+
+    fn idx(cat: Cat, sym: &str) -> usize {
+        cat.index_of(sym).unwrap_or_else(|| panic!("no unit {sym}"))
+    }
+
+    fn conv(cat: Cat, v: f64, a: &str, b: &str) -> f64 {
+        convert(cat, idx(cat, a), idx(cat, b), v, &css())
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn units_are_well_formed() {
+        for c in CATS {
+            let us = c.units();
+            assert!(!us.is_empty());
+            for (i, un) in us.iter().enumerate() {
+                assert_eq!(c.index_of(un.sym), Some(i), "duplicate symbol {} in {:?}", un.sym, c);
+                if c != Cat::Temp && !(c == Cat::Css && matches!(un.sym, "rem" | "em" | "%" | "vw" | "vh")) {
+                    assert!(un.factor > 0.0, "{} has no factor", un.sym);
+                }
+            }
+            let (sym, val) = c.default_value();
+            assert!(c.index_of(sym).is_some(), "default unit {sym} of {:?}", c);
+            assert!(parse_number(val).is_some());
+            assert_eq!(Cat::from_key(c.key()), Some(c));
+        }
+    }
+
+    #[test]
+    fn data_sizes() {
+        assert!(close(conv(Cat::Data, 5.0, "GiB", "MB"), 5368.70912));
+        assert!(close(conv(Cat::Data, 1.0, "KiB", "B"), 1024.0));
+        assert!(close(conv(Cat::Data, 1.0, "GB", "MiB"), 953.67431640625));
+        assert!(close(conv(Cat::Data, 1.0, "B", "bit"), 8.0));
+        assert!(close(conv(Cat::Data, 1.0, "Gbit", "MB"), 125.0));
+        assert!(close(conv(Cat::Data, 1.0, "TiB", "GiB"), 1024.0));
+    }
+
+    #[test]
+    fn data_rates_and_download() {
+        assert!(close(conv(Cat::Rate, 100.0, "Mbps", "MB/s"), 12.5));
+        assert!(close(conv(Cat::Rate, 1.0, "Gbps", "Mbps"), 1000.0));
+        assert!(close(conv(Cat::Rate, 1.0, "MiB/s", "kbps"), 8388.608));
+        // 1 GB at 8 Mbps: 8e9 bits / 8e6 = 1000 s.
+        assert!(close(download_secs(1e9, 8e6), 1000.0));
+        assert!(download_secs(1.0, 0.0).is_infinite());
+    }
+
+    #[test]
+    fn time_length_mass() {
+        assert!(close(conv(Cat::Time, 1.5, "h", "min"), 90.0));
+        assert!(close(conv(Cat::Time, 1.0, "d", "s"), 86400.0));
+        assert!(close(conv(Cat::Time, 1.0, "yr", "d"), 365.2425));
+        assert!(close(conv(Cat::Time, 1.0, "ms", "µs"), 1000.0));
+        assert!(close(conv(Cat::Length, 1.0, "mi", "km"), 1.609344));
+        assert!(close(conv(Cat::Length, 12.0, "in", "ft"), 1.0));
+        assert!(close(conv(Cat::Length, 1.0, "nmi", "m"), 1852.0));
+        assert!(close(conv(Cat::Mass, 1.0, "lb", "g"), 453.59237));
+        assert!(close(conv(Cat::Mass, 16.0, "oz", "lb"), 1.0));
+        assert!(close(conv(Cat::Mass, 1.0, "t", "kg"), 1000.0));
+        assert!(close(conv(Cat::Mass, 3.0, "lạng", "g"), 300.0));
+    }
+
+    #[test]
+    fn temperatures() {
+        assert!(close(conv(Cat::Temp, 0.0, "°C", "°F"), 32.0));
+        assert!(close(conv(Cat::Temp, 100.0, "°C", "°F"), 212.0));
+        assert!(close(conv(Cat::Temp, -40.0, "°F", "°C"), -40.0));
+        assert!(close(conv(Cat::Temp, 0.0, "K", "°C"), -273.15));
+        assert!(close(conv(Cat::Temp, 72.0, "°F", "°C"), 200.0 / 9.0));
+        assert!(close(conv(Cat::Temp, 491.67, "°R", "°C"), 0.0));
+    }
+
+    #[test]
+    fn area_volume_speed() {
+        assert!(close(conv(Cat::Area, 1.0, "ha", "m²"), 10_000.0));
+        assert!(close(conv(Cat::Area, 1.0, "ac", "ft²"), 43_560.0));
+        assert!(close(conv(Cat::Area, 1.0, "mi²", "ac"), 640.0));
+        assert!(close(conv(Cat::Volume, 1.0, "gal", "L"), 3.785411784));
+        assert!(close(conv(Cat::Volume, 1.0, "cup", "fl oz"), 8.0));
+        assert!(close(conv(Cat::Volume, 1.0, "tbsp", "tsp"), 3.0));
+        assert!(close(conv(Cat::Volume, 1.0, "m³", "L"), 1000.0));
+        assert!(close(conv(Cat::Speed, 100.0, "km/h", "m/s"), 250.0 / 9.0));
+        assert!(close(conv(Cat::Speed, 60.0, "mph", "km/h"), 96.56064));
+        assert!(close(conv(Cat::Speed, 1.0, "kn", "km/h"), 1.852));
+    }
+
+    #[test]
+    fn css_units() {
+        assert!(close(conv(Cat::Css, 1.0, "rem", "px"), 16.0));
+        assert!(close(conv(Cat::Css, 24.0, "px", "em"), 1.5));
+        assert!(close(conv(Cat::Css, 150.0, "%", "px"), 24.0));
+        assert!(close(conv(Cat::Css, 12.0, "pt", "px"), 16.0));
+        assert!(close(conv(Cat::Css, 1.0, "in", "pt"), 72.0));
+        assert!(close(conv(Cat::Css, 10.0, "vw", "px"), 192.0));
+        assert!(close(conv(Cat::Css, 50.0, "vh", "px"), 540.0));
+        assert!(close(conv(Cat::Css, 2.54, "cm", "in"), 1.0));
+        let ctx = CssCtx { font: 10.0, vw: 390.0, vh: 844.0 };
+        let (rem, px, vw) = (idx(Cat::Css, "rem"), idx(Cat::Css, "px"), idx(Cat::Css, "vw"));
+        assert!(close(convert(Cat::Css, rem, px, 2.0, &ctx), 20.0));
+        assert!(close(convert(Cat::Css, px, vw, 39.0, &ctx), 10.0));
+    }
+
+    #[test]
+    fn angle_pressure_energy_freq() {
+        assert!(close(conv(Cat::Angle, std::f64::consts::PI, "rad", "deg"), 180.0));
+        assert!(close(conv(Cat::Angle, 1.0, "turn", "grad"), 400.0));
+        assert!(close(conv(Cat::Angle, 1.0, "deg", "arcsec"), 3600.0));
+        assert!(close(conv(Cat::Pressure, 1.0, "atm", "kPa"), 101.325));
+        assert!(close(conv(Cat::Pressure, 1.0, "bar", "psi"), 14.503773773));
+        assert!((conv(Cat::Pressure, 1.0, "atm", "mmHg") - 760.0).abs() < 1e-3);
+        assert!(close(conv(Cat::Energy, 1.0, "kWh", "MJ"), 3.6));
+        assert!(close(conv(Cat::Energy, 1.0, "kcal", "kJ"), 4.184));
+        assert!(close(conv(Cat::Freq, 3000.0, "rpm", "Hz"), 50.0));
+        assert!(close(conv(Cat::Freq, 2.4, "GHz", "MHz"), 2400.0));
+    }
+
+    #[test]
+    fn round_trips() {
+        let c = css();
+        for cat in CATS {
+            for a in 0..cat.units().len() {
+                for b in 0..cat.units().len() {
+                    let v = 37.25;
+                    let back = convert(cat, b, a, convert(cat, a, b, v, &c), &c);
+                    assert!(close(back, v), "{:?} {} -> {}", cat, cat.units()[a].sym, cat.units()[b].sym);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_numbers() {
+        assert_eq!(parse_number("1234.5"), Some(1234.5));
+        assert_eq!(parse_number("1,234.5"), Some(1234.5));
+        assert_eq!(parse_number("1.234,5"), Some(1234.5));
+        assert_eq!(parse_number("1 234,5"), Some(1234.5));
+        assert_eq!(parse_number("1,5"), Some(1.5));
+        assert_eq!(parse_number("1,234"), Some(1234.0));
+        assert_eq!(parse_number("1,234,567"), Some(1_234_567.0));
+        assert_eq!(parse_number("1.234.567"), Some(1_234_567.0));
+        assert_eq!(parse_number("-2e-3"), Some(-0.002));
+        assert_eq!(parse_number("+7"), Some(7.0));
+        assert_eq!(parse_number("−3"), Some(-3.0));
+        assert_eq!(parse_number("1_000"), Some(1000.0));
+        assert_eq!(parse_number(".5"), Some(0.5));
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("abc"), None);
+        assert_eq!(parse_number("inf"), None);
+        assert_eq!(parse_number("NaN"), None);
+        assert_eq!(parse_number("1e999"), None);
+    }
+
+    #[test]
+    fn formats_numbers() {
+        assert_eq!(fmt_num(0.0, 6, Group::Comma), "0");
+        assert_eq!(fmt_num(5368.70912, 6, Group::Comma), "5,368.70912");
+        assert_eq!(fmt_num(0.1 + 0.2, 12, Group::Comma), "0.3");
+        assert_eq!(fmt_num(1_234_567.0, 2, Group::Comma), "1,234,567");
+        assert_eq!(fmt_num(1_234_567.0, 2, Group::None), "1234567");
+        assert_eq!(fmt_num(1_234_567.891, 2, Group::Space), "1\u{202f}234\u{202f}567.89");
+        assert_eq!(fmt_num(-1234.5, 6, Group::Comma), "-1,234.5");
+        assert_eq!(fmt_num(22.222222222222, 6, Group::Comma), "22.222222");
+        assert_eq!(fmt_num(22.222222222222, 2, Group::Comma), "22.22");
+        assert_eq!(fmt_num(2.6, 0, Group::Comma), "3");
+        assert_eq!(fmt_num(100.0, 0, Group::Comma), "100");
+        // Small values keep four significant digits whatever the decimals.
+        assert_eq!(fmt_num(0.000123456, 2, Group::Comma), "0.0001235");
+        // No 1e-7 noise, scientific only when tiny or huge.
+        assert_eq!(fmt_num(1e-7, 6, Group::Comma), "1e-7");
+        assert_eq!(fmt_num(1.602176634e-19, 6, Group::Comma), "1.602177e-19");
+        assert_eq!(fmt_num(1e18, 6, Group::Comma), "1e18");
+        assert_eq!(fmt_num(f64::NAN, 6, Group::Comma), "—");
+        assert_eq!(fmt_num(999_999_999_999_999.0, 0, Group::None), "999999999999999");
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(fmt_duration(0.85), "850 ms");
+        assert_eq!(fmt_duration(42.5), "42.5 s");
+        assert_eq!(fmt_duration(400.0), "6 min 40 s");
+        assert_eq!(fmt_duration(3600.0), "1 h");
+        assert_eq!(fmt_duration(93_784.0), "1 d 2 h 3 min");
+        assert_eq!(fmt_duration(86400.0 * 2.0 + 5.0), "2 d");
+        assert_eq!(fmt_duration(f64::INFINITY), "—");
+    }
+
+    fn q(s: &str) -> Quick {
+        quick(s, &css()).unwrap().unwrap_or_else(|e| panic!("{s}: {e:?}"))
+    }
+
+    fn qconv(s: &str) -> (Cat, &'static str, &'static str, f64, f64) {
+        match q(s) {
+            Quick::Convert { cat, from, to, value, result } => (cat, cat.units()[from].sym, cat.units()[to].sym, value, result),
+            other => panic!("{s}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quick_examples() {
+        let (c, f, t, v, r) = qconv("5 GiB in MB");
+        assert_eq!((c, f, t, v), (Cat::Data, "GiB", "MB", 5.0));
+        assert!(close(r, 5368.70912));
+        let (c, f, t, _, r) = qconv("72 F to C");
+        assert_eq!((c, f, t), (Cat::Temp, "°F", "°C"));
+        assert!(close(r, 200.0 / 9.0));
+        let (c, f, t, v, r) = qconv("1.5h in min");
+        assert_eq!((c, f, t, v), (Cat::Time, "h", "min", 1.5));
+        assert!(close(r, 90.0));
+        let (c, _, _, _, r) = qconv("100 km/h to mph");
+        assert_eq!(c, Cat::Speed);
+        assert!(close(r, 62.13711922373339));
+        let (c, f, t, _, _) = qconv("72°F->°C");
+        assert_eq!((c, f, t), (Cat::Temp, "°F", "°C"));
+        let (c, _, _, v, _) = qconv("1,024 MiB = GiB");
+        assert_eq!((c, v), (Cat::Data, 1024.0));
+        let (c, _, _, _, r) = qconv("2 giờ sang phút");
+        assert_eq!(c, Cat::Time);
+        assert!(close(r, 120.0));
+    }
+
+    #[test]
+    fn quick_resolves_ambiguous_units() {
+        // "in" is both the keyword and the inch.
+        let (c, f, t, _, r) = qconv("5 in in cm");
+        assert_eq!((c, f, t), (Cat::Length, "in", "cm"));
+        assert!(close(r, 12.7));
+        // pt is a CSS point next to px, a US pint next to litres.
+        assert_eq!(qconv("12pt in px").0, Cat::Css);
+        assert_eq!(qconv("2 pt to L").0, Cat::Volume);
+        // m is a metre, but a minute next to seconds.
+        assert_eq!(qconv("5 m to ft").0, Cat::Length);
+        let (c, f, _, _, r) = qconv("5m in s");
+        assert_eq!((c, f), (Cat::Time, "min"));
+        assert!(close(r, 300.0));
+        // Case: Mb is a megabit, MB and mb a megabyte.
+        assert_eq!(qconv("8 Mb in MB").1, "Mbit");
+        assert_eq!(qconv("8 mb in kb").1, "MB");
+        // A plural spelling.
+        assert_eq!(qconv("3 Hours in minutes").1, "h");
+    }
+
+    #[test]
+    fn quick_download_and_show() {
+        match q("5 GB at 100 Mbps") {
+            Quick::Download { secs, .. } => assert!(close(secs, 400.0)),
+            other => panic!("{other:?}"),
+        }
+        match q("700 MiB @ 2 MB/s") {
+            Quick::Download { secs, .. } => assert!(close(secs, 700.0 * 1_048_576.0 / 2e6)),
+            other => panic!("{other:?}"),
+        }
+        match q("5 GiB") {
+            Quick::Show { cat, unit, value } => {
+                assert_eq!((cat, cat.units()[unit].sym, value), (Cat::Data, "GiB", 5.0));
+                let nice = nice_units(cat, unit, value, &css());
+                assert!(!nice.is_empty() && nice.len() <= 3);
+                assert!(nice.iter().all(|(_, x)| (1.0..10_000.0).contains(x)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A size in exponent form is still a number, eV is not an exponent.
+        match q("5eV") {
+            Quick::Show { cat, value, .. } => assert_eq!((cat, value), (Cat::Energy, 5.0)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn quick_errors() {
+        assert_eq!(quick("   ", &css()), None);
+        assert_eq!(quick("hello", &css()), Some(Err(QErr::NoNumber)));
+        assert_eq!(quick("5", &css()), Some(Err(QErr::NoUnit)));
+        assert!(matches!(quick("5 foo in MB", &css()), Some(Err(QErr::Unknown(u))) if u == "foo"));
+        assert!(matches!(quick("5 MB in bar2", &css()), Some(Err(QErr::Unknown(_)))));
+        assert!(matches!(quick("5 kg in m", &css()), Some(Err(QErr::Mismatch(_, _)))));
+    }
+
+    #[test]
+    fn lookup_prefers_symbols() {
+        assert_eq!(lookup("m").first(), Some(&(Cat::Length, idx(Cat::Length, "m"))));
+        assert!(lookup("m").contains(&(Cat::Time, idx(Cat::Time, "min"))));
+        assert_eq!(lookup("KB").first(), Some(&(Cat::Data, idx(Cat::Data, "kB"))));
+        assert_eq!(lookup("kib").first(), Some(&(Cat::Data, idx(Cat::Data, "KiB"))));
+        assert_eq!(lookup("mbps").first(), Some(&(Cat::Rate, idx(Cat::Rate, "Mbps"))));
+        assert_eq!(lookup("MBps").first(), Some(&(Cat::Rate, idx(Cat::Rate, "MB/s"))));
+        assert!(lookup("").is_empty());
+        assert!(lookup("zzz").is_empty());
+    }
+
+    #[test]
+    fn saved_round_trip() {
+        let mut s = Saved::default();
+        s.category = "temp".into();
+        s.values.insert("temp".into(), SavedValue { unit: "°F".into(), value: "72".into() });
+        s.css.font = 10.0;
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.category, "temp");
+        assert_eq!(back.values["temp"].unit, "°F");
+        assert_eq!(back.css.font, 10.0);
+        // An old or partial file still loads.
+        let partial: Saved = serde_json::from_str("{\"category\":\"css\"}").unwrap();
+        assert_eq!(partial.precision, 6);
+        assert_eq!(partial.css, CssCtx::default());
+    }
+}
