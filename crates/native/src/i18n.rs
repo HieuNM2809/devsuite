@@ -658,6 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Không xoá được khi một chương trình toàn màn hình đang mở", "Can't clear while a full-screen program is open"),
             ("Tất cả tiện ích", "All tools"),
             ("GHIM", "PINNED"),
             ("GẦN ĐÂY", "RECENT"),
