@@ -383,6 +383,9 @@ fn apply(w: &mut Word, k: char, o: &Opts) -> bool {
 pub struct Typer {
     keys: Vec<char>,
     shown: String,
+    /// The word on screen can no longer be built from keys (an English word after a Backspace):
+    /// letters go through as they are until the word ends.
+    frozen: bool,
 }
 
 /// What to do on screen: delete `back` characters, then type `text`.
@@ -396,6 +399,7 @@ impl Typer {
     pub fn reset(&mut self) {
         self.keys.clear();
         self.shown.clear();
+        self.frozen = false;
     }
 
     pub fn shown(&self) -> &str {
@@ -406,6 +410,10 @@ impl Typer {
     pub fn key(&mut self, k: char, o: &Opts) -> Option<Edit> {
         if self.keys.len() >= 24 {
             self.reset();
+        }
+        if self.frozen {
+            self.shown.push(k);
+            return None;
         }
         self.keys.push(k);
         let new = render(&self.keys, o);
@@ -428,14 +436,84 @@ impl Typer {
             return;
         }
         let left: String = left.into_iter().collect();
-        while self.keys.pop().is_some() {
-            if render(&self.keys, o) == left {
+        if left.is_empty() {
+            self.reset();
+            return;
+        }
+        if self.frozen {
+            self.shown = left;
+            return;
+        }
+        let mut keys = self.keys.clone();
+        while keys.pop().is_some() {
+            if render(&keys, o) == left {
+                self.keys = keys;
                 self.shown = left;
                 return;
             }
         }
-        self.reset();
+        // No shorter key list gives what is left ("được" → "đượ"): build the keys from the text,
+        // so the next letter or tone still works on this word.
+        let keys = keys_for(&left, o.method);
+        let same = |a: &str, b: &str| a.replace('ư', "u") == b.replace('ư', "u");
+        if same(&render(&keys, o), &left) {
+            self.keys = keys;
+        } else {
+            // Not a word the keys can give ("book" → "boo"): leave it alone until it ends.
+            self.keys.clear();
+            self.frozen = true;
+        }
+        self.shown = left;
     }
+}
+
+/// Keys that type `text` in the given method: each letter, its mark key, and the tone last.
+fn keys_for(text: &str, method: Method) -> Vec<char> {
+    let mut keys = vec![];
+    let mut tone = 0u8;
+    for c in text.chars() {
+        let up = c.is_uppercase();
+        let lc = c.to_lowercase().next().unwrap_or(c);
+        // Take the tone off.
+        let mut v = lc;
+        'find: for cand in ['a', 'ă', 'â', 'e', 'ê', 'i', 'o', 'ô', 'ơ', 'u', 'ư', 'y'] {
+            for t in 1..=5u8 {
+                if toned(cand, t) == lc {
+                    v = cand;
+                    tone = t;
+                    break 'find;
+                }
+            }
+        }
+        let (b, mark) = match v {
+            'â' => ('a', Some(Mark::Hat)),
+            'ê' => ('e', Some(Mark::Hat)),
+            'ô' => ('o', Some(Mark::Hat)),
+            'ă' => ('a', Some(Mark::Breve)),
+            'ơ' => ('o', Some(Mark::Horn)),
+            'ư' => ('u', Some(Mark::Horn)),
+            'đ' => ('d', Some(Mark::Bar)),
+            other => (other, None),
+        };
+        keys.push(if up { b.to_ascii_uppercase() } else { b });
+        if let Some(m) = mark {
+            keys.push(match (method, m) {
+                (Method::Telex, Mark::Hat | Mark::Bar) => b,
+                (Method::Telex, _) => 'w',
+                (Method::Vni, Mark::Hat) => '6',
+                (Method::Vni, Mark::Horn) => '7',
+                (Method::Vni, Mark::Breve) => '8',
+                (Method::Vni, _) => '9',
+            });
+        }
+    }
+    if tone > 0 {
+        keys.push(match method {
+            Method::Telex => ['s', 'f', 'r', 'x', 'j'][tone as usize - 1],
+            Method::Vni => (b'0' + tone) as char,
+        });
+    }
+    keys
 }
 
 /// The edit that turns `old` into `new`: keep the common start, delete the rest, type the new end.
@@ -644,6 +722,70 @@ mod tests {
         assert_eq!(ty.shown(), "việ");
         assert_eq!(ty.key('t', &o), None);
         assert_eq!(ty.shown(), "việt");
+    }
+
+    /// A screen the typer edits, as the hook does it.
+    struct Screen {
+        ty: Typer,
+        text: String,
+        o: Opts,
+    }
+
+    impl Screen {
+        fn new(o: Opts) -> Self {
+            Self { ty: Typer::default(), text: String::new(), o }
+        }
+        fn keys(&mut self, keys: &str) -> &str {
+            for k in keys.chars() {
+                if k == '<' {
+                    self.text.pop();
+                    self.ty.backspace(&self.o);
+                    continue;
+                }
+                match self.ty.key(k, &self.o) {
+                    None => self.text.push(k),
+                    Some(e) => {
+                        for _ in 0..e.back {
+                            self.text.pop();
+                        }
+                        self.text.push_str(&e.text);
+                    }
+                }
+                assert_eq!(self.ty.shown(), self.text, "after {k}");
+            }
+            &self.text
+        }
+    }
+
+    #[test]
+    fn backspace_keeps_the_word() {
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("dduowcj"), "được");
+        // "<" is Backspace.
+        assert_eq!(s.keys("<"), "đượ");
+        assert_eq!(s.keys("c"), "được");
+        assert_eq!(s.keys("<<<"), "đ");
+        assert_eq!(s.keys("i"), "đi");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("vieetj<"), "việ");
+        // The tone can still be changed after a Backspace.
+        assert_eq!(s.keys("s"), "viế");
+        assert_eq!(s.keys("t"), "viết");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("nguwowif<<"), "ngư");
+        assert_eq!(s.keys("af"), "ngừa");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("Tieengs<<<"), "Ti");
+        assert_eq!(s.keys("nhs"), "Tính");
+        // English words stay as typed through a Backspace.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("book<ts"), "boots");
+        // Deleting the whole word starts a new one.
+        assert_eq!(s.keys("<<<<<vieejt"), "việt");
+        let mut s = Screen::new(Opts { method: Method::Vni, ..Default::default() });
+        assert_eq!(s.keys("d9u7o7c5<"), "đượ");
+        assert_eq!(s.keys("c"), "được");
+        assert_eq!(s.keys("<1c"), "đước");
     }
 
     #[test]

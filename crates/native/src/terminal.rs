@@ -457,6 +457,72 @@ struct Saved {
     profile: String,
     #[serde(default)]
     ssh: Vec<SshHost>,
+    #[serde(default)]
+    colors: Colors,
+}
+
+/// The terminal's own colors: dark by default, whatever the app theme is.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Colors {
+    /// A preset id, "app" (follow the app theme) or "custom" (the two colors below).
+    preset: String,
+    bg: [u8; 3],
+    fg: [u8; 3],
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self { preset: "dark".into(), bg: [0x1e, 0x1e, 0x1e], fg: [0xcc, 0xcc, 0xcc] }
+    }
+}
+
+/// (id, name, background, text).
+const COLOR_PRESETS: &[(&str, &str, u32, u32)] = &[
+    ("dark", "Tối", 0x1e1e1e, 0xcccccc),
+    ("black", "Đen (cmd)", 0x0c0c0c, 0xcccccc),
+    ("onedark", "One Dark", 0x282c34, 0xabb2bf),
+    ("dracula", "Dracula", 0x282a36, 0xf8f8f2),
+    ("solarized", "Solarized Dark", 0x002b36, 0x93a1a1),
+    ("navy", "Xanh đêm", 0x0f1b2d, 0xd6deeb),
+    ("green", "Xanh lá cổ điển", 0x0a0f0a, 0x33d17a),
+    ("light", "Sáng", 0xfbfbfc, 0x1f2328),
+];
+
+impl Colors {
+    /// Background and text for the grid.
+    fn pair(&self, p: &Palette) -> (Color32, Color32) {
+        let h = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        match self.preset.as_str() {
+            "app" => (term_bg(p), p.fg),
+            "custom" => (Color32::from_rgb(self.bg[0], self.bg[1], self.bg[2]), Color32::from_rgb(self.fg[0], self.fg[1], self.fg[2])),
+            id => COLOR_PRESETS.iter().find(|x| x.0 == id).map(|x| (h(x.2), h(x.3))).unwrap_or((h(0x1e1e1e), h(0xcccccc))),
+        }
+    }
+
+    /// The palette everything inside a terminal pane is drawn with (grid, command blocks, pills).
+    fn palette(&self, p: &Palette) -> Palette {
+        if self.preset == "app" {
+            return Palette { bg: term_bg(p), ..*p };
+        }
+        let (bg, fg) = self.pair(p);
+        let lum = (0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32) / 255.0;
+        let m = crate::kit::mix;
+        Palette { dark: lum < 0.5, bg, bg2: m(bg, fg, 0.07), bg3: m(bg, fg, 0.13), panel: m(bg, fg, 0.07), fg, fg2: m(fg, bg, 0.28), fg3: m(fg, bg, 0.5), border: m(bg, fg, 0.2), sel: m(bg, p.accent, 0.4), ..*p }
+    }
+}
+
+fn colors_cell() -> &'static std::sync::Mutex<Colors> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Colors>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let s: Option<Saved> = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
+        std::sync::Mutex::new(s.map(|s| s.colors).unwrap_or_default())
+    })
+}
+
+/// The colors every terminal (the tab and Code's panel) is drawn with.
+fn colors() -> Colors {
+    colors_cell().lock().unwrap().clone()
 }
 
 fn saved_path() -> PathBuf {
@@ -484,6 +550,9 @@ pub struct Terminal {
     /// Two tabs shown together: (first id, second id, side by side).
     split: Option<(u64, u64, bool)>,
     demo_split: bool,
+    /// Test switch DEVSUITE_NATIVE_TERM_COLORS=<preset>: that preset (not saved) with the color
+    /// menu open.
+    demo_colors: bool,
     /// Saved SSH connections, and the add / edit form.
     ssh: Vec<SshHost>,
     ssh_form: Option<(Option<usize>, SshHost)>,
@@ -562,6 +631,13 @@ impl Terminal {
             find: std::env::var("DEVSUITE_NATIVE_TERM_FIND").ok().map(|query| Find { query, ..Default::default() }),
             split: None,
             demo_split: std::env::var("DEVSUITE_NATIVE_TERM_SPLIT").is_ok(),
+            demo_colors: match std::env::var("DEVSUITE_NATIVE_TERM_COLORS") {
+                Ok(preset) => {
+                    colors_cell().lock().unwrap().preset = preset;
+                    true
+                }
+                Err(_) => false,
+            },
             ssh_form: std::env::var("DEVSUITE_NATIVE_TERM_SSHFORM").ok().map(|_| (None, SshHost { port: 22, ..Default::default() })),
             ssh,
         }
@@ -588,6 +664,10 @@ impl Terminal {
     }
 
     fn persist(&self) {
+        // A screenshot run never writes the user's settings.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
         if self.embedded.is_some() && self.ssh.is_empty() {
             // Code's panel terminal never wipes the saved SSH list.
             if let Some(old) = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()) {
@@ -596,7 +676,7 @@ impl Terminal {
                 }
             }
         }
-        let s = Saved { font: self.font, profile: self.default_profile.clone(), ssh: self.ssh.clone() };
+        let s = Saved { font: self.font, profile: self.default_profile.clone(), ssh: self.ssh.clone(), colors: colors() };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = std::fs::write(saved_path(), t);
         }
@@ -769,7 +849,10 @@ impl Terminal {
     /// One terminal: its grid in `rect`, mouse and keys. Returns (restart asked, has focus).
     fn pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, rect: egui::Rect, want_focus: bool) -> (bool, bool) {
         let ctx = ctx.clone();
-        let (bg, fg) = (term_bg(p), p.fg);
+        // The pane has its own colors: everything in it uses this palette.
+        let tp = colors().palette(p);
+        let p = &tp;
+        let (bg, fg) = (p.bg, p.fg);
         ui.painter().rect_filled(rect, 0.0, bg);
         let font = egui::FontId::monospace(self.font);
         let (cw, rh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -878,7 +961,7 @@ impl Terminal {
             {
                 let guard = t.parser.lock().unwrap();
                 let s = guard.screen();
-                draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, ui.visuals().selection.bg_fill);
+                draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, p.sel);
                 if let Some(f) = self.find.as_ref().filter(|f| !f.query.is_empty() && !f.hits.is_empty()) {
                     // Highlight the matches on screen; the current one stronger.
                     let first = line_of_top(s);
@@ -1093,7 +1176,7 @@ impl Terminal {
                     let (icon, tint) = match t.profile.id {
                         "agent" => (agent_icon(&t.profile.name), agent_rgb(&t.profile.name)),
                         "ssh" => ("remote", p.accent),
-                        "cmd" => ("terminal", p.fg2),
+                        "cmd" => ("terminal", if on { colors().palette(p).fg2 } else { p.fg2 }),
                         "gitbash" => ("git", Color32::from_rgb(0xf0, 0x50, 0x33)),
                         "wsl" => ("linux", Color32::from_rgb(0xe9, 0x54, 0x20)),
                         _ => ("term", Color32::from_rgb(0x2f, 0x6f, 0xe4)),
@@ -1101,13 +1184,15 @@ impl Terminal {
                     let title = t.title();
                     let title: String = if title.chars().count() > 26 { title.chars().take(25).chain(['…']).collect() } else { title };
                     let font = if on { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
-                    let tcol = if done { p.fg3 } else if on { p.fg } else { p.fg2 };
+                    // The active tab is a piece of the terminal: its colors.
+                    let tp = colors().palette(p);
+                    let tcol = if on { if done { tp.fg3 } else { tp.fg } } else if done { p.fg3 } else { p.fg2 };
                     let galley = ui.painter().layout_no_wrap(title, font, tcol);
                     let (rect, b) = ui.allocate_exact_size(egui::vec2(galley.size().x + 62.0, 30.0), egui::Sense::click());
                     let (h, _) = crate::kit::anim(ui, &b);
                     if on {
                         ui.painter().rect_filled(rect.translate(egui::vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(if p.dark { 50 } else { 14 }));
-                        ui.painter().rect(rect, 7.0, term_bg(p), egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                        ui.painter().rect(rect, 7.0, tp.bg, egui::Stroke::new(1.0, if tp.dark == p.dark { p.border } else { tp.bg }), egui::StrokeKind::Inside);
                     } else if h > 0.0 {
                         ui.painter().rect_filled(rect, 7.0, p.bg3.gamma_multiply(h));
                     }
@@ -1197,6 +1282,63 @@ impl Terminal {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() {
                         crate::kit::icon_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- cỡ chữ · chuột phải: copy/dán"));
+                    }
+                    let cb = crate::kit::icon_btn(ui, p, "palette", crate::i18n::t("Màu Terminal"));
+                    let mut picked: Option<Colors> = None;
+                    if std::mem::take(&mut self.demo_colors) {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&cb));
+                    }
+                    egui::Popup::menu(&cb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.set_width(236.0);
+                        let cur = colors();
+                        let h = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+                        let row = |ui: &mut egui::Ui, id: &str, name: &str, bg: Color32, fg: Color32| {
+                            let on = cur.preset == id;
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(236.0, 30.0), egui::Sense::click());
+                            if on {
+                                ui.painter().rect_filled(r, 6.0, p.sel);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(r, 6.0, p.bg3);
+                            }
+                            let sw = egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - 9.0), egui::vec2(34.0, 18.0));
+                            ui.painter().rect(sw, 4.0, bg, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                            ui.painter().text(sw.center(), egui::Align2::CENTER_CENTER, ">_", egui::FontId::monospace(10.5), fg);
+                            ui.painter().text(egui::pos2(sw.right() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), if on { p.accent } else { p.fg });
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        };
+                        for (id, name, bg, fg) in COLOR_PRESETS {
+                            if row(ui, id, crate::i18n::t(name), h(*bg), h(*fg)) {
+                                picked = Some(Colors { preset: id.to_string(), ..cur.clone() });
+                            }
+                        }
+                        if row(ui, "app", crate::i18n::t("Theo giao diện ứng dụng"), term_bg(p), p.fg) {
+                            picked = Some(Colors { preset: "app".into(), ..cur.clone() });
+                        }
+                        let custom = Color32::from_rgb(cur.bg[0], cur.bg[1], cur.bg[2]);
+                        if row(ui, "custom", crate::i18n::t("Tự chọn màu"), custom, Color32::from_rgb(cur.fg[0], cur.fg[1], cur.fg[2])) {
+                            // Start the custom colors from what is on screen now.
+                            let (b, f) = cur.pair(p);
+                            picked = Some(Colors { preset: "custom".into(), bg: [b.r(), b.g(), b.b()], fg: [f.r(), f.g(), f.b()] });
+                        }
+                        if cur.preset == "custom" {
+                            ui.separator();
+                            let mut c = cur.clone();
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.color_edit_button_srgb(&mut c.bg);
+                                ui.label(crate::i18n::t("Nền"));
+                                ui.add_space(12.0);
+                                ui.color_edit_button_srgb(&mut c.fg);
+                                ui.label(crate::i18n::t("Chữ"));
+                            });
+                            if c != cur {
+                                picked = Some(c);
+                            }
+                        }
+                    });
+                    if let Some(c) = picked {
+                        *colors_cell().lock().unwrap() = c;
+                        self.persist();
                     }
                     if !self.tabs.is_empty() {
                         let sb = crate::kit::icon_btn(ui, p, "split", crate::i18n::t("Chia màn hình (Alt+Shift+D)"));
