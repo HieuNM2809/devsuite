@@ -3234,7 +3234,7 @@ impl EsView {
                         let mut shown = format!("PUT {path}\n{}", parsed.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_default());
                         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                                ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false).frame(false));
+                                ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false).frame(egui::Frame::NONE));
                             });
                         });
                         if seq.is_some() {
