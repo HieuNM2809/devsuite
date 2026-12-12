@@ -18,34 +18,38 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const TEMPLATES: [(&str, &str); 23] = [
-    ("Flowchart", "flowchart LR\n    A[Người dùng] -->|HTTP| B(API Gateway)\n    B --> C{Đã đăng nhập?}\n    C -->|Có| D[Service]\n    C -->|Không| E[Trang login]\n    D --> F[(Database)]\n"),
-    ("Sequence", "sequenceDiagram\n    autonumber\n    actor U as Người dùng\n    participant W as Web\n    participant A as API\n    participant D as DB\n    U->>W: Bấm \"Đặt hàng\"\n    W->>A: POST /orders\n    A->>D: INSERT order\n    D-->>A: id = 42\n    A-->>W: 201 Created\n    W-->>U: Hiện mã đơn #42\n"),
-    ("Class", "classDiagram\n    class Order {\n      +int id\n      +Date createdAt\n      +total() decimal\n    }\n    class OrderItem {\n      +int qty\n      +decimal price\n    }\n    Order \"1\" *-- \"many\" OrderItem\n    Customer \"1\" --> \"many\" Order\n"),
-    ("State", "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review: submit\n    Review --> Approved: approve\n    Review --> Draft: request changes\n    Approved --> Merged: merge\n    Merged --> [*]\n"),
-    ("ER", "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ORDER_ITEM : contains\n    PRODUCT ||--o{ ORDER_ITEM : \"ordered in\"\n    CUSTOMER {\n      int id PK\n      string name\n      string email\n    }\n    ORDER {\n      int id PK\n      int customer_id FK\n      date created_at\n    }\n"),
-    ("Gantt", "gantt\n    title Kế hoạch phát hành\n    dateFormat YYYY-MM-DD\n    section Phát triển\n    Thiết kế        :a1, 2026-01-05, 7d\n    Code            :a2, after a1, 14d\n    section Kiểm thử\n    Review code     :b1, after a2, 3d\n    QA              :b2, after b1, 5d\n    section Phát hành\n    Deploy          :milestone, after b2, 0d\n"),
-    ("Pie", "pie title Thời gian trong tuần\n    \"Code\" : 45\n    \"Review\" : 20\n    \"Họp\" : 15\n    \"Debug\" : 20\n"),
-    ("Mindmap", "mindmap\n  root((DevSuite))\n    Database\n      MySQL\n      PostgreSQL\n      Elasticsearch\n    API\n    Code\n    Git\n      Review\n      Blame\n    Linux Admin\n"),
-    ("Git graph", "gitGraph\n    commit\n    branch feature\n    checkout feature\n    commit\n    commit\n    checkout main\n    merge feature\n    commit\n"),
-    ("Timeline", "timeline\n    title Lịch sử dự án\n    2024 : Ý tưởng\n    2025 : Bản beta : Người dùng đầu tiên\n    2026 : Phát hành 1.0\n"),
-    ("User journey", "journey\n    title Mua hàng online\n    section Tìm\n      Tìm sản phẩm: 4: Khách\n      Xem đánh giá: 3: Khách\n    section Mua\n      Thanh toán: 2: Khách, Hệ thống\n      Nhận hàng: 5: Khách\n"),
-    ("Subgraphs", "flowchart TB\n    subgraph Client\n      UI[Web UI]\n    end\n    subgraph Server\n      API[Axum API] --> GIT[git engine]\n      API --> DB[(SQLite)]\n    end\n    UI -- WebSocket --> API\n"),
-    ("Requirement", "requirementDiagram\n    requirement login_req {\n      id: 1\n      text: Người dùng phải đăng nhập\n      risk: high\n      verifymethod: test\n    }\n    element login_page {\n      type: page\n    }\n    login_page - satisfies -> login_req\n"),
-    ("C4 context", "C4Context\n    title Hệ thống đặt hàng\n    Person(customer, \"Khách hàng\", \"Mua sắm online\")\n    System(shop, \"Website bán hàng\", \"Cho phép đặt hàng\")\n    System_Ext(pay, \"Cổng thanh toán\")\n    Rel(customer, shop, \"Dùng\")\n    Rel(shop, pay, \"Thanh toán qua\", \"HTTPS\")\n"),
-    ("Sankey", "sankey-beta\nTruy cập,Xem sản phẩm,1000\nXem sản phẩm,Thêm giỏ hàng,400\nXem sản phẩm,Thoát,600\nThêm giỏ hàng,Thanh toán,250\nThêm giỏ hàng,Bỏ giỏ,150\n"),
-    ("Quadrant", "quadrantChart\n    title Ưu tiên tính năng\n    x-axis Công sức thấp --> Công sức cao\n    y-axis Giá trị thấp --> Giá trị cao\n    quadrant-1 Làm ngay\n    quadrant-2 Lên kế hoạch\n    quadrant-3 Bỏ qua\n    quadrant-4 Cân nhắc\n    Tìm kiếm: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Báo cáo: [0.7, 0.75]\n    Đa ngôn ngữ: [0.8, 0.3]\n"),
-    ("XY chart", "xychart-beta\n    title \"Doanh thu theo tháng\"\n    x-axis [T1, T2, T3, T4, T5, T6]\n    y-axis \"Triệu đồng\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n"),
-    ("Block", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n"),
-    ("Packet", "packet-beta\n    title Gói TCP\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n"),
-    ("Kanban", "kanban\n  Todo\n    t1[Thiết kế màn hình]\n    t2[Viết API]\n  Doing\n    t3[Review code]\n  Done\n    t4[Deploy staging]\n"),
-    ("Architecture", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n"),
-    ("Radar", "radar-beta\n    title Kỹ năng\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Test\"]\n    curve x[\"Bạn\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n"),
-    ("Treemap", "treemap-beta\n\"Dịch vụ\"\n    \"API\": 40\n    \"Web\": 30\n\"Hạ tầng\"\n    \"DB\": 20\n    \"Cache\": 10\n"),
+/// Samples: (name, Vietnamese text, English text); the menu shows the one for the UI language.
+const TEMPLATES: [(&str, &str, &str); 23] = [
+    ("Flowchart", "flowchart LR\n    A[Người dùng] -->|HTTP| B(API Gateway)\n    B --> C{Đã đăng nhập?}\n    C -->|Có| D[Service]\n    C -->|Không| E[Trang login]\n    D --> F[(Database)]\n", "flowchart LR\n    A[User] -->|HTTP| B(API Gateway)\n    B --> C{Signed in?}\n    C -->|Yes| D[Service]\n    C -->|No| E[Login page]\n    D --> F[(Database)]\n"),
+    // Sequence messages stay short: the renderer wraps them at about 14 characters.
+    ("Sequence", "sequenceDiagram\n    autonumber\n    actor U as Người dùng\n    participant W as Web\n    participant A as API\n    participant D as DB\n    U->>W: Đặt hàng\n    W->>A: POST /orders\n    A->>D: INSERT order\n    D-->>A: id = 42\n    A-->>W: 201 Created\n    W-->>U: Hiện đơn #42\n", "sequenceDiagram\n    autonumber\n    actor U as User\n    participant W as Web\n    participant A as API\n    participant D as DB\n    U->>W: Place order\n    W->>A: POST /orders\n    A->>D: INSERT order\n    D-->>A: id = 42\n    A-->>W: 201 Created\n    W-->>U: Order #42\n"),
+    ("Class", "classDiagram\n    class Order {\n      +int id\n      +Date createdAt\n      +total() decimal\n    }\n    class OrderItem {\n      +int qty\n      +decimal price\n    }\n    Order \"1\" *-- \"many\" OrderItem\n    Customer \"1\" --> \"many\" Order\n", "classDiagram\n    class Order {\n      +int id\n      +Date createdAt\n      +total() decimal\n    }\n    class OrderItem {\n      +int qty\n      +decimal price\n    }\n    Order \"1\" *-- \"many\" OrderItem\n    Customer \"1\" --> \"many\" Order\n"),
+    ("State", "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review: submit\n    Review --> Approved: approve\n    Review --> Draft: request changes\n    Approved --> Merged: merge\n    Merged --> [*]\n", "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review: submit\n    Review --> Approved: approve\n    Review --> Draft: request changes\n    Approved --> Merged: merge\n    Merged --> [*]\n"),
+    ("ER", "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ORDER_ITEM : contains\n    PRODUCT ||--o{ ORDER_ITEM : \"ordered in\"\n    CUSTOMER {\n      int id PK\n      string name\n      string email\n    }\n    ORDER {\n      int id PK\n      int customer_id FK\n      date created_at\n    }\n", "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ ORDER_ITEM : contains\n    PRODUCT ||--o{ ORDER_ITEM : \"ordered in\"\n    CUSTOMER {\n      int id PK\n      string name\n      string email\n    }\n    ORDER {\n      int id PK\n      int customer_id FK\n      date created_at\n    }\n"),
+    ("Gantt", "gantt\n    title Kế hoạch phát hành\n    dateFormat YYYY-MM-DD\n    section Phát triển\n    Thiết kế        :a1, 2026-01-05, 7d\n    Code            :a2, after a1, 14d\n    section Kiểm thử\n    Review code     :b1, after a2, 3d\n    QA              :b2, after b1, 5d\n    section Phát hành\n    Deploy          :milestone, after b2, 0d\n", "gantt\n    title Release plan\n    dateFormat YYYY-MM-DD\n    section Development\n    Design          :a1, 2026-01-05, 7d\n    Code            :a2, after a1, 14d\n    section Testing\n    Code review     :b1, after a2, 3d\n    QA              :b2, after b1, 5d\n    section Release\n    Deploy          :milestone, after b2, 0d\n"),
+    ("Pie", "pie title Thời gian trong tuần\n    \"Code\" : 45\n    \"Review\" : 20\n    \"Họp\" : 15\n    \"Debug\" : 20\n", "pie title Time in a week\n    \"Code\" : 45\n    \"Review\" : 20\n    \"Meetings\" : 15\n    \"Debug\" : 20\n"),
+    ("Mindmap", "mindmap\n  root((DevSuite))\n    Database\n      MySQL\n      PostgreSQL\n      Elasticsearch\n    API\n    Code\n    Git\n      Review\n      Blame\n    Linux Admin\n", "mindmap\n  root((DevSuite))\n    Database\n      MySQL\n      PostgreSQL\n      Elasticsearch\n    API\n    Code\n    Git\n      Review\n      Blame\n    Linux Admin\n"),
+    ("Git graph", "gitGraph\n    commit\n    branch feature\n    checkout feature\n    commit\n    commit\n    checkout main\n    merge feature\n    commit\n", "gitGraph\n    commit\n    branch feature\n    checkout feature\n    commit\n    commit\n    checkout main\n    merge feature\n    commit\n"),
+    ("Timeline", "timeline\n    title Lịch sử dự án\n    2024 : Ý tưởng\n    2025 : Bản beta : Người dùng đầu tiên\n    2026 : Phát hành 1.0\n", "timeline\n    title Project history\n    2024 : Idea\n    2025 : Beta : First users\n    2026 : Release 1.0\n"),
+    ("User journey", "journey\n    title Mua hàng online\n    section Tìm\n      Tìm sản phẩm: 4: Khách\n      Xem đánh giá: 3: Khách\n    section Mua\n      Thanh toán: 2: Khách, Hệ thống\n      Nhận hàng: 5: Khách\n", "journey\n    title Shopping online\n    section Find\n      Search products: 4: Customer\n      Read reviews: 3: Customer\n    section Buy\n      Pay: 2: Customer, System\n      Delivery: 5: Customer\n"),
+    ("Subgraphs", "flowchart TB\n    subgraph Client\n      UI[Web UI]\n    end\n    subgraph Server\n      API[Axum API] --> GIT[git engine]\n      API --> DB[(SQLite)]\n    end\n    UI -- WebSocket --> API\n", "flowchart TB\n    subgraph Client\n      UI[Web UI]\n    end\n    subgraph Server\n      API[Axum API] --> GIT[git engine]\n      API --> DB[(SQLite)]\n    end\n    UI -- WebSocket --> API\n"),
+    ("Requirement", "requirementDiagram\n    requirement login_req {\n      id: 1\n      text: Người dùng phải đăng nhập\n      risk: high\n      verifymethod: test\n    }\n    element login_page {\n      type: page\n    }\n    login_page - satisfies -> login_req\n", "requirementDiagram\n    requirement login_req {\n      id: 1\n      text: Users must sign in\n      risk: high\n      verifymethod: test\n    }\n    element login_page {\n      type: page\n    }\n    login_page - satisfies -> login_req\n"),
+    ("C4 context", "C4Context\n    title Hệ thống đặt hàng\n    Person(customer, \"Khách hàng\", \"Mua sắm online\")\n    System(shop, \"Website bán hàng\", \"Cho phép đặt hàng\")\n    System_Ext(pay, \"Cổng thanh toán\")\n    Rel(customer, shop, \"Dùng\")\n    Rel(shop, pay, \"Thanh toán qua\", \"HTTPS\")\n", "C4Context\n    title Ordering system\n    Person(customer, \"Customer\", \"Shops online\")\n    System(shop, \"Web shop\", \"Takes orders\")\n    System_Ext(pay, \"Payment gateway\")\n    Rel(customer, shop, \"Uses\")\n    Rel(shop, pay, \"Pays through\", \"HTTPS\")\n"),
+    ("Sankey", "sankey-beta\nTruy cập,Xem sản phẩm,1000\nXem sản phẩm,Thêm giỏ hàng,400\nXem sản phẩm,Thoát,600\nThêm giỏ hàng,Thanh toán,250\nThêm giỏ hàng,Bỏ giỏ,150\n", "sankey-beta\nVisits,Product views,1000\nProduct views,Add to cart,400\nProduct views,Leave,600\nAdd to cart,Checkout,250\nAdd to cart,Abandon,150\n"),
+    ("Quadrant", "quadrantChart\n    title Ưu tiên tính năng\n    x-axis Công sức thấp --> Công sức cao\n    y-axis Giá trị thấp --> Giá trị cao\n    quadrant-1 Làm ngay\n    quadrant-2 Lên kế hoạch\n    quadrant-3 Bỏ qua\n    quadrant-4 Cân nhắc\n    Tìm kiếm: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Báo cáo: [0.7, 0.75]\n    Đa ngôn ngữ: [0.8, 0.3]\n", "quadrantChart\n    title Feature priority\n    x-axis Low effort --> High effort\n    y-axis Low value --> High value\n    quadrant-1 Do now\n    quadrant-2 Plan\n    quadrant-3 Skip\n    quadrant-4 Consider\n    Search: [0.3, 0.8]\n    Dark mode: [0.2, 0.4]\n    Reports: [0.7, 0.75]\n    Translations: [0.8, 0.3]\n"),
+    ("XY chart", "xychart-beta\n    title \"Doanh thu theo tháng\"\n    x-axis [T1, T2, T3, T4, T5, T6]\n    y-axis \"Triệu đồng\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n", "xychart-beta\n    title \"Monthly revenue\"\n    x-axis [Jan, Feb, Mar, Apr, May, Jun]\n    y-axis \"Revenue (k$)\" 0 --> 120\n    bar [52, 60, 75, 82, 95, 110]\n    line [52, 60, 75, 82, 95, 110]\n"),
+    // Block labels must not hold spaces: the renderer splits them at whitespace.
+    ("Block", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n", "block-beta\n    columns 3\n    a[\"Web\"] b[\"API\"] c[\"Worker\"]\n    d[\"Cache\"]:2 e[(\"DB\")]\n"),
+    ("Packet", "packet-beta\n    title Gói TCP\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n", "packet-beta\n    title TCP packet\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n    64-95: \"Acknowledgment Number\"\n    96-99: \"Data Offset\"\n    100-105: \"Reserved\"\n    106-111: \"Flags\"\n    112-127: \"Window\"\n"),
+    ("Kanban", "kanban\n  Todo\n    t1[Thiết kế màn hình]\n    t2[Viết API]\n  Doing\n    t3[Review code]\n  Done\n    t4[Deploy staging]\n", "kanban\n  Todo\n    t1[Design screens]\n    t2[Write the API]\n  Doing\n    t3[Code review]\n  Done\n    t4[Deploy staging]\n"),
+    ("Architecture", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n", "architecture-beta\n    group api(cloud)[API]\n    service db(database)[Database] in api\n    service server(server)[Server] in api\n    service disk(disk)[Storage] in api\n    db:L -- R:server\n    disk:T -- B:server\n"),
+    ("Radar", "radar-beta\n    title Kỹ năng\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Test\"]\n    curve x[\"Bạn\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n", "radar-beta\n    title Skills\n    axis a[\"Rust\"], b[\"SQL\"], c[\"DevOps\"], d[\"UI\"], e[\"Testing\"]\n    curve x[\"You\"]{4, 3, 5, 2, 4}\n    curve y[\"Team\"]{3, 4, 3, 4, 3}\n    max 5\n"),
+    ("Treemap", "treemap-beta\n\"Dịch vụ\"\n    \"API\": 40\n    \"Web\": 30\n\"Hạ tầng\"\n    \"DB\": 20\n    \"Cache\": 10\n", "treemap-beta\n\"Services\"\n    \"API\": 40\n    \"Web\": 30\n\"Infrastructure\"\n    \"Database\": 20\n    \"Cache\": 10\n"),
 ];
 
-/// Diagram keyword → (name, docs page).
-const KINDS: [(&str, &str, &str); 23] = [
+/// Diagram keyword → (name, docs page). Every type here renders (see the tests); ZenUML only
+/// roughly, so it has no sample.
+const KINDS: [(&str, &str, &str); 24] = [
     ("flowchart", "Flowchart", "flowchart"),
     ("graph", "Flowchart", "flowchart"),
     ("sequencediagram", "Sequence", "sequenceDiagram"),
@@ -69,7 +73,18 @@ const KINDS: [(&str, &str, &str); 23] = [
     ("architecture", "Architecture", "architecture"),
     ("radar", "Radar", "radar"),
     ("treemap", "Treemap", "treemap"),
+    ("zenuml", "ZenUML", "zenuml"),
 ];
+
+/// A sample's text in the UI language.
+fn tpl_text(tpl: &(&'static str, &'static str, &'static str)) -> &'static str {
+    if crate::i18n::english() { tpl.2 } else { tpl.1 }
+}
+
+/// Soft, distinct pie slices for the app look (the modern theme's are near white).
+const PIE_LIGHT: [&str; 12] = ["#a3c4f3", "#ffcf9e", "#f4a6a6", "#a8dadc", "#b5e0a8", "#f6e3a1", "#cdb4db", "#ffc8dd", "#d4c4b0", "#c9d1d9", "#9ad0ec", "#e2b6cf"];
+/// Muted slices for a dark page (the dark theme's first one is near black).
+const PIE_DARK: [&str; 12] = ["#3e6a9e", "#a86a32", "#a34d4f", "#3f8682", "#4e7f45", "#9a8a3c", "#7a5a8c", "#a35a76", "#6e5a48", "#5c6670", "#2f7fa3", "#8a4f6e"];
 
 const THEMES: [(&str, &str); 6] = [("auto", "Theo app"), ("default", "Default"), ("dark", "Dark"), ("forest", "Forest"), ("neutral", "Neutral"), ("modern", "Modern")];
 
@@ -172,7 +187,8 @@ fn init_directive(code: &str) -> Option<Value> {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("%%{") {
             let body = rest.trim_end_matches("}%%").trim();
-            let body = body.strip_prefix("init").or_else(|| body.strip_prefix("initialize"))?.trim_start().strip_prefix(':')?.trim();
+            // "initialize" first: "init" is its prefix.
+            let body = body.strip_prefix("initialize").or_else(|| body.strip_prefix("init"))?.trim_start().strip_prefix(':')?.trim();
             return loose_json(body);
         }
     }
@@ -204,6 +220,11 @@ fn apply_vars(t: &mut mermaid_rs_renderer::Theme, vars: &Value) {
             *slot = v;
         }
     }
+    for (i, slot) in t.pie_colors.iter_mut().enumerate() {
+        if let Some(v) = s(&format!("pie{}", i + 1)) {
+            *slot = v;
+        }
+    }
     if let Some(f) = s("fontFamily") {
         t.font_family = f;
     }
@@ -212,12 +233,14 @@ fn apply_vars(t: &mut mermaid_rs_renderer::Theme, vars: &Value) {
     }
 }
 
-/// Theme and layout from (lowest first) the app look, the Config tab and the text's init directive.
+/// Theme and layout from (lowest first) the app look, the Config tab, the front matter's
+/// `config:` and the text's init directive.
 fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
     let config = loose_json(&look.config).unwrap_or(Value::Null);
-    let init = init_directive(code).unwrap_or(Value::Null);
-    // %%{init}%% wins, then the toolbar theme, then the Config tab; "auto" follows the app.
-    let name = init["theme"].as_str().map(str::to_string).or_else(|| (look.theme != "auto").then(|| look.theme.clone())).or_else(|| config["theme"].as_str().map(str::to_string)).unwrap_or_else(|| "auto".into());
+    let front = front_matter(code).map_or(Value::Null, |f| f["config"].clone());
+    let init = init_directive(&prepare(code)).unwrap_or(Value::Null);
+    // %%{init}%% wins, then the front matter, then the toolbar theme, then the Config tab; "auto" follows the app.
+    let name = init["theme"].as_str().or(front["theme"].as_str()).map(str::to_string).or_else(|| (look.theme != "auto").then(|| look.theme.clone())).or_else(|| config["theme"].as_str().map(str::to_string)).unwrap_or_else(|| "auto".into());
     let (mut theme, own_bg) = match mermaid_rs_renderer::Theme::from_name(&name) {
         Some(t) if name != "auto" => (t, true),
         _ => (if look.dark { mermaid_rs_renderer::Theme::dark() } else { mermaid_rs_renderer::Theme::modern() }, false),
@@ -225,14 +248,15 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
     theme.font_family = "Segoe UI, sans-serif".into();
     if !own_bg {
         theme.background = format!("#{:02x}{:02x}{:02x}", look.bg[0], look.bg[1], look.bg[2]);
+        theme.pie_colors = (if look.dark { PIE_DARK } else { PIE_LIGHT }).map(str::to_string);
     }
-    for src in [&config, &init] {
+    for src in [&config, &front, &init] {
         if let Some(v) = src.get("themeVariables") {
             apply_vars(&mut theme, v);
         }
     }
     let mut layout = mermaid_rs_renderer::LayoutConfig::default();
-    for src in [&config, &init] {
+    for src in [&config, &front, &init] {
         for scope in [src, &src["flowchart"]] {
             if let Some(n) = scope["nodeSpacing"].as_f64() {
                 layout.node_spacing = n as f32;
@@ -250,24 +274,289 @@ fn to_svg(code: &str, look: &Look) -> Result<(String, [u8; 4]), String> {
     let opts = options(code, look);
     let bg = if look.transparent { [0, 0, 0, 0] } else { hex(&opts.theme.background).unwrap_or([look.bg[0], look.bg[1], look.bg[2], 255]) };
     let dark_page = hex(&opts.theme.background).map_or(look.dark, |[r, g, b, _]| 0.299 * r as f32 + 0.587 * g as f32 + (0.114 * b as f32) < 128.0);
-    let quad = kind_of(code).is_some_and(|k| k.0 == "Quadrant");
+    let src = prepare(code);
+    let kind = kind_of(&src).map(|k| k.0);
     let ink = opts.theme.primary_text_color.clone();
+    let head = diagram_title(code, kind).map(|s| (s, opts.theme.text_color.clone(), opts.theme.background.clone()));
     // The parser can panic on odd input; keep that inside this job.
-    let code = code.to_string();
-    let svg = std::panic::catch_unwind(move || mermaid_rs_renderer::render_with_options(&code, opts))
-        .map_err(|_| t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string())?
-        .map_err(|e| format!("{e:#}"))?;
-    Ok((if quad && dark_page { dark_quadrant(svg, &ink) } else { svg }, bg))
+    let svg = std::panic::catch_unwind(move || render_src(&src, kind, opts)).map_err(|_| t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string())??;
+    let svg = match kind {
+        Some(k) if dark_page => dark_fix(k, svg, &ink),
+        _ => svg,
+    };
+    let svg = match head {
+        Some((s, ink, bg)) => add_title(&svg, &s, &ink, &bg).unwrap_or(svg),
+        None => svg,
+    };
+    Ok((svg, bg))
 }
 
-/// The renderer paints the quadrant chart in fixed light colors with near-black text, so on a
-/// dark page the axis labels disappear. Swap in dark fills and the theme's text color.
-fn dark_quadrant(svg: String, ink: &str) -> String {
-    let mut s = svg;
-    for (a, b) in [("#ECECFF", "#2b3050"), ("#f1f1ff", "#272b45"), ("#f6f6ff", "#23263c"), ("#fbfbff", "#1f2233"), ("#c7c7f1", "#4d5384")] {
-        s = s.replace(&format!("\"{a}\""), &format!("\"{b}\""));
+/// render_with_options, minus the checks that turn down valid Mermaid: a class `<<interface>>`
+/// line read as an arrow, and sequence participants that are used before (or without) being
+/// declared, or with `+`/`-` activation marks. Parser errors get a line number or a plain word.
+fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOptions) -> Result<String, String> {
+    use mermaid_rs_renderer as mr;
+    static STEREO: OnceLock<regex::Regex> = OnceLock::new();
+    let stereo = STEREO.get_or_init(|| regex::Regex::new(r"^\s*<<\s*[\w ]+\s*>>").unwrap());
+    let check = if kind == Some("Class") { src.split('\n').map(|l| if stereo.is_match(l) { "" } else { l }).collect::<Vec<_>>().join("\n") } else { src.to_string() };
+    match mr::validator::validate(&check) {
+        Ok(()) | Err(mr::ParseError::UnknownParticipant { .. }) => {}
+        Err(e) => return Err(e.to_string()),
     }
-    s.replace("\"#131300\"", &format!("\"{ink}\""))
+    let parsed = mr::parse_mermaid(src).map_err(|e| parse_error(src, &e.to_string()))?;
+    let layout = mr::compute_layout(&parsed.graph, &opts.theme, &opts.layout);
+    Ok(mr::render_svg(&layout, &opts.theme, &opts.layout))
+}
+
+/// A parser message the user can act on: the line it means, or what the first line should be.
+fn parse_error(src: &str, msg: &str) -> String {
+    if msg.contains("unknown or missing Mermaid diagram header") {
+        let first = src.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%"));
+        return match first {
+            None => t("Chưa có mã sơ đồ: chọn một Mẫu hoặc gõ loại sơ đồ ở dòng đầu, vd. flowchart LR").to_string(),
+            Some("---") => t("Front matter chưa đóng: thêm một dòng --- sau phần cấu hình").to_string(),
+            Some(l) => {
+                let word: String = l.split_whitespace().next().unwrap_or(l).chars().take(40).collect();
+                crate::i18n::tf(format!("Trình vẽ tích hợp không hỗ trợ loại sơ đồ \"{word}\". Dòng đầu phải là loại sơ đồ: flowchart, sequenceDiagram, classDiagram, stateDiagram-v2, erDiagram, gantt, pie, mindmap, timeline, gitGraph…"))
+            }
+        };
+    }
+    if let Some(frag) = msg.strip_prefix("invalid flowchart edge syntax: ").map(str::trim).filter(|f| !f.is_empty()) {
+        if let Some(n) = src.lines().position(|l| l.contains(frag)) {
+            return format!("line {}: {msg}", n + 1);
+        }
+    }
+    msg.to_string()
+}
+
+/// The text's lines; for Markdown (a ```mermaid fence) only the fenced ones, the rest blanked so
+/// line numbers stay those of the editor.
+fn diagram_lines(code: &str) -> Vec<&str> {
+    let lines: Vec<&str> = code.trim_start_matches('\u{feff}').split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let fence = |l: &str| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
+    let first = lines.iter().position(|l| !l.trim().is_empty());
+    let Some(open) = lines.iter().enumerate().position(|(i, l)| fence(l) && (l.to_ascii_lowercase().contains("mermaid") || Some(i) == first)) else { return lines };
+    let close = lines[open + 1..].iter().position(|l| fence(l)).map_or(lines.len(), |j| open + 1 + j);
+    lines.iter().enumerate().map(|(i, l)| if i > open && i < close { *l } else { "" }).collect()
+}
+
+/// The first line that is not front matter, a directive, a comment or blank: the diagram type.
+fn header_line<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let (mut front, mut directive, mut seen) = (false, false, false);
+    for l in lines {
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let first = !seen;
+        seen = true;
+        if t == "---" && (first || front) {
+            front = !front;
+        } else if front {
+        } else if directive || (t.starts_with("%%{") && !t.contains("}%%")) {
+            directive = !t.contains("}%%");
+        } else if !t.starts_with("%%") {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// The YAML front matter (`---` … `---` before the diagram) as JSON. Nested maps of plain values
+/// are enough for `title`, `config.theme`, `config.themeVariables` and spacing.
+fn front_matter(code: &str) -> Option<Value> {
+    let lines = diagram_lines(code);
+    let f = lines.iter().position(|l| !l.trim().is_empty())?;
+    if lines[f].trim() != "---" {
+        return None;
+    }
+    let n = lines[f + 1..].iter().position(|l| l.trim() == "---")?;
+    let mut root = serde_json::Map::new();
+    let mut path: Vec<(usize, String)> = vec![];
+    for l in &lines[f + 1..f + 1 + n] {
+        let body = l.trim_start();
+        if body.is_empty() || body.starts_with('#') || body.starts_with('-') {
+            continue;
+        }
+        let indent = l.len() - body.len();
+        let Some((k, v)) = body.split_once(':') else { continue };
+        while path.last().is_some_and(|(i, _)| *i >= indent) {
+            path.pop();
+        }
+        let mut map = &mut root;
+        for (_, p) in &path {
+            let e = map.entry(p.clone()).or_insert_with(|| Value::Object(Default::default()));
+            if !e.is_object() {
+                *e = Value::Object(Default::default());
+            }
+            map = e.as_object_mut()?;
+        }
+        let key = k.trim().trim_matches(['"', '\'']).to_string();
+        let v = v.trim();
+        if v.is_empty() {
+            map.insert(key.clone(), Value::Object(Default::default()));
+            path.push((indent, key));
+        } else {
+            map.insert(key, yaml_scalar(v));
+        }
+    }
+    Some(Value::Object(root))
+}
+
+fn yaml_scalar(v: &str) -> Value {
+    if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+        return Value::String(v[1..v.len() - 1].to_string());
+    }
+    let v = v.split(" #").next().unwrap_or(v).trim();
+    match v {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| Value::String(v.to_string())),
+    }
+}
+
+/// The text the renderer reads: the same lines (error line numbers still match the editor), minus
+/// what it trips on: a BOM, CR line ends, Markdown around the diagram, front matter (read on its
+/// own), multi-line or `initialize` directives and other `%%{…}%%` ones, indentation it miscounts
+/// (4 spaces or tabs in mindmap, kanban and treemap), radar `id["label"]` names, mindmap icons and
+/// quadrant point styles it would print as text or drop the point for.
+fn prepare(code: &str) -> String {
+    let norm = code.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = diagram_lines(&norm).into_iter().map(str::to_string).collect();
+    if let Some(f) = lines.iter().position(|l| !l.trim().is_empty()).filter(|&f| lines[f].trim() == "---") {
+        if let Some(n) = lines[f + 1..].iter().position(|l| l.trim() == "---") {
+            lines[f..=f + 1 + n].iter_mut().for_each(String::clear);
+        }
+    }
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].trim_start().starts_with("%%{") {
+            i += 1;
+            continue;
+        }
+        let Some(j) = (i..lines.len()).find(|&j| lines[j].contains("}%%")) else { break };
+        let joined = lines[i..=j].iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ");
+        lines[i + 1..=j].iter_mut().for_each(String::clear);
+        let body = joined.trim_start_matches("%%{").trim_end().trim_end_matches("}%%").trim();
+        lines[i] = match body.split_once(':') {
+            Some((name, rest)) if matches!(name.trim(), "init" | "initialize") => format!("%%{{init: {}}}%%", rest.trim()),
+            _ => String::new(),
+        };
+        i = j + 1;
+    }
+    let kind = kind_of(&lines.join("\n")).map(|k| k.0);
+    let body = |l: &String| !l.trim().is_empty() && !l.trim_start().starts_with("%%");
+    match kind {
+        Some("Mindmap" | "Kanban" | "Treemap") => {
+            // A line is a child of the closest line above it with less indentation; the
+            // renderer instead counts 2 columns per level (a tab as 2).
+            let mut stack: Vec<usize> = vec![];
+            for l in lines.iter_mut().filter(|l| body(l)).skip(1) {
+                let t = l.trim();
+                if kind == Some("Mindmap") && t.starts_with("::icon(") {
+                    l.clear();
+                    continue;
+                }
+                let width: usize = l.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
+                while stack.last().is_some_and(|&w| w >= width) {
+                    stack.pop();
+                }
+                *l = format!("{}{t}", "  ".repeat(stack.len()));
+                stack.push(width);
+            }
+        }
+        Some("Radar") => {
+            static LABEL: OnceLock<regex::Regex> = OnceLock::new();
+            let re = LABEL.get_or_init(|| regex::Regex::new(r#"[\w-]+\s*\[\s*("[^"]*")\s*\]"#).unwrap());
+            for l in lines.iter_mut().filter(|l| l.trim_start().starts_with("axis") || l.trim_start().starts_with("curve")) {
+                *l = re.replace_all(l, "$1").into_owned();
+            }
+        }
+        Some("Quadrant") => {
+            // "Name:::class: [x, y] radius: 9, color: #f00" → "Name: [x, y]".
+            static POINT: OnceLock<regex::Regex> = OnceLock::new();
+            let re = POINT.get_or_init(|| regex::Regex::new(r"^(\s*[^:\[]+?)(?::::[\w-]+)?\s*:\s*(\[[^\]]*\]).*$").unwrap());
+            for l in lines.iter_mut() {
+                *l = re.replace(l, "$1: $2").into_owned();
+            }
+        }
+        _ => {}
+    }
+    lines.join("\n")
+}
+
+/// The title Mermaid draws above the diagram: the front matter `title:`, or the `title` line of
+/// the types whose title the renderer leaves out.
+fn diagram_title(code: &str, kind: Option<&str>) -> Option<String> {
+    let front = front_matter(code).and_then(|f| match &f["title"] {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    if let Some(s) = front.filter(|s| !s.is_empty()) {
+        return Some(s);
+    }
+    if !matches!(kind, Some("Sequence" | "Radar" | "C4" | "Packet")) {
+        return None;
+    }
+    let s = diagram_lines(code).into_iter().map(str::trim).find_map(|l| l.strip_prefix("title").filter(|r| r.starts_with([' ', '\t', ':'])))?;
+    Some(s.trim_start_matches(':').trim().trim_matches('"').to_string()).filter(|s| !s.is_empty())
+}
+
+/// Grows the SVG upwards (and sideways if needed) and writes the title in the new band.
+fn add_title(svg: &str, title: &str, ink: &str, bg: &str) -> Option<String> {
+    let start = svg.find("<svg")?;
+    let end = start + svg[start..].find('>')?;
+    let tag = &svg[start..end];
+    let attr = |name: &str| -> Option<&str> {
+        let k = format!(" {name}=\"");
+        let i = tag.find(&k)? + k.len();
+        Some(&tag[i..i + tag[i..].find('"')?])
+    };
+    let num = |name: &str| attr(name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    let vb: Vec<f32> = attr("viewBox").map(|v| v.split([' ', ',']).filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    let [x, y, w, h] = match vb[..] {
+        [x, y, w, h] => [x, y, w, h],
+        _ => [0.0, 0.0, num("width")?, num("height")?],
+    };
+    let (size, band) = (18.0, 40.0);
+    let pad = ((title.chars().count() as f32 * size * 0.6 + 24.0 - w) / 2.0).max(0.0);
+    let (nx, ny, nw, nh) = (x - pad, y - band, w + 2.0 * pad, h + band);
+    let mut out = tag.to_string();
+    let set = |out: &mut String, name: &str, old: &str, new: String| *out = out.replace(&format!(" {name}=\"{old}\""), &format!(" {name}=\"{new}\""));
+    if let Some(v) = attr("viewBox") {
+        set(&mut out, "viewBox", v, format!("{nx} {ny} {nw} {nh}"));
+    } else {
+        out += &format!(" viewBox=\"{nx} {ny} {nw} {nh}\"");
+    }
+    if let (Some(v), Some(n)) = (attr("width"), num("width")) {
+        set(&mut out, "width", v, format!("{}", n + 2.0 * pad));
+    }
+    if let (Some(v), Some(n)) = (attr("height"), num("height")) {
+        set(&mut out, "height", v, format!("{}", n + band));
+    }
+    if let Some(i) = out.find("max-width: ") {
+        let j = i + 11 + out[i + 11..].find("px").unwrap_or(0);
+        out.replace_range(i + 11..j, &format!("{nw:.3}"));
+    }
+    let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let head = format!("<rect x=\"{nx}\" y=\"{ny}\" width=\"{nw}\" height=\"{nh}\" fill=\"{bg}\"/><text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Segoe UI, sans-serif\" font-size=\"{size}\" font-weight=\"600\" fill=\"{ink}\">{esc}</text>", x + w / 2.0, y - band / 2.0 + size * 0.35);
+    Some(format!("{}{out}>{head}{}", &svg[..start], &svg[end + 1..]))
+}
+
+/// The renderer paints some types in fixed light colors meant for a white page, so on a dark one
+/// their text or shapes disappear: quadrant fills and labels, timeline cards, radar text and axes,
+/// C4 relations. Swap in dark fills and the theme's text color.
+fn dark_fix(kind: &str, svg: String, ink: &str) -> String {
+    let swap = |s: String, pairs: &[(&str, &str)]| pairs.iter().fold(s, |s, (a, b)| s.replace(&format!("\"{a}\""), &format!("\"{b}\"")));
+    match kind {
+        "Quadrant" => swap(svg, &[("#ECECFF", "#2b3050"), ("#f1f1ff", "#272b45"), ("#f6f6ff", "#23263c"), ("#fbfbff", "#1f2233"), ("#c7c7f1", "#4d5384"), ("#131300", ink)]),
+        "Timeline" => swap(svg, &[("#ECECFF", "#2b3050"), ("#FFE6CC", "#4a3722"), ("#D5E8D4", "#29422c"), ("#F8CECC", "#4d2a29"), ("#FFF2CC", "#4a4223"), ("#E1D5E7", "#3c2f45")]),
+        "Radar" => swap(svg, &[("#333333", ink)]),
+        // Relations are #444444 and the arrow heads have no fill (black).
+        "C4" => swap(svg, &[("#444444", ink), ("black", ink), ("#000000", ink)]).replace("z\"/></marker>", &format!("z\" fill=\"{ink}\"/></marker>")).replace("Z\"/></marker>", &format!("Z\" fill=\"{ink}\"/></marker>")),
+        _ => svg,
+    }
 }
 
 /// Shapes in the SVG that map back to a line of the text: (box in SVG units, 0-based line).
@@ -448,8 +737,9 @@ fn pixmap(svg: &str, scale: f32, bg: Option<[u8; 4]>) -> Result<(resvg::tiny_ski
 
 /// The diagram type of the text: (name, docs page).
 fn kind_of(code: &str) -> Option<(&'static str, &'static str)> {
-    let first = code.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%") && !l.starts_with("---") && !l.starts_with("title:"))?.to_lowercase();
-    KINDS.iter().find(|(k, _, _)| first.starts_with(k)).map(|(_, n, d)| (*n, *d))
+    let first = header_line(&diagram_lines(code))?.to_lowercase();
+    // A whole word ("blockquote" is no block diagram), except C4Context, C4Container…
+    KINDS.iter().find(|(k, _, _)| first.strip_prefix(k).is_some_and(|r| *k == "c4" || !r.starts_with(|c: char| c.is_ascii_alphanumeric()))).map(|(_, n, d)| (*n, *d))
 }
 
 /// The 1-based line an error message points at, if it names one.
@@ -530,8 +820,8 @@ pub struct Mermaid {
 impl Mermaid {
     pub fn new() -> Self {
         let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
-        let code = if s.code.trim().is_empty() { TEMPLATES[0].1.to_string() } else { s.code };
-        let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|(k, _)| k.eq_ignore_ascii_case(&n)).map(|(_, c)| c.to_string())).unwrap_or(code);
+        let code = if s.code.trim().is_empty() { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
+        let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
         let history: Vec<Snap> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         // Test switches: DEVSUITE_NATIVE_MERMAID_THEME / _SIDE.
         let theme = std::env::var("DEVSUITE_NATIVE_MERMAID_THEME").ok().or(s.theme).unwrap_or_else(|| "auto".into());
@@ -725,8 +1015,8 @@ impl Mermaid {
 
     /// Replaces the text with a sample (command palette); the old text goes into the history.
     pub fn use_template(&mut self, name: &str) {
-        if let Some((_, c)) = TEMPLATES.iter().find(|t| t.0 == name) {
-            self.set_code(c, true);
+        if let Some(x) = TEMPLATES.iter().find(|t| t.0 == name) {
+            self.set_code(tpl_text(x), true);
         }
     }
 
@@ -1033,9 +1323,9 @@ impl Mermaid {
                 egui::Popup::menu(&tpl).show(|ui| {
                     ui.set_min_width(330.0);
                     egui::Grid::new("mm-tpl").num_columns(2).spacing([6.0, 2.0]).show(ui, |ui| {
-                        for (i, (k, c)) in TEMPLATES.iter().enumerate() {
-                            if ui.add_sized([160.0, 24.0], egui::Button::new(*k).frame(false)).clicked() {
-                                pick = Some(*c);
+                        for (i, x) in TEMPLATES.iter().enumerate() {
+                            if ui.add_sized([160.0, 24.0], egui::Button::new(x.0).frame(false)).clicked() {
+                                pick = Some(tpl_text(x));
                                 ui.close();
                             }
                             if i % 2 == 1 {
@@ -1052,7 +1342,7 @@ impl Mermaid {
                 }
                 kit::tb_sep(ui, p);
                 if kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
-                    self.set_code("flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n", true);
+                    self.set_code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }, true);
                 }
                 if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
@@ -1084,7 +1374,7 @@ impl Mermaid {
                 });
                 // Auto render on/off; with it off, "Vẽ" (Ctrl+Enter) draws.
                 let auto = !self.manual;
-                let ar = ui.add(egui::Button::selectable(auto, RichText::new(format!("{} {}", if auto { "☑" } else { "☐" }, t("Tự vẽ"))).size(12.0)));
+                let ar = tb_toggle(ui, p, "refresh", t("Tự vẽ"), auto);
                 if ar.on_hover_text(t("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)")).clicked() {
                     self.manual = !self.manual;
                     self.persist();
@@ -1579,11 +1869,13 @@ impl Mermaid {
                         self.fit = false;
                     }
                     ui.separator();
-                    if ui.add(egui::Button::selectable(self.fit, RichText::new(t("Vừa")).size(12.5))).on_hover_text(t("Vừa khung (nhấp đúp vào vùng vẽ)")).clicked() {
+                    // "Fit" and "1:1": the same pill, lit while that zoom is on.
+                    let pill = |on: bool, s: &str| egui::Button::selectable(on, RichText::new(s).size(12.5)).min_size(egui::vec2(40.0, 26.0)).corner_radius(13);
+                    if ui.add(pill(self.fit, t("Vừa"))).on_hover_text(t("Vừa khung (nhấp đúp vào vùng vẽ)")).clicked() {
                         self.fit = true;
                         self.pan = egui::Vec2::ZERO;
                     }
-                    if ui.add(egui::Button::new(RichText::new("1:1").size(12.5)).frame(false)).on_hover_text(t("Kích thước thật")).clicked() {
+                    if ui.add(pill(!self.fit && (self.zoom - 1.0).abs() < 1e-3, "1:1")).on_hover_text(t("Kích thước thật")).clicked() {
                         self.zoom = 1.0;
                         self.fit = false;
                         self.pan = egui::Vec2::ZERO;
@@ -1646,6 +1938,24 @@ impl Mermaid {
             self.status_at = None;
         }
     }
+}
+
+/// kit::tb_btn (icon over label) that stays lit in the accent color while `on`.
+fn tb_toggle(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, on: bool) -> egui::Response {
+    let font = egui::FontId::proportional(11.0);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x).max(30.0) + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w.max(46.0), 42.0), egui::Sense::click());
+    let (h, d) = kit::anim(ui, &resp);
+    if on {
+        ui.painter().rect_filled(rect, 7.0, kit::accent_bg(p));
+    } else if h > 0.0 || d > 0.0 {
+        ui.painter().rect_filled(rect, 7.0, p.bg3.gamma_multiply(h.max(d)));
+    }
+    let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, h) };
+    let lift = h - d * 1.5;
+    crate::icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0 - lift), egui::Vec2::splat(18.0)), icon, 18.0, fg);
+    ui.painter().text(rect.center_top() + egui::vec2(0.0, 32.0), egui::Align2::CENTER_CENTER, label, font, fg);
+    resp
 }
 
 /// JSON with colored keys, strings and numbers (Config tab).
@@ -1765,16 +2075,198 @@ mod tests {
         Look { dark: false, bg: [255, 255, 255], theme: theme.into(), config: config.into(), transparent: false }
     }
 
+    fn dark_look() -> Look {
+        Look { dark: true, bg: [0x1e, 0x1e, 0x1e], theme: "auto".into(), config: String::new(), transparent: false }
+    }
+
+    /// The text of every <text> element, joined (labels are split over <tspan>s).
+    fn texts(svg: &str) -> String {
+        let re = regex::Regex::new(r"(?s)<text\b[^>]*>(.*?)</text>").unwrap();
+        let tag = regex::Regex::new(r"<[^>]+>").unwrap();
+        re.captures_iter(svg).map(|c| tag.replace_all(&c[1], " ").split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ")
+    }
+
     #[test]
     fn every_template_renders() {
         let mut bad = vec![];
-        for (name, code) in TEMPLATES {
-            if let Err(e) = to_svg(code, &look("auto", "")) {
-                bad.push(format!("{name}: {e}"));
+        for tpl in TEMPLATES {
+            for (lang, code) in [("vi", tpl.1), ("en", tpl.2)] {
+                match to_svg(code, &look("auto", "")) {
+                    Ok((svg, _)) if svg.contains("<text") => {}
+                    Ok(_) => bad.push(format!("{} ({lang}): no text drawn", tpl.0)),
+                    Err(e) => bad.push(format!("{} ({lang}): {e}", tpl.0)),
+                }
+                // The status line names the type the sample is for.
+                let want = match tpl.0 {
+                    "Subgraphs" => "Flowchart",
+                    "C4 context" => "C4",
+                    n => n,
+                };
+                assert_eq!(kind_of(code).map(|k| k.0), Some(want), "{} ({lang})", tpl.0);
             }
-            assert!(kind_of(code).is_some(), "no kind for {name}");
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// A small, correct sample of each type Mermaid has, with Vietnamese labels; the label must
+    /// come out as drawn text (not dropped, not raw syntax).
+    #[test]
+    fn every_type_renders() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("Flowchart", "flowchart TD\n    A[Chữ nhật] --> B(Bo góc)\n    B --> C{Quyết định?}\n    C -->|Có| D((Tròn))\n    C -- Không --> E[(Cơ sở dữ liệu)]\n    D -.-> F>Cờ]\n    E ==> G{{Lục giác}}\n    F --> H[/Song song/]\n    G --> I([Sân vận động])\n    H --> J[[Thủ tục]]\n    classDef nóng fill:#f96,stroke:#333\n    class A,B nóng\n    style C fill:#ff0\n", "Quyết định?"),
+            ("Flowchart", "flowchart LR\n    subgraph KH [Khách hàng]\n      direction TB\n      W[Trình duyệt] --> M[Điện thoại]\n    end\n    subgraph BE [Máy chủ]\n      subgraph API [Dịch vụ API]\n        A1[Đơn hàng] --> A2[Thanh toán]\n      end\n      DB[(Dữ liệu)]\n    end\n    W -->|HTTPS| A1\n    A2 --> DB\n", "Dịch vụ API"),
+            ("Flowchart", "graph TD;\n    A-->B;\n    A-->C;\n", "A"),
+            ("Sequence", "sequenceDiagram\n    autonumber\n    actor KH as Khách hàng\n    participant W as Web\n    participant A as API\n    KH->>+W: Mở trang\n    loop Mỗi trang\n        W->>A: Lấy dữ liệu\n    end\n    alt Có hàng\n        A-->>W: 200\n    else Hết hàng\n        A-->>W: 404\n    end\n    Note right of W: Lưu cache\n    Note over W,A: HTTPS\n    activate A\n    A-->>W: Xong\n    deactivate A\n    W-->>-KH: Hiện trang\n", "Khách hàng"),
+            ("Class", "classDiagram\n    class ĐộngVật {\n      <<abstract>>\n      +String tên\n      +kêu() void\n    }\n    class IBơi {\n      <<interface>>\n      +bơi()\n    }\n    ĐộngVật <|-- Chó : kế thừa\n    Chó ..|> IBơi\n    Chủ \"1\" --> \"*\" Chó : nuôi\n", "kế thừa"),
+            ("State", "stateDiagram-v2\n    [*] --> Nháp\n    state \"Đang duyệt\" as Duyet\n    Nháp --> Duyet : gửi\n    state Soạn {\n        [*] --> Kiểm_tra\n        Kiểm_tra --> [*]\n    }\n    Duyet --> Soạn\n    note right of Nháp : Có thể sửa\n    Soạn --> [*]\n", "Đang duyệt"),
+            ("State", "stateDiagram\n    [*] --> Đứng_yên\n    Đứng_yên --> Chạy\n    Chạy --> [*]\n", "Chạy"),
+            ("ER", "erDiagram\n    KHÁCH_HÀNG ||--o{ ĐƠN_HÀNG : \"đặt\"\n    KHÁCH_HÀNG {\n        int id PK \"Mã khách\"\n        string tên\n    }\n", "ĐƠN_HÀNG"),
+            ("Gantt", "gantt\n    title Kế hoạch\n    dateFormat YYYY-MM-DD\n    excludes weekends\n    section Thiết kế\n    Khảo sát :done, a1, 2026-01-05, 3d\n    Bản vẽ :active, a2, after a1, 5d\n    section Ra mắt\n    Phát hành :milestone, m1, after a2, 0d\n", "Khảo sát"),
+            ("Pie", "pie showData\n    title Chi phí tháng\n    \"Nhà ở\" : 40\n    \"Ăn uống\" : 25.5\n    \"Đi lại\" : 15\n", "Ăn uống"),
+            ("Mindmap", "mindmap\n  root((Dự án))\n    Mục tiêu\n      [Doanh thu]\n      (Người dùng)\n    Rủi ro\n      {{Thiếu người}}\n", "Thiếu người"),
+            ("Timeline", "timeline\n    title Lịch sử công ty\n    2020 : Thành lập\n    2023 : Mở rộng : Gọi vốn\n", "Gọi vốn"),
+            ("User journey", "journey\n    title Một ngày làm việc\n    section Buổi sáng\n      Pha cà phê: 5: Tôi\n      Đi làm: 2: Tôi, Đồng nghiệp\n", "Pha cà phê"),
+            ("Git graph", "gitGraph\n    commit id: \"Khởi tạo\"\n    branch phát_triển\n    checkout phát_triển\n    commit\n    checkout main\n    merge phát_triển tag: \"v1.0\"\n", "phát_triển"),
+            ("Quadrant", "quadrantChart\n    title Ưu tiên\n    x-axis Ít công sức --> Nhiều công sức\n    y-axis Ít giá trị --> Nhiều giá trị\n    quadrant-1 Làm ngay\n    Tìm kiếm: [0.3, 0.6]\n    Chế độ tối: [0.45, 0.23] radius: 12, color: #ff3300\n    Báo cáo:::lớp: [0.7, 0.8]\n    classDef lớp color: #109060\n", "Chế độ tối"),
+            ("Requirement", "requirementDiagram\n    requirement đăng_nhập {\n        id: 1\n        text: \"Người dùng phải đăng nhập\"\n        risk: high\n        verifymethod: test\n    }\n    element trang_login {\n        type: \"trang web\"\n    }\n    trang_login - satisfies -> đăng_nhập\n", "Người dùng phải đăng nhập"),
+            ("C4", "C4Context\n    title Ngân hàng số\n    Person(kh, \"Khách hàng\", \"Có tài khoản\")\n    System(nh, \"Ứng dụng\", \"Chuyển tiền\")\n    Rel(kh, nh, \"Dùng\")\n", "Có tài khoản"),
+            ("C4", "C4Container\n    Person(kh, \"Khách hàng\")\n    System_Boundary(c1, \"Hệ thống\") {\n        Container(web, \"Web\", \"React\", \"Giao diện\")\n    }\n    Rel(kh, web, \"Dùng\", \"HTTPS\")\n", "Giao diện"),
+            ("XY chart", "xychart-beta\n    title \"Doanh số\"\n    x-axis [Một, Hai, Ba]\n    y-axis \"Triệu đồng\" 0 --> 100\n    bar [20, 45, 60]\n    line [15, 40, 55]\n", "Triệu đồng"),
+            ("Sankey", "sankey-beta\nĐiện gió,Lưới điện,25\nLưới điện,Nhà ở,25\n", "Lưới điện"),
+            ("Block", "block-beta\n    columns 2\n    a[\"Giao_diện\"] b[\"Dịch_vụ\"]\n    a --> b\n", "Dịch_vụ"),
+            ("Packet", "packet-beta\n    0-15: \"Cổng nguồn\"\n    16-31: \"Cổng đích\"\n", "Cổng đích"),
+            ("Kanban", "kanban\n  Cần làm\n    v1[Thiết kế giao diện]\n  Xong\n    v2[Phát hành]\n", "Thiết kế giao diện"),
+            ("Architecture", "architecture-beta\n    group api(cloud)[Dịch vụ]\n    service db(database)[Cơ sở dữ liệu] in api\n    service server(server)[Máy chủ] in api\n    db:L -- R:server\n", "Máy chủ"),
+            ("Radar", "radar-beta\n    title Đánh giá\n    axis k[\"Kỹ thuật\"], g[\"Giao tiếp\"], l[\"Lãnh đạo\"]\n    curve a[\"Ứng viên A\"]{4, 3, 2}\n    max 5\n", "Kỹ thuật"),
+            ("Treemap", "treemap-beta\n\"Chi phí\"\n    \"Nhân sự\": 50\n    \"Hạ tầng\": 25\n", "Hạ tầng"),
+            ("ZenUML", "zenuml\n    title Đặt hàng\n    @Actor Khách\n    Khách->Web.đặtHàng()\n", "Khách"),
+        ];
+        let mut bad = vec![];
+        for (kind, code, label) in cases {
+            assert_eq!(kind_of(code).map(|k| k.0), Some(*kind), "{code}");
+            match to_svg(code, &look("auto", "")) {
+                Ok((svg, _)) if texts(&svg).contains(label) => {}
+                Ok((svg, _)) => bad.push(format!("{kind}: \"{label}\" not drawn in {}", texts(&svg))),
+                Err(e) => bad.push(format!("{kind}: {e}")),
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn source_quirks_render() {
+        let ok = |code: &str| to_svg(code, &look("auto", "")).map(|(s, _)| texts(&s)).unwrap_or_else(|e| panic!("{code:?}: {e}"));
+        assert!(ok("\u{feff}flowchart LR\n    A[Có BOM] --> B\n").contains("Có BOM"));
+        assert!(ok("flowchart LR\r\n    A[CRLF] --> B\r\n").contains("CRLF"));
+        assert!(ok("flowchart LR\r    A[Chỉ CR] --> B\r").contains("Chỉ CR"));
+        assert!(ok("flowchart LR\n\tA[Tab] --> B\n\tsubgraph S [Nhóm]\n\t\tC --> D\n\tend\n").contains("Nhóm"));
+        assert!(ok("\n\n   \nflowchart LR\n    A[Sau dòng trống] --> B\n").contains("Sau dòng trống"));
+        assert!(ok("flowchart LR\n    A[Một] --> B %% chú thích\n    %% dòng chú thích\n").contains("Một"));
+        // A Markdown file opened as is: only the fenced diagram is read.
+        assert!(ok("# Ghi chú\n\nVăn bản.\n\n```mermaid\nflowchart LR\n    A[Trong khối] --> B\n```\n").contains("Trong khối"));
+        assert!(ok("```\nsequenceDiagram\n    A->>B: chào\n```").contains("chào"));
+        // Directives: one-line, spaced, multi-line, the old "initialize", and others such as wrap.
+        for code in ["%%{init: {'theme': 'dark'}}%%\nflowchart LR\n    A --> B\n", "%%{ init : { 'theme' : 'dark' } }%%\nflowchart LR\n    A --> B\n", "%%{\n  init: {\n    'theme': 'dark'\n  }\n}%%\nflowchart LR\n    A --> B\n", "%%{initialize: {'theme': 'dark'}}%%\nflowchart LR\n    A --> B\n"] {
+            ok(code);
+            assert_eq!(options(code, &look("auto", "")).theme.background, mermaid_rs_renderer::Theme::dark().background, "{code}");
+            assert_eq!(kind_of(code).map(|k| k.0), Some("Flowchart"), "{code}");
+        }
+        assert!(ok("%%{wrap}%%\nsequenceDiagram\n    A->>B: chào\n").contains("chào"));
+        // Front matter: any keys, the title drawn above, config read like an init directive.
+        let fm = "---\ntitle: Sơ đồ có tiêu đề\ndisplayMode: compact\nconfig:\n  theme: forest\n  themeVariables:\n    primaryColor: \"#00ff00\"\n  flowchart:\n    nodeSpacing: 80\n---\nflowchart LR\n    A --> B\n";
+        assert_eq!(kind_of(fm).map(|k| k.0), Some("Flowchart"));
+        assert!(ok(fm).contains("Sơ đồ có tiêu đề"));
+        let o = options(fm, &look("auto", ""));
+        assert_eq!(o.theme.primary_color, "#00ff00");
+        assert_eq!(o.layout.node_spacing, 80.0);
+        assert_eq!(options(fm, &look("auto", "")).theme.background, mermaid_rs_renderer::Theme::forest().background);
+        assert!(ok("---\ntitle: Bánh\n---\npie\n    \"A\" : 1\n").contains("Bánh"));
+        assert_eq!(kind_of("---\ndisplayMode: compact\n---\ngantt\n    dateFormat YYYY-MM-DD\n    section S\n    A :a, 2026-01-01, 3d\n").map(|k| k.0), Some("Gantt"));
+    }
+
+    /// Valid Mermaid the renderer's own pre-checks turned down.
+    #[test]
+    fn checks_let_valid_mermaid_through() {
+        let ok = |code: &str| to_svg(code, &look("auto", "")).map(|(s, _)| texts(&s)).unwrap_or_else(|e| panic!("{code:?}: {e}"));
+        assert!(ok("classDiagram\n    class A {\n      <<interface>>\n      +x()\n    }\n").contains("interface"));
+        ok("classDiagram\n    class A\n    <<interface>> A\n");
+        assert!(ok("sequenceDiagram\n    participant A\n    participant B\n    A->>+B: chào\n    B-->>-A: ừ\n").contains("chào"));
+        // Declared and undeclared participants mixed: Mermaid creates the missing ones.
+        assert!(ok("sequenceDiagram\n    box Nội bộ\n    participant A\n    end\n    A->>B: chào\n").contains("chào"));
+        // Real mistakes still fail.
+        assert!(to_svg("flowchart LR\n    subgraph X\n    A --> B\n", &look("auto", "")).is_err());
+        assert!(to_svg("%%{init: {theme: }}%%\nflowchart LR\n    A --> B\n", &look("auto", "")).is_err());
+    }
+
+    /// Children are found by indentation like Mermaid does (4 spaces, tabs), not 2 columns a level.
+    #[test]
+    fn indentation_nests_like_mermaid() {
+        let p = prepare("treemap-beta\n\"A\"\n    \"A1\": 1\n    \"A2\": 2\n\"B\"\n\t\"B1\": 3\n");
+        assert_eq!(p, "treemap-beta\n\"A\"\n  \"A1\": 1\n  \"A2\": 2\n\"B\"\n  \"B1\": 3\n");
+        let p = prepare("mindmap\n    Gốc\n        Con\n            Cháu\n        Con 2\n        ::icon(fa fa-book)\n");
+        assert_eq!(p, "mindmap\nGốc\n  Con\n    Cháu\n  Con 2\n\n");
+        let p = prepare("kanban\n\tCần làm\n\t\tv1[Việc]\n");
+        assert_eq!(p, "kanban\nCần làm\n  v1[Việc]\n");
+        // Line count stays, so error lines match the editor.
+        let code = "---\ntitle: x\n---\n%%{\n init: {}\n}%%\nflowchart LR\n    A --> B\n";
+        assert_eq!(prepare(code).lines().count(), code.lines().count());
+    }
+
+    #[test]
+    fn errors_say_what_is_wrong() {
+        let err = |code: &str| to_svg(code, &look("auto", "")).unwrap_err();
+        let e = err("vennDiagram\n    A\n");
+        assert!(e.contains("\"vennDiagram\"") && e.contains("flowchart"), "{e}");
+        assert!(err("").contains("flowchart LR"));
+        assert!(err("%% chỉ có chú thích\n").contains("flowchart LR"));
+        assert!(err("---\ntitle: x\nflowchart LR\n    A --> B\n").contains("---"));
+        assert_eq!(error_line(&err("flowchart LR\n    A --> B\n    B --> \n")), Some(3));
+        assert_eq!(error_line(&err("flowchart LR\n    subgraph X\n    A --> B\n")), Some(2));
+    }
+
+    #[test]
+    fn kinds_are_named_right() {
+        for (code, want) in [("graph LR", "Flowchart"), ("flowchart-elk TD", "Flowchart"), ("stateDiagram-v2", "State"), ("classDiagram-v2", "Class"), ("C4Container", "C4"), ("C4Deployment", "C4"), ("xychart-beta horizontal", "XY chart"), ("xychart", "XY chart"), ("sankey", "Sankey"), ("block", "Block"), ("packet", "Packet"), ("gitGraph TB:", "Git graph"), ("pie showData", "Pie"), ("zenuml", "ZenUML"), ("architecture-beta", "Architecture")] {
+            assert_eq!(kind_of(code).map(|k| k.0), Some(want), "{code}");
+        }
+        assert_eq!(kind_of("blockquote"), None);
+        assert_eq!(kind_of("piechart"), None);
+        assert_eq!(kind_of("A --> B"), None);
+    }
+
+    #[test]
+    fn titles_and_radar_labels_are_drawn() {
+        for code in ["sequenceDiagram\n    title Đăng nhập\n    A->>B: chào\n", "radar-beta\n    title Kỹ năng\n    axis a[\"Rust\"], b[\"SQL\"], c[\"UI\"]\n    curve x[\"Bạn\"]{1, 2, 3}\n", "packet-beta\n    title Gói UDP\n    0-15: \"Cổng\"\n", "C4Context\n    title Ngân hàng\n    Person(a, \"Khách\")\n"] {
+            let (svg, _) = to_svg(code, &look("auto", "")).unwrap();
+            let s = texts(&svg);
+            let title = diagram_title(code, kind_of(code).map(|k| k.0)).unwrap();
+            assert!(s.contains(&title), "{title} not in {s}");
+        }
+        let (svg, _) = to_svg("radar-beta\n    axis a[\"Rust\"], b[\"SQL\"], c[\"UI\"]\n    curve x[\"Bạn\"]{1, 2, 3}\n", &look("auto", "")).unwrap();
+        assert!(!svg.contains("[&quot;") && texts(&svg).contains("Bạn"), "{}", texts(&svg));
+        // Types that draw their own title get no second one.
+        assert_eq!(diagram_title("pie title Bánh\n    \"A\" : 1\n", Some("Pie")), None);
+        // The title band widens a narrow diagram and still parses.
+        let (svg, _) = to_svg("---\ntitle: Một tiêu đề khá dài cho một sơ đồ rất nhỏ\n---\nflowchart LR\n    A\n", &look("auto", "")).unwrap();
+        raster(&svg, 1.0, None).unwrap();
+    }
+
+    #[test]
+    fn dark_pages_keep_text_readable() {
+        let dark = |code: &str| to_svg(code, &dark_look()).unwrap().0;
+        let t = dark(TEMPLATES.iter().find(|x| x.0 == "Timeline").unwrap().1);
+        assert!(!t.contains("\"#ECECFF\"") && !t.contains("\"#FFE6CC\""), "light timeline cards left");
+        let r = dark(TEMPLATES.iter().find(|x| x.0 == "Radar").unwrap().1);
+        assert!(!r.contains("\"#333333\""), "dark radar text left");
+        let c = dark(TEMPLATES.iter().find(|x| x.0 == "C4 context").unwrap().1);
+        assert!(!c.contains("\"#444444\"") && !c.contains("z\"/></marker>"), "dark C4 relations left");
+        // The light page keeps the renderer's colors.
+        let (t, _) = to_svg(TEMPLATES.iter().find(|x| x.0 == "Timeline").unwrap().1, &look("auto", "")).unwrap();
+        assert!(t.contains("\"#ECECFF\""));
+        // Pie slices: the app palette, unless themeVariables say otherwise.
+        assert_eq!(options("pie\n\"A\": 1", &dark_look()).theme.pie_colors[0], PIE_DARK[0]);
+        assert_eq!(options("%%{init: {'themeVariables': {'pie1': '#123456'}}}%%\npie\n\"A\": 1", &look("auto", "")).theme.pie_colors[0], "#123456");
+        assert_eq!(options("pie\n\"A\": 1", &look("default", "")).theme.pie_colors, mermaid_rs_renderer::Theme::mermaid_default().pie_colors);
     }
 
     #[test]
