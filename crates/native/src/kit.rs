@@ -79,16 +79,24 @@ pub fn tb_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: 
     if h > 0.0 || d > 0.0 {
         ui.painter().rect_filled(rect, 7.0, fx_fill(p, h, d));
     }
-    let mut fg = mix(p.fg2, p.fg, h);
-    if !enabled {
-        fg = fg.gamma_multiply(0.4);
-    }
+    let fg = if enabled { mix(p.fg2, p.fg, h) } else { disabled_fg(p) };
     // The icon lifts 1 px on hover and sinks back while pressed.
     let lift = h - d * 1.5;
     icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0 - lift), Vec2::splat(18.0)), icon, 18.0, fg);
     ui.painter().text(rect.center_top() + egui::vec2(0.0, 32.0), egui::Align2::CENTER_CENTER, label, font, fg);
     focus_ring(ui, p, &resp, rect, 7.0);
     resp
+}
+
+/// The contrast a disabled label keeps on the toolbar: readable (WCAG's 3:1 for icons and UI
+/// text), yet clearly fainter than an enabled one (fg2 is 6:1 or more on every theme).
+const DISABLED_CONTRAST: f32 = 3.0;
+
+/// The colour of a disabled toolbar label and icon: fg2 faded toward the toolbar (`p.panel`) only
+/// as far as it still reads at `DISABLED_CONTRAST`. An opaque colour, unlike the 40 % alpha it
+/// replaces, which fell to ~1.85:1 on light themes.
+pub fn disabled_fg(p: &Palette) -> Color32 {
+    crate::theme::readable(mix(p.fg2, p.panel, 0.7), p.panel, p.fg2, DISABLED_CONTRAST)
 }
 
 /// `.tb-sep`: a 1 px divider 26 px tall.
@@ -169,6 +177,56 @@ struct Toast {
 
 fn toasts_id() -> egui::Id {
     egui::Id::NULL.with("kit-toasts")
+}
+
+/// Where `toasts_ui` last drew the toasts, and how many there were.
+fn toasts_rect_id() -> egui::Id {
+    egui::Id::NULL.with("kit-toasts-rect")
+}
+
+/// How long a toast stays, in seconds: errors stay longer.
+fn toast_life(kind: Kind) -> f64 {
+    if kind == Kind::Error { 8.0 } else { 4.0 }
+}
+
+const TOAST_MAX_W: f32 = 420.0;
+/// The toasts' bottom-right corner sits this far inside the window's (above the status bar).
+const TOAST_MARGIN: Vec2 = Vec2::new(16.0, 34.0);
+/// A one-line toast and the gap under it, for the estimate before the first draw.
+const TOAST_ROW_H: f32 = 44.0;
+
+/// The rect `n` toasts take before they have been drawn once (a toast raised this pass, before
+/// `toasts_ui` ran): full width, one line each, in the bottom-right corner of `screen`.
+fn toast_estimate(screen: egui::Rect, n: usize) -> Option<egui::Rect> {
+    if n == 0 {
+        return None;
+    }
+    let br = screen.right_bottom() - TOAST_MARGIN;
+    Some(egui::Rect::from_min_max(br - egui::vec2(TOAST_MAX_W, TOAST_ROW_H * n as f32), br).intersect(screen))
+}
+
+/// The screen rect (egui points, like `Context::content_rect`) the visible toasts cover, or None
+/// when no toast is showing. For native child windows egui cannot draw over, like the Calendar's
+/// WebView2: hide or clip them while this is Some, or the toasts fall behind them.
+///
+/// Call it at the end of the pass (`Context::on_end_pass`) to get the rect drawn this pass; called
+/// earlier it gives last pass's rect, grown to cover a toast raised since. Multiply by
+/// `pixels_per_point` for physical pixels. Toasts still fading out count until they are gone.
+#[allow(dead_code)] // For calendar.rs, which hides its WebView2 under toasts.
+pub fn toast_area(ctx: &egui::Context) -> Option<egui::Rect> {
+    let now = ctx.input(|i| i.time);
+    let n = ctx.data(|d| d.get_temp::<Vec<Toast>>(toasts_id())).map_or(0, |l| l.iter().filter(|t| now - t.born < toast_life(t.kind)).count());
+    if n == 0 {
+        return None;
+    }
+    let drawn = ctx.data(|d| d.get_temp::<(usize, egui::Rect)>(toasts_rect_id()));
+    let est = toast_estimate(ctx.content_rect(), n);
+    match drawn {
+        Some((m, r)) if m == n => Some(r),
+        // More (or fewer) toasts than drawn: cover both, so a new one is never under the webview.
+        Some((_, r)) => Some(est.map_or(r, |e| e.union(r))),
+        None => est,
+    }
 }
 
 // ---------- notification centre ----------
@@ -285,19 +343,23 @@ pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
 pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     let now = ctx.input(|i| i.time);
     let mut list = ctx.data_mut(|d| d.get_temp::<Vec<Toast>>(toasts_id())).unwrap_or_default();
-    list.retain(|t| now - t.born < if t.kind == Kind::Error { 8.0 } else { 4.0 });
+    list.retain(|t| now - t.born < toast_life(t.kind));
     if list.is_empty() {
-        ctx.data_mut(|d| d.remove::<Vec<Toast>>(toasts_id()));
+        ctx.data_mut(|d| {
+            d.remove::<Vec<Toast>>(toasts_id());
+            d.remove::<(usize, egui::Rect)>(toasts_rect_id());
+        });
         return;
     }
     let mut closed = None;
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::NULL.with("kit-toasts-area"))
+    let shown = list.len();
+    let area = egui::Area::new(egui::Id::NULL.with("kit-toasts-area"))
         .order(egui::Order::Tooltip)
         .pivot(egui::Align2::RIGHT_BOTTOM)
-        .fixed_pos(screen.right_bottom() - egui::vec2(16.0, 34.0))
+        .fixed_pos(screen.right_bottom() - TOAST_MARGIN)
         .show(ctx, |ui| {
-            ui.set_max_width(420.0);
+            ui.set_max_width(TOAST_MAX_W);
             for (i, t) in list.iter().enumerate() {
                 let age = (now - t.born) as f32;
                 let fade = (age / 0.18).min(1.0);
@@ -330,7 +392,12 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     if let Some(i) = closed {
         list.remove(i);
     }
-    ctx.data_mut(|d| d.insert_temp(toasts_id(), list));
+    // For `toast_area`: the toasts and their shadow (8 px down, 24 px blur), as drawn this pass.
+    let covered = area.response.rect.expand2(egui::vec2(12.0, 6.0)).translate(egui::vec2(0.0, 6.0));
+    ctx.data_mut(|d| {
+        d.insert_temp(toasts_rect_id(), (shown, covered));
+        d.insert_temp(toasts_id(), list);
+    });
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
 
@@ -465,22 +532,49 @@ pub fn status_bar(ui: &mut egui::Ui, p: &Palette, left: &[String], right: &[Stri
     });
 }
 
+/// The height of every tool's header bar: a 30 px control row with 7 px above and below.
+pub const HEADER_H: f32 = 44.0;
+/// Left and right padding of the header bar.
+const HEADER_PAD_X: f32 = 12.0;
+/// The logo square, its corner radius and the icon in it.
+const HEADER_LOGO: f32 = 26.0;
+const HEADER_LOGO_ICON: f32 = 16.0;
+/// The product name.
+const HEADER_TITLE_SIZE: f32 = 15.5;
+/// The longest the product name may get, as a share of the bar (then it is cut with "…").
+const HEADER_TITLE_MAX: f32 = 0.35;
+/// Between the name and the first of `add`'s widgets, and between those widgets.
+const HEADER_GAP: f32 = 10.0;
+const HEADER_ITEM_GAP: f32 = 8.0;
+
 /// A product header bar (Strata's / Relay's top bar): coloured logo square, name, then
 /// whatever `add` puts on the row.
+///
+/// Every tool's header looks the same: `HEADER_H` tall whatever `add` puts in it, 12 px padding at
+/// both ends, a 26 px logo with a 16 px icon, the name in 15.5 px bold, and `add`'s widgets
+/// vertically centred, 8 px apart, at the 30 px control height. A right-to-left layout inside
+/// `add` puts its widgets against the same 12 px right edge in every tool. Widgets taller than
+/// the bar are clipped rather than growing it.
 pub fn app_header(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            ui.painter().rect_filled(r, 6.0, accent);
-            icons::paint(ui, r, icon, 16.0, Color32::WHITE);
-            ui.label(RichText::new(name).family(crate::theme::bold()).size(15.5));
-            ui.add_space(10.0);
-            add(ui);
-        });
-    });
-    let y = ui.cursor().top();
-    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADER_H), Sense::hover());
+    ui.painter().rect_filled(bar, 0.0, p.panel);
+    let inner = bar.shrink2(Vec2::new(HEADER_PAD_X, 0.0));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.set_clip_rect(bar.intersect(ui.clip_rect()));
+    row.spacing_mut().item_spacing.x = HEADER_ITEM_GAP;
+    row.spacing_mut().interact_size.y = 30.0;
+    let (r, _) = row.allocate_exact_size(Vec2::splat(HEADER_LOGO), Sense::hover());
+    row.painter().rect_filled(r, 6.0, accent);
+    icons::paint(&row, r, icon, HEADER_LOGO_ICON, Color32::WHITE);
+    let font = egui::FontId::new(HEADER_TITLE_SIZE, crate::theme::bold());
+    let title = elide_with(name, inner.width() * HEADER_TITLE_MAX, |t| row.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x));
+    let resp = row.add(egui::Label::new(RichText::new(&title).font(font.clone()).color(p.fg)).selectable(false).wrap_mode(egui::TextWrapMode::Extend));
+    if title != name {
+        resp.on_hover_text(name);
+    }
+    row.add_space(HEADER_GAP - HEADER_ITEM_GAP);
+    add(&mut row);
+    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
 }
 
 /// `.btn` with a leading icon, flat until hovered (header buttons like "+ Connection").
@@ -550,15 +644,24 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
     let font = egui::FontId::new(size, crate::theme::semibold());
     let padx = if h < 31.0 { 22.0 } else { 26.0 };
     let inset = 3.0;
-    let mut widths: Vec<f32> = items.iter().map(|t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x) + padx).collect();
-    if let Some(total) = fill {
-        // Share the width; when the labels need more, keep their own widths.
-        let share = (total - inset * 2.0) / items.len().max(1) as f32;
-        if widths.iter().all(|w| *w <= share) {
-            widths = vec![share; items.len()];
+    let measure = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x);
+    let texts: Vec<f32> = items.iter().map(|t| measure(t)).collect();
+    let (widths, total) = match fill {
+        // Exactly the requested width, whatever the labels need.
+        Some(total) => (fill_widths(&texts, total - inset * 2.0, padx), total.max(0.0)),
+        None => {
+            let w: Vec<f32> = texts.iter().map(|t| t + padx).collect();
+            let sum = w.iter().sum::<f32>() + inset * 2.0;
+            (w, sum)
         }
-    }
-    let total: f32 = widths.iter().sum::<f32>() + inset * 2.0;
+    };
+    // A label wider than its cell (less the smallest padding) is cut with "…" and shows in full on hover.
+    let labels: Vec<String> = items
+        .iter()
+        .zip(&texts)
+        .zip(&widths)
+        .map(|((t, tw), w)| if *tw <= w - SEG_MIN_PAD + 0.5 { t.to_string() } else { elide_with(t, w - SEG_MIN_PAD, &measure) })
+        .collect();
     let (track, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
     let track_fill = if p.dark { p.bg3 } else { mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
     ui.painter().rect_filled(track, (h / 3.4).round(), track_fill);
@@ -583,13 +686,57 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         let (hv, _) = anim(ui, &resp);
         let on = i == selected;
         let fg = if on { p.accent } else { mix(p.fg2, p.fg, hv) };
-        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, items[i], font.clone(), fg);
+        ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(r.center(), egui::Align2::CENTER_CENTER, &labels[i], font.clone(), fg);
         focus_ring(ui, p, &resp, *r, radius);
+        let resp = if labels[i] != items[i] { resp.on_hover_text(items[i]) } else { resp };
         if resp.clicked() && !on {
             picked = Some(i);
         }
     }
     picked
+}
+
+/// The smallest padding a segmented cell keeps around its label (the natural one is 22–26 px).
+const SEG_MIN_PAD: f32 = 10.0;
+
+/// The cell widths of a segmented control that must fill exactly `avail` (its width less the
+/// track's inset), for labels `texts` wide and the natural padding `padx`. Always sums to `avail`
+/// (0 when that is negative):
+/// - every label fits an equal share with its padding: equal shares;
+/// - else, they fit with at least `SEG_MIN_PAD`: each gets its label plus an equal part of the
+///   room left, so the padding shrinks evenly and no label is cut;
+/// - else, the short labels keep their label plus `SEG_MIN_PAD` and the long ones split what is
+///   left equally (and are cut with "…" by the caller).
+fn fill_widths(texts: &[f32], avail: f32, padx: f32) -> Vec<f32> {
+    let n = texts.len();
+    if n == 0 {
+        return vec![];
+    }
+    let avail = avail.max(0.0);
+    let share = avail / n as f32;
+    if texts.iter().all(|t| t + padx <= share) {
+        return vec![share; n];
+    }
+    let need: Vec<f32> = texts.iter().map(|t| t + SEG_MIN_PAD).collect();
+    let sum: f32 = need.iter().sum();
+    if sum <= avail {
+        let extra = (avail - sum) / n as f32;
+        return need.iter().map(|w| w + extra).collect();
+    }
+    // Water-filling: the largest cap with the cells min(need, cap) still inside `avail`.
+    let mut sorted = need.clone();
+    sorted.sort_by(f32::total_cmp);
+    let mut left = avail;
+    let mut cap = share;
+    for (k, w) in sorted.iter().enumerate() {
+        let c = left / (n - k) as f32;
+        if *w >= c {
+            cap = c;
+            break;
+        }
+        left -= w;
+    }
+    need.iter().map(|w| w.min(cap)).collect()
 }
 
 #[cfg(test)]
@@ -653,6 +800,105 @@ mod tests {
         assert_eq!(tab_key(&["Headers (3)", "Body"]), tab_key(&["Headers (12)", "Body"]));
         assert_ne!(tab_key(&["Headers", "Body"]), tab_key(&["Body", "Headers"]));
         assert_eq!(tab_key(&[]), "");
+    }
+
+    fn sum(w: &[f32]) -> f32 {
+        w.iter().sum()
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn fill_widths_share_equally_when_every_label_fits() {
+        assert_eq!(fill_widths(&[40.0, 60.0, 50.0], 300.0, 22.0), vec![100.0; 3]);
+        // Exactly the share with its padding still counts as fitting.
+        assert_eq!(fill_widths(&[78.0, 10.0], 200.0, 22.0), vec![100.0; 2]);
+        assert!(fill_widths(&[], 300.0, 22.0).is_empty());
+    }
+
+    #[test]
+    fn fill_widths_shrink_the_padding_before_cutting_labels() {
+        // "Environments" needs 100 + 22 > a third of 300: every cell keeps its label and an even
+        // part of the room left, so none is cut and the total stays 300.
+        let w = fill_widths(&[70.0, 100.0, 50.0], 300.0, 22.0);
+        assert!(close(sum(&w), 300.0), "{w:?}");
+        let extra = (300.0 - (70.0 + 100.0 + 50.0)) / 3.0;
+        for (w, t) in w.iter().zip([70.0, 100.0, 50.0]) {
+            assert!(close(*w, t + extra));
+            assert!(*w - t >= SEG_MIN_PAD);
+        }
+        // Just enough room for the smallest padding.
+        let w = fill_widths(&[70.0, 100.0, 50.0], 250.0, 22.0);
+        assert!(close(sum(&w), 250.0));
+        assert!(w.iter().zip([70.0, 100.0, 50.0]).all(|(w, t)| close(*w, t + SEG_MIN_PAD)));
+    }
+
+    #[test]
+    fn fill_widths_cut_only_the_long_labels_when_room_runs_out() {
+        // 200 for labels 30, 40 and 200: the short two keep label + padding, the long one gets the rest.
+        let w = fill_widths(&[30.0, 40.0, 200.0], 200.0, 22.0);
+        assert!(close(sum(&w), 200.0), "{w:?}");
+        assert!(close(w[0], 40.0) && close(w[1], 50.0) && close(w[2], 110.0), "{w:?}");
+        // Two long labels split what is left equally.
+        let w = fill_widths(&[30.0, 200.0, 300.0], 200.0, 22.0);
+        assert!(close(sum(&w), 200.0), "{w:?}");
+        assert!(close(w[0], 40.0) && close(w[1], 80.0) && close(w[2], 80.0), "{w:?}");
+        // All too long: equal shares.
+        let w = fill_widths(&[300.0, 200.0, 250.0], 150.0, 22.0);
+        assert_eq!(w, vec![50.0; 3]);
+    }
+
+    #[test]
+    fn fill_widths_always_keep_the_requested_total() {
+        let cases: [&[f32]; 5] = [&[10.0], &[90.0, 12.0], &[50.0, 50.0, 50.0, 50.0], &[5.0, 500.0, 7.0], &[120.0, 80.0, 64.0, 33.0, 210.0]];
+        for texts in cases {
+            for avail in [0.0, 1.0, 37.5, 120.0, 240.0, 333.0, 1000.0] {
+                let w = fill_widths(texts, avail, 22.0);
+                assert_eq!(w.len(), texts.len());
+                assert!(close(sum(&w), avail), "{texts:?} in {avail}: {w:?}");
+                assert!(w.iter().all(|w| *w >= 0.0));
+            }
+        }
+        // A negative width (a panel narrower than the inset) gives empty cells, not negative ones.
+        assert_eq!(fill_widths(&[10.0, 20.0], -6.0, 22.0), vec![0.0; 2]);
+    }
+
+    #[test]
+    fn disabled_labels_read_but_look_disabled() {
+        for base in crate::theme::PRESETS {
+            for p in [*base, crate::theme::high_contrast(*base)] {
+                let c = disabled_fg(&p);
+                let on = crate::theme::contrast(c, p.panel);
+                let enabled = crate::theme::contrast(p.fg2, p.panel);
+                assert!(on >= DISABLED_CONTRAST, "{}: disabled {on:.2}:1", p.id);
+                assert!(on <= enabled * 0.75, "{}: disabled {on:.2}:1 vs enabled {enabled:.2}:1", p.id);
+                assert_eq!(c.a(), 255, "{}: opaque", p.id);
+            }
+        }
+    }
+
+    #[test]
+    fn errors_stay_longer_than_other_toasts() {
+        assert!(toast_life(Kind::Error) > toast_life(Kind::Info));
+        assert_eq!(toast_life(Kind::Info), toast_life(Kind::Ok));
+    }
+
+    #[test]
+    fn toast_estimate_sits_in_the_bottom_right_corner() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        assert_eq!(toast_estimate(screen, 0), None);
+        let one = toast_estimate(screen, 1).unwrap();
+        assert_eq!(one.right_bottom(), egui::pos2(1200.0 - TOAST_MARGIN.x, 800.0 - TOAST_MARGIN.y));
+        assert_eq!(one.width(), TOAST_MAX_W);
+        assert_eq!(one.height(), TOAST_ROW_H);
+        let three = toast_estimate(screen, 3).unwrap();
+        assert!(three.contains_rect(one) && close(three.height(), TOAST_ROW_H * 3.0));
+        // Never outside a small window.
+        let small = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 120.0));
+        let r = toast_estimate(small, 5).unwrap();
+        assert!(small.contains_rect(r), "{r:?}");
     }
 
     #[test]

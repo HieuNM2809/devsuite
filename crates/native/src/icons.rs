@@ -80,6 +80,47 @@ fn path(name: &str) -> &'static str {
         "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>"#,
         "alert" => r#"<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>"#,
         "ok" => r#"<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>"#,
+        // arrows and chevrons
+        "arrow-up" => r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#,
+        "arrow-down" => r#"<path d="M12 5v14M6 13l6 6 6-6"/>"#,
+        "arrow-left" => r#"<path d="M19 12H5M11 6l-6 6 6 6"/>"#,
+        "arrow-right" => r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#,
+        "chevron-up" => r#"<path d="M6 15l6-6 6 6"/>"#,
+        // developer utilities
+        "globe" | "web" => r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/>"#,
+        "braces" | "json" => r#"<path d="M8 4H7a2 2 0 0 0-2 2v3.5L3 12l2 2.5V18a2 2 0 0 0 2 2h1M16 4h1a2 2 0 0 1 2 2v3.5l2 2.5-2 2.5V18a2 2 0 0 1-2 2h-1"/>"#,
+        "regex" => r#"<path d="M17 3v9M13 5.2l8 4.6M21 5.2l-8 4.6"/><rect x="3.5" y="15" width="5.5" height="5.5" rx="1"/>"#,
+        "hash" => r#"<path d="M9.5 4L7.5 20M16.5 4l-2 16M4.5 9h16M3.5 15h16"/>"#,
+        "clock" | "time" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#,
+        "timer" => r#"<circle cx="12" cy="13.5" r="7.5"/><path d="M12 10v3.5l2 2M10 2.5h4M18.5 6.5l1.5-1.5"/>"#,
+        "diff" => r#"<path d="M12 4v10M7 9h10M7 19h10"/>"#,
+        "compare" => r#"<rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><path d="M5.5 8.5h2M5.5 12h2M16.5 8.5h2M16.5 12h2"/>"#,
+        "note" => r#"<path d="M5 4h14v10l-6 6H5z"/><path d="M13 20v-6h6M8.5 8.5h7M8.5 12h3.5"/>"#,
+        "snippet" => r#"<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M10.5 11.5l-2 2.25 2 2.25M13.5 11.5l2 2.25-2 2.25"/>"#,
+        "markdown" => r#"<rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M6.5 15V9l2.5 3 2.5-3v6M16.5 9v6M14.5 13l2 2 2-2"/>"#,
+        "text" | "type" => r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#,
+        "wrap" => r#"<path d="M4 6h16M4 12h13a3 3 0 0 1 0 6h-4M15 16l-2 2 2 2M4 18h5"/>"#,
+        "cpu" => r#"<rect x="6" y="6" width="12" height="12" rx="1.5"/><rect x="9.5" y="9.5" width="5" height="5" rx=".5"/><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18v3.5M14.5 18v3.5M2.5 9.5H6M2.5 14.5H6M18 9.5h3.5M18 14.5h3.5"/>"#,
+        "activity" => r#"<path d="M3 12h4l3-8 4 16 3-8h4"/>"#,
+        "list" | "log" => r#"<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>"#,
+        "menu" => r#"<path d="M4 6h16M4 12h16M4 18h16"/>"#,
+        "more" => r#"<path d="M6 12h.01M12 12h.01M18 12h.01"/>"#,
+        "sort" => r#"<path d="M7 4v16M3.5 16.5L7 20l3.5-3.5M13 6h8M13 12h6M13 18h3"/>"#,
+        "eye-off" => r#"<path d="M3 3l18 18M10.6 6.1A9.5 9.5 0 0 1 12 6c5.5 0 9 6 9 6a15.6 15.6 0 0 1-2.7 3.4M6.6 6.6C4.3 8.2 3 12 3 12s3.5 6 9 6c1.8 0 3.4-.6 4.8-1.5M10 10a2.8 2.8 0 0 0 4 4"/>"#,
+        "minus" => r#"<path d="M5 12h14"/>"#,
+        "pause" => r#"<path d="M8.5 5v14M15.5 5v14"/>"#,
+        "stop" => r#"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"#,
+        "key" => r#"<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M14.5 8.5l2 2"/>"#,
+        "shield" => r#"<path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/>"#,
+        "image" => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-9 9"/>"#,
+        "color" | "droplet" => r#"<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>"#,
+        "calculator" => r#"<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 6.5h8v3.5H8zM8.5 14h.01M12 14h.01M15.5 14h.01M8.5 17.5h.01M12 17.5h.01M15.5 17.5h.01"/>"#,
+        "qr" => r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20.5 14v.01M20.5 20.5h-3M14 20.5v.01"/>"#,
+        "zap" => r#"<path d="M13 2.5L4 14h7l-1 7.5L19 10h-7z"/>"#,
+        "star" => r#"<path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3l-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/>"#,
+        "pin" => r#"<path d="M9 3h6l-1 6 4 3v2H6v-2l4-3zM12 14v7"/>"#,
+        "sliders" => r#"<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>"#,
+        "help" => r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1 1-1.1 1.8v.5M12 17h.01"/>"#,
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }
 }
@@ -123,4 +164,68 @@ pub fn show(ui: &mut egui::Ui, name: &str, size: f32, color: Color32) -> egui::R
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint(ui, rect, name, size, color);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every icon name, aliases included.
+    const NAMES: &[&str] = &[
+        "database", "api", "code", "git", "terminal", "calendar", "mermaid", "linux", "server", "onedrive", "cloud", "arke", "moon", "sun",
+        "fetch", "pull", "push", "stash", "pop", "branch", "merge", "term", "brackets", "folder", "refresh", "tag", "remote", "changes", "commits", "review", "eye",
+        "ai-claude", "ai-codex", "ai-gemini", "ai-copilot", "ai-agent", "chevron-left", "first", "last", "home", "external", "plus", "trash", "chevron-down", "chevron-right",
+        "new-file", "new-folder", "collapse", "search", "x", "close", "check", "play", "save", "download", "export", "upload", "import", "copy", "history", "table",
+        "settings", "filter", "link", "file", "edit", "command", "lock", "bell", "palette", "vietkey", "keyboard", "split", "swap", "info", "alert", "ok",
+        "arrow-up", "arrow-down", "arrow-left", "arrow-right", "chevron-up", "globe", "web", "braces", "json", "regex", "hash", "clock", "time", "timer", "diff", "compare",
+        "note", "snippet", "markdown", "text", "type", "wrap", "cpu", "activity", "list", "log", "menu", "more", "sort", "eye-off", "minus", "pause", "stop", "key", "shield",
+        "image", "color", "droplet", "calculator", "qr", "zap", "star", "pin", "sliders", "help",
+    ];
+
+    const FALLBACK: &str = "__no-such-icon__";
+
+    fn svg(name: &str) -> String {
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="1.75">{}</svg>"##, path(name))
+    }
+
+    #[test]
+    fn every_icon_has_its_own_drawing() {
+        for n in NAMES {
+            assert_ne!(path(n), path(FALLBACK), "{n} falls back to the circle");
+        }
+    }
+
+    #[test]
+    fn every_icon_parses_and_draws_inside_its_box() {
+        for n in NAMES {
+            let tree = usvg::Tree::from_str(&svg(n), &usvg::Options::default()).unwrap_or_else(|e| panic!("{n}: {e}"));
+            // Inside the 24 px box (the stroke may reach 1 px past the path, as in the existing icons).
+            let b = tree.root().abs_stroke_bounding_box();
+            assert!(b.left() >= -0.5 && b.top() >= -0.5 && b.right() <= 24.5 && b.bottom() <= 24.5, "{n}: {b:?}");
+            let img = raster(n, 24);
+            let ink = img.pixels().iter().filter(|c| c.a() > 0).count();
+            assert!(ink > 10, "{n}: {ink} pixels drawn");
+        }
+    }
+
+    #[test]
+    fn icons_are_white_so_tinting_gives_the_colour() {
+        let img = raster("arrow-up", 32);
+        assert!(img.pixels().iter().filter(|c| c.a() == 255).all(|c| c.r() == 255 && c.g() == 255 && c.b() == 255));
+    }
+
+    #[test]
+    fn new_icons_are_not_copies_of_each_other() {
+        let new = ["arrow-up", "arrow-down", "arrow-left", "arrow-right", "chevron-up", "globe", "braces", "regex", "hash", "clock", "timer", "diff", "compare", "note", "snippet", "markdown", "text", "wrap", "cpu", "activity", "list", "menu", "more", "sort", "eye-off", "minus", "pause", "stop", "key", "shield", "image", "color", "calculator", "qr", "zap", "star", "pin", "sliders", "help"];
+        let mut seen = std::collections::HashMap::new();
+        for n in new {
+            if let Some(o) = seen.insert(path(n), n) {
+                panic!("{n} draws the same as {o}");
+            }
+        }
+        // And none of them repeats an existing icon (the arrows are not "fetch" / "upload").
+        for old in ["fetch", "upload", "download", "chevron-left", "chevron-down", "chevron-right", "x", "plus", "brackets", "code", "file", "history", "settings"] {
+            assert!(!seen.contains_key(path(old)), "{} repeats {old}", seen[path(old)]);
+        }
+    }
 }
