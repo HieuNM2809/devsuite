@@ -1270,7 +1270,7 @@ impl Terminal {
                     f.searched = None;
                 }
                 Some(PaneMenu::Clear) => {
-                    clear_tab(t);
+                    clear_tab(&ctx, t);
                     self.want_focus = true;
                 }
                 Some(PaneMenu::Split(side)) => self.menu_split = Some(side),
@@ -1789,7 +1789,7 @@ impl Terminal {
                     }
                     if let Some(t) = self.tabs.get_mut(self.active) {
                         if chip_btn(ui, p, "trash", crate::i18n::t("Xoá màn hình và lịch sử cuộn")).clicked() {
-                            clear_tab(t);
+                            clear_tab(&ui.ctx().clone(), t);
                             self.want_focus = true;
                         }
                         if chip_btn(ui, p, "search", crate::i18n::t("Tìm trong output (Ctrl+Shift+F)")).clicked() {
@@ -2280,15 +2280,83 @@ fn copy_last_output(ctx: &egui::Context, t: &Session) {
     }
 }
 
-/// Clears the screen, the scrollback and the blocks, and asks the shell for a fresh prompt.
-fn clear_tab(t: &mut Session) {
-    {
+/// Clears the screen, the scrollback and the blocks. Never types a command line: whatever is
+/// half-typed at the prompt, or a running program (a REPL, vim), would get it as input. Only
+/// at an empty, idle prompt is the shell asked for a fresh one, with Ctrl+L.
+fn clear_tab(ctx: &egui::Context, t: &mut Session) {
+    let is_cmd = t.profile.id == "cmd";
+    let (cleared, reply) = {
         let mut g = t.parser.lock().unwrap();
-        g.screen_mut().clear_scrollback();
-        g.callbacks_mut().blocks.clear();
+        let reply = clear_reply(&g, is_cmd);
+        (clear_local(&mut g), reply)
+    };
+    if !cleared {
+        crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Không xoá được khi một chương trình toàn màn hình đang mở"));
+        return;
     }
-    let cmd: &[u8] = if t.profile.id == "cmd" { b"cls\r" } else { b"clear\r" };
-    t.send(cmd);
+    if let Some(b) = reply {
+        t.send(b);
+    }
+}
+
+/// What Clear sends to the shell: Ctrl+L, and only when shell integration says the shell sits
+/// at an empty prompt (no command running, nothing typed). cmd ignores Ctrl+L: nothing.
+fn clear_reply(p: &vt100::Parser<Cb>, is_cmd: bool) -> Option<&'static [u8]> {
+    (!is_cmd && idle_empty_prompt(p.callbacks(), p.screen())).then_some(b"\x0c")
+}
+
+/// The shell waits at a prompt (mark A then B, no command since) and the cursor is right
+/// where typing starts, with nothing after it on its row.
+fn idle_empty_prompt(cb: &Cb, s: &vt100::Screen) -> bool {
+    if s.alternate_screen() {
+        return false;
+    }
+    let Some((bl, bc)) = cb.blocks.last().filter(|b| b.start.is_none() && b.end.is_none()).and_then(|b| b.input) else { return false };
+    let (row, col) = s.cursor_position();
+    if cb.abs_cursor(s) != bl || col != bc {
+        return false;
+    }
+    let cols = s.size().1.get();
+    (col..cols).all(|c| s.cell(row, c).is_none_or(|c| c.contents().trim().is_empty()))
+}
+
+/// Clears what is ours to clear without the shell: the scrollback, the rows above the cursor
+/// and the blocks on them. The cursor's row stays (the prompt or the running program writes
+/// there) and the cursor does not move, so the shell's idea of the screen stays right. Lines
+/// stay absolute. False, and nothing done, while a full-screen program owns the screen.
+fn clear_local(p: &mut vt100::Parser<Cb>) -> bool {
+    if p.screen().alternate_screen() {
+        return false;
+    }
+    let (row, col) = p.screen().cursor_position();
+    let line = p.callbacks().abs_cursor(p.screen());
+    let mut erase = String::new();
+    for r in 0..row {
+        erase.push_str(&format!("\x1b[{};1H\x1b[2K", r + 1));
+    }
+    if !erase.is_empty() {
+        erase.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+        p.process(erase.as_bytes());
+    }
+    let n = p.screen().scrollback_len();
+    p.callbacks_mut().dropped += n;
+    p.screen_mut().clear_scrollback();
+    let cb = p.callbacks_mut();
+    // Only an open block (a prompt, a running command) is still in use; it now starts on the
+    // cursor's row. Typing that began on an erased row can no longer be read off the screen.
+    let open = cb.blocks.pop().filter(|b| b.end.is_none());
+    cb.blocks.clear();
+    if let Some(mut b) = open {
+        b.prompt = b.prompt.max(line);
+        if let Some(s) = b.start.as_mut() {
+            s.0 = s.0.max(line);
+        }
+        if b.input.is_some_and(|(l, _)| l < line) {
+            b.input = None;
+        }
+        cb.blocks.push(b);
+    }
+    true
 }
 
 /// The font size after Ctrl+= (1), Ctrl+- (-1) or Ctrl+0 (0, back to the default).
@@ -2919,6 +2987,75 @@ mod tests {
         assert_eq!(done[0].prompt, 0);
         assert_eq!(done[0].start.unwrap().0, 1);
         assert_eq!(done[0].end.unwrap().0, 3);
+    }
+
+    #[test]
+    fn clear_never_types_a_command() {
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        let prompt = "\x1b]133;A;k\x07PS> \x1b]133;B;k\x07";
+        let history = format!("{prompt}ls\r\n\x1b]133;C;k;{}\x07a\r\nb\r\n\x1b]133;D;k;0\x07", b64("ls"));
+
+        // Idle at an empty prompt: Ctrl+L, nothing else; cmd ignores it, so nothing there.
+        let mut p = parser();
+        p.process(format!("{history}{prompt}").as_bytes());
+        assert_eq!(clear_reply(&p, false), Some(&b"\x0c"[..]));
+        assert_eq!(clear_reply(&p, true), None);
+
+        // Something typed (Clear used to run "git push --forceclear"): only a local clear.
+        let mut typed = parser();
+        typed.process(format!("{history}{prompt}git push --force").as_bytes());
+        assert_eq!(clear_reply(&typed, false), None);
+        // Typed, then the cursor moved back to the start of the line: still not empty.
+        typed.process(b"\x1b[16D");
+        assert_eq!(typed.screen().cursor_position().1, 4);
+        assert_eq!(clear_reply(&typed, false), None);
+
+        // A command running (a REPL waiting for input): nothing is sent.
+        let mut running = parser();
+        running.process(format!("{prompt}python\r\n\x1b]133;C;k;{}\x07>>> ", b64("python")).as_bytes());
+        assert_eq!(clear_reply(&running, false), None);
+
+        // A full-screen program: nothing sent, nothing cleared.
+        let mut alt = parser();
+        alt.process(format!("{prompt}\x1b[?1049hvim text").as_bytes());
+        assert_eq!(clear_reply(&alt, false), None);
+        assert!(!clear_local(&mut alt));
+        assert!(alt.screen().contents().contains("vim text"));
+
+        // No shell integration (ssh, a shell without our hook): nothing sent.
+        let mut plain = parser();
+        plain.process(b"user@host:~$ ");
+        assert_eq!(clear_reply(&plain, false), None);
+        // Before the first prompt mark.
+        assert_eq!(clear_reply(&parser(), false), None);
+    }
+
+    #[test]
+    fn local_clear_keeps_the_prompt_line() {
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        let prompt = "\x1b]133;A;k\x07PS> \x1b]133;B;k\x07";
+        let mut p = parser();
+        for i in 0..15 {
+            p.process(format!("old {i}\r\n").as_bytes());
+        }
+        p.process(format!("{prompt}ls\r\n\x1b]133;C;k;{}\x07a\r\n\x1b]133;D;k;0\x07{prompt}git push", b64("ls")).as_bytes());
+        let before = (p.callbacks().abs_cursor(p.screen()), p.screen().cursor_position());
+        assert!(p.screen().scrollback_len() > 0);
+        assert!(clear_local(&mut p));
+        let s = p.screen();
+        assert_eq!(s.scrollback_len(), 0);
+        // The cursor and its absolute line did not move; the half-typed line is untouched.
+        assert_eq!((p.callbacks().abs_cursor(s), s.cursor_position()), before);
+        assert_eq!(s.contents().trim(), "PS> git push");
+        // Only the open prompt is left, and it still reads the command at Enter.
+        let cb = p.callbacks();
+        assert_eq!(cb.blocks.len(), 1);
+        assert!(cb.blocks[0].start.is_none());
+        assert_eq!(cb.typed(s).as_deref(), Some("git push"));
+        // Its command still becomes a block.
+        p.process(format!("\r\n\x1b]133;C;k;{}\x07done\r\n\x1b]133;D;k;0\x07", b64("git push")).as_bytes());
+        assert_eq!(p.callbacks().blocks[0].cmd, "git push");
+        assert_eq!(p.callbacks().blocks[0].exit, Some(0));
     }
 
     #[test]
