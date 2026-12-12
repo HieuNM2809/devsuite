@@ -25,21 +25,31 @@ pub fn anim(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
 /// Cuts text with "…" so it fits in `width` at `size`.
 pub fn elide(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     let font = egui::FontId::proportional(size);
-    let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x) <= width;
-    if width <= 0.0 {
+    elide_with(text, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// The font-free part of `elide`: `measure` gives the width of a string. Keeps the longest prefix
+/// (cut between chars) that fits with "…" after it, and gives "" when not even "…" fits.
+pub fn elide_with(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if width.is_nan() || width <= 0.0 {
         return String::new();
     }
-    if fits(text) {
+    if text.is_empty() || measure(text) <= width {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
+    // Byte offset of each char: a cut before char n keeps n chars (the whole text does not fit).
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let cut = |n: usize| format!("{}…", &text[..ends[n]]);
+    let (mut lo, mut hi) = (0usize, ends.len() - 1);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let t: String = chars[..mid].iter().collect::<String>() + "…";
-        if fits(&t) { lo = mid } else { hi = mid - 1 }
+        if measure(&cut(mid)) <= width { lo = mid } else { hi = mid - 1 }
     }
-    chars[..lo].iter().collect::<String>() + "…"
+    // Only "…" is left: it was never measured, and a lone "…" wider than the room would overflow.
+    if lo == 0 && measure("…") > width {
+        return String::new();
+    }
+    cut(lo)
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -49,6 +59,15 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 /// A fill that fades in with hover and deepens a little while pressed.
 fn fx_fill(p: &Palette, h: f32, d: f32) -> Color32 {
     mix(p.bg3, bg4(p), d).gamma_multiply(h.max(d))
+}
+
+/// A 2 px accent ring while the widget has the keyboard focus (Tab, arrow keys): these widgets
+/// paint themselves, so egui's own focus look never shows on them. A click focuses too but shows
+/// no ring, like CSS :focus-visible.
+fn focus_ring(ui: &egui::Ui, p: &Palette, resp: &egui::Response, rect: egui::Rect, radius: f32) {
+    if resp.focused_via().is_some_and(|d| d != egui::FocusDirection::None) {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+    }
 }
 
 /// `.tb-btn`: icon (18 px) over an 11 px label, hover fills with bg3.
@@ -68,6 +87,7 @@ pub fn tb_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: 
     let lift = h - d * 1.5;
     icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0 - lift), Vec2::splat(18.0)), icon, 18.0, fg);
     ui.painter().text(rect.center_top() + egui::vec2(0.0, 32.0), egui::Align2::CENTER_CENTER, label, font, fg);
+    focus_ring(ui, p, &resp, rect, 7.0);
     resp
 }
 
@@ -92,10 +112,11 @@ pub fn icon_btn_on(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, on: bo
     }
     let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
     icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0 - d * 1.5)), icon, 16.0, fg);
+    focus_ring(ui, p, &resp, rect, 6.0);
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-/// `--accent-bg`: the accent at 18 % (dark) or 12 % (light).
+/// `--accent-bg`: the accent at 22 % (dark) or 13 % (light).
 pub fn accent_bg(p: &Palette) -> Color32 {
     p.accent.gamma_multiply(if p.dark { 0.22 } else { 0.13 })
 }
@@ -335,10 +356,12 @@ pub fn section(ui: &mut egui::Ui, p: &Palette, id: &str, title: &str, count: usi
             ui.painter().rect_filled(r, 4.0, bg4(p));
         }
         icons::paint(ui, r, "plus", 14.0, if b.hovered() { p.fg } else { p.fg3 });
+        focus_ring(ui, p, &b, r, 4.0);
         add = b.on_hover_text(tip).clicked();
         right -= 24.0;
     }
     ui.painter().text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(11.0), p.fg3);
+    focus_ring(ui, p, &resp, rect, 5.0);
     if resp.clicked() && !add {
         open = !open;
         ui.data_mut(|d| d.insert_persisted(key, open));
@@ -370,6 +393,7 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     if !extra.is_empty() {
         ui.painter().text(egui::pos2(pos.x + w + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), p.fg3);
     }
+    focus_ring(ui, p, &resp, full, 0.0);
     resp
 }
 
@@ -379,7 +403,7 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, 
     let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
     // Sibling tab bars share a scope id: tell them apart by their labels (counts left out, so the
     // pill does not jump when a count changes).
-    let key: String = labels.iter().map(|l| l.split(" (").next().unwrap_or(l)).collect::<Vec<_>>().join("|");
+    let key = tab_key(&labels);
     let sel = items.iter().position(|i| i.0 == *value).unwrap_or(usize::MAX);
     match seg_impl(ui, p, ui.scope_id().with(key), sel, &labels, 32.0, 13.0) {
         Some(i) => {
@@ -390,10 +414,15 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, 
     }
 }
 
+/// The id key of a tab bar: its labels without their counts ("Headers (3)" gives "Headers").
+fn tab_key(labels: &[&str]) -> String {
+    labels.iter().map(|l| l.split(" (").next().unwrap_or(l)).collect::<Vec<_>>().join("|")
+}
+
 /// The segmented control across the whole width (side panels): the items share it equally.
 pub fn seg_fill<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) -> bool {
     let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
-    let key: String = labels.iter().map(|l| l.split(" (").next().unwrap_or(l)).collect::<Vec<_>>().join("|");
+    let key = tab_key(&labels);
     let sel = items.iter().position(|i| i.0 == *value).unwrap_or(usize::MAX);
     let w = ui.available_width();
     match seg_draw(ui, p, ui.scope_id().with(("seg-fill", key)), sel, &labels, 30.0, 12.5, Some(w)) {
@@ -465,6 +494,7 @@ pub fn flat_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui
     }
     icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(15.0)), icon, 15.0, mix(p.fg2, p.accent, h));
     ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+    focus_ring(ui, p, &resp, rect, 6.0);
     resp
 }
 
@@ -499,6 +529,7 @@ pub fn btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Res
     if tw > 0.0 {
         ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
     }
+    focus_ring(ui, p, &resp, r, 7.0);
     resp
 }
 
@@ -553,9 +584,118 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         let on = i == selected;
         let fg = if on { p.accent } else { mix(p.fg2, p.fg, hv) };
         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, items[i], font.clone(), fg);
+        focus_ring(ui, p, &resp, *r, radius);
         if resp.clicked() && !on {
             picked = Some(i);
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One unit per char, like a monospace font.
+    fn mono(t: &str) -> f32 {
+        t.chars().count() as f32
+    }
+
+    #[test]
+    fn mix_blends_opaque_colours() {
+        let (a, b) = (Color32::from_rgb(10, 20, 30), Color32::from_rgb(210, 120, 30));
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        assert_eq!(mix(a, b, 0.5), Color32::from_rgb(110, 70, 30));
+        assert_eq!(mix(a, b, 0.25), Color32::from_rgb(60, 45, 30));
+        // 127.5 rounds up.
+        assert_eq!(mix(Color32::BLACK, Color32::WHITE, 0.5), Color32::from_gray(128));
+        // t outside 0..1 is clamped.
+        assert_eq!(mix(a, b, -1.0), a);
+        assert_eq!(mix(a, b, 3.0), b);
+    }
+
+    #[test]
+    fn mix_keeps_translucent_colours() {
+        let half_red = Color32::from_rgba_unmultiplied(255, 0, 0, 128);
+        assert_eq!(mix(Color32::TRANSPARENT, half_red, 1.0), half_red);
+        assert_eq!(mix(half_red, Color32::TRANSPARENT, 0.0), half_red);
+        // Halfway to transparent: a quarter-opaque red, still pure red (premultiplied r == a).
+        assert_eq!(mix(Color32::TRANSPARENT, half_red, 0.5), Color32::from_rgba_premultiplied(64, 0, 0, 64));
+        let soft = Color32::from_white_alpha(40);
+        assert_eq!(mix(soft, soft, 0.3), soft);
+    }
+
+    #[test]
+    fn fx_fill_fades_in_on_hover_and_deepens_when_pressed() {
+        for p in crate::theme::PRESETS {
+            assert_eq!(fx_fill(p, 0.0, 0.0), Color32::TRANSPARENT);
+            assert_eq!(fx_fill(p, 1.0, 0.0), p.bg3);
+            assert_eq!(fx_fill(p, 1.0, 1.0), bg4(p));
+            // A press without hover (touch) still shows the pressed fill.
+            assert_eq!(fx_fill(p, 0.0, 1.0), bg4(p));
+            assert!(fx_fill(p, 0.5, 0.0).a() < 255);
+        }
+    }
+
+    #[test]
+    fn accent_bg_is_a_faint_accent() {
+        for p in crate::theme::PRESETS {
+            let c = accent_bg(p);
+            let want = if p.dark { 0.22 } else { 0.13 };
+            assert!((c.a() as f32 / 255.0 - want).abs() < 0.005, "{}: alpha {}", p.id, c.a());
+        }
+    }
+
+    #[test]
+    fn tab_key_leaves_out_counts() {
+        assert_eq!(tab_key(&["Headers (3)", "Body", "Tests (2/5)"]), "Headers|Body|Tests");
+        assert_eq!(tab_key(&["Headers (3)", "Body"]), tab_key(&["Headers (12)", "Body"]));
+        assert_ne!(tab_key(&["Headers", "Body"]), tab_key(&["Body", "Headers"]));
+        assert_eq!(tab_key(&[]), "");
+    }
+
+    #[test]
+    fn elide_keeps_text_that_fits() {
+        assert_eq!(elide_with("abc", 3.0, mono), "abc");
+        assert_eq!(elide_with("abc", 99.0, mono), "abc");
+        assert_eq!(elide_with("", 5.0, mono), "");
+    }
+
+    #[test]
+    fn elide_cuts_to_the_longest_prefix_that_fits() {
+        assert_eq!(elide_with("abcdef", 5.0, mono), "abcd…");
+        assert_eq!(elide_with("abcdef", 5.9, mono), "abcd…");
+        assert_eq!(elide_with("abcdef", 4.0, mono), "abc…");
+        assert_eq!(elide_with("abcdef", 2.0, mono), "a…");
+        // Cuts between chars, not inside a multi-byte Vietnamese letter.
+        assert_eq!(elide_with("Tiếng Việt", 6.0, mono), "Tiếng…");
+        assert_eq!(elide_with("ệệệệ", 3.0, mono), "ệệ…");
+        // Proportional widths: "W" is three units wide.
+        let wide = |t: &str| t.chars().map(|c| if c == 'W' { 3.0 } else { 1.0 }).sum::<f32>();
+        assert_eq!(elide_with("aWWb", 4.0, wide), "a…");
+        assert_eq!(elide_with("aWWb", 7.5, wide), "aW…");
+    }
+
+    #[test]
+    fn elide_gives_nothing_when_even_the_ellipsis_does_not_fit() {
+        assert_eq!(elide_with("abc", 1.0, mono), "…");
+        assert_eq!(elide_with("abc", 0.5, mono), "");
+        assert_eq!(elide_with("abc", 0.0, mono), "");
+        assert_eq!(elide_with("abc", -3.0, mono), "");
+        assert_eq!(elide_with("abc", f32::NAN, mono), "");
+    }
+
+    #[test]
+    fn elide_measures_a_few_times_only() {
+        let text = "x".repeat(1000);
+        let mut calls = 0;
+        let out = elide_with(&text, 100.0, |t| {
+            calls += 1;
+            mono(t)
+        });
+        assert_eq!(out.chars().count(), 100);
+        // One for the whole text, then a binary search over 1000 cut points.
+        assert!(calls <= 12, "{calls} measurements");
+    }
 }
