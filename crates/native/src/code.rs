@@ -127,6 +127,8 @@ struct Doc {
     saving: bool,
     /// Extra cursors (anchor, head) besides the TextEdit's own, as char indexes.
     extra: Vec<(usize, usize)>,
+    /// Scroll the caret into view on the next frame: the TextEdit only does it for its own edits.
+    follow: bool,
 }
 
 impl Doc {
@@ -154,6 +156,7 @@ impl Doc {
             last_cursor: None,
             saving: false,
             extra: vec![],
+            follow: false,
         }
     }
     fn is_text(&self) -> bool {
@@ -269,6 +272,16 @@ enum Cmd {
     Lang,
     Eol,
     Comment,
+    MoveLineUp,
+    MoveLineDown,
+    CopyLineUp,
+    CopyLineDown,
+    DeleteLine,
+    InsertLineBelow,
+    InsertLineAbove,
+    IndentLine,
+    OutdentLine,
+    JoinLines,
     ReplaceInFolder,
     OpenInGit,
     Reveal,
@@ -300,6 +313,16 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Tìm", "Ctrl+F", Cmd::Find),
     ("Editor: Thay thế", "Ctrl+H", Cmd::Replace),
     ("Editor: Bật/tắt comment dòng", "Ctrl+/", Cmd::Comment),
+    ("Editor: Chuyển dòng lên", "Alt+↑", Cmd::MoveLineUp),
+    ("Editor: Chuyển dòng xuống", "Alt+↓", Cmd::MoveLineDown),
+    ("Editor: Nhân bản dòng lên", "Shift+Alt+↑", Cmd::CopyLineUp),
+    ("Editor: Nhân bản dòng xuống", "Shift+Alt+↓", Cmd::CopyLineDown),
+    ("Editor: Xoá dòng", "Ctrl+Shift+K", Cmd::DeleteLine),
+    ("Editor: Chèn dòng bên dưới", "Ctrl+Enter", Cmd::InsertLineBelow),
+    ("Editor: Chèn dòng bên trên", "Ctrl+Shift+Enter", Cmd::InsertLineAbove),
+    ("Editor: Thụt lề dòng", "Ctrl+]", Cmd::IndentLine),
+    ("Editor: Giảm thụt lề dòng", "Ctrl+[", Cmd::OutdentLine),
+    ("Editor: Nối dòng", "Ctrl+J", Cmd::JoinLines),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
     ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
     ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
@@ -507,6 +530,14 @@ fn ft_badge(name: &str) -> (&'static str, Color32) {
         "mmd" => ("◇", c(0xff3670)),
         _ => ("≡", c(0x8b949e)),
     }
+}
+
+/// Top of a one-row galley whose capital letters should be centered on `y`. The row box is not
+/// centered on its letters: Consolas keeps its line gap below them (the text looks high), Segoe
+/// UI its room above (the text looks low). Capitals are about 0.68 of the font size tall.
+fn cap_top(g: &egui::Galley, y: f32, size: f32) -> f32 {
+    let baseline = g.rows.first().and_then(|r| r.glyphs.first()).map(|gl| gl.pos.y).unwrap_or(g.size().y * 0.75);
+    y - baseline + size * 0.34
 }
 
 fn previewable(d: &Doc) -> bool {
@@ -1177,7 +1208,7 @@ impl Code {
                         })
                         .unwrap_or_default();
                     let total = v["total"].as_u64().unwrap_or(0);
-                    self.s_info = crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { " (đã giới hạn)" } else { "" }));
+                    self.s_info = crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" }));
                 }
                 Err(e) => self.s_info = e,
             },
@@ -1437,6 +1468,18 @@ impl Code {
                     }
                 }
             }
+            Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines => {
+                if let Some(a) = self.active {
+                    if let Some(d) = self.doc_mut(a) {
+                        // From the palette the editor has lost the keyboard: work on its last selection, then give the keyboard back.
+                        if let (true, Some((head, anchor))) = (d.is_text(), d.last_cursor) {
+                            let ed = egui::Id::NULL.with(("code-ed", d.id));
+                            line_cmd(ctx, ed, d, c, (anchor, head));
+                            ctx.memory_mut(|m| m.request_focus(ed));
+                        }
+                    }
+                }
+            }
             Cmd::ReplaceInFolder => {
                 self.show_pane(ctx, Pane::Search);
             }
@@ -1609,7 +1652,7 @@ impl Code {
         self.shortcuts(&ctx, actions);
         self.timers(&ctx);
 
-        egui::Panel::bottom("code-status").exact_size(26.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
+        egui::Panel::bottom("code-status").exact_size(ui.spacing().interact_size.y + 6.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
         if self.side {
             egui::Panel::left("code-side").resizable(true).default_size(270.0).size_range(160.0..=700.0).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
         }
@@ -1835,14 +1878,23 @@ impl Code {
                     painter.text(egui::pos2(x0 + 18.0, cy), egui::Align2::CENTER_CENTER, if open { "📂" } else { "📁" }, egui::FontId::proportional(13.0), Color32::from_rgb(0xdc, 0xb6, 0x4f));
                 } else {
                     let (b, c) = ft_badge(&e.name);
-                    painter.text(egui::pos2(x0 + 18.0, cy), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(9.5), c);
+                    if b == "≡" {
+                        // No badge of its own: a file icon, the size of the folder ones.
+                        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x0 + 18.0, cy), egui::vec2(14.0, 14.0)), "file", 14.0, c);
+                    } else {
+                        let g = painter.layout_no_wrap(b.to_string(), egui::FontId::monospace(9.5), c);
+                        painter.galley(egui::pos2(x0 + 18.0 - g.size().x / 2.0, cap_top(&g, cy, 9.5)), g, c);
+                    }
                 }
                 let is_dirty = dirty.iter().any(|d| same_path(d, &e.path));
                 let color = if is_dirty { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg };
-                painter.text(egui::pos2(x0 + 30.0, cy), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(13.0), color);
+                // Cut with an ellipsis at the panel edge (before the dirty dot); the full name on hover.
+                let shown = crate::kit::elide(ui, &e.name, rect.right() - (x0 + 30.0) - if is_dirty { 22.0 } else { 8.0 }, 13.0);
+                painter.text(egui::pos2(x0 + 30.0, cy), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.0), color);
                 if is_dirty {
                     painter.circle_filled(egui::pos2(rect.right() - 12.0, cy), 3.5, color);
                 }
+                let resp = if shown != e.name { resp.on_hover_text(e.name.as_str()) } else { resp };
                 if resp.clicked() {
                     clicked = Some((e.clone(), false));
                 }
@@ -2243,7 +2295,7 @@ impl Code {
                         ui.spacing_mut().item_spacing.x = gap;
                         let items: [(&str, &str, &str, bool); 4] = [
                             ("folder", crate::i18n::t("Mở thư mục…"), "", true),
-                            ("file", crate::i18n::t("Mở file…"), "", false),
+                            ("file", crate::i18n::t("Mở file…"), "Ctrl+O", false),
                             ("plus", crate::i18n::t("File mới"), "Ctrl+N", false),
                             ("terminal", "Terminal", "Ctrl+`", false),
                         ];
@@ -2257,10 +2309,11 @@ impl Code {
                             };
                             let painter = ui.painter();
                             painter.rect(rect, 10.0, fill, egui::Stroke::new(1.0, if primary { p.accent } else { p.border }), egui::StrokeKind::Inside);
-                            crate::icons::paint(ui, egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 13.0), egui::vec2(20.0, 20.0)), icon, 20.0, if primary { Color32::WHITE } else { p.accent });
-                            painter.text(rect.center() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(13.0, crate::theme::semibold()), fg);
+                            // Icon, label and shortcut line as one centered block; a card without a shortcut keeps the same places.
+                            crate::icons::paint(ui, egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 18.0), egui::vec2(20.0, 20.0)), icon, 20.0, if primary { Color32::WHITE } else { p.accent });
+                            painter.text(rect.center() + egui::vec2(0.0, 7.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(13.0, crate::theme::semibold()), fg);
                             if !key.is_empty() {
-                                painter.text(rect.center() + egui::vec2(0.0, 28.0), egui::Align2::CENTER_CENTER, key, egui::FontId::monospace(10.5), if primary { Color32::WHITE } else { p.fg3 });
+                                painter.text(rect.center() + egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, key, egui::FontId::monospace(10.5), if primary { Color32::WHITE } else { p.fg3 });
                             }
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 match i {
@@ -2298,18 +2351,20 @@ impl Code {
                     section(ui, crate::i18n::t("Phím tắt"));
                     for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")] {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(col, 28.0), egui::Sense::hover());
-                        ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, l, egui::FontId::proportional(13.0), p.fg2);
+                        let cy = rect.center().y;
+                        let lg = ui.painter().layout_no_wrap(l.to_string(), egui::FontId::proportional(13.0), p.fg2);
+                        ui.painter().galley(egui::pos2(rect.left() + 8.0, cap_top(&lg, cy, 13.0)), lg, p.fg2);
                         // Each key in its own chip, right aligned.
                         let mut x = rect.right() - 4.0;
                         for part in k.rsplit(' ').collect::<Vec<_>>() {
                             for key in part.rsplit('+') {
                                 let g = ui.painter().layout_no_wrap(key.to_string(), egui::FontId::monospace(11.5), p.fg);
                                 let w = g.size().x + 12.0;
-                                let chip = egui::Rect::from_min_size(egui::pos2(x - w, rect.center().y - 10.0), egui::vec2(w, 20.0));
+                                let chip = egui::Rect::from_min_size(egui::pos2(x - w, cy - 10.0), egui::vec2(w, 20.0));
                                 if key != "…" {
                                     ui.painter().rect(chip, 4.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                                 }
-                                ui.painter().galley(chip.center() - g.size() / 2.0, g, p.fg);
+                                ui.painter().galley(egui::pos2(chip.center().x - g.size().x / 2.0, cap_top(&g, cy, 11.5)), g, p.fg);
                                 x -= w + 4.0;
                             }
                             x -= 6.0;
@@ -2590,11 +2645,16 @@ impl Code {
         let lines = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
         let gutter_w = 30.0 + 8.0 * (self.font / 13.0) * lines.to_string().len().max(3) as f32;
 
-        // Our keys (indent, outdent, auto-indent, comment) before the TextEdit sees them.
+        // Our keys (line commands, multi-cursor, bracket pairs, indent, auto-indent) before the
+        // TextEdit sees them, and only while the editor has the keyboard.
+        let mut keyed = false;
         if ui.memory(|m| m.has_focus(ed_id)) {
+            keyed |= line_keys(ctx, ed_id, doc);
             multi_keys(ctx, ed_id, doc);
-            editor_keys(ctx, ed_id, doc);
+            keyed |= pair_keys(ctx, ed_id, doc);
+            keyed |= editor_keys(ctx, ed_id, doc);
         }
+        let follow = std::mem::take(&mut doc.follow);
         let alt_down = ctx.input(|i| i.modifiers.alt);
         let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
         let mm_w = if self.minimap { 96.0 } else { 0.0 };
@@ -2671,6 +2731,10 @@ impl Code {
             if let Some(cr) = out.cursor_range {
                 let c = galley.pos_from_cursor(cr.primary).translate(gp.to_vec2());
                 cursor_rect = Some(c);
+                if follow {
+                    // Clear of the gutter, which is painted over the left edge.
+                    ui.scroll_to_rect(egui::Rect::from_min_max(egui::pos2(c.left() - gutter_w - 10.0, c.top()), egui::pos2(c.right() + 8.0, c.top() + row_h)), None);
+                }
                 if out.response.has_focus() || cr.primary.index == cr.secondary.index {
                     let line = egui::Rect::from_min_max(egui::pos2(clip.left(), c.top()), egui::pos2(clip.right(), c.top() + row_h));
                     under.push(egui::Shape::rect_filled(line, 0.0, if dark { Color32::from_white_alpha(9) } else { Color32::from_black_alpha(9) }));
@@ -2855,6 +2919,8 @@ impl Code {
             *dirty = *text != *saved;
             *preview = false;
             *edited = Some(Instant::now());
+        }
+        if changed || keyed {
             self.persist_at = Some(Instant::now());
         }
     }
@@ -3123,12 +3189,12 @@ impl Code {
                 }
             },
             QMode::Commands => {
-                let mut v: Vec<(i32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| fuzzy(&text, c.0).map(|s| (s, i))).collect();
+                let mut v: Vec<(i32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| fuzzy(&text, crate::i18n::t(c.0)).map(|s| (s, i))).collect();
                 if !text.is_empty() {
                     v.sort_by(|a, b| b.0.cmp(&a.0));
                 }
                 for (_, i) in v {
-                    items.push((COMMANDS[i].0.to_string(), String::new(), COMMANDS[i].1.to_string(), It::Cmd(i)));
+                    items.push((crate::i18n::t(COMMANDS[i].0).to_string(), String::new(), COMMANDS[i].1.to_string(), It::Cmd(i)));
                 }
                 for r in self.recent.iter().take(8) {
                     let label = crate::i18n::tf(format!("Mở gần đây: {}", file_name(r)));
@@ -3296,7 +3362,7 @@ impl Code {
                 Modal::Delete { path, dir } => {
                     ui.label(RichText::new(crate::i18n::t("Xoá")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(crate::i18n::tf(format!("Xoá vĩnh viễn \"{}\"{}?", file_name(path), if *dir { " và toàn bộ nội dung" } else { "" })));
+                    ui.label(crate::i18n::tf(format!("Xoá vĩnh viễn \"{}\"{}?", file_name(path), if *dir { crate::i18n::t(" và toàn bộ nội dung") } else { "" })));
                     ui.label(RichText::new(crate::i18n::t("Không thể hoàn tác.")).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
                 }
                 Modal::CloseDirty { id } => {
@@ -3675,12 +3741,18 @@ fn mark_edit(d: &mut Doc) {
     d.preview = false;
 }
 
-fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
-    let (tab, shift_tab, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Enter)));
+fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
+    // Shift+Tab before Tab: consume_key lets an extra Shift through, so the plain Tab would take it.
+    let (shift_tab, tab, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::NONE, Key::Enter)));
     if !(tab || shift_tab || enter) {
-        return;
+        return false;
     }
     let (a, b) = sel_range(ctx, id, &d.text);
+    if shift_tab || (tab && d.text[byte_of(&d.text, a)..byte_of(&d.text, b)].contains('\n')) {
+        // Indent / outdent every line in the selection: the same edit as Ctrl+] / Ctrl+[.
+        let sel = cursor_of(ctx, id).unwrap_or((a, b));
+        return line_cmd(ctx, id, d, if shift_tab { Cmd::OutdentLine } else { Cmd::IndentLine }, sel);
+    }
     let unit = d.indent.clone();
     let uw = if unit == "\t" { 1 } else { unit.len() };
     let t = &mut d.text;
@@ -3702,7 +3774,7 @@ fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
         }
         t.replace_range(ba..bb, &ins);
         set_sel(ctx, id, caret, caret);
-    } else if tab && a == b || tab && !t[byte_of(t, a)..byte_of(t, b)].contains('\n') {
+    } else {
         let (ba, bb) = (byte_of(t, a), byte_of(t, b));
         let ins = if unit == "\t" {
             "\t".to_string()
@@ -3713,35 +3785,10 @@ fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
         t.replace_range(ba..bb, &ins);
         let c = a + ins.chars().count();
         set_sel(ctx, id, c, c);
-    } else {
-        // Indent / outdent every line in the selection.
-        let (s, e) = block(t, a, b);
-        let lines: Vec<String> = t[s..e]
-            .split('\n')
-            .map(|l| {
-                if tab {
-                    if l.is_empty() { l.to_string() } else { format!("{unit}{l}") }
-                } else if let Some(r) = l.strip_prefix('\t') {
-                    r.to_string()
-                } else {
-                    let n = l.len() - l.trim_start_matches(' ').len();
-                    l[n.min(uw)..].to_string()
-                }
-            })
-            .collect();
-        let new = lines.join("\n");
-        let cs = char_of(t, s);
-        t.replace_range(s..e, &new);
-        if a == b {
-            // Shift+Tab on a single line keeps the caret on its text.
-            let delta = (e - s) as i64 - new.len() as i64;
-            let c = (a as i64 - delta).max(cs as i64) as usize;
-            set_sel(ctx, id, c, c);
-        } else {
-            set_sel(ctx, id, cs, cs + new.chars().count());
-        }
     }
+    d.follow = true;
     mark_edit(d);
+    true
 }
 
 fn toggle_comment(ctx: &egui::Context, id: egui::Id, d: &mut Doc, (a, b): (usize, usize)) {
@@ -3779,6 +3826,407 @@ fn toggle_comment(ctx: &egui::Context, id: egui::Id, d: &mut Doc, (a, b): (usize
     mark_edit(d);
 }
 
+// ------------------------------------------------------------------ line commands
+//
+// The text operations are pure. A selection is (anchor, head) in chars, as egui's cursor; both
+// "\n" and "\r\n" end a line, and a new line gets the ending its neighbours have.
+
+/// Byte spans of every line: (start, end of its text, start of the next line). The last line
+/// has no line ending, so there is always at least one span.
+fn line_spans(t: &str) -> Vec<(usize, usize, usize)> {
+    let b = t.as_bytes();
+    let mut v = vec![];
+    let mut s = 0;
+    for (i, _) in t.match_indices('\n') {
+        v.push((s, if i > s && b[i - 1] == b'\r' { i - 1 } else { i }, i + 1));
+        s = i + 1;
+    }
+    v.push((s, t.len(), t.len()));
+    v
+}
+
+/// Char index of line `l`, column `col` (at most the end of its text); past the last line: the end of the text.
+fn char_at(t: &str, spans: &[(usize, usize, usize)], l: usize, col: usize) -> usize {
+    match spans.get(l) {
+        Some(&(s, e, _)) => char_of(t, s) + col.min(t[s..e].chars().count()),
+        None => t.chars().count(),
+    }
+}
+
+/// First and last line the selection touches. One that ends at the very start of a line does not take that line.
+fn sel_lines(t: &str, (a, h): (usize, usize)) -> (usize, usize) {
+    let (i, (j, col)) = (line_col(t, a.min(h)).0, line_col(t, a.max(h)));
+    if j > i && col == 0 { (i, j - 1) } else { (i, j) }
+}
+
+/// The line ending for a new line next to line `l`: that line's own, else what the text uses.
+fn eol_at<'a>(t: &'a str, spans: &[(usize, usize, usize)], l: usize) -> &'a str {
+    let (_, e, n) = spans[l];
+    if n > e {
+        &t[e..n]
+    } else if t.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Moves the selected lines one line up or down. None at the first / last line.
+fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    if (up && i == 0) || (!up && j + 1 >= spans.len()) {
+        return None;
+    }
+    // The neighbour line jumps over the block. The line endings stay in place, so a last line
+    // without one still ends the text.
+    let (first, last) = if up { (i - 1, j) } else { (i, j + 1) };
+    let mut order: Vec<usize> = (first..=last).collect();
+    if up {
+        order.rotate_left(1);
+    } else {
+        order.rotate_right(1);
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..spans[first].0]);
+    for (k, &src) in order.iter().enumerate() {
+        out.push_str(&text[spans[src].0..spans[src].1]);
+        out.push_str(&text[spans[first + k].1..spans[first + k].2]);
+    }
+    out.push_str(&text[spans[last].2..]);
+    // Both ends of the selection go with their line, at the same column.
+    let new_spans = line_spans(&out);
+    let map = |c: usize| {
+        let (l, col) = line_col(text, c);
+        char_at(&out, &new_spans, if up { l - 1 } else { l + 1 }, col)
+    };
+    let sel = (map(sel.0), map(sel.1));
+    Some((out, sel))
+}
+
+/// Copies the selected lines above or below themselves. Up: the selection stays on the first
+/// copy; down: it goes to the second.
+fn copy_lines(text: &str, sel: (usize, usize), up: bool) -> (String, (usize, usize)) {
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    let block = &text[spans[i].0..spans[j].1];
+    let eol = eol_at(text, &spans, j);
+    let out = format!("{}{eol}{block}{}", &text[..spans[j].1], &text[spans[j].1..]);
+    let d = if up { 0 } else { block.chars().count() + eol.chars().count() };
+    (out, (sel.0 + d, sel.1 + d))
+}
+
+/// Deletes the selected lines; the caret keeps its column on the line that takes their place.
+fn delete_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    if text.is_empty() {
+        return None;
+    }
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    let col = line_col(text, sel.1).1;
+    // With a line after the block its own line ending goes too; at the end of the text it is the one before the block.
+    let (from, to, line) = if j + 1 < spans.len() {
+        (spans[i].0, spans[j].2, i)
+    } else if i > 0 {
+        (spans[i - 1].1, text.len(), i - 1)
+    } else {
+        (0, text.len(), 0)
+    };
+    let out = format!("{}{}", &text[..from], &text[to..]);
+    let c = char_at(&out, &line_spans(&out), line, col);
+    Some((out, (c, c)))
+}
+
+/// A new line below or above the caret's line, with that line's indent; the caret goes to it.
+fn insert_line(text: &str, sel: (usize, usize), above: bool) -> (String, (usize, usize)) {
+    let spans = line_spans(text);
+    let l = line_col(text, sel.1).0;
+    let (s, e, _) = spans[l];
+    let indent: String = text[s..e].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+    let eol = eol_at(text, &spans, l);
+    let (at, ins, caret) = if above { (s, format!("{indent}{eol}"), char_of(text, s) + indent.chars().count()) } else { (e, format!("{eol}{indent}"), char_of(text, e) + eol.chars().count() + indent.chars().count()) };
+    (format!("{}{ins}{}", &text[..at], &text[at..]), (caret, caret))
+}
+
+/// Indents the selected lines by one `unit` (a tab or the file's spaces), or takes one away.
+/// None when nothing changes.
+fn indent_lines(text: &str, sel: (usize, usize), unit: &str, outdent: bool) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    // A tab counts as 4 columns, as in the status bar.
+    let w = if unit == "\t" { 4 } else { unit.len().max(1) };
+    let mut out = String::with_capacity(text.len() + (j - i + 1) * w);
+    out.push_str(&text[..spans[i].0]);
+    // Chars added to (negative: taken from) the start of each line.
+    let mut delta = vec![0i64; j - i + 1];
+    for l in i..=j {
+        let (s, e, n) = spans[l];
+        let line = &text[s..e];
+        if outdent {
+            let cut = if line.starts_with('\t') { 1 } else { (line.len() - line.trim_start_matches(' ').len()).min(w) };
+            out.push_str(&line[cut..]);
+            delta[l - i] = -(cut as i64);
+        } else {
+            // Empty lines inside a block stay empty.
+            if !line.is_empty() || i == j {
+                out.push_str(unit);
+                delta[l - i] = unit.chars().count() as i64;
+            }
+            out.push_str(line);
+        }
+        out.push_str(&text[e..n]);
+    }
+    out.push_str(&text[spans[j].2..]);
+    if out == text {
+        return None;
+    }
+    let new_spans = line_spans(&out);
+    let lo = sel.0.min(sel.1);
+    let map = |c: usize| {
+        let (l, col) = line_col(text, c);
+        let d = if (i..=j).contains(&l) { delta[l - i] } else { 0 };
+        // The start of a selection at column 0 stays there: the new indent is selected too.
+        let col = if d > 0 && col == 0 && c == lo && sel.0 != sel.1 { 0 } else { (col as i64 + d).max(0) as usize };
+        char_at(&out, &new_spans, l, col)
+    };
+    let sel = (map(sel.0), map(sel.1));
+    Some((out, sel))
+}
+
+/// Joins the caret's line with the next one, or all the selected lines, with one space between
+/// the texts. The caret goes to the (last) joint. None on the last line.
+fn join_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    let j = if i == j { j + 1 } else { j };
+    if j >= spans.len() {
+        return None;
+    }
+    let ws = |c: char| c == ' ' || c == '\t';
+    let mut acc = text[spans[i].0..spans[i].1].to_string();
+    let mut joint = 0;
+    for l in i + 1..=j {
+        let next = text[spans[l].0..spans[l].1].trim_start_matches(ws);
+        if !next.is_empty() {
+            acc.truncate(acc.trim_end_matches(ws).len());
+        }
+        joint = acc.chars().count();
+        if !next.is_empty() {
+            if !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push_str(next);
+        }
+    }
+    let c = char_of(text, spans[i].0) + joint;
+    Some((format!("{}{acc}{}", &text[..spans[i].0], &text[spans[j].1..]), (c, c)))
+}
+
+const PAIRS: [(char, char); 6] = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
+
+/// What typing `ch` does when it is a bracket or a quote: it goes around the selection, steps
+/// over the same closing character, or comes with its pair (caret inside). None: nothing
+/// special, it is typed as usual. A stepped-over character gives the text back unchanged.
+fn type_pair(text: &str, sel: (usize, usize), ch: char) -> Option<(String, (usize, usize))> {
+    let (lo, hi) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let (blo, bhi) = (byte_of(text, lo), byte_of(text, hi));
+    let close = PAIRS.iter().find(|p| p.0 == ch).map(|p| p.1);
+    if lo < hi {
+        let close = close?;
+        return Some((format!("{}{ch}{}{close}{}", &text[..blo], &text[blo..bhi], &text[bhi..]), (sel.0 + 1, sel.1 + 1)));
+    }
+    let (prev, next) = (text[..blo].chars().next_back(), text[blo..].chars().next());
+    let quote = close == Some(ch);
+    if quote && prev == Some('\\') {
+        // An escaped quote.
+        return None;
+    }
+    if next == Some(ch) && PAIRS.iter().any(|p| p.1 == ch) {
+        return Some((text.to_string(), (lo + 1, lo + 1)));
+    }
+    let close = close?;
+    // Not glued to what follows; and no quote inside a word (don't) or as a third in a row (""").
+    let room = next.is_none_or(|c| c.is_whitespace() || ")]}>,;:.".contains(c));
+    if !room || (quote && prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ch)) {
+        return None;
+    }
+    Some((format!("{}{ch}{close}{}", &text[..blo], &text[blo..]), (lo + 1, lo + 1)))
+}
+
+/// Backspace between an empty pair takes both characters. None: an ordinary Backspace.
+fn backspace_pair(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    if sel.0 != sel.1 {
+        return None;
+    }
+    let b = byte_of(text, sel.0);
+    let (prev, next) = (text[..b].chars().next_back()?, text[b..].chars().next()?);
+    if !PAIRS.contains(&(prev, next)) {
+        return None;
+    }
+    Some((format!("{}{}", &text[..b - prev.len_utf8()], &text[b + next.len_utf8()..]), (sel.0 - 1, sel.0 - 1)))
+}
+
+/// The editor's selection as (anchor, head), in chars.
+fn cursor_of(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
+    let r = egui::TextEdit::load_state(ctx, id)?.cursor.char_range()?;
+    Some((r.secondary.index.0, r.primary.index.0))
+}
+
+/// Above this size an edit is left to egui's own undo timing: the undo history can only be
+/// reached by cloning it, and each of its entries holds the whole text.
+const UNDO_STEP_MAX: usize = 512 * 1024;
+
+/// Replaces the text and the selection as one undo step. egui makes an undo point only after a
+/// second without changes, so both the state before and the state after are added here: one
+/// Ctrl+Z takes back exactly this edit, and what was typed just before it stays.
+fn commit_edit(ctx: &egui::Context, id: egui::Id, d: &mut Doc, before: (usize, usize), text: String, sel: (usize, usize)) {
+    let range = |(a, h): (usize, usize)| CCursorRange::two(CCursor::new(a), CCursor::new(h));
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    if d.text.len().max(text.len()) <= UNDO_STEP_MAX {
+        // The stored range when it is the one we worked on: it is what egui last fed the undoer.
+        let was = st.cursor.char_range().filter(|r| (r.secondary.index.0, r.primary.index.0) == before).unwrap_or_else(|| range(before));
+        let after = (range(sel), text.clone());
+        let mut undo = st.undoer();
+        undo.add_undo(&(was, d.text.clone()));
+        // Feeding the new state drops stale redos, which add_undo alone keeps.
+        undo.feed_state(ctx.input(|i| i.time), &after);
+        undo.add_undo(&after);
+        st.set_undoer(undo);
+    }
+    st.cursor.set_char_range(Some(range(sel)));
+    egui::TextEdit::store_state(ctx, id, st);
+    d.text = text;
+    // The extra cursors point into the old text.
+    d.extra.clear();
+    d.follow = true;
+    mark_edit(d);
+}
+
+/// Runs a line command on the selection `sel` (anchor, head). False: nothing to do.
+fn line_cmd(ctx: &egui::Context, id: egui::Id, d: &mut Doc, c: Cmd, sel: (usize, usize)) -> bool {
+    let n = d.text.chars().count();
+    let sel = (sel.0.min(n), sel.1.min(n));
+    let t = d.text.as_str();
+    let r = match c {
+        Cmd::MoveLineUp => move_lines(t, sel, true),
+        Cmd::MoveLineDown => move_lines(t, sel, false),
+        Cmd::CopyLineUp => Some(copy_lines(t, sel, true)),
+        Cmd::CopyLineDown => Some(copy_lines(t, sel, false)),
+        Cmd::DeleteLine => delete_lines(t, sel),
+        Cmd::InsertLineBelow => Some(insert_line(t, sel, false)),
+        Cmd::InsertLineAbove => Some(insert_line(t, sel, true)),
+        Cmd::IndentLine => indent_lines(t, sel, &d.indent, false),
+        Cmd::OutdentLine => indent_lines(t, sel, &d.indent, true),
+        Cmd::JoinLines => join_lines(t, sel),
+        _ => None,
+    };
+    let Some((text, new_sel)) = r else { return false };
+    commit_edit(ctx, id, d, sel, text, new_sel);
+    true
+}
+
+/// Takes a key press with exactly these modifiers. `consume_key` lets extra Shift and Alt
+/// through: Alt+Up would also take Shift+Alt+Up, and Ctrl+[ would take AltGr+8 (Ctrl+Alt),
+/// which types "[" on many keyboards.
+fn take_key(i: &mut egui::InputState, m: Modifiers, k: Key) -> bool {
+    let n = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.matches_exact(m)));
+    i.events.len() != n
+}
+
+/// The line commands on their keys. A key is taken even when its command has nothing to do
+/// (Alt+Up on the first line), so it never moves the caret instead.
+fn line_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
+    let (alt, shift, cmd) = (Modifiers::ALT, Modifiers::SHIFT, Modifiers::COMMAND);
+    let keys = [
+        (alt, Key::ArrowUp, Cmd::MoveLineUp),
+        (alt, Key::ArrowDown, Cmd::MoveLineDown),
+        (alt | shift, Key::ArrowUp, Cmd::CopyLineUp),
+        (alt | shift, Key::ArrowDown, Cmd::CopyLineDown),
+        (cmd | shift, Key::K, Cmd::DeleteLine),
+        (cmd, Key::Enter, Cmd::InsertLineBelow),
+        (cmd | shift, Key::Enter, Cmd::InsertLineAbove),
+        (cmd, Key::CloseBracket, Cmd::IndentLine),
+        (cmd, Key::OpenBracket, Cmd::OutdentLine),
+        (cmd, Key::J, Cmd::JoinLines),
+    ];
+    let mut hit = None;
+    ctx.input_mut(|i| {
+        for (m, k, c) in keys {
+            if take_key(i, m, k) {
+                hit = Some(c);
+            }
+        }
+    });
+    let (Some(c), Some(sel)) = (hit, cursor_of(ctx, id)) else { return false };
+    line_cmd(ctx, id, d, c, sel)
+}
+
+/// Bracket and quote pairs. Takes the typed characters (and a Backspace inside an empty pair)
+/// only from the head of this frame's events, so what comes after them (a Backspace and a
+/// letter from an input method, say) still reaches the TextEdit in order. Undo is egui's own,
+/// as for any typing.
+fn pair_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
+    // With extra cursors the typing belongs to multi_keys.
+    if !d.extra.is_empty() {
+        return false;
+    }
+    let Some(mut sel) = cursor_of(ctx, id) else { return false };
+    // In Rust "'" starts a lifetime far more often than a char.
+    let skip = (d.lang == Lang::Rust).then_some('\'');
+    let mut text: Option<String> = None;
+    let mut head = true;
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            if !head {
+                return true;
+            }
+            let cur = text.as_deref().unwrap_or(&d.text);
+            let r = match e {
+                egui::Event::Text(s) => {
+                    let mut cs = s.chars();
+                    match (cs.next(), cs.next()) {
+                        (Some(ch), None) if Some(ch) != skip => type_pair(cur, sel, ch),
+                        _ => None,
+                    }
+                }
+                egui::Event::Key { key: Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none() => backspace_pair(cur, sel),
+                // A press that edits or moves ends the run; the press that comes with a typed character does not.
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    head = !(modifiers.command || modifiers.ctrl || modifiers.mac_cmd || matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown));
+                    return true;
+                }
+                egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_) | egui::Event::PointerButton { .. } => {
+                    head = false;
+                    return true;
+                }
+                _ => return true,
+            };
+            match r {
+                Some((t, s)) => {
+                    text = Some(t);
+                    sel = s;
+                    false
+                }
+                None => {
+                    head = false;
+                    true
+                }
+            }
+        });
+    });
+    let Some(text) = text else { return false };
+    set_sel(ctx, id, sel.0, sel.1);
+    d.follow = true;
+    if text == d.text {
+        // Only stepped over a closing character.
+        return false;
+    }
+    d.text = text;
+    mark_edit(d);
+    true
+}
+
 #[cfg(test)]
 mod multi_tests {
     use super::*;
@@ -3814,5 +4262,336 @@ mod multi_tests {
         frame(&ctx, id, &mut d, vec![ev]);
         assert_eq!(d.extra, vec![(0, 3)]);
         assert_eq!(d.reveal.map(|r| (r.0, r.1)), Some((8, 11)));
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    fn s(t: &str) -> String {
+        t.to_string()
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// One frame of the editor's key handlers, in the order editor_ui calls them.
+    fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { events, ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| {
+            line_keys(ui.ctx(), id, d);
+            multi_keys(ui.ctx(), id, d);
+            pair_keys(ui.ctx(), id, d);
+            editor_keys(ui.ctx(), id, d);
+        });
+    }
+
+    fn doc(text: &str) -> Doc {
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = text.into();
+        d
+    }
+
+    #[test]
+    fn spans_and_selected_lines() {
+        assert_eq!(line_spans(""), vec![(0, 0, 0)]);
+        assert_eq!(line_spans("a\r\nb\n"), vec![(0, 1, 3), (3, 4, 5), (5, 5, 5)]);
+        let t = "a\nb\nc";
+        assert_eq!(sel_lines(t, (2, 2)), (1, 1));
+        assert_eq!(sel_lines(t, (5, 0)), (0, 2));
+        // Ends at the start of "b": only "a".
+        assert_eq!(sel_lines(t, (0, 2)), (0, 0));
+    }
+
+    #[test]
+    fn move_one_line() {
+        let t = "one\ntwo\nthree";
+        assert_eq!(move_lines(t, (5, 5), true), Some((s("two\none\nthree"), (1, 1))));
+        assert_eq!(move_lines(t, (5, 5), false), Some((s("one\nthree\ntwo"), (11, 11))));
+        // The last line has no line ending: it gets one when it goes up, the new last line has none.
+        assert_eq!(move_lines(t, (13, 13), true), Some((s("one\nthree\ntwo"), (9, 9))));
+    }
+
+    #[test]
+    fn move_stops_at_the_ends() {
+        let t = "one\ntwo\nthree";
+        assert_eq!(move_lines(t, (0, 0), true), None);
+        assert_eq!(move_lines(t, (13, 13), false), None);
+        assert_eq!(move_lines(t, (0, 13), true), None);
+        assert_eq!(move_lines(t, (0, 13), false), None);
+        assert_eq!(move_lines("", (0, 0), true), None);
+        assert_eq!(move_lines("", (0, 0), false), None);
+    }
+
+    #[test]
+    fn move_a_selection_keeps_its_direction() {
+        // Anchor in "two", head in "one": both lines go down, the selection stays head-first.
+        assert_eq!(move_lines("one\ntwo\nthree", (6, 1), false), Some((s("three\none\ntwo"), (12, 7))));
+        // A selection that ends at the start of a line does not take that line.
+        assert_eq!(move_lines("a\nb\nc", (0, 2), false), Some((s("b\na\nc"), (2, 4))));
+        // Moved to the end of the text, it ends at the end of its line.
+        assert_eq!(move_lines("a\nb", (0, 2), false), Some((s("b\na"), (2, 3))));
+        // A trailing line ending is an empty last line.
+        assert_eq!(move_lines("a\nb\n", (2, 2), false), Some((s("a\n\nb"), (3, 3))));
+    }
+
+    #[test]
+    fn move_vietnamese_and_emoji_by_chars() {
+        let t = "một\nhai dòng\nba";
+        let c = "một\nhai d".chars().count();
+        let up = "hai d".chars().count();
+        assert_eq!(move_lines(t, (c, c), true), Some((s("hai dòng\nmột\nba"), (up, up))));
+        // And back: the same text and caret.
+        assert_eq!(move_lines("hai dòng\nmột\nba", (up, up), false), Some((s(t), (c, c))));
+        assert_eq!(move_lines("😀 a\nbé", (1, 1), false), Some((s("bé\n😀 a"), (4, 4))));
+    }
+
+    #[test]
+    fn crlf_text() {
+        let t = "a\r\nb\r\nc";
+        assert_eq!(move_lines(t, (7, 7), true), Some((s("a\r\nc\r\nb"), (4, 4))));
+        assert_eq!(move_lines(t, (0, 0), false), Some((s("b\r\na\r\nc"), (3, 3))));
+        assert_eq!(copy_lines(t, (7, 7), false), (s("a\r\nb\r\nc\r\nc"), (10, 10)));
+        assert_eq!(copy_lines(t, (3, 3), true), (s("a\r\nb\r\nb\r\nc"), (3, 3)));
+        assert_eq!(delete_lines(t, (3, 3)), Some((s("a\r\nc"), (3, 3))));
+        assert_eq!(delete_lines(t, (7, 7)), Some((s("a\r\nb"), (4, 4))));
+        assert_eq!(insert_line("  a\r\nb", (1, 1), false), (s("  a\r\n  \r\nb"), (7, 7)));
+        assert_eq!(insert_line("  a\r\nb", (1, 1), true), (s("  \r\n  a\r\nb"), (2, 2)));
+        // The last line has no line ending of its own: the new one is the file's.
+        assert_eq!(insert_line(t, (7, 7), false), (s("a\r\nb\r\nc\r\n"), (9, 9)));
+        assert_eq!(indent_lines("a\r\nb", (0, 4), "    ", false), Some((s("    a\r\n    b"), (0, 12))));
+        assert_eq!(join_lines(t, (0, 0)), Some((s("a b\r\nc"), (1, 1))));
+    }
+
+    #[test]
+    fn copy_lines_up_and_down() {
+        assert_eq!(copy_lines("one\ntwo", (1, 1), true), (s("one\none\ntwo"), (1, 1)));
+        assert_eq!(copy_lines("one\ntwo", (1, 1), false), (s("one\none\ntwo"), (5, 5)));
+        // A block: the selection goes to the lower copy.
+        assert_eq!(copy_lines("a\nb\nc", (0, 3), false), (s("a\nb\na\nb\nc"), (4, 7)));
+        // The last line without a line ending, and an empty text.
+        assert_eq!(copy_lines("a", (1, 1), false), (s("a\na"), (3, 3)));
+        assert_eq!(copy_lines("", (0, 0), false), (s("\n"), (1, 1)));
+        let t = "chào\nbạn";
+        let n = t.chars().count();
+        assert_eq!(copy_lines(t, (n, n), false), (s("chào\nbạn\nbạn"), (n + 4, n + 4)));
+    }
+
+    #[test]
+    fn delete_lines_keeps_the_column() {
+        let t = "one\ntwo\nthree";
+        assert_eq!(delete_lines(t, (5, 5)), Some((s("one\nthree"), (5, 5))));
+        assert_eq!(delete_lines(t, (1, 6)), Some((s("three"), (2, 2))));
+        // The last line: the line ending before it goes, the caret lands on the new last line.
+        assert_eq!(delete_lines(t, (13, 13)), Some((s("one\ntwo"), (7, 7))));
+        assert_eq!(delete_lines("a\n", (2, 2)), Some((s("a"), (0, 0))));
+        assert_eq!(delete_lines("abc", (1, 1)), Some((s(""), (0, 0))));
+        assert_eq!(delete_lines("", (0, 0)), None);
+        assert_eq!(delete_lines("một\nhai", (1, 1)), Some((s("hai"), (1, 1))));
+    }
+
+    #[test]
+    fn insert_line_keeps_the_indent() {
+        assert_eq!(insert_line("    foo\nbar", (5, 5), false), (s("    foo\n    \nbar"), (12, 12)));
+        assert_eq!(insert_line("    foo\nbar", (5, 5), true), (s("    \n    foo\nbar"), (4, 4)));
+        assert_eq!(insert_line("\tfoo", (2, 2), false), (s("\tfoo\n\t"), (6, 6)));
+        assert_eq!(insert_line("x", (1, 1), false), (s("x\n"), (2, 2)));
+        assert_eq!(insert_line("x", (1, 1), true), (s("\nx"), (0, 0)));
+        assert_eq!(insert_line("", (0, 0), false), (s("\n"), (1, 1)));
+        // The head's line counts, not the anchor's.
+        assert_eq!(insert_line("a\nb", (0, 3), false), (s("a\nb\n"), (4, 4)));
+    }
+
+    #[test]
+    fn indent_and_outdent() {
+        // Empty lines inside a block stay empty; a selection from column 0 takes the new indent in.
+        assert_eq!(indent_lines("a\n\nb", (0, 4), "  ", false), Some((s("  a\n\n  b"), (0, 8))));
+        assert_eq!(indent_lines("a\nb", (0, 3), "\t", false), Some((s("\ta\n\tb"), (0, 5))));
+        // One line: the caret goes with its text, and an empty line is indented.
+        assert_eq!(indent_lines("foo", (1, 1), "    ", false), Some((s("    foo"), (5, 5))));
+        assert_eq!(indent_lines("", (0, 0), "    ", false), Some((s("    "), (4, 4))));
+        // Outdent: one unit of spaces at most, or one tab.
+        assert_eq!(indent_lines("    a\n  b\n\tc\nd", (0, 14), "    ", true), Some((s("a\nb\nc\nd"), (0, 7))));
+        assert_eq!(indent_lines("      a", (7, 7), "\t", true), Some((s("  a"), (3, 3))));
+        assert_eq!(indent_lines("    foo", (6, 6), "    ", true), Some((s("foo"), (2, 2))));
+        assert_eq!(indent_lines("    foo", (2, 2), "    ", true), Some((s("foo"), (0, 0))));
+        assert_eq!(indent_lines("a\nb", (0, 3), "    ", true), None);
+        // A selection that ends at the start of a line leaves that line alone.
+        assert_eq!(indent_lines("a\nb", (0, 2), "  ", false), Some((s("  a\nb"), (0, 4))));
+        assert_eq!(indent_lines("một\nhai", (1, 5), "  ", false), Some((s("  một\n  hai"), (3, 9))));
+    }
+
+    #[test]
+    fn join() {
+        assert_eq!(join_lines("foo  \n    bar\nbaz", (1, 1)), Some((s("foo bar\nbaz"), (3, 3))));
+        assert_eq!(join_lines("a\nb", (2, 2)), None);
+        assert_eq!(join_lines("", (0, 0)), None);
+        // An empty next line just goes; an empty first line takes the next one as it is.
+        assert_eq!(join_lines("a\n\nb", (0, 0)), Some((s("a\nb"), (1, 1))));
+        assert_eq!(join_lines("\n  foo", (0, 0)), Some((s("foo"), (0, 0))));
+        // A selection over several lines joins them all.
+        assert_eq!(join_lines("a\n b\n  c\nd", (0, 7)), Some((s("a b c\nd"), (3, 3))));
+        let n = "xin chào".chars().count();
+        assert_eq!(join_lines("xin chào\n  thế giới", (0, 0)), Some((s("xin chào thế giới"), (n, n))));
+    }
+
+    #[test]
+    fn pairs() {
+        assert_eq!(type_pair("", (0, 0), '('), Some((s("()"), (1, 1))));
+        assert_eq!(type_pair("foo", (3, 3), '{'), Some((s("foo{}"), (4, 4))));
+        assert_eq!(type_pair("f()", (2, 2), '['), Some((s("f([])"), (3, 3))));
+        assert_eq!(type_pair("chào", (4, 4), '('), Some((s("chào()"), (5, 5))));
+        // Not in front of a word.
+        assert_eq!(type_pair("foo", (0, 0), '('), None);
+        // Around a selection, which stays selected in its direction.
+        assert_eq!(type_pair("say hi", (4, 6), '"'), Some((s("say \"hi\""), (5, 7))));
+        assert_eq!(type_pair("say hi", (6, 4), '('), Some((s("say (hi)"), (7, 5))));
+        assert_eq!(type_pair("xin chào", (4, 8), '['), Some((s("xin [chào]"), (5, 9))));
+        // The closing character in front of the same one steps over it.
+        assert_eq!(type_pair("()", (1, 1), ')'), Some((s("()"), (2, 2))));
+        assert_eq!(type_pair("\"\"", (1, 1), '"'), Some((s("\"\""), (2, 2))));
+        // A closing bracket anywhere else, and other characters, are typed as usual.
+        assert_eq!(type_pair("a", (1, 1), ')'), None);
+        assert_eq!(type_pair("a", (1, 1), 'x'), None);
+        assert_eq!(type_pair("ab", (0, 2), 'x'), None);
+    }
+
+    #[test]
+    fn quotes_not_inside_a_word() {
+        assert_eq!(type_pair("x = ", (4, 4), '"'), Some((s("x = \"\""), (5, 5))));
+        assert_eq!(type_pair("f()", (2, 2), '\''), Some((s("f('')"), (3, 3))));
+        assert_eq!(type_pair("don", (3, 3), '\''), None);
+        assert_eq!(type_pair("bạn", (3, 3), '"'), None);
+        assert_eq!(type_pair("x = foo", (4, 4), '"'), None);
+        // A third quote in a row, and a quote after a backslash.
+        assert_eq!(type_pair("\"\"", (2, 2), '"'), None);
+        assert_eq!(type_pair("\"a\\\"", (3, 3), '"'), None);
+    }
+
+    #[test]
+    fn backspace_in_an_empty_pair() {
+        assert_eq!(backspace_pair("f()", (2, 2)), Some((s("f"), (1, 1))));
+        assert_eq!(backspace_pair("ạ\"\"", (2, 2)), Some((s("ạ"), (1, 1))));
+        assert_eq!(backspace_pair("(a)", (1, 1)), None);
+        assert_eq!(backspace_pair("(]", (1, 1)), None);
+        assert_eq!(backspace_pair("()", (0, 2)), None);
+        assert_eq!(backspace_pair("()", (0, 0)), None);
+        assert_eq!(backspace_pair("()", (2, 2)), None);
+    }
+
+    #[test]
+    fn a_command_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = doc("one\ntwo");
+        set_sel(&ctx, id, 1, 1);
+        assert!(line_cmd(&ctx, id, &mut d, Cmd::MoveLineDown, (1, 1)));
+        assert_eq!(d.text, "two\none");
+        assert_eq!(cursor_of(&ctx, id), Some((5, 5)));
+        assert!(d.dirty && d.follow);
+        // Undo from the new state gives the state before the command, caret included.
+        let one = |c: usize| CCursorRange::one(CCursor::new(c));
+        let mut undo = egui::TextEdit::load_state(&ctx, id).unwrap().undoer();
+        assert_eq!(undo.undo(&(one(5), d.text.clone())).cloned(), Some((one(1), s("one\ntwo"))));
+        // A second command is a second step.
+        assert!(line_cmd(&ctx, id, &mut d, Cmd::CopyLineDown, (5, 5)));
+        assert_eq!(d.text, "two\none\none");
+        let mut undo = egui::TextEdit::load_state(&ctx, id).unwrap().undoer();
+        assert_eq!(undo.undo(&(one(9), d.text.clone())).cloned(), Some((one(5), s("two\none"))));
+        // Nothing to do: no edit, no undo point.
+        assert!(!line_cmd(&ctx, id, &mut d, Cmd::MoveLineDown, (9, 9)));
+        assert_eq!(d.text, "two\none\none");
+    }
+
+    #[test]
+    fn keys_run_the_commands() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = doc("one\ntwo\nthree");
+        set_sel(&ctx, id, 1, 1);
+        frame(&ctx, id, &mut d, vec![key(Key::ArrowDown, Modifiers::ALT)]);
+        assert_eq!(d.text, "two\none\nthree");
+        assert_eq!(cursor_of(&ctx, id), Some((5, 5)));
+        // Shift+Alt+Down copies: it is not taken for Alt+Down.
+        frame(&ctx, id, &mut d, vec![key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT)]);
+        assert_eq!(d.text, "two\none\none\nthree");
+        assert_eq!(cursor_of(&ctx, id), Some((9, 9)));
+        frame(&ctx, id, &mut d, vec![key(Key::K, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert_eq!(d.text, "two\none\nthree");
+        assert_eq!(cursor_of(&ctx, id), Some((9, 9)));
+        // On the last line there is nothing to join; from "one" it takes "three".
+        frame(&ctx, id, &mut d, vec![key(Key::J, Modifiers::COMMAND)]);
+        assert_eq!(d.text, "two\none\nthree");
+        set_sel(&ctx, id, 5, 5);
+        frame(&ctx, id, &mut d, vec![key(Key::J, Modifiers::COMMAND)]);
+        assert_eq!(d.text, "two\none three");
+        assert_eq!(cursor_of(&ctx, id), Some((7, 7)));
+        frame(&ctx, id, &mut d, vec![key(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert_eq!(d.text, "two\n\none three");
+        assert_eq!(cursor_of(&ctx, id), Some((4, 4)));
+        frame(&ctx, id, &mut d, vec![key(Key::CloseBracket, Modifiers::COMMAND)]);
+        assert_eq!(d.text, "two\n    \none three");
+        frame(&ctx, id, &mut d, vec![key(Key::OpenBracket, Modifiers::COMMAND)]);
+        assert_eq!(d.text, "two\n\none three");
+        // Ctrl+Alt+Down is the multi-cursor key, and AltGr+8 ("[" on many keyboards) is Ctrl+Alt: not ours.
+        frame(&ctx, id, &mut d, vec![key(Key::OpenBracket, Modifiers::COMMAND | Modifiers::ALT), key(Key::ArrowUp, Modifiers::COMMAND | Modifiers::ALT)]);
+        assert_eq!(d.text, "two\n\none three");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_on_a_selection() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = doc("a\nb");
+        d.indent = "  ".into();
+        set_sel(&ctx, id, 0, 3);
+        frame(&ctx, id, &mut d, vec![key(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(d.text, "  a\n  b");
+        assert_eq!(cursor_of(&ctx, id), Some((0, 7)));
+        frame(&ctx, id, &mut d, vec![key(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(d.text, "a\nb");
+        assert_eq!(cursor_of(&ctx, id), Some((0, 3)));
+        // A caret: Tab types an indent, Shift+Tab outdents the line.
+        set_sel(&ctx, id, 3, 3);
+        frame(&ctx, id, &mut d, vec![key(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(d.text, "a\nb ");
+        set_sel(&ctx, id, 2, 2);
+        frame(&ctx, id, &mut d, vec![key(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(d.text, "a\n  b ");
+        frame(&ctx, id, &mut d, vec![key(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(d.text, "a\nb ");
+        assert_eq!(cursor_of(&ctx, id), Some((2, 2)));
+    }
+
+    #[test]
+    fn typed_pairs_only_at_the_head_of_the_events() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = doc("");
+        set_sel(&ctx, id, 0, 0);
+        // The key press comes with the character it types.
+        frame(&ctx, id, &mut d, vec![key(Key::Num9, Modifiers::SHIFT), egui::Event::Text("(".into())]);
+        assert_eq!(d.text, "()");
+        assert_eq!(cursor_of(&ctx, id), Some((1, 1)));
+        frame(&ctx, id, &mut d, vec![egui::Event::Text(")".into())]);
+        assert_eq!(d.text, "()");
+        assert_eq!(cursor_of(&ctx, id), Some((2, 2)));
+        set_sel(&ctx, id, 1, 1);
+        frame(&ctx, id, &mut d, vec![key(Key::Backspace, Modifiers::NONE)]);
+        assert_eq!(d.text, "");
+        // After an edit that is not ours (an input method: Backspace, then the text) the
+        // character is left to the TextEdit, in order.
+        d.text = "ab".into();
+        set_sel(&ctx, id, 2, 2);
+        frame(&ctx, id, &mut d, vec![key(Key::Backspace, Modifiers::NONE), egui::Event::Text("(".into())]);
+        assert_eq!(d.text, "ab");
+        // "'" is left alone in Rust (lifetimes).
+        d.text = String::new();
+        d.lang = Lang::Rust;
+        set_sel(&ctx, id, 0, 0);
+        frame(&ctx, id, &mut d, vec![egui::Event::Text("'".into())]);
+        assert_eq!(d.text, "");
     }
 }
