@@ -31,6 +31,7 @@ mod shell;
 mod secure;
 mod vietkey;
 mod vnengine;
+#[allow(dead_code)] mod tb_text;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
