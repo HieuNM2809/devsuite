@@ -28,12 +28,18 @@ that window costs about 315 MB while the tab is open.
 | `preview.rs` | Code's Markdown and image preview |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
 | `onedrive.rs`, `linux.rs`, `git.rs`, `calendar.rs`, `database.rs`, `api.rs`, `mermaid.rs`, `terminal.rs`, `code.rs` | One file per tool |
+| `elastic.rs` | The Elasticsearch cluster view inside Database: overview, nodes, indices, document search, REST console |
+| `toolbox.rs`, `tb_*.rs` | Toolbox [*Tiện ích*]: the searchable page list in `toolbox.rs`, one `tb_<name>.rs` file per page |
 | `gitmerge.rs` | Git's 3-way merge editor: conflict blocks side by side, pick ours / theirs / both, editable result |
 | `secure.rs` | Lock with Windows Hello, settings backup and restore through OneDrive |
 | `syntax.rs` | Code's syntax colors: one hand-written single-pass lexer for 28 languages (no regex, no syntect), cached per text so typing only re-lexes when the text changes |
 
 Each tool is created the first time its tab opens. Its settings are saved next to the
-WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json`, `native-terminal.json`, `native-mermaid-history.json` and `native-code.json` (open folder, tabs, unsaved drafts).
+WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native-mermaid.json`, `native-terminal.json`, `native-mermaid-history.json`, `native-code.json` (open folder, tabs, unsaved drafts),
+`native-themes.json` (custom themes), `native-elastic-history.json` (Elasticsearch console
+history, per connection), `native-toolbox.json` (Toolbox: last page, folded list) and one
+`native-tb-<name>.json` per Toolbox page that has settings (for example `native-tb-notes.json`,
+`native-tb-snippets.json`, `native-tb-timer.json`).
 
 ## Look and motion
 
@@ -61,6 +67,13 @@ text, and lists with small uppercase section titles.
   a folder in Code, open a repository in Git, open a terminal. In the Terminal tab Ctrl+K is left
   to the shell.
 - Switching tools fades the new tool in (180 ms).
+- Appearance > Tuỳ chỉnh giao diện… opens the theme editor: colour fields with a live preview
+  (toolbar, buttons, a field, table rows, highlighted code), WCAG contrast ratios with AA/AAA
+  chips and one-click fixes ("Tự sửa tương phản"), and the list of saved themes (edit,
+  duplicate, rename, delete after a confirmation, import, export, reset to the base preset).
+  `native-themes.json` is written to a temp file and then renamed. A file that does not parse is
+  copied to `native-themes.json.bad-<time>`, nothing is saved over it, and the editor shows a
+  banner: read it again (merged with the themes in memory) or overwrite it on the next save.
 - Mermaid draws its diagram on a card with a shadow, over a dotted canvas you can pan, with a
   floating zoom bar and short-lived toasts.
 
@@ -74,11 +87,13 @@ text, and lists with small uppercase section titles.
 | Linux | done | Servers (add/edit/delete; passwords encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status), network, Docker, ports, run command, SSH in Windows Terminal |
 | Git | done (core) | Repo tabs, branches/remotes/tags/stashes, commit graph, commit details with colored diff, stage/unstage/discard, commit, stash apply/pop/drop, fetch/pull (incl. --ff-only)/push, checkout/merge/cherry-pick/revert, delete branch, copy SHA |
 | Calendar | done | Google Calendar, Tasks and Keep in a WebView2 child window, created when the tab opens and freed 3 minutes after you leave it. It has its own profile, so you sign in to Google once |
-| Database | done (core) | Strata engine in-process, with the same connection profiles as the Strata app: connections (add/edit/test/delete), database and object tree with filter, table data (WHERE filter, sort, 200-row pages), structure, DDL, SQL query tabs (Ctrl+Enter runs the selection), result grids |
+| Database | done (core) | Strata engine in-process, with the same connection profiles as the Strata app: connections (add/edit/test/delete; delete asks first), database and object tree with search (Ctrl+P, Esc clears; opens the nodes that hold a match), copy name, script SELECT / INSERT / CREATE into a new query tab (never run), table data (WHERE filter, sort, 200-row pages), structure, DDL, SQL query tabs (Ctrl+Enter runs the selection), result grids (Ctrl+C copies as TSV, Ctrl+Shift+C with the column names, Ctrl+F focuses the filter), loading cards with Cancel for data, structure, DDL, read-only queries, EXPLAIN, ER and schema compare |
+| Elasticsearch | done (core) | Inside Database: cluster overview (health banner, shard allocation bar, unassigned shards with their reason and a read-only allocation explain on click, node grid with roles, heap, CPU and disk), nodes, indices, document search (table or JSON, column picker, export the page as CSV or JSON), REST console (snippet menu, more endpoints such as `_count`, `_bulk`, `_cat/*`, `_mget`; `_bulk` with deletes asks first; history per connection with times and a filter) |
 | API | done (core) | Reads the Relay workspace (collections, environments, globals) with DevSuite's built-in session, sends requests from Rust (reqwest), saves back to Relay on Ctrl+S. Supports {{variables}} including $guid/$timestamp/$isoTimestamp/$randomInt, :path variables, params synced with the URL, headers, raw/JSON/urlencoded/form-data text/GraphQL bodies, auth inherit/bearer/basic/API key, highlighted JSON response |
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, templates, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
-| Code | done (core) | Explorer (new file/folder, rename F2, delete, copy path, open in Terminal/Git/Arke), tabs (preview tab, dirty dot, middle-click close, close others/all), editor with line numbers, syntax colors, current line, git change bars, Tab/Shift+Tab indent, auto-indent on Enter, Ctrl+/ comment, word wrap (Alt+Z), font size; find/replace in the file (Ctrl+F/H, case/word/regex), go to line (Ctrl+G), search and replace in the folder (Ctrl+Shift+F/H), quick open (Ctrl+P), command palette (Ctrl+Shift+P), Source Control (changes, diff tab, commit all, init), terminal panel (Ctrl+`), status bar (branch, position, indent, encoding, CRLF/LF, language), auto save (off / after delay / on focus change), encodings kept on save, files changed on disk reloaded, session and unsaved drafts restored |
-| Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+-), clear, restart after exit, "Open terminal here" from OneDrive, own colors (dark by default on any app theme; presets, follow the app, or custom background and text) |
+| Code | done (core) | Explorer (new file/folder, rename F2, delete, copy path, open in Terminal/Git/Arke), tabs (preview tab, dirty dot, middle-click close, close others/all), editor with line numbers, syntax colors, current line, git change bars, Tab/Shift+Tab indent, auto-indent on Enter, Ctrl+/ comment, word wrap (Alt+Z), font size; find/replace in the file (Ctrl+F/H, case/word/regex), go to line (Ctrl+G), search and replace in the folder (Ctrl+Shift+F/H; replace all first shows a preview per file with checkboxes), two editor groups (`Ctrl+\`, drag a tab between groups, Ctrl+Alt+arrows move it), go to symbol (Ctrl+Shift+O: Rust, JS/TS, Python, Go, C#, Java/Kotlin, Markdown headings), side-by-side changes against git HEAD that follow unsaved edits, quick open (Ctrl+P), command palette (Ctrl+Shift+P), Source Control (changes, diff tab, commit all, init), terminal panel (Ctrl+`), status bar (branch, position, indent, encoding, CRLF/LF, language), auto save (off / after delay / on focus change), encodings kept on save, files changed on disk reloaded, session and unsaved drafts restored |
+| Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+- / Ctrl+0 resets), rename a tab (double-click it or use its menu), right-click menu in a pane (copy, paste, select all, copy the last command's output, find, clear, split), an empty state with open buttons after the last tab closes, clear, restart after exit, "Open terminal here" from OneDrive, own colors (dark by default on any app theme; presets, follow the app, or custom background and text) |
+| Toolbox | done | 22 utility pages behind one searchable list, see [Toolbox](#toolbox) below |
 | Gõ Việt | done | Vietnamese input method for every app: Telex and VNI, modern or classic tone place, spell check that keeps English words, undo by typing a mark twice, Ctrl+Shift or Alt+Z to switch, V/E tray icon with a menu, excluded apps, on/off remembered per app, abbreviations, try box, text converter |
 
 Every tool now has a native tab. The lists below are what the WebView app still does better.
@@ -96,7 +111,8 @@ Until these exist natively, use the WebView app for them.
 The minimap (View: toggle Minimap) and multiple cursors are native: Ctrl+D selects the word and
 then its next match, Alt+click adds a cursor, Ctrl+Alt+Up/Down adds one on the line above / below,
 Esc goes back to one.
-- Side-by-side diff (the native diff tab is a colored unified diff), split editors, dragging tabs.
+- More than two editor groups. Split editors (`Ctrl+\`) and a side-by-side view of the file
+  against HEAD are native; the Source Control diff tab is still a colored unified diff.
 - Very large files (several MB) are slow to edit: colors are turned off above 2 MB.
 
 
@@ -167,8 +183,10 @@ conflicted file, or the button on the merge banner); saving it runs `git add`.
 
 ### Database (compared with the Strata app)
 
-- Import (CSV, JSON, SQL), ER diagram, EXPLAIN plans, SQL autocomplete, Redis key editor, MongoDB
-  document editor, Elasticsearch query tools.
+- Redis key editor, MongoDB document editor.
+
+Import (CSV, TSV, JSON, Excel), ER diagrams, EXPLAIN and table / column suggestions while typing
+are native, and Elasticsearch connections open the cluster view in `elastic.rs`.
 
 The native tab edits cells, inserts, duplicates and deletes rows (with an SQL preview before
 saving), exports tables and results, and keeps a query history (History button; the last 300
@@ -196,6 +214,46 @@ Native extras: hover a shape to outline it and click it to select its line in th
 button writes or changes a diagram from a description through the Claude CLI signed in on the PC
 (or `ANTHROPIC_API_KEY`), and a render error offers "Sửa bằng AI". The quadrant chart is recolored
 on dark pages so its labels stay readable.
+
+## Toolbox
+
+Toolbox [*Tiện ích*] is a tool of its own in the sidebar. A list on the left holds the pages in
+five groups; each page's state is made the first time it is shown and kept while the app runs.
+
+- The search box at the top of the list matches the name and description in Vietnamese or
+  English, with or without Vietnamese marks. Up / Down move through the matches, Enter opens the
+  first one, Esc clears.
+- The menu button in the header folds the list to icons only. It also folds on its own when the
+  window is narrower than about 760 px.
+- Ctrl+PageUp / Ctrl+PageDown go to the previous / next page (among those the search shows).
+- The last page and the folded state are kept in `native-toolbox.json`. Pages with settings or
+  data keep them in `native-tb-<name>.json` in the app data folder. Nothing is written in a
+  screenshot run (`DEVSUITE_NATIVE_SHOT`), and `DEVSUITE_TOOLBOX_PAGE=<id>` opens a page.
+
+| Group | Page (file) | What it does |
+| --- | --- | --- |
+| Lập trình | JSON (`tb_json`) | Validates as you type (line and column), Format (Shift+Alt+F), Minify (Shift+Alt+M), sort keys, escape, tree with path copy, JSONPath-style query, JSON ⇄ CSV, TypeScript and Rust (serde) types; keeps key order and numbers as written |
+| | Máy tính lập trình (`tb_calc`) | Expressions with overflow reported, DEC / HEX / BIN / OCT for a word size, clickable 64-bit grid, history, size / duration / base converters |
+| | Định dạng mã (`tb_format`) | SQL (MySQL, PostgreSQL, SQL Server), XML / HTML and CSS pretty-print or minify, YAML ⇄ JSON, query string ⇄ JSON; errors with line and column; Ctrl+Shift+C copies the result |
+| | Dữ liệu mẫu (`tb_fake`) | Fake data from typed columns as JSON, NDJSON, CSV, SQL INSERT (MySQL, PostgreSQL, SQLite) or a Markdown table; seeded, so the same seed gives the same data; Ctrl+Enter generates |
+| | Mã hoá & Hash (`tb_encode`) | Base64, URL, HTML entities, Unicode escapes, Hex; reads a JWT (never verified or sent); MD5 / SHA-1 / SHA-256 / SHA-512 of text or a file; HMAC-SHA256 |
+| | Đổi đơn vị (`tb_units`) | 14 categories (data size and rate, time, length, mass, temperature, CSS, …); a quick box reads text such as "5 GiB in MB" or "5 GB at 100 Mbps" |
+| | Thời gian & Tạo mã (`tb_time`) | Timestamps (s / ms / µs / ns, ISO 8601, RFC 2822, local / UTC, relative), time differences, cron in words with the next 10 runs, UUID v4 / v7, passwords with entropy, random strings and numbers |
+| Văn bản | Xử lý văn bản (`tb_text`) | Case conversion, Vietnamese tools (remove marks, slug, NFC / NFD, TCVN3 and VNI to Unicode), line tools, counts, find and replace, lorem ipsum in Latin or Vietnamese; Ctrl+Shift+C copies, Ctrl+Shift+S uses the result as input |
+| | Ký tự Unicode (`tb_unicode`) | Every character with its code point, UTF-8 / UTF-16, category and name; finds and cleans invisible characters; NFC / NFD; lookup by code with escapes for many languages |
+| | Kiểm tra Regex (`tb_regex`) | Live matches and groups, Replace and Split modes, a token-by-token explanation, cheat sheet and common patterns; F3 / Shift+F3 next / previous match, Alt+I / M / S / X / U toggle flags |
+| | So sánh văn bản (`tb_diff`) | Two texts or files side by side or unified, word or character highlights, ignore whitespace / case / blank lines, minimap, copy or save a patch; F7 / Shift+F7 next / previous change |
+| Hệ thống | Giám sát hệ thống (`tb_sysmon`) | CPU and memory with sparklines, disks, process list (Ctrl+F filters), listening ports with their process, End process after a confirmation (refuses critical processes and DevSuite) |
+| | Xem file log (`tb_logview`) | Read-only viewer for logs of any size (UTF-8 or UTF-16), follows growth like `tail -f`, text or regex filter with level toggles; Ctrl+O open, Ctrl+F filter, Ctrl+G go to line, F3 / Shift+F3 next / previous match |
+| | Biến môi trường (`tb_env`) | Variables with where they come from (user, machine, process), secrets masked, PATH checks (missing, repeated, shadowed), "which", installed tools with their versions; read only; Ctrl+F search, F5 refresh |
+| | Mạng (`tb_net`) | IPv4 / IPv6 subnet calculator, DNS lookup, TCP port check (only when asked, at most 1024 ports), this PC's adapters |
+| Thiết kế | Màu sắc (`tb_color`) | Picker, hex / rgb() / hsl() / hsv() / oklch() / CSS names, WCAG contrast with the nearest passing colour, palettes, saved swatches, screen eyedropper |
+| | Ảnh (`tb_image`) | Open, paste or drop an image; zoom, pan, pick colours; resize, crop, rotate, flip; save as PNG, JPEG, WebP, BMP, GIF or ICO; data URI; SVG to PNG; Ctrl+O, Ctrl+S, Ctrl+Z |
+| | Mã QR (`tb_qr`) | QR codes for text, links, Wi-Fi, contacts, e-mail and phone, made by our own encoder; nothing is sent anywhere |
+| Ghi chép | Hẹn giờ (`tb_timer`) | Stopwatch with laps (Space start / stop, L lap, R reset), labelled countdowns, Pomodoro; timers keep running and ring with a toast while another tool is in front |
+| | Tra cứu nhanh (`tb_cheat`) | Built-in sheets (Git, Docker, shell, PowerShell, SQL, regex, HTTP, Vim, Markdown, cron, kubectl, SSH); search without marks (Ctrl+F), click to copy, Ctrl+D stars an entry |
+| | Ghi chú (`tb_notes`) | Markdown notes (pinned first, search, tickable checkboxes) and a todo list with due dates, priorities and filters; deleted items go to a trash first; Ctrl+N new note |
+| | Đoạn mã (`tb_snippets`) | Snippet library with language and tag filters, `${name}` / `${name:default}` placeholders filled before copying, JSON import / export; Ctrl+N new, Ctrl+Enter copy |
 
 ## Security and backup
 

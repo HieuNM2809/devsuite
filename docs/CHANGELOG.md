@@ -6,6 +6,45 @@
 
 Built as `dist\DevSuite-0.2.0-setup.exe`. The version number has not been raised yet.
 
+### Native app: Toolbox [*Tiện ích*]
+- A new tool in the sidebar with 22 utility pages in five groups:
+  - **Development:** JSON, programmer calculator, code formatter (SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON), fake data, encoding and hashes, unit converter, time and generators (timestamps, cron, UUID, passwords).
+  - **Text:** text tools (case, Vietnamese marks, lines, find and replace, lorem), Unicode characters, regex tester, text compare.
+  - **System:** system monitor (CPU, memory, processes, ports), log viewer for files of any size, environment variables and PATH, network (IP/CIDR, DNS, TCP port check, adapters).
+  - **Design:** colours with a contrast check, images (resize, crop, convert, ICO, data URI, SVG to PNG), QR codes.
+  - **Notes:** timers (stopwatch, countdowns, Pomodoro), cheat sheets, Markdown notes and todos, snippets.
+- A search box above the list finds a page by name or description, with or without Vietnamese marks. Enter opens the first match.
+- The list folds to icons with the menu button, and on its own in a narrow window.
+- Ctrl+PageUp / Ctrl+PageDown go to the previous / next page.
+- Each page saves its settings to `native-tb-<name>.json` in the app data folder. Timers keep running, and ring, while another tool is in front.
+
+### Native app: Code
+- Split the editor with `Ctrl+\`: two editor groups, drag a tab between them, Ctrl+Alt+arrows move a tab.
+- Go to symbol with Ctrl+Shift+O (Rust, JS/TS, Python, Go, C#, Java/Kotlin and Markdown headings).
+- Replace in folder shows a preview per file, with checkboxes, before anything is written.
+- Compare the open file with HEAD side by side. Unsaved edits show live.
+
+### Native app: Terminal
+- Rename a tab by double-clicking it, or from its menu.
+- A right-click menu in the pane: copy, paste, select all, copy the last command's output, find, clear, split.
+- Ctrl+0 resets the font size.
+- When the last tab closes, an empty page offers buttons to open a new shell.
+
+### Native app: Database and Elasticsearch
+- Database tree search with Ctrl+P (Esc clears). It opens the nodes that hold a match.
+- Right-click a table for a SELECT, INSERT or CREATE script in a new query tab. Scripts are never run for you.
+- In result grids, Ctrl+C copies as TSV and Ctrl+Shift+C copies with the column names.
+- Loading table data, structure, DDL, queries, EXPLAIN, ER diagrams and schema compare shows a card with **Cancel**. A write that was already sent is waited for.
+- Deleting a saved connection asks first.
+- Elasticsearch has a cluster overview: health, shard allocation, unassigned shards with their reason, and a read-only allocation explain when you click one. The node grid shows roles, heap, CPU and disk.
+- The Elasticsearch console has a snippet menu, more endpoints and a history per connection. A `_bulk` request with deletes asks first.
+- Search results switch between table and JSON, pick their columns, and export the page as CSV or JSON.
+
+### Native app: theme editor
+- Appearance > **Tuỳ chỉnh giao diện…** shows a live preview, contrast ratios with AA/AAA marks and one-click fixes.
+- A list of saved themes: edit, duplicate, rename, delete (after a confirmation), import and export.
+- `native-themes.json` is protected: a file that cannot be read is copied aside as `.bad-<time>` and is not overwritten until you choose to.
+
 ### Arke inside DevSuite
 - In the desktop app, the Arke tab docks Arke's own window inside DevSuite. Arke no longer opens in a separate window.
 - Arke runs a single window per user. If that window is already open, DevSuite docks it into the tab. **Pop out** gives it back as a normal window with its tabs, and so does closing DevSuite.

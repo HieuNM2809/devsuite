@@ -6,6 +6,45 @@
 
 Đã build thành `dist\DevSuite-0.2.0-setup.exe`. Số phiên bản chưa được nâng.
 
+### Bản native: Tiện ích
+- Công cụ mới trên thanh bên, gồm 22 trang tiện ích chia thành năm nhóm:
+  - **Lập trình:** JSON, máy tính lập trình, định dạng mã (SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON), dữ liệu mẫu, mã hoá và hash, đổi đơn vị, thời gian và tạo mã (timestamp, cron, UUID, mật khẩu).
+  - **Văn bản:** xử lý văn bản (hoa/thường, bỏ dấu, xử lý dòng, tìm thay, lorem), ký tự Unicode, kiểm tra regex, so sánh văn bản.
+  - **Hệ thống:** giám sát hệ thống (CPU, bộ nhớ, tiến trình, cổng), xem file log dung lượng bao nhiêu cũng được, biến môi trường và PATH, mạng (IP/CIDR, tra DNS, kiểm tra cổng TCP, card mạng).
+  - **Thiết kế:** màu sắc kèm kiểm tra độ tương phản, ảnh (đổi cỡ, cắt, đổi định dạng, ICO, data URI, SVG sang PNG), mã QR.
+  - **Ghi chép:** hẹn giờ (bấm giờ, đếm ngược, Pomodoro), tra cứu nhanh, ghi chú Markdown và việc cần làm, đoạn mã.
+- Ô tìm kiếm phía trên danh sách tìm trang theo tên hoặc mô tả, gõ có dấu hay không dấu đều được. Enter mở kết quả đầu tiên.
+- Bấm nút menu để thu danh sách lại chỉ còn biểu tượng. Khi cửa sổ hẹp, danh sách tự thu gọn.
+- Ctrl+PageUp / Ctrl+PageDown chuyển sang trang trước / sau.
+- Mỗi trang lưu cài đặt riêng vào `native-tb-<tên>.json` trong thư mục dữ liệu của ứng dụng. Hẹn giờ vẫn chạy và vẫn báo khi bạn đang ở công cụ khác.
+
+### Bản native: Code
+- Tách editor bằng `Ctrl+\`: hai nhóm editor, kéo tab từ nhóm này sang nhóm kia, Ctrl+Alt+phím mũi tên để chuyển tab.
+- Đi tới symbol bằng Ctrl+Shift+O (Rust, JS/TS, Python, Go, C#, Java/Kotlin và tiêu đề Markdown).
+- Thay thế trong thư mục cho xem trước từng file, có ô tick, trước khi ghi.
+- So sánh file đang mở với HEAD theo hai bên. Thay đổi chưa lưu hiện ngay.
+
+### Bản native: Terminal
+- Đổi tên tab bằng cách nhấp đúp vào tab, hoặc từ menu của tab.
+- Menu chuột phải trong khung terminal: sao chép, dán, chọn tất cả, sao chép đầu ra của lệnh cuối, tìm, xoá màn hình, chia khung.
+- Ctrl+0 đưa cỡ chữ về mặc định.
+- Khi đóng tab cuối cùng, trang trống hiện các nút để mở shell mới.
+
+### Bản native: Database và Elasticsearch
+- Tìm trong cây database bằng Ctrl+P (Esc để xoá). Các nút chứa kết quả được mở ra.
+- Chuột phải vào bảng để tạo script SELECT, INSERT hoặc CREATE trong tab truy vấn mới. Script không bao giờ tự chạy.
+- Trong lưới kết quả, Ctrl+C sao chép dạng TSV, Ctrl+Shift+C sao chép kèm tên cột.
+- Khi đang tải dữ liệu bảng, cấu trúc, DDL, truy vấn, EXPLAIN, sơ đồ ER và so sánh schema, thẻ chờ có nút **Huỷ**. Lệnh ghi đã gửi đi thì vẫn chờ cho xong.
+- Xoá một kết nối đã lưu sẽ hỏi lại trước.
+- Elasticsearch có trang tổng quan cụm: tình trạng, phân bổ shard, shard chưa được gán kèm lý do, và bấm vào để xem allocation explain (chỉ đọc). Lưới node hiện vai trò, heap, CPU và ổ đĩa.
+- Console Elasticsearch có menu đoạn mẫu, thêm endpoint và lịch sử riêng cho từng kết nối. Request `_bulk` có lệnh xoá sẽ hỏi lại trước.
+- Kết quả tìm kiếm chuyển giữa bảng và JSON, chọn cột hiển thị, và xuất trang hiện tại ra CSV hoặc JSON.
+
+### Bản native: chỉnh giao diện
+- Giao diện > **Tuỳ chỉnh giao diện…** có xem trước trực tiếp, tỉ lệ tương phản kèm nhãn AA/AAA và nút sửa nhanh.
+- Danh sách giao diện đã lưu: sửa, nhân bản, đổi tên, xoá (có hỏi lại), nhập và xuất.
+- `native-themes.json` được bảo vệ: file không đọc được sẽ được chép riêng thành bản `.bad-<thời điểm>` và không bị ghi đè cho tới khi bạn chọn ghi đè.
+
 ### Arke trong DevSuite
 - Ở bản desktop, tab Arke gắn chính cửa sổ của Arke vào trong DevSuite. Arke không còn mở cửa sổ riêng.
 - Mỗi người dùng chỉ có một cửa sổ Arke. Nếu cửa sổ đó đang mở sẵn, DevSuite gắn nó vào tab. **Pop out** trả nó về thành cửa sổ thường, giữ nguyên các tab. Đóng DevSuite cũng trả lại như vậy.
