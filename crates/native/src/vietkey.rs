@@ -4,7 +4,8 @@
 //! A low-level keyboard hook (on its own thread, with a message loop) feeds letters to the
 //! engine in `vnengine`; when a key changes the word it is swallowed and the difference is typed
 //! with SendInput (backspaces, then Unicode characters). A tray icon shows V / E: click to switch,
-//! right-click for the menu. Ctrl+Shift (or Alt+Z) switches from any app.
+//! right-click for the menu. Ctrl+Shift (or Alt+Z) switches from any app. A watchdog puts the
+//! hook in again when Windows takes it away; a hook Windows refuses is shown in the tab.
 //!
 //! The settings tab: on/off, Telex / VNI, tone place, spell check, switch key, apps left out,
 //! per-app memory, abbreviations, a box to try typing and a text converter.
@@ -24,7 +25,7 @@ pub enum Hotkey {
     AltZ,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
     /// Vietnamese on (V) or off (E).
@@ -156,33 +157,217 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 
+/// Why the input method could not start (the keyboard hook was refused); cleared by `start`.
+static FAILED: Mutex<Option<String>> = Mutex::new(None);
+/// Times the watchdog found the hook taken away by Windows and put it in again.
+static REHOOKED: AtomicU32 = AtomicU32::new(0);
+
 pub fn running() -> bool {
     RUNNING.load(Ordering::SeqCst)
+}
+
+pub fn failure() -> Option<String> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_failure(e: Option<String>) {
+    *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = e;
 }
 
 pub fn config() -> Config {
     lock().cfg.clone()
 }
 
-/// Takes new settings without writing the file.
-fn apply_config(c: Config) {
+/// Changes the settings in place, under the lock (without writing the file).
+fn update(f: impl FnOnce(&mut Config)) {
     {
         let mut s = lock();
+        let old = (s.cfg.on, s.cfg.method, s.cfg.modern, s.cfg.spell);
+        f(&mut s.cfg);
         // Only a change in how keys are read ends the word. The tab sets the config on every
         // keystroke in its abbreviation boxes: ending the word there made Vietnamese impossible
         // to type into them.
-        let same = s.cfg.on == c.on && s.cfg.method == c.method && s.cfg.modern == c.modern && s.cfg.spell == c.spell;
-        s.cfg = c;
-        if !same {
+        if old != (s.cfg.on, s.cfg.method, s.cfg.modern, s.cfg.spell) {
             s.typer.reset();
         }
     }
     refresh_tray();
 }
 
-pub fn set_config(c: Config) {
-    apply_config(c);
+/// The tab's edits of one frame: `edited` is what the tab made of its copy `before`. Only what
+/// the tab changed is taken; the rest stays as it is now, so a switch made meanwhile by the hotkey
+/// or the tray (on / off, an app's memory) is not undone by the tab's older copy.
+fn merge(before: &Config, edited: &Config, current: &Config) -> Config {
+    macro_rules! pick {
+        ($f:ident) => {
+            if edited.$f != before.$f { edited.$f.clone() } else { current.$f.clone() }
+        };
+    }
+    // App by app: the hook adds apps while the tab can only forget some.
+    let mut app_state = current.app_state.clone();
+    for k in before.app_state.keys() {
+        if !edited.app_state.contains_key(k) {
+            app_state.remove(k);
+        }
+    }
+    for (k, v) in &edited.app_state {
+        if before.app_state.get(k) != Some(v) {
+            app_state.insert(k.clone(), *v);
+        }
+    }
+    Config {
+        on: pick!(on),
+        method: pick!(method),
+        modern: pick!(modern),
+        spell: pick!(spell),
+        hotkey: pick!(hotkey),
+        beep: pick!(beep),
+        per_app: pick!(per_app),
+        autostart: pick!(autostart),
+        excluded: pick!(excluded),
+        macros_on: pick!(macros_on),
+        macros: pick!(macros),
+        app_state,
+    }
+}
+
+/// Saves what the tab changed of its copy `before` (see `merge`).
+fn commit(before: &Config, edited: &Config) {
+    update(|cur| *cur = merge(before, edited, cur));
     save_now();
+}
+
+// ------------------------------------------------------------------ abbreviation files
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "").replace('\n', "\\n")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The abbreviations as a text file: a line each, the abbreviation, a Tab, then the text.
+fn export_macros(m: &[(String, String)]) -> String {
+    let mut out = String::from("# Gõ Việt — gõ tắt: từ tắt<Tab>thay bằng\r\n");
+    for (k, v) in m.iter().filter(|(k, _)| !k.trim().is_empty()) {
+        out.push_str(&format!("{}\t{}\r\n", k.trim(), escape(v)));
+    }
+    out
+}
+
+/// Reads an abbreviation file: ours (a Tab between the two) or the "từ:thay bằng" and
+/// "từ=thay bằng" lines other input methods write. Lines starting with # or ; are notes; an
+/// abbreviation is one word. The same abbreviation twice: the last one counts.
+fn parse_macros(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let l = line.trim_end_matches('\r');
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = t.split_once('\t').or_else(|| t.split_once(':')).or_else(|| t.split_once('=')) else { continue };
+        let k = k.trim();
+        if k.is_empty() || k.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let v = unescape(v.trim());
+        out.retain(|(o, _)| o != k);
+        out.push((k.to_string(), v));
+    }
+    out
+}
+
+/// Adds abbreviations to the list: a new one goes at the end, a known one takes the new text.
+/// Gives (added, changed).
+fn add_macros(list: &mut Vec<(String, String)>, new: Vec<(String, String)>) -> (usize, usize) {
+    let (mut added, mut changed) = (0, 0);
+    for (k, v) in new {
+        match list.iter_mut().find(|(o, _)| *o == k) {
+            Some(e) if e.1 != v => {
+                e.1 = v;
+                changed += 1;
+            }
+            Some(_) => {}
+            None => {
+                list.push((k, v));
+                added += 1;
+            }
+        }
+    }
+    (added, changed)
+}
+
+/// The apps to offer for leaving out: exe names, lower case, once each, sorted; not DevSuite, not
+/// those left out already and not the parts of Windows that are always there without a window
+/// of their own to type in.
+fn app_choices(names: impl IntoIterator<Item = String>, excluded: &[String]) -> Vec<String> {
+    const SHELL: &[&str] = &["applicationframehost.exe", "textinputhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "lockapp.exe", "systemsettingsbroker.exe", "dwm.exe", "csrss.exe"];
+    let mut v: Vec<String> = names.into_iter().map(|n| n.trim().to_lowercase()).filter(|n| n.ends_with(".exe") && !n.starts_with("devsuite") && !SHELL.contains(&n.as_str()) && !excluded.contains(n)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The apps that have a window on the screen now (exe names only).
+pub fn running_apps() -> Vec<String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+        use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+        unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+            unsafe {
+                // Top-level windows that show and have a title: what the user sees as an app.
+                if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() && GetWindowTextLengthW(h) > 0 {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    (*(l.0 as *mut Vec<u32>)).push(pid);
+                }
+            }
+            BOOL(1)
+        }
+        let mut pids: Vec<u32> = vec![];
+        let _ = EnumWindows(Some(each), LPARAM(&mut pids as *mut Vec<u32> as isize));
+        let mut names = vec![];
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                if pids.contains(&e.th32ProcessID) {
+                    let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                    names.push(String::from_utf16_lossy(&e.szExeFile[..n]));
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        names
+    }
+    #[cfg(not(windows))]
+    vec![]
 }
 
 pub fn is_on() -> bool {
@@ -269,9 +454,11 @@ pub fn start(ctx: &egui::Context) {
         return;
     }
     STOP.store(false, Ordering::SeqCst);
+    set_failure(None);
     // No thread, no hook: not "running" (it would never be started again).
     #[cfg(windows)]
-    if std::thread::Builder::new().name("vietkey".into()).spawn(win::run).is_err() {
+    if let Err(e) = std::thread::Builder::new().name("vietkey".into()).spawn(win::run) {
+        set_failure(Some(e.to_string()));
         RUNNING.store(false, Ordering::SeqCst);
     }
     #[cfg(not(windows))]
@@ -330,6 +517,126 @@ mod win {
     static PENDING: AtomicBool = AtomicBool::new(false);
     /// The Z of Alt+Z is still held: its repeats are swallowed, they do not switch again.
     static HOT_HELD: AtomicBool = AtomicBool::new(false);
+
+    // The watchdog. Windows takes a low-level hook away, without a word, when it answers late
+    // too often (a busy or sleeping machine): typing would just stop being Vietnamese.
+    /// Asks the hook thread to put the hooks in again.
+    const WM_REHOOK: u32 = WM_APP + 3;
+    /// Marks the watchdog's test key (a key that means nothing, swallowed by a live hook).
+    const PROBE: usize = 0x5649_4550; // "VIEP"
+    /// When the hooks last saw a key / a mouse event (the system's tick count).
+    static KB_TICK: AtomicU32 = AtomicU32::new(0);
+    static MS_TICK: AtomicU32 = AtomicU32::new(0);
+    static PROBE_SEEN: AtomicBool = AtomicBool::new(false);
+    /// Times the hook thread put the hooks in again.
+    static REHOOKS: AtomicU32 = AtomicU32::new(0);
+    /// One number per run of the hook thread: its watchdog ends with it.
+    static GEN: AtomicU32 = AtomicU32::new(0);
+
+    /// Windows saw input (`last`, from GetLastInputInfo) that neither hook saw: newer than the
+    /// last key by over 1.5 s and than the last mouse event by over 0.2 s. Tick counts wrap.
+    fn unseen(last: u32, kb: u32, ms: u32) -> bool {
+        let after = |a: u32, b: u32, by: i32| (a.wrapping_sub(b) as i32) > by;
+        after(last, kb, 1500) && after(last, ms, 200)
+    }
+
+    fn last_input() -> Option<u32> {
+        let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        unsafe { GetLastInputInfo(&mut li).as_bool() }.then_some(li.dwTime)
+    }
+
+    /// Sends the test key and waits a little for the keyboard hook to see it.
+    fn probe() -> bool {
+        PROBE_SEEN.store(false, Ordering::SeqCst);
+        let mut v = [key_input(VIRTUAL_KEY(0xE8), 0, KEYBD_EVENT_FLAGS(0)), key_input(VIRTUAL_KEY(0xE8), 0, KEYEVENTF_KEYUP)];
+        for i in &mut v {
+            i.Anonymous.ki.dwExtraInfo = PROBE;
+        }
+        unsafe {
+            SendInput(&v, std::mem::size_of::<INPUT>() as i32);
+        }
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if PROBE_SEEN.load(Ordering::SeqCst) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Once a second: when there was input the hooks did not see, a test key tells whether the
+    /// keyboard hook is still in; if not, the hook thread puts the hooks in again and a toast says
+    /// so. Keys sent to a window the hook can never see (an app run as administrator) do not
+    /// come back: that window is left alone after one try.
+    fn watchdog(gen: u32, tid: u32) {
+        use std::time::{Duration, Instant};
+        let mut tried: Option<Instant> = None;
+        let mut blind: Option<isize> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if GEN.load(Ordering::SeqCst) != gen || STOP.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(last) = last_input() else { continue };
+            if !unseen(last, KB_TICK.load(Ordering::SeqCst), MS_TICK.load(Ordering::SeqCst)) {
+                continue;
+            }
+            // No window in front (the lock screen, a UAC prompt): nothing to type into.
+            let fg = unsafe { GetForegroundWindow() }.0 as isize;
+            if fg == 0 || blind == Some(fg) || tried.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                continue;
+            }
+            tried = Some(Instant::now());
+            if probe() {
+                // In and working: that input was something the hooks never get (pen, touch).
+                continue;
+            }
+            let n = REHOOKS.load(Ordering::SeqCst);
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_REHOOK, WPARAM(0), LPARAM(0));
+            }
+            let t = Instant::now();
+            while REHOOKS.load(Ordering::SeqCst) == n && t.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if REHOOKS.load(Ordering::SeqCst) == n || GEN.load(Ordering::SeqCst) != gen {
+                continue;
+            }
+            if probe() {
+                REHOOKED.fetch_add(1, Ordering::SeqCst);
+                lock().typer.reset();
+                let ctx = lock().ctx.clone();
+                if let Some(ctx) = ctx {
+                    crate::kit::toast(&ctx, crate::kit::Kind::Info, crate::i18n::t("Windows đã gỡ hook bàn phím của Gõ Việt (máy bận) — đã tự cài lại."));
+                }
+            } else {
+                blind = Some(fg);
+            }
+        }
+    }
+
+    /// Puts the two hooks in. The keyboard one is a must; the mouse one only ends a word on a
+    /// click.
+    fn hook(hinst: Option<windows::Win32::Foundation::HINSTANCE>) -> Result<(HHOOK, Option<HHOOK>), String> {
+        unsafe {
+            let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0).map_err(|e| format!("SetWindowsHookExW: {} ({:#010x})", e.message().trim_end(), e.code().0))?;
+            let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok();
+            // Counted from now: older input was before the hooks.
+            let now = last_input().unwrap_or(0);
+            KB_TICK.store(now, Ordering::SeqCst);
+            MS_TICK.store(now, Ordering::SeqCst);
+            Ok((kb, ms))
+        }
+    }
+
+    fn unhook(kb: HHOOK, ms: Option<HHOOK>) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(kb);
+            if let Some(h) = ms {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+    }
 
     fn down(vk: VIRTUAL_KEY) -> bool {
         unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
@@ -563,6 +870,15 @@ mod win {
     unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let kb = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+            // Every key is counted, typed ones included: the watchdog compares with the input
+            // Windows saw.
+            KB_TICK.store(kb.time, Ordering::SeqCst);
+            if kb.dwExtraInfo == PROBE {
+                // The watchdog asking whether the hook is still in: yes, and the key goes no
+                // further.
+                PROBE_SEEN.store(true, Ordering::SeqCst);
+                return LRESULT(1);
+            }
             if kb.dwExtraInfo != MAGIC && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
                 // A panic must not cross into Windows (that ends the whole app): the word is
                 // dropped and the key passes.
@@ -580,6 +896,8 @@ mod win {
 
     unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
+            let ms = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
+            MS_TICK.store(ms.time, Ordering::SeqCst);
             match w.0 as u32 {
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                     CLICKED.store(true, Ordering::SeqCst);
@@ -715,16 +1033,15 @@ mod win {
             let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None).0;
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(m);
-            let mut c = super::config();
-            match cmd {
+            let change: fn(&mut Config) = match cmd {
                 1 => {
                     super::toggle();
                     return;
                 }
-                2 => c.method = Method::Telex,
-                3 => c.method = Method::Vni,
-                4 => c.spell = !c.spell,
-                5 => c.modern = !c.modern,
+                2 => |c| c.method = Method::Telex,
+                3 => |c| c.method = Method::Vni,
+                4 => |c| c.spell = !c.spell,
+                5 => |c| c.modern = !c.modern,
                 6 => {
                     let ctx = {
                         let mut s = lock();
@@ -743,9 +1060,10 @@ mod win {
                     return;
                 }
                 _ => return,
-            }
+            };
+            // Changed in place (the copy above may be old by now: the menu waited for a click).
             // The file is written elsewhere: this is the thread of the keyboard hook.
-            super::apply_config(c);
+            super::update(change);
             later(|| {
                 save_now();
                 repaint();
@@ -789,6 +1107,24 @@ mod win {
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
             let hinst = GetModuleHandleW(None).ok().map(|h| windows::Win32::Foundation::HINSTANCE(h.0));
+            for flag in [&CLICKED, &PENDING, &HOT_HELD] {
+                flag.store(false, Ordering::SeqCst);
+            }
+            // The hooks first: without the keyboard one there is no input method, and the tab
+            // says why (no tray icon is put up for it).
+            let (mut kb, mut ms) = match hook(hinst) {
+                Ok(h) => h,
+                Err(e) => {
+                    set_failure(Some(e));
+                    THREAD.store(0, Ordering::SeqCst);
+                    RUNNING.store(false, Ordering::SeqCst);
+                    later(repaint);
+                    return;
+                }
+            };
+            let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let tid = GetCurrentThreadId();
+            let _ = std::thread::Builder::new().name("vietkey-watchdog".into()).spawn(move || watchdog(gen, tid));
             let class = w!("DevSuiteVietkeyTray");
             let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinst.unwrap_or_default(), lpszClassName: class, ..Default::default() };
             RegisterClassW(&wc);
@@ -800,21 +1136,33 @@ mod win {
                 TRAY.store(h.0 as isize, Ordering::SeqCst);
                 tray_add(h.0 as isize);
             }
-            for flag in [&CLICKED, &PENDING, &HOT_HELD] {
-                flag.store(false, Ordering::SeqCst);
-            }
-            let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0).ok();
-            let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok();
             // GetMessage gives -1 on an error: that ends the loop too.
+            let mut hooked = true;
             while !STOP.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.hwnd.0.is_null() && msg.message == WM_REHOOK {
+                    // The watchdog found the keyboard hook gone: out with both, in again.
+                    unhook(kb, ms);
+                    match hook(hinst) {
+                        Ok((k, m)) => {
+                            (kb, ms) = (k, m);
+                            lock().typer.reset();
+                            REHOOKS.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            hooked = false;
+                            set_failure(Some(e));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if let Some(h) = kb {
-                let _ = UnhookWindowsHookEx(h);
-            }
-            if let Some(h) = ms {
-                let _ = UnhookWindowsHookEx(h);
+            // The watchdog ends with this run.
+            GEN.fetch_add(1, Ordering::SeqCst);
+            if hooked {
+                unhook(kb, ms);
             }
             if let Some(h) = hwnd {
                 tray(h.0 as isize, NIM_DELETE);
@@ -824,6 +1172,7 @@ mod win {
             lock().typer.reset();
             THREAD.store(0, Ordering::SeqCst);
             RUNNING.store(false, Ordering::SeqCst);
+            later(repaint);
         }
     }
 
@@ -842,6 +1191,21 @@ mod win {
             assert!(!own_char(0x103, 0x31)); // Vietnamese layout of Windows: the 1 key types ă
             assert!(!own_char(0x8000_0041, 0x41)); // a dead key
             assert!(!own_char(0x51, 0x31)); // lower case is only looked at for letters
+        }
+
+        #[test]
+        fn input_the_hooks_did_not_see_is_found() {
+            // Keys seen just now, or the input was the mouse: nothing missed.
+            assert!(!unseen(10_000, 10_000, 0));
+            assert!(!unseen(10_000, 9_000, 0));
+            assert!(!unseen(10_000, 0, 9_900));
+            // A key the hook saw after the last input (the test key): fine.
+            assert!(!unseen(10_000, 10_050, 0));
+            // Typing for seconds and the hook saw none of it.
+            assert!(unseen(20_000, 10_000, 15_000));
+            // Across the wrap of the tick count (49.7 days).
+            assert!(!unseen(500, u32::MAX - 200, u32::MAX - 5_000));
+            assert!(unseen(5_000, u32::MAX - 200, u32::MAX - 200));
         }
 
         #[test]
@@ -869,8 +1233,13 @@ pub struct VietkeyTab {
     try_text: String,
     conv: String,
     new_app: String,
+    /// The apps with a window, read when the picker is opened, and the picker's search.
+    apps: Vec<String>,
+    app_q: String,
     new_key: String,
     new_val: String,
+    /// Filters the abbreviation table.
+    macro_q: String,
 }
 
 fn card(ui: &mut egui::Ui, p: &Palette, title: &'static str, add: impl FnOnce(&mut egui::Ui)) {
@@ -887,6 +1256,34 @@ fn hint(ui: &mut egui::Ui, p: &Palette, text: &'static str) {
     ui.label(RichText::new(crate::i18n::t(text)).size(11.5).color(p.fg3));
 }
 
+/// A one-line box as tall as the buttons beside it (30 px), its text in the middle.
+fn field(ui: &mut egui::Ui, text: &mut String, w: f32, hint: &str) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(text).desired_width(w).min_size(egui::vec2(w, 30.0)).hint_text(hint))
+}
+
+/// A label in the first column of a settings grid.
+fn grid_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.label(RichText::new(text).color(p.fg2));
+}
+
+/// Text from a file: UTF-8 (with or without a BOM) or UTF-16 with its BOM (Notepad's "Unicode").
+fn decode_text(b: &[u8]) -> String {
+    let utf16 = |be: bool| {
+        let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b {
+        [0xFF, 0xFE, ..] => utf16(false),
+        [0xFE, 0xFF, ..] => utf16(true),
+        _ => String::from_utf8_lossy(b).trim_start_matches('\u{feff}').to_string(),
+    }
+}
+
+/// DevSuite's own exe name (lower case), to tell when it is left out itself.
+fn own_exe() -> String {
+    std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default()
+}
+
 impl VietkeyTab {
     pub fn new() -> Self {
         Self { try_text: String::new(), conv: crate::i18n::t("Gõ hoặc dán văn bản vào đây rồi bấm một nút bên dưới.").to_string(), ..Default::default() }
@@ -900,11 +1297,15 @@ impl VietkeyTab {
             self.other = other_ime();
             self.other_at = Some(now);
         }
-        if !running() && !self.stopped && self.other.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+        // A start that failed is not tried again on every frame: the card below has Retry.
+        let failed = failure();
+        if !running() && !self.stopped && self.other.is_none() && failed.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             start(&ctx);
         }
-        let mut c = config();
-        let before = serde_json::to_string(&c).unwrap_or_default();
+        // The tab edits a copy; what it changed is merged into the settings as they are then
+        // (a switch by the hotkey during this frame stays).
+        let before = config();
+        let mut c = before.clone();
         crate::kit::app_header(ui, p, "vietkey", crate::i18n::t("Gõ Việt"), Color32::from_rgb(0x2f, 0x6f, 0xe4), |ui| {
             ui.label(RichText::new(crate::i18n::t("Bộ gõ tiếng Việt cho mọi ứng dụng")).size(12.0).color(p.fg3));
         });
@@ -918,21 +1319,30 @@ impl VietkeyTab {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
                     ui.set_max_width(w);
                     if let Some(o) = self.other.clone() {
-                        egui::Frame::new().fill(crate::kit::mix(p.bg2, crate::kit::RED, 0.12)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, crate::kit::RED, 0.5))).corner_radius(10).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                        Self::warn_frame(p).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(crate::i18n::tf(format!("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy."))).color(p.fg));
-                            if running() {
-                                ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
-                            }
+                            ui.horizontal(|ui| {
+                                crate::icons::show(ui, "alert", 18.0, crate::kit::RED);
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(crate::i18n::tf(format!("{o} đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát {o} (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy."))).color(p.fg));
+                                    if running() {
+                                        ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
+                                    }
+                                });
+                            });
                         });
                         ui.add_space(12.0);
                     }
-                    self.status(ui, p, &mut c);
+                    if let (Some(e), false) = (&failed, running()) {
+                        self.error_card(ui, p, e);
+                    }
+                    self.status(ui, p, &mut c, failed.is_some());
                     ui.columns(2, |cols| {
                         let (l, r) = cols.split_at_mut(1);
                         let (l, r) = (&mut l[0], &mut r[0]);
                         Self::method_card(l, p, &mut c);
-                        Self::apps_card(l, p, &mut c, &mut self.new_app);
+                        self.apps_card(l, p, &mut c);
                         self.try_card(r, p, &c);
                         self.macros_card(r, p, &mut c);
                         self.convert_card(r, p);
@@ -940,21 +1350,52 @@ impl VietkeyTab {
                 });
             });
         });
-        if serde_json::to_string(&c).unwrap_or_default() != before {
-            set_config(c);
+        if c != before {
+            commit(&before, &c);
         }
         if running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
-    fn status(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
+    /// The red-tinted frame of a warning, readable on light and dark themes.
+    fn warn_frame(p: &Palette) -> egui::Frame {
+        egui::Frame::new()
+            .fill(crate::kit::mix(p.bg2, crate::kit::RED, if p.dark { 0.14 } else { 0.08 }))
+            .stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, crate::kit::RED, 0.5)))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(14))
+    }
+
+    /// The keyboard hook was refused (or lost and refused again): why, and Retry.
+    fn error_card(&mut self, ui: &mut egui::Ui, p: &Palette, err: &str) {
+        Self::warn_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 18.0, crate::kit::RED);
+                ui.add_space(2.0);
+                ui.label(RichText::new(crate::i18n::t("Không cài được hook bàn phím — bộ gõ không chạy")).family(crate::theme::semibold()).color(p.fg));
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(crate::i18n::t("Windows từ chối hook bàn phím (phần mềm bảo mật chặn, hoặc máy đang quá tải). Bấm Thử lại; nếu vẫn lỗi, hãy khởi động lại DevSuite.")).size(12.0).color(p.fg2));
+            ui.label(RichText::new(err).monospace().size(11.5).color(p.fg3));
+            ui.add_space(8.0);
+            if ui.add(crate::kit::primary(crate::i18n::t("Thử lại"), p).min_size(egui::vec2(96.0, 30.0))).clicked() {
+                self.stopped = false;
+                start(ui.ctx());
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config, failed: bool) {
         // Not running: the card says so and offers to start it; V / E is then only what it will
         // start with (shown grey), not something that is typing now.
         let run = running();
         let big = if c.on { "V" } else { "E" };
         let (fill, fg) = if run && c.on { (Color32::from_rgb(0x2f, 0x6f, 0xe4), Color32::WHITE) } else { (p.bg3, p.fg2) };
         let line = match (run, c.on) {
+            (false, _) if failed => crate::i18n::t("Bộ gõ không chạy được"),
             (false, _) => crate::i18n::t("Bộ gõ chưa chạy"),
             (true, true) => crate::i18n::t("Đang gõ tiếng Việt"),
             (true, false) => crate::i18n::t("Đang gõ tiếng Anh (bộ gõ tắt)"),
@@ -964,7 +1405,7 @@ impl VietkeyTab {
             ui.horizontal(|ui| {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::click());
                 let (h, _) = crate::kit::anim(ui, &resp);
-                ui.painter().rect_filled(r.expand(h * 2.0), 14.0, fill);
+                ui.painter().rect(r.expand(h * 2.0), 14.0, fill, egui::Stroke::new(1.0, if run && c.on { fill } else { p.border }), egui::StrokeKind::Inside);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, big, egui::FontId::new(30.0, crate::theme::semibold()), fg);
                 if resp.on_hover_text(crate::i18n::t("Bấm để chuyển")).clicked() {
                     c.on = !c.on;
@@ -983,25 +1424,30 @@ impl VietkeyTab {
                         crate::i18n::t("Khi chạy sẽ gõ tiếng Anh (E)").to_string()
                     };
                     ui.label(RichText::new(format!("{method} · {rest}")).size(12.5).color(p.fg2));
+                    let n = REHOOKED.load(Ordering::SeqCst);
+                    if run && n > 0 {
+                        ui.label(RichText::new(crate::i18n::tf(format!("Hook bàn phím đã được tự cài lại {n} lần (Windows gỡ khi máy bận)."))).size(11.5).color(p.fg3));
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // The main action first (rightmost), both buttons the same height.
-                    let size = egui::vec2(150.0, 34.0);
+                    // The main action first (rightmost); every button 30 px high.
+                    let size = egui::vec2(150.0, 30.0);
                     let label = if c.on { crate::i18n::t("Tắt tiếng Việt") } else { crate::i18n::t("Bật tiếng Việt") };
                     if run {
                         if ui.add(crate::kit::primary(label, p).min_size(size)).clicked() {
                             c.on = !c.on;
                         }
-                        if ui.add(egui::Button::new(crate::i18n::t("Dừng bộ gõ")).min_size(egui::vec2(0.0, size.y))).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
+                        if crate::kit::btn(ui, p, "", crate::i18n::t("Dừng bộ gõ")).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
                             stop();
                             self.stopped = true;
                         }
                     } else {
-                        if ui.add(crate::kit::primary(crate::i18n::t("Chạy bộ gõ"), p).min_size(size)).clicked() {
+                        // After a failure the error card above has the button to try again.
+                        if !failed && ui.add(crate::kit::primary(crate::i18n::t("Chạy bộ gõ"), p).min_size(size)).clicked() {
                             self.stopped = false;
                             start(ui.ctx());
                         }
-                        if ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, size.y))).clicked() {
+                        if crate::kit::btn(ui, p, "", label).clicked() {
                             c.on = !c.on;
                         }
                     }
@@ -1012,33 +1458,43 @@ impl VietkeyTab {
     }
 
     fn method_card(ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
-        card(ui, p, "Kiểu gõ", |ui| {
-            crate::kit::tabs(ui, p, &mut c.method, &[(Method::Telex, "Telex"), (Method::Vni, "VNI")]);
+        card(ui, p, "Cách gõ", |ui| {
+            egui::Grid::new("vk-opts").num_columns(2).spacing([16.0, 10.0]).min_row_height(30.0).show(ui, |ui| {
+                grid_label(ui, p, crate::i18n::t("Kiểu gõ"));
+                crate::kit::seg(ui, p, &mut c.method, &[(Method::Telex, "Telex"), (Method::Vni, "VNI")]);
+                ui.end_row();
+                grid_label(ui, p, crate::i18n::t("Đặt dấu"));
+                crate::kit::seg(ui, p, &mut c.modern, &[(true, crate::i18n::t("Kiểu mới: hoà, thuý")), (false, crate::i18n::t("Kiểu cũ: hòa, thúy"))]);
+                ui.end_row();
+                grid_label(ui, p, crate::i18n::t("Chính tả"));
+                crate::kit::seg(ui, p, &mut c.spell, &[(true, crate::i18n::t("Kiểm tra")), (false, crate::i18n::t("Không kiểm tra"))]);
+                ui.end_row();
+                grid_label(ui, p, crate::i18n::t("Phím chuyển Việt/Anh"));
+                crate::kit::seg(ui, p, &mut c.hotkey, &[(Hotkey::CtrlShift, "Ctrl+Shift"), (Hotkey::AltZ, "Alt+Z")]);
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            hint(ui, p, "Kiểm tra chính tả giữ nguyên từ không phải tiếng Việt (class, windows).");
             ui.add_space(10.0);
-            ui.checkbox(&mut c.modern, crate::i18n::t("Đặt dấu kiểu mới (hoà, thuý thay vì hòa, thúy)"));
-            ui.checkbox(&mut c.spell, crate::i18n::t("Kiểm tra chính tả: giữ nguyên từ không phải tiếng Việt (class, windows)"));
             ui.checkbox(&mut c.per_app, crate::i18n::t("Nhớ bật/tắt riêng cho từng ứng dụng"));
             ui.checkbox(&mut c.beep, crate::i18n::t("Phát âm báo khi chuyển"));
             ui.checkbox(&mut c.autostart, crate::i18n::t("Chạy bộ gõ khi mở DevSuite"));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(crate::i18n::t("Phím chuyển Việt/Anh")).color(p.fg2));
-                crate::kit::seg(ui, p, &mut c.hotkey, &[(Hotkey::CtrlShift, "Ctrl+Shift"), (Hotkey::AltZ, "Alt+Z")]);
-            });
         });
     }
 
-    fn apps_card(ui: &mut egui::Ui, p: &Palette, c: &mut Config, new_app: &mut String) {
+    fn apps_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
         card(ui, p, "Loại trừ ứng dụng", |ui| {
             hint(ui, p, "Bộ gõ không can thiệp vào các ứng dụng này (game, phần mềm điều khiển từ xa…).");
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for (i, a) in c.excluded.iter().enumerate() {
-                    egui::Frame::new().fill(p.bg3).corner_radius(12).inner_margin(egui::Margin { left: 10, right: 4, top: 3, bottom: 3 }).show(ui, |ui| {
+                    egui::Frame::new().fill(p.bg3).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(15).inner_margin(egui::Margin { left: 12, right: 3, top: 3, bottom: 3 }).show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(RichText::new(a).size(12.5).color(p.fg));
-                            if ui.add(egui::Button::new(RichText::new("×").size(13.0)).frame(false)).on_hover_text(crate::i18n::t("Bỏ khỏi danh sách")).clicked() {
+                            if crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ khỏi danh sách")).clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -1051,12 +1507,12 @@ impl VietkeyTab {
             if let Some(i) = remove {
                 c.excluded.remove(i);
             }
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(new_app).hint_text("app.exe").desired_width(170.0));
-                let add = ui.button(crate::i18n::t("+ Thêm")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if add {
-                    let a = new_app.trim().to_lowercase();
+                let r = field(ui, &mut self.new_app, 150.0, "app.exe");
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).clicked() || enter {
+                    let a = self.new_app.trim().to_lowercase();
                     if !a.is_empty() {
                         // ".exe" first: "notepad" must not be added beside "notepad.exe".
                         let a = if a.ends_with(".exe") { a } else { format!("{a}.exe") };
@@ -1064,31 +1520,31 @@ impl VietkeyTab {
                             c.excluded.push(a);
                         }
                     }
-                    new_app.clear();
+                    self.new_app.clear();
                 }
-                let recent = recent_apps();
-                let pick = egui::ComboBox::from_id_salt("vk-recent").selected_text(crate::i18n::t("Ứng dụng vừa dùng")).width(180.0);
-                pick.show_ui(ui, |ui| {
-                    if recent.is_empty() {
-                        ui.label(RichText::new(crate::i18n::t("Chưa có — hãy gõ thử ở ứng dụng khác")).color(p.fg3));
-                    }
-                    let fresh: Vec<&String> = recent.iter().filter(|a| !c.excluded.contains(a)).collect();
-                    for a in fresh {
-                        if ui.selectable_label(false, a).clicked() {
-                            c.excluded.push(a.clone());
-                        }
-                    }
-                });
+                let b = crate::kit::btn(ui, p, "chevron-down", crate::i18n::t("Chọn ứng dụng đang mở…"));
+                if b.clicked() {
+                    self.apps = running_apps();
+                    self.app_q.clear();
+                }
+                // Clicks inside (the search box, a pick) keep it open: several can be picked.
+                egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.app_picker(ui, p, c));
             });
             if c.per_app && !c.app_state.is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 hint(ui, p, "Trạng thái đã nhớ theo ứng dụng:");
+                ui.add_space(4.0);
                 let mut forget = None;
-                for (a, on) in &c.app_state {
+                let mut apps: Vec<(&String, &bool)> = c.app_state.iter().collect();
+                apps.sort();
+                for (a, on) in apps {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if *on { "V" } else { "E" }).family(crate::theme::semibold()).color(if *on { p.accent } else { p.fg3 }));
-                        ui.label(a);
-                        if ui.small_button(crate::i18n::t("Quên")).clicked() {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                        let fill = if *on { crate::kit::accent_bg(p) } else { p.bg3 };
+                        ui.painter().rect_filled(r, 5.0, fill);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if *on { "V" } else { "E" }, egui::FontId::new(12.0, crate::theme::semibold()), if *on { p.accent } else { p.fg2 });
+                        ui.label(RichText::new(a).color(p.fg));
+                        if crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Quên")).clicked() {
                             forget = Some(a.clone());
                         }
                     });
@@ -1100,15 +1556,67 @@ impl VietkeyTab {
         });
     }
 
+    /// The picker of apps to leave out: those with a window now, then those used lately.
+    fn app_picker(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
+        ui.set_min_width(260.0);
+        field(ui, &mut self.app_q, 250.0, crate::i18n::t("Tìm ứng dụng…"));
+        ui.add_space(4.0);
+        let q = self.app_q.trim().to_lowercase();
+        let open = app_choices(self.apps.clone(), &c.excluded);
+        let recent: Vec<String> = app_choices(recent_apps(), &c.excluded).into_iter().filter(|a| !open.contains(a)).collect();
+        let mut pick = None;
+        let mut any = false;
+        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            for (title, list) in [(crate::i18n::t("Đang mở"), &open), (crate::i18n::t("Vừa dùng"), &recent)] {
+                let list: Vec<&String> = list.iter().filter(|a| q.is_empty() || a.contains(&q)).collect();
+                if list.is_empty() {
+                    continue;
+                }
+                any = true;
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).size(11.5).color(p.fg3));
+                for a in list {
+                    if ui.selectable_label(false, a.as_str()).clicked() {
+                        pick = Some(a.clone());
+                    }
+                }
+            }
+            if !any {
+                ui.label(RichText::new(crate::i18n::t("Không có ứng dụng nào để chọn.")).color(p.fg3));
+            }
+        });
+        if let Some(a) = pick {
+            c.excluded.push(a);
+        }
+    }
+
     fn try_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &Config) {
         card(ui, p, "Gõ thử", |ui| {
-            if c.on && running() {
-                hint(ui, p, "Gõ vào ô dưới đây (bộ gõ đang chạy nên ô này cũng như mọi ứng dụng khác).");
+            // The box is an ordinary text box: the input method types into it as into any app,
+            // so it only shows marks while it runs (and DevSuite is not left out).
+            let left_out = c.excluded.contains(&own_exe());
+            let (dot, text) = if !running() {
+                (p.fg3, crate::i18n::t("Bộ gõ chưa chạy: ô này chỉ nhận chữ không dấu."))
+            } else if left_out {
+                (crate::kit::RED, crate::i18n::t("DevSuite đang nằm trong danh sách loại trừ nên ô này không có dấu."))
+            } else if !c.on {
+                (p.fg3, crate::i18n::t("Đang gõ tiếng Anh: bấm V ở trên hoặc phím chuyển để gõ thử."))
             } else {
-                hint(ui, p, "Bật tiếng Việt để gõ thử.");
-            }
+                (crate::kit::GREEN, crate::i18n::t("Gõ vào ô dưới đây: bộ gõ gửi chữ có dấu vào ô này như vào mọi ứng dụng khác."))
+            };
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+                ui.label(RichText::new(text).size(12.0).color(p.fg2));
+            });
             ui.add_space(6.0);
             ui.add(egui::TextEdit::multiline(&mut self.try_text).desired_rows(3).desired_width(f32::INFINITY).hint_text(if c.method == Method::Telex { "Vieejt Nam ddeepj quas!" } else { "Vie65t Nam d9e5p qua1!" }));
+            if !self.try_text.is_empty() {
+                ui.add_space(6.0);
+                if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                    self.try_text.clear();
+                }
+            }
             ui.add_space(8.0);
             let rows: &[(&str, &str)] = if c.method == Method::Telex {
                 &[("s f r x j", "sắc huyền hỏi ngã nặng"), ("z", "xoá dấu"), ("aa ee oo", "â ê ô"), ("aw ow uw w", "ă ơ ư ư"), ("dd", "đ"), ("gõ 2 lần", "bỏ dấu vừa đặt: ass → as")]
@@ -1128,41 +1636,108 @@ impl VietkeyTab {
     fn macros_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
         card(ui, p, "Gõ tắt", |ui| {
             ui.checkbox(&mut c.macros_on, crate::i18n::t("Bật gõ tắt (gõ từ tắt rồi Space hoặc dấu câu)"));
-            ui.add_space(6.0);
-            let mut remove = None;
-            // Both boxes in the same font, so their text sits on one line (the monospace line of
-            // the key box sat higher than the text beside it); the key box is wide enough for
-            // its hint ("abbreviation").
-            let key_w = 110.0;
-            let wide = (ui.available_width() - key_w - 110.0).max(140.0);
-            for (i, (k, v)) in c.macros.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add_sized([key_w, 24.0], egui::TextEdit::singleline(k));
-                    ui.add_sized([wide, 24.0], egui::TextEdit::singleline(v));
-                    if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add_sized([key_w, 24.0], egui::TextEdit::singleline(&mut self.new_key).hint_text(crate::i18n::t("từ tắt")));
-                ui.add_sized([wide, 24.0], egui::TextEdit::singleline(&mut self.new_val).hint_text(crate::i18n::t("thay bằng")));
-                if ui.button(crate::i18n::t("+ Thêm")).clicked() && !self.new_key.trim().is_empty() {
-                    c.macros.push((self.new_key.trim().to_string(), self.new_val.clone()));
-                    self.new_key.clear();
-                    self.new_val.clear();
+                // The search box takes what the two buttons leave (their width as kit::btn
+                // draws them: text, icon, gap and padding).
+                let gap = ui.spacing().item_spacing.x;
+                let (imp, exp) = (crate::i18n::t("Nhập"), crate::i18n::t("Xuất"));
+                let bw = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 15.0 + 7.0 + 24.0;
+                let w = (ui.available_width() - bw(imp) - bw(exp) - 2.0 * gap - 1.0).max(120.0);
+                field(ui, &mut self.macro_q, w, crate::i18n::t("Tìm từ tắt…"));
+                if crate::kit::btn(ui, p, "folder", imp).on_hover_text(crate::i18n::t("Thêm từ tắt từ tệp văn bản (mỗi dòng: từ tắt, Tab, thay bằng)")).clicked() {
+                    Self::import(ui.ctx(), c);
+                }
+                if crate::kit::btn(ui, p, "save", exp).on_hover_text(crate::i18n::t("Lưu các từ tắt ra tệp văn bản")).clicked() {
+                    Self::export(ui.ctx(), c);
+                }
+            });
+            ui.add_space(8.0);
+            let q = self.macro_q.trim().to_lowercase();
+            let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| q.is_empty() || c.macros[i].0.to_lowercase().contains(&q) || c.macros[i].1.to_lowercase().contains(&q)).collect();
+            let gap = ui.spacing().item_spacing.x;
+            let key_w = 120.0;
+            let wide = (ui.available_width() - key_w - 24.0 - 2.0 * gap).max(140.0);
+            ui.horizontal(|ui| {
+                ui.add_sized([key_w, 16.0], egui::Label::new(RichText::new(crate::i18n::t("Từ tắt")).size(11.5).color(p.fg3)));
+                ui.label(RichText::new(crate::i18n::t("Thay bằng")).size(11.5).color(p.fg3));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = if q.is_empty() { c.macros.len().to_string() } else { format!("{}/{}", shown.len(), c.macros.len()) };
+                    crate::kit::badge(ui, p, &n);
+                });
+            });
+            ui.add_space(2.0);
+            let mut remove = None;
+            egui::ScrollArea::vertical().id_salt("vk-macros").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                for &i in &shown {
+                    let (k, v) = &mut c.macros[i];
+                    ui.horizontal(|ui| {
+                        field(ui, k, key_w, "");
+                        field(ui, v, wide, "");
+                        if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if shown.is_empty() {
+                    let text = if c.macros.is_empty() { crate::i18n::t("Chưa có từ tắt nào.").to_string() } else { crate::i18n::tf(format!("Không có từ tắt nào khớp “{}”.", self.macro_q.trim())) };
+                    ui.label(RichText::new(text).size(12.0).color(p.fg3));
                 }
             });
             if let Some(i) = remove {
                 c.macros.remove(i);
             }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                field(ui, &mut self.new_key, key_w, crate::i18n::t("từ tắt"));
+                let r = field(ui, &mut self.new_val, wide - 70.0, crate::i18n::t("thay bằng"));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).clicked() || enter) && !self.new_key.trim().is_empty() {
+                    let k = self.new_key.trim().to_string();
+                    if k.chars().any(char::is_whitespace) {
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Error, crate::i18n::t("Từ tắt phải là một từ, không có dấu cách."));
+                    } else {
+                        add_macros(&mut c.macros, vec![(k, self.new_val.clone())]);
+                        self.new_key.clear();
+                        self.new_val.clear();
+                        self.macro_q.clear();
+                    }
+                }
+            });
         });
+    }
+
+    fn import(ctx: &egui::Context, c: &mut Config) {
+        let pick = rfd::FileDialog::new().set_title(crate::i18n::t("Nhập gõ tắt")).add_filter(crate::i18n::t("Tệp văn bản"), &["txt"]).add_filter(crate::i18n::t("Mọi tệp"), &["*"]).pick_file();
+        let Some(path) = pick else { return };
+        match std::fs::read(&path) {
+            Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không đọc được tệp: {e}"))),
+            Ok(b) => {
+                let list = parse_macros(&decode_text(&b));
+                if list.is_empty() {
+                    crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không thấy từ tắt nào trong tệp (mỗi dòng: từ tắt, Tab, thay bằng)."));
+                } else {
+                    let n = list.len();
+                    let (a, u) = add_macros(&mut c.macros, list);
+                    crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã đọc {n} từ tắt: {a} mới, {u} thay đổi.")));
+                }
+            }
+        }
+    }
+
+    fn export(ctx: &egui::Context, c: &Config) {
+        let pick = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất gõ tắt")).set_file_name("go-tat.txt").add_filter(crate::i18n::t("Tệp văn bản"), &["txt"]).save_file();
+        let Some(path) = pick else { return };
+        match std::fs::write(&path, export_macros(&c.macros)) {
+            Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {} từ tắt.", c.macros.len()))),
+            Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
+        }
     }
 
     fn convert_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(ui, p, "Chuyển đổi văn bản", |ui| {
             ui.add(egui::TextEdit::multiline(&mut self.conv).desired_rows(4).desired_width(f32::INFINITY));
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if crate::kit::btn(ui, p, "edit", crate::i18n::t("Bỏ dấu")).clicked() {
                     self.conv = vnengine::strip_marks(&self.conv);
@@ -1182,5 +1757,90 @@ impl VietkeyTab {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        let mut c = Config::default();
+        c.app_state.insert("code.exe".into(), true);
+        c
+    }
+
+    #[test]
+    fn a_switch_by_hotkey_survives_a_tab_edit_in_the_same_frame() {
+        let before = cfg();
+        // The tab changed the method...
+        let mut edited = before.clone();
+        edited.method = Method::Vni;
+        // ...while the hotkey turned Vietnamese off and the hook remembered an app.
+        let mut current = before.clone();
+        current.on = false;
+        current.app_state.insert("notepad.exe".into(), false);
+        let m = merge(&before, &edited, &current);
+        assert_eq!(m.method, Method::Vni);
+        assert!(!m.on);
+        assert_eq!(m.app_state.get("notepad.exe"), Some(&false));
+        assert_eq!(m.app_state.get("code.exe"), Some(&true));
+    }
+
+    #[test]
+    fn what_the_tab_changed_wins_and_nothing_else_moves() {
+        let before = cfg();
+        let mut edited = before.clone();
+        edited.on = false;
+        edited.macros.push(("hn".into(), "Hà Nội".into()));
+        edited.app_state.remove("code.exe");
+        let mut current = before.clone();
+        current.spell = false;
+        let m = merge(&before, &edited, &current);
+        assert!(!m.on);
+        assert!(!m.spell);
+        assert_eq!(m.macros.last().unwrap().1, "Hà Nội");
+        assert!(!m.app_state.contains_key("code.exe"));
+        // Nothing changed anywhere: the settings as they are now.
+        assert_eq!(merge(&before, &before, &current), current);
+    }
+
+    #[test]
+    fn abbreviations_go_out_and_come_back_the_same() {
+        let list = vec![("vn".to_string(), "Việt Nam".to_string()), ("sig".into(), "Thân mến,\nHiếu\t(DevSuite) C:\\x".into()), ("url".into(), "https://a.vn:8080/x=1".into())];
+        let text = export_macros(&list);
+        assert!(text.starts_with('#'));
+        assert_eq!(parse_macros(&text), list);
+    }
+
+    #[test]
+    fn abbreviation_files_of_other_input_methods_are_read() {
+        let text = "\u{feff}; UniKey macro\r\nko:không\r\nvn = Việt Nam\r\n\r\n# note\r\nbad key:x\r\n:empty\r\nko:không có\r\nhttp\thttp://a.b\r\nnosep\r\n";
+        let got = parse_macros(text);
+        assert_eq!(got, vec![("vn".to_string(), "Việt Nam".to_string()), ("ko".into(), "không có".into()), ("http".into(), "http://a.b".into())]);
+    }
+
+    #[test]
+    fn imported_abbreviations_add_or_replace() {
+        let mut list = vec![("vn".to_string(), "Việt Nam".to_string()), ("ko".into(), "không".into())];
+        let (a, u) = add_macros(&mut list, vec![("ko".into(), "không có".into()), ("vn".into(), "Việt Nam".into()), ("hn".into(), "Hà Nội".into())]);
+        assert_eq!((a, u), (1, 1));
+        assert_eq!(list, vec![("vn".to_string(), "Việt Nam".to_string()), ("ko".into(), "không có".into()), ("hn".into(), "Hà Nội".into())]);
+    }
+
+    #[test]
+    fn files_in_utf16_are_read() {
+        let mut b = vec![0xFF, 0xFE];
+        for u in "ko\tkhông".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text(&b), "ko\tkhông");
+        assert_eq!(decode_text("\u{feff}vn:Việt".as_bytes()), "vn:Việt");
+    }
+
+    #[test]
+    fn running_apps_are_offered_once_without_devsuite_or_those_left_out() {
+        let names = ["Code.exe", "chrome.exe", "chrome.exe", "DevSuite-native.exe", "TextInputHost.exe", "notepad.exe", "System"].map(String::from);
+        assert_eq!(app_choices(names, &["notepad.exe".to_string()]), vec!["chrome.exe".to_string(), "code.exe".into()]);
     }
 }

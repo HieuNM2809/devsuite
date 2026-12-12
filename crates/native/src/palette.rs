@@ -340,6 +340,12 @@ pub fn code_files() -> Vec<PathBuf> {
     v
 }
 
+/// Events that belong to whoever has the keyboard: while the palette is open they are held
+/// back from the tools drawn under it (Enter, arrows, Esc and typing must not reach them too).
+pub fn is_keyboard_event(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_))
+}
+
 // ---------- Drawing ----------
 
 enum Row<'a> {
@@ -391,8 +397,8 @@ impl PaletteUi {
         rows
     }
 
-    /// Draws the palette when open; returns the id of the chosen entry.
-    pub fn ui(&mut self, ctx: &egui::Context, p: &Palette, items: &[Item]) -> Option<String> {
+    /// Ctrl+K opens or closes the palette. Called before the tools draw, so they never see it.
+    pub fn toggle_key(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::K)) {
             if self.open {
                 self.close();
@@ -400,6 +406,10 @@ impl PaletteUi {
                 self.open = true;
             }
         }
+    }
+
+    /// Draws the palette when open; returns the id of the chosen entry.
+    pub fn ui(&mut self, ctx: &egui::Context, p: &Palette, items: &[Item]) -> Option<String> {
         if !self.open {
             return None;
         }
@@ -659,11 +669,11 @@ fn title_job(title: &str, hits: &[usize], p: &Palette) -> egui::text::LayoutJob 
     job
 }
 
-/// The presets as palette items (`theme:<id>`).
+/// The presets and the custom themes as palette items (`theme:<id>`).
 pub fn theme_items(current: &str) -> Vec<Item> {
-    theme::PRESETS
+    theme::all_themes()
         .iter()
-        .map(|t| Item::new(if t.dark { "moon" } else { "sun" }, crate::i18n::tf(format!("Giao diện: {}", t.label)), "", "", format!("theme:{}", t.id)).group("Giao diện").kw(if t.dark { "theme dark tối" } else { "theme light sáng" }).current(t.id == current))
+        .map(|t| Item::new(if t.dark { "moon" } else { "sun" }, crate::i18n::tf(format!("Giao diện: {}{}", if t.id.starts_with(theme::CUSTOM_PREFIX) { "★ " } else { "" }, t.label)), "", "", format!("theme:{}", t.id)).group("Giao diện").kw(if t.dark { "theme dark tối" } else { "theme light sáng" }).current(t.id == current))
         .collect()
 }
 
@@ -677,6 +687,16 @@ mod tests {
 
     fn titles(q: &str, items: &[Item], recent: &[String]) -> Vec<String> {
         rank(q, items, recent).into_iter().map(|(i, _, _)| items[i].title.clone()).collect()
+    }
+
+    #[test]
+    fn keyboard_events_are_told_apart() {
+        let key = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(is_keyboard_event(&key));
+        assert!(is_keyboard_event(&egui::Event::Text("a".into())));
+        assert!(is_keyboard_event(&egui::Event::Copy));
+        assert!(!is_keyboard_event(&egui::Event::PointerMoved(egui::pos2(1.0, 2.0))));
+        assert!(!is_keyboard_event(&egui::Event::WindowFocused(true)));
     }
 
     #[test]
