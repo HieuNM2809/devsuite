@@ -2985,9 +2985,9 @@ mod tests {
         let clear = transparent_svg(&svg);
         assert!(!clear.contains("mm-bg") && texts(&clear).contains("Tiêu đề"));
         let (img, _) = raster(&clear, 1.0, None).unwrap();
-        assert_eq!(img.pixels[0].a(), 0, "corner is see-through");
+        assert_eq!(img.pixels()[0].a(), 0, "corner is see-through");
         let (img, _) = raster(&svg, 1.0, Some(bg)).unwrap();
-        assert_eq!(img.pixels[0].a(), 255);
+        assert_eq!(img.pixels()[0].a(), 255);
         let mut l = look("auto", "");
         l.transparent = true;
         assert!(!to_svg(code, &l).unwrap().0.contains("mm-bg"));
