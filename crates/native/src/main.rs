@@ -1730,8 +1730,8 @@ mod shell_tests {
         // About 5.4 px per char at 10.5 px, in proportion below.
         let measure = |t: &str, s: f32| t.chars().count() as f32 * s * 0.52;
         assert_eq!(fit_label("Code", 52.0, measure), (10.5, "Code".to_string()));
-        // "Vietnamese": 54.6 px at 10.5, 49.4 at 9.5.
-        assert_eq!(fit_label("Vietnamese", 52.0, measure), (9.5, "Vietnamese".to_string()));
+        // "Vietnamese": 54.6 px at 10.5, 52.0 at 10.0.
+        assert_eq!(fit_label("Vietnamese", 52.0, measure), (10.0, "Vietnamese".to_string()));
         let (size, text) = fit_label("A very long tool name", 52.0, measure);
         assert_eq!(size, 9.0);
         assert!(text.ends_with('…') && measure(&text, 9.0) <= 52.0);
