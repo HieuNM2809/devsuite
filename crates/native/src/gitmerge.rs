@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 
+use crate::kit;
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -20,6 +21,17 @@ pub enum Seg {
     Conflict { ours: String, base: Option<String>, theirs: String, ours_name: String, theirs_name: String, pick: Pick },
 }
 
+/// A change that throws work away, waiting for the user to confirm it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    /// "Take all ours / theirs" over a hand-edited result.
+    All(Pick),
+    /// One conflict's pick over a hand-edited result: (conflict index, pick).
+    One(usize, Pick),
+    /// Leave with choices or edits not saved.
+    Back,
+}
+
 pub struct Merge {
     pub path: String,
     pub segs: Vec<Seg>,
@@ -27,6 +39,11 @@ pub struct Merge {
     pub manual: bool,
     pub result_tab: bool,
     pub crlf: bool,
+    /// The current conflict (0-based, among conflicts only) for next / previous.
+    cur: usize,
+    /// Scroll the current conflict into view on the next frame.
+    scroll: bool,
+    ask: Option<Ask>,
 }
 
 pub enum Out {
@@ -119,21 +136,62 @@ pub fn build(segs: &[Seg]) -> String {
     out
 }
 
+/// Conflict blocks still marked in a text (hand-edited results): its "<<<<<<<" lines.
+pub fn marker_count(text: &str) -> usize {
+    text.lines().filter(|l| marker(l, "<<<<<<<")).count()
+}
+
+/// The conflict after (or before) `cur` among `total`, going round at the ends.
+fn step(cur: usize, total: usize, forward: bool) -> usize {
+    match total {
+        0 => 0,
+        _ if forward => (cur + 1) % total,
+        _ => (cur + total - 1) % total,
+    }
+}
+
+/// The next conflict without a pick after `from` (going round), if any other is left.
+fn next_open(picks: &[Pick], from: usize) -> Option<usize> {
+    let n = picks.len();
+    (1..n).map(|k| (from + k) % n).find(|&i| picks[i] == Pick::None)
+}
+
 impl Merge {
     pub fn open(repo: &str, path: &str) -> Result<Self, String> {
-        let full = std::path::Path::new(repo).join(path.replace('/', "\\"));
+        let full = std::path::Path::new(repo).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let raw = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        Ok(Self::from_text(path, &raw))
+    }
+
+    fn from_text(path: &str, raw: &str) -> Self {
         let crlf = raw.contains("\r\n");
         let text = raw.replace("\r\n", "\n");
         let segs = parse(&text);
         let result = build(&segs);
-        Ok(Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf })
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None }
+    }
+
+    fn picks(&self) -> Vec<Pick> {
+        self.segs.iter().filter_map(|s| if let Seg::Conflict { pick, .. } = s { Some(*pick) } else { None }).collect()
     }
 
     fn counts(&self) -> (usize, usize) {
-        let total = self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).count();
-        let done = self.segs.iter().filter(|s| matches!(s, Seg::Conflict { pick, .. } if *pick != Pick::None)).count();
-        (done, total)
+        let picks = self.picks();
+        (picks.iter().filter(|p| **p != Pick::None).count(), picks.len())
+    }
+
+    /// Conflicts not resolved yet: unpicked ones, or the marked blocks left in a hand-edited result.
+    fn remaining(&self) -> usize {
+        if self.manual {
+            marker_count(&self.result)
+        } else {
+            self.picks().iter().filter(|p| **p == Pick::None).count()
+        }
+    }
+
+    /// Something would be lost by leaving: a pick made or the result edited by hand.
+    fn dirty(&self) -> bool {
+        self.manual || self.picks().iter().any(|p| *p != Pick::None)
     }
 
     fn set_all(&mut self, p: Pick) {
@@ -143,6 +201,54 @@ impl Merge {
             }
         }
         self.rebuild();
+    }
+
+    /// Sets (or, when it is already set, clears) conflict `i`'s pick, then moves on to the next
+    /// conflict still open.
+    fn set_one(&mut self, i: usize, p: Pick) {
+        let mut picked = false;
+        if let Some(Seg::Conflict { pick, .. }) = self.segs.iter_mut().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i) {
+            *pick = if *pick == p { Pick::None } else { p };
+            picked = *pick != Pick::None;
+        }
+        self.rebuild();
+        self.cur = i;
+        if picked {
+            if let Some(n) = next_open(&self.picks(), i) {
+                self.cur = n;
+                self.scroll = true;
+            }
+        }
+    }
+
+    /// Runs `a` now, or asks first when it would throw away hand edits (or unsaved work, for Back).
+    fn request(&mut self, a: Ask) -> Option<Out> {
+        let ask = match a {
+            Ask::Back => self.dirty(),
+            _ => self.manual,
+        };
+        if ask {
+            self.ask = Some(a);
+            None
+        } else {
+            self.apply(a)
+        }
+    }
+
+    fn apply(&mut self, a: Ask) -> Option<Out> {
+        match a {
+            Ask::All(p) => self.set_all(p),
+            Ask::One(i, p) => self.set_one(i, p),
+            Ask::Back => return Some(Out::Close),
+        }
+        None
+    }
+
+    fn go(&mut self, forward: bool) {
+        let total = self.counts().1;
+        self.cur = step(self.cur.min(total.saturating_sub(1)), total, forward);
+        self.scroll = true;
+        self.result_tab = false;
     }
 
     fn rebuild(&mut self) {
@@ -161,52 +267,195 @@ impl Merge {
 
 const OURS: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 const THEIRS: Color32 = Color32::from_rgb(0x38, 0x8b, 0xfd);
+const BOTH: Color32 = Color32::from_rgb(0x89, 0x57, 0xe5);
+const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
+
+fn pick_color(p: Pick) -> Color32 {
+    match p {
+        Pick::Ours => OURS,
+        Pick::Theirs => THEIRS,
+        Pick::Both | Pick::BothRev => BOTH,
+        Pick::None => AMBER,
+    }
+}
+
+fn pick_label(p: Pick) -> &'static str {
+    match p {
+        Pick::Ours => crate::i18n::t("Của mình"),
+        Pick::Theirs => crate::i18n::t("Của họ"),
+        Pick::Both => crate::i18n::t("Cả hai"),
+        Pick::BothRev => crate::i18n::t("Cả hai (họ trước)"),
+        Pick::None => crate::i18n::t("Chưa chọn"),
+    }
+}
+
+/// A 30 px toggle button in a side's colour: outlined, filled while chosen.
+fn pick_btn(ui: &mut egui::Ui, p: &Palette, label: &str, color: Color32, on: bool) -> egui::Response {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(tw + 22.0, 30.0), egui::Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let fill = if on { color } else { color.gamma_multiply(0.06 + 0.12 * h) };
+    ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0, if on { color } else { color.gamma_multiply(0.55 + 0.45 * h) }), egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, if on { Color32::WHITE } else { kit::mix(p.fg, color, 0.55) });
+    resp
+}
+
+/// A small rounded label: text on a tint of `color`.
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new().fill(color.gamma_multiply(0.16)).corner_radius(9).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+        ui.label(RichText::new(text).size(11.5).color(color).family(crate::theme::semibold()));
+    });
+}
 
 fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen: bool) {
-    let fill = if chosen { edge.gamma_multiply(0.16) } else { p.bg2 };
-    egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+    let fill = if chosen { edge.gamma_multiply(if p.dark { 0.18 } else { 0.10 }) } else { p.bg2 };
+    let r = egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let t = if text.is_empty() { crate::i18n::t("(trống)") } else { text.trim_end_matches('\n') };
         ui.label(RichText::new(t).monospace().size(12.5).color(if text.is_empty() { p.fg3 } else { p.fg }));
     });
+    // The side's colour as a bar down the left edge.
+    let rr = r.response.rect;
+    ui.painter().rect_filled(egui::Rect::from_min_max(rr.min + egui::vec2(1.0, 1.0), egui::pos2(rr.left() + 4.0, rr.bottom() - 1.0)), egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, edge.gamma_multiply(if chosen { 1.0 } else { 0.6 }));
+}
+
+/// The confirmation for an `Ask`; returns the answer once given (true = go ahead).
+fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
+    let mut answer = None;
+    let (title, text, ok) = match a {
+        Ask::All(pk) => (
+            crate::i18n::t("Ghi đè kết quả đã sửa tay?"),
+            crate::i18n::tf(format!("Bạn đã sửa tay tab Kết quả. Lấy hết {} sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.", pick_label(pk).to_lowercase())),
+            crate::i18n::t("Ghi đè"),
+        ),
+        Ask::One(..) => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
+        Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
+    };
+    let r = egui::Modal::new(egui::Id::NULL.with("git-merge-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap());
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let go = egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
+            if ui.add(go).clicked() {
+                answer = Some(true);
+            }
+            if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if r.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    answer
 }
 
 /// Draws the editor. Returns Close or Save(text) when the user acts.
 pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<Out> {
     let mut out = None;
-    let (done, total) = m.counts();
-    let unresolved_markers = m.result.lines().any(|l| marker(l, "<<<<<<<") || marker(l, ">>>>>>>"));
-    ui.horizontal(|ui| {
-        if ui.button(crate::i18n::t("← Quay lại")).clicked() {
-            out = Some(Out::Close);
+    if let Some(a) = m.ask {
+        match ask_ui(ui.ctx(), p, m, a) {
+            Some(true) => {
+                m.ask = None;
+                // Confirmed: no second question.
+                out = m.apply(a);
+            }
+            Some(false) => m.ask = None,
+            None => {}
         }
-        ui.label(RichText::new(crate::i18n::t("Gộp 3 bên")).family(crate::theme::semibold()).size(15.0));
-        ui.label(RichText::new(&m.path).color(p.fg2));
-        ui.add_space(8.0);
-        let c = if done == total { OURS } else { Color32::from_rgb(0xd2, 0x99, 0x22) };
-        ui.label(RichText::new(crate::i18n::tf(format!("{done}/{total} xung đột đã chọn"))).color(c).size(12.5));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let save = ui.add_enabled(!busy && !unresolved_markers, egui::Button::new(RichText::new(crate::i18n::t("Lưu & đánh dấu đã giải quyết")).color(Color32::WHITE)).fill(p.accent));
-            let save = if unresolved_markers { save.on_disabled_hover_text(crate::i18n::t("Kết quả vẫn còn dấu xung đột <<<<<<< / >>>>>>>")) } else { save };
-            if save.clicked() {
-                out = Some(Out::Save(m.final_text()));
+    }
+    let (done, total) = m.counts();
+    let remaining = m.remaining();
+    let unresolved_markers = marker_count(&m.result) > 0;
+    // Keyboard: F7 / Shift+F7 and Alt+↓ / Alt+↑ move between conflicts.
+    if m.ask.is_none() && total > 0 {
+        let (next, prev) = ui.input_mut(|i| {
+            let prev = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
+            let next = i.consume_key(egui::Modifiers::NONE, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
+            (next, prev)
+        });
+        if next {
+            m.go(true);
+        } else if prev {
+            m.go(false);
+        }
+    }
+    // Header: back, title and file, the bulk picks and save.
+    egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if kit::btn(ui, p, "chevron-left", crate::i18n::t("Quay lại")).on_hover_text(crate::i18n::t("Về danh sách thay đổi (hỏi trước nếu còn lựa chọn chưa lưu)")).clicked() {
+                out = m.request(Ask::Back);
             }
-            if ui.button(crate::i18n::t("Lấy hết của họ")).clicked() {
-                m.set_all(Pick::Theirs);
-            }
-            if ui.button(crate::i18n::t("Lấy hết của mình")).clicked() {
-                m.set_all(Pick::Ours);
-            }
+            crate::icons::show(ui, "merge", 16.0, p.accent);
+            ui.label(RichText::new(crate::i18n::t("Gộp 3 bên")).family(crate::theme::bold()).size(15.0));
+            // Right side first, so the path gets what is left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.add_enabled(!busy && !unresolved_markers, kit::primary(crate::i18n::t("Lưu & đánh dấu đã giải quyết"), p).min_size(egui::vec2(0.0, 30.0)));
+                let save = if unresolved_markers {
+                    save.on_disabled_hover_text(crate::i18n::t("Kết quả vẫn còn dấu xung đột <<<<<<< / >>>>>>>"))
+                } else if busy {
+                    save.on_disabled_hover_text(crate::i18n::t("Đang chạy…"))
+                } else {
+                    save
+                };
+                if save.clicked() {
+                    out = Some(Out::Save(m.final_text()));
+                }
+                if total > 0 {
+                    if pick_btn(ui, p, crate::i18n::t("Lấy hết của họ"), THEIRS, false).on_hover_text(crate::i18n::t("Chọn bản của họ cho mọi xung đột")).clicked() {
+                        let _ = m.request(Ask::All(Pick::Theirs));
+                    }
+                    if pick_btn(ui, p, crate::i18n::t("Lấy hết của mình"), OURS, false).on_hover_text(crate::i18n::t("Chọn bản của mình cho mọi xung đột")).clicked() {
+                        let _ = m.request(Ask::All(Pick::Ours));
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let room = ui.available_width() - 4.0;
+                    let shown = kit::elide(ui, &m.path, room, 13.0);
+                    let r = ui.label(RichText::new(&shown).color(p.fg2));
+                    if shown != m.path {
+                        r.on_hover_text(&m.path);
+                    }
+                });
+            });
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    // Second row: view tabs, conflict navigation and the counters.
     ui.horizontal(|ui| {
-        crate::kit::tabs(ui, p, &mut m.result_tab, &[(false, crate::i18n::t("Xung đột")), (true, crate::i18n::t("Kết quả"))]);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        kit::tabs(ui, p, &mut m.result_tab, &[(false, crate::i18n::t("Xung đột")), (true, crate::i18n::t("Kết quả"))]);
+        if total > 0 {
+            ui.add_space(6.0);
+            if kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Xung đột trước (Shift+F7, Alt+↑)")).clicked() {
+                m.go(false);
+            }
+            ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", m.cur.min(total - 1) + 1))).size(12.5).color(p.fg2));
+            if kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Xung đột sau (F7, Alt+↓)")).clicked() {
+                m.go(true);
+            }
+            ui.add_space(6.0);
+            if remaining == 0 {
+                chip(ui, crate::i18n::t("Đã giải quyết hết"), OURS);
+            } else {
+                chip(ui, &crate::i18n::tf(format!("Còn {remaining} xung đột")), AMBER);
+            }
+            if !m.manual {
+                ui.label(RichText::new(crate::i18n::tf(format!("{done}/{total} đã chọn"))).size(12.0).color(p.fg3));
+            }
+        }
         if m.manual {
-            ui.label(RichText::new(crate::i18n::t("Đã sửa tay — chọn lại ở tab Xung đột sẽ ghi đè")).size(12.0).color(p.fg3));
+            chip(ui, crate::i18n::t("Đã sửa tay"), p.accent);
+            ui.label(RichText::new(crate::i18n::t("chọn lại ở tab Xung đột sẽ hỏi trước khi ghi đè")).size(12.0).color(p.fg3));
         }
     });
-    ui.separator();
+    ui.add_space(4.0);
     if m.result_tab {
         egui::ScrollArea::vertical().id_salt("merge-result").auto_shrink(false).show(ui, |ui| {
             let r = ui.add(egui::TextEdit::multiline(&mut m.result).code_editor().desired_width(f32::INFINITY).desired_rows(30));
@@ -216,10 +465,23 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         });
         return out;
     }
-    let mut changed = false;
+    if total == 0 {
+        kit::empty_state(
+            ui,
+            p,
+            "merge",
+            RichText::new(crate::i18n::t("Không có dấu xung đột trong file này")).family(crate::theme::semibold()).size(15.0),
+            crate::i18n::t("Có thể một bên đã xoá hoặc đổi tên file. Lưu để đánh dấu đã giải quyết, hoặc chọn bản của mình / của họ từ menu chuột phải của file."),
+            |_| {},
+        );
+        return out;
+    }
+    let mut chosen: Option<(usize, Pick)> = None;
+    let cur = m.cur.min(total - 1);
+    let mut scroll = std::mem::take(&mut m.scroll);
     let mut n = 0;
     egui::ScrollArea::vertical().id_salt("merge-hunks").auto_shrink(false).show(ui, |ui| {
-        for s in &mut m.segs {
+        for s in &m.segs {
             match s {
                 Seg::Same(t) => {
                     let lines: Vec<&str> = t.trim_end_matches('\n').split('\n').collect();
@@ -237,36 +499,65 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     }
                 }
                 Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick } => {
+                    let i = n;
                     n += 1;
+                    let here = i == cur;
                     ui.add_space(6.0);
-                    egui::Frame::new().stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    let edge = if here { p.accent } else if *pick == Pick::None { AMBER.gamma_multiply(0.7) } else { p.border };
+                    let fr = egui::Frame::new().fill(p.bg).stroke(Stroke::new(if here { 2.0 } else { 1.0 }, edge)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {n}"))).family(crate::theme::semibold()));
-                            for (label, v) in [(crate::i18n::t("Của mình"), Pick::Ours), (crate::i18n::t("Của họ"), Pick::Theirs), (crate::i18n::t("Cả hai"), Pick::Both), (crate::i18n::t("Cả hai (họ trước)"), Pick::BothRev)] {
-                                if ui.selectable_label(*pick == v, label).clicked() {
-                                    *pick = if *pick == v { Pick::None } else { v };
-                                    changed = true;
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", i + 1))).family(crate::theme::semibold()));
+                            chip(ui, pick_label(*pick), pick_color(*pick));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // Right to left: the reading order is ours, theirs, both, both (theirs first).
+                                for (label, v, c) in [(crate::i18n::t("Cả hai (họ trước)"), Pick::BothRev, BOTH), (crate::i18n::t("Cả hai"), Pick::Both, BOTH), (crate::i18n::t("Của họ"), Pick::Theirs, THEIRS), (crate::i18n::t("Của mình"), Pick::Ours, OURS)] {
+                                    let tip = if *pick == v { crate::i18n::t("Nhấp lần nữa để bỏ chọn") } else { crate::i18n::t("Dùng phần này trong kết quả") };
+                                    if pick_btn(ui, p, label, c, *pick == v).on_hover_text(tip).clicked() {
+                                        chosen = Some((i, v));
+                                    }
                                 }
-                            }
+                            });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.columns(2, |cols| {
                             let on = |a: Pick| *pick == a || *pick == Pick::Both || *pick == Pick::BothRev;
-                            cols[0].label(RichText::new(format!("● {} {}", crate::i18n::t("Của mình"), if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() })).size(12.0).color(OURS));
+                            let side = |ui: &mut egui::Ui, title: &str, name: &str, c: Color32| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(RichText::new("●").size(11.0).color(c));
+                                    ui.label(RichText::new(title).size(12.0).color(c).family(crate::theme::semibold()));
+                                    let room = ui.available_width();
+                                    let shown = kit::elide(ui, name, room, 12.0);
+                                    let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg3));
+                                    if shown != name {
+                                        r.on_hover_text(name);
+                                    }
+                                });
+                            };
+                            side(&mut cols[0], crate::i18n::t("Của mình"), if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() }, OURS);
                             code_block(&mut cols[0], p, ours, OURS, on(Pick::Ours));
-                            cols[1].label(RichText::new(format!("● {} {}", crate::i18n::t("Của họ"), theirs_name)).size(12.0).color(THEIRS));
+                            side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS);
                             code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs));
                         });
                         if let Some(b) = base {
-                            ui.collapsing(crate::i18n::t("Bản gốc (base)"), |ui| code_block(ui, p, b, p.fg3, false));
+                            ui.add_space(4.0);
+                            ui.collapsing(RichText::new(crate::i18n::t("Bản gốc (base)")).size(12.0).color(p.fg2), |ui| code_block(ui, p, b, p.fg3, false));
                         }
                     });
+                    if here && scroll {
+                        ui.scroll_to_rect(fr.response.rect, Some(egui::Align::TOP));
+                        scroll = false;
+                    }
                 }
             }
         }
     });
-    if changed {
-        m.rebuild();
+    if let Some((i, v)) = chosen {
+        m.cur = i;
+        if out.is_none() {
+            out = m.request(Ask::One(i, v));
+        }
     }
     out
 }
@@ -274,6 +565,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWO: &str = "a\n<<<<<<< HEAD\no1\n=======\nt1\n>>>>>>> feat\nb\n<<<<<<< HEAD\no2\n=======\nt2\n>>>>>>> feat\nc\n";
 
     #[test]
     fn parses_and_builds() {
@@ -289,5 +582,95 @@ mod tests {
             *pick = Pick::Theirs;
         }
         assert_eq!(build(&s), "a\ntheirs\nz\n");
+    }
+
+    #[test]
+    fn counts_markers() {
+        assert_eq!(marker_count(TWO), 2);
+        assert_eq!(marker_count("a\n<<<<<<<< not a marker\n"), 0);
+        assert_eq!(marker_count("<<<<<<<\nx\n"), 1);
+        assert_eq!(marker_count(""), 0);
+    }
+
+    #[test]
+    fn steps_round_the_ends() {
+        assert_eq!(step(0, 3, true), 1);
+        assert_eq!(step(2, 3, true), 0);
+        assert_eq!(step(0, 3, false), 2);
+        assert_eq!(step(0, 0, true), 0);
+        assert_eq!(step(0, 1, false), 0);
+    }
+
+    #[test]
+    fn finds_the_next_open_conflict() {
+        use Pick::*;
+        assert_eq!(next_open(&[Ours, None, None], 0), Some(1));
+        assert_eq!(next_open(&[None, Ours, Theirs], 1), Some(0));
+        assert_eq!(next_open(&[Ours, Theirs], 0), Option::None);
+        assert_eq!(next_open(&[None], 0), Option::None);
+        assert_eq!(next_open(&[], 0), Option::None);
+    }
+
+    #[test]
+    fn remaining_and_dirty() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        assert_eq!((m.remaining(), m.dirty()), (2, false));
+        m.set_one(0, Pick::Ours);
+        assert_eq!((m.remaining(), m.dirty(), m.cur), (1, true, 1));
+        // Picking it again clears it.
+        m.set_one(0, Pick::Ours);
+        assert_eq!((m.remaining(), m.dirty()), (2, false));
+        // A hand edit counts the markers left in the text.
+        m.result = "a\nmine\nb\n<<<<<<< HEAD\no2\n=======\nt2\n>>>>>>> feat\nc\n".into();
+        m.manual = true;
+        assert_eq!((m.remaining(), m.dirty()), (1, true));
+    }
+
+    #[test]
+    fn asks_before_overwriting_hand_edits() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        // Nothing edited by hand: takes effect at once.
+        assert!(m.request(Ask::All(Pick::Theirs)).is_none());
+        assert_eq!(m.result, "a\nt1\nb\nt2\nc\n");
+        assert!(m.ask.is_none());
+        m.result.push_str("edited\n");
+        m.manual = true;
+        assert!(m.request(Ask::All(Pick::Ours)).is_none());
+        assert_eq!(m.ask, Some(Ask::All(Pick::Ours)));
+        assert!(m.result.ends_with("edited\n"), "kept until confirmed");
+        assert!(m.request(Ask::One(0, Pick::Ours)).is_none());
+        assert_eq!(m.ask, Some(Ask::One(0, Pick::Ours)));
+        // Confirmed.
+        m.ask = None;
+        assert!(m.apply(Ask::All(Pick::Ours)).is_none());
+        assert_eq!((m.result.as_str(), m.manual), ("a\no1\nb\no2\nc\n", false));
+    }
+
+    #[test]
+    fn back_asks_only_with_unsaved_work() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        assert!(matches!(m.request(Ask::Back), Some(Out::Close)));
+        m.set_one(1, Pick::Both);
+        assert!(m.request(Ask::Back).is_none());
+        assert_eq!(m.ask, Some(Ask::Back));
+        assert!(matches!(m.apply(Ask::Back), Some(Out::Close)));
+    }
+
+    #[test]
+    fn navigation_wraps_and_leaves_the_result_tab() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        m.result_tab = true;
+        m.go(false);
+        assert_eq!((m.cur, m.result_tab, m.scroll), (1, false, true));
+        m.go(true);
+        assert_eq!(m.cur, 0);
+    }
+
+    #[test]
+    fn keeps_crlf() {
+        let m = Merge::from_text("f.txt", "a\r\n<<<<<<< HEAD\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\n");
+        assert!(m.crlf);
+        assert_eq!(m.remaining(), 1);
+        assert!(m.final_text().contains("\r\nx\r\n"));
     }
 }
