@@ -781,6 +781,11 @@ const HTML_INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "img", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
 ];
 
+/// How deep elements (XML/HTML), YAML blocks and query-string keys may nest. The printers and
+/// the tree's drop recurse once per level, so a pasted wall of unclosed tags must stop here rather
+/// than overflow the worker's stack (a stack overflow kills the process; catch_unwind cannot help).
+const MAX_DEPTH: usize = 200;
+
 fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
     let n = src.len();
     let mut i = 0;
@@ -959,6 +964,9 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                     if html && HTML_SELF_ENDING.contains(&lname.as_str()) && stack.last().is_some_and(|(e, _)| e.name.eq_ignore_ascii_case(&lname)) {
                         let (prev, _) = stack.pop().unwrap();
                         add(&mut stack, &mut root, XN::El(prev));
+                    }
+                    if stack.len() >= MAX_DEPTH {
+                        return Err(FmtError::at(src, start, t("Lồng quá sâu")));
                     }
                     stack.push((el, start));
                     i = j;
@@ -1671,6 +1679,8 @@ struct Yp {
     i: usize,
     /// Char offset of each line in the source, for the cursor.
     starts: Vec<usize>,
+    /// How many node() calls are open (see MAX_DEPTH).
+    depth: usize,
 }
 
 fn insignificant(text: &str) -> bool {
@@ -1957,6 +1967,17 @@ impl Yp {
     }
 
     fn node(&mut self, ind: usize) -> Result<J, FmtError> {
+        if self.depth >= MAX_DEPTH {
+            let l = &self.ls[self.i];
+            return Err(self.err(l.no, l.ind + 1, t("Lồng quá sâu")));
+        }
+        self.depth += 1;
+        let r = self.node_at(ind);
+        self.depth -= 1;
+        r
+    }
+
+    fn node_at(&mut self, ind: usize) -> Result<J, FmtError> {
         let body = self.body();
         if is_dash(&body) {
             return self.seq(ind);
@@ -2330,7 +2351,7 @@ pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
         let ind = raw.chars().take_while(|&c| c == ' ').count();
         ls.push(YLine { no: k + 1, ind, text: raw[ind..].to_string() });
     }
-    let mut y = Yp { ls, i: 0, starts };
+    let mut y = Yp { ls, i: 0, starts, depth: 0 };
     y.prepare()?;
     y.skip();
     if y.i >= y.ls.len() {
@@ -2619,7 +2640,11 @@ fn multipart_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
             Some(f) => J::Str(format!("@{f}")),
             None => J::Str(body.join("\n")),
         };
-        qs_insert(&mut root, &key_path(&name), v);
+        let path = key_path(&name);
+        if path.len() > MAX_DEPTH {
+            return Err(FmtError::at(&chars, starts[part_line], t("Lồng quá sâu")));
+        }
+        qs_insert(&mut root, &path, v);
         if k < lines.len() && lines[k].trim() == end {
             break;
         }
@@ -2674,7 +2699,11 @@ pub fn qs_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
             if key.is_empty() {
                 return Err(FmtError::at(&chars, x, t("Thiếu tên tham số trước '='")));
             }
-            qs_insert(&mut root, &key_path(&key), J::Str(val));
+            let path = key_path(&key);
+            if path.len() > MAX_DEPTH {
+                return Err(FmtError::at(&chars, x, t("Lồng quá sâu")));
+            }
+            qs_insert(&mut root, &path, J::Str(val));
         }
         a = b + 1;
     }
@@ -2904,7 +2933,7 @@ fn save_opts(o: &Opts) {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
-        let _ = std::fs::write(saved_path(), t);
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 
@@ -2944,6 +2973,8 @@ impl State {
             let (done_tx, done) = channel::<Done>();
             std::thread::Builder::new()
                 .name("tb-format".into())
+                // Room for deep JSON (512 levels) and the other nested formats.
+                .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     while let Ok(mut job) = jobs.recv() {
                         while let Ok(j) = jobs.try_recv() {
@@ -3575,5 +3606,31 @@ mod tests {
                 assert!(run(sample(&o), &o).is_ok(), "{fmt:?} {flip}");
             }
         }
+    }
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let deep = |e: Result<String, FmtError>| e.unwrap_err().msg == t("Lồng quá sâu");
+        // YAML: a long "- - - …" line, and keys nested one space deeper on each line.
+        assert!(deep(yaml_to_json(&"- ".repeat(50_000), Indent::Two)));
+        let stairs: String = (0..5_000).map(|k| format!("{}k:
+", " ".repeat(k))).collect();
+        assert!(deep(yaml_to_json(&stairs, Indent::Two)));
+        assert!(yaml_to_json(&format!("{}x", "- ".repeat(150)), Indent::Two).is_ok());
+        // XML / HTML: unclosed tags.
+        let tags = "<b>".repeat(20_000);
+        assert!(deep(markup_pretty(&tags, true, Indent::Two)));
+        assert!(deep(markup_minify(&tags, true)));
+        assert!(deep(markup_pretty(&format!("{}x{}", "<a>".repeat(20_000), "</a>".repeat(20_000)), false, Indent::Two)));
+        assert!(markup_pretty(&format!("{}x{}", "<a>".repeat(150), "</a>".repeat(150)), false, Indent::Two).is_ok());
+        // Query string and form data keys.
+        assert!(deep(qs_to_json(&format!("a{}=1", "[x]".repeat(50_000)), Indent::Two)));
+        let body = format!("--B
+Content-Disposition: form-data; name="a{}"
+
+v
+--B--
+", "[x]".repeat(50_000));
+        assert!(deep(qs_to_json(&body, Indent::Two)));
+        assert!(qs_to_json(&format!("a{}=1", "[x]".repeat(150)), Indent::Two).is_ok());
     }
 }
