@@ -893,6 +893,12 @@ pub fn keep_response(r: &Value) -> Value {
             r["body"] = json!(format!("{}\n… (cut at 64 KB in history)", &b[..cut]));
         }
     }
+    // An image's bytes stay only when small.
+    if r["bodyB64"].as_str().is_some_and(|b| b.len() > BODY_KEEP) {
+        if let Some(o) = r.as_object_mut() {
+            o.remove("bodyB64");
+        }
+    }
     r
 }
 
@@ -1610,8 +1616,14 @@ fn unicode_escape(s: &str) -> Option<(char, usize)> {
 /// written and `{{variables}}` outside strings stay. With `decode`, `\u00e9`-style escapes of
 /// non-ASCII characters show as the characters. None when brackets or quotes do not balance.
 pub fn pretty_json(s: &str, decode: bool) -> Option<String> {
+    pretty_json_max(s, decode, usize::MAX)
+}
+
+/// `pretty_json` that stops once the text passes `max` bytes (for display: a huge body is not
+/// re-indented past what is shown). Cut text is returned as is, unchecked.
+pub fn pretty_json_max(s: &str, decode: bool, max: usize) -> Option<String> {
     let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let mut out = String::with_capacity((s.len() + s.len() / 3).min(max.saturating_add(64)));
     let mut stack: Vec<u8> = vec![];
     let nl = |out: &mut String, depth: usize| {
         out.push('\n');
@@ -1621,6 +1633,9 @@ pub fn pretty_json(s: &str, decode: bool) -> Option<String> {
     };
     let mut i = 0;
     while i < b.len() {
+        if out.len() > max {
+            return Some(out);
+        }
         let c = b[i];
         match c {
             b'"' => {
@@ -1926,7 +1941,10 @@ fn parse_path(path: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-fn deep<'a>(v: &'a Value, name: Option<&str>, out: &mut Vec<&'a Value>) {
+fn deep<'a>(v: &'a Value, name: Option<&str>, out: &mut Vec<&'a Value>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
     if let (Some(n), Some(o)) = (name, v.as_object()) {
         if let Some(x) = o.get(n) {
             out.push(x);
@@ -1938,17 +1956,52 @@ fn deep<'a>(v: &'a Value, name: Option<&str>, out: &mut Vec<&'a Value>) {
         _ => return,
     };
     for k in kids {
+        if out.len() >= limit {
+            return;
+        }
         if name.is_none() {
             out.push(k);
         }
-        deep(k, name, out);
+        deep(k, name, out, limit);
     }
+}
+
+/// At most this many values from a JSONPath query.
+pub const QUERY_MAX: usize = 2_000;
+/// At most this many JSON values (counted through every level) copied out of a query.
+pub const QUERY_NODES: usize = 400_000;
+
+/// The number of values in `v` (itself and everything inside), counting no further than `budget`.
+fn weight(v: &Value, budget: usize) -> usize {
+    let mut n = 1;
+    let kids: Box<dyn Iterator<Item = &Value>> = match v {
+        Value::Object(o) => Box::new(o.values()),
+        Value::Array(a) => Box::new(a.iter()),
+        _ => return 1,
+    };
+    for k in kids {
+        if n >= budget {
+            break;
+        }
+        n += weight(k, budget - n);
+    }
+    n
 }
 
 /// A small JSONPath: `$`, `.name`, `['name']`, `[n]` (negative counts from the end), `[*]` /
 /// `.*`, and `..name` / `..*` at any depth. The `$.` may be left out.
+#[cfg(test)]
 pub fn json_query(root: &Value, path: &str) -> Result<Vec<Value>, String> {
+    json_query_capped(root, path, usize::MAX, usize::MAX).map(|(v, _)| v)
+}
+
+/// `json_query` keeping at most `max` values and copying at most `nodes` JSON values in all
+/// (`$..*` on a big body would otherwise copy every subtree at every depth). The flag says
+/// something was left out.
+pub fn json_query_capped(root: &Value, path: &str, max: usize, nodes: usize) -> Result<(Vec<Value>, bool), String> {
     let steps = parse_path(path)?;
+    // Matches past `max` are not needed, but one more says that some were left out.
+    let limit = max.saturating_add(1);
     let mut cur: Vec<&Value> = vec![root];
     for st in &steps {
         let mut next = vec![];
@@ -1966,12 +2019,57 @@ pub fn json_query(root: &Value, path: &str) -> Result<Vec<Value>, String> {
                     Value::Array(a) => next.extend(a.iter()),
                     _ => {}
                 },
-                Step::Deep(name) => deep(v, name.as_deref(), &mut next),
+                Step::Deep(name) => deep(v, name.as_deref(), &mut next, limit),
+            }
+            if next.len() >= limit && !matches!(st, Step::Deep(_)) {
+                next.truncate(limit);
             }
         }
         cur = next;
     }
-    Ok(cur.into_iter().cloned().collect())
+    let mut cut = cur.len() > max;
+    let mut out = vec![];
+    let mut used = 0usize;
+    for v in cur.into_iter().take(max) {
+        let w = weight(v, nodes.saturating_sub(used).saturating_add(1));
+        if used.saturating_add(w) > nodes {
+            cut = true;
+            break;
+        }
+        used += w;
+        out.push(v.clone());
+    }
+    Ok((out, cut))
+}
+
+/// Writes into memory and refuses more once `max` bytes are in (pretty printing stops there).
+struct CappedWriter {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() >= self.max {
+            return Err(std::io::Error::other("full"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pretty JSON text, stopping once it passes `max` bytes (the flag says it was cut).
+pub fn to_pretty_max(v: &Value, max: usize) -> (String, bool) {
+    let mut w = CappedWriter { buf: vec![], max };
+    let cut = serde_json::to_writer_pretty(&mut w, v).is_err();
+    let mut s = String::from_utf8_lossy(&w.buf).into_owned();
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+    (s, cut)
 }
 
 /// One visible row of the response tree.
@@ -2073,8 +2171,8 @@ pub struct BodyView {
     pub key: String,
     /// The body parses as JSON.
     pub is_json: bool,
-    /// What the tree shows: the body, or what the filter picked.
-    pub json: Option<Value>,
+    /// What the tree shows: the body (shared with the tab's parsed copy), or what the filter picked.
+    pub json: Option<std::sync::Arc<Value>>,
     /// What Pretty shows.
     pub pretty: String,
     /// Why the filter shows nothing or was not applied.
@@ -2082,24 +2180,52 @@ pub struct BodyView {
     /// The full path of the tree's root ("$", or the filter when it picks one value), so a
     /// row's path can be copied or filtered by; None when the filter picked several values.
     pub base: Option<String>,
-    /// For Find: the text searched, and the matches in the Pretty, Raw and Tree views.
+    /// An HTML page as readable text (the Preview view).
+    pub html: Option<String>,
+    /// For Find: the text searched, the number of matches in the Pretty, Raw, Tree and Preview
+    /// views, and where they are in the Pretty, Raw and Preview texts.
     pub find: String,
-    pub found: [usize; 3],
+    pub found: [usize; 4],
+    pub hits: [Vec<(usize, usize)>; 4],
 }
 
 const PRETTY_MAX: usize = 2_000_000;
 
+/// The body parsed as JSON once per response (not again for every filter typed).
+pub fn parse_json_body(raw: &str) -> Option<std::sync::Arc<Value>> {
+    raw.trim_start().starts_with(['{', '[']).then(|| serde_json::from_str::<Value>(raw).ok()).flatten().map(std::sync::Arc::new)
+}
+
+#[cfg(test)]
 pub fn body_view(key: String, raw: &str, content_type: &str, filter: &str) -> BodyView {
+    body_view_with(key, raw, content_type, filter, parse_json_body(raw))
+}
+
+/// `body_view` with the body already parsed (`parse_json_body`). Pretty text stops at 2 MB
+/// and a filter keeps at most `QUERY_MAX` values, so a huge body stays quick to filter.
+pub fn body_view_with(key: String, raw: &str, content_type: &str, filter: &str, parsed: Option<std::sync::Arc<Value>>) -> BodyView {
     let t = raw.trim_start();
-    let parsed = if t.starts_with(['{', '[']) { serde_json::from_str::<Value>(raw).ok() } else { None };
-    let mut v = BodyView { key, is_json: parsed.is_some(), json: None, pretty: String::new(), note: None, base: Some("$".into()), find: String::new(), found: [0; 3] };
+    let mut v = BodyView { key, is_json: parsed.is_some(), json: None, pretty: String::new(), note: None, base: Some("$".into()), html: None, find: String::new(), found: [0; 4], hits: Default::default() };
     let filter = filter.trim();
+    let mut cut = false;
+    let whole = |cut: &mut bool| match pretty_json_max(raw, true, PRETTY_MAX) {
+        Some(p) => {
+            *cut = p.len() > PRETTY_MAX;
+            p
+        }
+        None => {
+            *cut = raw.len() > PRETTY_MAX;
+            raw[..raw.floor_char_boundary(PRETTY_MAX)].to_string()
+        }
+    };
     match parsed {
-        Some(j) if !filter.is_empty() && filter != "$" => match json_query(&j, filter) {
-            Ok(mut got) => {
-                let one = got.len() == 1;
+        Some(j) if !filter.is_empty() && filter != "$" => match json_query_capped(&j, filter, QUERY_MAX, QUERY_NODES) {
+            Ok((mut got, partial)) => {
+                let one = got.len() == 1 && !partial;
                 if got.is_empty() {
-                    v.note = Some("No match".into());
+                    v.note = Some(if partial { "Too large to show: filter deeper".into() } else { "No match".into() });
+                } else if partial {
+                    v.note = Some(format!("Showing the first {} matches", got.len()));
                 }
                 let shown = if one { got.pop().unwrap_or(Value::Null) } else { Value::Array(got) };
                 // A single value from a plain path: its own path is the tree's root.
@@ -2107,29 +2233,310 @@ pub fn body_view(key: String, raw: &str, content_type: &str, filter: &str) -> Bo
                     let f = filter.strip_prefix('$').unwrap_or(filter);
                     if f.starts_with(['.', '[']) { format!("${f}") } else { format!("$.{f}") }
                 });
-                v.pretty = serde_json::to_string_pretty(&shown).unwrap_or_default();
-                v.json = Some(shown);
+                let (pretty, c) = to_pretty_max(&shown, PRETTY_MAX);
+                v.pretty = pretty;
+                cut = c;
+                v.json = Some(std::sync::Arc::new(shown));
             }
             Err(e) => {
                 v.note = Some(e);
-                v.pretty = pretty_json(raw, true).unwrap_or_else(|| raw.to_string());
+                v.pretty = whole(&mut cut);
                 v.json = Some(j);
             }
         },
         Some(j) => {
-            v.pretty = pretty_json(raw, true).unwrap_or_else(|| serde_json::to_string_pretty(&j).unwrap_or_default());
+            v.pretty = whole(&mut cut);
             v.json = Some(j);
         }
         None => {
             let xml = content_type.to_lowercase().contains("xml") || t.starts_with("<?xml");
-            v.pretty = if xml { pretty_xml(raw).unwrap_or_else(|| raw.to_string()) } else { raw.to_string() };
+            let shown = &raw[..raw.floor_char_boundary(PRETTY_MAX)];
+            v.pretty = if xml { pretty_xml(shown).unwrap_or_else(|| shown.to_string()) } else { shown.to_string() };
+            cut = shown.len() < raw.len();
         }
     }
     if v.pretty.len() > PRETTY_MAX {
         v.pretty.truncate(v.pretty.floor_char_boundary(PRETTY_MAX));
+        cut = true;
+    }
+    if cut {
         v.pretty.push_str("\n… (cut at 2 MB)");
     }
+    if !v.is_json && is_html(content_type, raw) {
+        v.html = Some(html_to_text(&raw[..raw.floor_char_boundary(PRETTY_MAX)]));
+    }
     v
+}
+
+// ---------------------------------------------------------------------------------------------
+// Find in the response.
+
+/// Most matches marked and stepped through.
+pub const FIND_CAP: usize = 100_000;
+
+/// The byte ranges of `s` that match `find` (already lower case), ignoring case. Works on the
+/// text as shown, so the ranges can be highlighted and scrolled to.
+pub fn find_ranges(s: &str, find: &str) -> Vec<(usize, usize)> {
+    if find.is_empty() {
+        return vec![];
+    }
+    if s.is_ascii() {
+        return s.to_ascii_lowercase().match_indices(find).take(FIND_CAP).map(|(i, m)| (i, i + m.len())).collect();
+    }
+    // Lower-casing can change a character's length: keep, for every byte of the lower-case
+    // text, where its character starts in `s`.
+    let mut lower = String::with_capacity(s.len());
+    let mut at: Vec<usize> = Vec::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        for l in c.to_lowercase() {
+            lower.push(l);
+            at.extend(std::iter::repeat_n(i, l.len_utf8()));
+        }
+    }
+    lower
+        .match_indices(find)
+        .take(FIND_CAP)
+        .map(|(i, m)| {
+            let last = at[i + m.len() - 1];
+            (at[i], last + s[last..].chars().next().map_or(0, char::len_utf8))
+        })
+        .collect()
+}
+
+/// The next (or, with `back`, previous) of `n` matches after `cur`, wrapping around.
+pub fn find_step(cur: usize, n: usize, back: bool) -> usize {
+    match n {
+        0 => 0,
+        _ if back => (cur.min(n - 1) + n - 1) % n,
+        _ => (cur.min(n - 1) + 1) % n,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Previews: images and HTML.
+
+/// A body to show as an image: an image/* type (SVG is text), or bytes that look like one
+/// when the server did not say what they are.
+pub fn is_image(content_type: &str, bytes: &[u8]) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct.starts_with("image/") {
+        return !ct.contains("svg");
+    }
+    (ct.is_empty() || ct == "application/octet-stream" || ct == "binary/octet-stream") && image::guess_format(bytes).is_ok()
+}
+
+/// An image body decoded for display: the picture (at most 8000 px a side), its format name
+/// and its natural size.
+pub fn decode_image(bytes: &[u8]) -> Result<(egui::ColorImage, String, [u32; 2]), String> {
+    let fmt = image::guess_format(bytes).map_err(|_| "Not an image format DevSuite can show (PNG, JPEG, GIF, WebP, BMP, ICO)".to_string())?;
+    let img = image::load_from_memory_with_format(bytes, fmt).map_err(|e| e.to_string())?;
+    let size = [img.width(), img.height()];
+    let img = if size[0].max(size[1]) > 8000 { img.thumbnail(8000, 8000) } else { img };
+    let rgba = img.to_rgba8();
+    let name = fmt.extensions_str().first().map_or_else(|| format!("{fmt:?}"), |e| e.to_ascii_uppercase());
+    let name = if name == "JPG" { "JPEG".to_string() } else { name };
+    Ok((egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), name, size))
+}
+
+/// An HTML page (by its type, or by how it starts when the type says nothing useful).
+pub fn is_html(content_type: &str, body: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("html") {
+        return true;
+    }
+    if !(ct.is_empty() || ct.starts_with("text/plain")) {
+        return false;
+    }
+    let head: String = body.trim_start().chars().take(15).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+fn entity(name: &str) -> Option<char> {
+    if let Some(n) = name.strip_prefix('#') {
+        let code = match n.strip_prefix(['x', 'X']) {
+            Some(h) => u32::from_str_radix(h, 16).ok()?,
+            None => n.parse().ok()?,
+        };
+        return char::from_u32(code);
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "mdash" => '—',
+        "ndash" => '–',
+        "hellip" => '…',
+        "laquo" => '«',
+        "raquo" => '»',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "bull" => '•',
+        "middot" => '·',
+        "euro" => '€',
+        "times" => '×',
+        "deg" => '°',
+        _ => return None,
+    })
+}
+
+/// Ends the text with `n` line breaks (a paragraph is 2), dropping spaces before them.
+fn html_break(out: &mut String, n: usize) {
+    while out.ends_with([' ', '\t']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return;
+    }
+    let have = out.len() - out.trim_end_matches('\n').len();
+    for _ in have..n {
+        out.push('\n');
+    }
+}
+
+/// An HTML page as readable text: the words on the page with paragraphs, line breaks, list
+/// bullets and table cells; scripts, styles and comments left out; entities decoded.
+pub fn html_to_text(html: &str) -> String {
+    const SKIP: [&str; 6] = ["script", "style", "noscript", "template", "svg", "head"];
+    const PARA: [&str; 12] = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "blockquote", "pre"];
+    const LINE: [&str; 22] = ["div", "br", "tr", "li", "dt", "dd", "section", "article", "header", "footer", "nav", "main", "aside", "form", "hr", "figure", "figcaption", "address", "details", "summary", "title", "dl"];
+    let mut out = String::new();
+    let mut skip: Option<String> = None;
+    let mut pre = 0usize;
+    let mut first_cell = true;
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            i += rest.find("-->").map_or(rest.len(), |j| j + 3);
+            continue;
+        }
+        if rest.starts_with('<') {
+            let tagish = rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!' || c == '?');
+            if let (true, Some(j)) = (tagish, rest.find('>')) {
+                let inner = &rest[1..j];
+                i += j + 1;
+                let closing = inner.starts_with('/');
+                let name: String = inner.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+                if let Some(s) = &skip {
+                    if closing && *s == name {
+                        skip = None;
+                    }
+                    continue;
+                }
+                // <title> lives in <head>: keep it as the first line.
+                if name == "head" && !closing && !inner.ends_with('/') {
+                    let end = html[i..].to_ascii_lowercase().find("</head").map_or(html.len(), |e| i + e);
+                    let head = &html[i..end];
+                    let lower = head.to_ascii_lowercase();
+                    if let (Some(a), Some(b)) = (lower.find("<title"), lower.find("</title")) {
+                        if let Some(gt) = head[a..].find('>') {
+                            if a + gt + 1 <= b {
+                                let title = html_to_text(&head[a + gt + 1..b]);
+                                if !title.is_empty() {
+                                    out.push_str(&title);
+                                    html_break(&mut out, 2);
+                                }
+                            }
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+                if !closing && SKIP.contains(&name.as_str()) && !inner.ends_with('/') {
+                    skip = Some(name);
+                    continue;
+                }
+                match name.as_str() {
+                    "pre" => {
+                        pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
+                        html_break(&mut out, 2);
+                    }
+                    "li" if !closing => {
+                        html_break(&mut out, 1);
+                        out.push_str("• ");
+                    }
+                    "tr" => {
+                        first_cell = true;
+                        html_break(&mut out, 1);
+                    }
+                    "td" | "th" if !closing => {
+                        if !first_cell {
+                            while out.ends_with(' ') {
+                                out.pop();
+                            }
+                            out.push('\t');
+                        }
+                        first_cell = false;
+                    }
+                    "img" => {
+                        let lower = inner.to_ascii_lowercase();
+                        if let Some(a) = lower.find("alt=") {
+                            let v = &inner[a + 4..];
+                            let q = v.chars().next().filter(|c| *c == '"' || *c == '\'');
+                            let alt = match q {
+                                Some(q) => v[1..].split(q).next().unwrap_or(""),
+                                None => v.split([' ', '/']).next().unwrap_or(""),
+                            };
+                            if !alt.trim().is_empty() {
+                                out.push_str(&format!("[{}]", alt.trim()));
+                            }
+                        }
+                    }
+                    n if PARA.contains(&n) => html_break(&mut out, 2),
+                    n if LINE.contains(&n) => html_break(&mut out, 1),
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        if skip.is_some() {
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '&' {
+            if let Some(semi) = rest[1..rest.floor_char_boundary(12)].find(';') {
+                if let Some(e) = entity(&rest[1..1 + semi]) {
+                    out.push(e);
+                    i += semi + 2;
+                    continue;
+                }
+            }
+        }
+        if c.is_whitespace() && pre == 0 {
+            if !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+        i += c.len_utf8();
+    }
+    // Trailing spaces off every line, at most one blank line in a row.
+    let mut text = String::with_capacity(out.len());
+    let mut blank = 0;
+    for line in out.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.trim().to_string()
 }
 
 #[cfg(test)]
@@ -2271,7 +2678,7 @@ mod tests {
         assert!(v.is_json);
         assert!(v.pretty.starts_with("{\n  \"b\": 1"));
         let f = body_view("k".into(), raw, "", "$.a[*].id");
-        assert_eq!(f.json, Some(json!([1, 2])));
+        assert_eq!(f.json.as_deref(), Some(&json!([1, 2])));
         assert_eq!(f.base, None);
         let one = body_view("k".into(), raw, "", "a[1]");
         assert_eq!(one.base.as_deref(), Some("$.a[1]"));
@@ -2280,6 +2687,122 @@ mod tests {
         let x = body_view("k".into(), "<r><v>1</v></r>", "text/xml", "");
         assert!(!x.is_json);
         assert_eq!(x.pretty, "<r>\n  <v>1</v>\n</r>");
+        let h = body_view("k".into(), "<html><body><p>Hi &amp; bye</p></body></html>", "text/html; charset=utf-8", "");
+        assert_eq!(h.html.as_deref(), Some("Hi & bye"));
+        assert!(body_view("k".into(), raw, "application/json", "").html.is_none());
+    }
+
+    /// A big body: filters keep at most QUERY_MAX values / QUERY_NODES copied values, and the
+    /// Pretty text stops at 2 MB instead of formatting everything.
+    #[test]
+    fn big_bodies_are_capped() {
+        let items: Vec<Value> = (0..5000).map(|i| json!({ "id": i, "tags": ["a", "b"], "sub": { "x": i } })).collect();
+        let root = json!({ "items": items });
+        let (got, cut) = json_query_capped(&root, "$..*", QUERY_MAX, QUERY_NODES).unwrap();
+        assert!(cut);
+        assert!(got.len() <= QUERY_MAX);
+        // The first value of $..* is the whole items array: copying it alone is over a small node budget.
+        let (got, cut) = json_query_capped(&root, "$..*", 10, 50).unwrap();
+        assert!(cut && got.is_empty());
+        let (got, cut) = json_query_capped(&root, "$.items[*].id", 3, usize::MAX).unwrap();
+        assert_eq!((got, cut), (vec![json!(0), json!(1), json!(2)], true));
+        let (got, cut) = json_query_capped(&root, "$.items[2].sub", 3, usize::MAX).unwrap();
+        assert_eq!((got, cut), (vec![json!({ "x": 2 })], false));
+        assert_eq!(weight(&json!({ "a": [1, 2], "b": 3 }), 100), 5);
+        assert_eq!(weight(&json!([1, 2, 3, 4, 5, 6]), 3), 3);
+        // Uncapped queries are unchanged.
+        assert_eq!(json_query(&root, "$..x").unwrap().len(), 5000);
+        // The body view of a filter that matches too much says so and stays small.
+        let raw = root.to_string();
+        let v = body_view("k".into(), &raw, "application/json", "$..*");
+        assert!(v.note.as_deref().unwrap_or("").contains("first"), "{:?}", v.note);
+        assert!(v.pretty.len() <= PRETTY_MAX + 40);
+        // Pretty printing stops at the cap.
+        let big = json!({ "s": "x".repeat(3_000_000) }).to_string();
+        let v = body_view("k".into(), &big, "application/json", "");
+        assert!(v.pretty.len() <= PRETTY_MAX + 40 && v.pretty.ends_with("(cut at 2 MB)"));
+        assert_eq!(pretty_json_max("[1,2,3]", false, 3).as_deref(), Some("[\n  "));
+        let (s, cut) = to_pretty_max(&json!(["abc", "déf"]), 12);
+        assert!(cut && s.len() <= 12, "{s}");
+        assert_eq!(to_pretty_max(&json!([1]), 100), ("[\n  1\n]".to_string(), false));
+        // A parsed body is shared, not copied, by the unfiltered view.
+        let parsed = parse_json_body(&raw).unwrap();
+        let v = body_view_with("k".into(), &raw, "", "", Some(parsed.clone()));
+        assert!(std::sync::Arc::ptr_eq(v.json.as_ref().unwrap(), &parsed));
+        assert!(parse_json_body("<x/>").is_none());
+    }
+
+    /// The tree and Pretty keep the server's key order: serde_json's preserve_order feature is
+    /// on in this crate's build (through bson). This fails if that ever changes.
+    #[test]
+    fn json_keeps_key_order() {
+        let v: Value = serde_json::from_str(r#"{"zeta":1,"alpha":{"y":1,"b":2},"mid":3}"#).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["zeta", "alpha", "mid"]);
+        let mut rows = vec![];
+        tree_rows(&v, "$", 0, &default_open(&v), &mut rows);
+        let names: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(names, ["zeta", "alpha", "y", "b", "mid"]);
+    }
+
+    #[test]
+    fn finds_ignoring_case() {
+        assert_eq!(find_ranges("Abc abc ABC", "abc"), vec![(0, 3), (4, 7), (8, 11)]);
+        assert!(find_ranges("abc", "").is_empty());
+        // Vietnamese and other non-ASCII text: ranges are in the original's bytes.
+        let s = "Xin CHÀO, chào bạn";
+        let r = find_ranges(s, "chào");
+        assert_eq!(r.len(), 2);
+        assert_eq!(&s[r[0].0..r[0].1], "CHÀO");
+        assert_eq!(&s[r[1].0..r[1].1], "chào");
+        // A character whose lower case is longer ("İ" → "i̇") still maps back whole.
+        let t = "aİb";
+        let r = find_ranges(t, "b");
+        assert_eq!(&t[r[0].0..r[0].1], "b");
+        let r = find_ranges(t, "i\u{307}");
+        assert_eq!(&t[r[0].0..r[0].1], "İ");
+        assert_eq!(find_step(0, 3, false), 1);
+        assert_eq!(find_step(2, 3, false), 0);
+        assert_eq!(find_step(0, 3, true), 2);
+        assert_eq!(find_step(7, 3, false), 0);
+        assert_eq!(find_step(0, 0, true), 0);
+    }
+
+    #[test]
+    fn html_as_text() {
+        let page = r#"<!DOCTYPE html><html><head><title>My &amp; page</title><style>p{color:red}</style>
+            <script>var x = "<p>no</p>";</script></head>
+            <body><h1>Welcome</h1><!-- hidden --><p>First   line<br>second
+            line</p><ul><li>One</li><li>Two &#8211; &#x41;</li></ul>
+            <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+            <pre>  keep
+   spaces</pre><img src="x.png" alt="logo"> a &lt; b &unknown; done</body></html>"#;
+        let t = html_to_text(page);
+        assert_eq!(t, "My & page\n\nWelcome\n\nFirst line\nsecond line\n\n• One\n• Two – A\n\nA\tB\n1\t2\n\n  keep\n   spaces\n\n[logo] a < b &unknown; done");
+        assert!(is_html("text/html", ""));
+        assert!(is_html("", "  <!doctype html><p>x"));
+        assert!(!is_html("application/json", "<html>"));
+        assert_eq!(html_to_text("a < b"), "a < b");
+    }
+
+    #[test]
+    fn decodes_images() {
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let (ci, fmt, size) = decode_image(&png).unwrap();
+        assert_eq!((fmt.as_str(), size, ci.resolution()), ("PNG", [3, 2], [3, 2]));
+        assert!(decode_image(b"not an image").is_err());
+        assert!(is_image("image/png", &[]));
+        assert!(!is_image("image/svg+xml", &png));
+        assert!(is_image("application/octet-stream", &png));
+        assert!(is_image("", &png));
+        assert!(!is_image("text/plain", &png));
+        // History keeps an image's bytes only when small.
+        let big = json!({ "body": "", "bodyB64": "A".repeat(BODY_KEEP + 1) });
+        assert!(keep_response(&big).get("bodyB64").is_none());
+        assert!(keep_response(&json!({ "bodyB64": "QUJD" }))["bodyB64"].is_string());
     }
 
     #[test]
