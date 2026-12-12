@@ -1,6 +1,9 @@
 //! Database extras, as in DataGrip / TablePlus / Navicat:
 //! - connection environments (dev / staging / prod) with colours and a confirmation before a
 //!   statement that changes data runs on prod;
+//! - statements of a script (run the one at the cursor), risky ones (UPDATE / DELETE without
+//!   WHERE, DROP, TRUNCATE) and where an engine error points;
+//! - copying grid cells as TSV / CSV / JSON / INSERT / Markdown, and sorting rows in the grid;
 //! - a SQL formatter and keyword / table / column completion in the query editor;
 //! - EXPLAIN plans drawn as a tree (MySQL, PostgreSQL, SQLite);
 //! - ER diagrams as Mermaid `erDiagram` text, from Strata's `/er` model;
@@ -82,7 +85,7 @@ fn strip(sql: &str) -> String {
     let c: Vec<char> = sql.chars().collect();
     let mut i = 0;
     while i < c.len() {
-        if c[i] == '-' && c.get(i + 1) == Some(&'-') || c[i] == '#' {
+        if c[i] == '-' && c.get(i + 1) == Some(&'-') || hash_comment(&c, i) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
@@ -116,6 +119,382 @@ pub fn is_write(sql: &str) -> bool {
         // WITH … (DELETE|UPDATE|INSERT) counts too.
         words.first().is_some_and(|w| W.contains(&w.as_str())) || (words.first().is_some_and(|w| w == "with") && words.iter().any(|w| matches!(w.as_str(), "delete" | "update" | "insert")))
     })
+}
+
+/// A MySQL `#` comment starts here; PostgreSQL's `#>` / `#>>` / `#-` JSON operators do not.
+fn hash_comment(c: &[char], i: usize) -> bool {
+    c[i] == '#' && !matches!(c.get(i + 1), Some('>' | '-'))
+}
+
+// ---------- statements ----------
+
+/// `[a, b)` without surrounding whitespace; `None` when only whitespace and comments are left.
+fn trim_range(c: &[char], mut a: usize, mut b: usize) -> Option<(usize, usize)> {
+    while a < b && c[a].is_whitespace() {
+        a += 1;
+    }
+    while b > a && c[b - 1].is_whitespace() {
+        b -= 1;
+    }
+    let text: String = c[a..b].iter().collect();
+    (!strip(&text).trim().is_empty()).then_some((a, b))
+}
+
+/// Char ranges `[start, end)` of the statements of a script, split on `;` outside strings, quoted
+/// names, comments and PostgreSQL `$tag$` bodies. Trimmed; parts with only comments are dropped.
+pub fn statements(sql: &str) -> Vec<(usize, usize)> {
+    let c: Vec<char> = sql.chars().collect();
+    let n = c.len();
+    let mut out = vec![];
+    let (mut start, mut i) = (0, 0);
+    while i < n {
+        let ch = c[i];
+        if ch == '-' && c.get(i + 1) == Some(&'-') || hash_comment(&c, i) {
+            while i < n && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < n && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if ch == '\'' || ch == '"' || ch == '`' {
+            i += 1;
+            while i < n && c[i] != ch {
+                i += if c[i] == '\\' && ch != '`' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if ch == '$' && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) {
+            // `$$ … $$` or `$body$ … $body$`, but not a `$1` parameter.
+            let mut j = i + 1;
+            while j < n && (c[j].is_alphanumeric() || c[j] == '_') {
+                j += 1;
+            }
+            if j < n && c[j] == '$' && !c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                let tag = &c[i..=j];
+                let mut k = j + 1;
+                while k + tag.len() <= n && &c[k..k + tag.len()] != tag {
+                    k += 1;
+                }
+                i = (k + tag.len()).min(n);
+            } else {
+                i += 1;
+            }
+        } else if ch == ';' {
+            out.extend(trim_range(&c, start, i));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend(trim_range(&c, start.min(n), n));
+    out
+}
+
+/// The statement to run for a cursor (char index): the one it is in, else the one ending on its
+/// line (just after the `;`), else the next one, else the last one.
+pub fn statement_at(sql: &str, cursor: usize) -> Option<(usize, usize)> {
+    let st = statements(sql);
+    if let Some(s) = st.iter().find(|(a, b)| *a <= cursor && cursor <= *b) {
+        return Some(*s);
+    }
+    let c: Vec<char> = sql.chars().collect();
+    let prev = st.iter().rev().find(|(_, b)| *b <= cursor).copied();
+    if let Some((a, b)) = prev {
+        if !c[b.min(c.len())..cursor.min(c.len())].contains(&'\n') {
+            return Some((a, b));
+        }
+    }
+    st.iter().find(|(a, _)| *a > cursor).copied().or(prev)
+}
+
+/// Why running `sql` deserves a confirmation, per risky statement: UPDATE or DELETE without WHERE,
+/// DROP, TRUNCATE, ALTER … DROP, Redis FLUSHALL / FLUSHDB. Returns (reason, statement).
+pub fn dangers(sql: &str) -> Vec<(&'static str, String)> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = vec![];
+    for (a, b) in statements(sql) {
+        let text: String = chars[a..b].iter().collect();
+        // Words outside parentheses, so a WHERE in a subquery does not count.
+        let mut top: Vec<String> = vec![];
+        let (mut depth, mut w) = (0i32, String::new());
+        for ch in strip(&text).chars().chain([' ']) {
+            if ch.is_alphanumeric() || ch == '_' {
+                w.push(ch);
+                continue;
+            }
+            if !w.is_empty() && depth == 0 {
+                top.push(w.to_lowercase());
+            }
+            w.clear();
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        // WITH … AS (…) DELETE: the statement after the CTEs.
+        let k = if top.first().is_some_and(|w| w == "with") { top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")) } else { Some(0) };
+        let Some(k) = k.filter(|k| *k < top.len()) else { continue };
+        let rest = &top[k + 1..];
+        let no_where = !rest.iter().any(|w| w == "where");
+        let why = match top[k].as_str() {
+            "delete" if no_where => "DELETE without WHERE deletes every row",
+            "update" if no_where => "UPDATE without WHERE changes every row",
+            "drop" => "DROP cannot be undone",
+            "truncate" => "TRUNCATE deletes every row",
+            // Not DROP DEFAULT / NOT NULL / EXPRESSION / IDENTITY, which only change a column.
+            "alter" if rest.windows(2).any(|p| p[0] == "drop" && !matches!(p[1].as_str(), "default" | "not" | "expression" | "identity")) => "ALTER … DROP removes a column or a key",
+            "flushall" | "flushdb" => "FLUSH deletes every key",
+            _ => continue,
+        };
+        out.push((why, text));
+    }
+    out
+}
+
+// ---------- errors ----------
+
+/// Case-insensitive matches of `needle` in `hay`; `word`: not inside a longer name.
+fn find_ci(hay: &[char], needle: &[char], word: bool) -> Vec<usize> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    if needle.is_empty() || needle.len() > hay.len() {
+        return vec![];
+    }
+    (0..=hay.len() - needle.len())
+        .filter(|&i| hay[i..i + needle.len()].iter().zip(needle).all(|(a, b)| a.to_lowercase().eq(b.to_lowercase())))
+        .filter(|&i| !word || !(ident(needle[0]) && i > 0 && ident(hay[i - 1]) || ident(needle[needle.len() - 1]) && hay.get(i + needle.len()).is_some_and(|c| ident(*c))))
+        .collect()
+}
+
+/// Where an engine's error points in `sql`, as a char index: the text it quotes (MySQL
+/// `near 'x' at line 2`, PostgreSQL `at or near "x"`, SQLite `near "x": syntax error`, or a missing
+/// table / column), the end for "end of input", else the start of the line it names.
+pub fn error_pos(sql: &str, err: &str) -> Option<usize> {
+    static RE: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let res = RE.get_or_init(|| {
+        [
+            r"(?s)near '(.*)' at line \d+",
+            r#"at or near "([^"]*)""#,
+            r#"near "([^"]*)": syntax error"#,
+            r#"(?:relation|column|table|schema|type|database) "([^"]+)"(?: of relation "[^"]+")? does not exist"#,
+            r"column ([\w.]+) does not exist",
+            r"no such (?:table|column|function|collation): ([\w.$]+)",
+            r"(?:Table|Unknown table|Unknown column|Unknown database) '([^']+)'",
+            r"FUNCTION ([\w.]+) does not exist",
+        ]
+        .iter()
+        .map(|r| regex::Regex::new(r).unwrap())
+        .collect()
+    });
+    static LINE: OnceLock<regex::Regex> = OnceLock::new();
+    let hint: Option<usize> = LINE.get_or_init(|| regex::Regex::new(r"at line (\d+)").unwrap()).captures(err).and_then(|m| m[1].parse().ok());
+    let c: Vec<char> = sql.chars().collect();
+    let line_of = |k: usize| c[..k].iter().filter(|&&x| x == '\n').count() + 1;
+    let end = sql.trim_end().chars().count();
+    for (k, re) in res.iter().enumerate() {
+        let Some(text) = re.captures(err).and_then(|m| m.get(1)).map(|m| m.as_str().to_string()) else { continue };
+        if k == 0 {
+            // MySQL quotes the statement from the error on (cut after ~80 chars); empty = at the end.
+            let first: Vec<char> = text.lines().next().unwrap_or("").trim().chars().take(40).collect();
+            if first.is_empty() {
+                return Some(end);
+            }
+            let hits = find_ci(&c, &first, false);
+            if let Some(h) = hits.iter().find(|h| Some(line_of(**h)) == hint).or(hits.first()) {
+                return Some(*h);
+            }
+            continue;
+        }
+        // A name: as written (`u.name`), then its last part.
+        let last = text.rsplit('.').next().unwrap_or(&text).to_string();
+        for nm in [&text, &last] {
+            let needle: Vec<char> = nm.chars().collect();
+            if let Some(h) = find_ci(&c, &needle, true).first() {
+                return Some(*h);
+            }
+        }
+    }
+    if err.contains("end of input") || err.contains("incomplete input") {
+        return Some(end);
+    }
+    // The start of the named line (the end when there are fewer lines).
+    let l = hint?;
+    let mut line = 1;
+    for (k, &x) in c.iter().enumerate() {
+        if line >= l {
+            return Some(k);
+        }
+        if x == '\n' {
+            line += 1;
+        }
+    }
+    Some(c.len())
+}
+
+/// 1-based line and column of a char index.
+pub fn line_col(sql: &str, pos: usize) -> (usize, usize) {
+    let (mut line, mut col) = (1, 1);
+    for ch in sql.chars().take(pos) {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+// ---------- copy ----------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CopyAs {
+    Tsv,
+    Csv,
+    Json,
+    Insert,
+    Markdown,
+}
+
+/// The "Copy as" menu of the result grid.
+pub const COPY_AS: [(CopyAs, &str); 5] = [(CopyAs::Tsv, "TSV with header"), (CopyAs::Csv, "CSV"), (CopyAs::Json, "JSON"), (CopyAs::Insert, "SQL INSERT"), (CopyAs::Markdown, "Markdown table")];
+
+fn ident(engine: &str, s: &str) -> String {
+    match engine {
+        "mysql" | "mariadb" => format!("`{}`", s.replace('`', "``")),
+        "mssql" | "sqlserver" => format!("[{}]", s.replace(']', "]]")),
+        _ => format!("\"{}\"", s.replace('"', "\"\"")),
+    }
+}
+
+/// A value as an SQL literal.
+pub fn sql_literal(engine: &str, v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).into(),
+        Value::Number(n) => n.to_string(),
+        other => {
+            let s = sv(other).replace('\'', "''");
+            // MySQL reads a backslash in a string as an escape.
+            if matches!(engine, "mysql" | "mariadb") {
+                format!("'{}'", s.replace('\\', "\\\\"))
+            } else {
+                format!("'{s}'")
+            }
+        }
+    }
+}
+
+/// Cells as text for the clipboard: TSV for spreadsheets (`header`: column names first), CSV, a
+/// JSON array of objects, one INSERT per row into `table`, or a Markdown table. NULL is empty in
+/// TSV / CSV.
+pub fn copy_as(fmt: CopyAs, engine: &str, table: &str, cols: &[String], rows: &[Vec<Value>], header: bool) -> String {
+    let lines = |sep: &str, cell: &dyn Fn(&str) -> String, head: bool| -> String {
+        let mut out: Vec<String> = vec![];
+        if head {
+            out.push(cols.iter().map(|c| cell(c.as_str())).collect::<Vec<_>>().join(sep));
+        }
+        for r in rows {
+            out.push(r.iter().map(|v| cell(sv(v).as_str())).collect::<Vec<_>>().join(sep));
+        }
+        out.join("\n")
+    };
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    match fmt {
+        CopyAs::Tsv => lines("\t", &|s: &str| if s.contains(['\t', '\n', '\r', '"']) { quoted(s) } else { s.to_string() }, header),
+        CopyAs::Csv => lines(",", &|s: &str| if s.contains([',', '"', '\n', '\r']) || s.trim() != s { quoted(s) } else { s.to_string() }, true),
+        CopyAs::Json => {
+            if rows.is_empty() {
+                return "[]".into();
+            }
+            // Written by hand to keep the column order; a name seen twice (joins) gets a suffix.
+            let obj = |r: &Vec<Value>| -> String {
+                let mut seen: Vec<String> = vec![];
+                let fields: Vec<String> = cols
+                    .iter()
+                    .zip(r)
+                    .map(|(c, v)| {
+                        let (mut k, mut n) = (c.clone(), 2);
+                        while seen.contains(&k) {
+                            k = format!("{c}_{n}");
+                            n += 1;
+                        }
+                        seen.push(k.clone());
+                        format!("    {}: {v}", Value::String(k))
+                    })
+                    .collect();
+                format!("  {{\n{}\n  }}", fields.join(",\n"))
+            };
+            format!("[\n{}\n]", rows.iter().map(obj).collect::<Vec<_>>().join(",\n"))
+        }
+        CopyAs::Insert => {
+            let t = table.split('.').map(|p| ident(engine, p)).collect::<Vec<_>>().join(".");
+            let names = cols.iter().map(|c| ident(engine, c)).collect::<Vec<_>>().join(", ");
+            rows.iter().map(|r| format!("INSERT INTO {t} ({names}) VALUES ({});", r.iter().map(|v| sql_literal(engine, v)).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join("\n")
+        }
+        CopyAs::Markdown => {
+            let cell = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
+            let mut out = format!("| {} |\n| {} |", cols.iter().map(|c| cell(c.as_str())).collect::<Vec<_>>().join(" | "), vec!["---"; cols.len()].join(" | "));
+            for r in rows {
+                out += &format!("\n| {} |", r.iter().map(|v| if v.is_null() { "NULL".to_string() } else { cell(sv(v).as_str()) }).collect::<Vec<_>>().join(" | "));
+            }
+            out
+        }
+    }
+}
+
+/// The first table a query reads (`FROM x`), without quotes: the target of copied INSERTs.
+pub fn first_table(sql: &str) -> Option<String> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\bfrom\s+((?:[`"\[]?[\w$]+[`"\]]?\s*\.\s*)*[`"\[]?[\w$]+[`"\]]?)"#).unwrap());
+    let m = re.captures(sql)?.get(1)?.as_str().to_string();
+    Some(m.chars().filter(|c| !"`\"[] \t\r\n".contains(*c)).collect())
+}
+
+/// Orders grid cells: NULL first, then booleans, numbers, numeric text by value, other text
+/// without case. A total order (the sort may panic otherwise).
+pub fn cmp_cells(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Greater, Less};
+    let rank = |v: &Value| match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        _ => 4,
+    };
+    let num = |s: &str| s.trim().parse::<f64>().ok().filter(|f| f.is_finite());
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64().unwrap_or(0.0).total_cmp(&y.as_f64().unwrap_or(0.0)),
+        (Value::String(x), Value::String(y)) => match (num(x), num(y)) {
+            (Some(p), Some(q)) => p.total_cmp(&q),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (None, None) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
+        },
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => rank(a).cmp(&rank(b)).then_with(|| a.to_string().cmp(&b.to_string())),
+    }
+}
+
+/// Sorts result rows (JSON arrays) by (column, descending) keys, in the grid, without a query.
+pub fn sort_rows(cols: &[String], rows: &mut [Value], sort: &[(String, bool)]) {
+    let keys: Vec<(usize, bool)> = sort.iter().filter_map(|(c, d)| cols.iter().position(|x| x == c).map(|i| (i, *d))).collect();
+    if keys.is_empty() {
+        return;
+    }
+    rows.sort_by(|a, b| {
+        for &(i, desc) in &keys {
+            let o = cmp_cells(&a[i], &b[i]);
+            let o = if desc { o.reverse() } else { o };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
 }
 
 // ---------- formatter ----------
@@ -1002,6 +1381,127 @@ mod tests {
         let p = parse_plan("mysql", &my).unwrap();
         assert_eq!(p.children[0].title, "ALL on t");
         assert!(p.children[0].warn);
+    }
+
+    fn texts(sql: &str) -> Vec<String> {
+        let c: Vec<char> = sql.chars().collect();
+        statements(sql).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
+    }
+
+    #[test]
+    fn splits_statements() {
+        assert_eq!(texts("select 1; select 2;"), vec!["select 1", "select 2"]);
+        assert_eq!(texts("select ';' as a;\n-- x; y\nselect \"a;b\" /* ; */ from t"), vec!["select ';' as a", "-- x; y\nselect \"a;b\" /* ; */ from t"]);
+        assert_eq!(texts("select 'it''s; ok'; select 'a\\'; b'"), vec!["select 'it''s; ok'", "select 'a\\'; b'"]);
+        assert_eq!(texts("create function f() returns int as $$ begin return 1; end $$ language plpgsql; select f()"), vec!["create function f() returns int as $$ begin return 1; end $$ language plpgsql", "select f()"]);
+        assert_eq!(texts("select $1; select $body$ a; b $body$"), vec!["select $1", "select $body$ a; b $body$"]);
+        // PostgreSQL JSON operators are not comments; a MySQL `#` comment is.
+        assert_eq!(texts("select d #>> '{a}' from t; select 2 # c; d\n"), vec!["select d #>> '{a}' from t", "select 2 # c; d"]);
+        assert_eq!(texts("select 1;\n-- only a comment\n;  ;"), vec!["select 1"]);
+        assert!(texts("  \n -- nothing\n").is_empty());
+        // Ranges are in chars, not bytes.
+        assert_eq!(texts("select 'Hà Nội'; select 2"), vec!["select 'Hà Nội'", "select 2"]);
+    }
+
+    #[test]
+    fn statement_under_cursor() {
+        let sql = "select 1;\nselect 2;\n\nselect 3";
+        let at = |k: usize| statement_at(sql, k).map(|(a, b)| sql.chars().skip(a).take(b - a).collect::<String>());
+        assert_eq!(at(0).as_deref(), Some("select 1"));
+        assert_eq!(at(4).as_deref(), Some("select 1"));
+        // Right after the `;` on the same line: that statement.
+        assert_eq!(at(9).as_deref(), Some("select 1"));
+        assert_eq!(at(10).as_deref(), Some("select 2"));
+        // On the blank line: the next statement.
+        assert_eq!(at(20).as_deref(), Some("select 3"));
+        assert_eq!(at(28).as_deref(), Some("select 3"));
+        assert_eq!(at(99).as_deref(), Some("select 3"));
+        assert_eq!(statement_at("\n\nselect 1", 0), Some((2, 10)));
+        assert_eq!(statement_at("select 1;\n\n", 11), Some((0, 8)));
+        assert_eq!(statement_at("", 0), None);
+    }
+
+    #[test]
+    fn risky_statements() {
+        let why = |s: &str| dangers(s).into_iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(why("delete from t"), vec!["DELETE without WHERE deletes every row"]);
+        assert!(why("delete from t where id = 1").is_empty());
+        assert_eq!(why("UPDATE t SET a = (SELECT max(x) FROM y WHERE y.k = 1)"), vec!["UPDATE without WHERE changes every row"]);
+        assert!(why("update t set a = 1 where id in (select id from u)").is_empty());
+        assert!(why("insert into t values (1) on duplicate key update a = 1").is_empty());
+        assert!(why("select 'drop table x'").is_empty());
+        assert!(why("-- delete from t\nselect 1").is_empty());
+        assert_eq!(why("drop table if exists t; truncate u").len(), 2);
+        assert_eq!(why("with x as (select 1) delete from t"), vec!["DELETE without WHERE deletes every row"]);
+        assert!(why("with x as (select id from u where a) delete from t where id in (select id from x)").is_empty());
+        assert!(why("alter table t alter column c drop default").is_empty());
+        assert_eq!(why("alter table t drop column c").len(), 1);
+        assert_eq!(why("FLUSHALL").len(), 1);
+        assert!(why("select * from t").is_empty());
+        assert_eq!(dangers("select 1; delete from t").first().map(|d| d.1.as_str()), Some("delete from t"));
+    }
+
+    #[test]
+    fn error_positions() {
+        let sql = "select *\nform users";
+        let mysql = "error returned from database: 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'form users' at line 2";
+        assert_eq!(error_pos(sql, mysql), Some(9));
+        assert_eq!(line_col(sql, 9), (2, 1));
+        assert_eq!(error_pos(sql, "error returned from database: syntax error at or near \"form\""), Some(9));
+        assert_eq!(error_pos(sql, "error returned from database: (code: 1) near \"form\": syntax error"), Some(9));
+        assert_eq!(error_pos("select * from userz u", "relation \"userz\" does not exist"), Some(14));
+        assert_eq!(error_pos("select * from userz u", "Table 'shop.userz' doesn't exist"), Some(14));
+        // A whole name, not the start of a longer one.
+        assert_eq!(error_pos("select user_id from user", "no such table: user"), Some(20));
+        assert_eq!(error_pos("select u.nam from users u", "Unknown column 'u.nam' in 'field list'"), Some(7));
+        assert_eq!(error_pos("select * from", "syntax error at end of input"), Some(13));
+        assert_eq!(error_pos("select 1;\nselect (", "You have an error in your SQL syntax; check the manual near '' at line 2"), Some(18));
+        assert_eq!(error_pos("a\nb\nc", "something odd at line 3"), Some(4));
+        assert_eq!(error_pos("select 1", "connection refused"), None);
+        assert_eq!(line_col("ab\ncd", 4), (2, 2));
+    }
+
+    #[test]
+    fn copies_cells() {
+        let cols = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![vec![json!(1), json!("a\tb")], vec![Value::Null, json!("say \"hi\"")]];
+        assert_eq!(copy_as(CopyAs::Tsv, "", "t", &cols, &rows, false), "1\t\"a\tb\"\n\t\"say \"\"hi\"\"\"");
+        assert_eq!(copy_as(CopyAs::Tsv, "", "t", &cols, &rows[..1], true), "id\tname\n1\t\"a\tb\"");
+        let csv_rows = vec![vec![json!(1), json!("a,b")], vec![Value::Null, json!(" c")]];
+        assert_eq!(copy_as(CopyAs::Csv, "", "t", &cols, &csv_rows, false), "id,name\n1,\"a,b\"\n,\" c\"");
+        let j = copy_as(CopyAs::Json, "", "t", &cols, &rows, true);
+        assert_eq!(serde_json::from_str::<Value>(&j).unwrap(), json!([{ "id": 1, "name": "a\tb" }, { "id": null, "name": "say \"hi\"" }]));
+        assert!(j.find("\"id\"").unwrap() < j.find("\"name\"").unwrap());
+        let dup = copy_as(CopyAs::Json, "", "t", &["id".to_string(), "id".to_string()], &[vec![json!(1), json!(2)]], true);
+        assert_eq!(serde_json::from_str::<Value>(&dup).unwrap(), json!([{ "id": 1, "id_2": 2 }]));
+        assert_eq!(copy_as(CopyAs::Json, "", "t", &cols, &[], true), "[]");
+        let ins = vec![vec![json!(1), json!("O'Neil \\ x"), json!(true)], vec![json!(2.5), Value::Null, json!(false)]];
+        let cols3 = vec!["id".to_string(), "name".to_string(), "ok".to_string()];
+        assert_eq!(
+            copy_as(CopyAs::Insert, "mysql", "shop.users", &cols3, &ins, true),
+            "INSERT INTO `shop`.`users` (`id`, `name`, `ok`) VALUES (1, 'O''Neil \\\\ x', TRUE);\nINSERT INTO `shop`.`users` (`id`, `name`, `ok`) VALUES (2.5, NULL, FALSE);"
+        );
+        assert_eq!(copy_as(CopyAs::Insert, "postgres", "users", &cols3, &ins[..1], true), "INSERT INTO \"users\" (\"id\", \"name\", \"ok\") VALUES (1, 'O''Neil \\ x', TRUE);");
+        assert_eq!(sql_literal("sqlite", &json!({"a": 1})), "'{\"a\":1}'");
+        let md = vec![vec![json!(1), json!("x|y\nz")], vec![Value::Null, json!("")]];
+        assert_eq!(copy_as(CopyAs::Markdown, "", "t", &cols, &md, true), "| id | name |\n| --- | --- |\n| 1 | x\\|y<br>z |\n| NULL |  |");
+    }
+
+    #[test]
+    fn table_and_sort() {
+        assert_eq!(first_table("SELECT * FROM `shop`.`users` u WHERE 1").as_deref(), Some("shop.users"));
+        assert_eq!(first_table("select a from \"public\".\"Orders\"").as_deref(), Some("public.Orders"));
+        assert_eq!(first_table("select 1"), None);
+        let cols = vec!["n".to_string(), "s".to_string()];
+        let mut rows = vec![json!([10, "b"]), json!([null, "a"]), json!([3, "B"]), json!([3, "a"])];
+        sort_rows(&cols, &mut rows, &[("n".into(), false), ("s".into(), true)]);
+        assert_eq!(rows, vec![json!([null, "a"]), json!([3, "B"]), json!([3, "a"]), json!([10, "b"])]);
+        sort_rows(&cols, &mut rows, &[("n".into(), true)]);
+        assert_eq!(rows[0], json!([10, "b"]));
+        assert_eq!(rows[3], json!([null, "a"]));
+        let mut text = vec![json!(["10"]), json!(["9"]), json!(["x"])];
+        sort_rows(&["v".to_string()], &mut text, &[("v".into(), false)]);
+        assert_eq!(text, vec![json!(["9"]), json!(["10"]), json!(["x"])]);
     }
 
     #[test]
