@@ -29,6 +29,8 @@ mod kit;
 mod palette;
 mod shell;
 mod secure;
+mod vietkey;
+mod vnengine;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
@@ -48,10 +50,11 @@ enum Tool {
     Linux,
     OneDrive,
     Arke,
+    Vietkey,
 }
 
 impl Tool {
-    const ALL: [Tool; 10] = [Tool::Database, Tool::Api, Tool::Code, Tool::Git, Tool::Terminal, Tool::Calendar, Tool::Mermaid, Tool::Linux, Tool::OneDrive, Tool::Arke];
+    const ALL: [Tool; 11] = [Tool::Database, Tool::Api, Tool::Code, Tool::Git, Tool::Terminal, Tool::Calendar, Tool::Mermaid, Tool::Linux, Tool::OneDrive, Tool::Arke, Tool::Vietkey];
     fn label(self) -> &'static str {
         match self {
             Tool::Database => "Database",
@@ -64,6 +67,15 @@ impl Tool {
             Tool::Linux => "Linux",
             Tool::OneDrive => "OneDrive",
             Tool::Arke => "Arke",
+            Tool::Vietkey => "Vietkey",
+        }
+    }
+    /// The name shown in the sidebar and pane headers (translated where it has a local name).
+    fn display(self) -> &'static str {
+        match self {
+            Tool::Calendar => crate::i18n::t("Lịch"),
+            Tool::Vietkey => crate::i18n::t("Gõ Việt"),
+            t => t.label(),
         }
     }
     fn icon(self) -> &'static str {
@@ -78,6 +90,7 @@ impl Tool {
             Tool::Linux => "linux",
             Tool::OneDrive => "onedrive",
             Tool::Arke => "arke",
+            Tool::Vietkey => "vietkey",
         }
     }
 }
@@ -400,6 +413,7 @@ struct App {
     linux: Option<linux::Linux>,
     git: Option<git::Git>,
     calendar: Option<calendar::Calendar>,
+    vietkey: Option<vietkey::VietkeyTab>,
     database: Option<database::Database>,
     api: Option<api::Api>,
     mermaid: Option<mermaid::Mermaid>,
@@ -428,6 +442,10 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        // Gõ Việt runs from the start (keyboard hook and tray icon) unless turned off.
+        if vietkey::config().autostart && vietkey::other_ime().is_none() {
+            vietkey::start(&cc.egui_ctx);
+        }
         // A restore picked last time is applied before any setting is read.
         let restored = secure::apply_pending();
         let mut settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -460,6 +478,7 @@ impl App {
             linux: None,
             git: None,
             calendar: None,
+            vietkey: None,
             database: None,
             api: None,
             mermaid: None,
@@ -654,7 +673,7 @@ impl App {
                 }
                 let press = ctx.animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
                 let fg = if on || dragging { p.fg } else { lerp_color(p.fg3, p.fg, hover) };
-                let label = if t == Tool::Calendar { crate::i18n::t("Lịch") } else { t.label() };
+                let label = t.display();
                 match mode.as_str() {
                     "compact" => icons::paint(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, press), egui::vec2(22.0, 22.0)), t.icon(), 22.0, fg),
                     "wide" => {
@@ -762,6 +781,22 @@ impl App {
                 }
                 if kit::icon_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)")).clicked() {
                     self.shortcuts = true;
+                }
+                // Gõ Việt: V / E, click to switch (right-click opens its tab).
+                if vietkey::running() {
+                    let on = vietkey::is_on();
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(30.0, 22.0), egui::Sense::click());
+                    let (h, _) = kit::anim(ui, &resp);
+                    let fill = if on { p.accent } else { kit::mix(p.bg3, theme::bg4(&p), h) };
+                    ui.painter().rect_filled(r.shrink(1.0 - h), 6.0, fill);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if on { "V" } else { "E" }, egui::FontId::new(12.5, theme::semibold()), if on { Color32::WHITE } else { p.fg2 });
+                    let resp = resp.on_hover_text(crate::i18n::t("Gõ Việt: bấm để chuyển Việt/Anh, chuột phải để mở cài đặt"));
+                    if resp.clicked() {
+                        vietkey::toggle();
+                    }
+                    if resp.secondary_clicked() {
+                        self.select(Tool::Vietkey);
+                    }
                 }
                 if split.is_some() && kit::icon_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)")).clicked() {
                     self.close_split();
@@ -1054,6 +1089,7 @@ impl App {
             Tool::Api => self.api.get_or_insert_with(|| api::Api::new(&ctx)).ui(ui, &p),
             Tool::Database => self.database.get_or_insert_with(|| database::Database::new(&ctx)).ui(ui, &p),
             Tool::Calendar => self.calendar.get_or_insert_with(calendar::Calendar::new).ui(ui, &p, frame),
+            Tool::Vietkey => self.vietkey.get_or_insert_with(vietkey::VietkeyTab::new).ui(ui, &p),
             Tool::Git => self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p, actions),
             Tool::Linux => self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p, actions),
         }
@@ -1103,7 +1139,7 @@ impl App {
             }
             let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).id_salt(("pane-head", is_right)).layout(egui::Layout::left_to_right(egui::Align::Center)));
             icons::show(&mut hu, t.icon(), 15.0, if active { p.accent } else { p.fg3 });
-            hu.label(RichText::new(if t == Tool::Calendar { crate::i18n::t("Lịch") } else { t.label() }).size(12.5).family(theme::semibold()).color(if active { p.fg } else { p.fg2 }));
+            hu.label(RichText::new(t.display()).size(12.5).family(theme::semibold()).color(if active { p.fg } else { p.fg2 }));
             if !active {
                 hu.label(RichText::new(crate::i18n::t("· bấm vào để dùng bàn phím ở đây")).size(11.5).color(p.fg3));
             }
@@ -1381,6 +1417,10 @@ impl eframe::App for App {
         shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
         kit::toasts_ui(&ctx, &p);
         self.restore_ui(&ctx);
+        // The Gõ Việt tray menu asked for its settings.
+        if vietkey::take_open_request() {
+            self.select(Tool::Vietkey);
+        }
         // A file link clicked in the terminal: (path, line, column).
         if let Some((path, line, col)) = ctx.data_mut(|d| d.remove_temp::<(PathBuf, usize, usize)>(egui::Id::NULL.with("open-in-code"))) {
             self.code.get_or_insert_with(|| code::Code::new(&ctx)).open_at(&ctx, &path, line, col);

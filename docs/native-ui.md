@@ -79,6 +79,7 @@ text, and lists with small uppercase section titles.
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, templates, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
 | Code | done (core) | Explorer (new file/folder, rename F2, delete, copy path, open in Terminal/Git/Arke), tabs (preview tab, dirty dot, middle-click close, close others/all), editor with line numbers, syntax colors, current line, git change bars, Tab/Shift+Tab indent, auto-indent on Enter, Ctrl+/ comment, word wrap (Alt+Z), font size; find/replace in the file (Ctrl+F/H, case/word/regex), go to line (Ctrl+G), search and replace in the folder (Ctrl+Shift+F/H), quick open (Ctrl+P), command palette (Ctrl+Shift+P), Source Control (changes, diff tab, commit all, init), terminal panel (Ctrl+`), status bar (branch, position, indent, encoding, CRLF/LF, language), auto save (off / after delay / on focus change), encodings kept on save, files changed on disk reloaded, session and unsaved drafts restored |
 | Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+-), clear, restart after exit, "Open terminal here" from OneDrive |
+| Gõ Việt | done | Vietnamese input method for every app: Telex and VNI, modern or classic tone place, spell check that keeps English words, undo by typing a mark twice, Ctrl+Shift or Alt+Z to switch, V/E tray icon with a menu, excluded apps, on/off remembered per app, abbreviations, try box, text converter |
 
 Every tool now has a native tab. The lists below are what the WebView app still does better.
 
@@ -124,6 +125,18 @@ Links are underlined under the pointer: Ctrl+click opens a URL in the browser, o
 
 Search in the output is native: Ctrl+Shift+F opens a find bar over the scrollback and the screen
 (Enter / Shift+Enter for next / previous, match case), and matches are highlighted.
+
+### Gõ Việt
+
+`vnengine.rs` is the typing engine. It has no Windows code and has tests. Each word is rebuilt
+from all its keys, then only the difference is sent: delete the changed end, type the new end. With
+this, undoing a mark, editing with Backspace and restoring an English word all work the same way.
+`vietkey.rs` runs a low-level keyboard hook and a mouse hook on its own thread. A key that changes
+the word is swallowed and the change is typed with SendInput (Unicode). Our own input is tagged so
+the hook skips it. A mouse click or a new window in front starts a new word. The same thread owns
+the tray icon, a V or E drawn with resvg: click to switch, right-click for the menu. It starts with
+DevSuite unless another Vietnamese input method (EVKey, UniKey, OpenKey…) is running; the tab then
+says so. Settings live in `native-vietkey.json`. The sidebar shows a V/E badge while it runs.
 
 ### Git
 
