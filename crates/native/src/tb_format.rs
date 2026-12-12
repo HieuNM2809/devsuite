@@ -1,0 +1,3579 @@
+//! Tiện ích → Định dạng mã: a live code formatter. SQL (MySQL / PostgreSQL / SQL Server),
+//! XML / HTML and CSS pretty-print or minify, YAML ↔ JSON with a small hand-written YAML subset
+//! parser, and query string / form data ↔ JSON. Every formatter is a single pass over the text
+//! with its own tokenizer, so strings, comments, CDATA and dollar quotes are never touched, and
+//! every error carries a line and column.
+
+use crate::i18n::{t, tf};
+use crate::kit;
+use crate::syntax;
+use crate::theme::Palette;
+use eframe::egui::{self, text::CCursor, text::CCursorRange, RichText, Stroke};
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+// ---- logic ----
+
+/// A formatter error: where (1-based line and column, and the char index for the cursor) and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FmtError {
+    pub line: usize,
+    pub col: usize,
+    pub index: usize,
+    pub msg: String,
+}
+
+impl FmtError {
+    /// An error at char index `i` of `src`.
+    fn at(src: &[char], i: usize, msg: impl Into<String>) -> Self {
+        let i = i.min(src.len());
+        let (mut line, mut col) = (1, 1);
+        for &c in &src[..i] {
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        FmtError { line, col, index: i, msg: msg.into() }
+    }
+}
+
+fn s_of(src: &[char], a: usize, b: usize) -> String {
+    src[a.min(src.len())..b.min(src.len())].iter().collect()
+}
+
+fn starts_at(src: &[char], i: usize, pat: &str) -> bool {
+    let mut k = i;
+    for c in pat.chars() {
+        if src.get(k) != Some(&c) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn find_from(src: &[char], from: usize, pat: &str) -> Option<usize> {
+    (from..src.len()).find(|&i| starts_at(src, i, pat))
+}
+
+/// Runs of whitespace become one space.
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut ws = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !ws {
+                out.push(' ');
+            }
+            ws = true;
+        } else {
+            out.push(c);
+            ws = false;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Indent {
+    #[default]
+    Two,
+    Four,
+    Tab,
+}
+
+impl Indent {
+    pub fn unit(self) -> &'static str {
+        match self {
+            Indent::Two => "  ",
+            Indent::Four => "    ",
+            Indent::Tab => "\t",
+        }
+    }
+}
+
+fn push_indent(out: &mut String, unit: &str, n: usize) {
+    for _ in 0..n {
+        out.push_str(unit);
+    }
+}
+
+// ==================== SQL ====================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Dialect {
+    #[default]
+    MySql,
+    Postgres,
+    SqlServer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum KwCase {
+    #[default]
+    Upper,
+    Lower,
+    Keep,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SqlOpts {
+    pub dialect: Dialect,
+    pub case: KwCase,
+    pub indent: Indent,
+    /// SELECT lists, UPDATE … SET and VALUES rows: one item per line.
+    pub one_col: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tk {
+    Word(String),
+    /// Strings and quoted identifiers, verbatim.
+    Lit(String),
+    Num(String),
+    /// $1, :name, @var, ?
+    Param(String),
+    Op(String),
+    Open,
+    Close,
+    Comma,
+    Semi,
+    Dot,
+    LineCom(String),
+    BlockCom(String),
+}
+
+struct STok {
+    k: Tk,
+    pos: usize,
+    /// The token is the first on its line.
+    own_line: bool,
+}
+
+/// Keywords whose case follows the option. Common column names (name, type, value, status…)
+/// are left out on purpose.
+const SQL_KEYWORDS: &[&str] = &[
+    "add", "all", "alter", "and", "any", "apply", "as", "asc", "begin", "between", "by", "cascade", "case", "check", "column", "commit", "conflict", "constraint", "create", "cross",
+    "current_date", "current_time", "current_timestamp", "database", "declare", "default", "delete", "desc", "distinct", "do", "drop", "duplicate", "else", "end", "escape", "except", "exec",
+    "exists", "false", "fetch", "first", "following", "for", "foreign", "from", "full", "function", "go", "grant", "group", "having", "if", "ignore", "ilike", "in", "index", "inner", "insert",
+    "intersect", "interval", "into", "is", "join", "key", "last", "lateral", "left", "like", "limit", "minus", "natural", "next", "not", "nothing", "null", "nulls", "of", "offset", "on", "only",
+    "or", "order", "outer", "over", "partition", "percent", "preceding", "primary", "procedure", "qualify", "range", "recursive", "references", "regexp", "rename", "replace", "returning",
+    "revoke", "right", "rollback", "row", "rows", "select", "set", "similar", "table", "then", "ties", "to", "top", "transaction", "trigger", "true", "truncate", "unbounded", "union", "unique",
+    "update", "use", "using", "values", "view", "when", "where", "window", "with", "within", "auto_increment", "identity", "serial", "bigserial", "unsigned", "nocount",
+    // types
+    "int", "integer", "bigint", "smallint", "tinyint", "decimal", "numeric", "float", "real", "double", "precision", "varchar", "nvarchar", "char", "nchar", "boolean", "bool", "datetime",
+    "datetime2", "timestamp", "timestamptz", "jsonb", "uuid", "bytea", "varbinary",
+    // functions
+    "count", "sum", "avg", "min", "max", "coalesce", "cast", "convert", "nullif", "ifnull", "isnull", "now", "lower", "upper", "substring", "substr", "trim", "ltrim", "rtrim", "round",
+    "concat", "extract", "length", "char_length", "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "string_agg", "group_concat", "array_agg", "json_agg", "abs",
+    "ceil", "floor", "mod", "power", "date_trunc", "date_format", "datediff", "dateadd", "getdate", "iif", "to_char", "to_date",
+];
+
+/// Keywords written like a function: no space before their "(".
+const SQL_FUNCS: &[&str] = &[
+    "count", "sum", "avg", "min", "max", "coalesce", "cast", "convert", "nullif", "ifnull", "isnull", "now", "lower", "upper", "substring", "substr", "trim", "ltrim", "rtrim", "round", "concat",
+    "extract", "length", "char_length", "row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value", "string_agg", "group_concat", "array_agg", "json_agg", "abs", "ceil",
+    "floor", "mod", "power", "date_trunc", "date_format", "datediff", "dateadd", "getdate", "iif", "to_char", "to_date", "left", "right", "replace", "any", "int", "integer", "bigint",
+    "smallint", "tinyint", "decimal", "numeric", "float", "varchar", "nvarchar", "char", "nchar", "datetime2", "varbinary", "values", "top",
+];
+
+fn is_kw(l: &str) -> bool {
+    SQL_KEYWORDS.contains(&l)
+}
+
+const SQL_OPS: &[&str] = &["->>", "#>>", "::", "<>", "<=", ">=", "!=", "||", "->", "#>", "@>", "<@", ":=", "=>", "**", "&&", "<<", ">>"];
+
+/// Index after the closing `close` of a quoted run that starts at `i`; a doubled `close` is an
+/// escaped one, and with `backslash` so is `\x`.
+fn quoted_end(src: &[char], i: usize, close: char, backslash: bool) -> Option<usize> {
+    let mut j = i + 1;
+    while j < src.len() {
+        let c = src[j];
+        if backslash && c == '\\' {
+            j += 2;
+            continue;
+        }
+        if c == close {
+            if src.get(j + 1) == Some(&close) {
+                j += 2;
+                continue;
+            }
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
+    let n = src.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut nl = true;
+    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || (c == '#' && d == Dialect::SqlServer);
+    while i < n {
+        let c = src[i];
+        if c.is_whitespace() {
+            if c == '\n' {
+                nl = true;
+            }
+            i += 1;
+            continue;
+        }
+        let st = i;
+        let next = src.get(i + 1).copied();
+        let k = if (c == '-' && next == Some('-')) || (c == '#' && d == Dialect::MySql) {
+            while i < n && src[i] != '\n' {
+                i += 1;
+            }
+            Tk::LineCom(s_of(src, st, i).trim_end().to_string())
+        } else if c == '/' && next == Some('*') {
+            // PostgreSQL and SQL Server nest block comments; MySQL does not.
+            let nested = d != Dialect::MySql;
+            let mut depth = 0;
+            loop {
+                if i + 1 >= n {
+                    return Err(FmtError::at(src, st, t("Chú thích /* chưa đóng")));
+                }
+                if src[i] == '/' && src[i + 1] == '*' {
+                    depth = if nested { depth + 1 } else { 1 };
+                    i += 2;
+                } else if src[i] == '*' && src[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Tk::BlockCom(s_of(src, st, i))
+        } else if c == '\'' {
+            i = quoted_end(src, i, '\'', d == Dialect::MySql).ok_or_else(|| FmtError::at(src, st, t("Chuỗi chưa đóng dấu '")))?;
+            Tk::Lit(s_of(src, st, i))
+        } else if c == '"' {
+            i = quoted_end(src, i, '"', d == Dialect::MySql).ok_or_else(|| FmtError::at(src, st, t("Chuỗi chưa đóng dấu \"")))?;
+            Tk::Lit(s_of(src, st, i))
+        } else if c == '`' && d == Dialect::MySql {
+            i = quoted_end(src, i, '`', false).ok_or_else(|| FmtError::at(src, st, t("Tên chưa đóng dấu `")))?;
+            Tk::Lit(s_of(src, st, i))
+        } else if c == '[' && d == Dialect::SqlServer {
+            i = quoted_end(src, i, ']', false).ok_or_else(|| FmtError::at(src, st, t("Tên chưa đóng dấu ]")))?;
+            Tk::Lit(s_of(src, st, i))
+        } else if c == '$' && d == Dialect::Postgres && next.is_some_and(|x| x.is_ascii_digit()) {
+            i += 1;
+            while i < n && src[i].is_ascii_digit() {
+                i += 1;
+            }
+            Tk::Param(s_of(src, st, i))
+        } else if c == '$' && d == Dialect::Postgres && {
+            let mut j = i + 1;
+            while j < n && (src[j].is_alphanumeric() || src[j] == '_') {
+                j += 1;
+            }
+            src.get(j) == Some(&'$')
+        } {
+            // Dollar quote: $$…$$ or $tag$…$tag$.
+            let mut j = i + 1;
+            while src[j] != '$' {
+                j += 1;
+            }
+            let delim = s_of(src, i, j + 1);
+            let close = find_from(src, j + 1, &delim).ok_or_else(|| FmtError::at(src, st, tf(format!("Chuỗi {delim} chưa đóng"))))?;
+            i = close + delim.chars().count();
+            Tk::Lit(s_of(src, st, i))
+        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit())) {
+            if c == '0' && matches!(next, Some('x' | 'X')) {
+                i += 2;
+                while i < n && src[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < n && (src[i].is_ascii_digit() || src[i] == '.') {
+                    i += 1;
+                }
+                if i < n && matches!(src[i], 'e' | 'E') && src.get(i + 1).is_some_and(|x| x.is_ascii_digit() || ((*x == '-' || *x == '+') && src.get(i + 2).is_some_and(|y| y.is_ascii_digit()))) {
+                    i += 2;
+                    while i < n && src[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            Tk::Num(s_of(src, st, i))
+        } else if c == '@' && d != Dialect::Postgres && next.is_some_and(|x| x == '@' || x.is_alphanumeric() || x == '_') {
+            i += 1;
+            while i < n && (src[i] == '@' || word_char(src[i])) {
+                i += 1;
+            }
+            Tk::Param(s_of(src, st, i))
+        } else if c == ':' && next.is_some_and(|x| x.is_alphabetic() || x == '_') && !(i > 0 && src[i - 1] == ':') {
+            i += 1;
+            while i < n && word_char(src[i]) {
+                i += 1;
+            }
+            Tk::Param(s_of(src, st, i))
+        } else if c == '?' && d != Dialect::Postgres {
+            i += 1;
+            Tk::Param("?".into())
+        } else if c.is_alphabetic() || c == '_' || (c == '#' && d == Dialect::SqlServer) {
+            while i < n && word_char(src[i]) {
+                i += 1;
+            }
+            let w = s_of(src, st, i);
+            // N'…', E'…', X'…', B'…': a string with a prefix.
+            if src.get(i) == Some(&'\'') && w.chars().count() == 1 && "nNeExXbB".contains(w.as_str()) {
+                let bs = d == Dialect::MySql || w.eq_ignore_ascii_case("e");
+                i = quoted_end(src, i, '\'', bs).ok_or_else(|| FmtError::at(src, st, t("Chuỗi chưa đóng dấu '")))?;
+                Tk::Lit(s_of(src, st, i))
+            } else {
+                Tk::Word(w)
+            }
+        } else {
+            i += 1;
+            match c {
+                '(' => Tk::Open,
+                ')' => Tk::Close,
+                ',' => Tk::Comma,
+                ';' => Tk::Semi,
+                '.' => Tk::Dot,
+                _ => {
+                    i -= 1;
+                    let op = SQL_OPS.iter().find(|op| starts_at(src, i, op)).map(|s| s.to_string()).unwrap_or_else(|| c.to_string());
+                    i += op.chars().count();
+                    Tk::Op(op)
+                }
+            }
+        };
+        out.push(STok { k, pos: st, own_line: nl });
+        nl = false;
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PKind {
+    /// The whole statement, or a subquery: clauses start their own lines.
+    Block,
+    /// CREATE TABLE (…): one item per line.
+    List,
+    /// Anything else stays on its line.
+    Inline,
+}
+
+struct Level {
+    kind: PKind,
+    base: usize,
+    ret: usize,
+    clause: String,
+    pos: usize,
+}
+
+struct SqlOut<'a> {
+    out: String,
+    unit: &'a str,
+    cur: usize,
+    space: bool,
+    force_nl: bool,
+}
+
+impl SqlOut<'_> {
+    fn nl(&mut self, level: usize) {
+        while self.out.ends_with(' ') || self.out.ends_with('\t') {
+            self.out.pop();
+        }
+        if !self.out.is_empty() {
+            if !self.out.ends_with('\n') {
+                self.out.push('\n');
+            }
+            push_indent(&mut self.out, self.unit, level);
+        }
+        self.cur = level;
+        self.space = false;
+        self.force_nl = false;
+    }
+
+    fn put(&mut self, s: &str, space_before: bool) {
+        if self.force_nl {
+            let c = self.cur;
+            self.nl(c);
+        } else if space_before && self.space {
+            self.out.push(' ');
+        }
+        self.out.push_str(s);
+        self.space = true;
+    }
+}
+
+/// Formats SQL: clauses on their own lines, subqueries indented, keywords in the chosen case.
+/// Strings, quoted names, dollar quotes and comments are copied as they are.
+pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let toks = sql_tokens(&chars, o.dialect)?;
+    let case = |w: &str| match o.case {
+        KwCase::Upper => w.to_uppercase(),
+        KwCase::Lower => w.to_lowercase(),
+        KwCase::Keep => w.to_string(),
+    };
+    let word = |i: usize| match toks.get(i).map(|t| &t.k) {
+        Some(Tk::Word(w)) => w.to_lowercase(),
+        _ => String::new(),
+    };
+    let mut w = SqlOut { out: String::new(), unit: o.indent.unit(), cur: 0, space: false, force_nl: false };
+    let mut st = vec![Level { kind: PKind::Block, base: 0, ret: 0, clause: String::new(), pos: 0 }];
+    let mut stmt = String::new();
+    let mut between = false;
+    let mut prev: Option<Tk> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        let tk = &toks[i];
+        let (kind, base) = {
+            let l = st.last().unwrap();
+            (l.kind, l.base)
+        };
+        let clause = st.last().unwrap().clause.clone();
+        match &tk.k {
+            Tk::LineCom(c) => {
+                if tk.own_line && !w.out.is_empty() {
+                    let c2 = w.cur;
+                    w.nl(c2);
+                }
+                w.put(c, true);
+                w.force_nl = true;
+                i += 1;
+                continue;
+            }
+            Tk::BlockCom(c) => {
+                if tk.own_line && !w.out.is_empty() {
+                    let c2 = w.cur;
+                    w.nl(c2);
+                    w.put(c, false);
+                    w.force_nl = true;
+                } else {
+                    w.put(c, true);
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let this = tk.k.clone();
+        match &tk.k {
+            Tk::Word(text) => {
+                let l = text.to_lowercase();
+                let kw = !matches!(prev, Some(Tk::Dot)) && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Dot)) && is_kw(&l);
+                if stmt.is_empty() {
+                    stmt = l.clone();
+                }
+                let shown = if kw { case(text) } else { text.clone() };
+                let at_start = matches!(prev, None | Some(Tk::Semi));
+                let mut handled = true;
+                if kw && kind == PKind::Block {
+                    match l.as_str() {
+                        "select" => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            i += 1;
+                            if matches!(word(i).as_str(), "distinct" | "all") {
+                                if let Some(Tk::Word(x)) = toks.get(i).map(|t| &t.k) {
+                                    w.put(&case(x), true);
+                                }
+                                i += 1;
+                            }
+                            if o.dialect == Dialect::SqlServer && word(i) == "top" {
+                                if let Some(Tk::Word(x)) = toks.get(i).map(|t| &t.k) {
+                                    w.put(&case(x), true);
+                                }
+                                i += 1;
+                                match (toks.get(i).map(|t| &t.k), toks.get(i + 1).map(|t| &t.k), toks.get(i + 2).map(|t| &t.k)) {
+                                    (Some(Tk::Num(n)), _, _) | (Some(Tk::Param(n)), _, _) => {
+                                        w.put(n, true);
+                                        i += 1;
+                                    }
+                                    (Some(Tk::Open), Some(Tk::Num(n) | Tk::Param(n)), Some(Tk::Close)) => {
+                                        w.put(&format!("({n})"), true);
+                                        i += 3;
+                                    }
+                                    _ => {}
+                                }
+                                if word(i) == "percent" {
+                                    w.put(&case("percent"), true);
+                                    i += 1;
+                                }
+                            }
+                            st.last_mut().unwrap().clause = "select".into();
+                            if o.one_col {
+                                w.nl(base + 1);
+                            }
+                            prev = Some(this);
+                            continue;
+                        }
+                        "from" if clause == "delete" => handled = false,
+                        "into" if clause != "select" => handled = false,
+                        "set" if stmt != "update" => handled = false,
+                        "update" if matches!(prev, Some(Tk::Word(ref p)) if matches!(p.to_lowercase().as_str(), "do" | "key" | "for")) => handled = false,
+                        "from" | "where" | "having" | "limit" | "offset" | "fetch" | "returning" | "window" | "qualify" | "into" | "set" | "values" | "update" | "using" => {
+                            if l == "values" && !matches!(clause.as_str(), "insert" | "") && !at_start {
+                                handled = false;
+                            } else {
+                                w.nl(base);
+                                w.put(&shown, true);
+                                st.last_mut().unwrap().clause = l.clone();
+                                if o.one_col && matches!(l.as_str(), "set" | "values") {
+                                    w.nl(base + 1);
+                                }
+                            }
+                        }
+                        "insert" | "delete" | "merge" => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            let follow = if l == "insert" || l == "merge" { "into" } else { "from" };
+                            if word(i + 1) == follow {
+                                if let Some(Tk::Word(x)) = toks.get(i + 1).map(|t| &t.k) {
+                                    w.put(&case(x), true);
+                                }
+                                i += 1;
+                            }
+                            st.last_mut().unwrap().clause = l.clone();
+                        }
+                        "with" if at_start || clause.is_empty() => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            if word(i + 1) == "recursive" {
+                                if let Some(Tk::Word(x)) = toks.get(i + 1).map(|t| &t.k) {
+                                    w.put(&case(x), true);
+                                }
+                                i += 1;
+                            }
+                            st.last_mut().unwrap().clause = "with".into();
+                        }
+                        "union" | "intersect" | "except" | "minus" => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            if matches!(word(i + 1).as_str(), "all" | "distinct") {
+                                if let Some(Tk::Word(x)) = toks.get(i + 1).map(|t| &t.k) {
+                                    w.put(&case(x), true);
+                                }
+                                i += 1;
+                            }
+                            w.force_nl = true;
+                            st.last_mut().unwrap().clause = l.clone();
+                        }
+                        "group" | "order" | "partition" if word(i + 1) == "by" => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            if let Some(Tk::Word(x)) = toks.get(i + 1).map(|t| &t.k) {
+                                w.put(&case(x), true);
+                            }
+                            i += 1;
+                            st.last_mut().unwrap().clause = format!("{l} by");
+                        }
+                        "natural" | "left" | "right" | "full" | "inner" | "outer" | "cross" | "join" => {
+                            // A run of join words ending in JOIN (or APPLY on SQL Server).
+                            let mut k = i;
+                            while matches!(word(k).as_str(), "natural" | "left" | "right" | "full" | "inner" | "outer" | "cross") {
+                                k += 1;
+                            }
+                            let end = word(k);
+                            if end == "join" || (end == "apply" && k > i) {
+                                w.nl(base);
+                                for j in i..=k {
+                                    if let Some(Tk::Word(x)) = toks.get(j).map(|t| &t.k) {
+                                        w.put(&case(x), true);
+                                    }
+                                }
+                                i = k;
+                                st.last_mut().unwrap().clause = "join".into();
+                            } else {
+                                handled = false;
+                            }
+                        }
+                        "on" if clause == "join" => {
+                            w.nl(base + 1);
+                            w.put(&shown, true);
+                        }
+                        "on" if matches!(clause.as_str(), "values" | "insert" | "select" | "from" | "where") && matches!(word(i + 1).as_str(), "conflict" | "duplicate") => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            st.last_mut().unwrap().clause = "on".into();
+                        }
+                        "and" if between => {
+                            between = false;
+                            handled = false;
+                        }
+                        "and" | "or" if matches!(clause.as_str(), "where" | "having" | "join") => {
+                            w.nl(base + 1);
+                            w.put(&shown, true);
+                        }
+                        "go" if o.dialect == Dialect::SqlServer && tk.own_line => {
+                            w.nl(0);
+                            w.put(&shown, false);
+                            w.out.push_str("\n\n");
+                            w.cur = 0;
+                            w.space = false;
+                            stmt.clear();
+                            st.truncate(1);
+                            st[0].clause.clear();
+                            prev = Some(Tk::Semi);
+                            i += 1;
+                            continue;
+                        }
+                        _ => handled = false,
+                    }
+                } else {
+                    handled = false;
+                }
+                if !handled {
+                    if l == "between" {
+                        between = true;
+                    }
+                    w.put(&shown, true);
+                }
+                i += 1;
+            }
+            Tk::Lit(s) | Tk::Num(s) | Tk::Param(s) => {
+                w.put(s, true);
+                i += 1;
+            }
+            Tk::Op(op) => {
+                if op == "::" {
+                    w.put("::", false);
+                    w.space = false;
+                } else if (op == "-" || op == "+") && match &prev {
+                    None | Some(Tk::Op(_)) | Some(Tk::Open) | Some(Tk::Comma) | Some(Tk::Semi) => true,
+                    Some(Tk::Word(x)) => is_kw(&x.to_lowercase()) && !SQL_FUNCS.contains(&x.to_lowercase().as_str()),
+                    _ => false,
+                } {
+                    // A sign: -1, +x.
+                    w.put(op, true);
+                    w.space = false;
+                } else {
+                    w.put(op, true);
+                }
+                i += 1;
+            }
+            Tk::Dot => {
+                w.put(".", false);
+                w.space = false;
+                i += 1;
+            }
+            Tk::Comma => {
+                w.put(",", false);
+                match kind {
+                    PKind::Block if clause == "with" => w.nl(base),
+                    PKind::Block if o.one_col && matches!(clause.as_str(), "select" | "set" | "values") => w.nl(base + 1),
+                    PKind::List => w.nl(base),
+                    _ => {}
+                }
+                i += 1;
+            }
+            Tk::Open => {
+                // The next real token: a subquery starts with SELECT / WITH.
+                let next = toks[i + 1..].iter().find(|t| !matches!(t.k, Tk::LineCom(_) | Tk::BlockCom(_)));
+                let sub = matches!(next.map(|t| &t.k), Some(Tk::Word(x)) if matches!(x.to_lowercase().as_str(), "select" | "with"));
+                let space = match &prev {
+                    Some(Tk::Word(x)) => {
+                        let lx = x.to_lowercase();
+                        if is_kw(&lx) {
+                            !SQL_FUNCS.contains(&lx.as_str()) || lx == "values" && sub
+                        } else {
+                            // A function call, or a table name before its column list.
+                            i >= 2 && matches!(word(i - 2).as_str(), "into" | "table" | "exists" | "using")
+                        }
+                    }
+                    Some(Tk::Lit(_)) => i >= 2 && matches!(word(i - 2).as_str(), "into" | "table"),
+                    Some(Tk::Op(_)) | Some(Tk::Comma) | Some(Tk::Close) | Some(Tk::Num(_)) | Some(Tk::Param(_)) => true,
+                    _ => false,
+                };
+                let ret = w.cur;
+                w.put("(", space);
+                w.space = false;
+                if sub {
+                    st.push(Level { kind: PKind::Block, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
+                } else if stmt == "create" && st.len() == 1 && matches!(prev, Some(Tk::Word(_)) | Some(Tk::Lit(_))) && !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str())) {
+                    st.push(Level { kind: PKind::List, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
+                    w.nl(ret + 1);
+                } else {
+                    st.push(Level { kind: PKind::Inline, base, ret, clause: String::new(), pos: tk.pos });
+                }
+                i += 1;
+            }
+            Tk::Close => {
+                if st.len() == 1 {
+                    return Err(FmtError::at(&chars, tk.pos, t("Dấu ) thừa, không có ( tương ứng")));
+                }
+                let lv = st.pop().unwrap();
+                if lv.kind != PKind::Inline {
+                    w.nl(lv.ret);
+                }
+                w.put(")", false);
+                i += 1;
+            }
+            Tk::Semi => {
+                if st.len() > 1 {
+                    return Err(FmtError::at(&chars, st.last().unwrap().pos, t("Dấu ( chưa đóng")));
+                }
+                w.force_nl = false;
+                while w.out.ends_with(' ') || w.out.ends_with('\t') || w.out.ends_with('\n') {
+                    w.out.pop();
+                }
+                w.out.push_str(";\n\n");
+                w.cur = 0;
+                w.space = false;
+                stmt.clear();
+                st[0].clause.clear();
+                between = false;
+                i += 1;
+            }
+            Tk::LineCom(_) | Tk::BlockCom(_) => unreachable!(),
+        }
+        prev = Some(this);
+    }
+    if st.len() > 1 {
+        return Err(FmtError::at(&chars, st.last().unwrap().pos, t("Dấu ( chưa đóng")));
+    }
+    let mut out = w.out.trim_end().to_string();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// ==================== XML / HTML ====================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Markup {
+    #[default]
+    Xml,
+    Html,
+}
+
+#[derive(Debug, Clone)]
+enum XN {
+    /// <?xml …?>, <!DOCTYPE …>.
+    Decl(String),
+    Comment(String),
+    CData(String),
+    Text(String),
+    El(El),
+}
+
+#[derive(Debug, Clone)]
+struct El {
+    name: String,
+    attrs: Vec<String>,
+    kids: Vec<XN>,
+    /// Written as <x/>.
+    empty_tag: bool,
+    /// An HTML void element (<br>).
+    void: bool,
+    /// The verbatim content of <script>, <style>, <pre>, <textarea>.
+    raw: Option<String>,
+}
+
+const HTML_VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+const HTML_RAW: &[&str] = &["script", "style", "pre", "textarea"];
+const HTML_SELF_ENDING: &[&str] = &["li", "p", "option", "tr", "td", "th", "dt", "dd"];
+const HTML_INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "img", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
+];
+
+fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
+    let n = src.len();
+    let mut i = 0;
+    let mut stack: Vec<(El, usize)> = Vec::new();
+    let mut root: Vec<XN> = Vec::new();
+    fn add(stack: &mut [(El, usize)], root: &mut Vec<XN>, node: XN) {
+        match stack.last_mut() {
+            Some((e, _)) => e.kids.push(node),
+            None => root.push(node),
+        }
+    }
+    let same = |a: &str, b: &str| if html { a.eq_ignore_ascii_case(b) } else { a == b };
+    while i < n {
+        if src[i] == '<' {
+            if starts_at(src, i, "<!--") {
+                let e = find_from(src, i + 4, "-->").ok_or_else(|| FmtError::at(src, i, t("Chú thích <!-- chưa đóng")))?;
+                add(&mut stack, &mut root, XN::Comment(s_of(src, i, e + 3)));
+                i = e + 3;
+                continue;
+            }
+            if starts_at(src, i, "<![CDATA[") {
+                let e = find_from(src, i + 9, "]]>").ok_or_else(|| FmtError::at(src, i, t("Khối <![CDATA[ chưa đóng")))?;
+                add(&mut stack, &mut root, XN::CData(s_of(src, i, e + 3)));
+                i = e + 3;
+                continue;
+            }
+            if starts_at(src, i, "<?") {
+                let e = find_from(src, i + 2, "?>").ok_or_else(|| FmtError::at(src, i, t("Khai báo <? chưa đóng")))?;
+                add(&mut stack, &mut root, XN::Decl(s_of(src, i, e + 2)));
+                i = e + 2;
+                continue;
+            }
+            if starts_at(src, i, "<!") {
+                // <!DOCTYPE …>, with an optional [internal subset].
+                let mut j = i + 2;
+                let mut depth = 0;
+                let mut q: Option<char> = None;
+                while j < n {
+                    let c = src[j];
+                    match q {
+                        Some(x) if c == x => q = None,
+                        Some(_) => {}
+                        None if c == '"' || c == '\'' => q = Some(c),
+                        None if c == '[' => depth += 1,
+                        None if c == ']' => depth -= 1,
+                        None if c == '>' && depth <= 0 => break,
+                        None => {}
+                    }
+                    j += 1;
+                }
+                if j >= n {
+                    return Err(FmtError::at(src, i, t("Thẻ <! chưa đóng")));
+                }
+                add(&mut stack, &mut root, XN::Decl(collapse_ws(&s_of(src, i, j + 1))));
+                i = j + 1;
+                continue;
+            }
+            if starts_at(src, i, "</") {
+                let e = find_from(src, i + 2, ">").ok_or_else(|| FmtError::at(src, i, t("Thẻ đóng thiếu >")))?;
+                let name = s_of(src, i + 2, e).trim().to_string();
+                match stack.iter().rposition(|(el, _)| same(&el.name, &name)) {
+                    Some(k) if k + 1 == stack.len() || html => {
+                        // HTML closes any element left open inside (<li> without </li>).
+                        while stack.len() > k {
+                            let (el, _) = stack.pop().unwrap();
+                            add(&mut stack, &mut root, XN::El(el));
+                        }
+                    }
+                    _ if html => {}
+                    _ => {
+                        return Err(FmtError::at(
+                            src,
+                            i,
+                            match stack.last() {
+                                Some((open, _)) => tf(format!("Thẻ đóng </{name}> không khớp với <{}>", open.name)),
+                                None => tf(format!("Thẻ đóng </{name}> không có thẻ mở")),
+                            },
+                        ));
+                    }
+                }
+                i = e + 1;
+                continue;
+            }
+            if src.get(i + 1).is_some_and(|c| c.is_alphabetic() || *c == '_' || *c == ':') {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && !src[j].is_whitespace() && src[j] != '>' && !(src[j] == '/' && src.get(j + 1) == Some(&'>')) {
+                    j += 1;
+                }
+                let name = s_of(src, i + 1, j);
+                let mut attrs = Vec::new();
+                let mut empty_tag = false;
+                loop {
+                    while j < n && src[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j >= n {
+                        return Err(FmtError::at(src, start, tf(format!("Thẻ <{name}> thiếu >"))));
+                    }
+                    if src[j] == '>' {
+                        j += 1;
+                        break;
+                    }
+                    if src[j] == '/' && src.get(j + 1) == Some(&'>') {
+                        empty_tag = true;
+                        j += 2;
+                        break;
+                    }
+                    let a = j;
+                    while j < n && !src[j].is_whitespace() && src[j] != '=' && src[j] != '>' && !(src[j] == '/' && src.get(j + 1) == Some(&'>')) {
+                        j += 1;
+                    }
+                    if j == a {
+                        // A stray character such as a lone "/".
+                        j += 1;
+                        continue;
+                    }
+                    let aname = s_of(src, a, j);
+                    let mut k = j;
+                    while k < n && src[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k < n && src[k] == '=' {
+                        k += 1;
+                        while k < n && src[k].is_whitespace() {
+                            k += 1;
+                        }
+                        if k < n && (src[k] == '"' || src[k] == '\'') {
+                            let q = src[k];
+                            let e = (k + 1..n).find(|&x| src[x] == q).ok_or_else(|| FmtError::at(src, k, t("Giá trị thuộc tính chưa đóng ngoặc")))?;
+                            attrs.push(format!("{aname}={}", s_of(src, k, e + 1)));
+                            j = e + 1;
+                        } else {
+                            if !html {
+                                return Err(FmtError::at(src, k, tf(format!("Giá trị của thuộc tính {aname} phải nằm trong ngoặc kép"))));
+                            }
+                            let v0 = k;
+                            while k < n && !src[k].is_whitespace() && src[k] != '>' {
+                                k += 1;
+                            }
+                            let v = s_of(src, v0, k);
+                            attrs.push(if v.contains('"') { format!("{aname}='{v}'") } else { format!("{aname}=\"{v}\"") });
+                            j = k;
+                        }
+                    } else {
+                        if !html {
+                            return Err(FmtError::at(src, a, tf(format!("Thuộc tính {aname} thiếu giá trị"))));
+                        }
+                        attrs.push(aname);
+                    }
+                }
+                let lname = name.to_lowercase();
+                let void = html && HTML_VOID.contains(&lname.as_str());
+                let mut el = El { name: name.clone(), attrs, kids: Vec::new(), empty_tag, void, raw: None };
+                if empty_tag || void {
+                    add(&mut stack, &mut root, XN::El(el));
+                    i = j;
+                } else if html && HTML_RAW.contains(&lname.as_str()) {
+                    let mut k = j;
+                    let close = loop {
+                        let Some(x) = find_from(src, k, "</") else {
+                            return Err(FmtError::at(src, start, tf(format!("Thẻ <{name}> chưa đóng"))));
+                        };
+                        let tail = s_of(src, x + 2, (x + 2 + lname.chars().count()).min(n));
+                        if tail.eq_ignore_ascii_case(&lname) {
+                            break x;
+                        }
+                        k = x + 2;
+                    };
+                    let gt = find_from(src, close, ">").ok_or_else(|| FmtError::at(src, close, t("Thẻ đóng thiếu >")))?;
+                    el.raw = Some(s_of(src, j, close));
+                    add(&mut stack, &mut root, XN::El(el));
+                    i = gt + 1;
+                } else {
+                    // <li>, <p>, <tr>, <td>… end at the next one of their kind.
+                    if html && HTML_SELF_ENDING.contains(&lname.as_str()) && stack.last().is_some_and(|(e, _)| e.name.eq_ignore_ascii_case(&lname)) {
+                        let (prev, _) = stack.pop().unwrap();
+                        add(&mut stack, &mut root, XN::El(prev));
+                    }
+                    stack.push((el, start));
+                    i = j;
+                }
+                continue;
+            }
+            if !html {
+                return Err(FmtError::at(src, i, t("Ký tự < không hợp lệ (hãy viết &lt;)")));
+            }
+        }
+        // Text up to the next tag (a stray "<" in HTML is text).
+        let a = i;
+        i += 1;
+        while i < n && src[i] != '<' {
+            i += 1;
+        }
+        add(&mut stack, &mut root, XN::Text(s_of(src, a, i)));
+    }
+    if let Some((el, pos)) = stack.last() {
+        if !html {
+            return Err(FmtError::at(src, *pos, tf(format!("Thẻ <{}> chưa đóng", el.name))));
+        }
+    }
+    while let Some((el, _)) = stack.pop() {
+        add(&mut stack, &mut root, XN::El(el));
+    }
+    Ok(root)
+}
+
+fn open_tag(e: &El) -> String {
+    let mut s = format!("<{}", e.name);
+    for a in &e.attrs {
+        s.push(' ');
+        s.push_str(a);
+    }
+    s
+}
+
+/// A leaf element written whole, or None when it has children.
+fn leaf_str(e: &El) -> Option<String> {
+    if e.empty_tag {
+        return Some(format!("{}/>", open_tag(e)));
+    }
+    if e.void {
+        return Some(format!("{}>", open_tag(e)));
+    }
+    if let Some(r) = &e.raw {
+        return Some(format!("{}>{}</{}>", open_tag(e), r, e.name));
+    }
+    None
+}
+
+/// An element's children on one line, when they are only text (and, in HTML, inline elements).
+fn compact_inner(e: &El, html: bool) -> Option<String> {
+    let mut s = String::new();
+    for k in &e.kids {
+        match k {
+            XN::Text(x) => s.push_str(&collapse_ws(x)),
+            XN::CData(x) | XN::Comment(x) if !x.contains('\n') => s.push_str(x),
+            XN::El(c) if html && HTML_INLINE.contains(&c.name.to_lowercase().as_str()) => {
+                let one = match leaf_str(c) {
+                    Some(l) => l,
+                    None if c.kids.is_empty() => format!("{}></{}>", open_tag(c), c.name),
+                    None => format!("{}>{}</{}>", open_tag(c), compact_inner(c, html)?, c.name),
+                };
+                if one.contains('\n') {
+                    return None;
+                }
+                s.push_str(&one);
+            }
+            _ => return None,
+        }
+    }
+    let s = s.trim().to_string();
+    (s.chars().count() <= 100).then_some(s)
+}
+
+fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut String) {
+    let line = |out: &mut String| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        push_indent(out, unit, depth);
+    };
+    for node in nodes {
+        match node {
+            XN::Text(x) => {
+                let c = collapse_ws(x);
+                let c = c.trim();
+                if !c.is_empty() {
+                    line(out);
+                    out.push_str(c);
+                }
+            }
+            XN::Comment(x) | XN::CData(x) | XN::Decl(x) => {
+                line(out);
+                out.push_str(x);
+            }
+            XN::El(e) => {
+                line(out);
+                if let Some(l) = leaf_str(e) {
+                    out.push_str(&l);
+                } else if e.kids.is_empty() {
+                    out.push_str(&format!("{}></{}>", open_tag(e), e.name));
+                } else if let Some(inner) = compact_inner(e, html) {
+                    out.push_str(&format!("{}>{}</{}>", open_tag(e), inner, e.name));
+                } else {
+                    out.push_str(&open_tag(e));
+                    out.push('>');
+                    markup_pp(&e.kids, depth + 1, unit, html, out);
+                    out.push('\n');
+                    push_indent(out, unit, depth);
+                    out.push_str(&format!("</{}>", e.name));
+                }
+            }
+        }
+    }
+}
+
+fn is_inline_node(n: Option<&XN>) -> bool {
+    match n {
+        Some(XN::Text(x)) => !x.trim().is_empty(),
+        Some(XN::El(e)) => HTML_INLINE.contains(&e.name.to_lowercase().as_str()),
+        _ => false,
+    }
+}
+
+fn markup_min(nodes: &[XN], html: bool, out: &mut String) {
+    for (k, node) in nodes.iter().enumerate() {
+        match node {
+            XN::Text(x) => {
+                let mut c = collapse_ws(x);
+                if c.trim().is_empty() {
+                    // Whitespace between two inline HTML elements is a visible space.
+                    if html && k > 0 && is_inline_node(nodes.get(k - 1)) && is_inline_node(nodes.get(k + 1)) {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                if k == 0 {
+                    c = c.trim_start().to_string();
+                }
+                if k + 1 == nodes.len() {
+                    c = c.trim_end().to_string();
+                }
+                out.push_str(&c);
+            }
+            // Comments go, except IE conditional comments.
+            XN::Comment(x) => {
+                if html && x.starts_with("<!--[if") {
+                    out.push_str(x);
+                }
+            }
+            XN::CData(x) | XN::Decl(x) => out.push_str(x),
+            XN::El(e) => {
+                if let Some(l) = leaf_str(e) {
+                    out.push_str(&l);
+                } else {
+                    out.push_str(&open_tag(e));
+                    out.push('>');
+                    markup_min(&e.kids, html, out);
+                    out.push_str(&format!("</{}>", e.name));
+                }
+            }
+        }
+    }
+}
+
+pub fn markup_pretty(src: &str, html: bool, indent: Indent) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let nodes = parse_markup(&chars, html)?;
+    let mut out = String::new();
+    markup_pp(&nodes, 0, indent.unit(), html, &mut out);
+    out.push('\n');
+    Ok(out)
+}
+
+pub fn markup_minify(src: &str, html: bool) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let nodes = parse_markup(&chars, html)?;
+    let mut out = String::new();
+    markup_min(&nodes, html, &mut out);
+    Ok(out)
+}
+
+// ==================== CSS ====================
+
+#[derive(Debug, Clone, PartialEq)]
+enum Ct {
+    Str(String),
+    Com(String),
+    Ws,
+    Ch(char),
+}
+
+fn css_tokens(src: &[char]) -> Result<Vec<(Ct, usize)>, FmtError> {
+    let n = src.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut depth: Vec<usize> = Vec::new();
+    while i < n {
+        let c = src[i];
+        let st = i;
+        if c == '/' && src.get(i + 1) == Some(&'*') {
+            let e = find_from(src, i + 2, "*/").ok_or_else(|| FmtError::at(src, st, t("Chú thích /* chưa đóng")))?;
+            i = e + 2;
+            out.push((Ct::Com(s_of(src, st, i)), st));
+        } else if c == '"' || c == '\'' {
+            i += 1;
+            loop {
+                match src.get(i) {
+                    None | Some('\n') => return Err(FmtError::at(src, st, tf(format!("Chuỗi chưa đóng dấu {c}")))),
+                    Some('\\') => i += 2,
+                    Some(x) if *x == c => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out.push((Ct::Str(s_of(src, st, i)), st));
+        } else if c.is_whitespace() {
+            while i < n && src[i].is_whitespace() {
+                i += 1;
+            }
+            out.push((Ct::Ws, st));
+        } else {
+            if c == '{' {
+                depth.push(i);
+            } else if c == '}' && depth.pop().is_none() {
+                return Err(FmtError::at(src, i, t("Dấu } thừa, không có { tương ứng")));
+            }
+            out.push((Ct::Ch(c), st));
+            i += 1;
+        }
+    }
+    if let Some(p) = depth.last() {
+        return Err(FmtError::at(src, *p, t("Dấu { chưa đóng")));
+    }
+    Ok(out)
+}
+
+/// Splits at commas outside parentheses, brackets and quotes.
+fn split_top(s: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut q: Option<char> = None;
+    for c in s.chars() {
+        match q {
+            Some(x) => {
+                if c == x {
+                    q = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => q = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ if c == sep && depth == 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    parts
+}
+
+fn css_decl(d: &str) -> String {
+    if d.starts_with('@') {
+        return d.to_string();
+    }
+    let parts = split_top(d, ':');
+    if parts.len() < 2 {
+        return d.to_string();
+    }
+    let prop = parts[0].trim();
+    let val = d[parts[0].len() + 1..].trim();
+    format!("{prop}: {val}")
+}
+
+pub fn css_pretty(src: &str, indent: Indent) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let toks = css_tokens(&chars)?;
+    let unit = indent.unit();
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut buf = String::new();
+    let mut paren = 0usize;
+    let line = |out: &mut String, depth: usize| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        push_indent(out, unit, depth);
+    };
+    for (tk, _) in toks {
+        match tk {
+            Ct::Com(c) => {
+                if buf.trim().is_empty() {
+                    buf.clear();
+                    line(&mut out, depth);
+                    out.push_str(&c);
+                } else {
+                    buf.push_str(&c);
+                }
+            }
+            Ct::Str(s) => buf.push_str(&s),
+            Ct::Ws => {
+                if !buf.is_empty() && !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+            }
+            Ct::Ch('(') => {
+                paren += 1;
+                buf.push('(');
+            }
+            Ct::Ch(')') => {
+                paren = paren.saturating_sub(1);
+                buf.push(')');
+            }
+            Ct::Ch('{') if paren == 0 => {
+                let pre = buf.trim().to_string();
+                buf.clear();
+                line(&mut out, depth);
+                if pre.starts_with('@') {
+                    out.push_str(&pre);
+                } else {
+                    let mut sep = String::from(",\n");
+                    push_indent(&mut sep, unit, depth);
+                    out.push_str(&split_top(&pre, ',').iter().map(|s| s.trim()).collect::<Vec<_>>().join(&sep));
+                }
+                out.push_str(if pre.is_empty() { "{" } else { " {" });
+                depth += 1;
+            }
+            Ct::Ch(';') if paren == 0 => {
+                let d = buf.trim().to_string();
+                buf.clear();
+                if !d.is_empty() {
+                    line(&mut out, depth);
+                    out.push_str(&css_decl(&d));
+                    out.push(';');
+                }
+            }
+            Ct::Ch('}') if paren == 0 => {
+                let d = buf.trim().to_string();
+                buf.clear();
+                if !d.is_empty() {
+                    line(&mut out, depth);
+                    out.push_str(&css_decl(&d));
+                    out.push(';');
+                }
+                depth = depth.saturating_sub(1);
+                line(&mut out, depth);
+                out.push('}');
+                if depth == 0 {
+                    out.push_str("\n\n");
+                }
+                paren = 0;
+            }
+            Ct::Ch(c) => buf.push(c),
+        }
+    }
+    if !buf.trim().is_empty() {
+        line(&mut out, depth);
+        out.push_str(buf.trim());
+    }
+    let mut out = out.trim_end().to_string();
+    out.push('\n');
+    Ok(out)
+}
+
+pub fn css_minify(src: &str) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let toks = css_tokens(&chars)?;
+    let mut out = String::new();
+    let mut pending = false;
+    // No space is needed after these, nor before the first set (":" only after: "a :hover" is
+    // not "a:hover").
+    let tight_after = |c: Option<char>| c.is_none_or(|c| "{};,>~(:".contains(c));
+    for (k, (tk, _)) in toks.iter().enumerate() {
+        let tk = tk.clone();
+        match tk {
+            // /*! … */ is a licence comment: it stays.
+            Ct::Com(c) => {
+                if c.starts_with("/*!") {
+                    out.push_str(&c);
+                }
+            }
+            Ct::Ws => pending = true,
+            Ct::Str(s) => {
+                if pending && !tight_after(out.chars().last()) {
+                    out.push(' ');
+                }
+                pending = false;
+                out.push_str(&s);
+            }
+            Ct::Ch(c) => {
+                // "color : red": a space after the colon means a declaration, not "a :hover".
+                let decl_colon = c == ':' && matches!(toks.get(k + 1), Some((Ct::Ws, _)));
+                if pending && !decl_colon && !"{};,>~)".contains(c) && !tight_after(out.chars().last()) {
+                    out.push(' ');
+                }
+                pending = false;
+                if c == '}' && out.ends_with(';') {
+                    out.pop();
+                }
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ==================== JSON ====================
+
+/// A JSON value that keeps the key order and the number text as written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+struct Jp<'a> {
+    s: &'a [char],
+    i: usize,
+}
+
+impl Jp<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], ' ' | '\t' | '\n' | '\r' | '\u{feff}') {
+            self.i += 1;
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>) -> FmtError {
+        FmtError::at(self.s, self.i, msg)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<J, FmtError> {
+        if depth > 512 {
+            return Err(self.err(t("JSON lồng quá sâu")));
+        }
+        self.ws();
+        let Some(&c) = self.s.get(self.i) else { return Err(self.err(t("Thiếu giá trị JSON"))) };
+        match c {
+            '{' => {
+                self.i += 1;
+                let mut m: Vec<(String, J)> = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&'}') {
+                    self.i += 1;
+                    return Ok(J::Obj(m));
+                }
+                loop {
+                    self.ws();
+                    if self.s.get(self.i) != Some(&'"') {
+                        return Err(self.err(if self.s.get(self.i) == Some(&'}') { t("Dấu phẩy thừa trước }") } else { t("Cần tên khóa trong ngoặc kép") }));
+                    }
+                    let k = self.string()?;
+                    self.ws();
+                    if self.s.get(self.i) != Some(&':') {
+                        return Err(self.err(t("Thiếu dấu ':' sau tên khóa")));
+                    }
+                    self.i += 1;
+                    let v = self.value(depth + 1)?;
+                    match m.iter_mut().find(|(x, _)| *x == k) {
+                        Some(slot) => slot.1 = v,
+                        None => m.push((k, v)),
+                    }
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(',') => self.i += 1,
+                        Some('}') => {
+                            self.i += 1;
+                            return Ok(J::Obj(m));
+                        }
+                        _ => return Err(self.err(t("Cần ',' hoặc '}'"))),
+                    }
+                }
+            }
+            '[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                self.ws();
+                if self.s.get(self.i) == Some(&']') {
+                    self.i += 1;
+                    return Ok(J::Arr(a));
+                }
+                loop {
+                    self.ws();
+                    if self.s.get(self.i) == Some(&']') {
+                        return Err(self.err(t("Dấu phẩy thừa trước ]")));
+                    }
+                    a.push(self.value(depth + 1)?);
+                    self.ws();
+                    match self.s.get(self.i) {
+                        Some(',') => self.i += 1,
+                        Some(']') => {
+                            self.i += 1;
+                            return Ok(J::Arr(a));
+                        }
+                        _ => return Err(self.err(t("Cần ',' hoặc ']'"))),
+                    }
+                }
+            }
+            '"' => Ok(J::Str(self.string()?)),
+            't' | 'f' | 'n' => {
+                for (word, v) in [("true", J::Bool(true)), ("false", J::Bool(false)), ("null", J::Null)] {
+                    if starts_at(self.s, self.i, word) {
+                        self.i += word.len();
+                        return Ok(v);
+                    }
+                }
+                Err(self.err(t("Giá trị không hợp lệ (true, false hoặc null?)")))
+            }
+            '-' | '0'..='9' => {
+                let st = self.i;
+                let s = self.s;
+                let digits = |i: &mut usize| {
+                    let a = *i;
+                    while *i < s.len() && s[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    *i > a
+                };
+                let mut i = self.i;
+                if s[i] == '-' {
+                    i += 1;
+                }
+                if s.get(i) == Some(&'0') {
+                    i += 1;
+                } else if !digits(&mut i) {
+                    return Err(FmtError::at(s, st, t("Số không hợp lệ")));
+                }
+                if s.get(i) == Some(&'.') {
+                    i += 1;
+                    if !digits(&mut i) {
+                        return Err(FmtError::at(s, i, t("Số không hợp lệ: thiếu chữ số sau dấu chấm")));
+                    }
+                }
+                if matches!(s.get(i), Some('e' | 'E')) {
+                    i += 1;
+                    if matches!(s.get(i), Some('+' | '-')) {
+                        i += 1;
+                    }
+                    if !digits(&mut i) {
+                        return Err(FmtError::at(s, i, t("Số không hợp lệ: thiếu số mũ")));
+                    }
+                }
+                self.i = i;
+                Ok(J::Num(s_of(s, st, i)))
+            }
+            _ => Err(self.err(tf(format!("Ký tự không mong đợi '{c}'")))),
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, FmtError> {
+        let h = s_of(self.s, self.i, self.i + 4);
+        if h.chars().count() != 4 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(self.err(t("Mã \\u cần 4 chữ số hex")));
+        }
+        self.i += 4;
+        Ok(u32::from_str_radix(&h, 16).unwrap())
+    }
+
+    fn string(&mut self) -> Result<String, FmtError> {
+        let st = self.i;
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let Some(&c) = self.s.get(self.i) else { return Err(FmtError::at(self.s, st, t("Chuỗi chưa đóng dấu \""))) };
+            self.i += 1;
+            match c {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(&e) = self.s.get(self.i) else { return Err(FmtError::at(self.s, st, t("Chuỗi chưa đóng dấu \""))) };
+                    self.i += 1;
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hi = self.hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi) && starts_at(self.s, self.i, "\\u") {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                            } else {
+                                hi
+                            };
+                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => {
+                            self.i -= 2;
+                            return Err(self.err(tf(format!("Escape không hợp lệ \\{e}"))));
+                        }
+                    }
+                }
+                c if (c as u32) < 0x20 => {
+                    self.i -= 1;
+                    return Err(self.err(t("Ký tự điều khiển (xuống dòng, tab) trong chuỗi phải viết dạng escape")));
+                }
+                c => out.push(c),
+            }
+        }
+    }
+}
+
+pub fn parse_json(src: &str) -> Result<J, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut p = Jp { s: &chars, i: 0 };
+    let v = p.value(0)?;
+    p.ws();
+    if p.i < chars.len() {
+        return Err(p.err(t("Thừa nội dung sau giá trị JSON")));
+    }
+    Ok(v)
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn write_json(v: &J, unit: &str, level: usize, out: &mut String) {
+    match v {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(n) => out.push_str(n),
+        J::Str(s) => out.push_str(&json_str(s)),
+        J::Arr(a) if a.is_empty() => out.push_str("[]"),
+        J::Obj(m) if m.is_empty() => out.push_str("{}"),
+        J::Arr(a) => {
+            out.push('[');
+            for (k, x) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                push_indent(out, unit, level + 1);
+                write_json(x, unit, level + 1, out);
+            }
+            out.push('\n');
+            push_indent(out, unit, level);
+            out.push(']');
+        }
+        J::Obj(m) => {
+            out.push('{');
+            for (k, (key, x)) in m.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                push_indent(out, unit, level + 1);
+                out.push_str(&json_str(key));
+                out.push_str(": ");
+                write_json(x, unit, level + 1, out);
+            }
+            out.push('\n');
+            push_indent(out, unit, level);
+            out.push('}');
+        }
+    }
+}
+
+pub fn to_json(v: &J, indent: Indent) -> String {
+    let mut out = String::new();
+    write_json(v, indent.unit(), 0, &mut out);
+    out.push('\n');
+    out
+}
+
+// ==================== YAML ====================
+
+struct YLine {
+    no: usize,
+    ind: usize,
+    /// The line after its indentation, comments included.
+    text: String,
+}
+
+struct Yp {
+    ls: Vec<YLine>,
+    i: usize,
+    /// Char offset of each line in the source, for the cursor.
+    starts: Vec<usize>,
+}
+
+fn insignificant(text: &str) -> bool {
+    let tt = text.trim();
+    tt.is_empty() || tt.starts_with('#')
+}
+
+/// The text without a trailing "# comment" (a # at the start or after whitespace, outside quotes).
+fn strip_comment(s: &str) -> &str {
+    let mut q: Option<char> = None;
+    let mut prev = ' ';
+    let mut it = s.char_indices().peekable();
+    while let Some((k, c)) = it.next() {
+        match q {
+            Some('"') => {
+                if c == '\\' {
+                    it.next();
+                } else if c == '"' {
+                    q = None;
+                }
+            }
+            Some(_) => {
+                if c == '\'' {
+                    if it.peek().map(|x| x.1) == Some('\'') {
+                        it.next();
+                    } else {
+                        q = None;
+                    }
+                }
+            }
+            None => {
+                if c == '#' && (k == 0 || prev.is_whitespace()) {
+                    return &s[..k];
+                }
+                if (c == '"' || c == '\'') && (k == 0 || prev.is_whitespace() || "[{,:-".contains(prev)) {
+                    q = Some(c);
+                }
+            }
+        }
+        prev = c;
+    }
+    s
+}
+
+fn is_dash(body: &str) -> bool {
+    body == "-" || body.starts_with("- ")
+}
+
+/// The byte index of the ':' that ends a mapping key, if the text is a "key: value" entry.
+fn map_colon(body: &str) -> Option<usize> {
+    let b = body.as_bytes();
+    let after_ok = |p: usize| p + 1 >= b.len() || b[p + 1] == b' ' || b[p + 1] == b'\t';
+    if body.starts_with('"') || body.starts_with('\'') {
+        let q = b[0];
+        let mut k = 1;
+        while k < b.len() {
+            if q == b'"' && b[k] == b'\\' {
+                k += 2;
+                continue;
+            }
+            if b[k] == q {
+                if q == b'\'' && b.get(k + 1) == Some(&b'\'') {
+                    k += 2;
+                    continue;
+                }
+                break;
+            }
+            k += 1;
+        }
+        let mut p = k + 1;
+        while p < b.len() && b[p] == b' ' {
+            p += 1;
+        }
+        return (p < b.len() && b[p] == b':' && after_ok(p)).then_some(p);
+    }
+    if body.starts_with('[') || body.starts_with('{') {
+        return None;
+    }
+    (0..b.len()).find(|&p| b[p] == b':' && after_ok(p))
+}
+
+/// Plain YAML 1.2 numbers as JSON number text: "+1" → "1", ".5" → "0.5", "0x1F" → "31".
+/// A leading zero ("007") stays a string.
+fn yaml_num(s: &str) -> Option<String> {
+    let (sign, body) = match s.as_bytes().first()? {
+        b'-' => ("-", &s[1..]),
+        b'+' => ("", &s[1..]),
+        _ => ("", s),
+    };
+    if let Some(h) = body.strip_prefix("0x") {
+        return u64::from_str_radix(h, 16).ok().map(|n| format!("{sign}{n}"));
+    }
+    if let Some(o) = body.strip_prefix("0o") {
+        return u64::from_str_radix(o, 8).ok().map(|n| format!("{sign}{n}"));
+    }
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int = &body[..i];
+    let mut frac: Option<&str> = None;
+    if i < b.len() && b[i] == b'.' {
+        let a = i + 1;
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac = Some(&body[a..i]);
+    }
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
+        return None;
+    }
+    let mut exp = "";
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let a = i;
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let d = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == d {
+            return None;
+        }
+        exp = &body[a..i];
+    }
+    if i != b.len() || (int.len() > 1 && int.starts_with('0')) {
+        return None;
+    }
+    let int = if int.is_empty() { "0" } else { int };
+    let frac = match frac {
+        Some("") => ".0".to_string(),
+        Some(f) => format!(".{f}"),
+        None => String::new(),
+    };
+    Some(format!("{sign}{int}{frac}{exp}"))
+}
+
+fn plain_scalar(s: &str) -> J {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => J::Null,
+        "true" | "True" | "TRUE" => J::Bool(true),
+        "false" | "False" | "FALSE" => J::Bool(false),
+        _ => yaml_num(s).map(J::Num).unwrap_or_else(|| J::Str(s.to_string())),
+    }
+}
+
+/// A double-quoted scalar at the start of `s`: its value and the byte index after it.
+fn yaml_dq(s: &str) -> Result<(String, usize), String> {
+    let mut out = String::new();
+    let mut it = s.char_indices().skip(1).peekable();
+    while let Some((k, c)) = it.next() {
+        match c {
+            '"' => return Ok((out, k + 1)),
+            '\\' => {
+                let Some((_, e)) = it.next() else { break };
+                let mut hex = |n: usize| -> Result<char, String> {
+                    let h: String = (0..n).filter_map(|_| it.next().map(|x| x.1)).collect();
+                    u32::from_str_radix(&h, 16).ok().filter(|_| h.len() == n).and_then(char::from_u32).ok_or_else(|| t("Mã escape hex không hợp lệ").to_string())
+                };
+                match e {
+                    'n' => out.push('\n'),
+                    't' | '\t' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '0' => out.push('\0'),
+                    'a' => out.push('\u{7}'),
+                    'b' => out.push('\u{8}'),
+                    'e' => out.push('\u{1b}'),
+                    'f' => out.push('\u{c}'),
+                    'v' => out.push('\u{b}'),
+                    '"' | '\\' | '/' | ' ' => out.push(e),
+                    'N' => out.push('\u{85}'),
+                    '_' => out.push('\u{a0}'),
+                    'x' => out.push(hex(2)?),
+                    'u' => {
+                        let c1 = hex(4);
+                        match c1 {
+                            Ok(c) => out.push(c),
+                            Err(_) => return Err(t("Mã \\u không hợp lệ (cặp surrogate chưa hỗ trợ)").to_string()),
+                        }
+                    }
+                    'U' => out.push(hex(8)?),
+                    _ => return Err(tf(format!("Escape không hợp lệ \\{e}"))),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    Err(t("Chuỗi trong ngoặc kép chưa đóng (chuỗi nhiều dòng chưa hỗ trợ)").to_string())
+}
+
+fn yaml_sq(s: &str) -> Result<(String, usize), String> {
+    let mut out = String::new();
+    let mut it = s.char_indices().skip(1).peekable();
+    while let Some((k, c)) = it.next() {
+        if c == '\'' {
+            if it.peek().map(|x| x.1) == Some('\'') {
+                it.next();
+                out.push('\'');
+                continue;
+            }
+            return Ok((out, k + 1));
+        }
+        out.push(c);
+    }
+    Err(t("Chuỗi trong ngoặc đơn chưa đóng (chuỗi nhiều dòng chưa hỗ trợ)").to_string())
+}
+
+/// Why a value may not start with `c` here, if it may not.
+fn yaml_unsupported(s: &str) -> Option<String> {
+    let c = s.chars().next()?;
+    Some(match c {
+        '&' => t("Chưa hỗ trợ neo (anchor &)").to_string(),
+        '*' => t("Chưa hỗ trợ tham chiếu (alias *)").to_string(),
+        '!' => t("Chưa hỗ trợ thẻ kiểu (tag !)").to_string(),
+        '%' | '@' | '`' => tf(format!("Ký tự '{c}' không được bắt đầu một giá trị")),
+        '?' if s == "?" || s.starts_with("? ") => t("Chưa hỗ trợ khóa phức (?)").to_string(),
+        '|' | '>' => t("Khối nhiều dòng (| hoặc >) chỉ dùng được sau 'khóa:' hoặc '- '").to_string(),
+        _ => return None,
+    })
+}
+
+impl Yp {
+    fn err(&self, no: usize, col: usize, msg: impl Into<String>) -> FmtError {
+        let index = self.starts.get(no.saturating_sub(1)).copied().unwrap_or(0) + col.saturating_sub(1);
+        FmtError { line: no, col, index, msg: msg.into() }
+    }
+
+    fn skip(&mut self) {
+        while self.i < self.ls.len() && insignificant(&self.ls[self.i].text) {
+            self.i += 1;
+        }
+    }
+
+    fn body(&self) -> String {
+        strip_comment(&self.ls[self.i].text).trim_end().to_string()
+    }
+
+    /// Document markers, directives and tab indentation.
+    fn prepare(&mut self) -> Result<(), FmtError> {
+        let mut first = true;
+        let mut k = 0;
+        while k < self.ls.len() {
+            let (no, ind) = (self.ls[k].no, self.ls[k].ind);
+            let tt = self.ls[k].text.trim_end().to_string();
+            if insignificant(&tt) {
+                k += 1;
+                continue;
+            }
+            if tt.starts_with('\t') {
+                return Err(self.err(no, ind + 1, t("Thụt lề bằng tab — YAML chỉ cho phép dấu cách")));
+            }
+            if ind == 0 && tt.starts_with('%') {
+                return Err(self.err(no, 1, t("Chưa hỗ trợ chỉ thị (%YAML, %TAG)")));
+            }
+            if ind == 0 && (tt == "---" || tt.starts_with("--- ")) {
+                if !first {
+                    return Err(self.err(no, 1, t("Chưa hỗ trợ nhiều tài liệu (---) trong một tệp")));
+                }
+                if tt != "---" && !insignificant(&tt[3..]) {
+                    return Err(self.err(no, 5, t("Chưa hỗ trợ giá trị trên cùng dòng với ---")));
+                }
+                self.ls[k].text.clear();
+                first = false;
+                k += 1;
+                continue;
+            }
+            if ind == 0 && tt == "..." {
+                self.ls[k].text.clear();
+                for j in k + 1..self.ls.len() {
+                    if !insignificant(&self.ls[j].text) {
+                        return Err(self.err(self.ls[j].no, 1, t("Chưa hỗ trợ nhiều tài liệu (---) trong một tệp")));
+                    }
+                }
+                break;
+            }
+            first = false;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, ind: usize) -> Result<J, FmtError> {
+        let body = self.body();
+        if is_dash(&body) {
+            return self.seq(ind);
+        }
+        if map_colon(&body).is_some() {
+            return self.map(ind);
+        }
+        let no = self.ls[self.i].no;
+        if body.starts_with('|') || body.starts_with('>') {
+            return self.block_scalar(&body, ind.saturating_sub(1), no, ind + 1);
+        }
+        let v = self.scalar(&body, no, ind + 1)?;
+        self.i += 1;
+        self.skip();
+        if self.i < self.ls.len() && self.ls[self.i].ind > ind {
+            let l = &self.ls[self.i];
+            return Err(self.err(l.no, l.ind + 1, t("Giá trị nhiều dòng không có ngoặc chưa hỗ trợ — hãy đặt trong ngoặc kép hoặc dùng |")));
+        }
+        Ok(v)
+    }
+
+    fn seq(&mut self, ind: usize) -> Result<J, FmtError> {
+        let mut items = Vec::new();
+        loop {
+            self.skip();
+            if self.i >= self.ls.len() {
+                break;
+            }
+            let (no, lind) = (self.ls[self.i].no, self.ls[self.i].ind);
+            if lind != ind {
+                if lind > ind {
+                    return Err(self.err(no, lind + 1, t("Thụt lề không đúng")));
+                }
+                break;
+            }
+            if !is_dash(&self.body()) {
+                break;
+            }
+            let text = self.ls[self.i].text.clone();
+            let rest_raw = &text[1..];
+            let sp = rest_raw.chars().take_while(|c| *c == ' ').count();
+            let rest: String = rest_raw.chars().skip(sp).collect();
+            if strip_comment(&rest).trim().is_empty() {
+                self.i += 1;
+                self.skip();
+                if self.i < self.ls.len() && self.ls[self.i].ind > ind {
+                    let d = self.ls[self.i].ind;
+                    items.push(self.node(d)?);
+                } else {
+                    items.push(J::Null);
+                }
+            } else {
+                // "- key: v" or "- - x": the rest is a node at its own column.
+                let d = ind + 1 + sp;
+                self.ls[self.i].ind = d;
+                self.ls[self.i].text = rest;
+                items.push(self.node(d)?);
+            }
+        }
+        Ok(J::Arr(items))
+    }
+
+    fn key(&self, raw: &str, no: usize, col: usize) -> Result<String, FmtError> {
+        let raw = raw.trim();
+        if raw.starts_with('"') || raw.starts_with('\'') {
+            let r = if raw.starts_with('"') { yaml_dq(raw) } else { yaml_sq(raw) };
+            let (k, end) = r.map_err(|m| self.err(no, col, m))?;
+            if !raw[end..].trim().is_empty() {
+                return Err(self.err(no, col + end, t("Thừa ký tự sau khóa trong ngoặc")));
+            }
+            return Ok(k);
+        }
+        if raw.starts_with('[') || raw.starts_with('{') {
+            return Err(self.err(no, col, t("Chưa hỗ trợ khóa là danh sách / đối tượng")));
+        }
+        if let Some(m) = yaml_unsupported(raw) {
+            return Err(self.err(no, col, m));
+        }
+        if raw.is_empty() {
+            return Err(self.err(no, col, t("Thiếu tên khóa trước ':'")));
+        }
+        Ok(raw.to_string())
+    }
+
+    fn map(&mut self, ind: usize) -> Result<J, FmtError> {
+        let mut m: Vec<(String, J)> = Vec::new();
+        loop {
+            self.skip();
+            if self.i >= self.ls.len() {
+                break;
+            }
+            let (no, lind) = (self.ls[self.i].no, self.ls[self.i].ind);
+            if lind != ind {
+                if lind > ind {
+                    return Err(self.err(no, lind + 1, t("Thụt lề không đúng")));
+                }
+                break;
+            }
+            let body = self.body();
+            if is_dash(&body) {
+                break;
+            }
+            let Some(c) = map_colon(&body) else {
+                return Err(self.err(no, ind + 1, t("Thiếu dấu ':' sau khóa (hoặc thụt lề không đúng)")));
+            };
+            let key = self.key(&body[..c], no, ind + 1)?;
+            if m.iter().any(|(k, _)| *k == key) {
+                return Err(self.err(no, ind + 1, tf(format!("Khóa trùng: {key}"))));
+            }
+            let after = &body[c + 1..];
+            let rest = after.trim();
+            let vcol = ind + 1 + body[..c + 1].chars().count() + after.chars().take_while(|x| x.is_whitespace()).count();
+            let v = if rest.is_empty() {
+                self.i += 1;
+                self.skip();
+                if self.i < self.ls.len() && self.ls[self.i].ind > ind {
+                    let d = self.ls[self.i].ind;
+                    self.node(d)?
+                } else if self.i < self.ls.len() && self.ls[self.i].ind == ind && is_dash(&self.body()) {
+                    // A list may sit at its key's indentation.
+                    self.seq(ind)?
+                } else {
+                    J::Null
+                }
+            } else if rest.starts_with('|') || rest.starts_with('>') {
+                let rest = rest.to_string();
+                self.block_scalar(&rest, ind, no, vcol)?
+            } else {
+                let v = self.scalar(rest, no, vcol)?;
+                self.i += 1;
+                self.skip();
+                if self.i < self.ls.len() && self.ls[self.i].ind > ind {
+                    let l = &self.ls[self.i];
+                    return Err(self.err(l.no, l.ind + 1, t("Giá trị nhiều dòng không có ngoặc chưa hỗ trợ — hãy đặt trong ngoặc kép hoặc dùng |")));
+                }
+                v
+            };
+            m.push((key, v));
+        }
+        Ok(J::Obj(m))
+    }
+
+    fn scalar(&self, text: &str, no: usize, col: usize) -> Result<J, FmtError> {
+        let text = text.trim();
+        let check_tail = |end: usize| -> Result<(), FmtError> {
+            if text[end..].trim().is_empty() {
+                Ok(())
+            } else {
+                Err(self.err(no, col + text[..end].chars().count(), t("Thừa ký tự sau giá trị")))
+            }
+        };
+        if text.starts_with('"') {
+            let (s, end) = yaml_dq(text).map_err(|m| self.err(no, col, m))?;
+            check_tail(end)?;
+            return Ok(J::Str(s));
+        }
+        if text.starts_with('\'') {
+            let (s, end) = yaml_sq(text).map_err(|m| self.err(no, col, m))?;
+            check_tail(end)?;
+            return Ok(J::Str(s));
+        }
+        if text.starts_with('[') || text.starts_with('{') {
+            let chars: Vec<char> = text.chars().collect();
+            let mut k = 0;
+            let v = self.flow(&chars, &mut k, no, col, 0)?;
+            while k < chars.len() && chars[k] == ' ' {
+                k += 1;
+            }
+            if k < chars.len() {
+                return Err(self.err(no, col + k, t("Thừa ký tự sau giá trị")));
+            }
+            return Ok(v);
+        }
+        if let Some(m) = yaml_unsupported(text) {
+            return Err(self.err(no, col, m));
+        }
+        Ok(plain_scalar(text))
+    }
+
+    /// A flow collection or scalar ([a, b], {k: v}) on one line.
+    fn flow(&self, s: &[char], k: &mut usize, no: usize, col: usize, depth: usize) -> Result<J, FmtError> {
+        let skip = |k: &mut usize| {
+            while *k < s.len() && s[*k] == ' ' {
+                *k += 1;
+            }
+        };
+        if depth > 200 {
+            return Err(self.err(no, col + *k, t("Lồng quá sâu")));
+        }
+        skip(k);
+        let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' (khối [ ] hoặc {{ }} trải nhiều dòng chưa hỗ trợ)")));
+        match s.get(*k) {
+            Some('[') => {
+                *k += 1;
+                let mut a = Vec::new();
+                loop {
+                    skip(k);
+                    match s.get(*k) {
+                        None => return Err(unclosed(*k, ']')),
+                        Some(']') => {
+                            *k += 1;
+                            return Ok(J::Arr(a));
+                        }
+                        _ => {}
+                    }
+                    a.push(self.flow(s, k, no, col, depth + 1)?);
+                    skip(k);
+                    match s.get(*k) {
+                        Some(',') => *k += 1,
+                        Some(']') => {
+                            *k += 1;
+                            return Ok(J::Arr(a));
+                        }
+                        None => return Err(unclosed(*k, ']')),
+                        _ => return Err(self.err(no, col + *k, t("Cần ',' hoặc ']'"))),
+                    }
+                }
+            }
+            Some('{') => {
+                *k += 1;
+                let mut m: Vec<(String, J)> = Vec::new();
+                loop {
+                    skip(k);
+                    match s.get(*k) {
+                        None => return Err(unclosed(*k, '}')),
+                        Some('}') => {
+                            *k += 1;
+                            return Ok(J::Obj(m));
+                        }
+                        _ => {}
+                    }
+                    let kcol = *k;
+                    let key = match self.flow_scalar(s, k, no, col, true)? {
+                        J::Str(x) => x,
+                        J::Null => String::new(),
+                        J::Bool(b) => b.to_string(),
+                        J::Num(n) => n,
+                        _ => unreachable!(),
+                    };
+                    skip(k);
+                    let v = if s.get(*k) == Some(&':') {
+                        *k += 1;
+                        skip(k);
+                        if matches!(s.get(*k), Some(',') | Some('}')) { J::Null } else { self.flow(s, k, no, col, depth + 1)? }
+                    } else {
+                        J::Null
+                    };
+                    if m.iter().any(|(x, _)| *x == key) {
+                        return Err(self.err(no, col + kcol, tf(format!("Khóa trùng: {key}"))));
+                    }
+                    m.push((key, v));
+                    skip(k);
+                    match s.get(*k) {
+                        Some(',') => *k += 1,
+                        Some('}') => {
+                            *k += 1;
+                            return Ok(J::Obj(m));
+                        }
+                        None => return Err(unclosed(*k, '}')),
+                        _ => return Err(self.err(no, col + *k, t("Cần ',' hoặc '}'"))),
+                    }
+                }
+            }
+            _ => self.flow_scalar(s, k, no, col, false),
+        }
+    }
+
+    fn flow_scalar(&self, s: &[char], k: &mut usize, no: usize, col: usize, key: bool) -> Result<J, FmtError> {
+        let rest: String = s[*k..].iter().collect();
+        if rest.starts_with('"') || rest.starts_with('\'') {
+            let (v, end) = if rest.starts_with('"') { yaml_dq(&rest) } else { yaml_sq(&rest) }.map_err(|m| self.err(no, col + *k, m))?;
+            *k += rest[..end].chars().count();
+            return Ok(J::Str(v));
+        }
+        let a = *k;
+        while *k < s.len() {
+            let c = s[*k];
+            if c == ',' || c == ']' || c == '}' || (c == ':' && (key || s.get(*k + 1).is_none_or(|x| *x == ' ' || *x == ',' || *x == '}' || *x == ']'))) {
+                break;
+            }
+            *k += 1;
+        }
+        let text: String = s[a..*k].iter().collect::<String>().trim().to_string();
+        if text.starts_with('[') || text.starts_with('{') {
+            return Err(self.err(no, col + a, t("Chưa hỗ trợ khóa là danh sách / đối tượng")));
+        }
+        if let Some(m) = yaml_unsupported(&text) {
+            return Err(self.err(no, col + a, m));
+        }
+        Ok(if key { J::Str(text) } else { plain_scalar(&text) })
+    }
+
+    /// A literal (|) or folded (>) block: the lines indented deeper than `parent`.
+    fn block_scalar(&mut self, header: &str, parent: usize, no: usize, col: usize) -> Result<J, FmtError> {
+        let style = header.chars().next().unwrap();
+        let mut keep = false;
+        let mut strip = false;
+        for c in header[1..].trim().chars() {
+            match c {
+                '-' => strip = true,
+                '+' => keep = true,
+                '0'..='9' => return Err(self.err(no, col, t("Chưa hỗ trợ chỉ số thụt lề trong khối | >"))),
+                _ => return Err(self.err(no, col, t("Tiêu đề khối | > không hợp lệ"))),
+            }
+        }
+        self.i += 1;
+        let mut lines: Vec<String> = Vec::new();
+        let mut cind: Option<usize> = None;
+        while self.i < self.ls.len() {
+            let l = &self.ls[self.i];
+            if l.text.trim().is_empty() {
+                lines.push(String::new());
+                self.i += 1;
+                continue;
+            }
+            if l.ind <= parent {
+                break;
+            }
+            let ci = *cind.get_or_insert(l.ind);
+            if l.ind < ci {
+                return Err(self.err(l.no, l.ind + 1, t("Dòng trong khối nhiều dòng thụt lề ít hơn dòng đầu")));
+            }
+            lines.push(format!("{}{}", " ".repeat(l.ind - ci), l.text));
+            self.i += 1;
+        }
+        let trailing = lines.iter().rev().take_while(|l| l.is_empty()).count();
+        let body = &lines[..lines.len() - trailing];
+        let mut s = if style == '|' {
+            body.join("\n")
+        } else {
+            let mut o = String::new();
+            let mut sep = false;
+            for l in body {
+                if l.is_empty() {
+                    o.push('\n');
+                    sep = false;
+                } else {
+                    if sep {
+                        o.push(' ');
+                    }
+                    o.push_str(l);
+                    sep = true;
+                }
+            }
+            o
+        };
+        if !body.is_empty() && !strip {
+            s.push('\n');
+        }
+        if keep {
+            for _ in 0..trailing {
+                s.push('\n');
+            }
+        }
+        Ok(J::Str(s))
+    }
+}
+
+/// Parses the YAML subset: block maps and lists, flow [ ] / { } on one line, plain / quoted
+/// scalars, | and > blocks, comments. Anchors, aliases, tags, several documents, complex keys
+/// and multi-line plain scalars are reported as not supported.
+pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
+    let src = src.trim_start_matches('\u{feff}');
+    let mut starts = Vec::new();
+    let mut ls = Vec::new();
+    let mut off = 0;
+    for (k, raw) in src.split('\n').enumerate() {
+        starts.push(off);
+        off += raw.chars().count() + 1;
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let ind = raw.chars().take_while(|&c| c == ' ').count();
+        ls.push(YLine { no: k + 1, ind, text: raw[ind..].to_string() });
+    }
+    let mut y = Yp { ls, i: 0, starts };
+    y.prepare()?;
+    y.skip();
+    if y.i >= y.ls.len() {
+        return Ok(J::Null);
+    }
+    let ind = y.ls[y.i].ind;
+    let v = y.node(ind)?;
+    y.skip();
+    if y.i < y.ls.len() {
+        let l = &y.ls[y.i];
+        return Err(y.err(l.no, l.ind + 1, t("Thụt lề không đúng")));
+    }
+    Ok(v)
+}
+
+fn yaml_needs_quote(s: &str) -> bool {
+    let first = match s.chars().next() {
+        None => return true,
+        Some(c) => c,
+    };
+    s.trim() != s
+        || matches!(s.to_lowercase().as_str(), "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n")
+        || first.is_ascii_digit()
+        || yaml_num(s).is_some()
+        || "-?:,[]{}#&*!|>'\"%@`.+".contains(first)
+        || s.contains(": ")
+        || s.contains(" #")
+        || s.ends_with(':')
+        || s.chars().any(|c| c.is_control())
+}
+
+fn yaml_scalar(v: &J, ind: usize, out: &mut String) {
+    match v {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(n) => out.push_str(n),
+        J::Str(s) => {
+            // Multi-line text as a literal block when it reads back the same.
+            let body = s.strip_suffix('\n').unwrap_or(s);
+            let block = s.contains('\n')
+                && !body.ends_with('\n')
+                && !s.starts_with([' ', '\n'])
+                && !s.chars().any(|c| c.is_control() && c != '\n')
+                && body.split('\n').all(|l| l.is_empty() || !l.trim().is_empty());
+            if block {
+                out.push_str(if s.ends_with('\n') { "|" } else { "|-" });
+                for l in body.split('\n') {
+                    out.push('\n');
+                    if !l.is_empty() {
+                        out.push_str(&" ".repeat(ind + 2));
+                        out.push_str(l);
+                    }
+                }
+            } else if yaml_needs_quote(s) {
+                out.push_str(&json_str(s));
+            } else {
+                out.push_str(s);
+            }
+        }
+        J::Arr(_) => out.push_str("[]"),
+        J::Obj(_) => out.push_str("{}"),
+    }
+}
+
+fn is_block(v: &J) -> bool {
+    matches!(v, J::Arr(a) if !a.is_empty()) || matches!(v, J::Obj(m) if !m.is_empty())
+}
+
+/// Writes a node whose first line starts at the current position (already at column `ind`).
+fn yaml_node(v: &J, ind: usize, out: &mut String) {
+    match v {
+        J::Obj(m) if !m.is_empty() => {
+            for (k, (key, x)) in m.iter().enumerate() {
+                if k > 0 {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind));
+                }
+                out.push_str(&if yaml_needs_quote(key) || key.contains('\n') { json_str(key) } else { key.clone() });
+                out.push(':');
+                if is_block(x) {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind + 2));
+                    yaml_node(x, ind + 2, out);
+                } else {
+                    out.push(' ');
+                    yaml_scalar(x, ind, out);
+                }
+            }
+        }
+        J::Arr(a) if !a.is_empty() => {
+            for (k, x) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind));
+                }
+                out.push_str("- ");
+                if is_block(x) {
+                    yaml_node(x, ind + 2, out);
+                } else {
+                    yaml_scalar(x, ind, out);
+                }
+            }
+        }
+        _ => yaml_scalar(v, ind, out),
+    }
+}
+
+pub fn to_yaml(v: &J) -> String {
+    let mut out = String::new();
+    yaml_node(v, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+pub fn yaml_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+    Ok(to_json(&parse_yaml(src)?, indent))
+}
+
+pub fn json_to_yaml(src: &str) -> Result<String, FmtError> {
+    Ok(to_yaml(&parse_json(src)?))
+}
+
+// ==================== query string / form data ====================
+
+fn pct_decode(all: &[char], a: usize, b: usize) -> Result<String, FmtError> {
+    let mut bytes = Vec::new();
+    let mut k = a;
+    while k < b {
+        let c = all[k];
+        if c == '%' {
+            let ok = k + 2 < b + 1 && all.get(k + 1).is_some_and(|x| x.is_ascii_hexdigit()) && all.get(k + 2).is_some_and(|x| x.is_ascii_hexdigit()) && k + 2 < b;
+            if !ok {
+                return Err(FmtError::at(all, k, t("Mã %XX không hợp lệ")));
+            }
+            bytes.push(u8::from_str_radix(&s_of(all, k + 1, k + 3), 16).unwrap());
+            k += 3;
+        } else if c == '+' {
+            bytes.push(b' ');
+            k += 1;
+        } else {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            k += 1;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| FmtError::at(all, a, t("Sau khi giải mã không phải UTF-8 hợp lệ")))
+}
+
+/// "a[b][]" → ["a", "b", ""]; a key with broken brackets stays whole.
+fn key_path(k: &str) -> Vec<String> {
+    if let Some(b) = k.find('[') {
+        if b > 0 && k.ends_with(']') {
+            let mut segs = vec![k[..b].to_string()];
+            let mut rest = &k[b..];
+            while let Some(r) = rest.strip_prefix('[') {
+                let Some(e) = r.find(']') else { return vec![k.to_string()] };
+                if r[..e].contains('[') {
+                    return vec![k.to_string()];
+                }
+                segs.push(r[..e].to_string());
+                rest = &r[e + 1..];
+            }
+            if rest.is_empty() {
+                return segs;
+            }
+        }
+    }
+    vec![k.to_string()]
+}
+
+fn qs_insert(node: &mut J, path: &[String], val: J) {
+    let (seg, rest) = (&path[0], &path[1..]);
+    let index = seg.is_empty() || (seg.len() < 7 && seg.chars().all(|c| c.is_ascii_digit()) && matches!(node, J::Arr(_) | J::Null));
+    if index {
+        if matches!(node, J::Null) {
+            *node = J::Arr(Vec::new());
+        }
+        if let J::Arr(items) = node {
+            let idx = if seg.is_empty() { None } else { seg.parse::<usize>().ok() };
+            if rest.is_empty() {
+                match idx {
+                    Some(n) if n < items.len() => items[n] = val,
+                    _ => items.push(val),
+                }
+            } else {
+                let target = match idx {
+                    Some(n) if n < items.len() => n,
+                    Some(_) => {
+                        items.push(J::Null);
+                        items.len() - 1
+                    }
+                    None => {
+                        // a[][x]=1&a[][y]=2 fill one object until a key repeats.
+                        let reuse = matches!(items.last(), Some(J::Obj(m)) if !m.iter().any(|(k, _)| *k == rest[0]));
+                        if !reuse {
+                            items.push(J::Null);
+                        }
+                        items.len() - 1
+                    }
+                };
+                qs_insert(&mut items[target], rest, val);
+            }
+            return;
+        }
+    }
+    match node {
+        J::Obj(_) => {}
+        J::Arr(items) => {
+            let m = std::mem::take(items).into_iter().enumerate().map(|(k, v)| (k.to_string(), v)).collect();
+            *node = J::Obj(m);
+        }
+        _ => *node = J::Obj(Vec::new()),
+    }
+    let J::Obj(m) = node else { unreachable!() };
+    let pos = m.iter().position(|(k, _)| k == seg);
+    if rest.is_empty() {
+        match pos {
+            None => m.push((seg.clone(), val)),
+            Some(p) => {
+                // A repeated key becomes a list.
+                let slot = &mut m[p].1;
+                match slot {
+                    J::Arr(a) => a.push(val),
+                    _ => {
+                        let old = std::mem::replace(slot, J::Null);
+                        *slot = J::Arr(vec![old, val]);
+                    }
+                }
+            }
+        }
+    } else {
+        let p = match pos {
+            Some(p) => p,
+            None => {
+                m.push((seg.clone(), J::Null));
+                m.len() - 1
+            }
+        };
+        qs_insert(&mut m[p].1, rest, val);
+    }
+}
+
+fn multipart_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let lines: Vec<&str> = src.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let mut starts = Vec::new();
+    let mut off = 0;
+    for l in src.split('\n') {
+        starts.push(off);
+        off += l.chars().count() + 1;
+    }
+    let first = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
+    let boundary = lines[first].trim().to_string();
+    let end = format!("{boundary}--");
+    let mut root = J::Obj(Vec::new());
+    let mut k = first + 1;
+    while k < lines.len() {
+        let part_line = k;
+        let mut name: Option<String> = None;
+        let mut file: Option<String> = None;
+        while k < lines.len() && !lines[k].is_empty() {
+            let h = lines[k];
+            if h.to_lowercase().starts_with("content-disposition:") {
+                for p in h.split(';').skip(1) {
+                    let p = p.trim();
+                    let unq = |v: &str| v.trim().trim_matches('"').to_string();
+                    if let Some(v) = p.strip_prefix("name=") {
+                        name = Some(unq(v));
+                    } else if let Some(v) = p.strip_prefix("filename=") {
+                        file = Some(unq(v));
+                    }
+                }
+            }
+            k += 1;
+        }
+        k += 1;
+        let mut body = Vec::new();
+        while k < lines.len() && lines[k].trim() != boundary && lines[k].trim() != end {
+            body.push(lines[k]);
+            k += 1;
+        }
+        let Some(name) = name else {
+            return Err(FmtError::at(&chars, starts[part_line], t("Phần dữ liệu thiếu Content-Disposition: name")));
+        };
+        let v = match file {
+            Some(f) => J::Str(format!("@{f}")),
+            None => J::Str(body.join("\n")),
+        };
+        qs_insert(&mut root, &key_path(&name), v);
+        if k < lines.len() && lines[k].trim() == end {
+            break;
+        }
+        k += 1;
+    }
+    Ok(to_json(&root, indent))
+}
+
+/// A query string (also a whole URL, or one parameter per line) or a multipart/form-data body
+/// as JSON. a[b]=1 nests, a[]=1 and repeated keys make lists; values stay strings.
+pub fn qs_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+    let trimmed = src.trim();
+    if trimmed.starts_with("--") && trimmed.to_lowercase().contains("content-disposition") {
+        return multipart_to_json(src, indent);
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let lead = src.chars().take_while(|c| c.is_whitespace()).count();
+    let mut start = lead;
+    let mut end = chars.len();
+    if trimmed.starts_with('?') {
+        start = lead + 1;
+    } else if trimmed.contains("://") || trimmed.starts_with('/') {
+        start = match (lead..chars.len()).find(|&k| chars[k] == '?') {
+            Some(q) => q + 1,
+            None => chars.len(),
+        };
+    }
+    if let Some(h) = (start..chars.len()).find(|&k| chars[k] == '#') {
+        end = h;
+    }
+    let mut root = J::Obj(Vec::new());
+    let mut a = start;
+    while a < end {
+        let mut b = a;
+        while b < end && chars[b] != '&' && chars[b] != '\n' && chars[b] != '\r' {
+            b += 1;
+        }
+        let (mut x, mut y) = (a, b);
+        while x < y && chars[x].is_whitespace() {
+            x += 1;
+        }
+        while y > x && chars[y - 1].is_whitespace() {
+            y -= 1;
+        }
+        if x < y {
+            let eq = (x..y).find(|&k| chars[k] == '=');
+            let key = pct_decode(&chars, x, eq.unwrap_or(y))?;
+            let val = match eq {
+                Some(e) => pct_decode(&chars, e + 1, y)?,
+                None => String::new(),
+            };
+            if key.is_empty() {
+                return Err(FmtError::at(&chars, x, t("Thiếu tên tham số trước '='")));
+            }
+            qs_insert(&mut root, &key_path(&key), J::Str(val));
+        }
+        a = b + 1;
+    }
+    Ok(to_json(&root, indent))
+}
+
+fn pct_encode(s: &str, key: bool, plus: bool) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => o.push(b as char),
+            b'[' | b']' if key => o.push(b as char),
+            b' ' if plus => o.push('+'),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+fn qs_flatten(prefix: &str, v: &J, out: &mut Vec<(String, String)>) {
+    match v {
+        J::Obj(m) => {
+            for (k, x) in m {
+                qs_flatten(&format!("{prefix}[{k}]"), x, out);
+            }
+        }
+        J::Arr(a) => {
+            for (k, x) in a.iter().enumerate() {
+                if is_block(x) {
+                    qs_flatten(&format!("{prefix}[{k}]"), x, out);
+                } else if !matches!(x, J::Arr(_) | J::Obj(_)) {
+                    qs_flatten(&format!("{prefix}[]"), x, out);
+                }
+            }
+        }
+        J::Null => out.push((prefix.to_string(), String::new())),
+        J::Bool(b) => out.push((prefix.to_string(), b.to_string())),
+        J::Num(n) => out.push((prefix.to_string(), n.clone())),
+        J::Str(s) => out.push((prefix.to_string(), s.clone())),
+    }
+}
+
+/// A JSON object as a query string: nested objects as a[b]=, lists as a[]=.
+pub fn json_to_qs(src: &str, plus: bool) -> Result<String, FmtError> {
+    let v = parse_json(src)?;
+    let J::Obj(m) = v else {
+        let chars: Vec<char> = src.chars().collect();
+        let first = chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
+        return Err(FmtError::at(&chars, first, t("JSON phải là một đối tượng { … } để thành query string")));
+    };
+    let mut pairs = Vec::new();
+    for (k, x) in &m {
+        // Top-level keys are written as they are: brackets in them would read back as nesting.
+        let mut list = Vec::new();
+        qs_flatten("", x, &mut list);
+        for (p, val) in list {
+            pairs.push((format!("{k}{p}"), val));
+        }
+    }
+    let mut out = pairs.iter().map(|(k, v)| format!("{}={}", pct_encode(k, true, plus), pct_encode(v, false, plus))).collect::<Vec<_>>().join("&");
+    out.push('\n');
+    Ok(out)
+}
+
+// ==================== the page's options ====================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Fmt {
+    #[default]
+    Sql,
+    Markup,
+    Css,
+    Yaml,
+    Query,
+}
+
+/// A conversion's direction: A2B is YAML → JSON / query → JSON.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
+pub enum Dir {
+    #[default]
+    A2B,
+    B2A,
+}
+
+impl Dir {
+    fn flip(self) -> Dir {
+        if self == Dir::A2B { Dir::B2A } else { Dir::A2B }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opts {
+    pub fmt: Fmt,
+    pub dialect: Dialect,
+    pub case: KwCase,
+    pub indent: Indent,
+    pub one_col: bool,
+    pub markup: Markup,
+    pub markup_min: bool,
+    pub css_min: bool,
+    pub yaml_dir: Dir,
+    pub qs_dir: Dir,
+    pub qs_plus: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            fmt: Fmt::Sql,
+            dialect: Dialect::MySql,
+            case: KwCase::Upper,
+            indent: Indent::Two,
+            one_col: true,
+            markup: Markup::Xml,
+            markup_min: false,
+            css_min: false,
+            yaml_dir: Dir::A2B,
+            qs_dir: Dir::A2B,
+            qs_plus: true,
+        }
+    }
+}
+
+/// Formats or converts `src` as the options say.
+pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
+    if src.trim().is_empty() {
+        return Ok(String::new());
+    }
+    match o.fmt {
+        Fmt::Sql => format_sql(src, &SqlOpts { dialect: o.dialect, case: o.case, indent: o.indent, one_col: o.one_col }),
+        Fmt::Markup => {
+            let html = o.markup == Markup::Html;
+            if o.markup_min { markup_minify(src, html) } else { markup_pretty(src, html, o.indent) }
+        }
+        Fmt::Css => {
+            if o.css_min { css_minify(src) } else { css_pretty(src, o.indent) }
+        }
+        Fmt::Yaml => match o.yaml_dir {
+            Dir::A2B => yaml_to_json(src, o.indent),
+            Dir::B2A => json_to_yaml(src),
+        },
+        Fmt::Query => match o.qs_dir {
+            Dir::A2B => qs_to_json(src, o.indent),
+            Dir::B2A => json_to_qs(src, o.qs_plus),
+        },
+    }
+}
+
+/// The syntax colours of the input and the output.
+fn langs(o: &Opts) -> (syntax::Lang, syntax::Lang) {
+    use syntax::Lang as L;
+    match o.fmt {
+        Fmt::Sql => (L::Sql, L::Sql),
+        Fmt::Markup => {
+            let l = if o.markup == Markup::Html { L::Html } else { L::Xml };
+            (l, l)
+        }
+        Fmt::Css => (L::Css, L::Css),
+        Fmt::Yaml => match o.yaml_dir {
+            Dir::A2B => (L::Yaml, L::Json),
+            Dir::B2A => (L::Json, L::Yaml),
+        },
+        Fmt::Query => match o.qs_dir {
+            Dir::A2B => (L::Plain, L::Json),
+            Dir::B2A => (L::Json, L::Plain),
+        },
+    }
+}
+
+fn sample(o: &Opts) -> &'static str {
+    match o.fmt {
+        Fmt::Sql => "-- Đơn hàng gần đây\nselect o.id, u.name as customer, sum(i.price * i.qty) as total from orders o inner join users u on u.id = o.user_id left join items i on i.order_id = o.id where o.status = 'paid' and o.created_at >= '2026-01-01' and u.id in (select user_id from vip where level > 2) group by o.id, u.name order by total desc limit 20;",
+        Fmt::Markup if o.markup == Markup::Html => "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Demo</title><style>body { margin: 0 }</style></head><body><div class=\"card\"><h1>Xin chào</h1><p>Đây là <b>ví dụ</b> nhỏ.<br>Dòng hai</p><ul><li>Một</li><li>Hai</li></ul></div><script>if (a < b) { go(); }</script></body></html>",
+        Fmt::Markup => "<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog><book id=\"b1\" lang=\"vi\"><title>Lập trình Rust</title><price currency=\"VND\">250000</price><note><![CDATA[Giá <đã> gồm VAT & phí]]></note><tags/></book><!-- hết danh sách --></catalog>",
+        Fmt::Css => "@media (max-width: 600px){.card,.panel>h1{padding:8px 12px;color:#333}}a:hover{color:red;background:url(data:image/png;base64,iVBOR==)}/* nút */.btn::after{content:\"; }\"}",
+        Fmt::Yaml if o.yaml_dir == Dir::B2A => "{\"name\":\"devsuite\",\"tags\":[\"a\",\"b\"],\"db\":{\"host\":\"localhost\",\"port\":5432},\"items\":[{\"id\":1,\"ok\":true},{\"id\":2,\"note\":null}],\"motd\":\"Xin chào\\nhẹn gặp lại\\n\"}",
+        Fmt::Yaml => "# Cấu hình dịch vụ\nname: devsuite\nversion: 1.2\nenabled: true\nports: [8080, 8443]\nservers:\n  - host: a.local\n    roles: [web, api]\n  - host: b.local\n    weight: 0.5\ndescription: |\n  Dòng một\n  Dòng hai\n",
+        Fmt::Query if o.qs_dir == Dir::B2A => "{\"q\": \"rust lang\", \"page\": 2, \"tags\": [\"a\", \"b\"], \"filter\": {\"status\": \"open\"}}",
+        Fmt::Query => "https://example.com/search?q=r%C3%BAst+lang&page=2&tags[]=a&tags[]=b&filter[status]=open&filter[owner]=me",
+    }
+}
+
+// ---- ui ----
+
+struct Job {
+    gen: u64,
+    src: String,
+    opts: Opts,
+    ctx: egui::Context,
+}
+
+struct Done {
+    gen: u64,
+    res: Result<String, FmtError>,
+    ms: f64,
+}
+
+pub struct State {
+    opts: Opts,
+    saved: Opts,
+    input: String,
+    output: String,
+    error: Option<FmtError>,
+    ms: f64,
+    key: Option<u64>,
+    gen: u64,
+    pending: bool,
+    tx: Option<Sender<Job>>,
+    rx: Option<Receiver<Done>>,
+    hl_in: syntax::Cache,
+    hl_out: syntax::Cache,
+    goto: Option<usize>,
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-format.json")
+}
+
+fn load_opts() -> Opts {
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Opts>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+fn save_opts(o: &Opts) {
+    // A screenshot run never writes the user's settings.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string(o) {
+        let _ = std::fs::write(saved_path(), t);
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let opts = load_opts();
+        State {
+            opts,
+            saved: opts,
+            input: String::new(),
+            output: String::new(),
+            error: None,
+            ms: 0.0,
+            key: None,
+            gen: 0,
+            pending: false,
+            tx: None,
+            rx: None,
+            hl_in: Default::default(),
+            hl_out: Default::default(),
+            goto: None,
+        }
+    }
+}
+
+const INPUT_ID: &str = "tb-format-input";
+
+fn small(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(p.fg2));
+}
+
+impl State {
+    /// One worker thread formats the latest job; older ones waiting behind it are dropped.
+    fn worker(&mut self) -> &Sender<Job> {
+        if self.tx.is_none() {
+            let (tx, jobs) = channel::<Job>();
+            let (done_tx, done) = channel::<Done>();
+            std::thread::Builder::new()
+                .name("tb-format".into())
+                .spawn(move || {
+                    while let Ok(mut job) = jobs.recv() {
+                        while let Ok(j) = jobs.try_recv() {
+                            job = j;
+                        }
+                        let t0 = std::time::Instant::now();
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job.src, &job.opts)))
+                            .unwrap_or_else(|_| Err(FmtError { line: 1, col: 1, index: 0, msg: t("Lỗi nội bộ của bộ định dạng").to_string() }));
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if done_tx.send(Done { gen: job.gen, res, ms }).is_err() {
+                            break;
+                        }
+                        job.ctx.request_repaint();
+                    }
+                })
+                .ok();
+            self.tx = Some(tx);
+            self.rx = Some(done);
+        }
+        self.tx.as_ref().unwrap()
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        while let Ok(d) = rx.try_recv() {
+            if d.gen != self.gen {
+                continue;
+            }
+            self.pending = false;
+            self.ms = d.ms;
+            match d.res {
+                Ok(s) => {
+                    self.output = s;
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
+    /// Sends a job when the text or the options changed since the last one.
+    fn kick(&mut self, ctx: &egui::Context) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.input.hash(&mut h);
+        self.opts.hash(&mut h);
+        let key = h.finish();
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self.gen += 1;
+        if self.input.trim().is_empty() {
+            self.output.clear();
+            self.error = None;
+            self.pending = false;
+            return;
+        }
+        let job = Job { gen: self.gen, src: self.input.clone(), opts: self.opts, ctx: ctx.clone() };
+        self.pending = true;
+        let _ = self.worker().send(job);
+    }
+
+    fn copy_output(&self, ctx: &egui::Context) {
+        if self.output.is_empty() || self.error.is_some() {
+            return;
+        }
+        ctx.copy_text(self.output.clone());
+        kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
+    }
+
+    /// Output becomes input; a conversion also turns around.
+    fn swap(&mut self) {
+        if self.output.is_empty() || self.error.is_some() {
+            return;
+        }
+        self.input = std::mem::take(&mut self.output);
+        match self.opts.fmt {
+            Fmt::Yaml => self.opts.yaml_dir = self.opts.yaml_dir.flip(),
+            Fmt::Query => self.opts.qs_dir = self.opts.qs_dir.flip(),
+            Fmt::Markup => self.opts.markup_min = !self.opts.markup_min,
+            Fmt::Css => self.opts.css_min = !self.opts.css_min,
+            Fmt::Sql => {}
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::C))) {
+            self.copy_output(&ctx);
+        }
+        self.toolbar(ui, p);
+        self.panes(ui, p);
+        self.kick(&ctx);
+        if self.opts != self.saved {
+            save_opts(&self.opts);
+            self.saved = self.opts;
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut f = self.opts.fmt;
+                if kit::seg(ui, p, &mut f, &[(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")]) {
+                    self.opts.fmt = f;
+                }
+                kit::tb_sep(ui, p);
+                let has_out = !self.output.is_empty() && self.error.is_none();
+                if kit::btn(ui, p, "snippet", t("Ví dụ")).on_hover_text(t("Nạp một đoạn mẫu cho chế độ này")).clicked() {
+                    self.input = sample(&self.opts).to_string();
+                }
+                let swap_tip = match self.opts.fmt {
+                    Fmt::Yaml | Fmt::Query => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
+                    Fmt::Markup | Fmt::Css => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
+                    Fmt::Sql => t("Dùng kết quả làm đầu vào"),
+                };
+                if kit::btn(ui, p, "swap", t("Đảo")).on_hover_text(swap_tip).clicked() && has_out {
+                    self.swap();
+                }
+                if kit::btn(ui, p, "x", t("Xóa")).on_hover_text(t("Xóa ô đầu vào")).clicked() {
+                    self.input.clear();
+                }
+            });
+            ui.horizontal_wrapped(|ui| self.options(ui, p));
+        });
+        ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
+
+    fn indent_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        small(ui, p, t("Thụt lề"));
+        kit::seg(ui, p, &mut self.opts.indent, &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let o = &mut self.opts;
+        match o.fmt {
+            Fmt::Sql => {
+                kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::SqlServer, "SQL Server")]);
+                small(ui, p, t("Từ khóa"));
+                kit::seg(ui, p, &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
+                self.indent_seg(ui, p);
+                ui.checkbox(&mut self.opts.one_col, t("Mỗi cột một dòng"));
+            }
+            Fmt::Markup => {
+                kit::seg(ui, p, &mut o.markup, &[(Markup::Xml, "XML"), (Markup::Html, "HTML")]);
+                kit::seg(ui, p, &mut o.markup_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                if !self.opts.markup_min {
+                    self.indent_seg(ui, p);
+                }
+            }
+            Fmt::Css => {
+                kit::seg(ui, p, &mut o.css_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                if !self.opts.css_min {
+                    self.indent_seg(ui, p);
+                }
+            }
+            Fmt::Yaml => {
+                kit::seg(ui, p, &mut o.yaml_dir, &[(Dir::A2B, "YAML → JSON"), (Dir::B2A, "JSON → YAML")]);
+                if self.opts.yaml_dir == Dir::A2B {
+                    self.indent_seg(ui, p);
+                }
+                small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích"));
+            }
+            Fmt::Query => {
+                kit::seg(ui, p, &mut o.qs_dir, &[(Dir::A2B, "Query → JSON"), (Dir::B2A, "JSON → Query")]);
+                if self.opts.qs_dir == Dir::A2B {
+                    self.indent_seg(ui, p);
+                    small(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
+                } else {
+                    ui.checkbox(&mut self.opts.qs_plus, t("Khoảng trắng thành +"));
+                }
+            }
+        }
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let full = ui.available_rect_before_wrap();
+        let area = egui::Rect::from_min_max(full.min + egui::vec2(12.0, 10.0), full.max - egui::vec2(12.0, 12.0));
+        if area.width() < 60.0 || area.height() < 60.0 {
+            return;
+        }
+        let gap = 10.0;
+        let (a, b) = if area.width() >= 760.0 {
+            let w = (area.width() - gap) / 2.0;
+            (egui::Rect::from_min_size(area.min, egui::vec2(w, area.height())), egui::Rect::from_min_max(egui::pos2(area.min.x + w + gap, area.min.y), area.max))
+        } else {
+            let h = (area.height() - gap) / 2.0;
+            (egui::Rect::from_min_size(area.min, egui::vec2(area.width(), h)), egui::Rect::from_min_max(egui::pos2(area.min.x, area.min.y + h + gap), area.max))
+        };
+        let (lin, lout) = langs(&self.opts);
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(a).layout(egui::Layout::top_down(egui::Align::Min)));
+        self.input_pane(&mut left, p, a, lin);
+        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::top_down(egui::Align::Min)));
+        self.output_pane(&mut right, p, b, lout);
+        ui.allocate_rect(full, egui::Sense::hover());
+    }
+
+    /// The card of a pane and its 34 px header row; gives the body rect.
+    fn pane_frame(ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, title: &str, lang: syntax::Lang, right: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+        ui.painter().rect(rect, 8.0, p.bg, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let head = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 34.0));
+        ui.painter().hline(head.x_range().shrink(1.0), head.bottom(), Stroke::new(1.0, p.border));
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        row.set_clip_rect(head.intersect(ui.clip_rect()));
+        row.label(RichText::new(title).size(12.5).strong().color(p.fg));
+        kit::badge(&mut row, p, lang.name());
+        row.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        egui::Rect::from_min_max(egui::pos2(rect.min.x + 1.0, head.bottom() + 1.0), rect.max - egui::vec2(1.0, 1.0))
+    }
+
+    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
+        let lines = if self.input.is_empty() { 0 } else { self.input.lines().count().max(1) };
+        let chars = self.input.chars().count();
+        let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
+            ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự"))).size(11.5).color(p.fg3));
+        });
+        let ctx = ui.ctx().clone();
+        let id = egui::Id::NULL.with(INPUT_ID);
+        if let Some(idx) = self.goto.take() {
+            let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(idx))));
+            egui::TextEdit::store_state(&ctx, id, st);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        let font = egui::FontId::monospace(12.5);
+        let (dark, fg) = (p.dark, p.fg);
+        let cache = &mut self.hl_in;
+        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            let mut job = cache.get(buf.as_str(), lang, dark, fg, &font);
+            job.wrap.max_width = f32::INFINITY;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let size = inner.available_size();
+        egui::ScrollArea::both().id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.input)
+                    .id(id)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .min_size(size - egui::vec2(12.0, 12.0))
+                    .hint_text(t("Dán hoặc gõ mã vào đây…"))
+                    .layouter(&mut lay),
+            );
+        });
+    }
+
+    fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
+        let ctx = ui.ctx().clone();
+        let ok = self.error.is_none() && !self.output.is_empty();
+        let lines = self.output.lines().count();
+        let chars = self.output.chars().count();
+        let (pending, ms) = (self.pending, self.ms);
+        let mut copy = false;
+        let body = Self::pane_frame(ui, p, rect, t("Kết quả"), lang, |ui| {
+            ui.add_enabled_ui(ok, |ui| {
+                if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked() {
+                    copy = true;
+                }
+            });
+            if pending {
+                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+            } else if ok {
+                ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms"))).size(11.5).color(p.fg3));
+            }
+        });
+        if copy {
+            self.copy_output(&ctx);
+        }
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        if self.input.trim().is_empty() {
+            let mut load = false;
+            kit::empty_state(&mut inner, p, "braces", RichText::new(t("Chưa có gì để định dạng")).size(14.0).strong().color(p.fg), t("Dán mã vào ô đầu vào — kết quả hiện ngay tại đây."), |ui| {
+                if kit::btn(ui, p, "snippet", t("Nạp ví dụ")).clicked() {
+                    load = true;
+                }
+            });
+            if load {
+                self.input = sample(&self.opts).to_string();
+            }
+            return;
+        }
+        if let Some(e) = self.error.clone() {
+            let mut go = false;
+            egui::Frame::new().fill(kit::RED.gamma_multiply(if p.dark { 0.18 } else { 0.1 })).stroke(Stroke::new(1.0, kit::RED.gamma_multiply(0.6))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(&mut inner, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tf(format!("Dòng {}, cột {}", e.line, e.col))).strong().color(kit::RED));
+                    ui.label(RichText::new(&e.msg).color(p.fg));
+                    if kit::btn(ui, p, "arrow-left", t("Đến vị trí lỗi")).clicked() {
+                        go = true;
+                    }
+                });
+            });
+            if go {
+                self.goto = Some(e.index);
+            }
+            inner.add_space(6.0);
+            if self.output.is_empty() {
+                return;
+            }
+            inner.label(RichText::new(t("Kết quả lần trước:")).size(11.5).color(p.fg3));
+        }
+        let stale = self.error.is_some();
+        let font = egui::FontId::monospace(12.5);
+        let (dark, fg, dim) = (p.dark, p.fg, p.fg3);
+        let cache = &mut self.hl_out;
+        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            let mut job = if stale { egui::text::LayoutJob::simple(buf.as_str().to_string(), font.clone(), dim, f32::INFINITY) } else { cache.get(buf.as_str(), lang, dark, fg, &font) };
+            job.wrap.max_width = f32::INFINITY;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let size = inner.available_size();
+        let mut text = self.output.as_str();
+        egui::ScrollArea::both().id_salt("tb-format-out").auto_shrink(false).show(&mut inner, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(size - egui::vec2(12.0, 12.0)).layouter(&mut lay));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sql(s: &str) -> String {
+        format_sql(s, &SqlOpts { dialect: Dialect::MySql, case: KwCase::Upper, indent: Indent::Two, one_col: true }).unwrap()
+    }
+
+    fn sql_d(s: &str, d: Dialect) -> Result<String, FmtError> {
+        format_sql(s, &SqlOpts { dialect: d, case: KwCase::Upper, indent: Indent::Two, one_col: true })
+    }
+
+    #[test]
+    fn sql_basic_clauses() {
+        assert_eq!(sql("select a, b from t where x = 1 and y = 2 order by a desc"), "SELECT\n  a,\n  b\nFROM t\nWHERE x = 1\n  AND y = 2\nORDER BY a DESC\n");
+    }
+
+    #[test]
+    fn sql_strings_with_keywords_untouched() {
+        let out = sql("select 'select from where, and' as s, \"from\" from t where name = 'a; b'");
+        assert!(out.contains("'select from where, and' AS s"), "{out}");
+        assert!(out.contains("WHERE name = 'a; b'"), "{out}");
+        assert_eq!(out.matches(";").count(), 1);
+    }
+
+    #[test]
+    fn sql_one_column_off_and_lower_case() {
+        let out = format_sql("SELECT a, b FROM t", &SqlOpts { dialect: Dialect::MySql, case: KwCase::Lower, indent: Indent::Four, one_col: false }).unwrap();
+        assert_eq!(out, "select a, b\nfrom t\n");
+    }
+
+    #[test]
+    fn sql_subquery_and_join() {
+        let out = sql("select u.id from users u left outer join orders o on o.uid = u.id and o.ok = 1 where u.id in (select id from vip)");
+        assert_eq!(out, "SELECT\n  u.id\nFROM users u\nLEFT OUTER JOIN orders o\n  ON o.uid = u.id\n  AND o.ok = 1\nWHERE u.id IN (\n  SELECT\n    id\n  FROM vip\n)\n");
+    }
+
+    #[test]
+    fn sql_functions_between_and_signs() {
+        let out = sql("select count(*), max(a) from t where a between 1 and 5 and b = -1");
+        assert_eq!(out, "SELECT\n  COUNT(*),\n  MAX(a)\nFROM t\nWHERE a BETWEEN 1 AND 5\n  AND b = -1\n");
+    }
+
+    #[test]
+    fn sql_postgres_dollar_quotes_casts_nested_comments() {
+        let src = "/* outer /* inner; select */ still */ select $$ select 1; from $$ :: text, x::int, $1 from t; select 2";
+        let out = sql_d(src, Dialect::Postgres).unwrap();
+        assert!(out.starts_with("/* outer /* inner; select */ still */\nSELECT"), "{out}");
+        assert!(out.contains("$$ select 1; from $$::text"), "{out}");
+        assert!(out.contains("x::INT"), "{out}");
+        assert!(out.contains("$1"), "{out}");
+        assert!(out.contains(";\n\nSELECT\n  2\n"), "{out}");
+        // A tagged dollar quote with $$ inside.
+        let out = sql_d("select $fn$ a $$ b $fn$", Dialect::Postgres).unwrap();
+        assert!(out.contains("$fn$ a $$ b $fn$"), "{out}");
+    }
+
+    #[test]
+    fn sql_mysql_comments_and_backslash_strings() {
+        // MySQL block comments do not nest: the first */ ends it.
+        let out = sql("# note\nselect 'it\\'s' from `order` -- tail\nwhere /* a /* b */ x = 1");
+        assert!(out.starts_with("# note\nSELECT\n  'it\\'s'\nFROM `order` -- tail\nWHERE /* a /* b */ x = 1"), "{out}");
+    }
+
+    #[test]
+    fn sql_server_brackets_top_and_vars() {
+        let out = sql_d("select top 10 [select], @id from dbo.[order table] where #tmp.x = @@rowcount", Dialect::SqlServer).unwrap();
+        assert_eq!(out, "SELECT TOP 10\n  [select],\n  @id\nFROM dbo.[order table]\nWHERE #tmp.x = @@rowcount\n");
+    }
+
+    #[test]
+    fn sql_insert_update_create() {
+        assert_eq!(sql("insert into t (a, b) values (1, 'x'), (2, 'y')"), "INSERT INTO t (a, b)\nVALUES\n  (1, 'x'),\n  (2, 'y')\n");
+        assert_eq!(sql("update t set a = 1, b = 2 where id = 3"), "UPDATE t\nSET\n  a = 1,\n  b = 2\nWHERE id = 3\n");
+        assert_eq!(sql("create table t (id int primary key, name varchar(20) not null)"), "CREATE TABLE t (\n  id INT PRIMARY KEY,\n  name VARCHAR(20) NOT NULL\n)\n");
+    }
+
+    #[test]
+    fn sql_errors_have_positions() {
+        let e = sql_d("select 1\nfrom t where a = 'open", Dialect::MySql).unwrap_err();
+        assert_eq!((e.line, e.col), (2, 18));
+        let e = sql_d("select (1 from t", Dialect::MySql).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 8));
+        let e = sql_d("select 1)", Dialect::MySql).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 9));
+        let e = sql_d("select /* x", Dialect::Postgres).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 8));
+        let e = sql_d("select $a$ x", Dialect::Postgres).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 8));
+    }
+
+    #[test]
+    fn xml_pretty_keeps_cdata_comments_attrs() {
+        let src = "<?xml version=\"1.0\"?><a x=\"1 > 0\"   y='q'><b>text</b><c><![CDATA[ <not> a tag ]]></c><!-- <d> --><e/></a>";
+        let out = markup_pretty(src, false, Indent::Two).unwrap();
+        assert_eq!(out, "<?xml version=\"1.0\"?>\n<a x=\"1 > 0\" y='q'>\n  <b>text</b>\n  <c><![CDATA[ <not> a tag ]]></c>\n  <!-- <d> -->\n  <e/>\n</a>\n");
+    }
+
+    #[test]
+    fn xml_minify() {
+        let src = "<a>\n  <b>  hi   there </b>\n  <!-- gone -->\n  <c><![CDATA[  keep  ]]></c>\n</a>\n";
+        assert_eq!(markup_minify(src, false).unwrap(), "<a><b>hi there</b><c><![CDATA[  keep  ]]></c></a>");
+    }
+
+    #[test]
+    fn xml_errors() {
+        let e = markup_pretty("<a>\n  <b></c>\n</a>", false, Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (2, 6));
+        let e = markup_pretty("<a>\n<b>", false, Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (2, 1));
+        let e = markup_pretty("<a><![CDATA[ x </a>", false, Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 4));
+        let e = markup_pretty("<a x=1/>", false, Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 6));
+    }
+
+    #[test]
+    fn html_void_raw_and_inline() {
+        let src = "<div><p>Hi <b>you</b>!<br>next</p><img src=x.png><script>if (a<b) s = \"</div>\";</script><ul><li>one<li>two</ul></div>";
+        let out = markup_pretty(src, true, Indent::Two).unwrap();
+        assert_eq!(
+            out,
+            "<div>\n  <p>Hi <b>you</b>!<br>next</p>\n  <img src=\"x.png\">\n  <script>if (a<b) s = \"</div>\";</script>\n  <ul>\n    <li>one</li>\n    <li>two</li>\n  </ul>\n</div>\n"
+        );
+        assert_eq!(markup_minify("<p>a <b>b</b> <i>c</i></p>\n<p> x </p>", true).unwrap(), "<p>a <b>b</b> <i>c</i></p><p>x</p>");
+    }
+
+    #[test]
+    fn css_pretty_and_minify() {
+        let src = "@media (max-width: 600px){.a,.b>h1{color:red;margin:0 auto}}a:hover{background:url(data:image/png;base64,xx);content:\"; } {\"}/* c */";
+        let out = css_pretty(src, Indent::Two).unwrap();
+        assert_eq!(
+            out,
+            "@media (max-width: 600px) {\n  .a,\n  .b>h1 {\n    color: red;\n    margin: 0 auto;\n  }\n}\n\na:hover {\n  background: url(data:image/png;base64,xx);\n  content: \"; } {\";\n}\n\n/* c */\n"
+        );
+        let min = css_minify(&out).unwrap();
+        assert_eq!(min, "@media (max-width:600px){.a,.b>h1{color:red;margin:0 auto}}a:hover{background:url(data:image/png;base64,xx);content:\"; } {\"}");
+        assert_eq!(css_minify("a :hover { width: calc(1px + 2px) ; }").unwrap(), "a :hover{width:calc(1px + 2px)}");
+    }
+
+    #[test]
+    fn css_errors() {
+        let e = css_pretty("a {\n  color: red;\n", Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 3));
+        let e = css_pretty("a { }\n}", Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (2, 1));
+        let e = css_pretty("a { content: \"x;\n}", Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 14));
+    }
+
+    #[test]
+    fn yaml_maps_lists_scalars() {
+        let src = "# top\nname: demo # trailing\ncount: 3\nratio: .5\nhex: 0x1F\nzip: 007\non: yes\nnothing:\nquoted: 'it''s # not a comment'\ndq: \"a\\tb\"\nurl: http://x.y/z\nlist:\n- a\n- 2\nflow: [1, \"two\", {k: v}]\n";
+        let v = parse_yaml(src).unwrap();
+        let J::Obj(m) = &v else { panic!() };
+        let get = |k: &str| m.iter().find(|(x, _)| x == k).unwrap().1.clone();
+        assert_eq!(get("name"), J::Str("demo".into()));
+        assert_eq!(get("count"), J::Num("3".into()));
+        assert_eq!(get("ratio"), J::Num("0.5".into()));
+        assert_eq!(get("hex"), J::Num("31".into()));
+        assert_eq!(get("zip"), J::Str("007".into()));
+        assert_eq!(get("on"), J::Str("yes".into()));
+        assert_eq!(get("nothing"), J::Null);
+        assert_eq!(get("quoted"), J::Str("it's # not a comment".into()));
+        assert_eq!(get("dq"), J::Str("a\tb".into()));
+        assert_eq!(get("url"), J::Str("http://x.y/z".into()));
+        assert_eq!(get("list"), J::Arr(vec![J::Str("a".into()), J::Num("2".into())]));
+        assert_eq!(get("flow"), J::Arr(vec![J::Num("1".into()), J::Str("two".into()), J::Obj(vec![("k".into(), J::Str("v".into()))])]));
+    }
+
+    #[test]
+    fn yaml_list_of_maps_and_nested() {
+        let src = "---\nservers:\n  - host: a\n    ports:\n      - 80\n      - 443\n  -   host: b\n      tags: [x]\n  - - nested\n    - list\n  -\n    late: true\n";
+        let json = yaml_to_json(src, Indent::Two).unwrap();
+        assert_eq!(
+            json,
+            "{\n  \"servers\": [\n    {\n      \"host\": \"a\",\n      \"ports\": [\n        80,\n        443\n      ]\n    },\n    {\n      \"host\": \"b\",\n      \"tags\": [\n        \"x\"\n      ]\n    },\n    [\n      \"nested\",\n      \"list\"\n    ],\n    {\n      \"late\": true\n    }\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn yaml_block_scalars() {
+        let src = "lit: |\n  line one\n    indented # kept\n\n  last\nfold: >-\n  a\n  b\n\n  c\nnext: 1\n";
+        let v = parse_yaml(src).unwrap();
+        assert_eq!(
+            v,
+            J::Obj(vec![("lit".into(), J::Str("line one\n  indented # kept\n\nlast\n".into())), ("fold".into(), J::Str("a b\nc".into())), ("next".into(), J::Num("1".into()))])
+        );
+    }
+
+    #[test]
+    fn yaml_unsupported_features_are_reported() {
+        let e = parse_yaml("a: &x 1\nb: *x\n").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 4));
+        assert!(e.msg.contains('&'));
+        let e = parse_yaml("a: 1\nb: *x\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 4));
+        assert!(e.msg.contains('*'));
+        let e = parse_yaml("a: !!str 1\n").unwrap_err();
+        assert!(e.msg.contains('!'));
+        let e = parse_yaml("a: 1\n---\nb: 2\n").unwrap_err();
+        assert_eq!(e.line, 2);
+        let e = parse_yaml("a: plain\n  continued\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 3));
+        let e = parse_yaml("a: [1, 2\nb: 3\n").unwrap_err();
+        assert_eq!(e.line, 1);
+        let e = parse_yaml("a:\n\tb: 1\n").unwrap_err();
+        assert_eq!(e.line, 2);
+        let e = parse_yaml("a: 1\na: 2\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 1));
+        let e = parse_yaml("a: 1\n  b: 2\n").unwrap_err();
+        assert_eq!(e.line, 2);
+        let e = parse_yaml("? complex\n").unwrap_err();
+        assert!(e.msg.contains('?'));
+    }
+
+    #[test]
+    fn json_yaml_round_trip() {
+        let src = r##"{"name":"x: y","n":-1.5e3,"empty":"","t":"true","list":[{"a":1,"b":[]},{"c":{}}],"multi":"one\ntwo\n","raw":"no\ttab","nested":[[1,2],[3]],"null":null,"#k":"v"}"##;
+        let v = parse_json(src).unwrap();
+        let y = to_yaml(&v);
+        assert!(y.contains("name: \"x: y\""), "{y}");
+        assert!(y.contains("multi: |\n  one\n  two"), "{y}");
+        assert!(y.contains("list:\n  - a: 1\n    b: []\n  - c: {}"), "{y}");
+        assert_eq!(parse_yaml(&y).unwrap(), v, "{y}");
+    }
+
+    #[test]
+    fn json_errors_have_positions() {
+        let e = parse_json("{\n  \"a\": 1,\n}").unwrap_err();
+        assert_eq!((e.line, e.col), (3, 1));
+        let e = parse_json("[1, 2 3]").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 7));
+        let e = parse_json("{\"a\": tru}").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 7));
+        let e = parse_json("\"abc").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 1));
+        assert_eq!(parse_json("{\"a\":\"\\ud83d\\ude00\"}").unwrap(), J::Obj(vec![("a".into(), J::Str("😀".into()))]));
+    }
+
+    #[test]
+    fn query_to_json() {
+        let out = qs_to_json("https://x.io/p?q=r%C3%BAst+lang&tags[]=a&tags[]=b&f[s]=open&f[o][]=1&dup=1&dup=2&flag#frag", Indent::Two).unwrap();
+        let v = parse_json(&out).unwrap();
+        assert_eq!(
+            v,
+            J::Obj(vec![
+                ("q".into(), J::Str("rúst lang".into())),
+                ("tags".into(), J::Arr(vec![J::Str("a".into()), J::Str("b".into())])),
+                ("f".into(), J::Obj(vec![("s".into(), J::Str("open".into())), ("o".into(), J::Arr(vec![J::Str("1".into())]))])),
+                ("dup".into(), J::Arr(vec![J::Str("1".into()), J::Str("2".into())])),
+                ("flag".into(), J::Str("".into())),
+            ])
+        );
+        // List of objects, one parameter per line.
+        let v = parse_json(&qs_to_json("a[0][x]=1\na[0][y]=2\na[1][x]=3", Indent::Two).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            J::Obj(vec![("a".into(), J::Arr(vec![J::Obj(vec![("x".into(), J::Str("1".into())), ("y".into(), J::Str("2".into()))]), J::Obj(vec![("x".into(), J::Str("3".into()))])]))])
+        );
+        let e = qs_to_json("a=1&b=%zz", Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 7));
+    }
+
+    #[test]
+    fn json_to_query_and_back() {
+        let src = r#"{"q":"rust lang & co","page":2,"tags":["a","b"],"f":{"s":"open"},"list":[{"x":1}],"none":null,"ok":true}"#;
+        let qs = json_to_qs(src, true).unwrap();
+        assert_eq!(qs, "q=rust+lang+%26+co&page=2&tags[]=a&tags[]=b&f[s]=open&list[0][x]=1&none=&ok=true\n");
+        assert_eq!(json_to_qs(r#"{"a b":"c d"}"#, false).unwrap(), "a%20b=c%20d\n");
+        let back = parse_json(&qs_to_json(&qs, Indent::Two).unwrap()).unwrap();
+        let J::Obj(m) = back else { panic!() };
+        assert_eq!(m[0].1, J::Str("rust lang & co".into()));
+        assert!(json_to_qs("[1]", true).is_err());
+    }
+
+    #[test]
+    fn multipart_to_json_works() {
+        let body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\nworld\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n--XyZ--\r\n";
+        let v = parse_json(&qs_to_json(body, Indent::Two).unwrap()).unwrap();
+        assert_eq!(v, J::Obj(vec![("title".into(), J::Str("Hello\nworld".into())), ("file".into(), J::Str("@a.txt".into()))]));
+    }
+
+    #[test]
+    fn run_dispatches_and_empty_is_empty() {
+        let mut o = Opts::default();
+        assert_eq!(run("   ", &o).unwrap(), "");
+        o.fmt = Fmt::Yaml;
+        o.yaml_dir = Dir::B2A;
+        assert_eq!(run("{\"a\":[1,2]}", &o).unwrap(), "a:\n  - 1\n  - 2\n");
+        o.fmt = Fmt::Css;
+        o.css_min = true;
+        assert_eq!(run("a { color : red ; }", &o).unwrap(), "a{color:red}");
+        // Every sample formats without an error.
+        for fmt in [Fmt::Sql, Fmt::Markup, Fmt::Css, Fmt::Yaml, Fmt::Query] {
+            for flip in [false, true] {
+                let mut o = Opts { fmt, ..Opts::default() };
+                if flip {
+                    o.markup = Markup::Html;
+                    o.yaml_dir = Dir::B2A;
+                    o.qs_dir = Dir::B2A;
+                }
+                assert!(run(sample(&o), &o).is_ok(), "{fmt:?} {flip}");
+            }
+        }
+    }
+}
