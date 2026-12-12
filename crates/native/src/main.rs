@@ -33,6 +33,7 @@ mod vietkey;
 mod vnengine;
 #[allow(dead_code)] mod tb_snippets;
 #[allow(dead_code)] mod tb_encode;
+#[allow(dead_code)] mod tb_color;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
