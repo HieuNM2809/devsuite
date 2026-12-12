@@ -442,6 +442,7 @@ struct CommitReq {
 async fn commit(Json(r): Json<CommitReq>) -> Response {
     blocking(move || {
         let repo = r.repo.as_str();
+        rev_arg(&r.sha)?;
         let meta = git_ok(repo, vec!["show".into(), "-s".into(), "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B".into(), r.sha.clone()])?;
         let f: Vec<&str> = meta.splitn(8, '\x1f').collect();
         if f.len() < 8 {
@@ -556,18 +557,36 @@ struct DiffReq {
     args: Vec<String>,
 }
 
+/// `args` must start with `diff` or `show` and pass [`crate::git::check_diff_args`]; the
+/// backend adds `--no-ext-diff --no-color --no-textconv` (and `--no-show-signature` for show)
+/// and `run_git` pins the prefix/colour config, so hunks always apply with `git apply`.
 async fn diff(Json(r): Json<DiffReq>) -> Response {
     blocking(move || {
-        if r.args.first().map(String::as_str) != Some("diff") && r.args.first().map(String::as_str) != Some("show") {
-            return Err("only diff/show".into());
-        }
-        let (code, out) = git_any(&r.repo, r.args);
-        if code != 0 && out.is_empty() {
-            return Ok(DiffOut { binary: false, hunks: Vec::new() });
-        }
-        Ok(parse_diff(&out))
+        crate::git::check_diff_args(&r.args)?;
+        let o = run_git(&r.repo, &crate::git::harden_diff(r.args), None).map_err(|e| format!("cannot run git: {e}"))?;
+        diff_result(o.code, &o.stdout, &o.stderr)
     })
     .await
+}
+
+/// Exit 1 means "there are differences" for `--no-index` / `--exit-code`; any other failure
+/// with nothing on stdout is an error whose message (git's stderr) the UI shows as is.
+fn diff_result(code: i32, out: &str, stderr: &str) -> Result<DiffOut, String> {
+    if code != 0 && out.is_empty() {
+        if code != 1 && !stderr.trim().is_empty() {
+            return Err(stderr.trim_end().to_string());
+        }
+        return Ok(DiffOut { binary: false, hunks: Vec::new() });
+    }
+    Ok(parse_diff(out))
+}
+
+/// A revision taken from a request: refused when it would be read as an option.
+fn rev_arg(rev: &str) -> Result<(), String> {
+    if rev.trim_start().starts_with('-') {
+        return Err(format!("revision không hợp lệ: {rev}"));
+    }
+    Ok(())
 }
 
 // ================================================================== gutter (Code editor)
@@ -629,6 +648,7 @@ async fn blame(Json(r): Json<BlameReq>) -> Response {
     blocking(move || {
         let mut args = s(&["blame", "--line-porcelain"]);
         if let Some(rev) = r.rev.filter(|x| !x.is_empty()) {
+            rev_arg(&rev)?;
             args.push(rev);
         }
         args.push("--".into());
@@ -860,6 +880,8 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
     blocking(move || {
         let repo = r.repo.as_str();
         let head = if r.head.trim().is_empty() { None } else { Some(r.head.trim().to_string()) };
+        rev_arg(&r.base)?;
+        rev_arg(head.as_deref().unwrap_or(""))?;
         let tip = head.clone().unwrap_or_else(|| "HEAD".into());
         let (mb, spec, log_range) = if r.staged {
             // Staged changes only (index vs HEAD; a repo without commits compares with nothing).
@@ -951,6 +973,7 @@ async fn show_file(Json(r): Json<ShowReq>) -> Response {
     blocking(move || {
         const LIMIT: usize = 8 * 1024 * 1024;
         let rev = r.rev.trim().trim_end_matches(':');
+        rev_arg(rev)?;
         let spec = format!("{rev}:{}", r.path.replace('\\', "/"));
         let o = run_git(&r.repo, &["show".to_string(), spec], None).map_err(|e| format!("cannot run git: {e}"))?;
         if o.code != 0 {
@@ -1038,6 +1061,25 @@ mod tests {
         let f = review_findings(patch);
         assert!(f.iter().any(|x| x.rule == "console-log" && x.line == 2));
         assert!(f.iter().any(|x| x.rule == "hardcoded-secret" && x.line == 3));
+    }
+
+    #[test]
+    fn diff_errors_keep_stderr() {
+        assert_eq!(diff_result(128, "", "fatal: bad revision 'x'\n").err().as_deref(), Some("fatal: bad revision 'x'"));
+        // no-index exit 1 = differences; empty output with exit 1 is just "no hunks"
+        assert!(diff_result(1, "", "").unwrap().hunks.is_empty());
+        let d = diff_result(1, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", "").unwrap();
+        assert_eq!(d.hunks.len(), 1);
+        assert_eq!(d.hunks[0].header.len(), 3);
+        assert_eq!(d.hunks[0].lines, vec!["-a", "+b"]);
+    }
+
+    #[test]
+    fn revisions_are_not_options() {
+        assert!(rev_arg("HEAD~1").is_ok());
+        assert!(rev_arg("").is_ok());
+        assert!(rev_arg("--output=/tmp/x").is_err());
+        assert!(rev_arg(" -p").is_err());
     }
 
     #[test]
