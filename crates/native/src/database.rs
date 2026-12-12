@@ -132,9 +132,71 @@ struct QueryX {
     /// ((result index, sort, filter, generation), set).
     gen: u64,
     view: Option<ResultView>,
+    /// A script running statement by statement: (statements, `/execute` path, body without the query).
+    batch: Option<(crate::dbx::Batch, String, Value)>,
+    /// The statement that stopped the last script: (its number, how many, its text).
+    failed: Option<(usize, usize, String)>,
+    /// Name box of the saved queries popup.
+    save_name: String,
 }
 
 type ResultView = ((usize, Vec<(String, bool)>, String, u64), Value);
+
+/// Starts a script run statement by statement (the old results go, the new ones come in one by one).
+fn batch_start(ctx: &egui::Context, x: &mut QueryX, results: &mut Option<Value>) -> Option<Pending> {
+    *results = None;
+    x.failed = None;
+    batch_next(ctx, x)
+}
+
+/// Sends the current statement of the running script; `None` when it is done.
+fn batch_next(ctx: &egui::Context, x: &mut QueryX) -> Option<Pending> {
+    let (b, path, body) = x.batch.as_ref()?;
+    let (off, st) = b.current()?.clone();
+    let mut body = body.clone();
+    body["query"] = json!(st);
+    let pend = backend::post(ctx, path, body);
+    // Its errors point into the editor from where it starts.
+    x.ran = Some((off, st));
+    Some(pend)
+}
+
+/// The rows of a result set as the grid shows them: those with a cell containing `find`, sorted.
+fn view_rows(cols: &[String], set: &Value, sort: &[(String, bool)], find: &str) -> Vec<Value> {
+    let mut rows = set["rows"].as_array().cloned().unwrap_or_default();
+    let f = find.trim().to_lowercase();
+    if !f.is_empty() {
+        rows.retain(|r| r.as_array().is_some_and(|a| a.iter().any(|v| cell_text(v).to_lowercase().contains(&f))));
+    }
+    crate::dbx::sort_rows(cols, &mut rows, sort);
+    rows
+}
+
+/// Writes a result to a file chosen in a save dialog, in a copy format.
+fn export_result(ctx: &egui::Context, fmt: crate::dbx::CopyAs, ext: &str, engine: &str, table: &str, cols: &[String], rows: &[Value]) {
+    let stem = table.rsplit('.').next().filter(|s| !s.is_empty()).unwrap_or("result").to_string();
+    // Test switch DEVSUITE_NATIVE_EXPORT_TO=<folder>: skip the dialog.
+    let file = match std::env::var_os("DEVSUITE_NATIVE_EXPORT_TO") {
+        Some(dir) => std::path::PathBuf::from(dir).join(format!("{stem}.{ext}")),
+        None => match rfd::FileDialog::new().set_title(crate::i18n::t("Xuất kết quả")).set_file_name(format!("{stem}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file() {
+            Some(f) => f,
+            None => return,
+        },
+    };
+    match std::fs::write(&file, crate::dbx::export_text(fmt, engine, table, cols, rows)) {
+        Ok(()) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {} dòng vào {}", rows.len(), file.display()))),
+        Err(e) => kit::toast(ctx, kit::Kind::Error, format!("{}: {e}", crate::i18n::t("Không ghi được file"))),
+    }
+}
+
+/// Error text: a lighter red on dark backgrounds, where the usual one is hard to read.
+fn err_col(p: &Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgb(0xf8, 0x71, 0x71)
+    } else {
+        red()
+    }
+}
 
 /// A statement held until the user confirms it: a write on a production connection, or a risky
 /// statement (UPDATE / DELETE without WHERE, DROP, TRUNCATE) anywhere.
@@ -448,11 +510,11 @@ fn guard_ui(ctx: &egui::Context, p: &Palette, g: &Guard) -> Option<bool> {
             });
         } else {
             // Only the risky statements, each with why it is risky.
-            ui.label(RichText::new("Run this? It cannot be undone.").family(crate::theme::semibold()).size(15.0));
+            ui.label(RichText::new(crate::i18n::t("Chạy lệnh này? Không thể hoàn tác.")).family(crate::theme::semibold()).size(15.0));
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 for (why, st) in &g.danger {
-                    ui.label(RichText::new(format!("⚠ {why}")).family(crate::theme::semibold()).color(amber));
+                    ui.label(RichText::new(format!("⚠ {}", crate::i18n::t(why))).family(crate::theme::semibold()).color(amber));
                     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let short: String = st.lines().take(6).collect::<Vec<_>>().join("\n");
@@ -465,11 +527,11 @@ fn guard_ui(ctx: &egui::Context, p: &Palette, g: &Guard) -> Option<bool> {
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let (label, fill) = if g.prod { (crate::i18n::t("Chạy trên production"), red) } else { ("Run anyway", amber) };
-            if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill)).clicked() {
+            let (label, fill) = if g.prod { (crate::i18n::t("Chạy trên production"), red) } else { (crate::i18n::t("Vẫn chạy"), amber) };
+            if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(fill).min_size(egui::vec2(0.0, 30.0))).clicked() {
                 answer = Some(true);
             }
-            if ui.button(crate::i18n::t("Huỷ")).clicked() {
+            if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                 answer = Some(false);
             }
         });
@@ -799,13 +861,34 @@ impl Database {
                     if let Some(r) = req.as_ref().and_then(Pending::poll) {
                         *req = None;
                         match r {
-                            Ok(v) => {
-                                *results = Some(v);
-                                *result_idx = 0;
+                            Ok(mut v) => {
                                 x.err_at = None;
                                 x.gen += 1;
+                                if let Some((b, ..)) = x.batch.as_mut() {
+                                    // A script: this statement's tab now, then the next statement.
+                                    b.take(&v);
+                                    *results = Some(b.results());
+                                    *result_idx = b.sets.len().saturating_sub(1);
+                                    if b.done() {
+                                        x.batch = None;
+                                    } else {
+                                        *req = batch_next(ctx, x);
+                                    }
+                                } else {
+                                    if let Some((_, q)) = &x.ran {
+                                        crate::dbx::tag_sets(&mut v, q);
+                                    }
+                                    *results = Some(v);
+                                    *result_idx = 0;
+                                }
                             }
                             Err(e) => {
+                                // A script stops at the first error; the results so far stay.
+                                if let Some((b, ..)) = x.batch.take() {
+                                    if let Some((_, st)) = b.current() {
+                                        x.failed = Some((b.next + 1, b.stmts.len(), st.clone()));
+                                    }
+                                }
                                 // Mark where the error points, in editor coordinates.
                                 x.err_at = x.ran.as_ref().and_then(|(base, q)| crate::dbx::error_pos(q, &e).map(|k| base + k));
                                 err = Some(e);
@@ -875,7 +958,22 @@ impl Database {
             }
         }
         egui::Panel::bottom("db-status").frame(egui::Frame::NONE).show(ui, |ui| {
-            let left = vec![plural(self.conns.len() as u64, "connection", "connections")];
+            let mut left = vec![plural(self.conns.len() as u64, "connection", "connections")];
+            // The active tab: its connection (and environment), and a query running.
+            if let Some(t) = self.tabs.get(self.active) {
+                let name = self.conn(&t.conn).and_then(|c| c["name"].as_str()).unwrap_or("").to_string();
+                let env = crate::dbx::env_short(&crate::dbx::env_of(&t.conn));
+                if !name.is_empty() {
+                    left.push(if env.is_empty() { name } else { format!("{name} · {env}") });
+                }
+                if let TabKind::Query { x, req, .. } = &t.kind {
+                    if let Some((b, ..)) = &x.batch {
+                        left.push(crate::i18n::tf(format!("Đang chạy câu lệnh {}/{}", (b.next + 1).min(b.stmts.len()), b.stmts.len())));
+                    } else if req.is_some() {
+                        left.push(crate::i18n::t("Đang chạy…").to_string());
+                    }
+                }
+            }
             let right = vec![format!("{} open", self.tabs.len()), "Strata DB Studio".to_string()];
             kit::status_bar(ui, p, &left, &right);
         });
@@ -904,7 +1002,7 @@ impl Database {
         });
         ui.add_space(4.0);
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(red()));
+            ui.label(RichText::new(e).color(err_col(p)));
         }
         let f = self.filter.to_lowercase();
         let mut actions: Vec<TreeAct> = vec![];
@@ -937,7 +1035,7 @@ impl Database {
                             return;
                         };
                         if let Some(e) = &node.error {
-                            ui.label(RichText::new(e).size(12.0).color(red()));
+                            ui.label(RichText::new(e).size(12.0).color(err_col(p)));
                             if ui.small_button("Retry").clicked() {
                                 actions.push(TreeAct::LoadDbs(id.clone()));
                             }
@@ -957,7 +1055,7 @@ impl Database {
                                     return;
                                 };
                                 if let Some(e) = &dn.error {
-                                    ui.label(RichText::new(e).size(12.0).color(red()));
+                                    ui.label(RichText::new(e).size(12.0).color(err_col(p)));
                                 }
                                 let Some(objs) = &dn.objects else {
                                     if dn.error.is_none() {
@@ -1202,7 +1300,7 @@ impl Database {
                             TabKind::Compare(_) => "⇄",
                             _ => "▦",
                         };
-                        let b = ui.add(egui::Button::new(format!("{icon} {}", t.title)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }));
+                        let b = ui.add(egui::Button::new(RichText::new(format!("{icon} {}", t.title)).color(if on { p.fg } else { p.fg2 })).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).min_size(egui::vec2(0.0, 26.0)));
                         // The connection's environment: a coloured line under the tab.
                         if let Some(c) = crate::dbx::env_color(&crate::dbx::env_of(&t.conn)) {
                             let r = b.rect;
@@ -1214,7 +1312,7 @@ impl Database {
                         if b.middle_clicked() {
                             close = Some(i);
                         }
-                        if on && ui.small_button("✕").clicked() {
+                        if on && kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng tab (chuột giữa)")).clicked() {
                             close = Some(i);
                         }
                     }
@@ -1241,8 +1339,8 @@ impl Database {
             // A query tab shows its error itself, with the line it points to.
             if let Some(e) = tab.error.clone().filter(|_| !matches!(tab.kind, TabKind::Query { .. })) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(e).color(red()));
-                    if ui.small_button("✕").clicked() {
+                    ui.add(egui::Label::new(RichText::new(e).color(err_col(p))).wrap());
+                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng thông báo")).clicked() {
                         tab.error = None;
                     }
                 });
@@ -1267,13 +1365,18 @@ impl Database {
             match guard_ui(ctx, p, g) {
                 Some(true) => {
                     let g = tab.guard.take().unwrap();
-                    let pend = backend::post(ctx, &g.path, g.body);
                     match (&mut tab.kind, g.kind) {
-                        (TabKind::Query { req, .. }, "query") => *req = Some(pend),
-                        (_, k) => tab.job = Some((k, pend)),
+                        (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, results),
+                        (TabKind::Query { req, .. }, "query") => *req = Some(backend::post(ctx, &g.path, g.body)),
+                        (_, k) => tab.job = Some((k, backend::post(ctx, &g.path, g.body))),
                     }
                 }
-                Some(false) => tab.guard = None,
+                Some(false) => {
+                    if let TabKind::Query { x, .. } = &mut tab.kind {
+                        x.batch = None;
+                    }
+                    tab.guard = None;
+                }
                 None => {}
             }
         }
@@ -1444,7 +1547,7 @@ impl Database {
                 }
             });
             if let Some(t) = &f.test {
-                ui.label(RichText::new(t).color(if t.starts_with("Failed") { red() } else { Color32::from_rgb(0x2e, 0xa0, 0x43) }));
+                ui.label(RichText::new(t).color(if t.starts_with("Failed") { err_col(p) } else { Color32::from_rgb(0x2e, 0xa0, 0x43) }));
             }
         });
         if cancel {
@@ -2068,64 +2171,134 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         x.plan_req = None;
         x.plan = Some(r.and_then(|v| v["results"].as_array().and_then(|a| a.first()).and_then(|s| crate::dbx::parse_plan(&engine, s)).ok_or_else(|| crate::i18n::t("Không đọc được kế hoạch thực thi").to_string())));
     }
+    let amber = Color32::from_rgb(0xd2, 0x99, 0x22);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let can = req.is_none() && !sql.trim().is_empty();
         if prod {
             ui.label(RichText::new(" PROD ").family(crate::theme::bold()).size(11.0).color(Color32::WHITE).background_color(crate::dbx::env_color("prod").unwrap_or(Color32::RED))).on_hover_text(crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận"));
         }
-        if ui.add_enabled(can, kit::primary("▶  Run", p)).on_hover_text("Run the selection, or the statement at the cursor (Ctrl+Enter)").clicked() {
+        if ui.add_enabled(can, kit::primary("▶  Run", p).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Run the selection, or the statement at the cursor (Ctrl+Enter)").clicked() {
             run = Some(false);
         }
-        if ui.add_enabled(can, egui::Button::new("Run all")).on_hover_text("Run the whole script (Ctrl+Shift+Enter)").clicked() {
+        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "play", "Run all")).inner.on_hover_text(crate::i18n::t("Chạy cả script, từng câu lệnh một: mỗi câu một tab kết quả, dừng ở lỗi đầu tiên (Ctrl+Shift+Enter)")).clicked() && can {
             run = Some(true);
         }
-        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled(can && x.plan_req.is_none(), egui::Button::new("Explain")).on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() {
+        // A script running: which statement, and a way to stop after it.
+        if let Some((b, ..)) = x.batch.as_mut() {
+            ui.label(RichText::new(crate::i18n::tf(format!("Câu lệnh {}/{}", (b.next + 1).min(b.stmts.len()), b.stmts.len()))).size(12.0).color(p.fg2));
+            if kit::btn(ui, p, "x", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau câu lệnh đang chạy")).clicked() {
+                b.stop();
+            }
+        }
+        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled_ui(can && x.plan_req.is_none(), |ui| kit::btn(ui, p, "table", "Explain")).inner.on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() && can && x.plan_req.is_none() {
             explain = true;
         }
-        if is_sql(&engine) && ui.add_enabled(!sql.trim().is_empty(), egui::Button::new("Format")).on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() {
+        if is_sql(&engine) && ui.add_enabled_ui(!sql.trim().is_empty(), |ui| kit::btn(ui, p, "brackets", "Format")).inner.on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
             *sql = crate::dbx::format_sql(sql);
         }
-        let hist = ui.add(egui::Button::new("History")).on_hover_text("Queries you ran (newest first)");
+        kit::tb_sep(ui, p);
+        let hist = kit::btn(ui, p, "history", "History").on_hover_text(crate::i18n::t("Truy vấn đã chạy: ghim ★ để giữ ở trên cùng"));
         // Clicks inside (the search box) keep it open.
         egui::Popup::menu(&hist).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_max_width(520.0);
+            ui.set_max_width(560.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut x.hist_q).hint_text("Search history…").desired_width(300.0));
                 ui.checkbox(&mut x.hist_all, "All connections");
             });
             let all = history_list();
-            let q = x.hist_q.trim().to_lowercase();
-            let list: Vec<&Value> = all.iter().filter(|h| (x.hist_all || h["conn"] == conn.as_str()) && (q.is_empty() || h["sql"].as_str().unwrap_or("").to_lowercase().contains(&q))).collect();
+            let list = crate::dbx::history_view(&all, &conn, x.hist_all, &x.hist_q);
             if list.is_empty() {
                 ui.label(RichText::new(if all.is_empty() { "No queries yet" } else { "Nothing matches" }).color(p.fg3));
             }
+            let mut pin = None;
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                for h in list.iter().rev().take(100) {
+                for h in list.iter().take(100) {
                     let q = h["sql"].as_str().unwrap_or("");
+                    let pinned = h["pin"].as_bool().unwrap_or(false);
                     let one: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
                     let short: String = one.chars().take(70).collect();
                     let when = h["at"].as_str().unwrap_or("");
-                    let b = ui.add(egui::Button::new(RichText::new(format!("{short}{}", if one.chars().count() > 70 { "…" } else { "" })).monospace().size(12.0)).right_text(RichText::new(when).size(11.0).color(p.fg3)));
-                    if b.on_hover_text(q).clicked() {
-                        *sql = q.to_string();
-                        if let Some(d) = h["db"].as_str() {
-                            *db = Some(d.to_string());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let star = ui.add(egui::Label::new(RichText::new(if pinned { "★" } else { "☆" }).size(14.0).color(if pinned { amber } else { p.fg3 })).sense(egui::Sense::click()));
+                        if star.on_hover_text(if pinned { crate::i18n::t("Bỏ ghim") } else { crate::i18n::t("Ghim lên đầu") }).clicked() {
+                            pin = Some(q.to_string());
                         }
-                        ui.close();
-                    }
+                        let b = ui.add(egui::Button::new(RichText::new(format!("{short}{}", if one.chars().count() > 70 { "…" } else { "" })).monospace().size(12.0)).right_text(RichText::new(when).size(11.0).color(p.fg3)).frame(false).min_size(egui::vec2(ui.available_width(), 22.0)));
+                        if b.on_hover_text(q).clicked() {
+                            *sql = q.to_string();
+                            if let Some(d) = h["db"].as_str() {
+                                *db = Some(d.to_string());
+                            }
+                            ui.close();
+                        }
+                    });
                 }
             });
+            if let Some(q) = pin {
+                history_toggle_pin(&q);
+            }
             if !all.is_empty() {
                 ui.separator();
-                if ui.button("Clear history").clicked() {
+                if ui.button("Clear history").on_hover_text(crate::i18n::t("Giữ lại các truy vấn đã ghim")).clicked() {
                     history_clear();
                     ui.close();
                 }
             }
         });
+        let saved = kit::btn(ui, p, "save", crate::i18n::t("Đã lưu")).on_hover_text(crate::i18n::t("Truy vấn đã lưu của kết nối này"));
+        egui::Popup::menu(&saved).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(380.0);
+            ui.set_max_width(560.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut x.save_name).hint_text(crate::i18n::t("Tên (để trống: lấy đầu câu lệnh)")).desired_width(250.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(!sql.trim().is_empty(), kit::primary(crate::i18n::t("Lưu truy vấn"), p)).on_hover_text(crate::i18n::t("Lưu nội dung editor; trùng tên thì ghi đè")).clicked() || enter && !sql.trim().is_empty() {
+                    crate::dbx::with_saved(|l| crate::dbx::saved_upsert(l, &conn, &x.save_name, db.as_deref(), sql));
+                    kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã lưu truy vấn"));
+                    x.save_name.clear();
+                }
+            });
+            ui.separator();
+            let list = crate::dbx::saved_of(&conn);
+            if list.is_empty() {
+                ui.label(RichText::new(crate::i18n::t("Chưa có truy vấn nào được lưu cho kết nối này")).color(p.fg3));
+            }
+            let mut remove = None;
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for s in &list {
+                    let name = s["name"].as_str().unwrap_or("");
+                    let q = s["sql"].as_str().unwrap_or("");
+                    ui.horizontal(|ui| {
+                        if kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá truy vấn đã lưu")).clicked() {
+                            remove = Some(name.to_string());
+                        }
+                        let dbn = s["db"].as_str().unwrap_or("");
+                        let b = ui.add(egui::Button::new(RichText::new(name).size(12.5)).right_text(RichText::new(dbn).size(11.0).color(p.fg3)).frame(false).min_size(egui::vec2(ui.available_width(), 24.0)));
+                        if b.on_hover_ui(|ui| {
+                            ui.set_max_width(520.0);
+                            ui.label(RichText::new(short_sql(q)).monospace().size(12.0));
+                        })
+                        .clicked()
+                        {
+                            *sql = q.to_string();
+                            if !dbn.is_empty() {
+                                *db = Some(dbn.to_string());
+                            }
+                            ui.close();
+                        }
+                    });
+                }
+            });
+            if let Some(n) = remove {
+                crate::dbx::with_saved(|l| crate::dbx::saved_remove(l, &conn, &n));
+            }
+        });
+        kit::tb_sep(ui, p);
         ui.label(RichText::new("Database:").color(p.fg2));
         let mut d = db.clone().unwrap_or_default();
-        ui.add(egui::TextEdit::singleline(&mut d).hint_text("default").desired_width(160.0));
+        ui.add(egui::TextEdit::singleline(&mut d).hint_text("default").desired_width(160.0).min_size(egui::vec2(0.0, 26.0)));
         *db = if d.trim().is_empty() { None } else { Some(d) };
         if req.is_some() {
             ui.spinner();
@@ -2134,15 +2307,23 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             let set = r["results"].as_array().and_then(|a| a.get((*result_idx).min(a.len().saturating_sub(1)))).cloned();
             if let Some(set) = set.filter(|s| s["columns"].as_array().is_some_and(|c| !c.is_empty())) {
                 ui.add_enabled_ui(t.job.is_none(), |ui| {
-                    ui.menu_button("Export ▾", |ui| {
-                        for (label, fmt, ext) in EXPORTS {
+                    let b = kit::btn(ui, p, "export", "Export").on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
+                    egui::Popup::menu(&b).show(|ui| {
+                        let cols: Vec<String> = set["columns"].as_array().map(|a| a.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+                        let table = set["_sql"].as_str().and_then(crate::dbx::first_table).unwrap_or_else(|| "result".to_string());
+                        for (fmt, label, ext) in crate::dbx::EXPORT_AS {
                             if ui.button(label).clicked() {
                                 ui.close();
-                                let cols: Vec<Value> = set["columns"].as_array().map(|a| a.iter().map(|c| c["name"].clone()).collect()).unwrap_or_default();
-                                let body = json!({ "columns": cols, "rows": set["rows"], "format": fmt, "name": "result" });
-                                if let Some(pend) = start_export(ctx, "result", ext, "POST", "strata:/export/rows".into(), Some(body)) {
-                                    t.job = Some(("export", pend));
-                                }
+                                let rows = view_rows(&cols, &set, &x.sort, &x.find);
+                                export_result(ctx, fmt, ext, &engine, &table, &cols, &rows);
+                            }
+                        }
+                        if ui.button("Excel").clicked() {
+                            ui.close();
+                            let rows = view_rows(&cols, &set, &x.sort, &x.find);
+                            let body = json!({ "columns": cols, "rows": rows, "format": "xlsx", "name": "result" });
+                            if let Some(pend) = start_export(ctx, "result", "xlsx", "POST", "strata:/export/rows".into(), Some(body)) {
+                                t.job = Some(("export", pend));
                             }
                         }
                     });
@@ -2150,7 +2331,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
         }
         if let Some((m, e)) = t.note.as_ref() {
-            ui.label(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 }));
+            ui.label(RichText::new(m).size(12.0).color(if *e { err_col(p) } else { p.fg2 }));
         }
     });
     let editor_h = (ui.available_height() * 0.38).max(120.0);
@@ -2204,7 +2385,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             if pa != sa {
                 Some((pa.min(sa), pa.max(sa)))
             } else {
-                crate::dbx::statement_at(sql, pa)
+                crate::dbx::statement_at(sql, pa, &engine)
             }
         })
     } else {
@@ -2216,7 +2397,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         let rows_of = |a: usize, b: usize| (gp.y + g.pos_from_cursor(egui::text::CCursor::new(a)).min.y, gp.y + g.pos_from_cursor(egui::text::CCursor::new(b)).max.y);
         let gx = gp.x - 3.5;
         let mut shapes = vec![];
-        if te.has_focus() && crate::dbx::statements(sql).len() > 1 {
+        if te.has_focus() && crate::dbx::statements(sql, &engine).len() > 1 {
             if let Some((a, b)) = current {
                 let (top, bottom) = rows_of(a, b);
                 shapes.push(egui::Shape::line_segment([egui::pos2(gx, top + 1.0), egui::pos2(gx, bottom - 1.0)], egui::Stroke::new(2.0, p.accent)));
@@ -2233,7 +2414,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     if explain && x.plan_req.is_none() {
         let q = current.map(|(a, b)| slice(a, b)).unwrap_or_else(|| sql.clone());
         // Only the first statement is explained.
-        let first = crate::dbx::statements(&q).first().map(|&(a, b)| q.chars().skip(a).take(b - a).collect::<String>()).unwrap_or_default();
+        let first = crate::dbx::statements(&q, &engine).first().map(|&(a, b)| q.chars().skip(a).take(b - a).collect::<String>()).unwrap_or_default();
         if let Some(e) = crate::dbx::explain_sql(&engine, &first).filter(|_| !first.is_empty()) {
             x.plan = None;
             x.plan_req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&conn)), json!({ "db": db, "query": e, "max_rows": 5000 })));
@@ -2251,10 +2432,17 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             x.plan = None;
             x.ran = Some((base, q.clone()));
             x.err_at = None;
+            x.failed = None;
+            // Several SQL statements run one at a time: a result tab each, stop at the first error.
+            let batch = crate::dbx::Batch::new(base, &q, &engine);
+            let many = is_sql(&engine) && batch.stmts.len() > 1;
+            x.batch = many.then(|| (batch, path.clone(), json!({ "db": db, "max_rows": 5000 })));
             // A write on production, or a risky statement anywhere, waits for a confirmation.
-            let danger = crate::dbx::dangers(&q);
-            if prod && crate::dbx::is_write(&q) || !danger.is_empty() {
-                *guard = Some(Guard { what: q, kind: "query", path, body, prod, danger });
+            let danger = crate::dbx::dangers(&q, &engine);
+            if prod && crate::dbx::is_write(&q, &engine) || !danger.is_empty() {
+                *guard = Some(Guard { what: q, kind: if many { "script" } else { "query" }, path, body, prod, danger });
+            } else if many {
+                *req = batch_start(ctx, x, results);
             } else {
                 *req = Some(backend::post(ctx, &path, body));
             }
@@ -2270,30 +2458,38 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         egui::Frame::new().fill(red().gamma_multiply(0.08)).stroke(egui::Stroke::new(1.0, red().gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Error").family(crate::theme::semibold()).color(red()));
+                ui.label(RichText::new(crate::i18n::t("Lỗi")).family(crate::theme::semibold()).color(err_col(p)));
+                // The statement of a script that failed; the ones before it ran.
+                if let Some((n, of, _)) = &x.failed {
+                    ui.label(RichText::new(crate::i18n::tf(format!("câu lệnh {n}/{of} lỗi, các câu trước đã chạy"))).color(p.fg2));
+                }
                 if let Some(k) = x.err_at.filter(|k| *k <= n_chars) {
                     let (line, col) = crate::dbx::line_col(sql, k);
-                    let mut at = format!("line {line}, column {col}");
+                    let mut at = crate::i18n::tf(format!("dòng {line}, cột {col}"));
                     if let Some((base, q)) = &x.ran {
-                        let st = crate::dbx::statements(q);
+                        let st = crate::dbx::statements(q, &engine);
                         if let Some(i) = st.iter().position(|(a, b)| (base + a..=base + b).contains(&k)).filter(|_| st.len() > 1) {
-                            at = format!("statement {} of {}, {at}", i + 1, st.len());
+                            at = crate::i18n::tf(format!("câu lệnh {} / {}, {at}", i + 1, st.len()));
                         }
                     }
-                    if ui.link(at).on_hover_text("Show it in the editor").clicked() {
+                    if ui.link(at).on_hover_text(crate::i18n::t("Hiện chỗ lỗi trong editor")).clicked() {
                         goto = Some(k);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::icon_btn(ui, p, "close", "Dismiss").clicked() {
+                    if kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng thông báo")).clicked() {
                         close = true;
                     }
-                    if kit::icon_btn(ui, p, "copy", "Copy the message").clicked() {
+                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép thông báo lỗi")).clicked() {
                         ui.ctx().copy_text(e.clone());
                     }
                 });
             });
-            ui.add(egui::Label::new(RichText::new(e.trim_start_matches("error returned from database: ")).monospace().size(12.0).color(red())).wrap());
+            if let Some((_, _, st)) = &x.failed {
+                let first: String = st.split_whitespace().collect::<Vec<_>>().join(" ");
+                ui.add(egui::Label::new(RichText::new(format!("› {first}")).monospace().size(12.0).color(p.fg2)).truncate()).on_hover_text(short_sql(st));
+            }
+            ui.add(egui::Label::new(RichText::new(e.trim_start_matches("error returned from database: ")).monospace().size(12.0).color(err_col(p))).wrap());
         });
         if close {
             t.error = None;
@@ -2317,7 +2513,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         let mut close = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::t("Kế hoạch thực thi")).family(crate::theme::semibold()));
-            if ui.small_button("✕").on_hover_text(crate::i18n::t("Về kết quả")).clicked() {
+            if kit::icon_btn(ui, p, "x", crate::i18n::t("Về kết quả")).clicked() {
                 close = true;
             }
         });
@@ -2326,7 +2522,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 egui::ScrollArea::both().id_salt("plan").auto_shrink(false).show(ui, |ui| crate::dbx::plan_ui(ui, p, n, 0));
             }
             Err(e) => {
-                ui.label(RichText::new(e).color(red()));
+                ui.label(RichText::new(e).color(err_col(p)));
             }
         }
         if close {
@@ -2338,12 +2534,9 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let Some(res) = results.as_ref() else { return };
     let no_sets = vec![];
     let sets = res["results"].as_array().unwrap_or(&no_sets);
-    if sets.len() > 1 {
-        let names: Vec<String> = (0..sets.len()).map(|i| format!("Result {}", i + 1)).collect();
-        let items: Vec<(usize, &str)> = names.iter().enumerate().map(|(i, n)| (i, n.as_str())).collect();
-        egui::ScrollArea::horizontal().id_salt("result-sets").show(ui, |ui| {
-            kit::seg(ui, p, result_idx, &items);
-        });
+    if sets.len() > 1 || x.failed.is_some() && !sets.is_empty() {
+        result_tabs(ui, p, sets, result_idx, x.failed.as_ref());
+        ui.add_space(4.0);
     }
     let idx = (*result_idx).min(sets.len().saturating_sub(1));
     let Some(set) = sets.get(idx) else { return };
@@ -2353,11 +2546,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let key = (idx, x.sort.clone(), x.find.trim().to_lowercase(), x.gen);
     let local = !cols.is_empty() && (!key.1.is_empty() || !key.2.is_empty());
     if local && x.view.as_ref().is_none_or(|(k, _)| *k != key) {
-        let mut rows = set["rows"].as_array().cloned().unwrap_or_default();
-        if !key.2.is_empty() {
-            rows.retain(|r| r.as_array().is_some_and(|a| a.iter().any(|v| cell_text(v).to_lowercase().contains(&key.2))));
-        }
-        crate::dbx::sort_rows(&cols, &mut rows, &key.1);
+        let rows = view_rows(&cols, set, &key.1, &key.2);
         let mut v = serde_json::Map::new();
         v.insert("columns".into(), set["columns"].clone());
         v.insert("rows".into(), Value::Array(rows));
@@ -2381,8 +2570,8 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         }
         if !cols.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut x.find).hint_text("Filter rows…").desired_width(200.0));
-                if !x.sort.is_empty() && ui.small_button("Clear sort").clicked() {
+                ui.add(egui::TextEdit::singleline(&mut x.find).hint_text("Filter rows…").desired_width(200.0).min_size(egui::vec2(0.0, 26.0)));
+                if !x.sort.is_empty() && kit::flat_btn(ui, p, "x", "Clear sort").clicked() {
                     x.sort.clear();
                 }
             });
@@ -2394,16 +2583,76 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         .as_ref()
         .map(|(_, q)| {
             let c: Vec<char> = q.chars().collect();
-            crate::dbx::statements(q).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
+            crate::dbx::statements(q, &engine).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
         })
         .unwrap_or_default();
-    let table = (if stmts.len() == sets.len() { stmts.get(idx) } else { stmts.first() }).and_then(|s| crate::dbx::first_table(s)).unwrap_or_else(|| "result".to_string());
+    let table = set["_sql"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| (if stmts.len() == sets.len() { stmts.get(idx) } else { stmts.first() }).cloned())
+        .and_then(|s| crate::dbx::first_table(&s))
+        .unwrap_or_else(|| "result".to_string());
     let mut gout = GridOut::default();
     let shown = if local { x.view.as_ref().map_or(set, |(_, v)| v) } else { set };
     grid_ui_ex(ui, p, shown, ("query", gid.as_str()), &x.sort, &mut gout, None, (&table, &engine));
     if let Some((c, desc, add)) = gout.sort {
         sort_click(&mut x.sort, c, desc, add);
     }
+}
+
+/// A statement for a tooltip: at most 14 lines.
+fn short_sql(q: &str) -> String {
+    let q = q.trim();
+    let n = q.lines().count();
+    let mut s: String = q.lines().take(14).collect::<Vec<_>>().join("\n");
+    if n > 14 {
+        s.push_str("\n…");
+    }
+    s
+}
+
+/// The result tabs of a run: one per result set ("2. UPDATE" for a statement of a script), the
+/// statement on hover; a statement that failed gets a red tab after them.
+fn result_tabs(ui: &mut egui::Ui, p: &Palette, sets: &[Value], idx: &mut usize, failed: Option<&(usize, usize, String)>) {
+    let chip = |ui: &mut egui::Ui, label: &str, on: bool, color: Option<Color32>| -> egui::Response {
+        let font = egui::FontId::proportional(12.5);
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 22.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+        let (h, _) = kit::anim(ui, &resp);
+        if on {
+            ui.painter().rect_filled(rect, 6.0, kit::accent_bg(p));
+        } else {
+            ui.painter().rect(rect, 6.0, p.bg3.gamma_multiply(h), egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        }
+        let fg = color.unwrap_or(if on { p.accent } else { kit::mix(p.fg2, p.fg, h) });
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+        resp
+    };
+    egui::ScrollArea::horizontal().id_salt("result-sets").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, s) in sets.iter().enumerate() {
+                let r = chip(ui, &crate::dbx::set_label(i, s), i == *idx, None);
+                let r = match s["_sql"].as_str() {
+                    Some(q) => r.on_hover_ui(|ui| {
+                        ui.set_max_width(560.0);
+                        ui.label(RichText::new(short_sql(q)).monospace().size(12.0));
+                    }),
+                    None => r,
+                };
+                if r.clicked() {
+                    *idx = i;
+                }
+            }
+            if let Some((n, of, q)) = failed {
+                chip(ui, &format!("{n}. {} ✕", crate::dbx::verb(q)), false, Some(err_col(p))).on_hover_ui(|ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(RichText::new(crate::i18n::tf(format!("Câu lệnh {n}/{of} lỗi; các câu sau không chạy"))).color(err_col(p)));
+                    ui.label(RichText::new(short_sql(q)).monospace().size(12.0));
+                });
+            }
+        });
+    });
 }
 
 /// A header click on a sort list: Shift adds the column; a third click on the only sorted column
@@ -2462,6 +2711,37 @@ impl GridSel {
         }
         self.on = true;
     }
+
+    /// Selects column `c` from the first row to `last_row`; `extend` (Shift) reaches from the
+    /// anchor's column. The cursor goes to the top of the column.
+    fn select_col(&mut self, c: usize, last_row: usize, extend: bool) {
+        let from = if extend && self.on { self.anchor.1 } else { c };
+        self.anchor = (last_row, from);
+        self.cur = (0, c);
+        self.on = true;
+    }
+}
+
+/// The Delete key on rows `r0..=r1` of an editable grid with `loaded` rows from the table: rows of
+/// a keyed table are marked for deletion (or unmarked, when all of them already are), new rows are
+/// dropped. Nothing is written until Save. Returns how many rows changed.
+fn apply_delete(e: &mut Edit, r0: usize, r1: usize, loaded: usize, keyed: bool) -> usize {
+    let old: Vec<usize> = if keyed { (r0..=r1).filter(|r| *r < loaded).collect() } else { vec![] };
+    if !old.is_empty() && old.iter().all(|r| e.deletes.contains(r)) {
+        for r in &old {
+            e.deletes.remove(r);
+        }
+    } else {
+        e.deletes.extend(old.iter().copied());
+    }
+    let new: Vec<usize> = (r0..=r1).filter_map(|r| r.checked_sub(loaded)).filter(|k| *k < e.inserts.len()).collect();
+    for k in new.iter().rev() {
+        e.inserts.remove(*k);
+    }
+    if !new.is_empty() {
+        e.editing = None;
+    }
+    old.len() + new.len()
 }
 
 /// The value a grid cell shows: a pending edit, a new row's value, or the loaded one.
@@ -2538,9 +2818,16 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     let mut copy_req: Option<Option<crate::dbx::CopyAs>> = None;
     let mut view_req: Option<(usize, usize)> = None;
     let mut next_row: Option<(usize, usize)> = None;
+    // Rows to delete (Delete key, row menu) and a column to select (Ctrl+click on its header).
+    let mut del_rows: Option<(usize, usize)> = None;
+    let mut col_sel: Option<(usize, bool)> = None;
     let editing = edit.as_ref().is_some_and(|e| e.0.editing.is_some());
     if focused && !editing && s.view.is_none() && total > 0 {
         let (r, c) = s.cur;
+        if edit.is_some() && s.on && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+            let (r0, r1, _, _) = s.bounds();
+            del_rows = Some((r0, r1));
+        }
         let (mv, extend, copy_key, edit_key, view_key, all) = ui.input(|i| {
             use egui::Key;
             let (sh, cmd) = (i.modifiers.shift, i.modifiers.command);
@@ -2616,13 +2903,22 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         None => String::new(),
                     };
                     let r = ui.add(egui::Label::new(RichText::new(format!("{c}{arrow}")).family(crate::theme::semibold()).color(if pos.is_some() { p.accent } else { p.fg2 })).sense(egui::Sense::click()));
-                    let r = if types[ci].is_empty() { r.on_hover_text("Click: sort · Shift+click: add to the sort") } else { r.on_hover_text(format!("{} · Click: sort · Shift+click: add to the sort", types[ci])) };
+                    let tip = crate::i18n::t("Bấm: sắp xếp · Shift+bấm: thêm vào sắp xếp · Ctrl+bấm: chọn cả cột");
+                    let r = if types[ci].is_empty() { r.on_hover_text(tip) } else { r.on_hover_text(format!("{} · {tip}", types[ci])) };
                     if r.clicked() {
-                        let shift = ui.input(|i| i.modifiers.shift);
-                        let desc = pos.is_some_and(|k| !sort[k].1);
-                        out.sort = Some((c.clone(), desc, shift));
+                        let (shift, cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+                        if cmd {
+                            col_sel = Some((ci, shift));
+                        } else {
+                            let desc = pos.is_some_and(|k| !sort[k].1);
+                            out.sort = Some((c.clone(), desc, shift));
+                        }
                     }
                     r.context_menu(|ui| {
+                        if ui.add(egui::Button::new(crate::i18n::t("Chọn cả cột")).shortcut_text("Ctrl+Click")).clicked() {
+                            col_sel = Some((ci, false));
+                            ui.close();
+                        }
                         if ui.button("Sort ascending").clicked() {
                             out.sort = Some((c.clone(), false, false));
                             ui.close();
@@ -2755,6 +3051,11 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 view_req = Some((i, ci));
                             }
                         }
+                        // Rows of a selection over several rows that this cell is in.
+                        let span = {
+                            let (a, b, _, _) = s.bounds();
+                            (s.has(i, ci) && b > a).then_some((a, b))
+                        };
                         resp.context_menu(|ui| {
                             if let Some((e, keyed)) = edit.as_mut() {
                                 if can_edit {
@@ -2799,12 +3100,18 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                             ui.close();
                                         }
                                         if *keyed {
-                                            if deleted {
-                                                if ui.button("Undo delete").clicked() {
+                                            if let Some((a, b)) = span {
+                                                // Several rows selected: the menu acts on all of them, as Delete does.
+                                                if ui.add(egui::Button::new(crate::i18n::tf(format!("Xoá / bỏ xoá {} dòng đã chọn", b - a + 1))).shortcut_text("Del")).clicked() {
+                                                    del_rows = Some((a, b));
+                                                    ui.close();
+                                                }
+                                            } else if deleted {
+                                                if ui.add(egui::Button::new("Undo delete").shortcut_text("Del")).clicked() {
                                                     e.deletes.remove(&i);
                                                     ui.close();
                                                 }
-                                            } else if ui.button("Delete row").clicked() {
+                                            } else if ui.add(egui::Button::new("Delete row").shortcut_text("Del")).clicked() {
                                                 e.deletes.insert(i);
                                                 ui.close();
                                             }
@@ -2871,6 +3178,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     if let Some(to) = next_row {
         s.set(to, false);
         s.reveal = true;
+    }
+    if let Some((c, extend)) = col_sel.filter(|_| total > 0) {
+        s.select_col(c, last.0, extend);
+        focus = true;
+    }
+    if let (Some((a, b)), Some((e, keyed))) = (del_rows, edit.as_mut()) {
+        apply_delete(e, a, b, rows.len(), *keyed);
+        focus = true;
     }
     if let Some(fmt) = copy_req.filter(|_| s.on && total > 0) {
         ui.ctx().copy_text(sel_text(&s, rows, edit.as_ref().map(|e| &*e.0), &cols, total, fmt, copy.0, copy.1));
@@ -3011,6 +3326,9 @@ fn with_history<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
 }
 
 fn history_save(list: &[Value]) {
+    if !crate::dbx::can_write() {
+        return;
+    }
     let path = history_path();
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let _ = std::fs::write(path, serde_json::to_string(list).unwrap_or_default());
@@ -3020,24 +3338,27 @@ fn history_list() -> Vec<Value> {
     with_history(|l| l.clone())
 }
 
-/// Remembers a query that was run (the last 300; running one again moves it to the top).
+/// Remembers a query that was run (the last 300 besides pinned ones; running one again moves it
+/// to the top).
 fn history_push(conn: &str, db: Option<&str>, sql: &str) {
-    let sql = sql.trim().to_string();
     let at = chrono::Local::now().format("%d/%m %H:%M").to_string();
     with_history(|l| {
-        l.retain(|h| h["sql"].as_str() != Some(sql.as_str()));
-        l.push(json!({ "sql": sql, "conn": conn, "db": db, "at": at }));
-        if l.len() > 300 {
-            let n = l.len() - 300;
-            l.drain(..n);
-        }
+        crate::dbx::history_add(l, conn, db, sql, &at, 300);
         history_save(l);
     });
 }
 
+fn history_toggle_pin(sql: &str) {
+    with_history(|l| {
+        crate::dbx::history_pin(l, sql);
+        history_save(l);
+    });
+}
+
+/// Clears the history but the pinned queries.
 fn history_clear() {
     with_history(|l| {
-        l.clear();
+        l.retain(|h| h["pin"].as_bool().unwrap_or(false));
         history_save(l);
     });
 }
@@ -3142,7 +3463,7 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
     });
     ui.add_space(6.0);
     if let Some(e) = &v.error {
-        ui.label(RichText::new(e).color(red()));
+        ui.label(RichText::new(e).color(err_col(p)));
         return;
     }
     if v.req.is_some() {
@@ -3268,7 +3589,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
         }
     });
     if let Some(e) = &v.error {
-        ui.label(RichText::new(e).color(red()));
+        ui.label(RichText::new(e).color(err_col(p)));
     }
     let (Some(src), Some(_)) = (&v.src_tables, &v.dst_tables) else { return None };
     ui.add_space(8.0);
@@ -3310,4 +3631,59 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
     });
     let _ = src;
     open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_selection() {
+        let mut s = GridSel::default();
+        s.select_col(2, 9, false);
+        assert_eq!(s.bounds(), (0, 9, 2, 2));
+        assert_eq!(s.cur, (0, 2));
+        assert!(s.has(5, 2) && !s.has(5, 1));
+        // Shift: from the first selected column to this one.
+        s.select_col(4, 9, true);
+        assert_eq!(s.bounds(), (0, 9, 2, 4));
+        // Shift without a selection: only that column.
+        let mut t = GridSel::default();
+        t.select_col(1, 3, true);
+        assert_eq!(t.bounds(), (0, 3, 1, 1));
+    }
+
+    #[test]
+    fn delete_key() {
+        let mut e = Edit::default();
+        e.inserts = vec![vec![None], vec![Some(json!(1))], vec![None]];
+        // Rows 1..=3 of 3 loaded rows (keyed), plus the first new row (index 3).
+        assert_eq!(apply_delete(&mut e, 1, 3, 3, true), 3);
+        assert_eq!(e.deletes.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(e.inserts, vec![vec![Some(json!(1))], vec![None]]);
+        // Delete again on rows all marked: unmarked.
+        assert_eq!(apply_delete(&mut e, 1, 2, 3, true), 2);
+        assert!(e.deletes.is_empty());
+        // Some marked, some not: all marked.
+        e.deletes.insert(0);
+        apply_delete(&mut e, 0, 1, 3, true);
+        assert_eq!(e.deletes.len(), 2);
+        // Without a primary key, loaded rows stay; new rows go (from the end, so indexes hold).
+        let mut n = Edit::default();
+        n.inserts = vec![vec![Some(json!("a"))], vec![Some(json!("b"))], vec![Some(json!("c"))]];
+        assert_eq!(apply_delete(&mut n, 0, 3, 2, false), 2);
+        assert!(n.deletes.is_empty());
+        assert_eq!(n.inserts, vec![vec![Some(json!("c"))]]);
+    }
+
+    #[test]
+    fn shown_rows() {
+        let cols = vec!["id".to_string(), "city".to_string()];
+        let set = json!({ "rows": [[1, "Hà Nội"], [2, "Huế"], [3, "hà giang"], [4, null]] });
+        let r = view_rows(&cols, &set, &[("id".into(), true)], " HÀ ");
+        assert_eq!(r, vec![json!([3, "hà giang"]), json!([1, "Hà Nội"])]);
+        assert_eq!(view_rows(&cols, &set, &[], "").len(), 4);
+        assert_eq!(short_sql("a\n".repeat(20).as_str()).lines().count(), 15);
+        assert_eq!(short_sql("  select 1  "), "select 1");
+    }
 }

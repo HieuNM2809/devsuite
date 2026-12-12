@@ -1,0 +1,1902 @@
+//! Toolbox page "Ghi chú": quick Markdown notes and a todo list, kept in native-tb-notes.json.
+//!
+//! Notes: a list (pinned first, then the latest edit), search across titles and contents that
+//! ignores case and Vietnamese marks, a Markdown editor with a rendered view whose checkboxes can
+//! be ticked. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
+//! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
+//! to "Thùng rác", where they can be restored or emptied for good (after a confirmation).
+//!
+//! Every change is saved after a short pause by a writer thread: the JSON goes to a temp file
+//! which is then renamed over the real one, so a crash never leaves half a file behind.
+
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::kit;
+use crate::theme::Palette;
+use chrono::{Datelike, NaiveDate, TimeZone};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+/// Seconds of quiet after the last edit before the data is written.
+const SAVE_DELAY: f64 = 0.6;
+/// Below this width the notes view shows either the list or the editor, not both.
+const NARROW: f32 = 560.0;
+
+// ------------------------------------------------------------------ data
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Note {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub pinned: bool,
+    pub created: i64,
+    pub updated: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Prio {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Prio {
+    fn next(self) -> Prio {
+        match self {
+            Prio::Low => Prio::Normal,
+            Prio::Normal => Prio::High,
+            Prio::High => Prio::Low,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Prio::Low => t("Thấp"),
+            Prio::Normal => t("Vừa"),
+            Prio::High => t("Cao"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Task {
+    pub id: u64,
+    pub text: String,
+    /// "YYYY-MM-DD" (chrono here is built without serde).
+    pub due: Option<String>,
+    pub prio: Prio,
+    pub done: bool,
+    pub created: i64,
+}
+
+impl Task {
+    fn due_date(&self) -> Option<NaiveDate> {
+        self.due.as_deref().and_then(parse_iso)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Trashed {
+    Note(Note),
+    Task(Task),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TrashItem {
+    /// When it was deleted (ms).
+    pub at: i64,
+    #[serde(flatten)]
+    pub item: Trashed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Data {
+    pub version: u32,
+    pub notes: Vec<Note>,
+    pub tasks: Vec<Task>,
+    pub trash: Vec<TrashItem>,
+    pub next_id: u64,
+}
+
+impl Data {
+    fn new_id(&mut self) -> u64 {
+        self.next_id = self.next_id.max(1);
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Makes `next_id` larger than every id in the file (a hand-edited file may be off).
+    fn fix_ids(&mut self) {
+        let max = self
+            .notes
+            .iter()
+            .map(|n| n.id)
+            .chain(self.tasks.iter().map(|t| t.id))
+            .chain(self.trash.iter().map(|t| match &t.item {
+                Trashed::Note(n) => n.id,
+                Trashed::Task(t) => t.id,
+            }))
+            .max()
+            .unwrap_or(0);
+        self.next_id = self.next_id.max(max + 1);
+        self.version = 1;
+    }
+
+    /// Moves a note to the trash.
+    fn trash_note(&mut self, id: u64, now: i64) {
+        if let Some(i) = self.notes.iter().position(|n| n.id == id) {
+            let n = self.notes.remove(i);
+            self.trash.push(TrashItem { at: now, item: Trashed::Note(n) });
+        }
+    }
+
+    fn trash_task(&mut self, id: u64, now: i64) {
+        if let Some(i) = self.tasks.iter().position(|t| t.id == id) {
+            let t = self.tasks.remove(i);
+            self.trash.push(TrashItem { at: now, item: Trashed::Task(t) });
+        }
+    }
+
+    /// Puts the trash entry `i` back where it came from.
+    fn restore(&mut self, i: usize) {
+        if i >= self.trash.len() {
+            return;
+        }
+        match self.trash.remove(i).item {
+            Trashed::Note(n) => self.notes.push(n),
+            Trashed::Task(t) => self.tasks.push(t),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ persistence
+
+fn data_path() -> PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-notes.json")
+}
+
+fn no_write() -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
+}
+
+/// Reads the file: `Ok(None)` when there is none yet, `Err` when it cannot be read or parsed.
+pub fn load_from(path: &Path) -> Result<Option<Data>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut d: Data = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    d.fix_ids();
+    Ok(Some(d))
+}
+
+/// Writes `text` next to `path` under a unique temp name, then renames it over `path`.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The writer thread: always writes the newest snapshot waiting in the queue.
+struct Saver {
+    tx: Option<mpsc::Sender<(PathBuf, String)>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Saver {
+    fn start() -> Saver {
+        let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+        let error = Arc::new(Mutex::new(None));
+        let err = error.clone();
+        let handle = std::thread::Builder::new()
+            .name("tb-notes-save".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let r = write_atomic(&job.0, &job.1).err().map(|e| e.to_string());
+                    if let Ok(mut g) = err.lock() {
+                        *g = r;
+                    }
+                }
+            })
+            .ok();
+        Saver { tx: Some(tx), handle, error }
+    }
+
+    fn send(&self, path: PathBuf, text: String) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send((path, text)).is_ok())
+    }
+
+    /// Lets the queue drain and waits for the thread.
+    fn finish(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ------------------------------------------------------------------ text helpers
+
+/// Lower case without Vietnamese marks (composed or combining): "Báo cáo" → "bao cao".
+pub fn fold(s: &str) -> String {
+    s.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(crate::palette::fold).collect()
+}
+
+/// True when every word of `query` is somewhere in the title or the body.
+pub fn note_matches(n: &Note, query: &str) -> bool {
+    let q = fold(query);
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    let hay = fold(&format!("{}\n{}", n.title, n.body));
+    words.iter().all(|w| hay.contains(w))
+}
+
+/// A line of Markdown without its leading marks ("# ", "- [ ] ", "> ").
+fn plain_line(l: &str) -> String {
+    let mut s = l.trim();
+    loop {
+        let before = s;
+        s = s.trim_start_matches('#').trim_start_matches('>').trim_start();
+        for m in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* ", "+ "] {
+            if let Some(r) = s.strip_prefix(m) {
+                s = r;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.replace("**", "").replace('`', "")
+}
+
+/// The title shown for a note: its own, else the first line of the body.
+pub fn display_title(n: &Note) -> String {
+    let t = n.title.trim();
+    if !t.is_empty() {
+        return t.to_string();
+    }
+    n.body.lines().map(plain_line).find(|l| !l.is_empty()).unwrap_or_else(|| t_untitled().to_string())
+}
+
+fn t_untitled() -> &'static str {
+    t("Không tiêu đề")
+}
+
+/// A line of the body for the list (the first one that is not the shown title).
+fn snippet(n: &Note) -> String {
+    let title = display_title(n);
+    n.body.lines().map(plain_line).find(|l| !l.is_empty() && *l != title).unwrap_or_default()
+}
+
+fn local(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::Local.timestamp_millis_opt(ms).single()
+}
+
+/// "14:05" today, "Hôm qua", else "03/12" (with the year when it is another year).
+pub fn when(ms: i64, now: i64) -> String {
+    let (Some(d), Some(n)) = (local(ms), local(now)) else { return String::new() };
+    let (dd, nd) = (d.date_naive(), n.date_naive());
+    if dd == nd {
+        d.format("%H:%M").to_string()
+    } else if nd.pred_opt() == Some(dd) {
+        t("Hôm qua").to_string()
+    } else if dd.year() == nd.year() {
+        d.format("%d/%m").to_string()
+    } else {
+        d.format("%d/%m/%Y").to_string()
+    }
+}
+
+fn parse_iso(s: &str) -> Option<NaiveDate> {
+    let mut it = s.trim().splitn(3, '-');
+    let y = it.next()?.parse().ok()?;
+    let m = it.next()?.parse().ok()?;
+    let d = it.next()?.parse().ok()?;
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+fn iso(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+/// A due date as typed: "hôm nay"/"today", "mai"/"tomorrow", "+3" (days from today),
+/// "dd/mm", "dd/mm/yyyy" or "yyyy-mm-dd". `Some(None)` for an empty text (no due date),
+/// `None` when it cannot be read.
+pub fn parse_due(s: &str, today: NaiveDate) -> Option<Option<NaiveDate>> {
+    let f = fold(s.trim());
+    let f = f.trim();
+    if f.is_empty() {
+        return Some(None);
+    }
+    let day = |n: i64| today.checked_add_signed(chrono::Duration::days(n));
+    match f {
+        "hom nay" | "nay" | "today" => return Some(Some(today)),
+        "mai" | "ngay mai" | "tomorrow" => return Some(day(1)),
+        "mot" | "ngay mot" => return Some(day(2)),
+        "hom qua" | "qua" | "yesterday" => return Some(day(-1)),
+        _ => {}
+    }
+    if let Some(n) = f.strip_prefix('+') {
+        return n.trim().parse::<i64>().ok().filter(|n| (0..=3650).contains(n)).and_then(day).map(Some);
+    }
+    if f.contains('-') {
+        return parse_iso(f).map(Some);
+    }
+    let parts: Vec<&str> = f.split(['/', '.']).collect();
+    let num = |i: usize| parts.get(i).and_then(|p| p.trim().parse::<u32>().ok());
+    match parts.len() {
+        2 => NaiveDate::from_ymd_opt(today.year(), num(1)?, num(0)?).map(Some),
+        3 => {
+            let mut y = num(2)? as i32;
+            if y < 100 {
+                y += 2000;
+            }
+            NaiveDate::from_ymd_opt(y, num(1)?, num(0)?).map(Some)
+        }
+        _ => None,
+    }
+}
+
+/// A new task from the quick-add line: "@mai", "@25/12" or "@+3" sets the due date, a lone
+/// "!" makes it high priority. Words it cannot read stay in the text.
+pub fn quick_task(line: &str, today: NaiveDate) -> (String, Option<NaiveDate>, Prio) {
+    let mut words = vec![];
+    let mut due = None;
+    let mut prio = Prio::Normal;
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        let w = toks[i];
+        if w == "!" || w == "!!" {
+            prio = Prio::High;
+        } else if let Some(d) = w.strip_prefix('@').filter(|d| !d.is_empty()) {
+            // "@hôm nay" / "@ngày mai": two words.
+            let two = toks.get(i + 1).map(|n| format!("{d} {n}"));
+            if let Some(Some(v)) = two.as_deref().and_then(|t| parse_due(t, today)).filter(|_| matches!(fold(d).as_str(), "hom" | "ngay")) {
+                due = Some(v);
+                i += 1;
+            } else if let Some(Some(v)) = parse_due(d, today) {
+                due = Some(v);
+            } else {
+                words.push(w);
+            }
+        } else {
+            words.push(w);
+        }
+        i += 1;
+    }
+    (words.join(" "), due, prio)
+}
+
+/// How a due date reads in a chip.
+fn due_label(d: NaiveDate, today: NaiveDate) -> String {
+    let diff = (d - today).num_days();
+    match diff {
+        0 => t("Hôm nay").to_string(),
+        1 => t("Mai").to_string(),
+        -1 => t("Hôm qua").to_string(),
+        _ if d.year() == today.year() => d.format("%d/%m").to_string(),
+        _ => d.format("%d/%m/%Y").to_string(),
+    }
+}
+
+// ------------------------------------------------------------------ todo logic
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Today,
+    Overdue,
+    Done,
+}
+
+pub fn task_visible(t: &Task, f: Filter, today: NaiveDate) -> bool {
+    match f {
+        Filter::All => true,
+        Filter::Today => !t.done && t.due_date() == Some(today),
+        Filter::Overdue => !t.done && t.due_date().is_some_and(|d| d < today),
+        Filter::Done => t.done,
+    }
+}
+
+/// Indexes of the tasks the filter shows, in list order.
+pub fn visible(tasks: &[Task], f: Filter, today: NaiveDate) -> Vec<usize> {
+    tasks.iter().enumerate().filter(|(_, t)| task_visible(t, f, today)).map(|(i, _)| i).collect()
+}
+
+/// Moves task `id` just before (or after, with `after`) task `target`.
+pub fn move_to(tasks: &mut Vec<Task>, id: u64, target: u64, after: bool) -> bool {
+    if id == target {
+        return false;
+    }
+    let Some(from) = tasks.iter().position(|t| t.id == id) else { return false };
+    let before = tasks.iter().map(|t| t.id).collect::<Vec<_>>();
+    let t = tasks.remove(from);
+    let Some(to) = tasks.iter().position(|x| x.id == target) else {
+        tasks.insert(from, t);
+        return false;
+    };
+    tasks.insert(if after { to + 1 } else { to }, t);
+    tasks.iter().map(|t| t.id).collect::<Vec<_>>() != before
+}
+
+// ------------------------------------------------------------------ Markdown
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub strong: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Marker {
+    Bullet,
+    Num(u64),
+    /// Done, and the byte offset of the char inside "[ ]" in the source.
+    Task(bool, usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Blk {
+    Heading(u8, Vec<Span>),
+    Para(Vec<Span>, bool),
+    Item(usize, Marker, Vec<Span>),
+    Code(String),
+    Rule,
+}
+
+/// A small Markdown reader for the rendered view: headings, paragraphs and quotes, nested
+/// lists (bullets, numbers, checkboxes), code, links, bold, italic and strikethrough.
+pub fn parse_md(text: &str) -> Vec<Blk> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut out = vec![];
+    let mut spans: Vec<Span> = vec![];
+    let mut style = Span::default();
+    let mut lists: Vec<Option<u64>> = vec![];
+    let mut item: Option<(usize, Marker)> = None;
+    let mut code: Option<String> = None;
+    let mut quote = 0usize;
+    let mut heading = 0u8;
+    fn take(spans: &mut Vec<Span>) -> Vec<Span> {
+        let mut v = std::mem::take(spans);
+        while v.last().is_some_and(|s| s.text.trim().is_empty() && !s.code) {
+            v.pop();
+        }
+        v
+    }
+    let emit_item = |out: &mut Vec<Blk>, item: &mut Option<(usize, Marker)>, spans: &mut Vec<Span>| {
+        if let Some((d, m)) = item.take() {
+            out.push(Blk::Item(d, m, take(spans)));
+        }
+    };
+    for (ev, range) in Parser::new_ext(text, Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+        match ev {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => heading = level as u8,
+                Tag::BlockQuote(_) => quote += 1,
+                Tag::CodeBlock(_) => code = Some(String::new()),
+                Tag::List(start) => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    lists.push(start);
+                }
+                Tag::Item => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    let depth = lists.len().saturating_sub(1);
+                    let marker = match lists.last_mut() {
+                        Some(Some(n)) => {
+                            *n += 1;
+                            Marker::Num(*n - 1)
+                        }
+                        _ => Marker::Bullet,
+                    };
+                    item = Some((depth, marker));
+                }
+                Tag::Paragraph => {
+                    if item.is_some() && !spans.is_empty() {
+                        spans.push(Span { text: " ".into(), ..Default::default() });
+                    }
+                }
+                Tag::Emphasis => style.italic = true,
+                Tag::Strong => style.strong = true,
+                Tag::Strikethrough => style.strike = true,
+                Tag::Link { dest_url, .. } => style.link = Some(dest_url.to_string()),
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Heading(_) => {
+                    out.push(Blk::Heading(heading.max(1), take(&mut spans)));
+                    heading = 0;
+                }
+                TagEnd::Paragraph => {
+                    if item.is_none() && !spans.is_empty() {
+                        out.push(Blk::Para(take(&mut spans), quote > 0));
+                    }
+                }
+                TagEnd::BlockQuote(_) => quote = quote.saturating_sub(1),
+                TagEnd::CodeBlock => {
+                    if let Some(c) = code.take() {
+                        out.push(Blk::Code(c.trim_end_matches('\n').to_string()));
+                    }
+                }
+                TagEnd::Item => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    if !spans.is_empty() {
+                        out.push(Blk::Para(take(&mut spans), quote > 0));
+                    }
+                }
+                TagEnd::List(_) => {
+                    lists.pop();
+                }
+                TagEnd::Emphasis => style.italic = false,
+                TagEnd::Strong => style.strong = false,
+                TagEnd::Strikethrough => style.strike = false,
+                TagEnd::Link => style.link = None,
+                _ => {}
+            },
+            Event::Text(s) => match code.as_mut() {
+                Some(c) => c.push_str(&s),
+                None => spans.push(Span { text: s.to_string(), ..style.clone() }),
+            },
+            Event::Code(s) => spans.push(Span { text: s.to_string(), code: true, ..style.clone() }),
+            Event::SoftBreak => spans.push(Span { text: " ".into(), ..style.clone() }),
+            Event::HardBreak => spans.push(Span { text: "\n".into(), ..style.clone() }),
+            Event::Html(s) | Event::InlineHtml(s) => {
+                let s = s.trim();
+                if !s.is_empty() && !s.starts_with("<!--") {
+                    spans.push(Span { text: s.to_string(), code: true, ..Default::default() });
+                }
+            }
+            Event::Rule => out.push(Blk::Rule),
+            Event::TaskListMarker(done) => {
+                if let Some((_, m)) = item.as_mut() {
+                    if let Some(off) = text.get(range.clone()).and_then(|s| s.find('[')) {
+                        *m = Marker::Task(done, range.start + off + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    emit_item(&mut out, &mut item, &mut spans);
+    if !spans.is_empty() {
+        out.push(Blk::Para(take(&mut spans), false));
+    }
+    out
+}
+
+/// Ticks or unticks the checkbox whose mark is at byte `off` ("[ ]" ↔ "[x]").
+pub fn toggle_task(text: &mut String, off: usize) -> bool {
+    let Some(c) = text.get(off..off + 1) else { return false };
+    let new = match c {
+        " " => "x",
+        "x" | "X" => " ",
+        _ => return false,
+    };
+    if text.get(off.wrapping_sub(1)..off) != Some("[") {
+        return false;
+    }
+    text.replace_range(off..off + 1, new);
+    true
+}
+
+/// Draws the rendered note. Returns the checkbox offset to toggle, if one was clicked.
+fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
+    let mut toggle = None;
+    for (i, b) in blocks.iter().enumerate() {
+        match b {
+            Blk::Heading(l, s) => {
+                ui.add_space(if i == 0 { 0.0 } else { 8.0 });
+                let size = match l {
+                    1 => 22.0,
+                    2 => 18.5,
+                    3 => 16.0,
+                    _ => 14.5,
+                };
+                spans_ui(ui, p, s, size, true);
+                if *l <= 2 {
+                    let y = ui.cursor().top() + 2.0;
+                    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                    ui.add_space(6.0);
+                }
+                ui.add_space(2.0);
+            }
+            Blk::Para(s, quote) => {
+                if *quote {
+                    let r = ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| spans_ui(ui, p, s, 14.0, false));
+                    });
+                    let rr = r.response.rect;
+                    ui.painter().rect_filled(egui::Rect::from_min_size(rr.min, egui::vec2(3.0, rr.height())), 1.5, p.border);
+                } else {
+                    spans_ui(ui, p, s, 14.0, false);
+                }
+                ui.add_space(6.0);
+            }
+            Blk::Item(depth, m, s) => {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(4.0 + *depth as f32 * 20.0);
+                    match m {
+                        Marker::Bullet => {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), Sense::hover());
+                            let c = egui::pos2(r.center().x, r.top() + 10.0);
+                            if *depth == 0 {
+                                ui.painter().circle_filled(c, 2.6, p.fg2);
+                            } else {
+                                ui.painter().circle_stroke(c, 2.6, Stroke::new(1.2, p.fg2));
+                            }
+                        }
+                        Marker::Num(n) => {
+                            ui.add_sized(egui::vec2(22.0, 20.0), egui::Label::new(RichText::new(format!("{n}.")).size(14.0).color(p.fg2)));
+                        }
+                        Marker::Task(done, off) => {
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+                            check_box(ui, p, egui::Rect::from_center_size(r.center(), Vec2::splat(15.0)), *done, resp.hovered());
+                            if resp.on_hover_text(t("Đánh dấu xong / chưa xong")).clicked() {
+                                toggle = Some(*off);
+                            }
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        let done = matches!(m, Marker::Task(true, _));
+                        if done {
+                            let s: Vec<Span> = s.iter().map(|x| Span { strike: true, ..x.clone() }).collect();
+                            ui.scope(|ui| {
+                                ui.visuals_mut().override_text_color = Some(p.fg3);
+                                spans_ui(ui, p, &s, 14.0, false);
+                            });
+                        } else {
+                            spans_ui(ui, p, s, 14.0, false);
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+            }
+            Blk::Code(c) => {
+                egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if kit::icon_btn(ui, p, "copy", t("Chép")).clicked() {
+                                ui.ctx().copy_text(c.clone());
+                                kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã chép"));
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                ui.add(egui::Label::new(RichText::new(c).monospace().size(12.5).color(p.fg)).wrap());
+                            });
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            Blk::Rule => {
+                ui.add_space(4.0);
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                ui.add_space(8.0);
+            }
+        }
+    }
+    toggle
+}
+
+fn spans_ui(ui: &mut egui::Ui, p: &Palette, spans: &[Span], size: f32, heading: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        for s in spans {
+            let mut rt = RichText::new(&s.text).size(if s.code { size * 0.92 } else { size });
+            if s.strong || heading {
+                rt = rt.family(crate::theme::semibold());
+            }
+            if s.italic {
+                rt = rt.italics();
+            }
+            if s.strike {
+                rt = rt.strikethrough();
+            }
+            if s.code {
+                rt = rt.monospace().background_color(p.bg2).color(if p.dark { Color32::from_rgb(0xce, 0x91, 0x78) } else { Color32::from_rgb(0xa3, 0x15, 0x15) });
+            } else if heading {
+                rt = rt.color(p.fg);
+            }
+            match &s.link {
+                Some(url) => {
+                    let r = ui.link(rt.color(p.accent)).on_hover_text(url);
+                    if r.clicked() && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                None => {
+                    ui.label(rt);
+                }
+            }
+        }
+    });
+}
+
+/// A 15 px rounded checkbox: accent filled with a tick when done.
+fn check_box(ui: &egui::Ui, p: &Palette, r: egui::Rect, done: bool, hover: bool) {
+    if done {
+        ui.painter().rect_filled(r, 4.0, p.accent);
+        icons::paint(ui, r.shrink(1.0), "check", 13.0, Color32::WHITE);
+    } else {
+        ui.painter().rect(r, 4.0, if hover { p.bg3 } else { p.bg }, Stroke::new(1.3, if hover { p.accent } else { crate::theme::border2(p) }), egui::StrokeKind::Inside);
+    }
+}
+
+/// A 24 px button with a chevron pointing up or down (there is no up icon in the set).
+fn arrow_btn(ui: &mut egui::Ui, p: &Palette, up: bool, enabled: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (h, _) = if enabled { kit::anim(ui, &resp) } else { (0.0, 0.0) };
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h));
+    }
+    let c = rect.center();
+    let s = if up { -1.0 } else { 1.0 };
+    let col = if enabled { kit::mix(p.fg2, p.fg, h) } else { p.fg3.gamma_multiply(0.45) };
+    let pts = vec![c + egui::vec2(-4.5, -2.2 * s), c + egui::vec2(0.0, 2.3 * s), c + egui::vec2(4.5, -2.2 * s)];
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.7, col)));
+    if enabled { resp.on_hover_text(tip) } else { resp }
+}
+
+/// A small rounded chip (priority, due date). Returns its response.
+fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> egui::Response {
+    let font = egui::FontId::proportional(11.5);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), fg).size().x) + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let fill = kit::mix(fg.gamma_multiply(if p.dark { 0.18 } else { 0.11 }), fg.gamma_multiply(0.26), h);
+    ui.painter().rect_filled(rect, 11.0, fill);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    resp.on_hover_text(tip)
+}
+
+// ------------------------------------------------------------------ state
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum View {
+    #[default]
+    Notes,
+    Todo,
+    Trash,
+}
+
+pub struct State {
+    data: Data,
+    loaded: bool,
+    /// Where the data lives (tests point it elsewhere).
+    path: PathBuf,
+    /// The file could not be read: it is copied aside before the first write.
+    bad_file: bool,
+    view: View,
+    sel: Option<u64>,
+    rendered: bool,
+    search: String,
+    focus_search: bool,
+    focus_title: bool,
+    /// At narrow widths: the editor instead of the list.
+    narrow_editor: bool,
+    filter: Filter,
+    new_task: String,
+    focus_new_task: bool,
+    /// Task whose text is being edited, and the text.
+    edit_task: Option<(u64, String)>,
+    /// Task whose due date is being edited, and the typed text.
+    edit_due: Option<(u64, String)>,
+    drag: Option<u64>,
+    confirm_empty: bool,
+    dirty: bool,
+    last_change: f64,
+    saving: bool,
+    saver: Option<Saver>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            data: Data::default(),
+            loaded: false,
+            path: data_path(),
+            bad_file: false,
+            view: View::Notes,
+            sel: None,
+            rendered: false,
+            search: String::new(),
+            focus_search: false,
+            focus_title: false,
+            narrow_editor: false,
+            filter: Filter::All,
+            new_task: String::new(),
+            focus_new_task: false,
+            edit_task: None,
+            edit_due: None,
+            drag: None,
+            confirm_empty: false,
+            dirty: false,
+            last_change: 0.0,
+            saving: false,
+            saver: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.saver.take() {
+            s.finish();
+        }
+        if self.dirty && self.loaded && !no_write() {
+            if let Ok(text) = serde_json::to_string_pretty(&self.data) {
+                let _ = write_atomic(&self.path, &text);
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Local::now().timestamp_millis()
+}
+
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+impl State {
+    fn ensure_loaded(&mut self, ctx: &egui::Context) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        match load_from(&self.path) {
+            Ok(Some(mut d)) => {
+                // Notes left empty (the app closed right after Ctrl+N) are not kept.
+                d.notes.retain(|n| !(n.title.trim().is_empty() && n.body.trim().is_empty()));
+                self.data = d;
+            }
+            Ok(None) => self.data.fix_ids(),
+            Err(e) => {
+                self.bad_file = true;
+                self.data.fix_ids();
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được ghi chú đã lưu: {}", e)));
+            }
+        }
+        self.sel = self.sorted_notes().first().copied();
+    }
+
+    /// Marks the data changed: it is written after a short pause.
+    fn touch(&mut self, ctx: &egui::Context) {
+        self.dirty = true;
+        self.last_change = ctx.input(|i| i.time);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAVE_DELAY + 0.05));
+    }
+
+    fn save_tick(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &self.saver {
+            if let Some(e) = s.error.lock().ok().and_then(|mut g| g.take()) {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
+            }
+        }
+        if !self.dirty {
+            self.saving = false;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let wait = SAVE_DELAY - (now - self.last_change);
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.02));
+            return;
+        }
+        self.dirty = false;
+        if no_write() {
+            return;
+        }
+        if self.bad_file {
+            // Keep the unreadable file for the user instead of writing over it.
+            let aside = self.path.with_extension(format!("json.bad-{}", now_ms()));
+            let _ = std::fs::copy(&self.path, aside);
+            self.bad_file = false;
+        }
+        let Ok(text) = serde_json::to_string_pretty(&self.data) else { return };
+        let saver = self.saver.get_or_insert_with(Saver::start);
+        self.saving = saver.send(self.path.clone(), text);
+    }
+
+    /// Note ids in list order: pinned first, then the latest edit.
+    fn sorted_notes(&self) -> Vec<u64> {
+        let mut v: Vec<&Note> = self.data.notes.iter().collect();
+        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)).then(b.id.cmp(&a.id)));
+        v.into_iter().map(|n| n.id).collect()
+    }
+
+    fn note_idx(&self, id: Option<u64>) -> Option<usize> {
+        id.and_then(|id| self.data.notes.iter().position(|n| n.id == id))
+    }
+
+    /// Selects a note, dropping the one left behind if it was never written in.
+    fn select(&mut self, id: Option<u64>) {
+        if self.sel != id {
+            if let Some(i) = self.note_idx(self.sel) {
+                let n = &self.data.notes[i];
+                if n.title.trim().is_empty() && n.body.trim().is_empty() {
+                    self.data.notes.remove(i);
+                }
+            }
+        }
+        self.sel = id;
+        self.edit_task = None;
+    }
+
+    fn new_note(&mut self, ctx: &egui::Context) {
+        let now = now_ms();
+        let id = self.data.new_id();
+        self.data.notes.push(Note { id, created: now, updated: now, ..Default::default() });
+        self.select(Some(id));
+        self.view = View::Notes;
+        self.rendered = false;
+        self.search.clear();
+        self.focus_title = true;
+        self.narrow_editor = true;
+        self.touch(ctx);
+    }
+
+    fn delete_note(&mut self, ctx: &egui::Context, id: u64) {
+        let order = self.sorted_notes();
+        let pos = order.iter().position(|x| *x == id);
+        let empty = self.note_idx(Some(id)).is_some_and(|i| {
+            let n = &self.data.notes[i];
+            n.title.trim().is_empty() && n.body.trim().is_empty()
+        });
+        if empty {
+            self.data.notes.retain(|n| n.id != id);
+        } else {
+            self.data.trash_note(id, now_ms());
+            kit::toast(ctx, kit::Kind::Info, t("Đã chuyển ghi chú vào Thùng rác"));
+        }
+        let order: Vec<u64> = order.into_iter().filter(|x| *x != id).collect();
+        if self.sel == Some(id) {
+            self.sel = pos.and_then(|p| order.get(p.min(order.len().saturating_sub(1))).copied());
+            self.narrow_editor = false;
+        }
+        self.touch(ctx);
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        self.ensure_loaded(&ctx);
+        self.shortcuts(ui);
+
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.toolbar(ui, p);
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+
+        let status_h = 22.0;
+        let body = ui.available_rect_before_wrap();
+        let body = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, (body.max.y - status_h).max(body.min.y)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            match self.view {
+                View::Notes => self.notes_ui(ui, p, body),
+                View::Todo => self.todo_ui(ui, p),
+                View::Trash => self.trash_ui(ui, p),
+            }
+        });
+        ui.allocate_rect(body, Sense::hover());
+        self.status_ui(ui, p);
+        self.confirm_ui(&ctx, p);
+        self.save_tick(&ctx);
+    }
+
+    fn shortcuts(&mut self, ui: &mut egui::Ui) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let ctx = ui.ctx().clone();
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))) {
+            self.new_note(&ctx);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
+            self.view = View::Notes;
+            self.narrow_editor = false;
+            self.focus_search = true;
+        }
+        if self.view == View::Notes && self.sel.is_some() && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E))) {
+            self.rendered = !self.rendered;
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let trash_label = if self.data.trash.is_empty() { t("Thùng rác").to_string() } else { tf(format!("Thùng rác ({})", self.data.trash.len())) };
+        let todo_open = self.data.tasks.iter().filter(|t| !t.done).count();
+        let todo_label = if todo_open == 0 { t("Việc cần làm").to_string() } else { tf(format!("Việc cần làm ({})", todo_open)) };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut v = self.view;
+            if kit::seg(ui, p, &mut v, &[(View::Notes, t("Ghi chú")), (View::Todo, &todo_label), (View::Trash, &trash_label)]) {
+                self.view = v;
+                self.edit_task = None;
+                self.edit_due = None;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
+                View::Notes => {
+                    if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.new_note(&ctx);
+                    }
+                }
+                View::Todo => {
+                    let done = self.data.tasks.iter().filter(|t| t.done).count();
+                    if done > 0 && kit::btn(ui, p, "trash", &tf(format!("Dọn {} việc đã xong", done))).clicked() {
+                        let now = now_ms();
+                        let ids: Vec<u64> = self.data.tasks.iter().filter(|t| t.done).map(|t| t.id).collect();
+                        for id in ids {
+                            self.data.trash_task(id, now);
+                        }
+                        let ctx = ui.ctx().clone();
+                        kit::toast(&ctx, kit::Kind::Info, tf(format!("Đã chuyển {} việc vào Thùng rác", done)));
+                        self.touch(&ctx);
+                    }
+                }
+                View::Trash => {
+                    if !self.data.trash.is_empty() && kit::btn(ui, p, "trash", t("Dọn sạch thùng rác")).clicked() {
+                        self.confirm_empty = true;
+                    }
+                }
+            });
+        });
+    }
+
+    fn status_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let open = self.data.tasks.iter().filter(|t| !t.done).count();
+        let overdue = self.data.tasks.iter().filter(|x| task_visible(x, Filter::Overdue, today())).count();
+        let mut left = vec![tf(format!("{} ghi chú", self.data.notes.len())), tf(format!("{} việc chưa xong", open))];
+        if overdue > 0 {
+            left.push(tf(format!("{} việc quá hạn", overdue)));
+        }
+        let right = if no_write() {
+            t("Chế độ chụp màn hình: không lưu").to_string()
+        } else if self.dirty {
+            t("Đang lưu…").to_string()
+        } else if self.saving {
+            t("Đã lưu").to_string()
+        } else {
+            String::new()
+        };
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        kit::status_bar(ui, p, &left, &[right]);
+    }
+
+    fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.confirm_empty {
+            return;
+        }
+        let n = self.data.trash.len();
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::NULL.with("tb-notes-empty"))
+            .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(380.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.label(RichText::new(t("Dọn sạch thùng rác?")).family(crate::theme::semibold()).size(15.0));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(tf(format!("{} mục sẽ bị xóa vĩnh viễn và không thể khôi phục.", n))).color(p.fg2)).wrap());
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del = ui.add(egui::Button::new(RichText::new(t("Xóa vĩnh viễn")).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
+                        if del.clicked() {
+                            self.data.trash.clear();
+                            close = true;
+                            kit::toast(ctx, kit::Kind::Ok, t("Đã dọn sạch thùng rác"));
+                            self.touch(ctx);
+                        }
+                        if kit::btn(ui, p, "", t("Hủy")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close || r.should_close() {
+            self.confirm_empty = false;
+        }
+    }
+
+    // ---------------------------------------------------------------- notes
+
+    fn notes_ui(&mut self, ui: &mut egui::Ui, p: &Palette, body: egui::Rect) {
+        let narrow = body.width() < NARROW;
+        if narrow {
+            if self.narrow_editor && self.note_idx(self.sel).is_some() {
+                self.editor_ui(ui, p, true);
+            } else {
+                self.list_ui(ui, p, body.width());
+            }
+            return;
+        }
+        let list_w = (body.width() * 0.32).clamp(220.0, 320.0);
+        let left = egui::Rect::from_min_size(body.min, egui::vec2(list_w, body.height()));
+        let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, body.top()), body.max);
+        ui.painter().rect_filled(left, 0.0, p.bg2);
+        ui.painter().vline(left.right(), body.y_range(), Stroke::new(1.0, p.border));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_clip_rect(left);
+            self.list_ui(ui, p, list_w);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_clip_rect(right);
+            if self.note_idx(self.sel).is_some() {
+                self.editor_ui(ui, p, false);
+            } else {
+                let mut add = false;
+                kit::empty_state(ui, p, "edit", t("Chưa chọn ghi chú"), t("Chọn một ghi chú bên trái hoặc tạo ghi chú mới (Ctrl+N)."), |ui| {
+                    add = kit::btn(ui, p, "plus", t("Ghi chú mới")).clicked();
+                });
+                if add {
+                    let ctx = ui.ctx().clone();
+                    self.new_note(&ctx);
+                }
+            }
+        });
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32) {
+        let ctx = ui.ctx().clone();
+        egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            let id = egui::Id::NULL.with("tb-notes-search");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .id(id)
+                    .hint_text(t("Tìm ghi chú… (Ctrl+F)"))
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0, 30.0))
+                    .align(egui::Align2::LEFT_CENTER),
+            );
+            if self.focus_search {
+                self.focus_search = false;
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search.clear();
+            }
+            // Enter opens the first match.
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let first = self.sorted_notes().into_iter().find(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search)));
+                if first.is_some() {
+                    self.select(first);
+                    self.narrow_editor = true;
+                }
+            }
+        });
+        let order: Vec<u64> = self.sorted_notes().into_iter().filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search))).collect();
+        if self.data.notes.is_empty() {
+            let mut add = false;
+            kit::empty_state(ui, p, "edit", t("Chưa có ghi chú"), t("Ghi lại ý tưởng, đoạn lệnh hay việc cần nhớ. Hỗ trợ Markdown."), |ui| {
+                add = kit::btn(ui, p, "plus", t("Ghi chú mới")).clicked();
+            });
+            if add {
+                self.new_note(&ctx);
+            }
+            return;
+        }
+        if order.is_empty() {
+            kit::empty_state(ui, p, "search", t("Không tìm thấy"), t("Không có ghi chú nào khớp. Tìm không phân biệt dấu: \"bao cao\" khớp \"Báo cáo\"."), |_| {});
+            return;
+        }
+        let now = now_ms();
+        let mut pick = None;
+        let mut action: Option<(u64, bool)> = None; // (id, true = delete / false = pin toggle)
+        egui::ScrollArea::vertical().id_salt("tb-notes-list").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for id in order {
+                let Some(i) = self.note_idx(Some(id)) else { continue };
+                let n = &self.data.notes[i];
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::click());
+                let sel = self.sel == Some(id);
+                let (h, _) = kit::anim(ui, &resp);
+                let row = rect.shrink2(egui::vec2(6.0, 2.0));
+                if sel {
+                    ui.painter().rect_filled(row, 7.0, p.sel);
+                } else if h > 0.0 {
+                    ui.painter().rect_filled(row, 7.0, p.bg3.gamma_multiply(h));
+                }
+                let x = row.left() + 10.0;
+                let mut right = row.right() - 8.0;
+                if n.pinned {
+                    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 6.0, row.top() + 14.0), Vec2::splat(12.0)), "tag", 12.0, p.accent);
+                    right -= 16.0;
+                }
+                let stamp = when(n.updated, now);
+                let sw = ui.fonts_mut(|f| f.layout_no_wrap(stamp.clone(), egui::FontId::proportional(11.0), p.fg3).size().x);
+                ui.painter().text(egui::pos2(right, row.top() + 14.0), egui::Align2::RIGHT_CENTER, &stamp, egui::FontId::proportional(11.0), p.fg3);
+                let title = kit::elide(ui, &display_title(n), (right - sw - 8.0 - x).max(0.0), 13.0);
+                let tcol = if n.title.trim().is_empty() && n.body.trim().is_empty() { p.fg3 } else { p.fg };
+                ui.painter().text(egui::pos2(x, row.top() + 14.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), tcol);
+                let sn = kit::elide(ui, &snippet(n), (row.right() - 8.0 - x).max(0.0), 12.0);
+                ui.painter().text(egui::pos2(x, row.top() + 33.0), egui::Align2::LEFT_CENTER, sn, egui::FontId::proportional(12.0), p.fg2);
+                if resp.clicked() {
+                    pick = Some(id);
+                }
+                let pinned = n.pinned;
+                resp.context_menu(|ui| {
+                    if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
+                        action = Some((id, false));
+                        ui.close();
+                    }
+                    if ui.button(t("Chuyển vào Thùng rác")).clicked() {
+                        action = Some((id, true));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(id) = pick {
+            self.select(Some(id));
+            self.narrow_editor = true;
+        }
+        match action {
+            Some((id, true)) => self.delete_note(&ctx, id),
+            Some((id, false)) => {
+                if let Some(i) = self.note_idx(Some(id)) {
+                    self.data.notes[i].pinned ^= true;
+                    self.touch(&ctx);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) {
+        let ctx = ui.ctx().clone();
+        let Some(idx) = self.note_idx(self.sel) else { return };
+        let mut changed = false;
+        let mut delete = false;
+        // Header: back (narrow), title, view switch, pin, copy, delete.
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if narrow && kit::icon_btn(ui, p, "chevron-left", t("Danh sách ghi chú")).clicked() {
+                    self.narrow_editor = false;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
+                        delete = true;
+                    }
+                    if kit::icon_btn(ui, p, "copy", t("Chép nội dung Markdown")).clicked() {
+                        let n = &self.data.notes[idx];
+                        let text = if n.title.trim().is_empty() { n.body.clone() } else { format!("# {}\n\n{}", n.title.trim(), n.body) };
+                        ctx.copy_text(text);
+                        kit::toast(&ctx, kit::Kind::Ok, t("Đã chép ghi chú"));
+                    }
+                    let pinned = self.data.notes[idx].pinned;
+                    if kit::icon_btn_on(ui, p, "tag", if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }, pinned).clicked() {
+                        self.data.notes[idx].pinned ^= true;
+                        changed = true;
+                    }
+                    let mut r = self.rendered;
+                    if kit::seg(ui, p, &mut r, &[(false, t("Soạn")), (true, t("Xem"))]) {
+                        self.rendered = r;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let te = egui::TextEdit::singleline(&mut self.data.notes[idx].title)
+                            .id(egui::Id::NULL.with("tb-notes-title"))
+                            .hint_text(t("Tiêu đề"))
+                            .font(egui::FontId::new(17.0, crate::theme::semibold()))
+                            .frame(egui::Frame::NONE)
+                            .desired_width(ui.available_width())
+                            .min_size(egui::vec2(0.0, 30.0))
+                            .align(egui::Align2::LEFT_CENTER);
+                        let r = ui.add(te);
+                        if self.focus_title {
+                            self.focus_title = false;
+                            r.request_focus();
+                        }
+                        if r.changed() {
+                            changed = true;
+                        }
+                        // Enter in the title moves on to the body.
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.rendered = false;
+                            ui.memory_mut(|m| m.request_focus(egui::Id::NULL.with("tb-notes-body")));
+                        }
+                    });
+                });
+            });
+            let n = &self.data.notes[idx];
+            let now = now_ms();
+            ui.label(RichText::new(tf(format!("Sửa lúc {} · tạo lúc {}", when(n.updated, now), when(n.created, now)))).size(11.0).color(p.fg3));
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+
+        if self.rendered {
+            let blocks = parse_md(&self.data.notes[idx].body);
+            let mut toggle = None;
+            egui::ScrollArea::vertical().id_salt(("tb-notes-view", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if blocks.is_empty() {
+                        ui.label(RichText::new(t("Ghi chú trống. Chuyển sang Soạn để viết.")).color(p.fg3).italics());
+                    }
+                    toggle = md_ui(ui, p, &blocks);
+                });
+            });
+            if let Some(off) = toggle {
+                if toggle_task(&mut self.data.notes[idx].body, off) {
+                    changed = true;
+                }
+            }
+        } else {
+            egui::ScrollArea::vertical().id_salt(("tb-notes-edit", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    let h = ui.available_height().max(120.0);
+                    let r = ui.add(
+                        egui::TextEdit::multiline(&mut self.data.notes[idx].body)
+                            .id(egui::Id::NULL.with("tb-notes-body"))
+                            .font(egui::FontId::monospace(13.0))
+                            .frame(egui::Frame::NONE)
+                            .hint_text(t("Viết bằng Markdown: # tiêu đề, - danh sách, - [ ] việc, **đậm**, *nghiêng*, `mã`, [liên kết](https://…)"))
+                            .desired_width(f32::INFINITY)
+                            .min_size(egui::vec2(0.0, h))
+                            .lock_focus(true),
+                    );
+                    if r.changed() {
+                        changed = true;
+                    }
+                });
+            });
+        }
+        if changed {
+            self.data.notes[idx].updated = now_ms();
+            self.touch(&ctx);
+        }
+        if delete {
+            let id = self.data.notes[idx].id;
+            self.delete_note(&ctx, id);
+        }
+    }
+
+    // ---------------------------------------------------------------- todo
+
+    fn add_task(&mut self, ctx: &egui::Context) {
+        let (text, due, prio) = quick_task(&self.new_task, today());
+        if text.trim().is_empty() {
+            return;
+        }
+        let id = self.data.new_id();
+        self.data.tasks.insert(0, Task { id, text, due: due.map(iso), prio, done: false, created: now_ms() });
+        self.new_task.clear();
+        self.focus_new_task = true;
+        self.touch(ctx);
+    }
+
+    fn todo_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let today = today();
+        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let bw = 70.0;
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_task)
+                        .id(egui::Id::NULL.with("tb-notes-newtask"))
+                        .hint_text(t("Thêm việc… (Enter) — @mai, @25/12, @+3 đặt hạn; ! ưu tiên cao"))
+                        .desired_width((ui.available_width() - bw - 8.0).max(80.0))
+                        .min_size(egui::vec2(0.0, 30.0))
+                        .align(egui::Align2::LEFT_CENTER),
+                );
+                if self.focus_new_task {
+                    self.focus_new_task = false;
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if kit::btn(ui, p, "plus", t("Thêm")).clicked() || enter {
+                    self.add_task(&ctx);
+                }
+            });
+            ui.add_space(6.0);
+            let count = |f: Filter| self.data.tasks.iter().filter(|x| task_visible(x, f, today)).count();
+            let labels = [
+                (Filter::All, tf(format!("Tất cả ({})", count(Filter::All)))),
+                (Filter::Today, tf(format!("Hôm nay ({})", count(Filter::Today)))),
+                (Filter::Overdue, tf(format!("Quá hạn ({})", count(Filter::Overdue)))),
+                (Filter::Done, tf(format!("Đã xong ({})", count(Filter::Done)))),
+            ];
+            let items: Vec<(Filter, &str)> = labels.iter().map(|(f, s)| (*f, s.as_str())).collect();
+            ui.horizontal_wrapped(|ui| {
+                let mut f = self.filter;
+                if kit::seg(ui, p, &mut f, &items) {
+                    self.filter = f;
+                    self.edit_task = None;
+                    self.edit_due = None;
+                }
+            });
+        });
+
+        let vis = visible(&self.data.tasks, self.filter, today);
+        if vis.is_empty() {
+            let (title, help) = match self.filter {
+                _ if self.data.tasks.is_empty() => (t("Chưa có việc nào"), t("Gõ việc cần làm vào ô phía trên rồi nhấn Enter.")),
+                Filter::Today => (t("Không có việc hạn hôm nay"), t("Việc có hạn hôm nay và chưa xong sẽ hiện ở đây.")),
+                Filter::Overdue => (t("Không có việc quá hạn"), t("Mọi việc đều đúng hạn.")),
+                Filter::Done => (t("Chưa xong việc nào"), t("Đánh dấu một việc là xong để thấy nó ở đây.")),
+                Filter::All => (t("Chưa có việc nào"), ""),
+            };
+            kit::empty_state(ui, p, "check", title, help, |_| {});
+            return;
+        }
+        let ids: Vec<u64> = vis.iter().map(|i| self.data.tasks[*i].id).collect();
+        let mut rects: Vec<egui::Rect> = vec![];
+        let mut changed = false;
+        let mut trash: Option<u64> = None;
+        let mut mv: Option<(u64, u64, bool)> = None;
+        let mut drop_now = false;
+        egui::ScrollArea::vertical().id_salt("tb-notes-tasks").auto_shrink([false; 2]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 10, top: 0, bottom: 8 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (k, &id) in ids.iter().enumerate() {
+                    let Some(ti) = self.data.tasks.iter().position(|x| x.id == id) else { continue };
+                    let row_w = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, 36.0), Sense::hover());
+                    rects.push(rect);
+                    let dragging = self.drag == Some(id);
+                    if dragging {
+                        ui.painter().rect_filled(rect, 7.0, kit::accent_bg(p));
+                    } else if ui.rect_contains_pointer(rect) {
+                        ui.painter().rect_filled(rect, 7.0, p.bg2);
+                    }
+                    let task = self.data.tasks[ti].clone();
+                    if task.prio == Prio::High && !task.done {
+                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 7.0), egui::vec2(3.0, 22.0)), 1.5, kit::RED);
+                    }
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(6.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    let ui = &mut row;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // Drag handle: six dots.
+                    let (hr, hresp) = ui.allocate_exact_size(egui::vec2(14.0, 28.0), Sense::drag());
+                    let hc = if hresp.hovered() || dragging { p.fg2 } else { p.fg3.gamma_multiply(0.7) };
+                    for dx in [-2.5, 2.5] {
+                        for dy in [-5.0, 0.0, 5.0] {
+                            ui.painter().circle_filled(hr.center() + egui::vec2(dx, dy), 1.3, hc);
+                        }
+                    }
+                    if hresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if hresp.drag_started() {
+                        self.drag = Some(id);
+                        self.edit_task = None;
+                        self.edit_due = None;
+                    }
+                    if hresp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if hresp.drag_stopped() {
+                        drop_now = true;
+                    }
+                    // Done box.
+                    let (cr, cresp) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::click());
+                    check_box(ui, p, egui::Rect::from_center_size(cr.center(), Vec2::splat(16.0)), task.done, cresp.hovered());
+                    if cresp.on_hover_text(if task.done { t("Đánh dấu chưa xong") } else { t("Đánh dấu đã xong") }).clicked() {
+                        self.data.tasks[ti].done ^= true;
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
+                            trash = Some(id);
+                        }
+                        if arrow_btn(ui, p, false, k + 1 < ids.len(), t("Chuyển xuống")).clicked() {
+                            mv = Some((id, ids[k + 1], true));
+                        }
+                        if arrow_btn(ui, p, true, k > 0, t("Chuyển lên")).clicked() {
+                            mv = Some((id, ids[k - 1], false));
+                        }
+                        // Due date: a chip, or a small field while editing.
+                        let editing_due = self.edit_due.as_ref().is_some_and(|e| e.0 == id);
+                        if editing_due {
+                            let mut apply = false;
+                            let mut cancel = false;
+                            if let Some((_, text)) = self.edit_due.as_mut() {
+                                let r = ui.add(egui::TextEdit::singleline(text).id(egui::Id::NULL.with(("tb-due", id))).hint_text(t("dd/mm, mai, +3")).desired_width(104.0).min_size(egui::vec2(0.0, 26.0)).align(egui::Align2::LEFT_CENTER));
+                                if !r.has_focus() && !r.lost_focus() && !r.gained_focus() {
+                                    r.request_focus();
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    cancel = true;
+                                } else if r.lost_focus() {
+                                    apply = true;
+                                }
+                                if parse_due(text, today).is_none() {
+                                    ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.0, kit::RED), egui::StrokeKind::Outside);
+                                }
+                            }
+                            if cancel {
+                                self.edit_due = None;
+                            } else if apply {
+                                let text = self.edit_due.take().map(|e| e.1).unwrap_or_default();
+                                match parse_due(&text, today) {
+                                    Some(d) => {
+                                        self.data.tasks[ti].due = d.map(iso);
+                                        changed = true;
+                                    }
+                                    None => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không hiểu ngày \"{}\"", text.trim()))),
+                                }
+                            }
+                        } else {
+                            let (label, color) = match task.due_date() {
+                                Some(d) => {
+                                    let c = if task.done {
+                                        p.fg3
+                                    } else if d < today {
+                                        kit::RED
+                                    } else if d == today {
+                                        Color32::from_rgb(0xd9, 0x8a, 0x1c)
+                                    } else {
+                                        p.fg2
+                                    };
+                                    (due_label(d, today), c)
+                                }
+                                None => (t("+ Hạn").to_string(), p.fg3),
+                            };
+                            if chip(ui, p, &label, color, t("Đặt hạn: dd/mm, dd/mm/yyyy, hôm nay, mai, +3 (để trống để bỏ hạn)")).clicked() {
+                                let cur = task.due_date().map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
+                                self.edit_due = Some((id, cur));
+                                self.edit_task = None;
+                            }
+                        }
+                        let pc = match task.prio {
+                            Prio::High => kit::RED,
+                            Prio::Normal => p.accent,
+                            Prio::Low => p.fg3,
+                        };
+                        if chip(ui, p, task.prio.label(), if task.done { p.fg3 } else { pc }, t("Mức ưu tiên (nhấn để đổi)")).clicked() {
+                            self.data.tasks[ti].prio = task.prio.next();
+                            changed = true;
+                        }
+                        // The text fills what is left.
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let editing = self.edit_task.as_ref().is_some_and(|e| e.0 == id);
+                            if editing {
+                                let mut done_edit = None;
+                                if let Some((_, text)) = self.edit_task.as_mut() {
+                                    let r = ui.add(egui::TextEdit::singleline(text).id(egui::Id::NULL.with(("tb-task", id))).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 26.0)).align(egui::Align2::LEFT_CENTER));
+                                    if !r.has_focus() && !r.lost_focus() && !r.gained_focus() {
+                                        r.request_focus();
+                                    }
+                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        done_edit = Some(false);
+                                    } else if r.lost_focus() {
+                                        done_edit = Some(true);
+                                    }
+                                }
+                                match done_edit {
+                                    Some(true) => {
+                                        let text = self.edit_task.take().map(|e| e.1).unwrap_or_default();
+                                        if !text.trim().is_empty() && text.trim() != task.text {
+                                            self.data.tasks[ti].text = text.trim().to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                    Some(false) => self.edit_task = None,
+                                    None => {}
+                                }
+                            } else {
+                                let w = ui.available_width().max(0.0);
+                                let (tr, tresp) = ui.allocate_exact_size(egui::vec2(w, 28.0), Sense::click());
+                                let shown = kit::elide(ui, &task.text, w, 13.5);
+                                let mut job = egui::text::LayoutJob::default();
+                                let mut fmt = egui::TextFormat { font_id: egui::FontId::proportional(13.5), color: if task.done { p.fg3 } else { p.fg }, ..Default::default() };
+                                if task.done {
+                                    fmt.strikethrough = Stroke::new(1.0, p.fg3);
+                                }
+                                job.append(&shown, 0.0, fmt);
+                                let g = ui.painter().layout_job(job);
+                                ui.painter().galley(egui::pos2(tr.left(), tr.center().y - g.size().y / 2.0), g, p.fg);
+                                let tresp = if shown != task.text { tresp.on_hover_text(&task.text) } else { tresp.on_hover_text(t("Nhấn đúp để sửa")) };
+                                if tresp.double_clicked() {
+                                    self.edit_task = Some((id, task.text.clone()));
+                                    self.edit_due = None;
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        // Drag: a line where the task will land, then the move on release.
+        if let Some(did) = self.drag.filter(|d| ids.contains(d)) {
+            if let Some(py) = ctx.pointer_interact_pos().map(|p| p.y) {
+                let slot = rects.iter().position(|r| py < r.center().y).unwrap_or(rects.len());
+                if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+                    let y = if slot < rects.len() { rects[slot].top() - 1.0 } else { last.bottom() + 1.0 };
+                    let x = first.x_range();
+                    ui.painter().with_clip_rect(ui.clip_rect()).hline(x, y, Stroke::new(2.0, p.accent));
+                }
+                if drop_now {
+                    mv = if slot < ids.len() { Some((did, ids[slot], false)) } else { ids.last().map(|l| (did, *l, true)) };
+                }
+            }
+            ctx.request_repaint();
+        }
+        if drop_now || !ctx.input(|i| i.pointer.any_down()) {
+            self.drag = None;
+        }
+        if let Some((id, target, after)) = mv {
+            if move_to(&mut self.data.tasks, id, target, after) {
+                changed = true;
+            }
+        }
+        if let Some(id) = trash {
+            self.data.trash_task(id, now_ms());
+            self.edit_task = None;
+            self.edit_due = None;
+            kit::toast(&ctx, kit::Kind::Info, t("Đã chuyển việc vào Thùng rác"));
+            changed = true;
+        }
+        if changed {
+            self.touch(&ctx);
+        }
+    }
+
+    // ---------------------------------------------------------------- trash
+
+    fn trash_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if self.data.trash.is_empty() {
+            kit::empty_state(ui, p, "trash", t("Thùng rác trống"), t("Ghi chú và việc bị xóa nằm ở đây cho đến khi bạn dọn sạch."), |_| {});
+            return;
+        }
+        let now = now_ms();
+        let mut restore = None;
+        egui::ScrollArea::vertical().id_salt("tb-notes-trash").auto_shrink([false; 2]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // Newest first.
+                for i in (0..self.data.trash.len()).rev() {
+                    let it = &self.data.trash[i];
+                    let (icon, kind, name) = match &it.item {
+                        Trashed::Note(n) => ("file", t("Ghi chú"), display_title(n)),
+                        Trashed::Task(x) => ("check", t("Việc"), x.text.clone()),
+                    };
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
+                    if ui.rect_contains_pointer(rect) {
+                        ui.painter().rect_filled(rect, 7.0, p.bg2);
+                    }
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    icons::show(&mut row, icon, 15.0, p.fg3);
+                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::btn(ui, p, "history", t("Khôi phục")).clicked() {
+                            restore = Some(i);
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let w = ui.available_width();
+                            ui.label(RichText::new(kit::elide(ui, &name, w, 13.0)).size(13.0).color(p.fg));
+                            ui.label(RichText::new(tf(format!("{} · xóa lúc {}", kind, when(it.at, now)))).size(11.0).color(p.fg3));
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(i) = restore {
+            self.data.restore(i);
+            kit::toast(&ctx, kit::Kind::Ok, t("Đã khôi phục"));
+            self.touch(&ctx);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn note(title: &str, body: &str) -> Note {
+        Note { id: 1, title: title.into(), body: body.into(), ..Default::default() }
+    }
+
+    fn task(id: u64, due: Option<&str>, done: bool) -> Task {
+        Task { id, text: format!("t{id}"), due: due.map(String::from), done, ..Default::default() }
+    }
+
+    #[test]
+    fn fold_drops_marks_and_case() {
+        assert_eq!(fold("Báo Cáo Tuần"), "bao cao tuan");
+        assert_eq!(fold("Đường đi"), "duong di");
+        assert_eq!(fold("THUỞ"), "thuo");
+        // Decomposed: "e" + combining acute.
+        assert_eq!(fold("cafe\u{301}"), "cafe");
+    }
+
+    #[test]
+    fn search_ignores_marks_and_needs_every_word() {
+        let n = note("Báo cáo tuần", "Gửi cho **Hiếu** trước thứ Sáu");
+        assert!(note_matches(&n, "bao cao"));
+        assert!(note_matches(&n, "BÁO"));
+        assert!(note_matches(&n, "hieu thu sau"));
+        assert!(note_matches(&n, "  "));
+        assert!(!note_matches(&n, "bao thang"));
+        // Typed with marks matches text written without them too.
+        let plain = note("bao cao", "");
+        assert!(note_matches(&plain, "báo cáo"));
+    }
+
+    #[test]
+    fn titles_fall_back_to_the_body() {
+        assert_eq!(display_title(&note("  Hello ", "x")), "Hello");
+        assert_eq!(display_title(&note("", "\n# Kế hoạch\nnội dung")), "Kế hoạch");
+        assert_eq!(display_title(&note("", "- [ ] mua sữa")), "mua sữa");
+        assert_eq!(snippet(&note("", "# Kế hoạch\n\nnội dung")), "nội dung");
+    }
+
+    #[test]
+    fn persistence_round_trip() {
+        let dir = std::env::temp_dir().join(format!("tb-notes-test-{}-{}", std::process::id(), now_ms()));
+        let path = dir.join("native-tb-notes.json");
+        assert_eq!(load_from(&path), Ok(None));
+        let mut data = Data::default();
+        data.fix_ids();
+        let a = data.new_id();
+        data.notes.push(Note { id: a, title: "Tiếng Việt có dấu".into(), body: "- [x] xong\n`code`".into(), pinned: true, created: 1, updated: 2 });
+        let b = data.new_id();
+        data.tasks.push(Task { id: b, text: "Việc".into(), due: Some("2026-12-24".into()), prio: Prio::High, done: false, created: 3 });
+        let c = data.new_id();
+        data.tasks.push(Task { id: c, text: "Xóa".into(), ..Default::default() });
+        data.trash_task(c, 99);
+        write_atomic(&path, &serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        // Overwriting an existing file works too (rename over it).
+        write_atomic(&path, &serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        let back = load_from(&path).unwrap().unwrap();
+        assert_eq!(back, data);
+        assert!(back.next_id > c);
+        // No temp files left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        // Restore brings the task back.
+        let mut back = back;
+        back.restore(0);
+        assert!(back.trash.is_empty() && back.tasks.iter().any(|t| t.id == c));
+        // A broken file is an error, not empty data.
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(load_from(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_or_partial_files_load_with_defaults() {
+        let d: Data = serde_json::from_str(r#"{"notes":[{"id":7,"title":"x"}],"tasks":[{"id":9,"text":"y","prio":"low"}]}"#).unwrap();
+        let mut d = d;
+        d.fix_ids();
+        assert_eq!(d.notes[0].body, "");
+        assert_eq!(d.tasks[0].prio, Prio::Low);
+        assert_eq!(d.next_id, 10);
+        assert_eq!(d.new_id(), 10);
+    }
+
+    #[test]
+    fn todo_filters() {
+        let today = d(2026, 12, 12);
+        let tasks = vec![
+            task(1, Some("2026-12-12"), false), // today
+            task(2, Some("2026-12-01"), false), // overdue
+            task(3, Some("2026-12-01"), true),  // done (was overdue)
+            task(4, None, false),               // no date
+            task(5, Some("2026-12-20"), false), // later
+            task(6, Some("2026-12-12"), true),  // done today
+        ];
+        assert_eq!(visible(&tasks, Filter::All, today), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&tasks, Filter::Today, today), vec![0]);
+        assert_eq!(visible(&tasks, Filter::Overdue, today), vec![1]);
+        assert_eq!(visible(&tasks, Filter::Done, today), vec![2, 5]);
+    }
+
+    #[test]
+    fn reorder_moves_before_or_after() {
+        let ids = |v: &Vec<Task>| v.iter().map(|t| t.id).collect::<Vec<_>>();
+        let mut v: Vec<Task> = (1..=4).map(|i| task(i, None, false)).collect();
+        assert!(move_to(&mut v, 4, 1, false));
+        assert_eq!(ids(&v), vec![4, 1, 2, 3]);
+        assert!(move_to(&mut v, 4, 3, true));
+        assert_eq!(ids(&v), vec![1, 2, 3, 4]);
+        assert!(move_to(&mut v, 2, 3, true));
+        assert_eq!(ids(&v), vec![1, 3, 2, 4]);
+        assert!(!move_to(&mut v, 2, 2, false));
+        assert!(!move_to(&mut v, 3, 2, false), "already just before");
+        assert!(!move_to(&mut v, 9, 2, false));
+        assert_eq!(ids(&v), vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn due_dates_read_many_forms() {
+        let today = d(2026, 12, 12);
+        assert_eq!(parse_due("", today), Some(None));
+        assert_eq!(parse_due("Hôm nay", today), Some(Some(today)));
+        assert_eq!(parse_due("mai", today), Some(Some(d(2026, 12, 13))));
+        assert_eq!(parse_due("+20", today), Some(Some(d(2027, 1, 1))));
+        assert_eq!(parse_due("25/12", today), Some(Some(d(2026, 12, 25))));
+        assert_eq!(parse_due("1/2/27", today), Some(Some(d(2027, 2, 1))));
+        assert_eq!(parse_due("2027-03-04", today), Some(Some(d(2027, 3, 4))));
+        assert_eq!(parse_due("31/02", today), None);
+        assert_eq!(parse_due("soon", today), None);
+    }
+
+    #[test]
+    fn quick_add_reads_due_and_priority() {
+        let today = d(2026, 12, 12);
+        assert_eq!(quick_task("Mua sữa @mai !", today), ("Mua sữa".into(), Some(d(2026, 12, 13)), Prio::High));
+        assert_eq!(quick_task("Gọi @ngày mai", today), ("Gọi".into(), Some(d(2026, 12, 13)), Prio::Normal));
+        assert_eq!(quick_task("Email a@b.com", today), ("Email a@b.com".into(), None, Prio::Normal));
+        assert_eq!(quick_task("Hỏi @team về @25/12", today), ("Hỏi @team về".into(), Some(d(2026, 12, 25)), Prio::Normal));
+    }
+
+    #[test]
+    fn markdown_blocks_and_checkbox_toggle() {
+        let src = "# Tiêu đề\n\nĐoạn **đậm** và *nghiêng* với [link](https://x.y).\n\n- a\n  - b\n- [ ] việc\n- [x] xong\n\n1. một\n2. hai\n\n```\nlet x = 1;\n```\n";
+        let b = parse_md(src);
+        assert!(matches!(&b[0], Blk::Heading(1, s) if s[0].text == "Tiêu đề"));
+        let Blk::Para(s, false) = &b[1] else { panic!("{:?}", b[1]) };
+        assert!(s.iter().any(|x| x.strong && x.text == "đậm"));
+        assert!(s.iter().any(|x| x.italic && x.text == "nghiêng"));
+        assert!(s.iter().any(|x| x.link.as_deref() == Some("https://x.y")));
+        assert!(matches!(&b[2], Blk::Item(0, Marker::Bullet, _)));
+        assert!(matches!(&b[3], Blk::Item(1, Marker::Bullet, _)));
+        let Blk::Item(0, Marker::Task(false, off), _) = b[4] else { panic!("{:?}", b[4]) };
+        assert!(matches!(b[5], Blk::Item(0, Marker::Task(true, _), _)));
+        assert!(matches!(b[6], Blk::Item(0, Marker::Num(1), _)));
+        assert!(matches!(b[7], Blk::Item(0, Marker::Num(2), _)));
+        assert!(matches!(&b[8], Blk::Code(c) if c == "let x = 1;"));
+        let mut text = src.to_string();
+        assert!(toggle_task(&mut text, off));
+        assert!(text.contains("- [x] việc"));
+        assert!(toggle_task(&mut text, off));
+        assert_eq!(text, src);
+        assert!(!toggle_task(&mut text, 0));
+    }
+
+    #[test]
+    fn times_read_relative_to_now() {
+        use chrono::TimeZone;
+        let at = |y, m, d, h, mi| chrono::Local.with_ymd_and_hms(y, m, d, h, mi, 0).single().unwrap().timestamp_millis();
+        let now = at(2026, 12, 12, 15, 0);
+        assert_eq!(when(at(2026, 12, 12, 9, 5), now), "09:05");
+        assert_eq!(when(at(2026, 12, 11, 9, 5), now), "Hôm qua");
+        assert_eq!(when(at(2026, 3, 1, 9, 5), now), "01/03");
+        assert_eq!(when(at(2025, 3, 1, 9, 5), now), "01/03/2025");
+    }
+}
