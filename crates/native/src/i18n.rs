@@ -658,6 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("SELECT * FROM …   (Ctrl+Enter chạy câu lệnh tại con trỏ hoặc đoạn đang chọn; Ctrl+Shift+Enter chạy tất cả; gợi ý bảng và cột khi gõ)", "SELECT * FROM …   (Ctrl+Enter runs the statement at the cursor or the selection; Ctrl+Shift+Enter runs everything; tables and columns are suggested as you type)"),
             ("Ctrl+Enter chạy request tại con trỏ. Mỗi request: một dòng METHOD /đường-dẫn, rồi body JSON.", "Ctrl+Enter runs the request at the cursor. Each request: a METHOD /path line, then a JSON body."),
             ("Trường text không sắp xếp / tổng hợp được: dùng trường .keyword của nó.", "Text fields can't be sorted or aggregated: use their .keyword field."),
             ("Vượt quá 10 000 kết quả: thu hẹp truy vấn hoặc dùng search_after.", "Beyond 10,000 hits: narrow the query or use search_after."),
