@@ -38,6 +38,7 @@ mod vnengine;
 #[allow(dead_code)] mod tb_time;
 #[allow(dead_code)] mod tb_notes;
 #[allow(dead_code)] mod tb_diff;
+#[allow(dead_code)] mod tb_timer;
 
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
