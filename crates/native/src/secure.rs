@@ -5,7 +5,11 @@
 //!   While locked nothing of the tools is drawn and their native child windows (Calendar's
 //!   WebView2, docked Arke) are hidden. Idle time runs on a clock that keeps counting through
 //!   sleep and ignores wall-clock changes. A lock still on when the app closes is on again at the
-//!   next start. Without Windows Hello the app cannot lock, and says so instead of failing silently.
+//!   next start, and stays on even when Windows Hello is missing then (Remote Desktop, a policy):
+//!   the lock screen says why and offers to close the app; there is no password fallback, so no
+//!   password ever passes through this process. A lock asked for while Windows Hello is known to
+//!   be missing is refused with a note; one asked for before the check finished is taken at once
+//!   and let go only if the check then finds Windows Hello missing. Nothing waits for the check.
 //! * Backup: the app's settings are copied into the user's OneDrive folder
 //!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs; the
 //!   20 newest of each computer are kept. Secrets never go along: DB connections lose their
@@ -47,15 +51,24 @@ pub fn hello_state() -> Option<bool> {
     }
 }
 
-/// The same check, waiting for the answer (start-up, when the app must lock right away).
-pub fn hello_now() -> bool {
-    if let Some(s) = hello_state() {
-        return s;
+/// What a request to lock does, given what is known of Windows Hello.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Engage {
+    /// Lock, and stay locked whatever the check says (lock at start, or a lock left on).
+    Strict,
+    /// Lock now; let go again (with a note) if Windows Hello turns out to be missing.
+    Provisional,
+    /// Windows Hello is known to be missing: locking would shut the user out.
+    Refuse,
+}
+
+/// A lock asked for by the user or the idle timer (never waits for the Windows Hello check).
+fn on_request(hello: Option<bool>) -> Engage {
+    match hello {
+        Some(true) => Engage::Strict,
+        None => Engage::Provisional,
+        Some(false) => Engage::Refuse,
     }
-    // COM is set up on a helper thread: the UI thread's apartment belongs to winit.
-    let ok = std::thread::spawn(os::available).join().unwrap_or(false);
-    HELLO.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
-    ok
 }
 
 /// How a Windows Hello check ended.
@@ -283,6 +296,12 @@ fn no_hello() -> String {
     t("Không khoá được DevSuite: Windows Hello chưa được thiết lập trên máy này.").to_string()
 }
 
+/// Whether the lock screen prompts by itself now: once, after a moment, with the focus, and only
+/// when Windows Hello is known to work (a missing one would just fail at once).
+fn auto_ask(asked: bool, no_prompt: bool, focused: bool, hello: Option<bool>) -> bool {
+    !asked && !no_prompt && focused && hello == Some(true)
+}
+
 /// The lock screen and its timers.
 pub struct Lock {
     pub locked: bool,
@@ -303,40 +322,42 @@ pub struct Lock {
     idle_warned: bool,
     /// Native child windows hidden while locked.
     hidden: Vec<isize>,
+    /// Locked before the Windows Hello check finished, on request: let go if it is missing.
+    provisional: bool,
 }
 
 impl Lock {
     pub fn new(locked: bool) -> Self {
+        // Nothing waits for it: the lock screen shows at once and follows the answer.
+        probe_hello();
         let test = std::env::var_os("DEVSUITE_NATIVE_LOCK").is_some();
         let was = !test && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && lock_flag().is_file();
-        let mut s = Self { locked: false, since: Instant::now(), at: String::new(), rx: None, err: None, last_input: os::now_ms(), asked: false, no_prompt: test, notice: None, idle_warned: false, hidden: vec![] };
+        let mut s = Self { locked: false, since: Instant::now(), at: String::new(), rx: None, err: None, last_input: os::now_ms(), asked: false, no_prompt: test, notice: None, idle_warned: false, hidden: vec![], provisional: false };
         if test {
             s.locked = true;
             s.at = chrono::Local::now().format("%H:%M").to_string();
         } else if locked || was {
-            if hello_now() {
-                s.engage();
-            } else {
-                // Locking with nothing to unlock would shut the user out: stay open, but say so.
-                s.notice = Some(no_hello());
-                set_flag(false);
-            }
+            // Strict: also without Windows Hello (Remote Desktop, a policy). Opening unlocked
+            // there would make closing and restarting the app a way around the lock.
+            s.engage(Engage::Strict);
         }
         s
     }
 
+    /// Locks now, never waiting for the Windows Hello check.
     pub fn lock(&mut self) {
         if self.locked {
             return;
         }
-        if hello_now() {
-            self.engage();
-        } else {
-            self.notice = Some(no_hello());
-        }
+        self.engage(on_request(hello_state()));
     }
 
-    fn engage(&mut self) {
+    fn engage(&mut self, how: Engage) {
+        if how == Engage::Refuse {
+            self.notice = Some(no_hello());
+            return;
+        }
+        self.provisional = how == Engage::Provisional;
         self.locked = true;
         self.since = Instant::now();
         self.at = chrono::Local::now().format("%H:%M").to_string();
@@ -348,6 +369,7 @@ impl Lock {
 
     fn unlock(&mut self) {
         self.locked = false;
+        self.provisional = false;
         self.err = None;
         self.asked = false;
         self.last_input = os::now_ms();
@@ -379,11 +401,25 @@ impl Lock {
         // Checked before this frame's input counts: the input that wakes a sleeping or minimised
         // window would otherwise reset the timer before it was ever looked at.
         if !self.locked && idle_due(now, self.last_input, idle_min) {
-            if hello_now() {
-                self.engage();
-            } else if !self.idle_warned {
-                self.idle_warned = true;
-                self.notice = Some(no_hello());
+            match on_request(hello_state()) {
+                Engage::Refuse => {
+                    if !self.idle_warned {
+                        self.idle_warned = true;
+                        self.notice = Some(no_hello());
+                    }
+                }
+                how => self.engage(how),
+            }
+        }
+        // A lock taken while the check ran: kept once Windows Hello answers, let go if it is missing.
+        if self.locked && self.provisional {
+            match hello_state() {
+                Some(true) => self.provisional = false,
+                Some(false) if self.rx.is_none() => {
+                    self.unlock();
+                    self.notice = Some(no_hello());
+                }
+                _ => {}
             }
         }
         if user_input(&ctx) {
@@ -406,7 +442,8 @@ impl Lock {
         }
         // Again every frame: Arke docks on its own thread and may show up after the lock.
         self.hidden.extend(os::hide_children());
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Sooner while the Windows Hello check is still out.
+        ctx.request_repaint_after(if hello_state().is_none() { Duration::from_millis(250) } else { Duration::from_secs(1) });
         match self.rx.as_ref().map(|r| r.try_recv()) {
             Some(Ok(Ok(Verdict::Verified))) => {
                 self.rx = None;
@@ -433,7 +470,7 @@ impl Lock {
             _ => {}
         }
         // Ask once by itself, a moment after the screen shows, when the window has the focus.
-        if !self.asked && !self.no_prompt && ctx.input(|i| i.focused) {
+        if auto_ask(self.asked, self.no_prompt, ctx.input(|i| i.focused), hello_state()) {
             let wait = Duration::from_millis(500).saturating_sub(self.since.elapsed());
             if wait.is_zero() {
                 self.ask(&ctx);
@@ -444,6 +481,7 @@ impl Lock {
         let avail = hello_state();
         let busy = self.rx.is_some();
         let mut go = false;
+        let mut quit = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(((ui.available_height() - 340.0) * 0.45).max(24.0));
@@ -474,14 +512,28 @@ impl Lock {
                     ui.add_space(14.0);
                     error_line(ui, p, e);
                 }
+                if avail.is_none() && !busy {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.fg3));
+                        ui.label(RichText::new(t("Đang kiểm tra Windows Hello…")).size(12.0).color(p.fg3));
+                    });
+                }
                 if avail == Some(false) {
-                    if self.err.is_none() {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(t("Windows Hello chưa được thiết lập trên máy này.")).size(12.5).color(p.fg2));
-                    }
+                    // No other way in on purpose: a password typed here would pass through this
+                    // app. The lock stays until Windows Hello works again.
+                    ui.add_space(12.0);
+                    let w = ui.available_width().min(400.0);
+                    ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
+                        ui.add(egui::Label::new(RichText::new(t("Windows Hello không dùng được lúc này (chưa thiết lập, bị chính sách tắt, hoặc đang dùng Remote Desktop). DevSuite vẫn khoá: hãy mở khoá ngay trên máy này khi Windows Hello dùng được, hoặc đóng DevSuite.")).size(12.5).color(p.fg2)).wrap());
+                    });
                     ui.add_space(8.0);
                     if kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows")).clicked() {
                         let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
+                    }
+                    ui.add_space(6.0);
+                    if kit::btn(ui, p, "", t("Đóng DevSuite")).clicked() {
+                        quit = true;
                     }
                 }
                 ui.add_space(18.0);
@@ -490,6 +542,10 @@ impl Lock {
         });
         if go || (!busy && ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
             self.ask(&ctx);
+        }
+        if quit {
+            // The lock flag stays: the next start is locked again.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         true
     }
@@ -1092,44 +1148,194 @@ pub fn relaunch() {
 
 // ---------- Backup list ----------
 
+/// Runs `f` on a worker thread (backups live in OneDrive: reading them can stall while files
+/// download) and wakes the UI when it is done.
+fn spawn<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// A worker's answer, if it came: Ok(None) while it works, Err(()) when it died without one.
+fn take<T>(rx: &Receiver<T>) -> Result<Option<T>, ()> {
+    match rx.try_recv() {
+        Ok(v) => Ok(Some(v)),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => Err(()),
+    }
+}
+
+/// How old a cached list may get while Settings shows it before it is read again (in the
+/// background; the old list stays on screen meanwhile).
+const STALE: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 enum Confirm {
-    /// The backup, and what restoring it would do or why it cannot be restored.
-    Restore(Backup, Result<String, String>),
+    /// The backup, and what restoring it would do or why it cannot be restored (None while the
+    /// check runs).
+    Restore(Backup, Option<Result<String, String>>),
     Delete(Backup),
+}
+
+/// Work on the backups running in the background; one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Job {
+    Make,
+    Delete,
+    Stage,
 }
 
 /// The backup list of Settings (date, computer, files, size; restore and delete) and its
 /// confirmation dialog. Settings is a popup that closes on any click outside it, so the dialog
-/// is drawn at the top level, every frame, by `dialog`.
+/// is drawn at the top level, every frame, by `dialog`. Nothing here touches the disk on the UI
+/// thread: listing, checking, backing up, deleting and staging run on worker threads.
 #[derive(Default)]
-#[allow(dead_code)] // Called from main.rs (Settings → Backup, App::ui) once wired in.
 pub struct BackupPanel {
     root: PathBuf,
+    /// When the shown list was read.
     listed: Option<Instant>,
     list: Vec<Backup>,
+    /// The list was read at least once for `root`.
+    loaded: bool,
+    listing: Option<Receiver<(PathBuf, Vec<Backup>)>>,
     confirm: Option<Confirm>,
+    checking: Option<Receiver<(PathBuf, Result<String, String>)>>,
+    job: Option<(Job, Receiver<Result<String, String>>)>,
 }
 
-#[allow(dead_code)] // See `BackupPanel`.
 impl BackupPanel {
+    /// Reads the list again in the background (the old one stays shown meanwhile).
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        if self.listing.is_some() || self.root.as_os_str().is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        self.listing = Some(spawn(ctx, move || {
+            let l = list(&root);
+            (root, l)
+        }));
+    }
+
+    /// Makes a backup in the background (the app has saved its own state first). A toast says
+    /// how it went.
+    pub fn start_make(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            kit::toast(ctx, kit::Kind::Info, t("Đang sao lưu…"));
+            return;
+        }
+        let Some(root) = backup_root() else {
+            kit::toast(ctx, kit::Kind::Error, t("Không thấy thư mục OneDrive trên máy này."));
+            return;
+        };
+        let rx = spawn(ctx, move || make(&root).map(|d| tf(format!("Đã sao lưu vào {}", d.display()))));
+        self.job = Some((Job::Make, rx));
+    }
+
+    /// Takes in what the workers finished. True when a restore was staged.
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(rx) = &self.listing {
+            match take(rx) {
+                Ok(None) => {}
+                Ok(Some((root, l))) => {
+                    self.listing = None;
+                    // A list of another root (OneDrive moved meanwhile) is dropped.
+                    if root == self.root {
+                        self.list = l;
+                        self.loaded = true;
+                        self.listed = Some(Instant::now());
+                    }
+                }
+                Err(()) => {
+                    self.listing = None;
+                    self.loaded = true;
+                    self.listed = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(rx) = &self.checking {
+            let got = match take(rx) {
+                Ok(None) => None,
+                Ok(Some((dir, r))) => Some(Some((dir, r))),
+                Err(()) => Some(None),
+            };
+            if let Some(got) = got {
+                self.checking = None;
+                if let Some(Confirm::Restore(b, res @ None)) = &mut self.confirm {
+                    match got {
+                        Some((dir, r)) if dir == b.dir => *res = Some(r),
+                        Some(_) => {}
+                        None => *res = Some(Err(t("Không kiểm tra được bản sao lưu. Thử lại.").into())),
+                    }
+                }
+            }
+        }
+        let mut staged = false;
+        if let Some((job, rx)) = &self.job {
+            let job = *job;
+            let got = match take(rx) {
+                Ok(None) => None,
+                Ok(Some(r)) => Some(r),
+                Err(()) => Some(Err(t("Sao lưu dừng bất ngờ. Thử lại.").into())),
+            };
+            if let Some(r) = got {
+                self.job = None;
+                match (job, r) {
+                    (Job::Stage, Ok(_)) => {
+                        self.confirm = None;
+                        staged = true;
+                    }
+                    (Job::Stage, Err(e)) => {
+                        self.confirm = None;
+                        kit::toast(ctx, kit::Kind::Error, e);
+                    }
+                    (_, Ok(m)) => kit::toast(ctx, kit::Kind::Ok, m),
+                    (_, Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
+                }
+                if job != Job::Stage {
+                    self.refresh(ctx);
+                }
+            }
+        }
+        staged
+    }
+
     /// Draws the list. True when "Back up now" was pressed: the app saves its own state, then
-    /// calls `make`.
+    /// calls `start_make`.
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, root: &Path) -> bool {
-        if self.root != root || self.listed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+        let ctx = ui.ctx().clone();
+        if self.root != root {
+            *self = Self { confirm: self.confirm.take(), checking: self.checking.take(), job: self.job.take(), ..Self::default() };
             self.root = root.to_path_buf();
-            self.list = list(root);
-            self.listed = Some(Instant::now());
+            self.refresh(&ctx);
+        } else if self.listed.is_none_or(|t| t.elapsed() > STALE) {
+            self.refresh(&ctx);
         }
         let mut now = false;
+        let making = self.job.as_ref().is_some_and(|j| j.0 == Job::Make);
         ui.horizontal(|ui| {
-            now = kit::btn(ui, p, "save", t("Sao lưu ngay")).clicked();
+            ui.add_enabled_ui(self.job.is_none(), |ui| {
+                now = kit::btn(ui, p, "save", if making { t("Đang sao lưu…") } else { t("Sao lưu ngay") }).clicked();
+            });
+            ui.add_enabled_ui(self.listing.is_none(), |ui| {
+                if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới danh sách")).clicked() {
+                    self.refresh(&ctx);
+                }
+            });
+            if self.listing.is_some() || making {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+            }
             if let Some(b) = self.list.first() {
                 ui.label(RichText::new(tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
             }
         });
         ui.add_space(4.0);
-        if self.list.is_empty() {
+        if !self.loaded {
+            ui.label(RichText::new(t("Đang đọc danh sách bản sao lưu…")).size(12.0).color(p.fg3));
+        } else if self.list.is_empty() {
             ui.label(RichText::new(t("Chưa có bản sao lưu nào.")).size(12.0).color(p.fg3));
         } else {
             let here = machine();
@@ -1142,26 +1348,34 @@ impl BackupPanel {
                 }
             });
             if let Some(c) = pick {
+                if let Confirm::Restore(b, None) = &c {
+                    let dir = b.dir.clone();
+                    self.checking = Some(spawn(&ctx, move || {
+                        let r = check(&dir);
+                        (dir, r)
+                    }));
+                }
                 self.confirm = Some(c);
                 ui.close();
             }
             ui.label(RichText::new(tf(format!("Giữ {} bản mới nhất của mỗi máy; bản cũ hơn được tự xoá.", KEEP))).size(11.0).color(p.fg3));
         }
-        if now {
-            self.listed = None;
-        }
-        now
+        now && self.job.is_none()
     }
 
-    /// The restore / delete confirmation. True when a restore was staged: the app then closes
-    /// and starts again.
+    /// The restore / delete confirmation, and the background work's results. Runs every frame.
+    /// True when a restore was staged: the app then closes and starts again.
     pub fn dialog(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
+        if self.poll(ctx) {
+            return true;
+        }
         let Some(c) = self.confirm.clone() else { return false };
+        let staging = self.job.as_ref().is_some_and(|j| j.0 == Job::Stage);
         let (b, title, text, danger) = match &c {
             Confirm::Restore(b, _) => (b, t("Khôi phục bản sao lưu?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Máy Linux và kết nối DB chỉ được thêm nếu máy này chưa có, không kèm mật khẩu."), false),
             Confirm::Delete(b) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá khỏi OneDrive. OneDrive còn giữ nó trong Thùng rác một thời gian."), true),
         };
-        let ok = !matches!(&c, Confirm::Restore(_, Err(_)));
+        let ok = can_confirm(&c, self.job.is_some());
         let mut act = 0u8;
         let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(440.0);
@@ -1170,55 +1384,78 @@ impl BackupPanel {
             ui.label(RichText::new(format!("{} · {}", b.at, details(b))).color(p.fg2));
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg3)).wrap());
+            let wait = match &c {
+                Confirm::Restore(_, None) => Some(t("Đang kiểm tra bản sao lưu…")),
+                _ if staging => Some(t("Đang chuẩn bị khôi phục…")),
+                _ => None,
+            };
             match &c {
-                Confirm::Restore(_, Ok(s)) => {
+                _ if wait.is_some() => {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                        ui.label(RichText::new(wait.unwrap_or_default()).size(12.5).color(p.fg2));
+                    });
+                }
+                Confirm::Restore(_, Some(Ok(s))) => {
                     ui.add_space(6.0);
                     ui.label(RichText::new(s).size(12.5).color(p.fg2));
                 }
-                Confirm::Restore(_, Err(e)) => {
+                Confirm::Restore(_, Some(Err(e))) => {
                     ui.add_space(8.0);
                     error_line(ui, p, e);
                 }
-                Confirm::Delete(_) => {}
+                _ => {}
             }
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let go = if danger {
-                    egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).stroke(egui::Stroke::new(1.0, kit::RED)).corner_radius(5)
+                    egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).stroke(egui::Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0))
                 } else {
-                    kit::primary(t("Khôi phục và mở lại"), p)
+                    kit::primary(t("Khôi phục và mở lại"), p).min_size(egui::vec2(0.0, 30.0))
                 };
                 if ui.add_enabled(ok, go).clicked() {
                     act = 1;
                 }
-                if kit::btn(ui, p, "", t("Huỷ")).clicked() {
-                    act = 2;
-                }
+                ui.add_enabled_ui(!staging, |ui| {
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                        act = 2;
+                    }
+                });
             });
         });
-        if r.should_close() && act == 0 {
+        // Escape or a click outside: cancel, except while the restore is being staged.
+        if r.should_close() && act == 0 && !staging {
             act = 2;
         }
         match act {
-            1 => {
-                self.confirm = None;
-                self.listed = None;
-                match c {
-                    Confirm::Restore(b, _) => match stage_restore(&b.dir) {
-                        Ok(()) => return true,
-                        Err(e) => kit::toast(ctx, kit::Kind::Error, e),
-                    },
-                    Confirm::Delete(b) => match delete_in(&self.root, &b) {
-                        Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xoá bản sao lưu {}", b.at))),
-                        Err(e) => kit::toast(ctx, kit::Kind::Error, e),
-                    },
+            1 => match c {
+                Confirm::Restore(b, _) => {
+                    // Checked again on the worker: the backup may have changed since.
+                    let dir = b.dir.clone();
+                    self.job = Some((Job::Stage, spawn(ctx, move || stage_restore(&dir).map(|_| String::new()))));
                 }
+                Confirm::Delete(b) => {
+                    self.confirm = None;
+                    let root = self.root.clone();
+                    self.job = Some((Job::Delete, spawn(ctx, move || delete_in(&root, &b).map(|_| tf(format!("Đã xoá bản sao lưu {}", b.at))))));
+                }
+            },
+            2 => {
+                self.confirm = None;
+                // A check still running is dropped with its dialog.
+                self.checking = None;
             }
-            2 => self.confirm = None,
             _ => {}
         }
         false
     }
+}
+
+/// The confirm button is live: a restore once its check passed, a delete always; never while
+/// other backup work runs.
+fn can_confirm(c: &Confirm, busy: bool) -> bool {
+    !busy && !matches!(c, Confirm::Restore(_, None | Some(Err(_))))
 }
 
 /// "PC-01 · 7 file · 12.3 KB".
@@ -1226,7 +1463,8 @@ fn details(b: &Backup) -> String {
     format!("{} · {}", b.machine, tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
 }
 
-/// One backup: date over computer, files and size; restore and delete on the right.
+/// One backup: date over computer, files and size; restore and delete on the right. A restore
+/// opens its dialog unchecked: the caller checks it in the background.
 fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<Confirm> {
     let w = ui.available_width().max(240.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::hover());
@@ -1253,7 +1491,7 @@ fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<
         let col = if which == 1 { kit::mix(p.fg2, kit::RED, h) } else { kit::mix(p.fg2, p.accent, h) };
         crate::icons::paint(ui, r, icon, 15.0, col);
         if resp.on_hover_text(tip).clicked() {
-            out = Some(if which == 0 { Confirm::Restore(b.clone(), check(&b.dir)) } else { Confirm::Delete(b.clone()) });
+            out = Some(if which == 0 { Confirm::Restore(b.clone(), None) } else { Confirm::Delete(b.clone()) });
         }
     }
     out
@@ -1443,5 +1681,113 @@ mod tests {
         assert!(delete_in(&root, &fake).is_err());
         assert!(data.join("native.json").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lock_never_waits_and_never_opens_up() {
+        // A request while the check runs locks at once, provisionally.
+        assert_eq!(on_request(None), Engage::Provisional);
+        assert_eq!(on_request(Some(true)), Engage::Strict);
+        assert_eq!(on_request(Some(false)), Engage::Refuse);
+        // The automatic prompt waits for a known-good Windows Hello, the focus, and asks once.
+        assert!(auto_ask(false, false, true, Some(true)));
+        assert!(!auto_ask(false, false, true, None));
+        assert!(!auto_ask(false, false, true, Some(false)));
+        assert!(!auto_ask(true, false, true, Some(true)));
+        assert!(!auto_ask(false, true, true, Some(true)));
+        assert!(!auto_ask(false, false, false, Some(true)));
+    }
+
+    fn fake(dir: &str) -> Backup {
+        Backup { dir: PathBuf::from(dir), machine: "PC1".into(), at: "2026-12-12 09:30".into(), files: 1, bytes: 1 }
+    }
+
+    #[test]
+    fn confirm_waits_for_the_check() {
+        let b = fake("x");
+        assert!(!can_confirm(&Confirm::Restore(b.clone(), None), false));
+        assert!(!can_confirm(&Confirm::Restore(b.clone(), Some(Err("bad".into()))), false));
+        assert!(can_confirm(&Confirm::Restore(b.clone(), Some(Ok("ok".into()))), false));
+        assert!(!can_confirm(&Confirm::Restore(b.clone(), Some(Ok("ok".into()))), true));
+        assert!(can_confirm(&Confirm::Delete(b.clone()), false));
+        assert!(!can_confirm(&Confirm::Delete(b), true));
+    }
+
+    #[test]
+    fn panel_lists_in_the_background() {
+        let base = base("panel");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let ctx = egui::Context::default();
+        let mut panel = BackupPanel { root: root.clone(), ..Default::default() };
+        panel.refresh(&ctx);
+        // A second refresh while one runs starts nothing new.
+        panel.refresh(&ctx);
+        let start = Instant::now();
+        while !panel.loaded && start.elapsed() < Duration::from_secs(20) {
+            panel.poll(&ctx);
+            std::thread::yield_now();
+        }
+        assert!(panel.loaded && panel.listing.is_none());
+        assert_eq!(panel.list.len(), 1);
+        assert_eq!(panel.list[0].machine, "PC1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn panel_takes_worker_results() {
+        let ctx = egui::Context::default();
+        // A list of a root no longer shown is dropped.
+        let mut panel = BackupPanel { root: PathBuf::from("B"), ..Default::default() };
+        let (tx, rx) = channel();
+        tx.send((PathBuf::from("A"), vec![fake("A/PC1/2026-12-12_093000")])).unwrap();
+        panel.listing = Some(rx);
+        assert!(!panel.poll(&ctx));
+        assert!(panel.list.is_empty() && !panel.loaded && panel.listing.is_none());
+
+        // A check answers only its own dialog.
+        panel.confirm = Some(Confirm::Restore(fake("d1"), None));
+        let (tx, rx) = channel();
+        tx.send((PathBuf::from("d2"), Ok("other".to_string()))).unwrap();
+        panel.checking = Some(rx);
+        panel.poll(&ctx);
+        assert!(matches!(&panel.confirm, Some(Confirm::Restore(_, None))));
+        let (tx, rx) = channel();
+        tx.send((PathBuf::from("d1"), Ok("fine".to_string()))).unwrap();
+        panel.checking = Some(rx);
+        panel.poll(&ctx);
+        assert!(matches!(&panel.confirm, Some(Confirm::Restore(_, Some(Ok(s)))) if s == "fine"));
+        // A check whose worker died is an error, not a spinner forever.
+        panel.confirm = Some(Confirm::Restore(fake("d1"), None));
+        let (tx, rx) = channel::<(PathBuf, Result<String, String>)>();
+        drop(tx);
+        panel.checking = Some(rx);
+        panel.poll(&ctx);
+        assert!(matches!(&panel.confirm, Some(Confirm::Restore(_, Some(Err(_))))));
+
+        // A staged restore restarts the app; a failed one closes the dialog.
+        let (tx, rx) = channel();
+        tx.send(Ok(String::new())).unwrap();
+        panel.job = Some((Job::Stage, rx));
+        assert!(panel.poll(&ctx));
+        assert!(panel.confirm.is_none() && panel.job.is_none());
+        panel.confirm = Some(Confirm::Restore(fake("d1"), Some(Ok("fine".into()))));
+        let (tx, rx) = channel();
+        tx.send(Err("no".to_string())).unwrap();
+        panel.job = Some((Job::Stage, rx));
+        assert!(!panel.poll(&ctx));
+        assert!(panel.confirm.is_none() && panel.job.is_none());
+        // A backup worker that died frees the button.
+        let (tx, rx) = channel::<Result<String, String>>();
+        drop(tx);
+        panel.job = Some((Job::Make, rx));
+        assert!(!panel.poll(&ctx));
+        assert!(panel.job.is_none());
+        // Still working: nothing changes.
+        let (_tx, rx) = channel::<Result<String, String>>();
+        panel.job = Some((Job::Make, rx));
+        assert!(!panel.poll(&ctx));
+        assert!(panel.job.is_some());
     }
 }
