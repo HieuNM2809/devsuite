@@ -136,9 +136,11 @@ pub fn build(segs: &[Seg]) -> String {
     out
 }
 
-/// Conflict blocks still marked in a text (hand-edited results): its "<<<<<<<" lines.
+/// Conflict blocks still marked in a text (hand-edited results). Any marker line left counts —
+/// "<<<<<<<", "|||||||", "=======" or ">>>>>>>" — so deleting only the opening line still
+/// leaves the block unresolved: the most of any one kind.
 pub fn marker_count(text: &str) -> usize {
-    text.lines().filter(|l| marker(l, "<<<<<<<")).count()
+    ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().map(|m| text.lines().filter(|l| marker(l, m)).count()).max().unwrap_or(0)
 }
 
 /// The conflict after (or before) `cur` among `total`, going round at the ends.
@@ -590,6 +592,23 @@ mod tests {
         assert_eq!(marker_count("a\n<<<<<<<< not a marker\n"), 0);
         assert_eq!(marker_count("<<<<<<<\nx\n"), 1);
         assert_eq!(marker_count(""), 0);
+    }
+
+    #[test]
+    fn a_block_without_its_opening_line_is_still_unresolved() {
+        // Only "<<<<<<< HEAD" deleted by hand.
+        assert_eq!(marker_count("a\no1\n=======\nt1\n>>>>>>> feat\nb\n"), 1);
+        assert_eq!(marker_count("a\no1\nt1\n>>>>>>> feat\n"), 1);
+        assert_eq!(marker_count("a\n=======\n"), 1);
+        assert_eq!(marker_count("x\n|||||||  base\ny\n"), 1);
+        // Two blocks, one missing its opening line.
+        assert_eq!(marker_count(&TWO.replacen("<<<<<<< HEAD\n", "", 1)), 2);
+        // Longer runs are not markers.
+        assert_eq!(marker_count("========\n>>>>>>>>\n"), 0);
+        let mut m = Merge::from_text("f.txt", TWO);
+        m.result = "a\no1\n=======\nt1\n>>>>>>> feat\n".into();
+        m.manual = true;
+        assert_eq!(m.remaining(), 1);
     }
 
     #[test]
