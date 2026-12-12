@@ -79,6 +79,7 @@ pages! {
     Sysmon,   tb_sysmon,   "sysmon",   "activity", "Giám sát hệ thống",   "CPU, bộ nhớ, tiến trình, cổng đang mở",     System;
     Logview,  tb_logview,  "logs",     "list",     "Xem file log",        "Mở log nhiều GB, lọc theo mức, regex, theo dõi", System;
     Env,      tb_env,      "env",      "sliders",  "Biến môi trường",     "Biến môi trường, PATH, tìm lệnh, phiên bản công cụ", System;
+    Net,      tb_net,      "net",      "globe",    "Mạng",                "IP/CIDR, tra DNS, kiểm tra cổng, card mạng", System;
     Color,    tb_color,    "color",    "color",    "Màu sắc",             "Chọn màu, đổi định dạng, độ tương phản",    Design;
     Image,    tb_image,    "image",    "image",    "Ảnh",                 "Xem, đổi cỡ, cắt, đổi định dạng, data URI, SVG", Design;
     Qr,       tb_qr,       "qr",       "qr",       "Mã QR",               "Tạo mã QR cho văn bản, Wi-Fi, danh bạ", Design;
