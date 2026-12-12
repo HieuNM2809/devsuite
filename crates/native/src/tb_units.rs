@@ -12,6 +12,8 @@ use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // ==== model: pure conversion maths and parsing, no egui (unit-tested below) ====
@@ -698,17 +700,15 @@ impl QErr {
 
 /// Finds the separators in `s` ("in", "to", "->"…), rightmost first, as (start, end) byte ranges.
 fn separators(s: &str, words: &[&str], symbols: &[&str]) -> Vec<(usize, usize)> {
-    let lower = s.to_lowercase();
     let mut out = Vec::new();
-    // `to_lowercase` can change byte lengths for some letters; only use it when it did not.
-    let hay = if lower.len() == s.len() { lower.as_str() } else { s };
     for w in words {
         let pat = format!(" {w} ");
-        let mut from = 0;
-        while let Some(i) = hay[from..].find(&pat) {
-            let at = from + i;
-            out.push((at, at + pat.len()));
-            from = at + 1;
+        // Matched on `s` itself, char by char, so every offset is a char boundary of `s`
+        // (lowercasing a copy changes byte lengths: "İ" grows, the Kelvin sign shrinks).
+        for (at, _) in s.char_indices() {
+            if let Some(len) = starts_with_ci(&s[at..], &pat) {
+                out.push((at, at + len));
+            }
         }
     }
     for sym in symbols {
@@ -721,6 +721,18 @@ fn separators(s: &str, words: &[&str], symbols: &[&str]) -> Vec<(usize, usize)> 
     }
     out.sort_by(|a, b| b.0.cmp(&a.0));
     out
+}
+
+/// If `hay` starts with `pat` (lowercase), ignoring case, the byte length of that prefix of `hay`.
+fn starts_with_ci(hay: &str, pat: &str) -> Option<usize> {
+    let mut hs = hay.char_indices();
+    for pc in pat.chars() {
+        let (_, hc) = hs.next()?;
+        if hc != pc && !hc.to_lowercase().eq(pc.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(hs.next().map_or(hay.len(), |(i, _)| i))
 }
 
 const CONVERT_WORDS: [&str; 7] = ["in", "to", "into", "as", "sang", "ra", "thành"];
@@ -875,10 +887,25 @@ fn store_saved(s: &Saved) {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(s) {
-        std::thread::spawn(move || {
-            let _ = std::fs::write(saved_path(), text);
-        });
+        save_in_background(saved_path(), text);
     }
+}
+
+/// Saves run on their own thread; a write overtaken by a newer one is dropped, so an older
+/// save never lands after a newer one. Each write goes through a temp file and a rename.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
+
+fn save_in_background(path: PathBuf, text: String) {
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *last {
+            return;
+        }
+        *last = seq;
+        let _ = crate::theme::write_atomic(&path, &text);
+    });
 }
 
 // ==== UI ====
@@ -1669,6 +1696,22 @@ mod tests {
         assert!(matches!(quick("5 foo in MB", &css()), Some(Err(QErr::Unknown(u))) if u == "foo"));
         assert!(matches!(quick("5 MB in bar2", &css()), Some(Err(QErr::Unknown(_)))));
         assert!(matches!(quick("5 kg in m", &css()), Some(Err(QErr::Mismatch(_, _)))));
+    }
+
+    #[test]
+    fn quick_non_ascii_never_panics() {
+        // "İ" lowercases to 3 bytes, the Kelvin sign "K" to 1: offsets must stay on boundaries.
+        for s in ["İİ in K", "İİ in \u{212A}", "\u{212A}\u{212A} in m", "5 İ to K", "5 ẞ in ß", "5 Ω → İİ", "ﬀ @ İ", "5 ǅ sang ǆ", "5 GiB İN MB", "5 m THÀNH cm", "Σ in ς"] {
+            let _ = quick(s, &css());
+        }
+        // Words still match whatever their case, and after a letter whose lowercase changes length.
+        let (c, f, t, _, _) = qconv("5 GiB IN MB");
+        assert_eq!((c, f, t), (Cat::Data, "GiB", "MB"));
+        let (c, _, t, _, _) = qconv("5 m THÀNH cm");
+        assert_eq!((c, t), (Cat::Length, "cm"));
+        assert_eq!(separators(" İİ in \u{212A} ", &CONVERT_WORDS, &CONVERT_SYMBOLS), vec![(5, 9)]);
+        assert_eq!(starts_with_ci("VỚI x", "với"), Some("VỚI".len()));
+        assert_eq!(starts_with_ci("vo", "với"), None);
     }
 
     #[test]
