@@ -268,6 +268,8 @@ pub struct Api {
     hist_mark: Option<i64>,
     /// Runner: show only the requests that failed.
     run_failed_only: bool,
+    /// Why the workspace could not be loaded (shown with Retry instead of a spinner).
+    load_err: Option<String>,
 }
 
 
@@ -327,7 +329,15 @@ impl Api {
             env_mask: true,
             hist_mark: None,
             run_failed_only: false,
+            load_err: None,
         }
+    }
+
+    /// Asks Relay for the workspace again after a failed load.
+    fn retry_load(&mut self, ctx: &egui::Context) {
+        self.load_err = None;
+        self.status = None;
+        self.load = Some(backend::spawn(ctx, relay_call(reqwest::Method::GET, "/api/state", None)));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -335,7 +345,10 @@ impl Api {
             self.load = None;
             match r {
                 Ok(v) => self.state = Some(v["state"].clone()).filter(|s| s.is_object()).or(Some(json!({ "collections": [], "environments": [], "globals": [] }))),
-                Err(e) => self.status = Some((format!("Could not load the Relay workspace: {e}"), true)),
+                Err(e) => {
+                    self.status = Some((format!("Could not load the Relay workspace: {e}"), true));
+                    self.load_err = Some(e);
+                }
             }
         }
         if let Some(r) = self.save.as_ref().and_then(Pending::poll) {
@@ -700,7 +713,8 @@ impl Api {
             run.elapsed = run.started.elapsed().as_millis().max(1);
         }
         if run.pending.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            // Only the elapsed time label moves while waiting; polls wake the UI themselves.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -757,7 +771,7 @@ impl Api {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         if self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some()) || self.load.is_some() || self.save.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.state.is_some() {
             if let Some(url) = self.demo.take() {
@@ -1092,9 +1106,15 @@ impl Api {
         }
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(self.nav_w));
         ui.add_space(6.0);
+        let mut retry = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.load.is_some() {
                 ui.spinner();
+            } else if self.state.is_none() {
+                load_error_ui(ui, p, self.load_err.as_deref());
+                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    retry = true;
+                }
             }
             let f = self.filter.to_lowercase();
             let open_id = self.tabs.get(self.active).and_then(|t| t.id.clone());
@@ -1107,6 +1127,9 @@ impl Api {
                 }
             }
         });
+        if retry {
+            self.retry_load(ctx);
+        }
     }
 
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1238,10 +1261,20 @@ impl Api {
             });
         });
         ui.add_space(6.0);
-        let Some(state) = self.state.as_mut() else {
-            ui.spinner();
+        if self.state.is_none() {
+            // A spinner only while loading: it repaints every frame.
+            if self.load.is_some() {
+                ui.spinner();
+            } else {
+                load_error_ui(ui, p, self.load_err.as_deref());
+                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.retry_load(&ctx);
+                }
+            }
             return;
-        };
+        }
+        let Some(state) = self.state.as_mut() else { return };
         if add {
             if !state["environments"].is_array() {
                 state["environments"] = json!([]);
@@ -2229,6 +2262,15 @@ fn compare_pair(hist: &[crate::apix::Hist], a: i64, b: i64) -> Option<(usize, us
         return None;
     }
     Some(if hist[x].at >= hist[y].at { (x, y) } else { (y, x) })
+}
+
+/// The workspace did not load: what went wrong, in a line (Retry is added by the caller).
+fn load_error_ui(ui: &mut egui::Ui, p: &Palette, err: Option<&str>) {
+    ui.label(RichText::new(crate::i18n::t("Không tải được workspace Relay.")).color(RED));
+    if let Some(e) = err {
+        ui.add(egui::Label::new(RichText::new(short(e, 160)).size(11.5).color(p.fg3)).wrap());
+    }
+    ui.add_space(4.0);
 }
 
 /// A runner row that failed: an HTTP / network error or a failing test.
