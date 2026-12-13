@@ -1124,6 +1124,511 @@ pub fn diff_report<'a>(items: impl Iterator<Item = &'a DiffItem>) -> String {
     out
 }
 
+// ---------- flatten / unflatten keys ----------
+
+/// `{"a": {"b": [1, 2]}}` → `{"a.b.0": 1, "a.b.1": 2}`. Empty objects and arrays stay as
+/// leaves so they survive the round trip; a scalar root is returned as it is.
+pub fn flatten_keys(v: &Value) -> Value {
+    fn walk(prefix: &mut String, v: &Value, out: &mut Vec<(String, Value)>) {
+        let mut step = |prefix: &mut String, k: &str, x: &Value, out: &mut Vec<(String, Value)>| {
+            let len = prefix.len();
+            if len > 0 {
+                prefix.push('.');
+            }
+            prefix.push_str(k);
+            walk(prefix, x, out);
+            prefix.truncate(len);
+        };
+        match v {
+            Value::Obj(m) if !m.is_empty() => {
+                for (k, x) in m {
+                    step(prefix, k, x, out);
+                }
+            }
+            Value::Arr(a) if !a.is_empty() => {
+                for (i, x) in a.iter().enumerate() {
+                    step(prefix, &i.to_string(), x, out);
+                }
+            }
+            _ => out.push((prefix.clone(), v.clone())),
+        }
+    }
+    match v {
+        Value::Obj(m) if !m.is_empty() => {}
+        Value::Arr(a) if !a.is_empty() => {}
+        _ => return v.clone(),
+    }
+    let mut out = Vec::new();
+    walk(&mut String::new(), v, &mut out);
+    Value::Obj(out)
+}
+
+/// The reverse of `flatten_keys`: an object with dotted keys becomes nested objects; an object
+/// whose keys are exactly 0..n becomes an array. Errors when a key is both a value and a parent
+/// ("a" and "a.b") or repeats.
+pub fn unflatten_keys(v: &Value) -> Result<Value, String> {
+    #[derive(Default)]
+    struct Node {
+        leaf: Option<Value>,
+        kids: Vec<(String, Node)>,
+        idx: std::collections::HashMap<String, usize>,
+    }
+    fn finish(n: Node) -> Value {
+        if let Some(v) = n.leaf {
+            return v;
+        }
+        let k = n.kids.len();
+        let mut slots: Vec<Option<Value>> = (0..k).map(|_| None).collect();
+        let mut is_arr = k > 0;
+        for (key, _) in &n.kids {
+            let ok = !(key.len() > 1 && key.starts_with('0')) && key.bytes().all(|b| b.is_ascii_digit()) && !key.is_empty();
+            match key.parse::<usize>() {
+                Ok(i) if ok && i < k && slots[i].is_none() => slots[i] = Some(Value::Null),
+                _ => {
+                    is_arr = false;
+                    break;
+                }
+            }
+        }
+        if is_arr {
+            let mut slots: Vec<Option<Value>> = (0..k).map(|_| None).collect();
+            for (key, kid) in n.kids {
+                let i: usize = key.parse().unwrap_or(0);
+                slots[i] = Some(finish(kid));
+            }
+            return Value::Arr(slots.into_iter().map(|s| s.unwrap_or(Value::Null)).collect());
+        }
+        Value::Obj(n.kids.into_iter().map(|(k, kid)| (k, finish(kid))).collect())
+    }
+    let Value::Obj(m) = v else { return Err(t("Cần một đối tượng có khoá dạng a.b.c").to_string()) };
+    let mut root = Node::default();
+    for (key, val) in m {
+        let mut n = &mut root;
+        let parts: Vec<&str> = key.split('.').collect();
+        for (pi, part) in parts.iter().enumerate() {
+            if n.leaf.is_some() {
+                return Err(tf(format!("Khoá “{}” xung đột với một giá trị đã có", key)));
+            }
+            let i = match n.idx.get(*part) {
+                Some(i) => *i,
+                None => {
+                    n.kids.push((part.to_string(), Node::default()));
+                    n.idx.insert(part.to_string(), n.kids.len() - 1);
+                    n.kids.len() - 1
+                }
+            };
+            n = &mut n.kids[i].1;
+            if pi + 1 == parts.len() && (n.leaf.is_some() || !n.kids.is_empty()) {
+                return Err(tf(format!("Khoá “{}” xung đột với một giá trị đã có", key)));
+            }
+        }
+        n.leaf = Some(val.clone());
+    }
+    Ok(finish(root))
+}
+
+// ---------- sort arrays ----------
+
+fn num_val(s: &str) -> f64 {
+    s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// The value at a dotted path inside `v` ("author.name", "tags.0").
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut cur = v;
+    for part in key.split('.') {
+        cur = match cur {
+            Value::Obj(m) => &m.iter().find(|(k, _)| k == part)?.1,
+            Value::Arr(a) => a.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Order for sorting: null < booleans < numbers < strings < arrays < objects; numbers by value,
+/// strings case-insensitively first.
+fn cmp_val(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ka = kind_of(a);
+    let kb = kind_of(b);
+    if ka != kb {
+        return ka.cmp(&kb);
+    }
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Num(x), Value::Num(y)) => num_val(x).partial_cmp(&num_val(y)).unwrap_or(Ordering::Equal),
+        (Value::Str(x), Value::Str(y)) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
+        (Value::Arr(x), Value::Arr(y)) => x.len().cmp(&y.len()),
+        (Value::Obj(x), Value::Obj(y)) => x.len().cmp(&y.len()),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Sorts arrays in place (stable), at every depth. With a key: the arrays whose items are all
+/// objects, by the value at that dotted key (items without it go last). Without one: the arrays
+/// of plain values (no objects or arrays). Returns how many arrays were sorted.
+pub fn sort_arrays(v: &mut Value, key: &str, desc: bool) -> usize {
+    let key = key.trim();
+    let mut n = 0;
+    match v {
+        Value::Obj(m) => {
+            for (_, x) in m.iter_mut() {
+                n += sort_arrays(x, key, desc);
+            }
+        }
+        Value::Arr(a) => {
+            for x in a.iter_mut() {
+                n += sort_arrays(x, key, desc);
+            }
+            if key.is_empty() {
+                if !a.is_empty() && a.iter().all(|x| !matches!(x, Value::Arr(_) | Value::Obj(_))) {
+                    a.sort_by(|x, y| if desc { cmp_val(y, x) } else { cmp_val(x, y) });
+                    n += 1;
+                }
+            } else if !a.is_empty() && a.iter().all(|x| matches!(x, Value::Obj(_))) && a.iter().any(|x| field(x, key).is_some()) {
+                a.sort_by(|x, y| match (field(x, key), field(y, key)) {
+                    (Some(p), Some(q)) => {
+                        if desc {
+                            cmp_val(q, p)
+                        } else {
+                            cmp_val(p, q)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                });
+                n += 1;
+            }
+        }
+        _ => {}
+    }
+    n
+}
+
+// ---------- JSON Schema validation (a practical subset) ----------
+
+/// One place where the document breaks the schema: its path, the steps to it (for the tree)
+/// and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaErr {
+    pub path: String,
+    pub steps: Vec<u32>,
+    pub msg: String,
+}
+
+fn sget<'a>(s: &'a Value, k: &str) -> Option<&'a Value> {
+    match s {
+        Value::Obj(m) => m.iter().find(|(x, _)| x == k).map(|x| &x.1),
+        _ => None,
+    }
+}
+
+fn snum(s: &Value, k: &str) -> Option<f64> {
+    match sget(s, k) {
+        Some(Value::Num(n)) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Num(n) => {
+            let x = num_val(n);
+            if x.is_finite() && x.fract() == 0.0 {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::Str(_) => "string",
+        Value::Arr(_) => "array",
+        Value::Obj(_) => "object",
+    }
+}
+
+fn type_ok(v: &Value, want: &str) -> bool {
+    let have = type_name(v);
+    have == want || (want == "number" && have == "integer")
+}
+
+/// Same value for `enum` / `const` / `uniqueItems`: numbers by value, objects ignoring key order.
+fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(_), Value::Num(_)) => same_scalar(a, b),
+        (Value::Arr(x), Value::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q)),
+        (Value::Obj(x), Value::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && json_eq(v, v2))),
+        _ => a == b,
+    }
+}
+
+struct Checker<'a> {
+    root: &'a Value,
+    out: Vec<SchemaErr>,
+    total: usize,
+    cap: usize,
+    /// Compiled `pattern`s, by their text (None when it does not compile).
+    res: std::collections::HashMap<String, Option<regex::Regex>>,
+}
+
+impl<'a> Checker<'a> {
+    fn push(&mut self, path: &str, steps: &[u32], msg: String) {
+        self.total += 1;
+        if self.out.len() < self.cap {
+            self.out.push(SchemaErr { path: path.to_string(), steps: steps.to_vec(), msg });
+        }
+    }
+
+    /// A local `$ref` ("#", "#/$defs/x", "#/definitions/x", JSON-pointer escapes).
+    fn deref(&self, r: &str) -> Option<&'a Value> {
+        let p = r.strip_prefix('#')?;
+        let mut cur = self.root;
+        for part in p.split('/').skip(1) {
+            let part = part.replace("~1", "/").replace("~0", "~");
+            cur = match cur {
+                Value::Obj(m) => &m.iter().find(|(k, _)| *k == part)?.1,
+                Value::Arr(a) => a.get(part.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// The number of errors `v` gives against `s` (for anyOf / oneOf / not), without keeping them.
+    fn count(&mut self, v: &Value, s: &'a Value, depth: usize) -> usize {
+        let (out, total, cap) = (std::mem::take(&mut self.out), self.total, self.cap);
+        self.cap = 0;
+        self.check(v, s, &mut String::new(), &mut Vec::new(), depth);
+        let n = self.total - total;
+        self.out = out;
+        self.total = total;
+        self.cap = cap;
+        n
+    }
+
+    fn check(&mut self, v: &Value, s: &'a Value, path: &mut String, steps: &mut Vec<u32>, depth: usize) {
+        if depth > 64 {
+            self.push(path, steps, t("Schema lồng quá sâu (vòng lặp $ref?)").to_string());
+            return;
+        }
+        match s {
+            Value::Bool(true) => return,
+            Value::Bool(false) => return self.push(path, steps, t("Schema là false: không giá trị nào hợp lệ").to_string()),
+            Value::Obj(_) => {}
+            _ => return,
+        }
+        if let Some(Value::Str(r)) = sget(s, "$ref") {
+            match self.deref(r) {
+                Some(target) => self.check(v, target, path, steps, depth + 1),
+                None => self.push(path, steps, tf(format!("Không tìm thấy $ref “{}” (chỉ hỗ trợ tham chiếu trong cùng schema)", r))),
+            }
+        }
+        // type
+        if let Some(ty) = sget(s, "type") {
+            let wants: Vec<&str> = match ty {
+                Value::Str(x) => vec![x.as_str()],
+                Value::Arr(a) => a.iter().filter_map(|x| if let Value::Str(x) = x { Some(x.as_str()) } else { None }).collect(),
+                _ => vec![],
+            };
+            if !wants.is_empty() && !wants.iter().any(|w| type_ok(v, w)) {
+                return self.push(path, steps, tf(format!("Sai kiểu: cần {}, đang là {}", wants.join(" | "), type_name(v))));
+            }
+        }
+        if let Some(Value::Arr(opts)) = sget(s, "enum") {
+            if !opts.iter().any(|o| json_eq(o, v)) {
+                let list: Vec<String> = opts.iter().take(8).map(|o| preview(o, 30)).collect();
+                self.push(path, steps, tf(format!("Không thuộc enum: {}", list.join(", "))));
+            }
+        }
+        if let Some(c) = sget(s, "const") {
+            if !json_eq(c, v) {
+                self.push(path, steps, tf(format!("Phải bằng {}", preview(c, 40))));
+            }
+        }
+        match v {
+            Value::Num(n) => {
+                let x = num_val(n);
+                if let Some(lim) = snum(s, "minimum").filter(|l| x < *l) {
+                    self.push(path, steps, tf(format!("{} nhỏ hơn minimum {}", n, lim)));
+                }
+                if let Some(lim) = snum(s, "maximum").filter(|l| x > *l) {
+                    self.push(path, steps, tf(format!("{} lớn hơn maximum {}", n, lim)));
+                }
+                if let Some(lim) = snum(s, "exclusiveMinimum").filter(|l| x <= *l) {
+                    self.push(path, steps, tf(format!("{} phải lớn hơn {}", n, lim)));
+                }
+                if let Some(lim) = snum(s, "exclusiveMaximum").filter(|l| x >= *l) {
+                    self.push(path, steps, tf(format!("{} phải nhỏ hơn {}", n, lim)));
+                }
+                if let Some(d) = snum(s, "multipleOf").filter(|d| *d > 0.0) {
+                    let q = x / d;
+                    if (q - q.round()).abs() > 1e-9 {
+                        self.push(path, steps, tf(format!("{} không chia hết cho {}", n, d)));
+                    }
+                }
+            }
+            Value::Str(st) => {
+                let len = st.chars().count() as f64;
+                if let Some(lim) = snum(s, "minLength").filter(|l| len < *l) {
+                    self.push(path, steps, tf(format!("Chuỗi dài {} ký tự, cần ít nhất {}", len, lim)));
+                }
+                if let Some(lim) = snum(s, "maxLength").filter(|l| len > *l) {
+                    self.push(path, steps, tf(format!("Chuỗi dài {} ký tự, tối đa {}", len, lim)));
+                }
+                if let Some(Value::Str(pat)) = sget(s, "pattern") {
+                    let re = self.res.entry(pat.clone()).or_insert_with(|| regex::Regex::new(pat).ok()).clone();
+                    match re {
+                        Some(re) if !re.is_match(st) => self.push(path, steps, tf(format!("Không khớp pattern {}", pat))),
+                        Some(_) => {}
+                        None => self.push(path, steps, tf(format!("pattern không hợp lệ (cú pháp regex của Rust): {}", pat))),
+                    }
+                }
+            }
+            Value::Arr(a) => {
+                let len = a.len() as f64;
+                if let Some(lim) = snum(s, "minItems").filter(|l| len < *l) {
+                    self.push(path, steps, tf(format!("Mảng có {} phần tử, cần ít nhất {}", len, lim)));
+                }
+                if let Some(lim) = snum(s, "maxItems").filter(|l| len > *l) {
+                    self.push(path, steps, tf(format!("Mảng có {} phần tử, tối đa {}", len, lim)));
+                }
+                if matches!(sget(s, "uniqueItems"), Some(Value::Bool(true))) {
+                    'outer: for i in 0..a.len() {
+                        for j in 0..i {
+                            if json_eq(&a[i], &a[j]) {
+                                self.push(path, steps, tf(format!("Phần tử [{}] trùng với [{}] (uniqueItems)", i, j)));
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                // prefixItems (2020-12) or items as an array (older drafts) for the first items.
+                let prefix: &[Value] = match (sget(s, "prefixItems"), sget(s, "items")) {
+                    (Some(Value::Arr(p)), _) => p,
+                    (_, Some(Value::Arr(p))) => p,
+                    _ => &[],
+                };
+                let rest = match sget(s, "items") {
+                    Some(x @ (Value::Obj(_) | Value::Bool(_))) => Some(x),
+                    _ => match sget(s, "additionalItems") {
+                        Some(x @ (Value::Obj(_) | Value::Bool(_))) if !prefix.is_empty() => Some(x),
+                        _ => None,
+                    },
+                };
+                for (i, x) in a.iter().enumerate() {
+                    let sub = if i < prefix.len() { Some(&prefix[i]) } else { rest };
+                    if let Some(sub) = sub {
+                        let len = path.len();
+                        let _ = write!(path, "[{i}]");
+                        steps.push(i as u32);
+                        self.check(x, sub, path, steps, depth + 1);
+                        steps.pop();
+                        path.truncate(len);
+                    }
+                }
+                if let Some(c) = sget(s, "contains") {
+                    if !a.iter().any(|x| self.count(x, c, depth + 1) == 0) {
+                        self.push(path, steps, t("Không phần tử nào thoả “contains”").to_string());
+                    }
+                }
+            }
+            Value::Obj(o) => {
+                let len = o.len() as f64;
+                if let Some(lim) = snum(s, "minProperties").filter(|l| len < *l) {
+                    self.push(path, steps, tf(format!("Có {} khoá, cần ít nhất {}", len, lim)));
+                }
+                if let Some(lim) = snum(s, "maxProperties").filter(|l| len > *l) {
+                    self.push(path, steps, tf(format!("Có {} khoá, tối đa {}", len, lim)));
+                }
+                if let Some(Value::Arr(req)) = sget(s, "required") {
+                    for r in req {
+                        if let Value::Str(k) = r {
+                            if !o.iter().any(|(x, _)| x == k) {
+                                self.push(path, steps, tf(format!("Thiếu khoá bắt buộc “{}”", k)));
+                            }
+                        }
+                    }
+                }
+                let props = match sget(s, "properties") {
+                    Some(Value::Obj(p)) => p.as_slice(),
+                    _ => &[],
+                };
+                let pats: Vec<(&String, &'a Value)> = match sget(s, "patternProperties") {
+                    Some(Value::Obj(p)) => p.iter().map(|(k, v)| (k, v)).collect(),
+                    _ => vec![],
+                };
+                let extra = sget(s, "additionalProperties");
+                for (i, (k, x)) in o.iter().enumerate() {
+                    let len = path.len();
+                    path.push_str(&key_step(k));
+                    steps.push(i as u32);
+                    let mut known = false;
+                    if let Some((_, sub)) = props.iter().find(|(pk, _)| pk == k) {
+                        known = true;
+                        self.check(x, sub, path, steps, depth + 1);
+                    }
+                    for (pat, sub) in &pats {
+                        let re = self.res.entry((*pat).clone()).or_insert_with(|| regex::Regex::new(pat).ok()).clone();
+                        if re.is_some_and(|re| re.is_match(k)) {
+                            known = true;
+                            self.check(x, sub, path, steps, depth + 1);
+                        }
+                    }
+                    if !known {
+                        match extra {
+                            Some(Value::Bool(false)) => self.push(path, steps, tf(format!("Khoá “{}” không được phép (additionalProperties: false)", k))),
+                            Some(sub @ Value::Obj(_)) => self.check(x, sub, path, steps, depth + 1),
+                            _ => {}
+                        }
+                    }
+                    steps.pop();
+                    path.truncate(len);
+                }
+            }
+            _ => {}
+        }
+        // Combinators.
+        if let Some(Value::Arr(all)) = sget(s, "allOf") {
+            for sub in all {
+                self.check(v, sub, path, steps, depth + 1);
+            }
+        }
+        if let Some(Value::Arr(any)) = sget(s, "anyOf") {
+            if !any.is_empty() && !any.iter().any(|sub| self.count(v, sub, depth + 1) == 0) {
+                self.push(path, steps, tf(format!("Không khớp schema nào trong anyOf ({} lựa chọn)", any.len())));
+            }
+        }
+        if let Some(Value::Arr(one)) = sget(s, "oneOf") {
+            let ok = one.iter().filter(|sub| self.count(v, sub, depth + 1) == 0).count();
+            if ok != 1 {
+                self.push(path, steps, tf(format!("Khớp {} schema trong oneOf, cần đúng 1", ok)));
+            }
+        }
+        if let Some(sub) = sget(s, "not") {
+            if self.count(v, sub, depth + 1) == 0 {
+                self.push(path, steps, t("Khớp schema trong “not”").to_string());
+            }
+        }
+    }
+}
+
+/// Validates `doc` against `schema` (JSON Schema, a practical subset: type, enum, const,
+/// properties, required, additionalProperties, patternProperties, items / prefixItems,
+/// min/max(Length|Items|Properties), minimum / maximum / exclusive*, multipleOf, pattern,
+/// uniqueItems, contains, allOf / anyOf / oneOf / not, local $ref). Unknown keywords
+/// (format, $id, title…) are ignored. The first `cap` errors and the number of errors.
+pub fn validate_schema(doc: &Value, schema: &Value, cap: usize) -> Result<(Vec<SchemaErr>, usize), String> {
+    if !matches!(schema, Value::Obj(_) | Value::Bool(_)) {
+        return Err(t("Schema phải là một đối tượng JSON (hoặc true / false)").to_string());
+    }
+    let mut c = Checker { root: schema, out: Vec::new(), total: 0, cap, res: std::collections::HashMap::new() };
+    c.check(doc, schema, &mut String::from("$"), &mut Vec::new(), 0);
+    Ok((c.out, c.total))
+}
+
 // ---------- query (JSONPath subset) ----------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2427,6 +2932,7 @@ enum View {
     Code,
     Stats,
     Diff,
+    Schema,
 }
 
 /// Where an opened file goes.
@@ -2435,6 +2941,7 @@ enum Dest {
     Editor,
     Csv,
     Diff,
+    Schema,
 }
 
 /// Which differences the diff list shows.
@@ -2448,6 +2955,10 @@ enum DiffShow {
 
 /// Differences kept for the list.
 const DIFF_CAP: usize = 20_000;
+/// Schema errors kept for the list.
+const SCHEMA_CAP: usize = 20_000;
+
+type SchemaOut = Result<(Arc<Vec<SchemaErr>>, usize), String>;
 
 type DiffOut = Result<(Arc<Vec<DiffItem>>, (usize, usize, usize)), String>;
 
@@ -2558,6 +3069,9 @@ enum Act {
     Unescape,
     FromCsv,
     Repair,
+    Flatten,
+    Unflatten,
+    SortArrays,
 }
 
 type Rows = Arc<Vec<Box<[u32]>>>;
@@ -2630,6 +3144,14 @@ pub struct State {
     diff_edited: Option<Instant>,
     diff_res: Bg<(u64, u64), DiffOut>,
     diff_show: DiffShow,
+    /// "Sort arrays": the dotted key and the direction.
+    sort_key: String,
+    sort_desc: bool,
+    /// The schema to validate against, its version and when it was last typed in.
+    schema_text: String,
+    schema_gen: u64,
+    schema_edited: Option<Instant>,
+    schema_res: Bg<(u64, u64), SchemaOut>,
 }
 
 impl Default for State {
@@ -2664,6 +3186,12 @@ impl Default for State {
             diff_edited: None,
             diff_res: Bg::default(),
             diff_show: DiffShow::All,
+            sort_key: String::new(),
+            sort_desc: false,
+            schema_text: String::new(),
+            schema_gen: 0,
+            schema_edited: None,
+            schema_res: Bg::default(),
         }
     }
 }
@@ -2885,6 +3413,11 @@ impl State {
             if let Some((_, (dest, res))) = self.open_file.done.take() {
                 match res {
                     Ok(s) if dest == Dest::Csv => self.csv_in = s,
+                    Ok(s) if dest == Dest::Schema => {
+                        self.schema_text = s;
+                        self.schema_gen += 1;
+                        self.schema_edited = None;
+                    }
                     Ok(s) if dest == Dest::Diff => {
                         self.diff_b = s;
                         self.diff_gen += 1;
@@ -2924,6 +3457,7 @@ impl State {
             return;
         }
         let (indent, flatten, delim) = (self.s.indent, self.s.flatten, self.s.in_delim.ch());
+        let (sort_key, sort_desc) = (self.sort_key.trim().to_string(), self.sort_desc);
         self.seq += 1;
         self.action.start(ctx, self.seq, move || {
             let (label, res) = match act {
@@ -2940,6 +3474,24 @@ impl State {
                 Act::Escape => (t("Đã chuyển thành chuỗi JSON"), Ok(escape_string(&text))),
                 Act::Unescape => (t("Đã lấy nội dung chuỗi"), unescape_string(&text).map_err(|e| e.describe())),
                 Act::FromCsv => (t("Đã chuyển CSV sang JSON"), from_csv(&text, delim, flatten).map(|v| to_text(&v, indent))),
+                Act::Flatten => (t("Đã làm phẳng khoá"), parse(&text).map(|v| to_text(&flatten_keys(&v), indent)).map_err(|e| e.describe())),
+                Act::Unflatten => {
+                    let r = parse(&text).map_err(|e| e.describe()).and_then(|v| unflatten_keys(&v)).map(|v| to_text(&v, indent));
+                    (t("Đã dựng lại cấu trúc lồng"), r)
+                }
+                Act::SortArrays => {
+                    let r = parse(&text).map_err(|e| e.describe()).and_then(|mut v| {
+                        let n = sort_arrays(&mut v, &sort_key, sort_desc);
+                        if n == 0 {
+                            return Err(if sort_key.is_empty() { t("Không có mảng giá trị đơn nào để sắp xếp").to_string() } else { tf(format!("Không có mảng đối tượng nào có khoá “{}”", sort_key)) });
+                        }
+                        Ok((n, to_text(&v, indent)))
+                    });
+                    return match r {
+                        Ok((n, s)) => (tf(format!("Đã sắp xếp {} mảng", n)), Ok(s)),
+                        Err(e) => (String::new(), Err(e)),
+                    };
+                }
                 Act::Repair => {
                     return match repair(&text, indent) {
                         Ok((s, fixes)) if fixes.is_empty() => (t("JSON đã hợp lệ: chỉ định dạng lại").to_string(), Ok(s)),
@@ -3096,6 +3648,9 @@ impl State {
                         .clicked()
                     {
                         act = Some(Act::Repair);
+                    }
+                    if let Some(a) = self.transform_menu(ui, p) {
+                        act = Some(a);
                     }
                     kit::tb_sep(ui, p);
                     if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).clicked() {
@@ -3326,7 +3881,7 @@ impl State {
 
     fn view_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         egui::ScrollArea::horizontal().id_salt("tbj-tabs").auto_shrink([false, true]).show(ui, |ui| {
-            kit::tabs(ui, p, &mut self.s.view, &[(View::Tree, t("Cây")), (View::Query, t("Truy vấn")), (View::Csv, "CSV"), (View::Code, t("Sinh mã")), (View::Diff, t("So sánh")), (View::Stats, t("Thống kê"))]);
+            kit::tabs(ui, p, &mut self.s.view, &[(View::Tree, t("Cây")), (View::Query, t("Truy vấn")), (View::Csv, "CSV"), (View::Code, t("Sinh mã")), (View::Diff, t("So sánh")), (View::Schema, "Schema"), (View::Stats, t("Thống kê"))]);
         });
         ui.add_space(8.0);
         if self.s.view == View::Csv {
@@ -3344,6 +3899,7 @@ impl State {
             View::Code => self.code_ui(ui, p, &g),
             View::Stats => self.stats_ui(ui, p, &g),
             View::Diff => self.diff_ui(ui, p, &g),
+            View::Schema => self.schema_ui(ui, p, &g),
             View::Csv => {}
         }
     }
@@ -4159,6 +4715,233 @@ impl State {
         }
     }
 
+    // ---------- transform menu ----------
+
+    /// The "Transform" button: flatten / unflatten keys and sort arrays (by a key or by value).
+    fn transform_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Act> {
+        let b = kit::btn(ui, p, "sliders", t("Biến đổi")).on_hover_text(t("Làm phẳng khoá a.b.c, dựng lại cấu trúc lồng, sắp xếp mảng"));
+        let mut act = None;
+        egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(340.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(t("Khoá dạng a.b.c")).family(crate::theme::semibold()));
+            ui.horizontal(|ui| {
+                if kit::btn(ui, p, "collapse", t("Làm phẳng")).on_hover_text(t("{\"a\":{\"b\":[1]}} → {\"a.b.0\": 1} (có thể hoàn tác)")).clicked() {
+                    act = Some(Act::Flatten);
+                }
+                if kit::btn(ui, p, "brackets", t("Bỏ làm phẳng")).on_hover_text(t("{\"a.b.0\": 1} → {\"a\":{\"b\":[1]}}; khoá 0..n thành mảng")).clicked() {
+                    act = Some(Act::Unflatten);
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new(t("Sắp xếp mảng")).family(crate::theme::semibold()));
+            ui.horizontal(|ui| {
+                egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                    ui.set_height(28.0);
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.sort_key).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text(t("khoá, vd. price hoặc author.name")).desired_width(190.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        act = Some(Act::SortArrays);
+                    }
+                });
+                kit::seg(ui, p, &mut self.sort_desc, &[(false, "A→Z"), (true, "Z→A")]);
+            });
+            if ui.add_sized([ui.available_width(), 30.0], kit::primary(t("Sắp xếp"), p)).clicked() {
+                act = Some(Act::SortArrays);
+            }
+            ui.label(RichText::new(t("Có khoá: sắp các mảng đối tượng theo giá trị ở khoá đó (thiếu khoá xếp cuối). Để trống: sắp các mảng giá trị đơn. Áp dụng ở mọi cấp, có thể hoàn tác.")).size(11.5).color(p.fg3));
+        });
+        if act.is_some() {
+            egui::Popup::close_all(ui.ctx());
+        }
+        act
+    }
+
+    // ---------- schema validation ----------
+
+    fn schema_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let ctx = ui.ctx().clone();
+        let (mut open, mut clear, mut gen_from_doc) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(RichText::new("JSON Schema").family(crate::theme::semibold()).size(13.0));
+            ui.label(RichText::new(t("kiểm tra nội dung ô soạn thảo theo schema")).size(12.0).color(p.fg3));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.schema_text.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá schema")).clicked() {
+                    clear = true;
+                }
+                if kit::btn(ui, p, "zap", t("Sinh từ tài liệu")).on_hover_text(t("Tạo schema từ JSON hiện tại làm điểm bắt đầu")).clicked() {
+                    gen_from_doc = true;
+                }
+                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                    open = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let box_h = (ui.available_height() * 0.34).clamp(90.0, 260.0);
+        if self.schema_text.len() > LARGE {
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "file", 15.0, p.accent);
+                    ui.label(RichText::new(tf(format!("Schema lớn ({}): đã nạp, không hiện để giữ mượt.", human_bytes(self.schema_text.len())))).size(12.5).color(p.fg2));
+                });
+            });
+        } else {
+            let mut changed = false;
+            let pal = *p;
+            let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
+                let mut job = highlight(buf.as_str(), &pal);
+                job.wrap.max_width = f32::INFINITY;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+                let w = ui.available_width();
+                egui::ScrollArea::both().id_salt("tbj-schema-in").auto_shrink(false).max_height(box_h).min_scrolled_height(box_h).show(ui, |ui| {
+                    let r = ui.add(
+                        egui::TextEdit::multiline(&mut self.schema_text)
+                            .font(egui::FontId::monospace(MONO))
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .hint_text(t("Dán JSON Schema vào đây, ví dụ {\"type\": \"object\", \"required\": [\"id\"]}…"))
+                            .desired_width(f32::INFINITY)
+                            .min_size(Vec2::new(w - 8.0, box_h - 4.0))
+                            .layouter(&mut lay),
+                    );
+                    changed = r.changed();
+                });
+            });
+            if changed {
+                self.schema_gen += 1;
+                self.schema_edited = Some(Instant::now());
+            }
+        }
+        if open {
+            self.open(&ctx, Dest::Schema);
+        }
+        if clear {
+            self.schema_text.clear();
+            self.schema_gen += 1;
+            self.schema_edited = None;
+        }
+        if gen_from_doc {
+            self.schema_text = codegen(&g.doc, Lang::Schema, self.s.root.trim());
+            self.schema_gen += 1;
+            self.schema_edited = None;
+        }
+        ui.add_space(8.0);
+        if self.schema_text.trim().is_empty() {
+            kit::empty_state(
+                ui,
+                p,
+                "check",
+                RichText::new(t("Kiểm tra theo JSON Schema")).size(15.0).color(p.fg),
+                t("Dán hoặc mở một schema, hoặc bấm \"Sinh từ tài liệu\". Hỗ trợ: type, required, properties, items, enum, const, min/max, pattern, anyOf/oneOf/allOf, $ref nội bộ."),
+                |_| {},
+            );
+            return;
+        }
+        let key = (g.gen, self.schema_gen);
+        self.schema_res.poll();
+        if !self.schema_res.has(&key) {
+            let waited = self.schema_edited.map(|t| t.elapsed());
+            let delay = Duration::from_millis(if self.schema_text.len() < 64 * 1024 { 200 } else { 500 });
+            match waited {
+                Some(w) if w < delay => ctx.request_repaint_after(delay - w),
+                _ => {
+                    let (doc, st) = (g.doc.clone(), self.schema_text.clone());
+                    self.schema_res.start(&ctx, key, move || {
+                        let schema = parse(&st).map_err(|e| format!("Schema — {}", e.describe()))?;
+                        let (errs, total) = validate_schema(&doc, &schema, SCHEMA_CAP)?;
+                        Ok((Arc::new(errs), total))
+                    });
+                }
+            }
+        }
+        let busy = self.schema_res.busy() || !self.schema_res.has(&key);
+        let Some(res) = self.schema_res.get().cloned() else {
+            kit::loading(ui, p, t("Đang kiểm tra…"));
+            return;
+        };
+        let (errs, total) = match res {
+            Err(e) => {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "alert", 14.0, red(p));
+                    ui.label(RichText::new(e).size(12.5).color(red(p)));
+                });
+                return;
+            }
+            Ok(x) => x,
+        };
+        let mut report = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if total == 0 {
+                icons::show(ui, "ok", 15.0, kit::GREEN);
+                ui.label(RichText::new(t("Tài liệu hợp lệ theo schema")).strong());
+            } else {
+                icons::show(ui, "alert", 15.0, red(p));
+                ui.label(RichText::new(tf(format!("{} lỗi", group(total)))).strong().color(red(p)));
+                if kit::btn(ui, p, "copy", t("Sao chép báo cáo")).on_hover_text(t("Mỗi lỗi một dòng: đường dẫn và lý do")).clicked() {
+                    report = true;
+                }
+            }
+            if busy {
+                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+            }
+        });
+        if total == 0 {
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Từ khoá chưa hỗ trợ (format, if/then, dependent*, $ref ra ngoài…) được bỏ qua.")).size(12.0).color(p.fg3));
+            return;
+        }
+        if report {
+            let mut s = String::new();
+            for e in errs.iter() {
+                let _ = writeln!(s, "{}: {}", e.path, e.msg);
+            }
+            copy(&ctx, s, t("Đã sao chép báo cáo"));
+        }
+        if errs.len() < total {
+            ui.label(RichText::new(tf(format!("Chỉ liệt kê {} lỗi đầu tiên.", group(errs.len())))).size(12.0).color(p.fg3));
+        }
+        ui.add_space(4.0);
+        let row_h = 26.0;
+        let mut reveal = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("tbj-schema").auto_shrink(false).show_rows(ui, row_h, errs.len(), |ui, range| {
+            let w = ui.available_width();
+            for i in range {
+                let e = &errs[i];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                if ui.rect_contains_pointer(rect) {
+                    ui.painter().rect_filled(rect, 4.0, p.bg2);
+                }
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+                icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(14.0)), "alert", 13.0, red(p));
+                let pw = (w * 0.36).max(110.0);
+                let font = egui::FontId::monospace(12.0);
+                let pt = kit::elide_with(&e.path, pw - 30.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x));
+                ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, pt, font.clone(), p.fg2);
+                let painter = ui.painter().with_clip_rect(egui::Rect::from_x_y_ranges(rect.left() + pw..=rect.right() - 4.0, rect.y_range()));
+                painter.text(egui::pos2(rect.left() + pw, rect.center().y), egui::Align2::LEFT_CENTER, &e.msg, egui::FontId::proportional(12.5), p.fg);
+                let resp = resp.on_hover_text(format!("{} — {}\n{}", e.path, e.msg, t("bấm để xem trong cây")));
+                if resp.clicked() {
+                    reveal = Some(e.steps.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép đường dẫn")).clicked() {
+                        copy(&ctx, e.path.clone(), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(s) = reveal {
+            self.reveal(&s);
+        }
+    }
+
     // ---------- stats ----------
 
     fn stats_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
@@ -4525,6 +5308,95 @@ mod tests {
         assert_eq!(get("$.items.properties.a"), vec![r#"{"type":"number"}"#]);
         assert_eq!(get("$.items.properties.c"), vec![r#"{"type":"null"}"#]);
         assert_eq!(get("$.items.required"), vec![r#"["a"]"#]);
+    }
+
+    #[test]
+    fn flatten_and_unflatten_keys() {
+        let d = p(r#"{"a": {"b": [1, {"c": true}], "e": {}}, "x": "y", "z": []}"#);
+        let f = flatten_keys(&d);
+        assert_eq!(to_text(&f, Indent::Min), r#"{"a.b.0":1,"a.b.1.c":true,"a.e":{},"x":"y","z":[]}"#);
+        assert_eq!(unflatten_keys(&f).unwrap(), d);
+        assert_eq!(flatten_keys(&p("5")), p("5"));
+        assert_eq!(to_text(&flatten_keys(&p("[[1],2]")), Indent::Min), r#"{"0.0":1,"1":2}"#);
+        // Keys 0..n become an array only when complete; "01" is not an index.
+        assert_eq!(to_text(&unflatten_keys(&p(r#"{"l.1": "b", "l.0": "a", "m.0": 1, "m.2": 2, "n.01": 3}"#)).unwrap(), Indent::Min), r#"{"l":["a","b"],"m":{"0":1,"2":2},"n":{"01":3}}"#);
+        assert!(unflatten_keys(&p(r#"{"a": 1, "a.b": 2}"#)).is_err());
+        assert!(unflatten_keys(&p(r#"{"a.b": 2, "a": 1}"#)).is_err());
+        assert!(unflatten_keys(&p("[1]")).is_err());
+    }
+
+    #[test]
+    fn sorts_arrays() {
+        let mut d = p(r#"{"items": [{"n": "b", "p": 10}, {"n": "A", "p": 2}, {"x": 1}, {"n": "c", "p": 2.5}], "tags": ["z", "a"]}"#);
+        assert_eq!(sort_arrays(&mut d, "p", false), 1);
+        assert_eq!(to_text(&d, Indent::Min), r#"{"items":[{"n":"A","p":2},{"n":"c","p":2.5},{"n":"b","p":10},{"x":1}],"tags":["z","a"]}"#);
+        assert_eq!(sort_arrays(&mut d, "n", true), 1);
+        assert_eq!(to_text(&d, Indent::Min), r#"{"items":[{"n":"c","p":2.5},{"n":"b","p":10},{"n":"A","p":2},{"x":1}],"tags":["z","a"]}"#);
+        assert_eq!(sort_arrays(&mut d, "", false), 1);
+        assert!(to_text(&d, Indent::Min).ends_with(r#""tags":["a","z"]}"#));
+        let mut nested = p(r#"[{"a": {"k": 3}}, {"a": {"k": 1}}]"#);
+        assert_eq!(sort_arrays(&mut nested, "a.k", false), 1);
+        assert_eq!(to_text(&nested, Indent::Min), r#"[{"a":{"k":1}},{"a":{"k":3}}]"#);
+        let mut mixed = p(r#"[3, "b", null, 1, true]"#);
+        sort_arrays(&mut mixed, "", false);
+        assert_eq!(to_text(&mixed, Indent::Min), r#"[null,true,1,3,"b"]"#);
+        assert_eq!(sort_arrays(&mut p("[1, 2]"), "k", false), 0);
+    }
+
+    fn errs(doc: &str, schema: &str) -> Vec<String> {
+        let (v, n) = validate_schema(&p(doc), &p(schema), 100).unwrap();
+        assert_eq!(v.len(), n);
+        v.iter().map(|e| format!("{}: {}", e.path, e.msg)).collect()
+    }
+
+    #[test]
+    fn validates_against_schema() {
+        let schema = r##"{
+          "type": "object",
+          "required": ["id", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"type": "integer", "minimum": 1},
+            "name": {"type": "string", "minLength": 2, "pattern": "^[A-Z]"},
+            "role": {"enum": ["admin", "user"]},
+            "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 2, "uniqueItems": true},
+            "price": {"type": "number", "exclusiveMaximum": 100, "multipleOf": 0.5},
+            "owner": {"$ref": "#/$defs/person"}
+          },
+          "$defs": {"person": {"type": "object", "required": ["email"]}}
+        }"##;
+        assert!(errs(r#"{"id": 1, "name": "Ann", "role": "user", "tags": ["a"], "price": 2.5, "owner": {"email": "x"}}"#, schema).is_empty());
+        let e = errs(r#"{"id": 0.5, "name": "a", "role": "boss", "tags": ["a", "a", 3], "price": 100, "owner": {}, "extra": 1}"#, schema);
+        let has = |needle: &str| assert!(e.iter().any(|x| x.contains(needle)), "{needle} not in {e:#?}");
+        has("$.id: Sai kiểu: cần integer, đang là number");
+        has("$.name: Chuỗi dài 1 ký tự, cần ít nhất 2");
+        has("$.name: Không khớp pattern ^[A-Z]");
+        has("$.role: Không thuộc enum");
+        has("$.tags: Mảng có 3 phần tử, tối đa 2");
+        has("$.tags: Phần tử [1] trùng với [0]");
+        has("$.tags[2]: Sai kiểu: cần string, đang là integer");
+        has("$.price: 100 phải nhỏ hơn 100");
+        has("$.owner: Thiếu khoá bắt buộc “email”");
+        has("$.extra: Khoá “extra” không được phép");
+        assert!(errs("{}", schema).iter().any(|x| x.contains("“id”")));
+        // Steps point at the node in the document.
+        let (v, _) = validate_schema(&p(r#"{"a": 1, "b": [true, "x"]}"#), &p(r#"{"properties": {"b": {"items": {"type": "boolean"}}}}"#), 10).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].path.as_str(), v[0].steps.clone()), ("$.b[1]", vec![1, 1]));
+        // Combinators, const, integers written as 2.0, true / false schemas.
+        assert!(errs("2.0", r#"{"type": "integer"}"#).is_empty());
+        assert_eq!(errs("5", r#"{"anyOf": [{"type": "string"}, {"maximum": 3}]}"#).len(), 1);
+        assert!(errs("5", r#"{"anyOf": [{"type": "string"}, {"maximum": 9}]}"#).is_empty());
+        assert_eq!(errs("5", r#"{"oneOf": [{"type": "number"}, {"type": "integer"}]}"#).len(), 1);
+        assert_eq!(errs(r#""x""#, r#"{"not": {"type": "string"}}"#).len(), 1);
+        assert_eq!(errs(r#"{"a": 1}"#, r#"{"const": {"a": 1.0}}"#).len(), 0);
+        assert_eq!(errs("1", "false").len(), 1);
+        assert!(errs("1", "true").is_empty());
+        assert_eq!(errs("[1, 2]", r#"{"contains": {"type": "string"}}"#).len(), 1);
+        assert_eq!(errs(r#"{"x-1": "a"}"#, r#"{"patternProperties": {"^x-": {"type": "integer"}}, "additionalProperties": false}"#).len(), 1);
+        assert!(validate_schema(&p("1"), &p("[1]"), 10).is_err());
+        // A $ref loop stops.
+        assert!(!errs("1", r##"{"$ref": "#"}"##).is_empty());
     }
 
     #[test]
