@@ -703,28 +703,20 @@ fn conn_merge(existing: Option<&str>, conn: &str, entry: Value) -> (String, bool
     (serde_json::to_string(&v).unwrap_or_default(), ok)
 }
 
-/// Writes one connection's entry of a per-connection file (never in screenshot runs).
+/// Writes one connection's entry of a per-connection file (never in screenshot runs). A failed
+/// write leaves the file as it was; the next save tries again.
 fn conn_save(path: std::path::PathBuf, conn: &str, entry: Value) {
-    // Screenshot runs never write settings.
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
-        return;
-    }
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let existing = std::fs::read_to_string(&path).ok();
-    let (out, ok) = conn_merge(existing.as_deref(), conn, entry);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if !ok {
-        // A damaged file is kept aside, not overwritten.
-        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        // Not swapped in (something holds the file open): written in place instead.
-        let _ = std::fs::write(&path, out);
-        let _ = std::fs::remove_file(&tmp);
+    let _ = conn_write(path, conn, entry);
+}
+
+/// The text of a per-connection file from its read result: None when there is no file yet. Any
+/// other read error (locked, not UTF-8, no access) is an error, so the caller does not rewrite
+/// the file with only its own entry and lose the other connections' data.
+fn conn_existing(read: std::io::Result<String>, path: &std::path::Path) -> Result<Option<String>, String> {
+    match read {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -2062,13 +2054,22 @@ fn conn_write(path: std::path::PathBuf, conn: &str, entry: Value) -> Result<(), 
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return Ok(());
     }
-    let existing = std::fs::read_to_string(&path).ok();
+    conn_write_to(&path, conn, entry)
+}
+
+/// `conn_write` without the screenshot check. Writes are one at a time (the read-merge-write
+/// would otherwise drop a concurrent writer's entry). Nothing is written when the file cannot be
+/// read, or when a damaged file cannot be kept aside first.
+fn conn_write_to(path: &std::path::Path, conn: &str, entry: Value) -> Result<(), String> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = conn_existing(std::fs::read_to_string(path), path)?;
     let (out, ok) = conn_merge(existing.as_deref(), conn, entry);
     if !ok {
         // A damaged file is kept aside, not overwritten.
-        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+        std::fs::copy(path, path.with_extension("json.bak")).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    crate::theme::write_atomic(&path, &out)
+    crate::theme::write_atomic(path, &out)
 }
 
 /// Writes one connection's saved searches (never in screenshot runs).
@@ -2355,7 +2356,7 @@ fn json_tree(ui: &mut egui::Ui, o: &TreeOpts, id: egui::Id, key: &str, path: &st
             let brief = if v.is_object() { format!("{{{n}}}") } else { format!("[{n}]") };
             let r = ui.add(egui::Label::new(RichText::new(brief).monospace().size(11.5).color(p.fg3)).sense(egui::Sense::click()));
             r.context_menu(|ui| {
-                if ui.button(crate::i18n::t("Sao chép JSON")).clicked() {
+                if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép JSON")).clicked() {
                     ui.ctx().copy_text(serde_json::to_string_pretty(v).unwrap_or_default());
                     ui.close();
                 }
@@ -2802,8 +2803,11 @@ impl EsView {
         }
         let mut act = None;
         // Auto refresh of the overview and the node list (only while one of them is shown).
+        // Paused while the window is minimised: nobody sees the numbers, and the cluster is not
+        // asked. Restoring the window repaints, which picks the refresh up again.
         let live = matches!(self.view, View::Cluster | View::Nodes);
-        if live && self.auto_secs > 0 {
+        let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
+        if live && self.auto_secs > 0 && !minimised {
             if auto_due(self.auto_last.elapsed(), self.auto_secs, self.busy()) {
                 self.refresh_live(ctx);
             }
@@ -2830,7 +2834,7 @@ impl EsView {
             kit::tabs(ui, p, &mut view, &[(View::Cluster, crate::i18n::t("Tổng quan")), (View::Nodes, "Node"), (View::Indices, "Index"), (View::Search, crate::i18n::t("Tìm kiếm")), (View::Rest, "Console"), (View::Manage, crate::i18n::t("Quản lý"))]);
             self.view = view;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
                     self.reload(ctx);
                 }
                 kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
@@ -2857,7 +2861,7 @@ impl EsView {
                     }
                 }
                 if self.busy() {
-                    ui.spinner();
+                    kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
                 }
             });
         });
@@ -2987,7 +2991,7 @@ impl EsView {
                                 }
                                 let busy = self.explain.as_ref().is_some_and(|(x, _)| x == r) && self.explain_req.is_some();
                                 if busy {
-                                    ui.spinner();
+                                    kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
                                 } else if kit::btn(ui, p, "", t("Giải thích")).on_hover_text(t("Hỏi cluster vì sao shard này chưa được gán (GET /_cluster/allocation/explain, chỉ đọc)")).clicked() {
                                     explain_click = Some(r.clone());
                                 }
@@ -3477,7 +3481,7 @@ impl EsView {
         let h = match &self.s_hist {
             None if self.s_hist_req.is_some() => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
                     ui.label(RichText::new(t("Đang vẽ biểu đồ theo thời gian…")).size(12.0).color(p.fg3));
                 });
                 return;
@@ -3503,7 +3507,7 @@ impl EsView {
                 ui.label(RichText::new(crate::i18n::tf(format!("mỗi cột {iv}"))).size(11.5).color(p.fg3));
             }
             if self.s_hist_req.is_some() {
-                ui.spinner();
+                kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
         });
         if h.buckets.is_empty() {
@@ -3576,7 +3580,7 @@ impl EsView {
                     }
                     if !aliases.is_empty() {
                         ui.separator();
-                        ui.label(RichText::new("ALIAS").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                        ui.label(RichText::new(crate::i18n::t("ALIAS")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
                         for a in &aliases {
                             if ui.selectable_label(self.s_index == *a, a).clicked() {
                                 self.s_index = a.clone();
@@ -3685,7 +3689,7 @@ impl EsView {
                 }
             }
             if self.s_req.is_some() || self.s_fields_req.is_some() {
-                ui.spinner();
+                kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
             ui.label(RichText::new(&msg).size(12.0).color(p.fg2));
             if total > 0 {
@@ -3805,7 +3809,7 @@ impl EsView {
                             kit::badge(ui, p, &format!("qb {}", s.qb.len())).on_hover_text(t("Có điều kiện của bộ dựng truy vấn"));
                         }
                         if self.s_saved_del == Some(k) {
-                            if ui.add(egui::Button::new(RichText::new(t("Xoá?")).size(11.5).color(Color32::WHITE)).fill(health_color(p, "red"))).clicked() {
+                            if kit::danger_btn(ui, p, "", t("Xoá?")).clicked() {
                                 del = Some(k);
                             }
                         } else if kit::icon_btn(ui, p, "trash", t("Xoá (nhấp lần nữa để xác nhận)")).clicked() {
@@ -4257,7 +4261,7 @@ impl EsView {
                 match &edit_in {
                     Some(ix) => {
                         if self.doc_req.is_some() {
-                            ui.spinner();
+                            kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
                         } else if kit::icon_btn(ui, p, "edit", crate::i18n::t("Sửa document…")).clicked() {
                             self.doc_req = Some((ix.clone(), id.clone(), es(ctx, &self.conn, "GET", &format!("/{ix}/_doc/{}", enc(&id)), None)));
                         }
@@ -4602,7 +4606,7 @@ impl EsView {
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::t("KẾT QUẢ")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
             if self.r_req.is_some() {
-                ui.spinner();
+                kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
             let Some(run) = self.r_runs.get(self.r_show) else { return };
             let Some(r) = &run.res else { return };
@@ -4691,7 +4695,7 @@ impl EsView {
         ui.horizontal(|ui| {
             kit::tabs(ui, p, &mut self.mg, &[(Mg::Aliases, "Alias"), (Mg::Templates, "Template"), (Mg::Ilm, "ILM"), (Mg::Snapshots, "Snapshot"), (Mg::Streams, "Data stream")]);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Tải lại")).clicked() {
+                if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới")).clicked() {
                     self.mg_loaded = None;
                     self.snaps = None;
                 }
@@ -4912,7 +4916,7 @@ impl EsView {
                             if ui.small_button(crate::i18n::t("Tìm")).clicked() {
                                 search_in = Some(name.to_string());
                             }
-                            if ui.small_button("Rollover").clicked() {
+                            if ui.small_button(crate::i18n::t("Rollover")).clicked() {
                                 rollover = Some(name.to_string());
                             }
                             if ui.small_button(crate::i18n::t("Xoá")).clicked() {
@@ -4930,7 +4934,7 @@ impl EsView {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("REPOSITORY").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                    ui.label(RichText::new(crate::i18n::t("REPOSITORY")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
                     for (name, v) in &repos {
                         let on = self.snap_repo == **name;
                         if ui.selectable_label(on, format!("{name}  ·  {}", v["type"].as_str().unwrap_or(""))).clicked() && !on {
@@ -5102,7 +5106,7 @@ impl EsView {
                         Some(Ok(list)) => {
                             let (only_a, only_b, changed) = diff_counts(list);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("MAPPING").size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                                ui.label(RichText::new(crate::i18n::t("MAPPING")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
                                 ui.label(RichText::new(crate::i18n::tf(format!("{only_a} chỉ ở {a} · {only_b} chỉ ở {b} · {changed} khác kiểu"))).size(12.0).color(p.fg2));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.checkbox(only_diff, crate::i18n::t("Chỉ khác biệt"));
@@ -5168,10 +5172,10 @@ impl EsView {
                         ui.label(crate::i18n::t("Tên"));
                         ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
                         ui.end_row();
-                        ui.label("Shards");
+                        ui.label(crate::i18n::t("Số shard"));
                         ui.add(egui::TextEdit::singleline(shards).desired_width(60.0));
                         ui.end_row();
-                        ui.label("Replicas");
+                        ui.label(crate::i18n::t("Số replica"));
                         ui.add(egui::TextEdit::singleline(replicas).desired_width(60.0));
                         ui.end_row();
                     });
@@ -5187,7 +5191,7 @@ impl EsView {
                             run = Some((crate::i18n::tf(format!("Tạo {}", name.trim())), "PUT".into(), format!("/{}", name.trim()), Some(body.to_string())));
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5199,11 +5203,11 @@ impl EsView {
                     ui.label(text.as_str());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new(label.as_str()).color(Color32::WHITE)).fill(health_color(p, "red"))).clicked() {
+                        if kit::danger_btn(ui, p, "", label.as_str()).clicked() {
                             run = Some((format!("{label} {path}"), method.clone(), path.clone(), None));
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5233,7 +5237,7 @@ impl EsView {
                             run = Some((title.clone(), method.clone(), path.trim().to_string(), Some(body.clone())));
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5300,7 +5304,7 @@ impl EsView {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button(crate::i18n::t("Sao chép JSON")).clicked() {
+                        if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép JSON")).clicked() {
                             ui.ctx().copy_text(json.clone());
                         }
                         if ui.button(crate::i18n::t("Đóng")).clicked() {
@@ -5315,11 +5319,11 @@ impl EsView {
                     ui.label(text.as_str());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá")).color(Color32::WHITE)).fill(health_color(p, "red"))).clicked() {
+                        if kit::danger_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                             run = Some((crate::i18n::t("Xoá document").to_string(), method.clone(), path.clone(), Some(body.clone())));
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5477,11 +5481,11 @@ impl EsView {
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Chạy")).color(Color32::WHITE)).fill(health_color(p, "red")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                        if kit::danger_btn(ui, p, "play", crate::i18n::t("Chạy")).clicked() {
                             console_go = Some(reqs.clone());
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5498,7 +5502,7 @@ impl EsView {
                             run = Some((format!("Alias {}", alias.trim()), "POST".into(), "/_aliases".into(), Some(body.to_string())));
                             close = true;
                         }
-                        if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -5824,6 +5828,47 @@ mod tests {
         assert!(!conn_merge(Some("{\"c1\": {\"text\": \"a"), "c2", json!(1)).1);
         assert!(!conn_merge(Some("[1]"), "c2", json!(1)).1);
         assert!(conn_merge(Some("  "), "c2", json!(1)).1);
+    }
+
+    #[test]
+    fn conn_file_read_errors() {
+        let path = std::path::Path::new("x.json");
+        assert_eq!(conn_existing(Ok("{}".into()), path), Ok(Some("{}".into())));
+        // No file yet: written fresh.
+        assert_eq!(conn_existing(Err(std::io::Error::from(std::io::ErrorKind::NotFound)), path), Ok(None));
+        // Locked, not UTF-8, no access: not treated as "no file".
+        for k in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::InvalidData, std::io::ErrorKind::Other] {
+            assert!(conn_existing(Err(std::io::Error::from(k)), path).is_err());
+        }
+    }
+
+    #[test]
+    fn conn_file_write() {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("devsuite-es-conn-test-{}-{ms}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("console.json");
+        // New file, then a second connection: both entries kept.
+        conn_write_to(&path, "c1", json!({ "text": "a" })).unwrap();
+        conn_write_to(&path, "c2", json!({ "text": "b" })).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["c1"]["text"] == "a" && v["c2"]["text"] == "b");
+        // A file that is not UTF-8 is a read error: left as it was, nothing written.
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+        assert!(conn_write_to(&path, "c1", json!(1)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xff, 0xfe, 0x00, 0x7b]);
+        // A damaged file is kept aside before it is replaced.
+        std::fs::write(&path, "{\"c2\": ").unwrap();
+        conn_write_to(&path, "c1", json!(2)).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("console.json.bak")).unwrap(), "{\"c2\": ");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["c1"], 2);
+        // A path that is a folder cannot be read: an error, the folder untouched.
+        let sub = dir.join("sub.json");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(conn_write_to(&sub, "c1", json!(1)).is_err());
+        assert!(sub.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

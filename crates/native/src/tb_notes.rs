@@ -228,6 +228,49 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     crate::theme::write_atomic(path, text).map_err(std::io::Error::other)
 }
 
+/// Copies a file that could not be loaded next to it as "….json.bad-<date>-<time>" (with
+/// "-2", "-3"… added when that name is taken), never writing over an earlier copy.
+/// `Ok(None)` when there is no file to keep; `Err` when the copy could not be made, and then
+/// the file must not be written over.
+pub(crate) fn copy_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Write;
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("json").to_string();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{}.bad-{}", ext, stamp) } else { format!("{}.bad-{}-{}", ext, stamp, n) };
+        let bak = path.with_extension(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&bak) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&bak);
+                    return Err(e);
+                }
+                return Ok(Some(bak));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free backup name"))
+}
+
+/// Before the first write over a file that could not be loaded: copies it aside. `Ok` means
+/// writing is allowed; on `Err`, `bad` stays set (and writes stay blocked) until a copy is made.
+fn keep_bad_file(path: &Path, bad: &mut bool) -> Result<(), String> {
+    if !*bad {
+        return Ok(());
+    }
+    copy_aside(path).map_err(|e| e.to_string())?;
+    *bad = false;
+    Ok(())
+}
+
 /// The writer thread: always writes the newest snapshot waiting in the queue. `result` holds
 /// how the last write went (`Ok` or the error) until the page reads it.
 struct Saver {
@@ -1127,6 +1170,10 @@ impl Drop for State {
             s.finish();
         }
         if (self.dirty || self.save_failed) && self.loaded && !no_write() {
+            // An unreadable file is only written over once a copy of it has been kept.
+            if keep_bad_file(&self.path, &mut self.bad_file).is_err() {
+                return;
+            }
             if let Ok(text) = serde_json::to_string_pretty(&self.data) {
                 let _ = write_atomic(&self.path, &text);
             }
@@ -1210,11 +1257,16 @@ impl State {
         if no_write() {
             return;
         }
-        if self.bad_file {
-            // Keep the unreadable file for the user instead of writing over it.
-            let aside = self.path.with_extension(format!("json.bad-{}", now_ms()));
-            let _ = std::fs::copy(&self.path, aside);
-            self.bad_file = false;
+        // Keep the unreadable file for the user instead of writing over it; until the copy
+        // succeeds nothing is written, and the copy is tried again a few seconds later.
+        if let Err(e) = keep_bad_file(&self.path, &mut self.bad_file) {
+            if !self.save_failed {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không sao lưu được tệp ghi chú bị lỗi nên chưa lưu thay đổi: {}", e)));
+            }
+            self.save_failed = true;
+            self.dirty = true;
+            self.last_change = now + 4.0;
+            return;
         }
         let Ok(text) = serde_json::to_string_pretty(&self.data) else { return };
         let saver = self.saver.get_or_insert_with(Saver::start);
@@ -1395,7 +1447,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xóa tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -1459,8 +1511,8 @@ impl State {
             Trashed::Task(x) => x.text.clone(),
         });
         let (title, msg) = match &one {
-            Some(name) => (t("Xóa vĩnh viễn?").to_string(), tf(format!("\"{}\" sẽ bị xóa vĩnh viễn và không thể khôi phục.", name))),
-            None => (t("Dọn sạch thùng rác?").to_string(), tf(format!("{} mục sẽ bị xóa vĩnh viễn và không thể khôi phục.", n))),
+            Some(name) => (t("Xoá vĩnh viễn?").to_string(), tf(format!("\"{}\" sẽ bị xoá vĩnh viễn và không thể khôi phục.", name))),
+            None => (t("Dọn sạch thùng rác?").to_string(), tf(format!("{} mục sẽ bị xoá vĩnh viễn và không thể khôi phục.", n))),
         };
         let mut close = false;
         let r = egui::Modal::new(egui::Id::NULL.with("tb-notes-empty"))
@@ -1473,12 +1525,12 @@ impl State {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let del = ui.add(egui::Button::new(RichText::new(t("Xóa vĩnh viễn")).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
+                        let del = kit::danger_btn(ui, p, "trash", t("Xoá vĩnh viễn"));
                         if del.clicked() {
                             match self.purge_one {
                                 Some(i) => {
                                     self.data.trash.remove(i);
-                                    kit::toast(ctx, kit::Kind::Ok, t("Đã xóa vĩnh viễn"));
+                                    kit::toast(ctx, kit::Kind::Ok, t("Đã xoá vĩnh viễn"));
                                 }
                                 None => {
                                     self.data.trash.clear();
@@ -1488,7 +1540,7 @@ impl State {
                             close = true;
                             self.touch(ctx);
                         }
-                        if kit::btn(ui, p, "", t("Hủy")).clicked() {
+                        if kit::btn(ui, p, "", t("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -2180,7 +2232,7 @@ impl State {
     fn trash_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         if self.data.trash.is_empty() {
-            kit::empty_state(ui, p, "trash", t("Thùng rác trống"), t("Ghi chú và việc bị xóa nằm ở đây cho đến khi bạn dọn sạch."), |_| {});
+            kit::empty_state(ui, p, "trash", t("Thùng rác trống"), t("Ghi chú và việc bị xoá nằm ở đây cho đến khi bạn dọn sạch."), |_| {});
             return;
         }
         let now = now_ms();
@@ -2206,13 +2258,13 @@ impl State {
                         if kit::btn(ui, p, "history", t("Khôi phục")).clicked() {
                             restore = Some(i);
                         }
-                        if kit::icon_btn(ui, p, "trash", t("Xóa vĩnh viễn…")).clicked() {
+                        if kit::icon_btn(ui, p, "trash", t("Xoá vĩnh viễn…")).clicked() {
                             purge = Some(i);
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             let w = ui.available_width();
                             ui.label(RichText::new(kit::elide(ui, &name, w, 13.0)).size(13.0).color(p.fg));
-                            ui.label(RichText::new(tf(format!("{} · xóa lúc {}", kind, when(it.at, now)))).size(11.0).color(p.fg3));
+                            ui.label(RichText::new(tf(format!("{} · xoá lúc {}", kind, when(it.at, now)))).size(11.0).color(p.fg3));
                         });
                     });
                 }
@@ -2516,5 +2568,57 @@ mod tests {
         let b = parse_md("- [ ] gọi [[Hiếu]]");
         let Blk::Item(_, Marker::Task(false, _), s) = &b[0] else { panic!("{:?}", b) };
         assert!(s.iter().any(|x| x.link.as_deref() == Some("note:Hiếu")));
+    }
+    /// A page with unsaved edits over a file that could not be loaded.
+    fn closing_state(path: &Path) -> State {
+        let mut s = State::default();
+        s.path = path.to_path_buf();
+        s.loaded = true;
+        s.dirty = true;
+        s.bad_file = true;
+        s
+    }
+
+    #[test]
+    fn bad_file_is_copied_aside_before_it_is_written_over() {
+        let dir = std::env::temp_dir().join(format!("tb-notes-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.json");
+        // Nothing there: nothing to keep.
+        assert!(copy_aside(&path).unwrap().is_none());
+        std::fs::write(&path, "{broken").unwrap();
+        let a = copy_aside(&path).unwrap().unwrap();
+        std::fs::write(&path, "{other").unwrap();
+        let b = copy_aside(&path).unwrap().unwrap();
+        assert_ne!(a, b, "an earlier copy is never overwritten");
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("notes.json.bad-"));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "{broken");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "{other");
+
+        // Closing the page with edits over a corrupt file: the original is kept first.
+        std::fs::write(&path, "{corrupt").unwrap();
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        drop(closing_state(&path));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before + 1);
+        assert!(load_from(&path).unwrap().is_some(), "the new data was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_stay_blocked_while_the_copy_fails() {
+        let dir = std::env::temp_dir().join(format!("tb-notes-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory in place of the file: it can neither be read nor copied.
+        let path = dir.join("notes.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut bad = true;
+        assert!(keep_bad_file(&path, &mut bad).is_err());
+        assert!(bad, "still blocked");
+        drop(closing_state(&path));
+        assert!(path.is_dir(), "nothing was written over it");
+        let mut ok = false;
+        assert!(keep_bad_file(&path, &mut ok).is_ok(), "a good file needs no copy");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

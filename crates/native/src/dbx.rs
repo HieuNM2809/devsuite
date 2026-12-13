@@ -24,31 +24,112 @@ fn env_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-db-env.json")
 }
 
-fn envs() -> &'static Mutex<HashMap<String, String>> {
-    static E: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    E.get_or_init(|| Mutex::new(std::fs::read_to_string(env_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()))
+/// A JSON settings file read at start, and what went wrong reading it. While `error` is set the
+/// file is never written: a broken or unreadable file is kept as it is (and copied aside), so the
+/// data in it can still be recovered.
+pub(crate) struct Guarded<T> {
+    pub data: T,
+    pub error: Option<String>,
+}
+
+/// Copies a broken file to `<name>.bad-<ms>` next to it; returns the copy's path.
+fn keep_aside(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
+    Ok(bak)
+}
+
+/// Reads a JSON file. Missing or blank: the default, no error. Unreadable (locked, no access) or
+/// not parsing: the default and an error, and (when `aside`) a parse failure is copied to
+/// `<name>.bad-<ms>` first.
+pub(crate) fn load_guarded<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, aside: bool) -> Guarded<T> {
+    use crate::i18n::tf;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Guarded { data: T::default(), error: None },
+        Err(e) => return Guarded { data: T::default(), error: Some(tf(format!("Không đọc được {}: {e}", path.display()))) },
+    };
+    if text.trim().is_empty() {
+        return Guarded { data: T::default(), error: None };
+    }
+    match serde_json::from_str(&text) {
+        Ok(data) => Guarded { data, error: None },
+        Err(e) => {
+            let what = tf(format!("File {} bị hỏng ({e})", path.display()));
+            let error = if !aside {
+                what
+            } else {
+                match keep_aside(path) {
+                    Ok(b) => tf(format!("{what}. Bản gốc được giữ ở {}", b.display())),
+                    Err(e) => tf(format!("{what}. Không tạo được bản sao: {e}")),
+                }
+            };
+            Guarded { data: T::default(), error: Some(error) }
+        }
+    }
+}
+
+fn envs() -> &'static Mutex<Guarded<HashMap<String, String>>> {
+    static E: OnceLock<Mutex<Guarded<HashMap<String, String>>>> = OnceLock::new();
+    E.get_or_init(|| {
+        // Tests never read the user's file.
+        let g = if cfg!(test) { Guarded { data: HashMap::new(), error: None } } else { load_guarded(&env_path(), can_write()) };
+        Mutex::new(g)
+    })
+}
+
+/// What went wrong reading `native-db-env.json`. While set, every connection needs a confirmation
+/// before a write (`needs_confirm`) and environments cannot be changed.
+pub fn env_error() -> Option<String> {
+    envs().lock().unwrap_or_else(|e| e.into_inner()).error.clone()
+}
+
+/// The environment shown for a connection: the saved one, or the test switch
+/// DEVSUITE_NATIVE_DB_ENV=<env> (screenshots), which never relabels a production connection
+/// (nor any connection while the environment file is unreadable) as something else.
+fn effective_env(saved: &str, switch: Option<&str>, broken: bool) -> String {
+    match switch {
+        Some(e) if saved != "prod" && !broken => e.to_string(),
+        _ => saved.to_string(),
+    }
 }
 
 /// "", "dev", "staging" or "prod".
 pub fn env_of(conn: &str) -> String {
-    // Test switch DEVSUITE_NATIVE_DB_ENV=<env>: every connection shows that environment.
-    if let Ok(e) = std::env::var("DEVSUITE_NATIVE_DB_ENV") {
-        return e;
-    }
-    envs().lock().unwrap().get(conn).cloned().unwrap_or_default()
+    let g = envs().lock().unwrap_or_else(|e| e.into_inner());
+    let saved = g.data.get(conn).map(String::as_str).unwrap_or("");
+    let switch = std::env::var("DEVSUITE_NATIVE_DB_ENV").ok();
+    effective_env(saved, switch.as_deref(), g.error.is_some())
 }
 
-pub fn set_env(conn: &str, env: &str) {
-    let mut m = envs().lock().unwrap();
+/// A write on this connection must be confirmed first: it is production, or the environment file
+/// could not be read (so whether it is production is unknown).
+pub fn needs_confirm(conn: &str) -> bool {
+    env_error().is_some() || env_of(conn) == "prod"
+}
+
+/// Sets a connection's environment and writes `native-db-env.json`. Refused while that file is
+/// unreadable, so the tags in it are never overwritten.
+pub fn set_env(conn: &str, env: &str) -> Result<(), String> {
+    let mut g = envs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = &g.error {
+        return Err(crate::i18n::tf(format!("Không đổi được môi trường: {e}")));
+    }
+    let mut m = g.data.clone();
     if env.is_empty() {
         m.remove(conn);
     } else {
         m.insert(conn.to_string(), env.to_string());
     }
     // Atomic: a crash mid-write must not lose which connections are production.
-    if let (true, Ok(t)) = (can_write(), serde_json::to_string_pretty(&*m)) {
-        let _ = crate::theme::write_atomic(&env_path(), &t);
+    if can_write() && !cfg!(test) {
+        let t = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+        crate::theme::write_atomic(&env_path(), &t)?;
     }
+    g.data = m;
+    Ok(())
 }
 
 pub fn env_color(env: &str) -> Option<Color32> {
@@ -118,11 +199,26 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
     let c: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut open = false;
+    // Inside a MySQL executable comment `/*! … */`.
+    let mut exec = false;
     while i < c.len() {
         if c[i] == '-' && c.get(i + 1) == Some(&'-') || hash_comment(&c, i, engine) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
+        } else if exec && c[i] == '*' && c.get(i + 1) == Some(&'/') {
+            // The end of a MySQL `/*! … */`.
+            exec = false;
+            out.push(' ');
+            i += 2;
+        } else if bs_escapes(engine) && c[i] == '/' && c.get(i + 1) == Some(&'*') && c.get(i + 2) == Some(&'!') {
+            // MySQL runs the text of `/*!50001 DROP TABLE t */`: it is read as code.
+            i += 3;
+            while i < c.len() && c[i].is_ascii_digit() {
+                i += 1;
+            }
+            exec = true;
+            out.push(' ');
         } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
             i += 2;
             while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
@@ -150,16 +246,42 @@ fn strip(sql: &str, engine: &str) -> String {
     strip_open(sql, engine).0
 }
 
-/// The statement changes data or schema (INSERT, UPDATE, DELETE, DROP, ALTER…). A quote left open
-/// counts as a write: what follows it cannot be read safely.
+/// The statement changes data or schema (INSERT, UPDATE, DELETE, DROP, ALTER…), or may: a
+/// procedure call (CALL, EXEC), a PostgreSQL DO block, COPY, SELECT … INTO, EXPLAIN ANALYZE of a
+/// write (which runs it). A quote left open counts as a write: what follows it cannot be read
+/// safely.
 pub fn is_write(sql: &str, engine: &str) -> bool {
-    const W: [&str; 14] = ["insert", "update", "delete", "drop", "truncate", "alter", "create", "replace", "rename", "grant", "revoke", "merge", "upsert", "call"];
     let (s, open) = strip_open(sql, engine);
     open || s.split(';').any(|st| {
         let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-        // WITH … (DELETE|UPDATE|INSERT) counts too.
-        words.first().is_some_and(|w| W.contains(&w.as_str())) || (words.first().is_some_and(|w| w == "with") && words.iter().any(|w| matches!(w.as_str(), "delete" | "update" | "insert")))
+        words_write(&words)
     })
+}
+
+/// `is_write` for one statement, as lower-case words without strings and comments.
+fn words_write(words: &[String]) -> bool {
+    const W: [&str; 35] = [
+        "insert", "update", "delete", "drop", "truncate", "alter", "create", "replace", "rename", "grant", "revoke", "merge", "upsert", "call", "exec", "execute", "do", "copy", "load", "import", "lock", "vacuum", "reindex", "cluster", "comment", "refresh", "attach", "detach", "optimize", "repair", "flush", "kill", "purge", "reassign", "discard",
+    ];
+    let Some(first) = words.first().map(String::as_str) else { return false };
+    if first == "explain" {
+        // Plain EXPLAIN only plans; with ANALYZE the statement runs. Judge the statement itself
+        // (the first verb after the options); none found: held, to be safe.
+        if !words.iter().any(|w| w == "analyze" || w == "analyse") {
+            return false;
+        }
+        const VERBS: [&str; 10] = ["select", "with", "insert", "update", "delete", "merge", "create", "execute", "values", "table"];
+        return match words.iter().skip(1).position(|w| VERBS.contains(&w.as_str())) {
+            Some(i) => words_write(&words[i + 1..]),
+            None => true,
+        };
+    }
+    // SELECT … INTO makes a table (PostgreSQL, SQL Server) or writes a file (MySQL OUTFILE).
+    if words.iter().any(|w| w == "into") {
+        return true;
+    }
+    // WITH … (DELETE|UPDATE|INSERT|MERGE) counts too.
+    W.contains(&first) || (first == "with" && words.iter().any(|w| matches!(w.as_str(), "delete" | "update" | "insert" | "merge")))
 }
 
 // ---------- statements ----------
@@ -873,25 +995,39 @@ fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-db-saved.json")
 }
 
-fn saved_store() -> &'static Mutex<Vec<Value>> {
-    static S: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()))
+fn saved_store() -> &'static Mutex<Guarded<Vec<Value>>> {
+    static S: OnceLock<Mutex<Guarded<Vec<Value>>>> = OnceLock::new();
+    S.get_or_init(|| {
+        // Tests never read the user's file.
+        let g = if cfg!(test) { Guarded { data: vec![], error: None } } else { load_guarded(&saved_path(), can_write()) };
+        Mutex::new(g)
+    })
 }
 
-/// Changes the saved queries and writes them to `native-db-saved.json`.
-pub fn with_saved<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
-    let mut l = saved_store().lock().unwrap();
-    let r = f(&mut l);
-    if can_write() {
-        if let Ok(t) = serde_json::to_string_pretty(&*l) {
-            let _ = crate::theme::write_atomic(&saved_path(), &t);
-        }
+/// What went wrong reading `native-db-saved.json`; while set, saved queries cannot be changed.
+pub fn saved_error() -> Option<String> {
+    saved_store().lock().unwrap_or_else(|e| e.into_inner()).error.clone()
+}
+
+/// Changes the saved queries and writes them to `native-db-saved.json`. Refused while that file is
+/// unreadable (it is kept, never overwritten), and when the write fails (memory stays as the file).
+pub fn with_saved<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> Result<R, String> {
+    let mut g = saved_store().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = &g.error {
+        return Err(crate::i18n::tf(format!("Không lưu được truy vấn: {e}")));
     }
-    r
+    let mut l = g.data.clone();
+    let r = f(&mut l);
+    if can_write() && !cfg!(test) {
+        let t = serde_json::to_string_pretty(&l).map_err(|e| e.to_string())?;
+        crate::theme::write_atomic(&saved_path(), &t)?;
+    }
+    g.data = l;
+    Ok(r)
 }
 
 pub fn saved_of(conn: &str) -> Vec<Value> {
-    saved_list(&saved_store().lock().unwrap(), conn)
+    saved_list(&saved_store().lock().unwrap_or_else(|e| e.into_inner()).data, conn)
 }
 
 /// The first table a query reads (`FROM x`), without quotes: the target of copied INSERTs.
@@ -2086,6 +2222,96 @@ mod tests {
         assert!(!is_write("select 'it\\'s'", "mysql"));
         // PostgreSQL `#` is an operator, not a comment.
         assert!(is_write("select 2 # 3; drop table t", "postgres"));
+    }
+
+    #[test]
+    fn writes_beyond_plain_dml() {
+        for (sql, engine) in [
+            ("EXEC dbo.purge_old", "mssql"),
+            ("execute sp_rename 'a', 'b'", "mssql"),
+            ("EXECUTE stmt USING 1", "postgres"),
+            ("call cleanup()", "mysql"),
+            ("DO $ BEGIN DELETE FROM t; END $", "postgres"),
+            ("COPY t FROM '/tmp/x.csv'", "postgres"),
+            ("select * into backup_t from t", "postgres"),
+            ("SELECT a FROM t INTO OUTFILE '/tmp/a'", "mysql"),
+            ("explain analyze delete from t", "postgres"),
+            ("EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a = 1", "postgres"),
+            ("explain analyse insert into t values (1)", "postgres"),
+            ("merge into t using s on t.id = s.id when matched then delete", "postgres"),
+            ("REPLACE INTO t VALUES (1)", "mysql"),
+            ("grant all on t to bob", "postgres"),
+            ("REVOKE select ON t FROM bob", "postgres"),
+            ("with s as (select 1) merge into t using s on true when matched then delete", "postgres"),
+            ("vacuum full t", "postgres"),
+            ("LOAD DATA INFILE 'x' INTO TABLE t", "mysql"),
+            ("/*!40000 DROP TABLE t */", "mysql"),
+        ] {
+            assert!(is_write(sql, engine), "{sql}");
+        }
+        for (sql, engine) in [
+            ("explain select * from t", "postgres"),
+            ("EXPLAIN ANALYZE SELECT * FROM t", "postgres"),
+            ("explain delete from t", "postgres"),
+            ("select replace(name, 'a', 'b') from t", "mysql"),
+            ("select * from t where note = 'into the copy'", "postgres"),
+            ("select update_time, executed_at from t", "postgres"),
+            ("/* drop table t */ select 1", "mysql"),
+            // Outside MySQL `/*! … */` is a plain comment.
+            ("/*!40000 DROP TABLE t */ select 1", "postgres"),
+        ] {
+            assert!(!is_write(sql, engine), "{sql}");
+        }
+    }
+
+    #[test]
+    fn env_switch_never_downgrades_production() {
+        assert_eq!(effective_env("", Some("prod"), false), "prod");
+        assert_eq!(effective_env("dev", Some("staging"), false), "staging");
+        assert_eq!(effective_env("dev", None, false), "dev");
+        assert_eq!(effective_env("prod", Some("dev"), false), "prod");
+        assert_eq!(effective_env("prod", Some(""), false), "prod");
+        // The environment file is unreadable: the switch is ignored.
+        assert_eq!(effective_env("", Some("dev"), true), "");
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("devsuite-dbx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn guarded_load_keeps_broken_files() {
+        let d = scratch_dir("guard");
+        let f = d.join("native-db-env.json");
+        // Missing and blank: empty, no error.
+        let g: Guarded<HashMap<String, String>> = load_guarded(&f, true);
+        assert!(g.data.is_empty() && g.error.is_none());
+        std::fs::write(&f, "  \n").unwrap();
+        let g: Guarded<HashMap<String, String>> = load_guarded(&f, true);
+        assert!(g.data.is_empty() && g.error.is_none());
+        // Good.
+        std::fs::write(&f, r#"{"a": "prod"}"#).unwrap();
+        let g: Guarded<HashMap<String, String>> = load_guarded(&f, true);
+        assert_eq!(g.data.get("a").map(String::as_str), Some("prod"));
+        assert!(g.error.is_none());
+        // Truncated: an error, the file untouched and a copy next to it.
+        std::fs::write(&f, r#"{"a": "pro"#).unwrap();
+        let g: Guarded<HashMap<String, String>> = load_guarded(&f, true);
+        assert!(g.data.is_empty());
+        assert!(g.error.as_deref().unwrap_or("").contains(".bad-"), "{:?}", g.error);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"a": "pro"#);
+        let copies: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("native-db-env.json.bad-")).collect();
+        assert_eq!(copies.len(), 1);
+        // Without `aside`, no copy is made but it is still an error.
+        let g: Guarded<Vec<Value>> = load_guarded(&f, false);
+        assert!(g.error.is_some());
+        // A folder where the file should be: cannot be read, an error (not "no data").
+        let g: Guarded<Vec<Value>> = load_guarded(&d, true);
+        assert!(g.error.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

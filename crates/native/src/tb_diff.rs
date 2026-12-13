@@ -1414,7 +1414,7 @@ impl State {
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     yes = ui.add_sized([90.0, 30.0], kit::primary(t("Tải lại"), p)).clicked();
-                    no = kit::btn(ui, p, "", t("Hủy")).clicked();
+                    no = kit::btn(ui, p, "", t("Huỷ")).clicked();
                 });
             });
         if r.should_close() {

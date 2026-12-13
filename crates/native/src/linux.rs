@@ -611,8 +611,10 @@ impl Linux {
             }
         }
         // Auto refresh at the chosen interval. Between reads the UI wakes once, when the next one
-        // is due (not twice a second while nothing changes).
-        let every = self.refresh as u64;
+        // is due (not twice a second while nothing changes). Paused while the window is minimised
+        // (no SSH reads nobody sees); restoring it repaints, which picks the refresh up again.
+        let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
+        let every = if minimised { 0 } else { self.refresh as u64 };
         let mut wake: Option<std::time::Duration> = None;
         let mut wake_in = |d: std::time::Duration| wake = Some(wake.map_or(d, |w| w.min(d)));
         if every > 0 && self.error.is_none() && self.form.is_none() && self.overview_req.is_none() && self.selected.is_some() {
@@ -634,7 +636,7 @@ impl Linux {
                     }
                 }
             }
-            if self.tab == Tab::Logs && self.log_follow && self.log_req.is_none() {
+            if self.tab == Tab::Logs && self.log_follow && self.log_req.is_none() && !minimised {
                 match due_in(self.log_at.map(|t| t.elapsed()), 3) {
                     None => self.load_log(ctx),
                     Some(left) => wake_in(left),
@@ -708,7 +710,7 @@ impl Linux {
 
         // Host list
         egui::Panel::left("linux-hosts").resizable(true).default_size(230.0).min_size(170.0).frame(egui::Frame::new().fill(p.panel).inner_margin(10)).show(ui, |ui| {
-            let (_, add) = crate::kit::section(ui, p, "linux-servers", "Servers", self.hosts.len(), true, Some(crate::i18n::t("Thêm server")));
+            let (_, add) = crate::kit::section(ui, p, "linux-servers", crate::i18n::t("Danh sách server"), self.hosts.len(), true, Some(crate::i18n::t("Thêm server")));
             if add {
                 self.form = Some(Form { port: "22".into(), ..Default::default() });
             }
@@ -1929,9 +1931,9 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
         let w = (ui.available_width() - 150.0).clamp(140.0, 320.0);
         egui::Grid::new("linux-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
             ui.label(crate::i18n::t("Tên hiển thị"));
-            ui.add(egui::TextEdit::singleline(&mut f.name).hint_text("optional").desired_width(w));
+            ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
             ui.end_row();
-            ui.label("Host");
+            ui.label(crate::i18n::t("Máy chủ"));
             ui.add(egui::TextEdit::singleline(&mut f.host).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Cổng"));
@@ -1952,7 +1954,7 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             });
             ui.end_row();
             if f.key {
-                ui.label("File key");
+                ui.label(crate::i18n::t("Tệp khoá"));
                 ui.add(egui::TextEdit::singleline(&mut f.key_path).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width(w));
                 ui.end_row();
             }

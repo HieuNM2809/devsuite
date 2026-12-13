@@ -1944,7 +1944,7 @@ impl State {
                     for (i, s) in self.saved.sets.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let on = armed == Some(i);
-                            let tip = if on { t("Bấm lần nữa để xóa bộ cột này") } else { t("Xóa bộ cột này") };
+                            let tip = if on { t("Bấm lần nữa để xoá bộ cột này") } else { t("Xoá bộ cột này") };
                             if kit::icon_btn_on(ui, p, "trash", tip, on).clicked() {
                                 if on {
                                     remove = Some(i);
@@ -1953,7 +1953,7 @@ impl State {
                                 }
                             }
                             if on {
-                                ui.label(RichText::new(t("Bấm lần nữa để xóa")).size(11.5).color(err_color(p)));
+                                ui.label(RichText::new(t("Bấm lần nữa để xoá")).size(11.5).color(err_color(p)));
                             }
                             let txt = format!("{}  ·  {}", s.name, tf(format!("{} cột", s.columns.len())));
                             if ui.add(egui::Button::new(txt).frame(false)).clicked() {
@@ -1972,7 +1972,7 @@ impl State {
                     if let Some(i) = remove {
                         self.confirm_set = None;
                         let s = self.saved.sets.remove(i);
-                        kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xóa bộ cột \"{}\"", s.name)));
+                        kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá bộ cột \"{}\"", s.name)));
                     }
                     ui.separator();
                     ui.label(RichText::new(t("Lưu các cột hiện tại thành bộ:")).size(12.0).color(p.fg2));
@@ -2000,7 +2000,7 @@ impl State {
                         }
                     });
                 });
-                if self.undo.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục các cột trước lần thay / xóa gần nhất (Ctrl+Z)")).clicked() {
+                if self.undo.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục các cột trước lần thay / xoá gần nhất (Ctrl+Z)")).clicked() {
                     self.undo(&ctx);
                 }
                 kit::tb_sep(ui, p);
@@ -2028,7 +2028,7 @@ impl State {
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép")), ("Ctrl+Z", t("Khôi phục các cột vừa thay / xóa"))] {
+                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép")), ("Ctrl+Z", t("Khôi phục các cột vừa thay / xoá"))] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
@@ -2111,7 +2111,7 @@ impl State {
                         0 => {
                             let c = cols.remove(i);
                             let name = if c.name.trim().is_empty() { tf(format!("cột {}", i + 1)) } else { c.name.trim().to_string() };
-                            kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xóa cột \"{}\" — Ctrl+Z để hoàn tác", name)));
+                            kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá cột \"{}\" — Ctrl+Z để hoàn tác", name)));
                         }
                         2 => {
                             let mut c = cols[i].clone();
@@ -2130,13 +2130,13 @@ impl State {
                     }
                     let now = ui.input(|i| i.time);
                     let armed = self.confirm_clear.is_some();
-                    let label = if armed { t("Bấm lần nữa để xóa hết") } else { t("Xóa hết") };
+                    let label = if armed { t("Bấm lần nữa để xoá hết") } else { t("Xoá hết") };
                     let r = kit::btn(ui, p, "trash", label);
                     if armed {
                         ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.5, err_color(p)), egui::StrokeKind::Inside);
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONFIRM_SECS));
                     }
-                    if r.on_hover_text(t("Xóa mọi cột (bấm hai lần)")).clicked() {
+                    if r.on_hover_text(t("Xoá mọi cột (bấm hai lần)")).clicked() {
                         if armed {
                             self.snapshot();
                             self.saved.current.columns.clear();
@@ -2186,7 +2186,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if kit::icon_btn(ui, p, "trash", t("Xóa cột")).clicked() {
+                if kit::icon_btn(ui, p, "trash", t("Xoá cột")).clicked() {
                     action = Some(0);
                 }
                 if kit::icon_btn(ui, p, "copy", t("Nhân đôi cột")).clicked() {
@@ -2268,7 +2268,7 @@ impl State {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(14.0).color(p.accent));
                         ui.label(RichText::new(tf(format!("Đang tạo {} / {} dòng", done, j.total))).size(12.0).color(p.fg2));
-                        cancel = kit::btn(ui, p, "stop", t("Hủy")).clicked();
+                        cancel = kit::btn(ui, p, "stop", t("Huỷ")).clicked();
                     });
                     ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(p.accent));
                     if cancel {
