@@ -566,6 +566,8 @@ struct Submodule {
     branch: Option<String>,
     /// The commit the superproject records (`git ls-files -s`), once read.
     sha: Option<String>,
+    /// Checked out (has its own `.git`); looked up when the list is read, not every frame.
+    ready: bool,
 }
 
 /// `.gitmodules`: `[submodule "name"]` sections with path / url / branch.
@@ -592,8 +594,17 @@ fn parse_gitmodules(text: &str) -> Vec<Submodule> {
             _ => {}
         }
     }
-    out.retain(|s| !s.path.is_empty());
+    // .gitmodules comes with the repository, so its paths are not trusted: only plain relative
+    // paths inside the repository are kept. An absolute / UNC path ("//host/share") would make
+    // Windows contact that server when the folder is looked at; ".." would leave the repository.
+    out.retain(|s| safe_rel_path(&s.path));
     out
+}
+
+/// A plain relative path inside the repository ("/"-separated): not empty, not rooted, no
+/// drive or stream ":", no ".." (or empty) parts.
+fn safe_rel_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with(['/', '\\']) && !p.contains([':', '\\', '\0']) && p.trim_end_matches('/').split('/').all(|c| !c.is_empty() && c != "..")
 }
 
 /// `git ls-files -s -z`: the gitlinks (mode 160000) as path → recorded commit.
@@ -1040,8 +1051,57 @@ struct FileView {
     sel: Option<String>,
 }
 
+/// The first 8 characters (a short SHA). Never cuts inside a character: a typed revision or a
+/// ref name can hold non-ASCII text.
 fn short(s: &str) -> &str {
-    &s[..s.len().min(8)]
+    match s.char_indices().nth(8) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Why `name` cannot be a branch, tag or remote name (git's `check-ref-format` rules), if it
+/// cannot. A leading "-" matters most: git would read the name as an option (`git tag -d …`).
+fn ref_name_error(name: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
+    if n.starts_with('-') {
+        return Some(crate::i18n::t("Tên không được bắt đầu bằng dấu -"));
+    }
+    if n.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c)) {
+        return Some(crate::i18n::t("Tên không được chứa khoảng trắng hay các ký tự ~ ^ : ? * [ \\"));
+    }
+    if n.contains("..") || n.contains("@{") || n.contains("//") || n == "@" || n == "HEAD" {
+        return Some(crate::i18n::t("Tên không được là HEAD, @ hay chứa .. @{ //"));
+    }
+    if n.starts_with('/') || n.ends_with('/') || n.ends_with('.') || n.ends_with(".lock") || n.split('/').any(|c| c.starts_with('.')) {
+        return Some(crate::i18n::t("Tên không được bắt đầu hay kết thúc bằng / hoặc ., kết thúc bằng .lock, hay có phần bắt đầu bằng ."));
+    }
+    None
+}
+
+/// Whether a planned rewrite of `branch` (tip `orig` when planned) may start now: HEAD is still
+/// that branch at that commit, no tracked file is changed (`status --porcelain
+/// --untracked-files=no` output) and no merge / rebase / cherry-pick is half done.
+fn rewrite_check(head: &str, on: &str, status: &str, branch: &str, orig: &str, op: bool) -> Result<(), &'static str> {
+    if op {
+        Err(crate::i18n::t("Đang dở một merge / rebase / cherry-pick: xong hoặc huỷ nó trước."))
+    } else if on != branch || head != orig {
+        Err(crate::i18n::t("Branch đã đổi từ lúc mở kế hoạch (commit mới, checkout hay pull). Mở lại kế hoạch để xem các commit hiện tại."))
+    } else if !status.trim().is_empty() {
+        Err(crate::i18n::t("Có thay đổi chưa commit: commit hoặc stash trước."))
+    } else {
+        Ok(())
+    }
+}
+
+/// The active tab after tab `closed` is removed (`len` tabs left): the same repository when it
+/// is still open, else the one that took the closed tab's place.
+fn tab_after_close(active: usize, closed: usize, len: usize) -> usize {
+    let a = if closed < active { active - 1 } else { active };
+    a.min(len.saturating_sub(1))
 }
 
 /// "{n} {word}" with the English plural "s" when the UI is in English (Vietnamese has none,
@@ -1347,6 +1407,20 @@ impl Repo {
         r
     }
 
+    /// What closing this tab would lose, if anything: a command still running, or merge editor
+    /// choices not saved.
+    fn close_risk(&self) -> Option<String> {
+        if let Some((label, _)) = &self.op_req {
+            Some(crate::i18n::tf(format!("{label} vẫn đang chạy. Đóng tab sẽ không dừng lệnh, nhưng kết quả và các bước còn lại sẽ không được xử lý.")))
+        } else if !self.steps.is_empty() {
+            Some(crate::i18n::t("Một chuỗi lệnh git đang chạy dở; đóng tab sẽ bỏ các bước còn lại.").to_string())
+        } else if self.merge.as_ref().is_some_and(crate::gitmerge::Merge::dirty) {
+            Some(crate::i18n::t("Trình gộp 3 bên còn lựa chọn hoặc chỉnh sửa chưa lưu; chúng sẽ mất.").to_string())
+        } else {
+            None
+        }
+    }
+
     fn name(&self) -> String {
         PathBuf::from(&self.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.clone())
     }
@@ -1364,6 +1438,8 @@ impl Repo {
         self.submodules = parse_gitmodules(&std::fs::read_to_string(PathBuf::from(&self.path).join(".gitmodules")).unwrap_or_default());
         for s in &mut self.submodules {
             s.sha = known.get(&s.path).cloned();
+            // Paths here passed safe_rel_path: they stay inside the repository.
+            s.ready = PathBuf::from(&self.path).join(s.path.replace('/', "\\")).join(".git").exists();
         }
         if !self.submodules.is_empty() && self.sub_req.is_none() {
             let mut args: Vec<String> = vec!["ls-files".into(), "-s".into(), "-z".into(), "--".into()];
@@ -1387,6 +1463,26 @@ impl Repo {
         } else {
             None
         }
+    }
+
+    /// Checked again right before a planned rewrite starts, straight from git rather than the
+    /// last snapshot: the branch may have moved, or files been edited, while the plan was open.
+    fn rewrite_guard(&self, branch: &str, orig: &str) -> Result<(), String> {
+        if let Some(why) = self.plan_blocker() {
+            return Err(why.to_string());
+        }
+        let run = |args: &[&str]| -> Result<String, String> {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            match devsuite_server::git::run_git(&self.path, &a, None) {
+                Ok(o) if o.code == 0 => Ok(o.stdout),
+                Ok(o) => Err(o.stderr.trim().to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let head = run(&["rev-parse", "HEAD"])?;
+        let at = run(&["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default();
+        let status = run(&["status", "--porcelain", "--untracked-files=no"])?;
+        rewrite_check(head.trim(), at.trim(), status.as_str(), branch, orig, op_state(&self.git_dir).is_some()).map_err(str::to_string)
     }
 
     /// Opens the plan for the current branch's unpushed commits (loads them first).
@@ -2026,6 +2122,10 @@ pub struct Git {
     clone_req: Option<(PathBuf, Pending)>,
     open_err: Option<String>,
     prefs: CommitPrefs,
+    /// A repository tab asked to close while it has work that would be lost.
+    close_ask: Option<usize>,
+    /// The window had focus last frame (a refresh runs when it comes back, like other git apps).
+    had_focus: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -2052,7 +2152,7 @@ impl Git {
         let active = s.active.min(repos.len().saturating_sub(1));
         let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
         let prefs = CommitPrefs { templates: s.templates, conventional: s.conventional, dirty: false };
-        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs };
+        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs, close_ask: None, had_focus: true };
         // Test switch: DEVSUITE_NATIVE_GIT_REPO=<path> shows that repository without saving the list.
         if let Ok(path) = std::env::var("DEVSUITE_NATIVE_GIT_REPO") {
             g.repos.push(Repo::new(ctx, path));
@@ -2215,11 +2315,20 @@ impl Git {
             self.save();
         }
         if let Some(i) = close {
-            self.repos.remove(i);
-            self.active = self.active.min(self.repos.len().saturating_sub(1));
-            self.opening = self.repos.is_empty();
-            self.save();
+            match self.repos.get(i).and_then(Repo::close_risk) {
+                Some(_) => self.close_ask = Some(i),
+                None => self.close_tab(i),
+            }
         }
+        self.close_ask_ui(&ctx, p);
+        // Back in the window after working elsewhere (an editor, a terminal): read the repository again.
+        let focus = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focus && !self.had_focus && !self.opening {
+            if let Some(r) = self.repos.get_mut(self.active).filter(|r| r.snap_req.is_none() && r.op_req.is_none()) {
+                r.refresh(&ctx);
+            }
+        }
+        self.had_focus = focus;
         if self.opening || self.repos.is_empty() {
             self.open_ui(ui, p, &ctx);
             return;
@@ -2232,6 +2341,53 @@ impl Git {
         }
         if std::mem::take(&mut self.prefs.dirty) {
             self.save();
+        }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.repos.len() {
+            return;
+        }
+        self.repos.remove(i);
+        self.active = tab_after_close(self.active, i, self.repos.len());
+        self.opening = self.repos.is_empty();
+        self.save();
+    }
+
+    /// Asks before closing a tab that has a command running or a merge not saved.
+    fn close_ask_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(i) = self.close_ask else { return };
+        let Some((name, why)) = self.repos.get(i).and_then(|r| r.close_risk().map(|w| (r.name(), w))) else {
+            // The risk went away (the command finished): nothing to ask any more.
+            self.close_ask = None;
+            return;
+        };
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("git-close-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(crate::i18n::tf(format!("Đóng {name}?"))).family(crate::theme::semibold()).size(16.0));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(why).color(p.fg2)).wrap());
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Vẫn đóng")).color(Color32::WHITE)).fill(red()).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    answer = Some(true);
+                }
+                if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.close_ask = None;
+                self.close_tab(i);
+            }
+            Some(false) => self.close_ask = None,
+            None => {}
         }
     }
 
@@ -2271,7 +2427,7 @@ impl Git {
                 if ui.add_enabled(!busy && !name.is_empty() && PathBuf::from(self.clone_dir.trim()).is_dir(), egui::Button::new("Clone")).clicked() {
                     let dest = PathBuf::from(self.clone_dir.trim()).join(&name);
                     self.open_err = None;
-                    self.clone_req = Some((dest, backend::post(ctx, "/git/exec", json!({ "repo": self.clone_dir.trim(), "args": ["clone", url, name] }))));
+                    self.clone_req = Some((dest, backend::post(ctx, "/git/exec", json!({ "repo": self.clone_dir.trim(), "args": ["clone", "--", url, name] }))));
                 }
                 if busy {
                     ui.spinner();
@@ -2387,7 +2543,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 ui.label(RichText::new(repo.op_req.as_ref().map(|(l, _)| format!("{l}…")).unwrap_or_default()).color(p.fg2));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::tb_btn(ui, p, "refresh", crate::i18n::t("Làm mới"), repo.snap_req.is_none()).on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                if kit::tb_btn(ui, p, "refresh", crate::i18n::t("Làm mới"), repo.snap_req.is_none()).on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || (repo.snap_req.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5))) {
                     repo.refresh(ctx);
                 }
                 kit::tb_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt"), true).on_hover_ui(|ui| shortcuts_card(ui, p));
@@ -2547,12 +2703,16 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             Some(crate::gitmerge::Out::Save(text)) => {
                 let path = repo.merge.as_ref().map(|m| m.path.clone()).unwrap_or_default();
                 let full = PathBuf::from(&repo.path).join(path.replace('/', "\\"));
-                match std::fs::write(&full, text) {
+                // Written whole or not at all: a half-written source file is worse than none.
+                match crate::theme::write_atomic(&full, &text) {
                     Ok(()) => {
                         repo.merge = None;
                         repo.git(ctx, &crate::i18n::t("Đã giải quyết"), &["add", "--", &path]);
                     }
-                    Err(e) => repo.output = Some((format!("{}: {e}", full.display()), true)),
+                    Err(e) => {
+                        kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không lưu được {path}: {e}")));
+                        repo.output = Some((format!("{}: {e}", full.display()), true));
+                    }
                 }
             }
             None => {}
@@ -2992,7 +3152,7 @@ fn links_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
             for s in &repo.submodules {
                 let full = PathBuf::from(&repo.path).join(s.path.replace('/', "\\"));
                 let path = full.to_string_lossy().into_owned();
-                let ready = full.join(".git").exists();
+                let ready = s.ready;
                 let sha = s.sha.as_deref().map(short).unwrap_or("").to_string();
                 let extra = match (ready, sha.is_empty()) {
                     (true, _) => sha,
@@ -3303,7 +3463,6 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                         ui.close();
                     }
                     ui.separator();
-                    let head = repo.head_name();
                     if ui.button(crate::i18n::t("Checkout commit này (detached)…")).clicked() {
                         prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Checkout {} ở trạng thái detached HEAD? Commit tạo ra sau đó không thuộc branch nào cho tới khi bạn tạo branch.", short(&sha_s))), "Checkout", &["checkout", &sha_s]));
                         ui.close();
@@ -4153,9 +4312,16 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
         }
     } else if back {
         let label = crate::i18n::t("Huỷ viết lại").to_string();
-        // Only the detached work in progress is thrown away: the branch never moved.
-        let steps = vec![(label.clone(), vec!["reset".into(), "--hard".into(), "-q".into()], None), (label.clone(), vec!["checkout".into(), branch.clone()], None)];
-        let text = crate::i18n::tf(format!("Bỏ phần đã viết lại dở (đang ở detached HEAD) và checkout lại {branch} như trước khi bắt đầu? {branch} không bị đổi."));
+        // Only the detached work in progress is thrown away: the branch never moved. `reset
+        // --merge` (not --hard) drops the half-done pick but keeps edits not staged, and stops
+        // rather than overwrite one; checkout then carries them over or refuses.
+        let steps = vec![(label.clone(), vec!["reset".into(), "--merge".into(), "-q".into()], None), (label.clone(), vec!["checkout".into(), branch.clone()], None)];
+        let mut text = crate::i18n::tf(format!("Bỏ phần đã viết lại dở (đang ở detached HEAD) và checkout lại {branch} như trước khi bắt đầu? {branch} không bị đổi."));
+        let edited = repo.snap.as_ref().and_then(|s| s["status"]["unstaged"].as_array()).is_some_and(|a| a.iter().any(|f| !f["untracked"].as_bool().unwrap_or(false) && !f["conflict"].as_bool().unwrap_or(false)));
+        if edited {
+            text.push_str("\n\n");
+            text.push_str(crate::i18n::t("Có file đã sửa chưa stage: chúng được giữ lại; nếu git không giữ được, lệnh dừng thay vì xoá chúng."));
+        }
         repo.prompt = Some(Prompt::new(PKind::Steps { text, label, steps, rewrite: None }));
     }
 }
@@ -4165,6 +4331,12 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
     let busy = repo.op_req.is_some();
     let remotes = repo.snap.as_ref().map(remote_branch_names).unwrap_or_default();
     let repo_head = repo.head_name();
+    // Names already taken, to say so before git refuses.
+    let names_of = |k: &str| -> Vec<String> { repo.snap.as_ref().and_then(|s| s["refs"][k].as_array()).map(|a| a.iter().filter_map(|r| r["name"].as_str()).map(str::to_string).collect()).unwrap_or_default() };
+    let (local_names, tag_names) = (names_of("locals"), names_of("tags"));
+    let mut remote_names: Vec<String> = remotes.iter().filter_map(|r| r.split_once('/')).map(|x| x.0.to_string()).collect();
+    remote_names.sort();
+    remote_names.dedup();
     let Some(pr) = repo.prompt.as_mut() else { return };
     let mut go: Option<(String, Vec<String>, Option<String>)> = None;
     let mut go_steps: Option<(Vec<Step>, Option<(String, String)>)> = None;
@@ -4197,27 +4369,40 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 r.request_focus();
             }
         };
+        // A name that git would refuse (or read as an option), or one already taken: said under
+        // the field, and the button stays off.
+        let name_problem = |ui: &mut egui::Ui, n: &str, taken: &[String], taken_msg: &str| -> bool {
+            let why = ref_name_error(n).or_else(|| taken.iter().any(|t| t == n).then_some(taken_msg));
+            if let Some(w) = why {
+                ui.label(RichText::new(w).size(12.0).color(red()));
+            }
+            why.is_some()
+        };
         let (ok, label, args, danger): (bool, String, Vec<String>, bool) = match &pr.kind {
             PKind::Branch { from } => {
                 ui.label(RichText::new(if from == "HEAD" { crate::i18n::t("Bắt đầu từ commit hiện tại").to_string() } else { crate::i18n::tf(format!("Bắt đầu từ {}", short(from))) }).color(p.fg2));
                 field(ui, &mut pr.a, "feature/my-branch", true);
-                ui.checkbox(&mut pr.flag, crate::i18n::t("Checkout sau khi tạo"));
                 let n = pr.a.trim().to_string();
+                let bad = name_problem(ui, &n, &local_names, crate::i18n::t("Đã có branch tên này"));
+                ui.checkbox(&mut pr.flag, crate::i18n::t("Checkout sau khi tạo"));
                 let args = if pr.flag { vec!["checkout".into(), "-b".into(), n.clone(), from.clone()] } else { vec!["branch".into(), n.clone(), from.clone()] };
-                (!n.is_empty() && !n.contains(' '), crate::i18n::t("Tạo branch").into(), args, false)
+                (!n.is_empty() && !bad, crate::i18n::t("Tạo branch").into(), args, false)
             }
             PKind::Tag { at } => {
                 ui.label(RichText::new(if at == "HEAD" { crate::i18n::t("Tại commit hiện tại").to_string() } else { crate::i18n::tf(format!("Tại {}", short(at))) }).color(p.fg2));
                 field(ui, &mut pr.a, "v1.0.0", true);
-                field(ui, &mut pr.b, crate::i18n::t("Message (tuỳ chọn: tạo annotated tag)"), false);
                 let n = pr.a.trim().to_string();
+                let bad = name_problem(ui, &n, &tag_names, crate::i18n::t("Đã có tag tên này"));
+                field(ui, &mut pr.b, crate::i18n::t("Message (tuỳ chọn: tạo annotated tag)"), false);
                 let args = if pr.b.trim().is_empty() { vec!["tag".into(), n.clone(), at.clone()] } else { vec!["tag".into(), "-a".into(), n.clone(), "-m".into(), pr.b.trim().into(), at.clone()] };
-                (!n.is_empty() && !n.contains(' '), crate::i18n::t("Tạo tag").into(), args, false)
+                (!n.is_empty() && !bad, crate::i18n::t("Tạo tag").into(), args, false)
             }
             PKind::Rename { old } => {
                 field(ui, &mut pr.a, "new-name", true);
                 let n = pr.a.trim().to_string();
-                (!n.is_empty() && n != *old && !n.contains(' '), crate::i18n::t("Đổi tên").into(), vec!["branch".into(), "-m".into(), old.clone(), n], false)
+                let others: Vec<String> = local_names.iter().filter(|x| *x != old).cloned().collect();
+                let bad = name_problem(ui, &n, &others, crate::i18n::t("Đã có branch tên này"));
+                (!n.is_empty() && n != *old && !bad, crate::i18n::t("Đổi tên").into(), vec!["branch".into(), "-m".into(), old.clone(), n], false)
             }
             PKind::Reset { to } => {
                 ui.label(RichText::new(crate::i18n::tf(format!("Đưa branch hiện tại về {}.", short(to)))).color(p.fg2));
@@ -4235,7 +4420,13 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 field(ui, &mut pr.a, "origin", true);
                 field(ui, &mut pr.b, "https://github.com/owner/repo.git", false);
                 let (n, u) = (pr.a.trim().to_string(), pr.b.trim().to_string());
-                (!n.is_empty() && !u.is_empty(), crate::i18n::t("Thêm remote").into(), vec!["remote".into(), "add".into(), n, u], false)
+                let bad = name_problem(ui, &n, &remote_names, crate::i18n::t("Đã có remote tên này"));
+                // A URL starting with "-" would be read by git as an option.
+                let bad_url = u.starts_with('-');
+                if bad_url {
+                    ui.label(RichText::new(crate::i18n::t("URL không được bắt đầu bằng dấu -")).size(12.0).color(red()));
+                }
+                (!n.is_empty() && !u.is_empty() && !bad && !bad_url,crate::i18n::t("Thêm remote").into(), vec!["remote".into(), "add".into(), n, u], false)
             }
             PKind::Stash => {
                 field(ui, &mut pr.a, crate::i18n::t("Lời nhắn (tuỳ chọn)"), true);
@@ -4315,8 +4506,17 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         cancel = true;
     }
     if let Some((steps, rewrite)) = go_steps {
+        // A new rewrite: make sure nothing changed while the plan was open.
+        let guard = rewrite.as_ref().map_or(Ok(()), |(branch, orig)| repo.rewrite_guard(branch, orig));
         repo.prompt = None;
-        repo.start_steps(ctx, steps, rewrite);
+        match guard {
+            Ok(()) => repo.start_steps(ctx, steps, rewrite),
+            Err(why) => {
+                kit::toast(ctx, kit::Kind::Error, why.clone());
+                repo.output = Some((crate::i18n::tf(format!("Không viết lại lịch sử: {why}")), true));
+                repo.refresh(ctx);
+            }
+        }
     } else if let Some((label, args, input)) = go {
         repo.prompt = None;
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -5599,6 +5799,45 @@ mod tests {
     }
 
     #[test]
+    fn short_sha_never_cuts_a_character() {
+        assert_eq!(short("0123456789abcdef"), "01234567");
+        assert_eq!(short("abc"), "abc");
+        assert_eq!(short("nhánh-mới-ở-đây"), "nhánh-mớ");
+        assert_eq!(short(""), "");
+    }
+
+    #[test]
+    fn ref_names_git_would_refuse() {
+        for ok in ["feature/login", "v1.0.0", "fix-123", "Nhánh", "a.b", ""] {
+            assert!(ref_name_error(ok).is_none(), "{ok}");
+        }
+        for bad in ["-d", "--force", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a..b", "a@{1}", "a//b", "@", "HEAD", "/a", "a/", "a.", "a.lock", ".a", "x/.y", "a\tb"] {
+            assert!(ref_name_error(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rewrite_starts_only_where_it_was_planned() {
+        let o = "a".repeat(40);
+        assert!(rewrite_check(&o, "main", "", "main", &o, false).is_ok());
+        assert!(rewrite_check(&"b".repeat(40), "main", "", "main", &o, false).is_err(), "new commit meanwhile");
+        assert!(rewrite_check(&o, "other", "", "main", &o, false).is_err(), "checked out elsewhere");
+        assert!(rewrite_check(&o, "", "", "main", &o, false).is_err(), "detached");
+        assert!(rewrite_check(&o, "main", " M src/a.rs\n", "main", &o, false).is_err(), "edited meanwhile");
+        assert!(rewrite_check(&o, "main", "", "main", &o, true).is_err(), "merge half done");
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_same_repository_active() {
+        // Tabs 0..3, active 2.
+        assert_eq!(tab_after_close(2, 0, 3), 1, "a tab to the left closed");
+        assert_eq!(tab_after_close(2, 3, 3), 2, "a tab to the right closed");
+        assert_eq!(tab_after_close(2, 2, 3), 2, "the active one closed: the next takes its place");
+        assert_eq!(tab_after_close(3, 3, 3), 2, "the last one closed: the one before");
+        assert_eq!(tab_after_close(0, 0, 0), 0, "none left");
+    }
+
+    #[test]
     fn undoing_a_merge_or_pushed_commit_asks() {
         assert!(undo_warning(false, false).is_none());
         let m = undo_warning(false, true).unwrap();
@@ -5894,6 +6133,16 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].name.as_str(), s[0].path.as_str(), s[0].url.as_str(), s[0].branch.as_deref()), ("libs/a", "libs/a", "https://example.invalid/a.git", None));
         assert_eq!((s[1].path.as_str(), s[1].branch.as_deref()), ("vendor/b", Some("main")));
+        // Paths that would leave the repository (or reach a network share) are dropped.
+        let evil = "[submodule \"a\"]\npath = //attacker/share/x\n[submodule \"b\"]\npath = \\\\attacker\\share\n[submodule \"c\"]\npath = ../outside\n[submodule \"d\"]\npath = C:/Windows\n[submodule \"e\"]\npath = libs/../../x\n[submodule \"f\"]\npath = /abs\n[submodule \"g\"]\npath = ok/sub/\n";
+        let s = parse_gitmodules(evil);
+        assert_eq!(s.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["ok/sub/"]);
+        for bad in ["", "..", "a/..", "a//b", "c:x", "a:stream", "/x", "\\x", "a\\b"] {
+            assert!(!safe_rel_path(bad), "{bad}");
+        }
+        for ok in ["a", "libs/a", "a.b/c", "..a/b", "a/"] {
+            assert!(safe_rel_path(ok), "{ok}");
+        }
         let sha = "c".repeat(40);
         let links = parse_gitlinks(&format!("160000 {sha} 0\tlibs/a\0100644 {} 0\tREADME.md\0", "d".repeat(40)));
         assert_eq!(links.len(), 1);

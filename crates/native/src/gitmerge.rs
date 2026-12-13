@@ -30,6 +30,8 @@ enum Ask {
     One(usize, Pick),
     /// Leave with choices or edits not saved.
     Back,
+    /// Save over a file that changed on disk since it was opened.
+    Disk,
 }
 
 pub struct Merge {
@@ -44,6 +46,9 @@ pub struct Merge {
     /// Scroll the current conflict into view on the next frame.
     scroll: bool,
     ask: Option<Ask>,
+    /// The file on disk and its text when opened, to notice a change made elsewhere before saving.
+    full: std::path::PathBuf,
+    disk: String,
 }
 
 pub enum Out {
@@ -61,7 +66,13 @@ pub fn parse(text: &str) -> Vec<Seg> {
     let mut same = String::new();
     let (mut ours, mut base, mut theirs) = (String::new(), None::<String>, String::new());
     let (mut ours_name, mut stage) = (String::new(), 0u8); // 0 outside, 1 ours, 2 base, 3 theirs
+    // The open block's lines as they were, to give back unchanged if it never closes.
+    let mut raw = String::new();
     for line in text.split_inclusive('\n') {
+        if stage == 0 {
+            raw.clear();
+        }
+        raw.push_str(line);
         match stage {
             0 if marker(line, "<<<<<<<") => {
                 if !same.is_empty() {
@@ -86,11 +97,8 @@ pub fn parse(text: &str) -> Vec<Seg> {
         }
     }
     if stage != 0 {
-        // Unterminated conflict: keep the text as it was.
-        same.push_str(&format!("<<<<<<< {ours_name}\n{ours}"));
-        if stage == 3 {
-            same.push_str(&format!("=======\n{theirs}"));
-        }
+        // Unterminated conflict: keep the text exactly as it was (base section included).
+        same.push_str(&raw);
     }
     if !same.is_empty() {
         segs.push(Seg::Same(same));
@@ -143,6 +151,13 @@ pub fn marker_count(text: &str) -> usize {
     ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().map(|m| text.lines().filter(|l| marker(l, m)).count()).max().unwrap_or(0)
 }
 
+/// Line ends to write back: CRLF when most line ends in the file were CRLF, so a file with a
+/// few stray CRLF lines is not turned into an all-CRLF file.
+fn crlf_mostly(raw: &str) -> bool {
+    let crlf = raw.matches("\r\n").count();
+    crlf > 0 && crlf * 2 >= raw.matches('\n').count()
+}
+
 /// The conflict after (or before) `cur` among `total`, going round at the ends.
 fn step(cur: usize, total: usize, forward: bool) -> usize {
     match total {
@@ -162,15 +177,35 @@ impl Merge {
     pub fn open(repo: &str, path: &str) -> Result<Self, String> {
         let full = std::path::Path::new(repo).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let raw = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
-        Ok(Self::from_text(path, &raw))
+        let mut m = Self::from_text(path, &raw);
+        m.full = full;
+        Ok(m)
     }
 
     fn from_text(path: &str, raw: &str) -> Self {
-        let crlf = raw.contains("\r\n");
+        let crlf = crlf_mostly(raw);
         let text = raw.replace("\r\n", "\n");
         let segs = parse(&text);
         let result = build(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None }
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string() }
+    }
+
+    /// The file was changed (or removed) by something else since it was opened.
+    fn changed_on_disk(&self) -> bool {
+        if self.full.as_os_str().is_empty() {
+            return false;
+        }
+        std::fs::read_to_string(&self.full).map_or(true, |now| now != self.disk)
+    }
+
+    /// Save, asking first when the file changed on disk meanwhile.
+    fn save(&mut self) -> Option<Out> {
+        if self.changed_on_disk() {
+            self.ask = Some(Ask::Disk);
+            None
+        } else {
+            Some(Out::Save(self.final_text()))
+        }
     }
 
     fn picks(&self) -> Vec<Pick> {
@@ -192,7 +227,7 @@ impl Merge {
     }
 
     /// Something would be lost by leaving: a pick made or the result edited by hand.
-    fn dirty(&self) -> bool {
+    pub fn dirty(&self) -> bool {
         self.manual || self.picks().iter().any(|p| *p != Pick::None)
     }
 
@@ -242,6 +277,7 @@ impl Merge {
             Ask::All(p) => self.set_all(p),
             Ask::One(i, p) => self.set_one(i, p),
             Ask::Back => return Some(Out::Close),
+            Ask::Disk => return Some(Out::Save(self.final_text())),
         }
         None
     }
@@ -265,6 +301,32 @@ impl Merge {
             self.result.clone()
         }
     }
+}
+
+/// Alt+digit picks for the current conflict.
+const PICK_KEYS: [(egui::Key, Pick); 4] = [(egui::Key::Num1, Pick::Ours), (egui::Key::Num2, Pick::Theirs), (egui::Key::Num3, Pick::Both), (egui::Key::Num4, Pick::BothRev)];
+
+/// The editor's shortcuts: (keys, what they do).
+fn key_help() -> [(&'static str, &'static str); 5] {
+    [
+        ("F7 / Alt+↓", crate::i18n::t("Xung đột sau")),
+        ("Shift+F7 / Alt+↑", crate::i18n::t("Xung đột trước")),
+        ("Alt+1 / Alt+2", crate::i18n::t("Lấy của mình / của họ cho xung đột đang chọn")),
+        ("Alt+3 / Alt+4", crate::i18n::t("Lấy cả hai (mình trước / họ trước)")),
+        ("Ctrl+S", crate::i18n::t("Lưu & đánh dấu đã giải quyết")),
+    ]
+}
+
+fn keys_card(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(crate::i18n::t("Phím tắt")).family(crate::theme::semibold()));
+    ui.add_space(4.0);
+    egui::Grid::new("merge-keys").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+        for (keys, what) in key_help() {
+            ui.label(RichText::new(keys).monospace().size(12.0).color(p.accent));
+            ui.label(RichText::new(what).size(12.5).color(p.fg2));
+            ui.end_row();
+        }
+    });
 }
 
 const OURS: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
@@ -333,6 +395,7 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
         ),
         Ask::One(..) => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
+        Ask::Disk => (crate::i18n::t("File đã đổi trên đĩa"), crate::i18n::tf(format!("{} đã bị sửa (hoặc xoá) bên ngoài từ lúc mở trình gộp. Lưu sẽ ghi đè các thay đổi đó.", m.path)), crate::i18n::t("Vẫn lưu")),
     };
     let r = egui::Modal::new(egui::Id::NULL.with("git-merge-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
         ui.set_width(420.0);
@@ -385,7 +448,18 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         } else if prev {
             m.go(false);
         }
+        // Alt+1..4 pick for the current conflict (on the conflicts tab, where it is shown).
+        if !m.result_tab {
+            let key = ui.input_mut(|i| PICK_KEYS.iter().find(|(k, _)| i.consume_key(egui::Modifiers::ALT, *k)).map(|(_, p)| *p));
+            if let Some(pk) = key {
+                let cur = m.cur.min(total - 1);
+                let r = m.request(Ask::One(cur, pk));
+                out = out.or(r);
+            }
+        }
     }
+    // Ctrl+S saves when saving is allowed.
+    let save_key = m.ask.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     // Header: back, title and file, the bulk picks and save.
     egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -406,10 +480,14 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 } else {
                     save
                 };
-                if save.clicked() {
-                    out = Some(Out::Save(m.final_text()));
+                if save.clicked() || (save_key && !busy && !unresolved_markers) {
+                    out = m.save();
                 }
+                kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p));
                 if total > 0 {
+                    if done > 0 && pick_btn(ui, p, crate::i18n::t("Bỏ chọn hết"), AMBER, false).on_hover_text(crate::i18n::t("Bỏ mọi lựa chọn, trả các xung đột về chưa chọn")).clicked() {
+                        let _ = m.request(Ask::All(Pick::None));
+                    }
                     if pick_btn(ui, p, crate::i18n::t("Lấy hết của họ"), THEIRS, false).on_hover_text(crate::i18n::t("Chọn bản của họ cho mọi xung đột")).clicked() {
                         let _ = m.request(Ask::All(Pick::Theirs));
                     }
@@ -524,11 +602,15 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         ui.add_space(6.0);
                         ui.columns(2, |cols| {
                             let on = |a: Pick| *pick == a || *pick == Pick::Both || *pick == Pick::BothRev;
-                            let side = |ui: &mut egui::Ui, title: &str, name: &str, c: Color32| {
+                            let side = |ui: &mut egui::Ui, title: &str, name: &str, c: Color32, text: &str| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     ui.label(RichText::new("●").size(11.0).color(c));
                                     ui.label(RichText::new(title).size(12.0).color(c).family(crate::theme::semibold()));
+                                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy phần này")).clicked() {
+                                        ui.ctx().copy_text(text.to_string());
+                                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
+                                    }
                                     let room = ui.available_width();
                                     let shown = kit::elide(ui, name, room, 12.0);
                                     let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg3));
@@ -537,9 +619,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                                     }
                                 });
                             };
-                            side(&mut cols[0], crate::i18n::t("Của mình"), if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() }, OURS);
+                            side(&mut cols[0], crate::i18n::t("Của mình"), if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() }, OURS, ours);
                             code_block(&mut cols[0], p, ours, OURS, on(Pick::Ours));
-                            side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS);
+                            side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs);
                             code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs));
                         });
                         if let Some(b) = base {
@@ -683,6 +765,56 @@ mod tests {
         assert_eq!((m.cur, m.result_tab, m.scroll), (1, false, true));
         m.go(true);
         assert_eq!(m.cur, 0);
+    }
+
+    #[test]
+    fn an_unclosed_block_is_kept_as_it_was() {
+        // Base section and odd marker text included: nothing dropped or rewritten.
+        let t = "a\n<<<<<<<   HEAD  \nours\n||||||| base\norig\n";
+        assert_eq!(build(&parse(t)), t);
+        let t = "a\n<<<<<<< HEAD\nours\n||||||| b\norig\n=======\ntheirs\n";
+        assert_eq!(build(&parse(t)), t);
+        // A closed block before an unclosed one still parses.
+        let t = "<<<<<<< HEAD\no\n=======\nt\n>>>>>>> x\nmid\n<<<<<<< HEAD\nrest\n";
+        let s = parse(t);
+        assert_eq!(s.len(), 2);
+        assert_eq!(build(&s), t);
+    }
+
+    #[test]
+    fn line_ends_follow_the_most_common() {
+        assert!(crlf_mostly("a\r\nb\r\n"));
+        assert!(crlf_mostly("a\r\nb\n"));
+        assert!(!crlf_mostly("a\nb\nc\r\n"));
+        assert!(!crlf_mostly("a\nb\n"));
+        assert!(!crlf_mostly(""));
+    }
+
+    #[test]
+    fn saving_over_an_outside_change_asks() {
+        let dir = std::env::temp_dir().join(format!("devsuite-merge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), TWO).unwrap();
+        let mut m = Merge::open(&dir.to_string_lossy(), "f.txt").unwrap();
+        m.set_all(Pick::Ours);
+        assert!(matches!(m.save(), Some(Out::Save(t)) if t == "a\no1\nb\no2\nc\n"));
+        // Edited elsewhere meanwhile: ask, and save only once confirmed.
+        std::fs::write(dir.join("f.txt"), "changed\n").unwrap();
+        assert!(m.save().is_none());
+        assert_eq!(m.ask, Some(Ask::Disk));
+        m.ask = None;
+        assert!(matches!(m.apply(Ask::Disk), Some(Out::Save(_))));
+        // Removed elsewhere also asks.
+        std::fs::remove_file(dir.join("f.txt")).unwrap();
+        assert!(m.save().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_pick_key_is_listed() {
+        assert_eq!(PICK_KEYS.len(), 4);
+        assert!(PICK_KEYS.iter().all(|(_, p)| *p != Pick::None));
+        assert!(key_help().iter().any(|(k, _)| k.contains("Alt+4")));
     }
 
     #[test]
