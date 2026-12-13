@@ -786,7 +786,7 @@ impl State {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 30.0;
-                if ui.add(kit::primary(t("Xoá"), p).min_size(Vec2::new(80.0, 30.0))).clicked() {
+                if kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() {
                     delete = true;
                 }
                 if kit::btn(ui, p, "close", t("Huỷ")).clicked() {
@@ -898,7 +898,7 @@ impl State {
                 }
                 if clear_w > 0.0 {
                     let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), Vec2::splat(24.0));
-                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xóa tìm kiếm"))).clicked() {
+                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
                         self.query.clear();
                     }
                 }
@@ -1066,7 +1066,7 @@ impl State {
             if searching {
                 let mut clear = false;
                 kit::empty_state(ui, p, "search", RichText::new(t("Không tìm thấy kết quả")).family(crate::theme::semibold()), t("Thử từ khóa khác, không cần gõ dấu."), |ui| {
-                    clear = kit::btn(ui, p, "close", t("Xóa tìm kiếm")).clicked();
+                    clear = kit::btn(ui, p, "close", t("Xoá tìm kiếm")).clicked();
                 });
                 if clear {
                     self.query.clear();
@@ -1291,7 +1291,7 @@ pub static SHEETS: &[Sheet] = &[
             e("init", "git init", "Tạo kho Git mới trong thư mục hiện tại"),
             e("clone", "git clone <url> [dir]", "Sao chép một kho từ xa về máy"),
             e("add-p", "git add -p", "Chọn từng đoạn thay đổi để đưa vào vùng chờ"),
-            e("add-all", "git add -A", "Đưa mọi thay đổi vào vùng chờ, kể cả tệp mới và tệp đã xóa"),
+            e("add-all", "git add -A", "Đưa mọi thay đổi vào vùng chờ, kể cả tệp mới và tệp đã xoá"),
             e("commit", "git commit -m \"message\"", "Tạo commit với thông điệp ngắn"),
             e("amend", "git commit --amend --no-edit", "Gộp phần đã stage vào commit cuối, giữ nguyên thông điệp"),
             e("log", "git log --oneline --graph --decorate --all", "Lịch sử dạng cây gọn của mọi nhánh"),
@@ -1304,21 +1304,21 @@ pub static SHEETS: &[Sheet] = &[
             e("merge", "git merge --no-ff <branch>", "Gộp nhánh, luôn tạo commit merge"),
             e("rebase", "git rebase origin/main", "Đặt lại các commit của nhánh hiện tại lên trên origin/main"),
             e("rebase-i", "git rebase -i HEAD~3", "Sửa, gộp hoặc sắp xếp lại 3 commit gần nhất"),
-            e("fetch", "git fetch --prune", "Tải thay đổi từ remote, bỏ các nhánh remote đã bị xóa"),
+            e("fetch", "git fetch --prune", "Tải thay đổi từ remote, bỏ các nhánh remote đã bị xoá"),
             e("pull", "git pull --rebase", "Kéo về rồi rebase thay vì tạo commit merge"),
             e("push-u", "git push -u origin <branch>", "Đẩy nhánh lần đầu và đặt nhánh theo dõi"),
             e("push-force", "git push --force-with-lease", "Ghi đè nhánh remote, nhưng dừng nếu người khác đã đẩy thêm"),
             e("stash", "git stash push -u -m \"wip\"", "Cất tạm mọi thay đổi, kể cả tệp chưa theo dõi"),
             e("stash-pop", "git stash pop", "Lấy lại phần cất tạm gần nhất"),
             e("reset-soft", "git reset --soft HEAD~1", "Bỏ commit cuối nhưng giữ thay đổi trong vùng chờ"),
-            e("restore", "git restore <file>", "Hủy thay đổi chưa stage của một tệp"),
+            e("restore", "git restore <file>", "Huỷ thay đổi chưa stage của một tệp"),
             e("restore-staged", "git restore --staged <file>", "Bỏ tệp khỏi vùng chờ, giữ nội dung đã sửa"),
             e("revert", "git revert <commit>", "Tạo commit mới đảo ngược một commit cũ"),
             e("cherry-pick", "git cherry-pick <commit>", "Áp dụng một commit từ nhánh khác vào nhánh hiện tại"),
             e("tag", "git tag -a v1.0.0 -m \"v1.0.0\"", "Tạo tag có chú thích"),
             e("blame", "git blame -L 10,20 <file>", "Ai đã sửa từng dòng từ dòng 10 đến 20"),
             e("reflog", "git reflog", "Nhật ký các vị trí HEAD từng trỏ tới, dùng để cứu commit bị mất"),
-            e("clean", "git clean -fd", "Xóa tệp và thư mục chưa theo dõi (không hoàn tác được)"),
+            e("clean", "git clean -fd", "Xoá tệp và thư mục chưa theo dõi (không hoàn tác được)"),
             e("remote", "git remote -v", "Liệt kê các remote và URL"),
         ],
     },
@@ -1330,15 +1330,15 @@ pub static SHEETS: &[Sheet] = &[
             e("ps", "docker ps -a", "Liệt kê mọi container, kể cả đã dừng"),
             e("images", "docker images", "Liệt kê các image trên máy"),
             e("run", "docker run -d --name web -p 8080:80 nginx", "Chạy container nền, cổng 8080 của máy vào cổng 80 của container"),
-            e("run-rm", "docker run --rm -it ubuntu bash", "Chạy container tương tác, tự xóa khi thoát"),
+            e("run-rm", "docker run --rm -it ubuntu bash", "Chạy container tương tác, tự xoá khi thoát"),
             e("run-v", "docker run --rm -v \"$PWD\":/app -w /app node:20 npm test", "Gắn thư mục hiện tại vào container và chạy lệnh trong đó"),
             e("run-env", "docker run -e KEY=value --env-file .env <image>", "Truyền biến môi trường vào container"),
             e("exec", "docker exec -it <container> sh", "Mở shell trong container đang chạy"),
             e("logs", "docker logs -f --tail 100 <container>", "Theo dõi log, bắt đầu từ 100 dòng cuối"),
             e("stop", "docker stop <container>", "Dừng container (SIGTERM, sau thời gian chờ thì SIGKILL)"),
             e("start", "docker start <container>", "Chạy lại container đã dừng"),
-            e("rm", "docker rm -f <container>", "Xóa container, dừng trước nếu đang chạy"),
-            e("rmi", "docker rmi <image>", "Xóa image"),
+            e("rm", "docker rm -f <container>", "Xoá container, dừng trước nếu đang chạy"),
+            e("rmi", "docker rmi <image>", "Xoá image"),
             e("build", "docker build -t myapp:1.0 .", "Build image từ Dockerfile trong thư mục hiện tại"),
             e("build-f", "docker build -f Dockerfile.prod --no-cache -t myapp .", "Build với Dockerfile khác và bỏ qua cache"),
             e("pull", "docker pull postgres:16", "Tải image từ registry"),
@@ -1350,10 +1350,10 @@ pub static SHEETS: &[Sheet] = &[
             e("network", "docker network ls", "Liệt kê các mạng Docker"),
             e("volume", "docker volume ls", "Liệt kê các volume"),
             e("df", "docker system df", "Dung lượng của image, container, volume và cache"),
-            e("prune", "docker system prune", "Xóa container đã dừng, mạng không dùng, image treo và cache build"),
+            e("prune", "docker system prune", "Xoá container đã dừng, mạng không dùng, image treo và cache build"),
             e("compose-up", "docker compose up -d", "Khởi động các dịch vụ trong compose.yaml ở chế độ nền"),
             e("compose-build", "docker compose up -d --build", "Build lại image rồi khởi động dịch vụ"),
-            e("compose-down", "docker compose down -v", "Dừng và xóa dịch vụ, kèm volume"),
+            e("compose-down", "docker compose down -v", "Dừng và xoá dịch vụ, kèm volume"),
             e("compose-logs", "docker compose logs -f <service>", "Theo dõi log của một dịch vụ"),
             e("compose-ps", "docker compose ps", "Trạng thái các dịch vụ của dự án"),
         ],
@@ -1367,7 +1367,7 @@ pub static SHEETS: &[Sheet] = &[
             e("mkdir", "mkdir -p a/b/c", "Tạo thư mục, kèm thư mục cha nếu chưa có"),
             e("cp", "cp -r src/ dest/", "Sao chép thư mục đệ quy"),
             e("mv", "mv old.txt new.txt", "Đổi tên hoặc di chuyển tệp"),
-            e("rm", "rm -rf <dir>", "Xóa thư mục và mọi thứ bên trong, không hỏi lại"),
+            e("rm", "rm -rf <dir>", "Xoá thư mục và mọi thứ bên trong, không hỏi lại"),
             e("ln", "ln -s /path/target link", "Tạo liên kết tượng trưng"),
             e("find-name", "find . -type f -name \"*.log\"", "Tìm tệp theo tên"),
             e("find-mtime", "find . -type f -mtime -1", "Tệp được sửa trong 24 giờ qua"),
@@ -1379,7 +1379,7 @@ pub static SHEETS: &[Sheet] = &[
             e("sort-uniq", "sort file | uniq -c | sort -rn", "Đếm các dòng trùng, nhiều nhất lên đầu"),
             e("awk", "awk '{print $1}' access.log", "In cột đầu tiên của mỗi dòng"),
             e("sed", "sed -i 's/old/new/g' file", "Thay chuỗi ngay trong tệp (GNU sed)"),
-            e("xargs", "find . -name \"*.tmp\" -print0 | xargs -0 rm", "Xóa các tệp tìm được, an toàn với tên có khoảng trắng"),
+            e("xargs", "find . -name \"*.tmp\" -print0 | xargs -0 rm", "Xoá các tệp tìm được, an toàn với tên có khoảng trắng"),
             e("redirect", "cmd > out.txt 2>&1", "Ghi cả stdout và stderr vào tệp"),
             e("chmod-x", "chmod +x script.sh", "Cho phép chạy tệp"),
             e("chmod-755", "chmod 755 dir", "Chủ sở hữu toàn quyền, người khác đọc và chạy"),
@@ -1412,7 +1412,7 @@ pub static SHEETS: &[Sheet] = &[
             e("mkdir", "New-Item -ItemType Directory -Force <path>", "Tạo thư mục, kèm thư mục cha"),
             e("copy", "Copy-Item <src> <dest> -Recurse", "Sao chép tệp hoặc thư mục"),
             e("move", "Move-Item old.txt new.txt", "Di chuyển hoặc đổi tên"),
-            e("remove", "Remove-Item <path> -Recurse -Force", "Xóa thư mục và nội dung bên trong"),
+            e("remove", "Remove-Item <path> -Recurse -Force", "Xoá thư mục và nội dung bên trong"),
             e("test-path", "Test-Path .\\config.json", "Kiểm tra tệp hoặc thư mục có tồn tại"),
             e("top-cpu", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10", "10 tiến trình dùng CPU nhiều nhất"),
             e("stop-process", "Stop-Process -Name notepad", "Dừng tiến trình theo tên"),
@@ -1463,7 +1463,7 @@ pub static SHEETS: &[Sheet] = &[
             e("concat", "CONCAT(first_name, ' ', last_name)", "Nối chuỗi; PostgreSQL còn có toán tử ||"),
             e("insert", "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y');", "Thêm nhiều dòng một lần"),
             e("update", "UPDATE t SET a = 1 WHERE id = 5;", "Sửa dữ liệu; đừng quên WHERE"),
-            e("delete", "DELETE FROM t WHERE id = 5;", "Xóa dòng; thiếu WHERE sẽ xóa hết"),
+            e("delete", "DELETE FROM t WHERE id = 5;", "Xoá dòng; thiếu WHERE sẽ xoá hết"),
             e("upsert-pg", "INSERT INTO t (id, a) VALUES (1, 'x')\nON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a;", "(PostgreSQL) Thêm, hoặc cập nhật nếu trùng khóa"),
             e("upsert-mysql", "INSERT INTO t (id, a) VALUES (1, 'x')\nON DUPLICATE KEY UPDATE a = VALUES(a);", "(MySQL) Thêm, hoặc cập nhật nếu trùng khóa"),
             e("returning", "INSERT INTO t (a) VALUES (1) RETURNING id;", "(PostgreSQL) Trả về cột của dòng vừa thêm"),
@@ -1472,7 +1472,7 @@ pub static SHEETS: &[Sheet] = &[
             e("auto-increment", "id BIGINT AUTO_INCREMENT PRIMARY KEY", "(MySQL) Cột tự tăng"),
             e("alter-add", "ALTER TABLE users ADD COLUMN phone VARCHAR(20);", "Thêm cột vào bảng"),
             e("index", "CREATE INDEX idx_orders_customer ON orders (customer_id);", "Tạo chỉ mục để tìm nhanh hơn"),
-            e("transaction", "BEGIN;\nUPDATE accounts SET balance = balance - 100 WHERE id = 1;\nCOMMIT; -- or ROLLBACK;", "Giao dịch: tất cả cùng thành công hoặc cùng hủy"),
+            e("transaction", "BEGIN;\nUPDATE accounts SET balance = balance - 100 WHERE id = 1;\nCOMMIT; -- or ROLLBACK;", "Giao dịch: tất cả cùng thành công hoặc cùng huỷ"),
             e("explain", "EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 1;", "Chạy và xem kế hoạch thực thi (PostgreSQL; MySQL 8.0.18+)"),
             e("show-tables", "SHOW TABLES;   -- MySQL\n\\dt            -- psql", "Liệt kê bảng: MySQL dùng SHOW TABLES, psql dùng \\dt"),
             e("describe", "DESCRIBE users;  -- MySQL\n\\d users        -- psql", "Xem cấu trúc một bảng"),
@@ -1543,7 +1543,7 @@ pub static SHEETS: &[Sheet] = &[
             e("405", "405 Method Not Allowed", "Địa chỉ này không hỗ trợ phương thức đó"),
             e("408", "408 Request Timeout", "Máy khách gửi yêu cầu quá chậm"),
             e("409", "409 Conflict", "Xung đột với trạng thái hiện tại, ví dụ trùng dữ liệu"),
-            e("410", "410 Gone", "Tài nguyên đã bị xóa vĩnh viễn"),
+            e("410", "410 Gone", "Tài nguyên đã bị xoá vĩnh viễn"),
             e("413", "413 Content Too Large", "Nội dung gửi lên quá lớn"),
             e("415", "415 Unsupported Media Type", "Content-Type không được hỗ trợ"),
             e("422", "422 Unprocessable Content", "Đúng cú pháp nhưng dữ liệu không hợp lệ"),
@@ -1611,9 +1611,9 @@ pub static SHEETS: &[Sheet] = &[
             e("dd", "dd", "Cắt cả dòng"),
             e("yy", "yy", "Sao chép cả dòng"),
             e("p", "p / P", "Dán sau / trước con trỏ"),
-            e("x", "x", "Xóa ký tự dưới con trỏ"),
-            e("dw", "dw", "Xóa tới đầu từ kế tiếp"),
-            e("ciw", "ciw", "Xóa từ dưới con trỏ và chuyển sang chèn"),
+            e("x", "x", "Xoá ký tự dưới con trỏ"),
+            e("dw", "dw", "Xoá tới đầu từ kế tiếp"),
+            e("ciw", "ciw", "Xoá từ dưới con trỏ và chuyển sang chèn"),
             e("undo", "u", "Hoàn tác"),
             e("redo", "Ctrl+r", "Làm lại"),
             e("repeat", ".", "Lặp lại thao tác sửa vừa rồi"),
@@ -1685,7 +1685,7 @@ pub static SHEETS: &[Sheet] = &[
             e("mailto", "MAILTO=\"\"", "Không gửi thư kết quả tác vụ"),
             e("edit", "crontab -e", "Sửa crontab của người dùng hiện tại"),
             e("list", "crontab -l", "Xem crontab hiện tại"),
-            e("remove", "crontab -r", "Xóa toàn bộ crontab (không hỏi lại)"),
+            e("remove", "crontab -r", "Xoá toàn bộ crontab (không hỏi lại)"),
         ],
     },
     Sheet {
@@ -1704,7 +1704,7 @@ pub static SHEETS: &[Sheet] = &[
             e("exec", "kubectl exec -it <pod> -- sh", "Mở shell trong pod"),
             e("apply", "kubectl apply -f manifest.yaml", "Tạo hoặc cập nhật tài nguyên từ tệp"),
             e("diff", "kubectl diff -f manifest.yaml", "Xem trước thay đổi trước khi apply"),
-            e("delete", "kubectl delete -f manifest.yaml", "Xóa các tài nguyên định nghĩa trong tệp"),
+            e("delete", "kubectl delete -f manifest.yaml", "Xoá các tài nguyên định nghĩa trong tệp"),
             e("scale", "kubectl scale deploy/<name> --replicas=3", "Đổi số bản chạy"),
             e("set-image", "kubectl set image deploy/<name> <container>=<image>:<tag>", "Cập nhật image của deployment"),
             e("rollout-status", "kubectl rollout status deploy/<name>", "Theo dõi tiến độ triển khai"),
@@ -1718,7 +1718,7 @@ pub static SHEETS: &[Sheet] = &[
             e("events", "kubectl get events --sort-by=.metadata.creationTimestamp", "Sự kiện theo thứ tự thời gian"),
             e("secret", "kubectl create secret generic <name> --from-literal=password=<value>", "Tạo secret từ giá trị"),
             e("secret-read", "kubectl get secret <name> -o jsonpath='{.data.password}' | base64 -d", "Đọc một khóa của secret"),
-            e("debug-pod", "kubectl run tmp --rm -it --image=busybox -- sh", "Pod tạm để gỡ lỗi, tự xóa khi thoát"),
+            e("debug-pod", "kubectl run tmp --rm -it --image=busybox -- sh", "Pod tạm để gỡ lỗi, tự xoá khi thoát"),
             e("cp", "kubectl cp <pod>:/path/file ./file", "Sao chép tệp từ pod ra máy"),
             e("drain", "kubectl drain <node> --ignore-daemonsets", "Chuyển pod khỏi node để bảo trì"),
             e("explain", "kubectl explain deployment.spec", "Giải thích các trường của tài nguyên"),
@@ -1744,14 +1744,14 @@ pub static SHEETS: &[Sheet] = &[
             e("tunnel-only", "ssh -N -f -L 5433:localhost:5432 user@host", "Chỉ mở đường hầm, chạy nền, không mở shell"),
             e("jump", "ssh -J user@bastion user@internal", "Đi qua máy trung gian (bastion)"),
             e("verbose", "ssh -v user@host", "In chi tiết quá trình kết nối để gỡ lỗi"),
-            e("known-hosts", "ssh-keygen -R host", "Xóa khóa cũ của máy chủ khỏi known_hosts"),
+            e("known-hosts", "ssh-keygen -R host", "Xoá khóa cũ của máy chủ khỏi known_hosts"),
             e("key-perms", "chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519", "Quyền đúng cho thư mục và khóa riêng"),
             e("scp-up", "scp file.txt user@host:/tmp/", "Gửi tệp lên máy chủ"),
             e("scp-down", "scp user@host:/var/log/app.log .", "Tải tệp từ máy chủ về"),
             e("scp-dir", "scp -r dir/ user@host:/srv/", "Sao chép cả thư mục"),
             e("scp-port", "scp -P 2222 file.txt user@host:~", "scp dùng -P (chữ hoa) để chọn cổng"),
             e("rsync", "rsync -avz --progress dir/ user@host:/srv/dir/", "Đồng bộ thư mục, chỉ gửi phần thay đổi"),
-            e("rsync-delete", "rsync -avz --delete dir/ user@host:/srv/dir/", "Đồng bộ và xóa tệp không còn ở nguồn"),
+            e("rsync-delete", "rsync -avz --delete dir/ user@host:/srv/dir/", "Đồng bộ và xoá tệp không còn ở nguồn"),
             e("sftp", "sftp user@host", "Phiên truyền tệp tương tác (get, put, ls)"),
         ],
     },
