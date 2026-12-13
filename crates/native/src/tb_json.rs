@@ -1,7 +1,8 @@
 //! Toolbox page "JSON": an editor that validates as you type (errors with line and column and a
-//! jump to them), Format / Minify / Sort keys / Escape / Unescape, a collapsible tree with path
-//! and value copy, a JSONPath-style query box, JSON ⇄ CSV, TypeScript and Rust (serde) code
-//! generation and stats.
+//! jump to them), Format / Minify / Sort keys / Escape / Unescape / Repair ("almost JSON" such
+//! as JS object literals or Python dicts), a collapsible tree with path (JSONPath, JavaScript,
+//! Python) and value copy, a JSONPath-style query box, JSON ⇄ CSV, TypeScript / Rust (serde) /
+//! Go / JSON Schema generation, a diff against a second document and stats.
 //!
 //! The parser below is its own: it keeps keys in the order they were written (serde_json would
 //! sort them without `preserve_order`), keeps numbers as written (no precision loss) and reports
@@ -501,6 +502,274 @@ pub fn unescape_string(text: &str) -> Result<String, ParseError> {
     }
 }
 
+// ---------- repair ----------
+
+/// What `repair` changed, once each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    Comments,
+    Quotes,
+    Keys,
+    TrailingComma,
+    MissingComma,
+    Literals,
+    Numbers,
+    Closers,
+    Strays,
+}
+
+impl Fix {
+    pub fn label(self) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Fix::Comments => t("bỏ chú thích"),
+            Fix::Quotes => t("đổi nháy đơn / nháy cong thành nháy kép"),
+            Fix::Keys => t("thêm nháy cho khoá"),
+            Fix::TrailingComma => t("bỏ dấu phẩy thừa"),
+            Fix::MissingComma => t("thêm dấu phẩy thiếu"),
+            Fix::Literals => t("đổi True/False/None/undefined/NaN"),
+            Fix::Numbers => t("sửa số (+1, .5, 5.)"),
+            Fix::Closers => t("đóng ngoặc còn thiếu"),
+            Fix::Strays => t("bỏ ký tự thừa"),
+        }
+    }
+}
+
+/// Turns "almost JSON" (JavaScript object literals, Python dicts, JSON with comments) into
+/// JSON: comments go, single and curly quotes become double quotes, bare keys get quoted,
+/// trailing commas go, missing commas between values are added, True / None / undefined / NaN
+/// become JSON literals, `+1` / `.5` / `5.` are fixed and unclosed brackets are closed. The
+/// result is parsed and written with `ind`; what was fixed comes back too.
+pub fn repair(src: &str, ind: Indent) -> Result<(String, Vec<Fix>), ParseError> {
+    let cs: Vec<char> = src.trim_start_matches('\u{feff}').chars().collect();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut fixes: Vec<Fix> = vec![];
+    fn note(f: Fix, fixes: &mut Vec<Fix>) {
+        if !fixes.contains(&f) {
+            fixes.push(f);
+        }
+    }
+    // The closers still expected, innermost last.
+    let mut stack: Vec<char> = vec![];
+    // The last thing written ends a value (so a new value needs a comma first).
+    let mut after_value = false;
+    let n = cs.len();
+    let next_solid = |mut j: usize| {
+        while j < n && cs[j].is_whitespace() {
+            j += 1;
+        }
+        cs.get(j).copied()
+    };
+    let mut i = 0;
+    while i < n {
+        let c = cs[i];
+        // A value starting right after another one, inside a container: add the comma.
+        let starts_value = matches!(c, '{' | '[' | '"' | '\'' | '“' | '”' | '‘' | '’' | '-' | '+' | '.') || c.is_alphanumeric() || c == '_' || c == '$';
+        if starts_value && after_value && !stack.is_empty() {
+            out.push(',');
+            note(Fix::MissingComma, &mut fixes);
+            after_value = false;
+        }
+        match c {
+            _ if c.is_whitespace() => {
+                out.push(c);
+                i += 1;
+            }
+            '/' if cs.get(i + 1) == Some(&'/') => {
+                while i < n && cs[i] != '\n' {
+                    i += 1;
+                }
+                note(Fix::Comments, &mut fixes);
+            }
+            '/' if cs.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < n && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                out.push(' ');
+                note(Fix::Comments, &mut fixes);
+            }
+            '#' => {
+                while i < n && cs[i] != '\n' {
+                    i += 1;
+                }
+                note(Fix::Comments, &mut fixes);
+            }
+            '"' | '\'' | '“' | '”' | '‘' | '’' => {
+                let close: &[char] = match c {
+                    '"' => &['"'],
+                    '\'' => &['\''],
+                    _ => &['”', '“', '’', '‘'],
+                };
+                if c != '"' {
+                    note(Fix::Quotes, &mut fixes);
+                }
+                out.push('"');
+                i += 1;
+                while i < n && !close.contains(&cs[i]) {
+                    match cs[i] {
+                        '\\' if i + 1 < n => {
+                            // \' is not a JSON escape; others stay as they are.
+                            if cs[i + 1] == '\'' {
+                                out.push('\'');
+                            } else {
+                                out.push('\\');
+                                out.push(cs[i + 1]);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        '"' => out.push_str("\\\""),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        ch => out.push(ch),
+                    }
+                    i += 1;
+                }
+                out.push('"');
+                i += 1;
+                after_value = true;
+            }
+            '{' | '[' => {
+                stack.push(if c == '{' { '}' } else { ']' });
+                out.push(c);
+                after_value = false;
+                i += 1;
+            }
+            '}' | ']' => {
+                if !stack.contains(&c) {
+                    note(Fix::Strays, &mut fixes);
+                    i += 1;
+                    continue;
+                }
+                let solid = out.trim_end().len();
+                if out[..solid].ends_with(',') {
+                    out.remove(solid - 1);
+                    note(Fix::TrailingComma, &mut fixes);
+                }
+                while let Some(top) = stack.pop() {
+                    out.push(top);
+                    if top == c {
+                        break;
+                    }
+                    note(Fix::Closers, &mut fixes);
+                }
+                after_value = true;
+                i += 1;
+            }
+            ',' => {
+                if after_value {
+                    out.push(',');
+                } else {
+                    note(Fix::TrailingComma, &mut fixes);
+                }
+                after_value = false;
+                i += 1;
+            }
+            ':' => {
+                out.push(':');
+                after_value = false;
+                i += 1;
+            }
+            _ if c.is_alphanumeric() || matches!(c, '_' | '$' | '-' | '+' | '.') => {
+                let a = i;
+                i += 1;
+                while i < n && (cs[i].is_alphanumeric() || matches!(cs[i], '_' | '$' | '.' | '+' | '-')) {
+                    // A sign only continues a number after an exponent.
+                    if matches!(cs[i], '+' | '-') && !matches!(cs[i - 1], 'e' | 'E') {
+                        break;
+                    }
+                    i += 1;
+                }
+                let word: String = cs[a..i].iter().collect();
+                let in_obj = stack.last() == Some(&'}');
+                let is_key = in_obj && next_solid(i) == Some(':');
+                if is_key {
+                    note(Fix::Keys, &mut fixes);
+                    write_str(&mut out, &word);
+                } else {
+                    match word.as_str() {
+                        "true" | "false" | "null" => out.push_str(&word),
+                        "True" | "TRUE" => {
+                            out.push_str("true");
+                            note(Fix::Literals, &mut fixes);
+                        }
+                        "False" | "FALSE" => {
+                            out.push_str("false");
+                            note(Fix::Literals, &mut fixes);
+                        }
+                        "None" | "NULL" | "Null" | "undefined" | "NaN" | "Infinity" | "-Infinity" | "+Infinity" => {
+                            out.push_str("null");
+                            note(Fix::Literals, &mut fixes);
+                        }
+                        w => match fix_number(w) {
+                            Some((num, changed)) => {
+                                if changed {
+                                    note(Fix::Numbers, &mut fixes);
+                                }
+                                out.push_str(&num);
+                            }
+                            // A bare word: keep it as a string.
+                            None => {
+                                note(Fix::Quotes, &mut fixes);
+                                write_str(&mut out, w);
+                            }
+                        },
+                    }
+                }
+                after_value = !is_key;
+            }
+            _ => {
+                note(Fix::Strays, &mut fixes);
+                i += 1;
+            }
+        }
+    }
+    let solid = out.trim_end().len();
+    if out[..solid].ends_with(',') {
+        out.truncate(solid - 1);
+        note(Fix::TrailingComma, &mut fixes);
+    }
+    if !stack.is_empty() {
+        note(Fix::Closers, &mut fixes);
+        while let Some(top) = stack.pop() {
+            out.push(top);
+        }
+    }
+    let v = parse(&out)?;
+    Ok((to_text(&v, ind), fixes))
+}
+
+/// A number as JSON, and whether it had to change: "+1" → "1", ".5" → "0.5", "5." → "5",
+/// "0x1F" → "31". None when the word is not a number.
+fn fix_number(w: &str) -> Option<(String, bool)> {
+    let (neg, body) = match w.as_bytes().first() {
+        Some(b'-') => (true, &w[1..]),
+        Some(b'+') => (false, &w[1..]),
+        _ => (false, w),
+    };
+    let sign = if neg { "-" } else { "" };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let n = u64::from_str_radix(hex, 16).ok()?;
+        return Some((format!("{sign}{n}"), true));
+    }
+    let mut s = body.to_string();
+    if s.starts_with('.') {
+        s.insert(0, '0');
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s = s.replace(".e", "e").replace(".E", "E");
+    let out = format!("{sign}{s}");
+    match parse(&out) {
+        Ok(Value::Num(_)) => Some((out.clone(), out != w)),
+        _ => None,
+    }
+}
+
 /// A short one-line preview of a value, cut near `max` chars.
 pub fn preview(v: &Value, max: usize) -> String {
     let mut out = String::new();
@@ -654,6 +923,205 @@ pub fn flatten(root: &Value, open: &dyn Fn(&[u32]) -> bool, cap: usize) -> Vec<B
         }
     }
     rows
+}
+
+/// How a path is written for copying.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathStyle {
+    /// `$.books[0].title`
+    JsonPath,
+    /// `data.books[0]["odd key"]`
+    Js,
+    /// `data["books"][0]["title"]`
+    Python,
+}
+
+/// The path of a node in the given style; `base` names the root variable (JS, Python).
+pub fn path_styled(root: &Value, steps: &[u32], style: PathStyle, base: &str) -> String {
+    if style == PathStyle::JsonPath {
+        return path_of(root, steps);
+    }
+    let mut out = String::from(base);
+    let mut v = root;
+    for &s in steps {
+        match v {
+            Value::Arr(a) => {
+                let _ = write!(out, "[{s}]");
+                match a.get(s as usize) {
+                    Some(x) => v = x,
+                    None => break,
+                }
+            }
+            Value::Obj(o) => match o.get(s as usize) {
+                Some((k, x)) => {
+                    if style == PathStyle::Js && is_ts_ident(k) {
+                        let _ = write!(out, ".{k}");
+                    } else {
+                        out.push('[');
+                        write_str(&mut out, k);
+                        out.push(']');
+                    }
+                    v = x;
+                }
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+// ---------- diff ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    /// Only in the second document.
+    Added,
+    /// Only in the first.
+    Removed,
+    /// Same kind of value, different content.
+    Changed,
+    /// A different kind of value (e.g. string → number).
+    Type,
+}
+
+/// One difference: the path (JSONPath style), previews of both sides and the steps of the
+/// deepest node of the first document on the path (for showing it in the tree).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffItem {
+    pub kind: DiffKind,
+    pub path: String,
+    pub left: Option<String>,
+    pub right: Option<String>,
+    pub steps: Vec<u32>,
+}
+
+fn same_scalar(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        // 1, 1.0 and 1e0 are the same number.
+        (Value::Num(x), Value::Num(y)) => x == y || matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(p), Ok(q)) if p == q),
+        _ => a == b,
+    }
+}
+
+fn kind_of(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Num(_) => 2,
+        Value::Str(_) => 3,
+        Value::Arr(_) => 4,
+        Value::Obj(_) => 5,
+    }
+}
+
+struct Differ {
+    items: Vec<DiffItem>,
+    /// Added, removed, changed (type changes included).
+    counts: (usize, usize, usize),
+    cap: usize,
+}
+
+impl Differ {
+    fn push(&mut self, kind: DiffKind, path: &str, steps: &[u32], l: Option<&Value>, r: Option<&Value>) {
+        match kind {
+            DiffKind::Added => self.counts.0 += 1,
+            DiffKind::Removed => self.counts.1 += 1,
+            _ => self.counts.2 += 1,
+        }
+        if self.items.len() < self.cap {
+            self.items.push(DiffItem { kind, path: path.to_string(), left: l.map(|v| preview(v, 120)), right: r.map(|v| preview(v, 120)), steps: steps.to_vec() });
+        }
+    }
+
+    fn walk(&mut self, a: &Value, b: &Value, path: &mut String, steps: &mut Vec<u32>) {
+        match (a, b) {
+            (Value::Obj(x), Value::Obj(y)) => {
+                // The first entry of a repeated key is the one compared.
+                let mut ym: std::collections::HashMap<&str, &Value> = std::collections::HashMap::with_capacity(y.len());
+                for (k, v) in y.iter().rev() {
+                    ym.insert(k, v);
+                }
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(x.len());
+                for (i, (k, va)) in x.iter().enumerate() {
+                    if !seen.insert(k) {
+                        continue;
+                    }
+                    let len = path.len();
+                    path.push_str(&key_step(k));
+                    steps.push(i as u32);
+                    match ym.get(k.as_str()) {
+                        Some(vb) => self.walk(va, vb, path, steps),
+                        None => self.push(DiffKind::Removed, path, steps, Some(va), None),
+                    }
+                    steps.pop();
+                    path.truncate(len);
+                }
+                let mut seen_y: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(y.len());
+                for (k, vb) in y.iter() {
+                    if !seen_y.insert(k) || seen.contains(k.as_str()) {
+                        continue;
+                    }
+                    let len = path.len();
+                    path.push_str(&key_step(k));
+                    self.push(DiffKind::Added, path, steps, None, Some(vb));
+                    path.truncate(len);
+                }
+            }
+            (Value::Arr(x), Value::Arr(y)) => {
+                for i in 0..x.len().max(y.len()) {
+                    let len = path.len();
+                    let _ = write!(path, "[{i}]");
+                    match (x.get(i), y.get(i)) {
+                        (Some(va), Some(vb)) => {
+                            steps.push(i as u32);
+                            self.walk(va, vb, path, steps);
+                            steps.pop();
+                        }
+                        (Some(va), None) => {
+                            steps.push(i as u32);
+                            self.push(DiffKind::Removed, path, steps, Some(va), None);
+                            steps.pop();
+                        }
+                        (None, Some(vb)) => self.push(DiffKind::Added, path, steps, None, Some(vb)),
+                        (None, None) => {}
+                    }
+                    path.truncate(len);
+                }
+            }
+            _ if kind_of(a) != kind_of(b) => self.push(DiffKind::Type, path, steps, Some(a), Some(b)),
+            _ if !same_scalar(a, b) => self.push(DiffKind::Changed, path, steps, Some(a), Some(b)),
+            _ => {}
+        }
+    }
+}
+
+/// The differences from `a` to `b`: objects are compared key by key (order does not matter),
+/// arrays index by index. The first `cap` items and the number of differences of each kind
+/// (added, removed, changed).
+pub fn diff(a: &Value, b: &Value, cap: usize) -> (Vec<DiffItem>, (usize, usize, usize)) {
+    let mut d = Differ { items: vec![], counts: (0, 0, 0), cap };
+    d.walk(a, b, &mut String::from("$"), &mut vec![]);
+    (d.items, d.counts)
+}
+
+/// A plain-text report, one difference per line: "+ path: new", "- path: old",
+/// "~ path: old → new".
+pub fn diff_report<'a>(items: impl Iterator<Item = &'a DiffItem>) -> String {
+    let mut out = String::new();
+    for d in items {
+        let sign = match d.kind {
+            DiffKind::Added => '+',
+            DiffKind::Removed => '-',
+            DiffKind::Changed | DiffKind::Type => '~',
+        };
+        let _ = match (&d.left, &d.right) {
+            (Some(l), Some(r)) => writeln!(out, "{sign} {}: {l} → {r}", d.path),
+            (Some(v), None) | (None, Some(v)) => writeln!(out, "{sign} {}: {v}", d.path),
+            (None, None) => writeln!(out, "{sign} {}", d.path),
+        };
+    }
+    out
 }
 
 // ---------- query (JSONPath subset) ----------
@@ -1360,6 +1828,56 @@ fn merge(a: Ty, b: Ty) -> Ty {
 pub enum Lang {
     TypeScript,
     Rust,
+    Go,
+    /// JSON Schema (draft 2020-12).
+    Schema,
+}
+
+/// Go initialisms written in capitals ("userId" → "UserID").
+const GO_INITIALISMS: &[&str] = &["id", "url", "uri", "api", "http", "https", "json", "xml", "html", "uuid", "ip", "sql", "css", "db", "ui", "os", "cpu", "tcp", "udp", "ttl", "utc"];
+
+/// An exported Go field name: words from separators and camel humps, each capitalised,
+/// initialisms in capitals.
+fn go_name(k: &str) -> String {
+    let mut words: Vec<String> = vec![];
+    let mut cur = String::new();
+    let chars: Vec<char> = k.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let hump = c.is_uppercase() && i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit() || (chars[i - 1].is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase())));
+        if hump && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut out = String::new();
+    for w in words {
+        let l = w.to_lowercase();
+        if GO_INITIALISMS.contains(&l.as_str()) {
+            out.push_str(&l.to_uppercase());
+        } else {
+            let mut c = l.chars();
+            if let Some(f) = c.next() {
+                out.extend(f.to_uppercase());
+                out.extend(c);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Field");
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, 'F');
+    }
+    out
 }
 
 /// "user_info" / "user-info" / "userInfo" → "UserInfo".
@@ -1514,9 +2032,49 @@ impl Gen {
                 }
                 body.push('}');
             }
+            Lang::Go | Lang::Schema => {
+                let mut rows: Vec<(String, String, String)> = vec![];
+                let mut used: Vec<String> = vec![];
+                for (k, t, opt) in fields {
+                    let mut f = go_name(k);
+                    if used.contains(&f) {
+                        f = (2..).map(|n| format!("{f}{n}")).find(|n| !used.contains(n)).unwrap_or(f);
+                    }
+                    used.push(f.clone());
+                    let mut ty = self.go(t, k);
+                    let pointer_ok = !ty.starts_with('*') && !ty.starts_with("[]") && ty != "any";
+                    if *opt && pointer_ok {
+                        ty = format!("*{ty}");
+                    }
+                    let tag_key = k.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "");
+                    let tag = format!("`json:\"{}{}\"`", tag_key, if *opt { ",omitempty" } else { "" });
+                    rows.push((f, ty, tag));
+                }
+                // Columns lined up as gofmt does.
+                let w1 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+                let w2 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0);
+                let _ = writeln!(body, "type {name} struct {{");
+                for (f, ty, tag) in rows {
+                    let _ = writeln!(body, "\t{f:<w1$} {ty:<w2$} {tag}");
+                }
+                body.push('}');
+            }
         }
         self.defs[idx].1 = body;
         name
+    }
+
+    fn go(&mut self, t: &Ty, hint: &str) -> String {
+        let base = match &t.k {
+            K::Unknown | K::Any => return "any".to_string(),
+            K::Bool => "bool".to_string(),
+            K::Int => "int64".to_string(),
+            K::Float => "float64".to_string(),
+            K::Str => "string".to_string(),
+            K::Arr(e) => return format!("[]{}", self.go(e, &singular(hint))),
+            K::Obj(f) => self.obj(f, hint),
+        };
+        if t.null { format!("*{base}") } else { base }
     }
 
     fn ts(&mut self, t: &Ty, hint: &str) -> String {
@@ -1559,6 +2117,15 @@ fn is_ts_ident(k: &str) -> bool {
 pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
     let root = if root.trim().is_empty() { "Root".to_string() } else { pascal(root) };
     let ty = infer(v);
+    if lang == Lang::Schema {
+        let mut s = match schema_of(&ty) {
+            Value::Obj(o) => o,
+            _ => vec![],
+        };
+        s.insert(0, ("$schema".to_string(), Value::Str("https://json-schema.org/draft/2020-12/schema".into())));
+        s.insert(1, ("title".to_string(), Value::Str(root)));
+        return to_text(&Value::Obj(s), Indent::Two) + "\n";
+    }
     let mut g = Gen { lang, defs: vec![], seen: vec![] };
     let mut head = String::new();
     match &ty.k {
@@ -1589,6 +2156,13 @@ pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
                     };
                     format!("pub type {root} = {inner};")
                 }
+                Lang::Go | Lang::Schema => {
+                    let inner = match &ty.k {
+                        K::Arr(e) => format!("[]{}", g.go(e, &item_hint)),
+                        _ => g.go(&ty, &item_hint),
+                    };
+                    format!("type {root} {inner}")
+                }
             };
             head = t;
         }
@@ -1602,6 +2176,34 @@ pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
     }
     parts.extend(g.defs.into_iter().map(|d| d.1));
     parts.join("\n\n") + "\n"
+}
+
+/// The JSON Schema of an inferred type (no `$defs`: objects are written in place).
+fn schema_of(t: &Ty) -> Value {
+    let s = |x: &str| Value::Str(x.to_string());
+    let typed = |name: &str, null: bool| if null { Value::Arr(vec![s(name), s("null")]) } else { s(name) };
+    let mut o: Vec<(String, Value)> = vec![];
+    match &t.k {
+        K::Unknown if t.null => o.push(("type".into(), s("null"))),
+        K::Unknown | K::Any => {}
+        K::Bool => o.push(("type".into(), typed("boolean", t.null))),
+        K::Int => o.push(("type".into(), typed("integer", t.null))),
+        K::Float => o.push(("type".into(), typed("number", t.null))),
+        K::Str => o.push(("type".into(), typed("string", t.null))),
+        K::Arr(e) => {
+            o.push(("type".into(), typed("array", t.null)));
+            o.push(("items".into(), schema_of(e)));
+        }
+        K::Obj(fields) => {
+            o.push(("type".into(), typed("object", t.null)));
+            o.push(("properties".into(), Value::Obj(fields.iter().map(|(k, ft, _)| (k.clone(), schema_of(ft))).collect())));
+            let req: Vec<Value> = fields.iter().filter(|f| !f.2).map(|f| s(&f.0)).collect();
+            if !req.is_empty() {
+                o.push(("required".into(), Value::Arr(req)));
+            }
+        }
+    }
+    Value::Obj(o)
 }
 
 // ---------- stats ----------
@@ -1823,7 +2425,30 @@ enum View {
     Csv,
     Code,
     Stats,
+    Diff,
 }
+
+/// Where an opened file goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dest {
+    Editor,
+    Csv,
+    Diff,
+}
+
+/// Which differences the diff list shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DiffShow {
+    All,
+    Added,
+    Removed,
+    Changed,
+}
+
+/// Differences kept for the list.
+const DIFF_CAP: usize = 20_000;
+
+type DiffOut = Result<(Arc<Vec<DiffItem>>, (usize, usize, usize)), String>;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 enum CsvDir {
@@ -1919,6 +2544,7 @@ enum Act {
     Escape,
     Unescape,
     FromCsv,
+    Repair,
 }
 
 type Rows = Arc<Vec<Box<[u32]>>>;
@@ -1971,7 +2597,7 @@ pub struct State {
     s: Saved,
     saved: Saved,
     undo: Option<String>,
-    action: Bg<u64, (&'static str, Result<String, String>)>,
+    action: Bg<u64, (String, Result<String, String>)>,
     seq: u64,
     jump: Option<usize>,
     force_edit: bool,
@@ -1983,8 +2609,14 @@ pub struct State {
     csv_out: Bg<(u64, char, bool), Result<(Arc<String>, usize, usize, Arc<Vec<usize>>), String>>,
     csv_in: String,
     code_out: Bg<(u64, Lang, String), Arc<String>>,
-    /// A file being read: (into the CSV box, text).
-    open_file: Bg<u64, (bool, Result<String, String>)>,
+    /// A file being read: (where it goes, text).
+    open_file: Bg<u64, (Dest, Result<String, String>)>,
+    /// The second document of the diff, its version and when it was last typed in.
+    diff_b: String,
+    diff_gen: u64,
+    diff_edited: Option<Instant>,
+    diff_res: Bg<(u64, u64), DiffOut>,
+    diff_show: DiffShow,
 }
 
 impl Default for State {
@@ -2014,6 +2646,11 @@ impl Default for State {
             csv_in: String::new(),
             code_out: Bg::default(),
             open_file: Bg::default(),
+            diff_b: String::new(),
+            diff_gen: 0,
+            diff_edited: None,
+            diff_res: Bg::default(),
+            diff_show: DiffShow::All,
         }
     }
 }
@@ -2232,9 +2869,14 @@ impl State {
             }
         }
         if self.open_file.poll() {
-            if let Some((_, (to_csv, res))) = self.open_file.done.take() {
+            if let Some((_, (dest, res))) = self.open_file.done.take() {
                 match res {
-                    Ok(s) if to_csv => self.csv_in = s,
+                    Ok(s) if dest == Dest::Csv => self.csv_in = s,
+                    Ok(s) if dest == Dest::Diff => {
+                        self.diff_b = s;
+                        self.diff_gen += 1;
+                        self.diff_edited = None;
+                    }
                     Ok(s) => self.set_input(s, true),
                     Err(e) => kit::toast(ctx, kit::Kind::Error, e),
                 }
@@ -2270,24 +2912,35 @@ impl State {
         }
         let (indent, flatten, delim) = (self.s.indent, self.s.flatten, self.s.in_delim.ch());
         self.seq += 1;
-        self.action.start(ctx, self.seq, move || match act {
-            Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
-            Act::Minify => (t("Đã rút gọn"), parse(&text).map(|v| to_text(&v, Indent::Min)).map_err(|e| e.describe())),
-            Act::Sort => {
-                let compact = !text.trim().contains('\n');
-                let r = parse(&text).map(|mut v| {
-                    sort_keys(&mut v);
-                    to_text(&v, if compact { Indent::Min } else { indent })
-                });
-                (t("Đã sắp xếp khoá"), r.map_err(|e| e.describe()))
-            }
-            Act::Escape => (t("Đã chuyển thành chuỗi JSON"), Ok(escape_string(&text))),
-            Act::Unescape => (t("Đã lấy nội dung chuỗi"), unescape_string(&text).map_err(|e| e.describe())),
-            Act::FromCsv => (t("Đã chuyển CSV sang JSON"), from_csv(&text, delim, flatten).map(|v| to_text(&v, indent))),
+        self.action.start(ctx, self.seq, move || {
+            let (label, res) = match act {
+                Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
+                Act::Minify => (t("Đã rút gọn"), parse(&text).map(|v| to_text(&v, Indent::Min)).map_err(|e| e.describe())),
+                Act::Sort => {
+                    let compact = !text.trim().contains('\n');
+                    let r = parse(&text).map(|mut v| {
+                        sort_keys(&mut v);
+                        to_text(&v, if compact { Indent::Min } else { indent })
+                    });
+                    (t("Đã sắp xếp khoá"), r.map_err(|e| e.describe()))
+                }
+                Act::Escape => (t("Đã chuyển thành chuỗi JSON"), Ok(escape_string(&text))),
+                Act::Unescape => (t("Đã lấy nội dung chuỗi"), unescape_string(&text).map_err(|e| e.describe())),
+                Act::FromCsv => (t("Đã chuyển CSV sang JSON"), from_csv(&text, delim, flatten).map(|v| to_text(&v, indent))),
+                Act::Repair => {
+                    return match repair(&text, indent) {
+                        Ok((s, fixes)) if fixes.is_empty() => (t("JSON đã hợp lệ: chỉ định dạng lại").to_string(), Ok(s)),
+                        Ok((s, fixes)) => (tf(format!("Đã sửa JSON: {}", fixes.iter().map(|f| f.label()).collect::<Vec<_>>().join(", "))), Ok(s)),
+                        Err(e) => (String::new(), Err(tf(format!("Không sửa được tự động — {}", e.message())))),
+                    };
+                }
+            };
+            (label.to_string(), res)
         });
     }
 
-    fn open(&mut self, ctx: &egui::Context, to_csv: bool) {
+    fn open(&mut self, ctx: &egui::Context, dest: Dest) {
+        let to_csv = dest == Dest::Csv;
         let mut d = rfd::FileDialog::new().set_title(t("Mở tệp"));
         d = if to_csv { d.add_filter("CSV", &["csv", "tsv", "txt"]) } else { d.add_filter("JSON", &["json", "geojson", "txt", "log"]) };
         let Some(path) = d.add_filter(t("Mọi tệp"), &["*"]).pick_file() else { return };
@@ -2302,7 +2955,7 @@ impl State {
                 let s = String::from_utf8(bytes).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string())?;
                 Ok(s.trim_start_matches('\u{feff}').to_string())
             })();
-            (to_csv, res)
+            (dest, res)
         });
     }
 
@@ -2324,7 +2977,12 @@ impl State {
             return;
         }
         if let Ok(t) = serde_json::to_string(&self.saved) {
-            let _ = std::fs::write(saved_path(), t);
+            // Atomically, off the UI thread, one write at a time.
+            std::thread::spawn(move || {
+                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = crate::theme::write_atomic(&saved_path(), &t);
+            });
         }
     }
 
@@ -2417,6 +3075,12 @@ impl State {
                     if kit::btn(ui, p, "filter", t("Sắp xếp khoá")).on_hover_text(t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái")).clicked() {
                         act = Some(Act::Sort);
                     }
+                    if kit::btn(ui, p, "zap", t("Sửa JSON"))
+                        .on_hover_text(t("Sửa \"gần JSON\": chú thích, nháy đơn, khoá không nháy, dấu phẩy thừa/thiếu, True/None, ngoặc chưa đóng (có thể hoàn tác)"))
+                        .clicked()
+                    {
+                        act = Some(Act::Repair);
+                    }
                     kit::tb_sep(ui, p);
                     if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).clicked() {
                         act = Some(Act::Escape);
@@ -2459,7 +3123,7 @@ impl State {
             self.run(&ctx, a);
         }
         if open {
-            self.open(&ctx, false);
+            self.open(&ctx, Dest::Editor);
         }
     }
 
@@ -2646,7 +3310,7 @@ impl State {
 
     fn view_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         egui::ScrollArea::horizontal().id_salt("tbj-tabs").auto_shrink([false, true]).show(ui, |ui| {
-            kit::tabs(ui, p, &mut self.s.view, &[(View::Tree, t("Cây")), (View::Query, t("Truy vấn")), (View::Csv, "CSV"), (View::Code, t("Sinh mã")), (View::Stats, t("Thống kê"))]);
+            kit::tabs(ui, p, &mut self.s.view, &[(View::Tree, t("Cây")), (View::Query, t("Truy vấn")), (View::Csv, "CSV"), (View::Code, t("Sinh mã")), (View::Diff, t("So sánh")), (View::Stats, t("Thống kê"))]);
         });
         ui.add_space(8.0);
         if self.s.view == View::Csv {
@@ -2663,6 +3327,7 @@ impl State {
             View::Query => self.query_ui(ui, p, &g),
             View::Code => self.code_ui(ui, p, &g),
             View::Stats => self.stats_ui(ui, p, &g),
+            View::Diff => self.diff_ui(ui, p, &g),
             View::Csv => {}
         }
     }
@@ -2680,8 +3345,17 @@ impl State {
         } else {
             (t("Chưa có JSON"), t("Dán JSON vào ô soạn thảo, mở một tệp hoặc thử dữ liệu mẫu."))
         };
+        let mut fix = false;
         kit::empty_state(ui, p, "brackets", RichText::new(title).size(15.0).color(p.fg), help, |ui| {
-            if !invalid {
+            if invalid {
+                ui.horizontal(|ui| {
+                    let w = 150.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    if ui.add_sized([w, 30.0], kit::primary(t("Thử sửa tự động"), p)).on_hover_text(t("Sửa chú thích, nháy đơn, dấu phẩy, ngoặc… (có thể hoàn tác)")).clicked() {
+                        fix = true;
+                    }
+                });
+            } else {
                 ui.horizontal(|ui| {
                     let w = 260.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
@@ -2694,11 +3368,14 @@ impl State {
                 });
             }
         });
+        if fix {
+            self.run(&ctx, Act::Repair);
+        }
         if sample {
             self.set_input(SAMPLE.to_string(), true);
         }
         if open {
-            self.open(&ctx, false);
+            self.open(&ctx, Dest::Editor);
         }
     }
 
@@ -2736,9 +3413,15 @@ impl State {
             if let Some(sel) = self.tree.sel.clone() {
                 if let Some(v) = resolve(doc, &sel) {
                     let path = path_of(doc, &sel);
-                    if kit::btn(ui, p, "copy", t("Đường dẫn")).on_hover_text(path.clone()).clicked() {
-                        copy(&ctx, path.clone(), t("Đã sao chép đường dẫn"));
-                    }
+                    let pb = kit::btn(ui, p, "link", t("Đường dẫn")).on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python"));
+                    egui::Popup::menu(&pb).show(|ui| {
+                        for (style, label) in [(PathStyle::JsonPath, "JSONPath"), (PathStyle::Js, "JavaScript"), (PathStyle::Python, "Python")] {
+                            let s = path_styled(doc, &sel, style, "data");
+                            if ui.button(format!("{label}   {}", kit::elide(ui, &s, 260.0, 12.5))).on_hover_text(s.clone()).clicked() {
+                                copy(&ctx, s, t("Đã sao chép đường dẫn"));
+                            }
+                        }
+                    });
                     if kit::btn(ui, p, "copy", t("Giá trị")).clicked() {
                         copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
                     }
@@ -2917,6 +3600,15 @@ impl State {
                         copy(&ctx, path_of(doc, steps), t("Đã sao chép đường dẫn"));
                         ui.close();
                     }
+                    if ui.button(t("Sao chép đường dẫn JavaScript")).on_hover_text("data.a[0][\"b c\"]").clicked() {
+                        copy(&ctx, path_styled(doc, steps, PathStyle::Js, "data"), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép đường dẫn Python")).on_hover_text("data[\"a\"][0][\"b c\"]").clicked() {
+                        copy(&ctx, path_styled(doc, steps, PathStyle::Python, "data"), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(t("Sao chép giá trị")).clicked() {
                         copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
                         ui.close();
@@ -3150,7 +3842,7 @@ impl State {
                 self.run(&ctx, Act::FromCsv);
             }
             if open {
-                self.open(&ctx, true);
+                self.open(&ctx, Dest::Csv);
             }
             return;
         }
@@ -3205,7 +3897,7 @@ impl State {
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            kit::seg(ui, p, &mut self.s.lang, &[(Lang::TypeScript, "TypeScript"), (Lang::Rust, "Rust (serde)")]);
+            kit::seg(ui, p, &mut self.s.lang, &[(Lang::TypeScript, "TypeScript"), (Lang::Rust, "Rust (serde)"), (Lang::Go, "Go"), (Lang::Schema, "JSON Schema")]);
             ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
                 ui.set_height(28.0);
@@ -3228,11 +3920,227 @@ impl State {
             if kit::btn(ui, p, "copy", t("Sao chép mã")).clicked() {
                 copy(&ctx, code.to_string(), t("Đã sao chép mã"));
             }
-            let note = if self.s.lang == Lang::Rust { t("Cần serde (derive) và serde_json khi có kiểu Value.") } else { t("Khoá thiếu ở vài phần tử mảng thành trường tuỳ chọn (?).") };
+            let note = match self.s.lang {
+                Lang::Rust => t("Cần serde (derive) và serde_json khi có kiểu Value."),
+                Lang::TypeScript => t("Khoá thiếu ở vài phần tử mảng thành trường tuỳ chọn (?)."),
+                Lang::Go => t("Khoá thiếu ở vài phần tử thành con trỏ với omitempty."),
+                Lang::Schema => t("Bản nháp 2020-12; khoá có ở mọi phần tử nằm trong required."),
+            };
             ui.label(RichText::new(note).size(12.0).color(p.fg3));
         });
         ui.add_space(6.0);
         out_view(ui, p, "tbj-code-out", &code, None);
+    }
+
+    // ---------- diff ----------
+
+    fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) {
+        let ctx = ui.ctx().clone();
+        let (mut open, mut swap, mut clear) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(RichText::new(t("Tài liệu B")).family(crate::theme::semibold()).size(13.0));
+            ui.label(RichText::new(t("so với nội dung ô soạn thảo (A)")).size(12.0).color(p.fg3));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.diff_b.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá tài liệu B")).clicked() {
+                    clear = true;
+                }
+                if !self.diff_b.trim().is_empty() && kit::btn(ui, p, "swap", t("Hoán đổi")).on_hover_text(t("Đổi chỗ A và B (có thể hoàn tác A)")).clicked() {
+                    swap = true;
+                }
+                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                    open = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let box_h = (ui.available_height() * 0.30).clamp(80.0, 240.0);
+        if self.diff_b.len() > LARGE {
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "file", 15.0, p.accent);
+                    ui.label(RichText::new(tf(format!("Tài liệu B lớn ({}): đã nạp, không hiện để giữ mượt.", human_bytes(self.diff_b.len())))).size(12.5).color(p.fg2));
+                });
+            });
+        } else {
+            let mut changed = false;
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+                let w = ui.available_width();
+                egui::ScrollArea::both().id_salt("tbj-diff-b").auto_shrink(false).max_height(box_h).min_scrolled_height(box_h).show(ui, |ui| {
+                    let r = ui.add(
+                        egui::TextEdit::multiline(&mut self.diff_b)
+                            .font(egui::FontId::monospace(MONO))
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .hint_text(t("Dán JSON thứ hai vào đây để so sánh…"))
+                            .desired_width(f32::INFINITY)
+                            .min_size(Vec2::new(w - 8.0, box_h - 4.0)),
+                    );
+                    changed = r.changed();
+                });
+            });
+            if changed {
+                self.diff_gen += 1;
+                self.diff_edited = Some(Instant::now());
+            }
+        }
+        if open {
+            self.open(&ctx, Dest::Diff);
+        }
+        if clear {
+            self.diff_b.clear();
+            self.diff_gen += 1;
+            self.diff_edited = None;
+        }
+        if swap {
+            let b = std::mem::take(&mut self.diff_b);
+            self.diff_b = self.input.clone();
+            self.diff_gen += 1;
+            self.diff_edited = None;
+            self.set_input(b, true);
+            return;
+        }
+        ui.add_space(8.0);
+        if self.diff_b.trim().is_empty() {
+            kit::empty_state(ui, p, "diff", RichText::new(t("So sánh hai JSON")).size(15.0).color(p.fg), t("Dán hoặc mở tài liệu B: khác biệt được liệt kê theo đường dẫn, không phụ thuộc thứ tự khoá."), |_| {});
+            return;
+        }
+        let key = (g.gen, self.diff_gen);
+        self.diff_res.poll();
+        if !self.diff_res.has(&key) {
+            let waited = self.diff_edited.map(|t| t.elapsed());
+            let delay = Duration::from_millis(if self.diff_b.len() < 64 * 1024 { 200 } else { 500 });
+            match waited {
+                Some(w) if w < delay => ctx.request_repaint_after(delay - w),
+                _ => {
+                    let (a, b) = (g.doc.clone(), self.diff_b.clone());
+                    self.diff_res.start(&ctx, key, move || {
+                        let vb = parse(&b).map_err(|e| format!("B — {}", e.describe()))?;
+                        drop(b);
+                        let (items, counts) = diff(&a, &vb, DIFF_CAP);
+                        Ok((Arc::new(items), counts))
+                    });
+                }
+            }
+        }
+        let busy = self.diff_res.busy() || !self.diff_res.has(&key);
+        let Some(res) = self.diff_res.get().cloned() else {
+            kit::loading(ui, p, t("Đang so sánh…"));
+            return;
+        };
+        let (items, (na, nr, nc)) = match res {
+            Err(e) => {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "alert", 14.0, red(p));
+                    ui.label(RichText::new(e).size(12.5).color(red(p)));
+                });
+                return;
+            }
+            Ok(x) => x,
+        };
+        let green = if p.dark { Color32::from_rgb(0x56, 0xd3, 0x64) } else { Color32::from_rgb(0x1a, 0x7f, 0x37) };
+        let amber = if p.dark { Color32::from_rgb(0xe3, 0xb3, 0x41) } else { Color32::from_rgb(0x9a, 0x67, 0x00) };
+        let total = na + nr + nc;
+        let mut show = self.diff_show;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if total == 0 {
+                icons::show(ui, "ok", 15.0, kit::GREEN);
+                ui.label(RichText::new(t("Hai tài liệu giống nhau")).strong());
+            } else {
+                ui.label(RichText::new(tf(format!("{} khác biệt", group(total)))).strong());
+                ui.label(RichText::new(format!("+{}", group(na))).monospace().color(green));
+                ui.label(RichText::new(format!("−{}", group(nr))).monospace().color(red(p)));
+                ui.label(RichText::new(format!("~{}", group(nc))).monospace().color(amber));
+            }
+            if busy {
+                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+            }
+        });
+        if total == 0 {
+            return;
+        }
+        ui.add_space(4.0);
+        let mut report = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            kit::seg(ui, p, &mut show, &[(DiffShow::All, t("Tất cả")), (DiffShow::Added, t("Thêm")), (DiffShow::Removed, t("Bớt")), (DiffShow::Changed, t("Đổi"))]);
+            if kit::btn(ui, p, "copy", t("Sao chép báo cáo")).on_hover_text(t("Mỗi khác biệt một dòng: dấu, đường dẫn, giá trị cũ → mới")).clicked() {
+                report = true;
+            }
+        });
+        self.diff_show = show;
+        let rows: Vec<usize> = (0..items.len())
+            .filter(|&i| match show {
+                DiffShow::All => true,
+                DiffShow::Added => items[i].kind == DiffKind::Added,
+                DiffShow::Removed => items[i].kind == DiffKind::Removed,
+                DiffShow::Changed => matches!(items[i].kind, DiffKind::Changed | DiffKind::Type),
+            })
+            .collect();
+        if report {
+            copy(&ctx, diff_report(rows.iter().map(|&i| &items[i])), t("Đã sao chép báo cáo"));
+        }
+        if items.len() < total {
+            ui.label(RichText::new(tf(format!("Chỉ liệt kê {} khác biệt đầu tiên.", group(items.len())))).size(12.0).color(p.fg3));
+        }
+        ui.add_space(4.0);
+        let row_h = 26.0;
+        let [_, sc, ..] = syn(p);
+        let mut reveal = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical().id_salt("tbj-diff").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+            let w = ui.available_width();
+            for i in range {
+                let d = &items[rows[i]];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                if ui.rect_contains_pointer(rect) {
+                    ui.painter().rect_filled(rect, 4.0, p.bg2);
+                }
+                ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border.gamma_multiply(0.6)));
+                let (sign, col) = match d.kind {
+                    DiffKind::Added => ("+", green),
+                    DiffKind::Removed => ("−", red(p)),
+                    DiffKind::Changed => ("~", amber),
+                    DiffKind::Type => ("≠", amber),
+                };
+                let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, rect.center().y), Vec2::new(18.0, 18.0));
+                ui.painter().rect_filled(badge, 4.0, col.gamma_multiply(if p.dark { 0.22 } else { 0.14 }));
+                ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, sign, egui::FontId::monospace(13.0), col);
+                let pw = (w * 0.38).max(120.0);
+                let font = egui::FontId::monospace(12.0);
+                let pt = kit::elide_with(&d.path, pw - 34.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x));
+                ui.painter().text(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER, pt, font.clone(), p.fg2);
+                let val = match (&d.left, &d.right) {
+                    (Some(l), Some(r)) => format!("{l}  →  {r}"),
+                    (Some(l), None) => l.clone(),
+                    (None, Some(r)) => r.clone(),
+                    (None, None) => String::new(),
+                };
+                let painter = ui.painter().with_clip_rect(egui::Rect::from_x_y_ranges(rect.left() + pw..=rect.right() - 4.0, rect.y_range()));
+                painter.text(egui::pos2(rect.left() + pw, rect.center().y), egui::Align2::LEFT_CENTER, val, egui::FontId::monospace(12.5), if d.kind == DiffKind::Removed { p.fg2 } else { sc });
+                let tip = match d.kind {
+                    DiffKind::Added => t("Chỉ có ở B"),
+                    DiffKind::Removed => t("Chỉ có ở A"),
+                    DiffKind::Changed => t("Giá trị khác"),
+                    DiffKind::Type => t("Kiểu khác"),
+                };
+                let resp = resp.on_hover_text(format!("{tip} · {} — {}", d.path, t("bấm để xem trong cây (A)")));
+                if resp.clicked() {
+                    reveal = Some(d.steps.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép đường dẫn")).clicked() {
+                        copy(&ctx, d.path.clone(), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(s) = reveal {
+            self.reveal(&s);
+        }
     }
 
     // ---------- stats ----------
@@ -3503,5 +4411,103 @@ mod tests {
         assert_eq!(human_bytes(2048), "2.0 KB");
         assert_eq!(preview(&p(r#"{"a":[1,2,3]}"#), 100), r#"{"a": [1, 2, 3]}"#);
         assert!(preview(&p(r#"["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]"#), 10).ends_with('…'));
+    }
+
+    #[test]
+    fn styled_paths() {
+        let d = p(r#"{"books":[{"the title":"x","id":1}],"a-b":{"c":2}}"#);
+        assert_eq!(path_styled(&d, &[0, 0, 0], PathStyle::JsonPath, "data"), "$.books[0]['the title']");
+        assert_eq!(path_styled(&d, &[0, 0, 0], PathStyle::Js, "data"), r#"data.books[0]["the title"]"#);
+        assert_eq!(path_styled(&d, &[0, 0, 1], PathStyle::Js, "obj"), "obj.books[0].id");
+        assert_eq!(path_styled(&d, &[1, 0], PathStyle::Js, "data"), r#"data["a-b"].c"#);
+        assert_eq!(path_styled(&d, &[0, 0, 1], PathStyle::Python, "data"), r#"data["books"][0]["id"]"#);
+        assert_eq!(path_styled(&d, &[], PathStyle::Python, "data"), "data");
+    }
+
+    #[test]
+    fn diffs() {
+        let a = p(r#"{"a":1,"b":{"c":"x","d":[1,2,3]},"e":true,"n":1.0,"t":"1"}"#);
+        let b = p(r#"{"t":1,"n":1,"b":{"d":[1,5],"c":"x","f":null},"e":true,"g":[]}"#);
+        let (items, counts) = diff(&a, &b, 100);
+        let got: Vec<(DiffKind, &str)> = items.iter().map(|d| (d.kind, d.path.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (DiffKind::Removed, "$.a"),
+                (DiffKind::Changed, "$.b.d[1]"),
+                (DiffKind::Removed, "$.b.d[2]"),
+                (DiffKind::Added, "$.b.f"),
+                (DiffKind::Type, "$.t"),
+                (DiffKind::Added, "$.g"),
+            ]
+        );
+        assert_eq!(counts, (2, 2, 2));
+        let changed = &items[1];
+        assert_eq!((changed.left.as_deref(), changed.right.as_deref(), changed.steps.clone()), (Some("2"), Some("5"), vec![1, 1, 1]));
+        // An added key points at its parent in A.
+        assert_eq!(items[3].steps, vec![1]);
+        assert_eq!(diff(&a, &a, 10).1, (0, 0, 0));
+        let (cut, all) = diff(&p("[1,2,3,4]"), &p("[5,6,7,8]"), 2);
+        assert_eq!((cut.len(), all), (2, (0, 0, 4)));
+        let rep = diff_report(items.iter());
+        assert!(rep.starts_with("- $.a: 1\n~ $.b.d[1]: 2 → 5\n"), "{}", rep);
+        assert!(rep.contains("+ $.g: []\n"));
+    }
+
+    fn fixed(s: &str) -> (String, Vec<Fix>) {
+        repair(s, Indent::Min).unwrap_or_else(|e| panic!("{s}: {:?}", e))
+    }
+
+    #[test]
+    fn repairs_almost_json() {
+        assert_eq!(fixed(r#"{"a": 1}"#), (r#"{"a":1}"#.to_string(), vec![]));
+        let (s, f) = fixed("// head\n{a: 'it\\'s', \"b\": [1, 2,], /* c */ c_d: True, e: None,}");
+        assert_eq!(s, r#"{"a":"it's","b":[1,2],"c_d":true,"e":null}"#);
+        for x in [Fix::Comments, Fix::Keys, Fix::Quotes, Fix::TrailingComma, Fix::Literals] {
+            assert!(f.contains(&x), "{:?} in {:?}", x, f);
+        }
+        assert_eq!(fixed("[1 2 {\"a\":1 \"b\":2}]").0, r#"[1,2,{"a":1,"b":2}]"#);
+        assert_eq!(fixed(r#"{"a": [1, {"b": 2"#), (r#"{"a":[1,{"b":2}]}"#.to_string(), vec![Fix::Closers]));
+        assert_eq!(fixed("[+1, .5, 5., 0x1F, -Infinity, NaN, 1e-3]").0, "[1,0.5,5,31,null,null,1e-3]");
+        assert_eq!(fixed("{“a”: “b”}").0, r#"{"a":"b"}"#);
+        assert_eq!(fixed("{'a\"b': 'x\ny'}").0, r#"{"a\"b":"x\ny"}"#);
+        assert_eq!(fixed("{\"u\": \"http://x/y\"} # py").0, r#"{"u":"http://x/y"}"#);
+        assert_eq!(fixed("[1,,2]").0, "[1,2]");
+        assert_eq!(fixed("{1: 'a', $id: -2}").0, r#"{"1":"a","$id":-2}"#);
+        // Text that is not close to JSON still fails, with a parse error.
+        assert!(repair("{\"a\" 1 2 :}", Indent::Min).is_err());
+        assert!(repair("", Indent::Min).is_err());
+        let pretty = repair("{a:1}", Indent::Two).unwrap().0;
+        assert_eq!(pretty, "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn go_and_schema_codegen() {
+        let d = p(r#"{"userId": 1, "user_name": "a", "homeURL": "u", "tags": ["x"], "items": [{"id": 1, "price": 2.5}, {"id": 2, "note": null}], "x": null}"#);
+        let go = codegen(&d, Lang::Go, "root");
+        assert!(go.contains("type Root struct {"), "{}", go);
+        assert!(go.contains("\tUserID   int64    `json:\"userId\"`"), "{}", go);
+        assert!(go.contains("UserName string"), "{}", go);
+        assert!(go.contains("HomeURL  string"), "{}", go);
+        assert!(go.contains("Tags     []string"), "{}", go);
+        assert!(go.contains("Items    []Item"), "{}", go);
+        assert!(go.contains("X        any"), "{}", go);
+        assert!(go.contains("type Item struct {"), "{}", go);
+        assert!(go.contains("Price *float64 `json:\"price,omitempty\"`"), "{}", go);
+        assert!(go.contains("Note  any      `json:\"note,omitempty\"`"), "{}", go);
+        assert_eq!(codegen(&p("[[1]]"), Lang::Go, "Grid"), "type Grid [][]int64\n");
+        assert_eq!(go_name("first-name"), "FirstName");
+        assert_eq!(go_name("APIKey"), "APIKey");
+        assert_eq!(go_name("2fa"), "F2fa");
+
+        let s = codegen(&p(r#"[{"a": 1, "b": "x"}, {"a": 2.5, "c": null}]"#), Lang::Schema, "list");
+        let v = p(&s);
+        let get = |path: &str| query(&v, path).map(|(h, _)| h.iter().map(|st| to_text(resolve(&v, st).unwrap(), Indent::Min)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(get("$['$schema']"), vec![r#""https://json-schema.org/draft/2020-12/schema""#]);
+        assert_eq!(get("$.title"), vec![r#""List""#]);
+        assert_eq!(get("$.type"), vec![r#""array""#]);
+        assert_eq!(get("$.items.properties.a"), vec![r#"{"type":"number"}"#]);
+        assert_eq!(get("$.items.properties.c"), vec![r#"{"type":"null"}"#]);
+        assert_eq!(get("$.items.required"), vec![r#"["a"]"#]);
     }
 }
