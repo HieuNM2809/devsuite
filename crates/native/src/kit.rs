@@ -1366,9 +1366,9 @@ pub fn popup_window(ctx: &egui::Context, p: &Palette, key: impl std::hash::Hash 
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return PopupEvent::Open;
     }
-    let id = egui::ViewportId(egui::Id::new(("devsuite-popup", &key)));
-    let mem = egui::Id::new(("devsuite-popup-rect", id));
-    let pin_id = egui::Id::new(("devsuite-popup-pin", id));
+    let id = egui::ViewportId(egui::Id::NULL.with(("devsuite-popup", &key)));
+    let mem = egui::Id::NULL.with(("devsuite-popup-rect", id));
+    let pin_id = egui::Id::NULL.with(("devsuite-popup-pin", id));
     let top = ctx.data(|d| d.get_temp::<bool>(pin_id)).unwrap_or(false);
     let mut b = egui::ViewportBuilder::default()
         .with_title(format!("{title} · DevSuite"))
