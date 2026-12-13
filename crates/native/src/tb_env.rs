@@ -11,8 +11,14 @@
 //! - Installed developer tools found on PATH with their `--version`, run off the UI thread with a
 //!   timeout.
 //!
-//! Nothing here changes the environment, the registry or PATH. Editing goes through Windows' own
-//! dialog (rundll32 sysdm.cpl,EditEnvironmentVariables).
+//! - Copy one variable, or every shown one, as PowerShell, cmd or bash commands.
+//!
+//! Read-only by default. The one exception is the user's own PATH (HKCU\Environment\Path): the
+//! PATH editor works on a draft (reorder, add, drop duplicates and missing folders), and nothing is
+//! written until the user has seen the diff and confirmed it. Before writing, the registry value
+//! is read again (it must not have changed meanwhile) and the old value is saved to a backup file.
+//! Never written during a screenshot run, never by the tests. Everything else goes through
+//! Windows' own dialog (rundll32 sysdm.cpl,EditEnvironmentVariables).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -248,6 +254,140 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// A shell to copy variables for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shell {
+    PowerShell,
+    Cmd,
+    Bash,
+}
+
+impl Shell {
+    pub fn label(self) -> &'static str {
+        match self {
+            Shell::PowerShell => "PowerShell",
+            Shell::Cmd => "cmd",
+            Shell::Bash => "bash",
+        }
+    }
+}
+
+/// The command that sets `name` to `value` in `sh`, or None when that shell cannot (a bash name
+/// with `(`, a cmd value over several lines).
+pub fn export_line(sh: Shell, name: &str, value: &str) -> Option<String> {
+    if name.is_empty() || name.contains('=') {
+        return None;
+    }
+    match sh {
+        Shell::PowerShell => {
+            let v = value.replace('\'', "''");
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                Some(format!("$env:{name} = '{v}'"))
+            } else if !name.contains(['{', '}', '`']) {
+                Some(format!("${{env:{name}}} = '{v}'"))
+            } else {
+                None
+            }
+        }
+        Shell::Cmd => (!value.contains(['\n', '\r'])).then(|| format!("set \"{name}={value}\"")),
+        Shell::Bash => {
+            let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            ok.then(|| format!("export {name}='{}'", value.replace('\'', r"'\''")))
+        }
+    }
+}
+
+/// The commands for every variable, one per line, and how many could not be written for `sh`.
+pub fn export_block(sh: Shell, vars: &[(&str, &str)]) -> (String, usize) {
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (n, v) in vars {
+        match export_line(sh, n, v) {
+            Some(l) => out.push(l),
+            None => skipped += 1,
+        }
+    }
+    let nl = if sh == Shell::Bash { "\n" } else { "\r\n" };
+    (out.join(nl), skipped)
+}
+
+/// A PATH value from entries: joined with `;`, an entry holding a `;` in quotes.
+pub fn join_path(entries: &[String]) -> String {
+    entries.iter().map(|e| if e.contains(';') { format!("\"{e}\"") } else { e.clone() }).collect::<Vec<_>>().join(";")
+}
+
+/// What the editor knows about an entry of the draft.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct EditFlags {
+    /// The folder (after `%NAME%` expansion) does not exist.
+    pub missing: bool,
+    /// The same folder as an earlier entry of the draft.
+    pub dup_of: Option<usize>,
+    /// Already in the system PATH (searched before the user's, so this entry does nothing).
+    pub in_system: bool,
+}
+
+pub fn edit_flags(entries: &[String], system: &[String], expand: impl Fn(&str) -> String, is_dir: impl Fn(&str) -> bool) -> Vec<EditFlags> {
+    let sys: HashSet<String> = system.iter().map(|s| norm_dir(&expand(s))).collect();
+    let dirs: Vec<String> = entries.iter().map(|e| expand(e)).collect();
+    let dups = duplicates(&dirs);
+    dirs.iter().zip(dups).map(|(d, dup_of)| EditFlags { missing: !is_dir(d), dup_of, in_system: sys.contains(&norm_dir(d)) }).collect()
+}
+
+/// The draft without repeated folders (the first of each kept).
+pub fn drop_duplicates(entries: &[String], expand: impl Fn(&str) -> String) -> Vec<String> {
+    let dirs: Vec<String> = entries.iter().map(|e| expand(e)).collect();
+    entries.iter().zip(duplicates(&dirs)).filter(|(_, d)| d.is_none()).map(|(e, _)| e.clone()).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiffKind {
+    Same,
+    Added,
+    Removed,
+    /// Still there, at another place in the order.
+    Moved,
+}
+
+/// The change from `old` to `new` as a list in the new order, removed entries where they were.
+/// Entries compare as folders (case, slashes). An entry that only changed place is `Moved`.
+pub fn path_diff(old: &[String], new: &[String]) -> Vec<(DiffKind, String)> {
+    let (a, b): (Vec<String>, Vec<String>) = (old.iter().map(|s| norm_dir(s)).collect(), new.iter().map(|s| norm_dir(s)).collect());
+    // Longest common subsequence.
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            out.push((DiffKind::Same, new[j].clone()));
+            i += 1;
+            j += 1;
+        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            out.push((DiffKind::Added, new[j].clone()));
+            j += 1;
+        } else {
+            out.push((DiffKind::Removed, old[i].clone()));
+            i += 1;
+        }
+    }
+    // An entry both removed and added was moved: keep it once, at its new place.
+    let removed: Vec<String> = out.iter().filter(|(k, _)| *k == DiffKind::Removed).map(|(_, s)| norm_dir(s)).collect();
+    let added: Vec<String> = out.iter().filter(|(k, _)| *k == DiffKind::Added).map(|(_, s)| norm_dir(s)).collect();
+    out.retain(|(k, s)| !(*k == DiffKind::Removed && added.contains(&norm_dir(s))));
+    for (k, s) in out.iter_mut() {
+        if *k == DiffKind::Added && removed.contains(&norm_dir(s)) {
+            *k = DiffKind::Moved;
+        }
+    }
     out
 }
 
@@ -586,6 +726,48 @@ mod reg {
         unsafe { RegCloseKey(key) };
         result
     }
+
+    const KEY_SET_VALUE: u32 = 0x0002;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegSetValueExW(key: Hkey, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageTimeoutW(hwnd: isize, msg: u32, wparam: usize, lparam: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
+    }
+
+    /// Sets HKCU\Environment\Path. Only called after the user confirmed the diff in the PATH
+    /// editor; never from tests.
+    pub fn write_user_path(value: &str, expand: bool) -> Result<(), String> {
+        let sub: Vec<u16> = super::USER_KEY.encode_utf16().chain(Some(0)).collect();
+        let mut key: Hkey = 0;
+        // SAFETY: `sub` is NUL-terminated and `key` is a valid out pointer.
+        let rc = unsafe { RegOpenKeyExW(HKCU, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        let name: Vec<u16> = "Path".encode_utf16().chain(Some(0)).collect();
+        let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the buffers live across the call and the length is in bytes, NUL included.
+        let rc = unsafe { RegSetValueExW(key, name.as_ptr(), 0, if expand { REG_EXPAND_SZ } else { REG_SZ }, data.as_ptr() as *const u8, (data.len() * 2) as u32) };
+        // SAFETY: `key` was opened above.
+        unsafe { RegCloseKey(key) };
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        Ok(())
+    }
+
+    /// Tells running programs (Explorer, new terminals) that the environment changed.
+    pub fn broadcast_env_change() {
+        let what: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
+        let mut res = 0usize;
+        // SAFETY: HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG; `what` outlives the call.
+        unsafe { SendMessageTimeoutW(0xffff, 0x001A, 0, what.as_ptr() as isize, 0x0002, 3000, &mut res) };
+    }
 }
 
 const USER_KEY: &str = r"Environment";
@@ -610,6 +792,45 @@ fn read_registry() -> (Vec<RegVal>, Vec<RegVal>, Vec<String>) {
     {
         let _ = (USER_KEY, SYSTEM_KEY);
         (Vec::new(), Vec::new(), Vec::new())
+    }
+}
+
+/// The user's PATH as stored: (raw value, REG_EXPAND_SZ). A missing value is an empty PATH.
+fn read_user_path() -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    {
+        let vals = reg::read(reg::HKCU, USER_KEY)?;
+        Ok(vals.into_iter().find(|v| v.name.eq_ignore_ascii_case("PATH")).map_or((String::new(), true), |v| (v.value, v.expand)))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(t("Chỉ hỗ trợ Windows.").to_string())
+    }
+}
+
+/// Writes the confirmed user PATH: checks the stored value is still `expected`, keeps the old
+/// value in a backup file, writes, and tells running programs. Gives the backup file's path.
+fn apply_user_path(expected: &str, value: &str, expand: bool) -> Result<PathBuf, String> {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return Err(t("Không ghi trong chế độ chụp màn hình.").to_string());
+    }
+    let (now, _) = read_user_path()?;
+    if now != expected {
+        return Err(t("PATH của người dùng vừa bị thay đổi ở nơi khác. Đóng trình sửa, đọc lại (F5) rồi sửa lại.").to_string());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = devsuite_server::default_data_dir().join(format!("native-env-path-backup-{stamp}.txt"));
+    crate::theme::write_atomic(&backup, &format!("HKCU\\Environment\\Path ({})\r\n{expected}\r\n", if expand { "REG_EXPAND_SZ" } else { "REG_SZ" }))?;
+    #[cfg(windows)]
+    {
+        reg::write_user_path(value, expand)?;
+        std::thread::spawn(reg::broadcast_env_change);
+        Ok(backup)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = value;
+        Err(t("Chỉ hỗ trợ Windows.").to_string())
     }
 }
 
@@ -763,6 +984,48 @@ pub struct State {
     tools_rx: Option<Receiver<(usize, ToolStatus)>>,
 
     focus_search: bool,
+    /// Filter of the PATH list.
+    path_q: String,
+    /// The user PATH editor, while open.
+    editor: Option<PathEditor>,
+}
+
+/// A draft of the user's PATH. Nothing is written until the reviewed diff is confirmed.
+struct PathEditor {
+    /// The stored value when the editor opened (checked again before writing).
+    orig: String,
+    orig_expand: bool,
+    orig_entries: Vec<String>,
+    entries: Vec<String>,
+    flags: Vec<EditFlags>,
+    /// The system PATH folders (for "already in the system PATH").
+    system: Vec<String>,
+    add: String,
+    sel: Option<usize>,
+    review: bool,
+    err: Option<String>,
+}
+
+/// `%NAME%` expanded with DevSuite's own environment.
+fn expand_here(s: &str) -> String {
+    expand_env(s, |n| std::env::var(n).ok())
+}
+
+impl PathEditor {
+    fn refresh(&mut self) {
+        self.flags = edit_flags(&self.entries, &self.system, expand_here, |d| Path::new(d).is_dir());
+        if self.sel.is_some_and(|i| i >= self.entries.len()) {
+            self.sel = self.entries.len().checked_sub(1);
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.entries != self.orig_entries
+    }
+
+    fn value(&self) -> String {
+        join_path(&self.entries)
+    }
 }
 
 fn copy(ctx: &egui::Context, text: impl Into<String>, what: String) {
@@ -995,12 +1258,12 @@ impl State {
             self.reload(&ctx);
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            if self.tab == Tab::Path || self.tab == Tab::Tools {
+            if self.tab == Tab::Tools || (self.tab == Tab::Path && self.editor.is_some()) {
                 self.tab = Tab::Vars;
             }
             self.focus_search = true;
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+        if self.editor.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
             self.reload(&ctx);
         }
 
@@ -1086,7 +1349,11 @@ impl State {
                 OriginFilter::System => matches!(r.origin, Origin::System | Origin::UserOverSystem | Origin::Merged),
                 OriginFilter::Process => r.origin == Origin::Process,
             })
-            .filter(|r| var_matches(&r.name, &r.value, &self.search, self.reveal_all || self.revealed.contains(&r.name)))
+            .filter(|r| {
+                let reveal = self.reveal_all || self.revealed.contains(&r.name);
+                // The registry's newer value counts too.
+                var_matches(&r.name, &r.value, &self.search, reveal) || matches!(&r.sync, SyncState::Changed(reg) if var_matches(&r.name, reg, &self.search, reveal))
+            })
             .collect();
         let secrets = snap.vars.iter().filter(|r| is_secret(&r.name)).count();
         let stale = snap.vars.iter().filter(|r| r.sync != SyncState::Same).count();
@@ -1099,6 +1366,26 @@ impl State {
                 ui.label(RichText::new(s).size(12.0).color(p.fg3));
             }
             ui.label(RichText::new(tf(format!("Đọc lúc {} · {} ms", snap.at, snap.took_ms))).size(12.0).color(p.fg3));
+        });
+        // Copy every shown variable as shell commands (hidden secrets are left out).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(tf(format!("Sao chép {} biến đang hiện dạng:", rows.len()))).size(12.0).color(p.fg2));
+            for sh in [Shell::PowerShell, Shell::Cmd, Shell::Bash] {
+                if kit::btn(ui, p, "copy", sh.label()).on_hover_text(t("Mỗi biến một lệnh; giá trị bí mật đang ẩn không được chép.")).clicked() {
+                    let shown: Vec<(&str, &str)> = rows.iter().filter(|r| !is_secret(&r.name) || self.reveal_all || self.revealed.contains(&r.name)).map(|r| (r.name.as_str(), r.value.as_str())).collect();
+                    let hidden = rows.len() - shown.len();
+                    let (text, skipped) = export_block(sh, &shown);
+                    let mut msg = tf(format!("Đã sao chép {} lệnh {}", shown.len() - skipped, sh.label()));
+                    if hidden > 0 {
+                        msg += &tf(format!(" · bỏ {hidden} bí mật đang ẩn"));
+                    }
+                    if skipped > 0 {
+                        msg += &tf(format!(" · bỏ {skipped} biến {} không đặt được", sh.label()));
+                    }
+                    copy(ctx, text, msg);
+                }
+            }
         });
         if stale > 0 {
             ui.add_space(4.0);
@@ -1243,25 +1530,56 @@ impl State {
                 ui.label(RichText::new(t("Giá trị trong registry:")).size(12.0).color(p.fg2));
                 ui.add(egui::Label::new(RichText::new(shown_value(&r.name, reg, reveal)).monospace().color(p.fg2)).wrap());
             }
-            if r.name.eq_ignore_ascii_case("PATH") {
-                ui.add_space(6.0);
-                if kit::btn(ui, p, "arrow-right", t("Xem trong thẻ PATH")).clicked() {
-                    self.tab = Tab::Path;
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(t("Sao chép lệnh đặt biến:")).size(12.0).color(p.fg2));
+                for sh in [Shell::PowerShell, Shell::Cmd, Shell::Bash] {
+                    match export_line(sh, &r.name, &r.value) {
+                        Some(line) => {
+                            // The command holds the real value: say so when it is hidden.
+                            let tip = if is_secret(&r.name) && !reveal { tf(format!("{}\n(giá trị bí mật thật sẽ được chép)", export_line(sh, &r.name, MASK).unwrap_or_default())) } else { line.clone() };
+                            if kit::btn(ui, p, "copy", sh.label()).on_hover_text(tip).clicked() {
+                                copy(ctx, line, tf(format!("Đã sao chép lệnh {} cho {}", sh.label(), r.name)));
+                            }
+                        }
+                        None => {
+                            ui.add_enabled_ui(false, |ui| kit::btn(ui, p, "copy", sh.label())).response.on_disabled_hover_text(tf(format!("{} không đặt được biến này (tên hoặc giá trị không hợp lệ ở shell đó).", sh.label())));
+                        }
+                    }
                 }
-            }
-            let _ = ctx;
+                if r.name.eq_ignore_ascii_case("PATH") {
+                    ui.add_space(8.0);
+                    if kit::btn(ui, p, "arrow-right", t("Xem trong thẻ PATH")).clicked() {
+                        self.tab = Tab::Path;
+                    }
+                }
+            });
         });
     }
 
     // ---------- PATH ----------
 
     fn path_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
+        if self.editor.is_some() {
+            self.editor_ui(ui, p, ctx, snap);
+            return;
+        }
         let missing = snap.path.iter().filter(|e| !e.exists).count();
         let dups = snap.path.iter().filter(|e| e.dup_of.is_some()).count();
         let shadow = snap.path.iter().filter(|e| !e.shadowed.is_empty()).count();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let w = ui.available_width();
+            let focus = std::mem::take(&mut self.focus_search);
+            search_box(ui, p, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
             kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
+            if kit::btn(ui, p, "edit", t("Sửa PATH người dùng…"))
+                .on_hover_text(t("Mở bản nháp PATH của người dùng (HKCU): đổi thứ tự, thêm, bỏ mục trùng hoặc thư mục không tồn tại. Chỉ ghi sau khi bạn xem thay đổi và xác nhận."))
+                .clicked()
+            {
+                self.open_editor(ctx, snap);
+            }
             if kit::btn(ui, p, "copy", t("Sao chép PATH")).on_hover_text(t("Sao chép mỗi mục trên một dòng")).clicked() {
                 let text = snap.path.iter().map(|e| e.raw.as_str()).collect::<Vec<_>>().join("\r\n");
                 copy(ctx, text, t("Đã sao chép PATH").to_string());
@@ -1281,7 +1599,19 @@ impl State {
             kit::empty_state(ui, p, "folder", RichText::new(t("PATH đang trống")).size(15.0).color(p.fg), t("Tiến trình DevSuite không có biến PATH."), |_| {});
             return;
         }
-        let rows: Vec<usize> = (0..snap.path.len()).filter(|&i| !self.path_problems || { let e = &snap.path[i]; !e.exists || e.dup_of.is_some() || !e.shadowed.is_empty() }).collect();
+        let q = self.path_q.trim().to_lowercase();
+        let rows: Vec<usize> = (0..snap.path.len())
+            .filter(|&i| !self.path_problems || { let e = &snap.path[i]; !e.exists || e.dup_of.is_some() || !e.shadowed.is_empty() })
+            .filter(|&i| q.is_empty() || snap.path[i].dir.to_lowercase().contains(&q) || snap.path[i].raw.to_lowercase().contains(&q))
+            .collect();
+        if rows.is_empty() && !q.is_empty() {
+            kit::empty_state(ui, p, "search", RichText::new(t("Không có thư mục nào khớp")).size(15.0).color(p.fg), t("Thử một phần khác của đường dẫn."), |ui| {
+                if kit::btn(ui, p, "close", t("Xoá bộ lọc")).clicked() {
+                    self.path_q.clear();
+                }
+            });
+            return;
+        }
         if rows.is_empty() {
             kit::empty_state(ui, p, "ok", RichText::new(t("PATH không có vấn đề")).size(15.0).color(p.fg), t("Mọi thư mục đều tồn tại, không trùng và không có lệnh bị che."), |_| {});
             return;
@@ -1388,6 +1718,297 @@ impl State {
                     }
                 }
             });
+        }
+    }
+
+    // ---------- user PATH editor ----------
+
+    fn open_editor(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        match read_user_path() {
+            Ok((orig, orig_expand)) => {
+                let entries = split_path(&orig);
+                let system = snap.path.iter().filter(|e| e.source == Source::System).map(|e| e.dir.clone()).collect();
+                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None };
+                ed.refresh();
+                self.editor = Some(ed);
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được PATH của người dùng: {e}"))),
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        let mut close = false;
+        let mut edited = false;
+        egui::Frame::new().fill(kit::accent_bg(p)).stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::show(ui, "edit", 14.0, p.accent);
+                ui.label(RichText::new(t("Bản nháp PATH của người dùng (HKCU\\Environment). Chưa có gì được ghi: bấm \"Xem thay đổi…\" để xem và xác nhận.")).size(12.0).color(p.fg));
+            });
+        });
+        ui.add_space(6.0);
+        let dups = ed.flags.iter().filter(|f| f.dup_of.is_some()).count();
+        let missing = ed.flags.iter().filter(|f| f.missing).count();
+        let in_sys = ed.flags.iter().filter(|f| f.in_system && f.dup_of.is_none()).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let w = (ui.available_width() - 520.0).clamp(180.0, 360.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut ed.add).hint_text(t("Thêm thư mục, vd: C:\\tools\\bin")).font(egui::FontId::monospace(12.5)).desired_width(w).min_size(Vec2::new(0.0, 30.0)));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if kit::btn(ui, p, "folder", "").on_hover_text(t("Chọn thư mục…")).clicked() {
+                if let Some(d) = rfd::FileDialog::new().set_title(t("Thêm thư mục vào PATH")).pick_folder() {
+                    ed.add = d.display().to_string();
+                }
+            }
+            if (kit::btn(ui, p, "plus", t("Thêm")).clicked() || enter) && !ed.add.trim().is_empty() {
+                let new = ed.add.trim().trim_matches('"').to_string();
+                let key = norm_dir(&expand_here(&new));
+                if let Some(i) = ed.entries.iter().position(|e| norm_dir(&expand_here(e)) == key) {
+                    kit::toast(ctx, kit::Kind::Info, tf(format!("Thư mục này đã có ở mục #{}", i + 1)));
+                    ed.sel = Some(i);
+                } else {
+                    // After the selected entry, else at the end.
+                    let at = ed.sel.map_or(ed.entries.len(), |i| i + 1);
+                    ed.entries.insert(at, new);
+                    ed.sel = Some(at);
+                    ed.add.clear();
+                    edited = true;
+                }
+            }
+            kit::tb_sep(ui, p);
+            ui.add_enabled_ui(dups > 0, |ui| {
+                if kit::btn(ui, p, "copy", &tf(format!("Bỏ mục trùng ({dups})"))).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
+                    ed.entries = drop_duplicates(&ed.entries, expand_here);
+                    edited = true;
+                }
+            });
+            ui.add_enabled_ui(missing > 0, |ui| {
+                if kit::btn(ui, p, "alert", &tf(format!("Bỏ thư mục không tồn tại ({missing})"))).clicked() {
+                    let keep: Vec<String> = ed.entries.iter().zip(&ed.flags).filter(|(_, f)| !f.missing).map(|(e, _)| e.clone()).collect();
+                    ed.entries = keep;
+                    edited = true;
+                }
+            });
+            ui.add_enabled_ui(ed.changed(), |ui| {
+                if kit::btn(ui, p, "history", t("Hoàn tác hết")).clicked() {
+                    ed.entries = ed.orig_entries.clone();
+                    edited = true;
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can = ed.changed();
+                ui.add_enabled_ui(can, |ui| {
+                    if ui.add(kit::primary(t("Xem thay đổi…"), p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Xem khác biệt trước khi ghi")).clicked() {
+                        ed.review = true;
+                        ed.err = None;
+                    }
+                });
+                if kit::btn(ui, p, "close", t("Đóng trình sửa")).on_hover_text(t("Bỏ bản nháp, không ghi gì")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.label(RichText::new(tf(format!("{} mục", ed.entries.len()))).size(12.0).color(p.fg2));
+            ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::RED } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { AMBER } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{in_sys} mục đã có trong PATH hệ thống"))).size(12.0).color(if in_sys > 0 { AMBER } else { p.fg3 }));
+            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt khi đã chọn một dòng:\nAlt+↑ / Alt+↓  chuyển lên / xuống\nDelete  bỏ mục\n↑ / ↓  chọn dòng trên / dưới"));
+        });
+        ui.add_space(6.0);
+
+        // Keyboard on the selected entry (not while typing).
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if let (Some(i), false, false) = (ed.sel, typing, ed.review) {
+            let (alt_up, alt_down, up, down, del) = ui.input(|inp| {
+                let alt = inp.modifiers.alt;
+                (alt && inp.key_pressed(egui::Key::ArrowUp), alt && inp.key_pressed(egui::Key::ArrowDown), !alt && inp.key_pressed(egui::Key::ArrowUp), !alt && inp.key_pressed(egui::Key::ArrowDown), inp.key_pressed(egui::Key::Delete))
+            });
+            if alt_up && i > 0 {
+                ed.entries.swap(i, i - 1);
+                ed.sel = Some(i - 1);
+                edited = true;
+            } else if alt_down && i + 1 < ed.entries.len() {
+                ed.entries.swap(i, i + 1);
+                ed.sel = Some(i + 1);
+                edited = true;
+            } else if up {
+                ed.sel = Some(i.saturating_sub(1));
+            } else if down {
+                ed.sel = Some((i + 1).min(ed.entries.len().saturating_sub(1)));
+            } else if del && i < ed.entries.len() {
+                ed.entries.remove(i);
+                edited = true;
+            }
+        }
+
+        if ed.entries.is_empty() {
+            kit::empty_state(ui, p, "folder", RichText::new(t("PATH của người dùng đang trống")).size(15.0).color(p.fg), t("Thêm một thư mục ở trên, hoặc Hoàn tác hết."), |_| {});
+        }
+        let mut act: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 remove)
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for i in 0..ed.entries.len() {
+                let f = ed.flags.get(i).cloned().unwrap_or_default();
+                let w = ui.available_width();
+                let open = ed.sel == Some(i);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+                row_bg(ui, p, rect, &resp, open);
+                let cy = rect.center().y;
+                ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
+                let (icon, col, tip) = if f.missing {
+                    ("alert", kit::RED, t("Thư mục không tồn tại"))
+                } else if f.dup_of.is_some() {
+                    ("copy", AMBER, t("Trùng với một mục phía trước"))
+                } else if f.in_system {
+                    ("info", AMBER, t("Đã có trong PATH hệ thống (được tìm trước): mục này không có tác dụng"))
+                } else {
+                    ("check", kit::GREEN, t("Không có vấn đề"))
+                };
+                let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
+                crate::icons::paint(ui, ir, icon, 14.0, col);
+                ui.interact(ir.expand(4.0), resp.id.with("flag"), Sense::hover()).on_hover_text(tip);
+                let btn_w = 92.0;
+                let mut note = String::new();
+                if let Some(j) = f.dup_of {
+                    note = tf(format!("trùng #{}", j + 1));
+                }
+                let mono = egui::FontId::monospace(12.5);
+                let nw = if note.is_empty() { 0.0 } else { ui.fonts_mut(|fo| fo.layout_no_wrap(note.clone(), egui::FontId::proportional(11.5), p.fg3).size().x) + 12.0 };
+                let px = rect.left() + 60.0;
+                let pw = (rect.right() - btn_w - nw - px - 6.0).max(0.0);
+                let tc = if f.missing { kit::RED } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
+                ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, elide_font(ui, &ed.entries[i], pw, &mono), mono, tc);
+                if nw > 0.0 {
+                    ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), AMBER);
+                }
+                let mut b = row_buttons(ui, rect, btn_w);
+                if kit::icon_btn(&mut b, p, "trash", t("Bỏ mục (Delete)")).clicked() {
+                    act = Some((i, 0));
+                }
+                b.add_enabled_ui(i + 1 < ed.entries.len(), |b| {
+                    if kit::icon_btn(b, p, "arrow-down", t("Xuống (Alt+↓)")).clicked() {
+                        act = Some((i, 1));
+                    }
+                });
+                b.add_enabled_ui(i > 0, |b| {
+                    if kit::icon_btn(b, p, "arrow-up", t("Lên (Alt+↑): được tìm trước")).clicked() {
+                        act = Some((i, -1));
+                    }
+                });
+                if resp.clicked() {
+                    ed.sel = Some(i);
+                    ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                }
+                let raw_expanded = expand_here(&ed.entries[i]);
+                if raw_expanded != ed.entries[i] {
+                    resp.on_hover_text(tf(format!("= {raw_expanded}")));
+                }
+            }
+        });
+        match act {
+            Some((i, 0)) => {
+                ed.entries.remove(i);
+                edited = true;
+            }
+            Some((i, d)) => {
+                let j = (i as i32 + d) as usize;
+                ed.entries.swap(i, j);
+                ed.sel = Some(j);
+                edited = true;
+            }
+            None => {}
+        }
+        if edited {
+            ed.refresh();
+        }
+        if ed.review {
+            Self::review_ui(ed, ctx, p);
+        }
+        let written = ed.review && ed.err.as_deref() == Some("");
+        let _ = snap;
+        if written {
+            // Read everything again: the registry now holds the new PATH.
+            self.reload(ctx);
+            close = true;
+        }
+        if close {
+            self.editor = None;
+        }
+    }
+
+    /// The confirmation dialog: the diff, then the write on "Ghi".
+    fn review_ui(ed: &mut PathEditor, ctx: &egui::Context, p: &Palette) {
+        let diff = path_diff(&ed.orig_entries, &ed.entries);
+        let value = ed.value();
+        let expand = ed.orig_expand || value.contains('%');
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("env-path-review")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(620.0_f32.min(ctx.content_rect().width() - 60.0));
+            ui.label(RichText::new(t("Ghi PATH của người dùng?")).family(crate::theme::semibold()).size(15.0));
+            ui.add_space(4.0);
+            let (add, rem, mov) = (diff.iter().filter(|d| d.0 == DiffKind::Added).count(), diff.iter().filter(|d| d.0 == DiffKind::Removed).count(), diff.iter().filter(|d| d.0 == DiffKind::Moved).count());
+            ui.label(RichText::new(tf(format!("HKCU\\Environment\\Path · thêm {add}, bỏ {rem}, đổi chỗ {mov} · {} ký tự", value.chars().count()))).size(12.0).color(p.fg2));
+            ui.add_space(8.0);
+            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (k, s) in &diff {
+                        let (mark, col) = match k {
+                            DiffKind::Same => ("  ", p.fg3),
+                            DiffKind::Added => ("+ ", kit::GREEN),
+                            DiffKind::Removed => ("− ", kit::RED),
+                            DiffKind::Moved => ("↕ ", AMBER),
+                        };
+                        let mut text = RichText::new(format!("{mark}{s}")).monospace().size(12.0).color(col);
+                        if *k == DiffKind::Removed {
+                            text = text.strikethrough();
+                        }
+                        ui.add(egui::Label::new(text).wrap());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if ed.entries.is_empty() {
+                ui.label(RichText::new(t("PATH của người dùng sẽ trống: các lệnh cài cho riêng bạn (npm, pip, cargo…) sẽ không chạy được theo tên.")).size(12.0).color(kit::RED));
+            }
+            if value.chars().count() > 2047 {
+                ui.label(RichText::new(t("PATH dài hơn 2047 ký tự: một số chương trình cũ có thể cắt bớt.")).size(12.0).color(AMBER));
+            }
+            ui.label(RichText::new(t("Giá trị cũ được lưu vào một file sao lưu trước khi ghi. Chương trình đang chạy (cả DevSuite) giữ PATH cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
+            if let Some(e) = ed.err.as_deref().filter(|e| !e.is_empty()) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(kit::RED));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(kit::primary(t("Ghi vào registry"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                    answer = Some(true);
+                }
+                if kit::btn(ui, p, "", t("Quay lại sửa")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => match apply_user_path(&ed.orig, &value, expand) {
+                Ok(backup) => {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã ghi PATH của người dùng. Bản cũ: {}. Mở lại terminal / DevSuite để dùng PATH mới.", backup.display())));
+                    // Empty error: written (the caller closes the editor).
+                    ed.err = Some(String::new());
+                }
+                Err(e) => ed.err = Some(e),
+            },
+            Some(false) => {
+                ed.review = false;
+                ed.err = None;
+            }
+            None => {}
         }
     }
 
@@ -1761,5 +2382,66 @@ mod tests {
         }
         assert_eq!(extract_version("Python was not found; run without arguments"), None);
         assert_eq!(extract_version("build 42"), None);
+    }
+
+    #[test]
+    fn copy_as_shell_commands() {
+        assert_eq!(export_line(Shell::PowerShell, "JAVA_HOME", r"C:\jdk"), Some(r"$env:JAVA_HOME = 'C:\jdk'".into()));
+        assert_eq!(export_line(Shell::PowerShell, "MSG", "it's"), Some("$env:MSG = 'it''s'".into()));
+        assert_eq!(export_line(Shell::PowerShell, "ProgramFiles(x86)", r"C:\P"), Some(r"${env:ProgramFiles(x86)} = 'C:\P'".into()));
+        assert_eq!(export_line(Shell::Cmd, "A", "x & y"), Some("set \"A=x & y\"".into()));
+        assert_eq!(export_line(Shell::Cmd, "A", "two\nlines"), None);
+        assert_eq!(export_line(Shell::Bash, "MSG", "it's"), Some(r"export MSG='it'\''s'".into()));
+        assert_eq!(export_line(Shell::Bash, "ProgramFiles(x86)", "x"), None);
+        assert_eq!(export_line(Shell::Bash, "1ABC", "x"), None);
+        assert_eq!(export_line(Shell::Bash, "_ok1", "$HOME"), Some("export _ok1='$HOME'".into()), "single quotes: no expansion");
+        assert_eq!(export_line(Shell::Cmd, "=C:", "x"), None);
+        let (text, skipped) = export_block(Shell::Bash, &[("A", "1"), ("B(x)", "2"), ("C", "3")]);
+        assert_eq!(text, "export A='1'\nexport C='3'");
+        assert_eq!(skipped, 1);
+        assert_eq!(export_block(Shell::Cmd, &[("A", "1"), ("C", "3")]).0, "set \"A=1\"\r\nset \"C=3\"");
+    }
+
+    #[test]
+    fn join_path_round_trips_with_split() {
+        let e = s(&[r"C:\a", r"C:\with;semi", r"%USERPROFILE%\bin"]);
+        let v = join_path(&e);
+        assert_eq!(v, r#"C:\a;"C:\with;semi";%USERPROFILE%\bin"#);
+        assert_eq!(split_path(&v), e);
+        assert_eq!(join_path(&[]), "");
+    }
+
+    #[test]
+    fn editor_flags_and_dedupe() {
+        let expand = |s: &str| expand_env(s, |n| (n.eq_ignore_ascii_case("HOME")).then(|| r"C:\Users\me".to_string()));
+        let entries = s(&[r"%HOME%\bin", r"C:\Users\me\bin\", r"C:\gone", r"C:\Windows\System32"]);
+        let flags = edit_flags(&entries, &s(&[r"C:\WINDOWS\system32"]), expand, |d| !d.contains("gone"));
+        assert_eq!(flags[0], EditFlags::default());
+        assert_eq!(flags[1].dup_of, Some(0), "same folder once expanded");
+        assert!(flags[2].missing);
+        assert!(flags[3].in_system);
+        assert_eq!(drop_duplicates(&entries, expand), s(&[r"%HOME%\bin", r"C:\gone", r"C:\Windows\System32"]));
+    }
+
+    #[test]
+    fn path_diff_marks_added_removed_and_moved() {
+        let old = s(&[r"C:\a", r"C:\b", r"C:\c", r"C:\d"]);
+        let new = s(&[r"C:\c", r"C:\a", r"C:\B\", r"C:\e"]);
+        let d = path_diff(&old, &new);
+        use DiffKind::*;
+        let kinds: Vec<(DiffKind, &str)> = d.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        // c moved to the front; a and b (case / slash only) unchanged; d removed; e added.
+        assert!(kinds.contains(&(Moved, r"C:\c")));
+        assert!(kinds.contains(&(Same, r"C:\a")));
+        assert!(kinds.contains(&(Same, r"C:\B\")));
+        assert!(kinds.contains(&(Removed, r"C:\d")));
+        assert!(kinds.contains(&(Added, r"C:\e")));
+        assert_eq!(d.len(), 5, "nothing listed twice: {kinds:?}");
+        // The new order is kept for everything that stays.
+        let kept: Vec<&str> = kinds.iter().filter(|k| k.0 != Removed).map(|k| k.1).collect();
+        assert_eq!(kept, vec![r"C:\c", r"C:\a", r"C:\B\", r"C:\e"]);
+        assert!(path_diff(&old, &old).iter().all(|(k, _)| *k == Same));
+        assert_eq!(path_diff(&[], &s(&["x"])), vec![(Added, "x".to_string())]);
+        assert_eq!(path_diff(&s(&["x"]), &[]), vec![(Removed, "x".to_string())]);
     }
 }

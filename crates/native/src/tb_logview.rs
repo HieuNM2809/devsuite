@@ -6,14 +6,17 @@
 //! seek + read and draws them itself (virtual rows, so millions of lines never become millions of
 //! pixels). A second worker runs the filter (text or regex, level toggles) over the whole file
 //! and keeps the list of matching lines; the view shows only those or highlights them.
-//! Nothing here ever opens a file for writing.
+//! Several files can be open at once, as tabs. Lines can be bookmarked (kept per file), and
+//! highlight rules colour every match of a regex in a chosen colour (kept in the settings).
+//! The log itself is never opened for writing; "Xuất" writes the shown lines to a new file the
+//! user picks (never the log itself).
 
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, FontId, Key, RichText, Sense, Stroke, Vec2};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -35,6 +38,12 @@ const POLL: Duration = Duration::from_millis(400);
 const FILTER_SPAN: u64 = 16 << 20;
 const MAX_COPY_LINES: usize = 200_000;
 const MAX_RECENT: usize = 12;
+/// Open tabs at most; opening one more closes the oldest one in the background.
+const MAX_TABS: usize = 12;
+/// Files whose bookmarks are kept, and bookmarks per file.
+const MAX_MARK_FILES: usize = 40;
+const MAX_MARKS: usize = 1000;
+const MAX_RULES: usize = 40;
 const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
 const BLUE: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xd8);
 
@@ -687,6 +696,127 @@ struct Saved {
     wrap: bool,
     #[serde(default)]
     highlight: bool,
+    #[serde(default)]
+    rules: Vec<HlRule>,
+    /// Bookmarked lines (0-based) per file path, most recently used file first.
+    #[serde(default)]
+    marks: Vec<(String, Vec<u64>)>,
+}
+
+/// A highlight rule: every match of `pattern` (a regex, case-insensitive) gets `color` behind it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HlRule {
+    pub pattern: String,
+    pub color: [u8; 3],
+    #[serde(default = "yes")]
+    pub on: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Compiles the enabled rules; a rule that does not compile gives its error at its index.
+pub fn compile_rules(rules: &[HlRule]) -> (Vec<(Regex, Color32)>, Vec<Option<String>>) {
+    let mut out = Vec::new();
+    let errs = rules
+        .iter()
+        .map(|r| {
+            if r.pattern.is_empty() {
+                return None;
+            }
+            match RegexBuilder::new(&r.pattern).case_insensitive(true).size_limit(2 << 20).build() {
+                Ok(re) => {
+                    if r.on {
+                        out.push((re, Color32::from_rgb(r.color[0], r.color[1], r.color[2])));
+                    }
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        })
+        .collect();
+    (out, errs)
+}
+
+/// Splits `0..len` into runs by which layer covers them: `layers[0]` wins over `layers[1]` and so
+/// on. Each run is (start, end, layer); `None` is plain text. Ranges must lie on char boundaries
+/// (regex matches do), and so do the runs.
+pub fn paint_runs(len: usize, layers: &[Vec<(usize, usize)>]) -> Vec<(usize, usize, Option<usize>)> {
+    let mut owner: Vec<Option<usize>> = vec![None; len];
+    for (k, ranges) in layers.iter().enumerate().rev() {
+        for &(s, e) in ranges {
+            for o in &mut owner[s.min(len)..e.min(len)] {
+                *o = Some(k);
+            }
+        }
+    }
+    let mut out: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    for (i, o) in owner.into_iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if last.2 == o => last.1 = i + 1,
+            _ => out.push((i, i + 1, o)),
+        }
+    }
+    out
+}
+
+/// The next (or previous) bookmark after `cur`, wrapping around; the first (last) without a cursor.
+pub fn step_mark(marks: &BTreeSet<u64>, cur: Option<u64>, fwd: bool) -> Option<u64> {
+    match (cur, fwd) {
+        (Some(c), true) => marks.range(c + 1..).next().or(marks.iter().next()).copied(),
+        (Some(c), false) => marks.range(..c).next_back().or(marks.iter().next_back()).copied(),
+        (None, true) => marks.iter().next().copied(),
+        (None, false) => marks.iter().next_back().copied(),
+    }
+}
+
+/// Stores the bookmarks of `path` first in `list` (dropped when empty), keeping at most
+/// `MAX_MARK_FILES` files and `MAX_MARKS` lines each.
+fn store_marks(list: &mut Vec<(String, Vec<u64>)>, path: &str, marks: &BTreeSet<u64>) {
+    list.retain(|(p, _)| !p.eq_ignore_ascii_case(path));
+    if !marks.is_empty() {
+        list.insert(0, (path.to_string(), marks.iter().copied().take(MAX_MARKS).collect()));
+    }
+    list.truncate(MAX_MARK_FILES);
+}
+
+/// Ready-made rules offered when the list is empty.
+fn sample_rules() -> Vec<HlRule> {
+    vec![
+        HlRule { pattern: r"\b\d{1,3}(\.\d{1,3}){3}\b".into(), color: [0x3b, 0x8e, 0xd8], on: true },
+        HlRule { pattern: r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b".into(), color: [0x89, 0x57, 0xe5], on: true },
+        HlRule { pattern: r"\b(timeout|refused|denied|exception)\b".into(), color: [0xe5, 0x53, 0x4b], on: true },
+        HlRule { pattern: r"\b\d+(\.\d+)?\s?ms\b".into(), color: [0x5f, 0xb7, 0x60], on: true },
+    ]
+}
+
+/// Writes the lines at `ranges` of `src` to `dest`, one per line ending in "\n": UTF-8 lines are
+/// copied as they are, UTF-16 lines are written as UTF-8. Whole lines, however long. Stops early
+/// (with an error) when `cancel` is set.
+pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+    use std::io::Write;
+    let mut f = File::open(src)?;
+    let mut out = std::io::BufWriter::new(File::create(dest)?);
+    for (n, &(s, e)) in ranges.iter().enumerate() {
+        if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(t("Đã huỷ")));
+        }
+        let bytes = read_at(&mut f, s, e.saturating_sub(s))?;
+        match enc {
+            Enc::Utf8 => {
+                let mut b: &[u8] = &bytes;
+                while let [rest @ .., b'\n' | b'\r'] = b {
+                    b = rest;
+                }
+                out.write_all(b)?;
+            }
+            _ => out.write_all(decode(&bytes, enc).as_bytes())?,
+        }
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    Ok(ranges.len())
 }
 
 fn saved_path() -> PathBuf {
@@ -765,6 +895,11 @@ struct Doc {
     expanded: HashSet<u64>,
     /// Scroll so the cursor line is in view on the next frame.
     reveal: bool,
+    /// Bookmarked lines.
+    marks: BTreeSet<u64>,
+    /// The index generation the bookmarks belong to (0: not seen yet). A later one means the file
+    /// was truncated or replaced, and the bookmarks no longer point at the same lines.
+    marks_gen: u64,
 }
 
 impl Drop for Doc {
@@ -774,7 +909,7 @@ impl Drop for Doc {
 }
 
 impl Doc {
-    fn open(path: PathBuf, ctx: &egui::Context) -> Doc {
+    fn open(path: PathBuf, ctx: &egui::Context, marks: BTreeSet<u64>) -> Doc {
         let shared = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
         let (p2, s2, c2) = (path.clone(), shared.clone(), ctx.clone());
         let _ = std::thread::Builder::new().name("logview-index".into()).spawn(move || index_worker(p2, s2, c2));
@@ -795,7 +930,46 @@ impl Doc {
             sel: None,
             expanded: HashSet::new(),
             reveal: false,
+            marks,
+            marks_gen: 0,
         }
+    }
+
+    fn name(&self) -> String {
+        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Drops the bookmarks when the file was replaced since they were set. True when it did.
+    fn check_marks(&mut self) -> bool {
+        let g = self.shared.index.read().unwrap().generation;
+        if g == 0 {
+            return false;
+        }
+        if self.marks_gen == 0 {
+            self.marks_gen = g;
+            return false;
+        }
+        if g != self.marks_gen {
+            self.marks_gen = g;
+            if !self.marks.is_empty() {
+                self.marks.clear();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Byte ranges of the lines shown now: the filter's matches, or every line.
+    fn shown_ranges(&self) -> (Enc, Vec<(u64, u64)>) {
+        let ix = self.shared.index.read().unwrap();
+        let lines: Vec<u64> = match &self.job {
+            Some(j) => {
+                let o = j.out.lock().unwrap();
+                o.matches.iter().copied().chain(o.tail).collect()
+            }
+            None => (0..ix.lines()).collect(),
+        };
+        (ix.enc, lines.into_iter().filter_map(|l| ix.range(l)).collect())
     }
 
     /// Line `i` as shown (cached; the last line is re-read while it may still grow).
@@ -883,7 +1057,9 @@ impl Doc {
 // The page
 
 pub struct State {
-    doc: Option<Doc>,
+    /// The open files (tabs) and the one shown.
+    docs: Vec<Doc>,
+    cur: usize,
     recent: Vec<String>,
     wrap: bool,
     follow: bool,
@@ -892,12 +1068,50 @@ pub struct State {
     spec: FilterSpec,
     filter_err: Option<String>,
     goto: String,
+    rules: Vec<HlRule>,
+    /// The enabled rules, compiled, and each rule's error.
+    rules_re: Vec<(Regex, Color32)>,
+    rules_err: Vec<Option<String>>,
+    rules_open: bool,
+    rules_dirty: bool,
+    marks: Vec<(String, Vec<u64>)>,
+    /// An export running in the background.
+    exporting: Option<Arc<AtomicBool>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
-        State { doc: None, recent: s.recent, wrap: s.wrap, follow: false, highlight: s.highlight, spec: FilterSpec::default(), filter_err: None, goto: String::new() }
+        let (rules_re, rules_err) = compile_rules(&s.rules);
+        State {
+            docs: Vec::new(),
+            cur: 0,
+            recent: s.recent,
+            wrap: s.wrap,
+            follow: false,
+            highlight: s.highlight,
+            spec: FilterSpec::default(),
+            filter_err: None,
+            goto: String::new(),
+            rules: s.rules,
+            rules_re,
+            rules_err,
+            rules_open: false,
+            rules_dirty: false,
+            marks: s.marks,
+            exporting: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.rules_dirty {
+            self.save();
+        }
+        if let Some(c) = &self.exporting {
+            c.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -947,34 +1161,65 @@ impl State {
         let ctx = ui.ctx().clone();
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if let Some(path) = dropped.into_iter().next() {
+        // Several dropped files open as several tabs.
+        for path in dropped.into_iter().take(MAX_TABS) {
             self.open(path, &ctx);
+        }
+        if self.exporting.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.exporting = None;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
             self.pick(&ctx);
         }
-        if self.doc.is_some() {
+        if !self.docs.is_empty() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
                 ctx.memory_mut(|m| m.request_focus(filter_id()));
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::G)) {
                 ctx.memory_mut(|m| m.request_focus(goto_id()));
             }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W)) {
+                self.close_tab(self.cur);
+            }
+            let n = self.docs.len();
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Tab) || i.consume_key(egui::Modifiers::COMMAND, Key::PageUp)) {
+                self.switch_tab((self.cur + n - 1) % n);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Tab) || i.consume_key(egui::Modifiers::COMMAND, Key::PageDown)) {
+                self.switch_tab((self.cur + 1) % n);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F2)) {
+                self.toggle_mark(&ctx);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F2)) {
+                self.jump_mark(false, &ctx);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F2)) {
+                self.jump_mark(true, &ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)) {
+                self.export(&ctx);
+            }
+        }
+        if self.docs.get_mut(self.cur).is_some_and(|d| d.check_marks()) {
+            kit::toast(&ctx, kit::Kind::Info, t("File đã bị thay thế: các dấu trang đã được xoá"));
+            self.save_marks();
         }
         let full = ui.max_rect();
         self.toolbar(ui, p);
-        if self.doc.is_some() {
+        if self.docs.len() > 1 {
+            self.tab_bar(ui, p);
+        }
+        if !self.docs.is_empty() {
             self.filter_bar(ui, p);
         }
         ui.painter().hline(full.x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
-        if let Some(doc) = self.doc.as_mut() {
+        if let Some(doc) = self.docs.get_mut(self.cur) {
             if let Some(e) = doc.sync_filter(&self.spec, &ctx) {
                 self.filter_err = Some(e);
             } else if doc.job_spec.as_ref() == Some(&self.spec) && (doc.job.is_some() || !self.spec.active()) {
                 self.filter_err = None;
             }
         }
-        if self.doc.is_none() {
+        self.rules_window(&ctx, p);
+        if self.docs.is_empty() {
             self.empty(ui, p);
         } else {
             let status_h = 22.0;
@@ -997,10 +1242,107 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight };
+        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone() };
         if let Ok(t) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(saved_path(), t);
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
+    }
+
+    /// Keeps the bookmarks of the current tab in the settings.
+    fn save_marks(&mut self) {
+        let Some(d) = self.docs.get(self.cur) else { return };
+        store_marks(&mut self.marks, &d.path.to_string_lossy(), &d.marks);
+        self.save();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i < self.docs.len() {
+            self.docs.remove(i);
+            if self.cur > i || self.cur >= self.docs.len() {
+                self.cur = self.cur.saturating_sub(1);
+            }
+            self.follow = false;
+            self.goto.clear();
+        }
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i < self.docs.len() && i != self.cur {
+            self.cur = i;
+            self.follow = false;
+            self.goto.clear();
+        }
+    }
+
+    /// Toggles the bookmark on the cursor line of the current tab.
+    fn toggle_mark(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.docs.get_mut(self.cur) else { return };
+        let Some((_, c)) = d.sel else {
+            kit::toast(ctx, kit::Kind::Info, t("Chọn một dòng trước"));
+            return;
+        };
+        if !d.marks.remove(&c) {
+            if d.marks.len() >= MAX_MARKS {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Tối đa {MAX_MARKS} dấu trang mỗi file")));
+                return;
+            }
+            d.marks.insert(c);
+        }
+        self.save_marks();
+    }
+
+    /// Moves the cursor to the next (or previous) bookmark.
+    fn jump_mark(&mut self, fwd: bool, ctx: &egui::Context) {
+        let Some(d) = self.docs.get_mut(self.cur) else { return };
+        match step_mark(&d.marks, d.sel.map(|s| s.1), fwd) {
+            Some(l) => {
+                d.sel = Some((l, l));
+                d.reveal = true;
+                self.follow = false;
+            }
+            None => kit::toast(ctx, kit::Kind::Info, t("Chưa có dấu trang nào (Ctrl+F2 để đánh dấu dòng)")),
+        }
+    }
+
+    /// Asks where to save, then writes the shown lines there in the background.
+    fn export(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.docs.get(self.cur) else { return };
+        if self.exporting.is_some() {
+            return;
+        }
+        let (enc, ranges) = d.shown_ranges();
+        if ranges.is_empty() {
+            kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào để xuất"));
+            return;
+        }
+        let stem = d.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "log".into());
+        let name = if d.job.is_some() { format!("{stem}-filtered.log") } else { format!("{stem}-copy.log") };
+        let mut dlg = rfd::FileDialog::new().set_title(t("Xuất các dòng đang hiện")).set_file_name(&name).add_filter("Log", &["log", "txt"]);
+        if let Some(dir) = d.path.parent() {
+            dlg = dlg.set_directory(dir);
+        }
+        let Some(dest) = dlg.save_file() else { return };
+        let same = match (std::fs::canonicalize(&d.path), std::fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => d.path == dest,
+        };
+        if same {
+            kit::toast(ctx, kit::Kind::Error, t("Không thể ghi đè chính file log đang xem: chọn tên khác"));
+            return;
+        }
+        let src = d.path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.exporting = Some(cancel.clone());
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("logview-export".into()).spawn(move || {
+            match export_lines(&src, enc, &ranges, &dest, &cancel) {
+                Ok(n) => kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã xuất {} dòng vào {}", fmt_count(n as u64), dest.display()))),
+                Err(e) => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không xuất được: {e}"))),
+            }
+            // Tells the page the export ended.
+            cancel.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
     }
 
     fn pick(&mut self, ctx: &egui::Context) {
@@ -1027,8 +1369,159 @@ impl State {
         }
         push_recent(&mut self.recent, &path.to_string_lossy());
         self.save();
-        self.doc = Some(Doc::open(path, ctx));
+        // Already open: show that tab.
+        if let Some(i) = self.docs.iter().position(|d| d.path == path || d.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
+            self.switch_tab(i);
+            return;
+        }
+        if self.docs.len() >= MAX_TABS {
+            let oldest = if self.cur == 0 { 1 } else { 0 };
+            self.close_tab(oldest);
+            kit::toast(ctx, kit::Kind::Info, tf(format!("Tối đa {MAX_TABS} thẻ: đã đóng thẻ cũ nhất")));
+        }
+        let key = path.to_string_lossy().into_owned();
+        let marks: BTreeSet<u64> = self.marks.iter().find(|(p, _)| p.eq_ignore_ascii_case(&key)).map(|(_, v)| v.iter().copied().collect()).unwrap_or_default();
+        self.docs.push(Doc::open(path, ctx, marks));
+        self.cur = self.docs.len() - 1;
+        self.follow = false;
         self.goto.clear();
+    }
+
+    /// The tab strip, shown once two or more files are open.
+    fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut pick = None;
+        let mut close = None;
+        kit::toolbar_frame(p).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal().id_salt("tb-logview-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, d) in self.docs.iter().enumerate() {
+                        let on = i == self.cur;
+                        let name = kit::elide(ui, &d.name(), 180.0, 12.5);
+                        let font = FontId::proportional(12.5);
+                        let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font.clone(), p.fg).size().x);
+                        let marks = d.marks.len();
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 44.0, 30.0), Sense::click());
+                        let (h, _) = kit::anim(ui, &resp);
+                        let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg2, p.bg3, h) };
+                        let stroke = if on { p.accent } else { crate::theme::border2(p) };
+                        ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                        ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, &name, font, if on { p.fg } else { p.fg2 });
+                        let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(18.0));
+                        let xresp = ui.interact(xr, egui::Id::NULL.with(("tb-logview-tabx", i)), Sense::click());
+                        if xresp.hovered() {
+                            ui.painter().rect_filled(xr, 4.0, p.bg3);
+                        }
+                        crate::icons::paint(ui, xr.shrink(3.0), "x", 12.0, if xresp.hovered() { p.fg } else { p.fg3 });
+                        let mut tip = d.path.to_string_lossy().into_owned();
+                        if marks > 0 {
+                            tip += &tf(format!("\n{marks} dấu trang"));
+                        }
+                        if xresp.on_hover_text(t("Đóng thẻ (Ctrl+W)")).clicked() || resp.middle_clicked() {
+                            close = Some(i);
+                        } else if resp.on_hover_text(tip).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        } else if let Some(i) = pick {
+            self.switch_tab(i);
+        }
+    }
+
+    /// The highlight rules window.
+    fn rules_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.rules_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut remove = None;
+        let mut swap: Option<(usize, usize)> = None;
+        egui::Window::new(t("Quy tắc tô màu"))
+            .id(egui::Id::NULL.with("tb-logview-rules"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t("Mỗi đoạn khớp regex được tô nền bằng màu đã chọn (không phân biệt hoa thường; quy tắc trên được ưu tiên). Kết quả tìm kiếm luôn ưu tiên nhất.")).size(12.0).color(p.fg2));
+                ui.add_space(6.0);
+                if self.rules.is_empty() {
+                    ui.label(RichText::new(t("Chưa có quy tắc nào.")).color(p.fg3));
+                }
+                let n = self.rules.len();
+                for i in 0..n {
+                    let err = self.rules_err.get(i).cloned().flatten();
+                    let r = &mut self.rules[i];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        changed |= ui.checkbox(&mut r.on, "").on_hover_text(t("Bật / tắt quy tắc")).changed();
+                        changed |= ui.color_edit_button_srgb(&mut r.color).changed();
+                        let mut te = egui::TextEdit::singleline(&mut r.pattern).hint_text(t("regex, vd: user_id=\\d+")).font(FontId::monospace(12.5)).desired_width((ui.available_width() - 100.0).max(120.0)).min_size(egui::vec2(0.0, 30.0));
+                        if err.is_some() {
+                            te = te.text_color(kit::RED);
+                        }
+                        let resp = ui.add(te);
+                        changed |= resp.changed();
+                        if let Some(e) = &err {
+                            resp.on_hover_text(tf(format!("Regex không hợp lệ: {e}")));
+                        }
+                        ui.add_enabled_ui(i > 0, |ui| {
+                            if kit::icon_btn(ui, p, "arrow-up", t("Lên trên (ưu tiên hơn)")).clicked() {
+                                swap = Some((i, i - 1));
+                            }
+                        });
+                        ui.add_enabled_ui(i + 1 < n, |ui| {
+                            if kit::icon_btn(ui, p, "arrow-down", t("Xuống dưới")).clicked() {
+                                swap = Some((i, i + 1));
+                            }
+                        });
+                        if kit::icon_btn(ui, p, "trash", t("Xoá quy tắc")).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(self.rules.len() < MAX_RULES, |ui| {
+                        if kit::btn(ui, p, "plus", t("Thêm quy tắc")).clicked() {
+                            let palette = [[0xd9, 0x8e, 0x1c], [0x3b, 0x8e, 0xd8], [0x5f, 0xb7, 0x60], [0x89, 0x57, 0xe5], [0xe5, 0x53, 0x4b]];
+                            self.rules.push(HlRule { pattern: String::new(), color: palette[self.rules.len() % palette.len()], on: true });
+                            changed = true;
+                        }
+                    });
+                    if self.rules.is_empty() && kit::btn(ui, p, "zap", t("Thêm vài mẫu")).on_hover_text(t("Địa chỉ IP, UUID, lỗi mạng, thời gian ms")).clicked() {
+                        self.rules = sample_rules();
+                        changed = true;
+                    }
+                });
+            });
+        if let Some(i) = remove {
+            self.rules.remove(i);
+            changed = true;
+        }
+        if let Some((a, b)) = swap {
+            self.rules.swap(a, b);
+            changed = true;
+        }
+        if changed {
+            (self.rules_re, self.rules_err) = compile_rules(&self.rules);
+            self.rules_dirty = true;
+        }
+        if !open {
+            self.rules_open = false;
+        }
+        // Written when the window closes, not on every key.
+        if !self.rules_open && self.rules_dirty {
+            self.rules_dirty = false;
+            self.save();
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1073,10 +1566,10 @@ impl State {
                 if let Some(pth) = open {
                     self.open(pth, &ctx);
                 }
-                let Some(doc) = self.doc.as_ref() else { return };
+                let Some(doc) = self.docs.get(self.cur) else { return };
                 kit::tb_sep(ui, p);
-                let name = doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let w = (ui.available_width() - 330.0).clamp(80.0, 420.0);
+                let name = doc.name();
+                let w = (ui.available_width() - 480.0).clamp(80.0, 420.0);
                 ui.label(RichText::new(kit::elide(ui, &name, w, 13.5)).size(13.5).strong().color(p.fg)).on_hover_text(doc.path.to_string_lossy());
                 if kit::icon_btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
                     ctx.copy_text(doc.path.to_string_lossy().into_owned());
@@ -1094,11 +1587,84 @@ impl State {
                 if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất")).clicked() {
                     self.follow = !self.follow;
                 }
-                if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file")).clicked() {
-                    self.doc = None;
+                kit::tb_sep(ui, p);
+                self.marks_menu(ui, p, &ctx);
+                let nr = self.rules.iter().filter(|r| r.on && !r.pattern.is_empty()).count();
+                let rl = if nr > 0 { tf(format!("Tô màu ({nr})")) } else { t("Tô màu").to_string() };
+                if kit::btn(ui, p, "palette", &rl).on_hover_text(t("Quy tắc tô màu: regex → màu")).clicked() {
+                    self.rules_open = !self.rules_open;
+                }
+                let busy = self.exporting.is_some();
+                let filtered = self.docs.get(self.cur).is_some_and(|d| d.job.is_some());
+                let tip = if filtered { t("Lưu các dòng khớp bộ lọc ra một file mới (Ctrl+Shift+S)") } else { t("Lưu mọi dòng ra một file mới (Ctrl+Shift+S)") };
+                ui.add_enabled_ui(!busy, |ui| {
+                    if kit::btn(ui, p, "export", if busy { t("Đang xuất…") } else { t("Xuất…") }).on_hover_text(tip).clicked() {
+                        self.export(&ctx);
+                    }
+                });
+                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t(
+                    "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Ctrl+Home / Ctrl+End  đầu / cuối\nCtrl+Shift+S  xuất các dòng đang hiện",
+                ));
+                if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
+                    self.close_tab(self.cur);
                 }
             });
         });
+    }
+
+    /// The bookmarks button: a list of the marked lines with their text; a click jumps there.
+    fn marks_menu(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let Some(doc) = self.docs.get_mut(self.cur) else { return };
+        let n = doc.marks.len();
+        let label = if n > 0 { tf(format!("Dấu trang ({n})")) } else { t("Dấu trang").to_string() };
+        let rb = kit::btn(ui, p, "pin", &label).on_hover_text(t("Ctrl+F2 đánh dấu dòng đang chọn · F2 / Shift+F2 tới dấu tiếp / trước"));
+        let mut jump = None;
+        let mut clear = false;
+        let mut toggle = false;
+        egui::Popup::menu(&rb).show(|ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(520.0);
+            if kit::btn(ui, p, "pin", t("Đánh dấu / bỏ dòng đang chọn")).on_hover_text("Ctrl+F2").clicked() {
+                toggle = true;
+            }
+            ui.separator();
+            if doc.marks.is_empty() {
+                ui.label(RichText::new(t("Chưa có dấu trang nào.")).color(p.fg3));
+                return;
+            }
+            let shared = doc.shared.clone();
+            let ix = shared.index.read().unwrap();
+            let marks: Vec<u64> = doc.marks.iter().copied().collect();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for l in marks {
+                    let text = doc.line(&ix, l).text.chars().take(160).collect::<String>();
+                    let r = ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{:>6}", fmt_count(l + 1))).monospace().color(p.accent));
+                        ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.fg2)).truncate().selectable(false).sense(Sense::click()))
+                    });
+                    if r.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        jump = Some(l);
+                    }
+                }
+            });
+            drop(ix);
+            ui.separator();
+            if ui.button(t("Xoá mọi dấu trang của file này")).clicked() {
+                clear = true;
+            }
+        });
+        if let Some(l) = jump {
+            doc.sel = Some((l, l));
+            doc.reveal = true;
+            self.follow = false;
+            ctx.memory_mut(|m| m.request_focus(view_id()));
+        }
+        if clear {
+            doc.marks.clear();
+            self.save_marks();
+        } else if toggle {
+            self.toggle_mark(ctx);
+        }
     }
 
     fn filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1147,7 +1713,7 @@ impl State {
                 let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
                 if kit::seg(ui, p, &mut mode, &[(Mode::Only, t("Chỉ dòng khớp")), (Mode::Highlight, t("Tô sáng"))]) {
                     self.highlight = mode == Mode::Highlight;
-                    if let Some(d) = self.doc.as_mut() {
+                    if let Some(d) = self.docs.get_mut(self.cur) {
                         d.reveal = d.sel.is_some();
                     }
                     self.save();
@@ -1163,7 +1729,7 @@ impl State {
                 if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     match parse_line_no(&self.goto) {
                         Some(n) => {
-                            if let Some(d) = self.doc.as_mut() {
+                            if let Some(d) = self.docs.get_mut(self.cur) {
                                 let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
                                 let n = n.min(max);
                                 d.sel = Some((n, n));
@@ -1189,7 +1755,7 @@ impl State {
 
     /// Moves the cursor to the next (or previous) matching line.
     fn next_match(&mut self, fwd: bool, ctx: &egui::Context) {
-        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(doc) = self.docs.get_mut(self.cur) else { return };
         let Some(job) = doc.job.as_ref() else { return };
         let o = job.out.lock().unwrap();
         let cur = doc.sel.map(|s| s.1);
@@ -1253,7 +1819,7 @@ impl State {
     }
 
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let Some(doc) = self.doc.as_ref() else { return };
+        let Some(doc) = self.docs.get(self.cur) else { return };
         let ix = doc.shared.index.read().unwrap();
         let mut left = vec![tf(format!("{} dòng", fmt_count(ix.lines()))), fmt_size(ix.len), ix.enc.label().to_string()];
         if ix.indexing && ix.len > 0 {
@@ -1274,6 +1840,12 @@ impl State {
             let n = a.abs_diff(b) + 1;
             right.push(if n == 1 { tf(format!("Dòng {}", fmt_count(b + 1))) } else { tf(format!("Đã chọn {} dòng", fmt_count(n))) });
         }
+        if !doc.marks.is_empty() {
+            right.push(tf(format!("{} dấu trang", doc.marks.len())));
+        }
+        if self.docs.len() > 1 {
+            right.push(tf(format!("Thẻ {} / {}", self.cur + 1, self.docs.len())));
+        }
         if self.follow {
             right.push(t("Đang theo dõi").to_string());
         }
@@ -1287,7 +1859,9 @@ impl State {
         let follow = &mut self.follow;
         let wrap = self.wrap;
         let only = !self.highlight;
-        let Some(doc) = self.doc.as_mut() else { return };
+        let rules = &self.rules_re;
+        let mut mark_toggle: Option<u64> = None;
+        let Some(doc) = self.docs.get_mut(self.cur) else { return };
         let shared = doc.shared.clone();
         let ix = shared.index.read().unwrap();
         if ix.indexing || *follow {
@@ -1328,7 +1902,8 @@ impl State {
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
         let digits = fmt_count(ix.lines().max(1)).len() as f32;
         let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0".into(), font.clone(), p.fg).size().x);
-        let gutter = digits * char_w + 34.0;
+        // Room for the level bar, a bookmark dot, the number and the JSON toggle.
+        let gutter = digits * char_w + 44.0;
         let bar_w = 10.0;
         let text_x = rect.left() + gutter + 8.0;
         let text_w = (rect.right() - bar_w - 4.0 - text_x).max(40.0);
@@ -1453,15 +2028,27 @@ impl State {
             let color = if dim { p.fg3.gamma_multiply(0.8) } else { base };
             let mut job = egui::text::LayoutJob::default();
             let fmt = |c: Color32, bg: Color32| egui::TextFormat { font_id: font.clone(), color: c, background: bg, ..Default::default() };
-            let mut at = 0;
-            if let Some(re) = hl.as_ref().filter(|_| !dim) {
-                for (s, e) in match_ranges(re, &shown) {
-                    job.append(&shown[at..s], 0.0, fmt(color, Color32::TRANSPARENT));
-                    job.append(&shown[s..e], 0.0, fmt(Color32::BLACK, Color32::from_rgb(0xff, 0xd6, 0x4a)));
-                    at = e;
+            // Layer 0: the search matches; then the highlight rules in their order.
+            let mut layers: Vec<Vec<(usize, usize)>> = Vec::new();
+            if !dim {
+                layers.push(hl.as_ref().map(|re| match_ranges(re, &shown)).unwrap_or_default());
+                for (re, _) in rules {
+                    layers.push(match_ranges(re, &shown));
                 }
             }
-            job.append(&shown[at..], 0.0, fmt(color, Color32::TRANSPARENT));
+            if layers.iter().all(|l| l.is_empty()) {
+                job.append(&shown, 0.0, fmt(color, Color32::TRANSPARENT));
+            } else {
+                let tint = if p.dark { 0.42 } else { 0.30 };
+                for (s, e, layer) in paint_runs(shown.len(), &layers) {
+                    let f = match layer {
+                        None => fmt(color, Color32::TRANSPARENT),
+                        Some(0) => fmt(Color32::BLACK, Color32::from_rgb(0xff, 0xd6, 0x4a)),
+                        Some(k) => fmt(p.fg, rules[k - 1].1.gamma_multiply(tint)),
+                    };
+                    job.append(&shown[s..e], 0.0, f);
+                }
+            }
             job.wrap.max_width = if wrap { text_w } else { f32::INFINITY };
             if wrap {
                 job.wrap.break_anywhere = true;
@@ -1513,6 +2100,7 @@ impl State {
         let sel = doc.sel.map(|(a, b)| (a.min(b), a.max(b)));
         let mut hits: Vec<(f32, f32, u64, u64)> = Vec::new();
         let mut toggles: Vec<(egui::Rect, u64)> = Vec::new();
+        let mut mark_hits: Vec<(egui::Rect, u64)> = Vec::new();
         let mut y = rect.top();
         let mut r = doc.top;
         let mut fully = 0;
@@ -1540,6 +2128,12 @@ impl State {
             if let Some(lv) = lay.level {
                 painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, y + 2.0), egui::vec2(3.0, row_h - 4.0)), 1.5, lv.color(p));
             }
+            // The bookmark dot; a click in that strip toggles it.
+            let dot = egui::pos2(rect.left() + 14.0, y + row_h / 2.0);
+            if doc.marks.contains(&lay.line) {
+                painter.circle_filled(dot, 4.0, p.accent);
+            }
+            mark_hits.push((egui::Rect::from_center_size(dot, Vec2::new(12.0, row_h)), lay.line));
             let num_color = if sel.is_some_and(|(_, _)| doc.sel.is_some_and(|s| s.1 == lay.line)) { p.accent } else { p.fg3 };
             painter.text(egui::pos2(rect.left() + gutter - 22.0, y + row_h / 2.0), egui::Align2::RIGHT_CENTER, (lay.line + 1).to_string(), font.clone(), num_color);
             if lay.is_json {
@@ -1589,6 +2183,8 @@ impl State {
                     if !doc.expanded.remove(l) {
                         doc.expanded.insert(*l);
                     }
+                } else if let Some((_, l)) = mark_hits.iter().find(|(mr, _)| mr.contains(pos)) {
+                    mark_toggle = Some(*l);
                 } else if let Some(l) = line_at(pos.y) {
                     let shift = ui.input(|i| i.modifiers.shift);
                     doc.sel = Some(match (doc.sel, shift) {
@@ -1639,6 +2235,13 @@ impl State {
                 ui.close();
             }
             if let Some((_, c)) = doc.sel {
+                let label = if doc.marks.contains(&c) { t("Bỏ dấu trang (Ctrl+F2)") } else { t("Đánh dấu dòng (Ctrl+F2)") };
+                if ui.button(label).clicked() {
+                    mark_toggle = Some(c);
+                    ui.close();
+                }
+            }
+            if let Some((_, c)) = doc.sel {
                 if doc.cache.get(&c).is_some_and(|l| l.pretty.is_some()) && ui.button(t("Sao chép JSON đã định dạng")).clicked() {
                     menu_json = doc.cache.get(&c).and_then(|l| l.pretty.clone());
                     ui.close();
@@ -1670,6 +2273,11 @@ impl State {
             let hov = sresp.hovered() || sresp.dragged();
             painter.rect_filled(track, 0.0, p.bg2);
             painter.rect_filled(egui::Rect::from_min_size(egui::pos2(track.left() + 2.0, ty), egui::vec2(bar_w - 4.0, th)), 3.0, if hov { p.fg3 } else { kit::mix(p.fg3, p.bg2, 0.45) });
+            // Where the bookmarks are in the file.
+            for &l in doc.marks.iter().take(MAX_MARKS) {
+                let my = track.top() + track.height() * (line_row(l) as f32 / total as f32).min(1.0);
+                painter.hline(track.x_range(), my, Stroke::new(2.0, p.accent));
+            }
         }
         drop(guard);
         drop(ix);
@@ -1683,6 +2291,12 @@ impl State {
                 }
                 None => kit::toast(&ctx, kit::Kind::Info, t("Chưa chọn dòng nào")),
             }
+        }
+        if let Some(l) = mark_toggle {
+            if !doc.marks.remove(&l) && doc.marks.len() < MAX_MARKS {
+                doc.marks.insert(l);
+            }
+            self.save_marks();
         }
     }
 }
@@ -1953,6 +2567,95 @@ mod tests {
         assert_eq!(sh.index.read().unwrap().enc, Enc::Utf16Le);
         ti.join().unwrap();
         tf_.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn highlight_rules_compile_and_report_errors() {
+        let rules = vec![
+            HlRule { pattern: r"id=\d+".into(), color: [1, 2, 3], on: true },
+            HlRule { pattern: "(".into(), color: [0, 0, 0], on: true },
+            HlRule { pattern: "off".into(), color: [0, 0, 0], on: false },
+            HlRule { pattern: String::new(), color: [0, 0, 0], on: true },
+        ];
+        let (re, errs) = compile_rules(&rules);
+        assert_eq!(re.len(), 1, "only the valid, enabled, non-empty rule");
+        assert_eq!(re[0].1, Color32::from_rgb(1, 2, 3));
+        assert!(re[0].0.is_match("ID=42"), "case-insensitive");
+        assert!(errs[0].is_none() && errs[1].is_some() && errs[2].is_none() && errs[3].is_none());
+        assert!(compile_rules(&sample_rules()).1.iter().all(|e| e.is_none()));
+    }
+
+    #[test]
+    fn paint_runs_give_priority_to_the_first_layer() {
+        // "abcdefghij": search hit 2..5, rule A 0..3, rule B 4..8.
+        let runs = paint_runs(10, &[vec![(2, 5)], vec![(0, 3)], vec![(4, 8)]]);
+        assert_eq!(runs, vec![(0, 2, Some(1)), (2, 5, Some(0)), (5, 8, Some(2)), (8, 10, None)]);
+        assert_eq!(paint_runs(4, &[vec![]]), vec![(0, 4, None)]);
+        assert_eq!(paint_runs(0, &[vec![(0, 3)]]), vec![]);
+        // Ranges past the end are cut.
+        assert_eq!(paint_runs(3, &[vec![(1, 9)]]), vec![(0, 1, None), (1, 3, Some(0))]);
+        // Multi-byte text keeps char boundaries when the ranges do.
+        let s = "lỗi ở đây";
+        let re = Regex::new("ở").unwrap();
+        for (a, b, _) in paint_runs(s.len(), &[match_ranges(&re, s)]) {
+            assert!(s.is_char_boundary(a) && s.is_char_boundary(b));
+        }
+    }
+
+    #[test]
+    fn bookmarks_step_and_store() {
+        let m: BTreeSet<u64> = [3, 10, 42].into_iter().collect();
+        assert_eq!(step_mark(&m, Some(3), true), Some(10));
+        assert_eq!(step_mark(&m, Some(5), true), Some(10));
+        assert_eq!(step_mark(&m, Some(42), true), Some(3), "wraps");
+        assert_eq!(step_mark(&m, Some(10), false), Some(3));
+        assert_eq!(step_mark(&m, Some(3), false), Some(42), "wraps back");
+        assert_eq!(step_mark(&m, None, true), Some(3));
+        assert_eq!(step_mark(&m, None, false), Some(42));
+        assert_eq!(step_mark(&BTreeSet::new(), Some(1), true), None);
+        let mut list = vec![("C:\\a.log".to_string(), vec![1]), ("C:\\b.log".to_string(), vec![2])];
+        store_marks(&mut list, "c:\\B.LOG", &m);
+        assert_eq!(list[0], ("c:\\B.LOG".to_string(), vec![3, 10, 42]));
+        assert_eq!(list.len(), 2);
+        store_marks(&mut list, "C:\\a.log", &BTreeSet::new());
+        assert_eq!(list.len(), 1, "no marks: the file is dropped");
+        for i in 0..(MAX_MARK_FILES + 5) {
+            store_marks(&mut list, &format!("f{i}"), &m);
+        }
+        assert_eq!(list.len(), MAX_MARK_FILES);
+    }
+
+    #[test]
+    fn saved_settings_read_old_files() {
+        let s: Saved = serde_json::from_str(r#"{"recent":["a"],"wrap":true}"#).unwrap();
+        assert!(s.rules.is_empty() && s.marks.is_empty() && s.wrap);
+        let r: HlRule = serde_json::from_str(r#"{"pattern":"x","color":[1,2,3]}"#).unwrap();
+        assert!(r.on, "a rule without `on` is enabled");
+    }
+
+    #[test]
+    fn export_writes_whole_lines_to_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("app.log");
+        let long = "x".repeat(MAX_LINE_READ as usize + 10);
+        std::fs::write(&src, format!("one\r\ntwo\n{long}\nlast")).unwrap();
+        let ranges = vec![(0, 5), (9, 9 + long.len() as u64 + 1), (9 + long.len() as u64 + 1, 9 + long.len() as u64 + 5)];
+        let dest = dir.join("out.log");
+        let n = export_lines(&src, Enc::Utf8, &ranges, &dest, &AtomicBool::new(false)).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), format!("one\n{long}\nlast\n"));
+        // UTF-16 lines come out as UTF-8.
+        let src16 = dir.join("app16.log");
+        std::fs::write(&src16, utf16("Lỗi\r\nok", true, true)).unwrap();
+        let dest16 = dir.join("out16.log");
+        export_lines(&src16, Enc::Utf16Le, &[(2, 12), (12, 16)], &dest16, &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest16).unwrap(), "Lỗi\nok\n");
+        // Cancelled before it starts: an error, not a full file.
+        assert!(export_lines(&src, Enc::Utf8, &ranges, &dest, &AtomicBool::new(true)).is_err());
+        // The source is never changed.
+        assert!(std::fs::read_to_string(&src).unwrap().starts_with("one\r\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
