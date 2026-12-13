@@ -140,6 +140,8 @@ struct Tab {
     /// The jar: text filter, and whether to list only the cookies sent to this response's host.
     jar_find: String,
     jar_all_hosts: bool,
+    /// Shown in its own window (see `Api::popups`) instead of in the tab bar.
+    popped: bool,
 }
 
 impl Tab {
@@ -184,6 +186,7 @@ impl Tab {
             cookie_jar: false,
             jar_find: String::new(),
             jar_all_hosts: false,
+            popped: false,
         }
     }
 }
@@ -288,6 +291,11 @@ pub struct Api {
     /// A save asked for while another was on its way: sent once that one is back, so two
     /// writes of the whole workspace never race (an older one landing last would undo the newer).
     save_again: bool,
+    /// The tab (uid) a dialog is about (Save as, Code, the close question): while that tab is in
+    /// its own window, the dialog shows there instead of in the main window.
+    modal_tab: Option<u64>,
+    /// A popped-out tab whose window should come to the front (opened again from the tree).
+    focus_popup: Option<u64>,
 }
 
 
@@ -321,11 +329,6 @@ fn blank_request(name: &str) -> Value {
 }
 
 impl Api {
-
-    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
-    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
-    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
-
     pub fn new(ctx: &egui::Context) -> Self {
         let history = crate::apix::load_history();
         if let Some(m) = crate::apix::history_problem() {
@@ -358,6 +361,8 @@ impl Api {
             run_failed_only: false,
             load_err: None,
             save_again: false,
+            modal_tab: None,
+            focus_popup: None,
         }
     }
 
@@ -473,7 +478,12 @@ impl Api {
     fn open(&mut self, req: &Value) {
         let id = req["id"].as_str().map(str::to_string);
         if let Some(i) = self.tabs.iter().position(|t| t.id.is_some() && t.id == id) {
-            self.active = i;
+            if self.tabs[i].popped {
+                // Already in its own window: bring that window forward.
+                self.focus_popup = Some(self.tabs[i].uid);
+            } else {
+                self.active = i;
+            }
             return;
         }
         self.tabs.push(Tab::new(id, req.clone()));
@@ -612,13 +622,14 @@ impl Api {
                     self.status = Some((tr("Hãy tạo một collection trước").into(), true));
                     return;
                 }
+                self.modal_tab = Some(t.uid);
                 self.modal = Some(Modal::SaveAs { name: t.req["name"].as_str().unwrap_or("Untitled Request").to_string(), target, close: false });
             }
         }
     }
 
     fn save_new_into(&mut self, ctx: &egui::Context, target: &str, name: &str, close: bool) {
-        let i = self.active.min(self.tabs.len().saturating_sub(1));
+        let i = self.modal_index();
         let Some(state) = self.state.as_mut() else { return };
         let Some(t) = self.tabs.get_mut(i) else { return };
         let id = new_id();
@@ -641,6 +652,8 @@ impl Api {
     /// Closes tabs; when some have unsaved changes, asks first (Save / Don't save / Cancel).
     fn request_close(&mut self, uids: Vec<u64>) {
         if self.tabs.iter().any(|t| t.dirty && uids.contains(&t.uid)) {
+            // One tab: the question shows where that tab is (its own window or the main one).
+            self.modal_tab = if let [one] = uids.as_slice() { Some(*one) } else { None };
             self.modal = Some(Modal::CloseTabs { uids });
         } else {
             self.close_tabs(&uids);
@@ -691,7 +704,10 @@ impl Api {
                 kit::toast(ctx, kit::Kind::Info, tf(format!("{} request mới vẫn mở: lưu từng cái bằng Ctrl+S", new_ones.len() - 1)));
             }
             if let Some(i) = self.tabs.iter().position(|t| t.uid == *first) {
-                self.active = i;
+                if !self.tabs[i].popped {
+                    self.active = i;
+                }
+                // Save as shows where that tab is (save_tab notes it in modal_tab).
                 self.save_tab(ctx, i);
                 if let Some(Modal::SaveAs { close, .. }) = self.modal.as_mut() {
                     *close = true;
@@ -980,7 +996,7 @@ impl Api {
             self.modal = Some(Modal::Import { text: String::new() });
         }
         // Live streams ask for frames only while this page was drawn lately (see apix::Live).
-        crate::apix::mark_page_drawn(ctx.cumulative_frame_nr());
+        crate::apix::mark_page_drawn(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
         for t in &mut self.tabs {
             if let Some(l) = t.live.as_mut() {
                 l.poll();
@@ -1002,16 +1018,7 @@ impl Api {
             self.tree_op(&ctx, op);
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            if let Some((m, e)) = self.status.clone() {
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 }));
-                        if kit::icon_btn(ui, p, "x", "").clicked() {
-                            self.status = None;
-                        }
-                    });
-                });
-            }
+            self.status_row(ui, p);
             if self.runner.is_some() {
                 self.runner_ui(ui, p);
                 return;
@@ -1020,70 +1027,186 @@ impl Api {
                 self.env_editor(ui, p, &ctx);
                 return;
             }
-            if self.tabs.is_empty() {
+            if !self.tabs.iter().any(|t| !t.popped) {
                 self.home_ui(ui, p);
                 return;
             }
+            self.fix_active();
             self.tabs_bar(ui, p);
-            if self.tabs.is_empty() {
+            self.fix_active();
+            if self.tabs.get(self.active).is_none_or(|t| t.popped) {
                 return;
             }
-            let i = self.active.min(self.tabs.len() - 1);
-            let (vars, auth, crumbs) = match &self.state {
-                Some(s) => {
-                    let id = self.tabs[i].id.clone();
-                    let mut crumbs = vec![];
-                    if let (Some(id), Some(cols)) = (id.as_deref(), s["collections"].as_array()) {
-                        let mut path = vec![];
-                        if path_to(cols, id, &mut path) {
-                            crumbs = path.iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect();
-                        }
+            let i = self.active;
+            self.tab_view(ui, p, &ctx, i);
+        });
+        match self.modal_tab.and_then(|u| self.tabs.iter().find(|t| t.uid == u)) {
+            // The dialog belongs to a tab in its own window: it shows there (see popups), and this
+            // window waits so nothing here replaces it meanwhile.
+            Some(t) if t.popped && self.modal.is_some() => {
+                if modal_elsewhere(&ctx, p) {
+                    ctx.send_viewport_cmd_to(popup_viewport(t.uid), egui::ViewportCommand::Focus);
+                }
+            }
+            _ => self.modal_ui(&ctx, p),
+        }
+    }
+
+    /// The status line (saved, errors…) above the request, with a button to dismiss it.
+    fn status_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if let Some((m, e)) = self.status.clone() {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 }));
+                    if kit::icon_btn(ui, p, "x", "").clicked() {
+                        self.status = None;
                     }
-                    (variables(s, id.as_deref()), effective_auth(s, id.as_deref(), &self.tabs[i].req["auth"]), crumbs)
-                }
-                None => (HashMap::new(), json!({ "type": "none" }), vec![]),
-            };
-            let spec = build(&self.tabs[i].req, &vars, &auth);
-            let mut out = Out::default();
-            let hist = &self.history;
-            egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 6 }).show(ui, |ui| {
-                if self.tabs[i].req["type"] == "ws" {
-                    live_ui(ui, p, &mut self.tabs[i], &vars, &crumbs, &mut out);
-                } else {
-                    request_ui(ui, p, &mut self.tabs[i], &vars, &spec, &crumbs, hist, &mut out);
-                }
+                });
             });
-            if ui.input(|x| x.modifiers.command && x.key_pressed(egui::Key::S)) {
-                out.save = true;
-            }
-            if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::L)) && self.tabs[i].req["type"] != "ws" {
-                ctx.memory_mut(|m| m.request_focus(url_box_id(self.tabs[i].uid)));
-            }
-            if out.copy_filled {
-                ctx.copy_text(gen_code(&spec, "cURL"));
-                if uses_secret_vars(&self.tabs[i].req, &auth, &vars) {
-                    kit::toast(&ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép cURL với giá trị biến; lệnh có chứa giá trị của biến bí mật"));
-                } else {
-                    kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+        }
+    }
+
+    /// Keeps `active` on a tab shown in the tab bar (not one in its own window).
+    fn fix_active(&mut self) {
+        let shown: Vec<bool> = self.tabs.iter().map(|t| !t.popped).collect();
+        self.active = nearest_shown(&shown, self.active);
+    }
+
+    /// One request tab: the request editor and its response (or the live session), with the
+    /// tab's keys (Ctrl+S, Ctrl+L) and what its buttons asked for. Drawn in the main window for
+    /// the active tab, and in the tab's own window while it is popped out.
+    fn tab_view(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, i: usize) {
+        let (vars, auth, crumbs) = match &self.state {
+            Some(s) => {
+                let id = self.tabs[i].id.clone();
+                let mut crumbs = vec![];
+                if let (Some(id), Some(cols)) = (id.as_deref(), s["collections"].as_array()) {
+                    let mut path = vec![];
+                    if path_to(cols, id, &mut path) {
+                        crumbs = path.iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect();
+                    }
                 }
+                (variables(s, id.as_deref()), effective_auth(s, id.as_deref(), &self.tabs[i].req["auth"]), crumbs)
             }
-            if out.send {
-                self.send(&ctx, i);
-            }
-            if out.code {
-                self.modal = Some(Modal::Code { lang: 0 });
-            }
-            if let Some(lang) = out.copy_as {
-                ctx.copy_text(copy_as(&self.tabs[i].req, &auth, lang));
-                let label = COPY_AS.iter().find(|(_, l)| *l == lang).map_or(lang, |(n, _)| *n);
-                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép request dạng {label}")));
-            }
-            if out.save {
-                // A save already on its way queues this one (see save_state).
-                self.save_tab(&ctx, i);
+            None => (HashMap::new(), json!({ "type": "none" }), vec![]),
+        };
+        let spec = build(&self.tabs[i].req, &vars, &auth);
+        let mut out = Out::default();
+        let hist = &self.history;
+        egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 6 }).show(ui, |ui| {
+            if self.tabs[i].req["type"] == "ws" {
+                live_ui(ui, p, &mut self.tabs[i], &vars, &crumbs, &mut out);
+            } else {
+                request_ui(ui, p, &mut self.tabs[i], &vars, &spec, &crumbs, hist, &mut out);
             }
         });
-        self.modal_ui(&ctx, p);
+        if ui.input(|x| x.modifiers.command && x.key_pressed(egui::Key::S)) {
+            out.save = true;
+        }
+        let uid = self.tabs[i].uid;
+        if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::L)) && self.tabs[i].req["type"] != "ws" {
+            ctx.memory_mut(|m| m.request_focus(url_box_id(uid)));
+        }
+        if out.copy_filled {
+            ctx.copy_text(gen_code(&spec, "cURL"));
+            if uses_secret_vars(&self.tabs[i].req, &auth, &vars) {
+                kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép cURL với giá trị biến; lệnh có chứa giá trị của biến bí mật"));
+            } else {
+                kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+            }
+        }
+        if out.send {
+            self.send(ctx, i);
+        }
+        if out.code && self.modal.is_none() {
+            self.modal = Some(Modal::Code { lang: 0 });
+            self.modal_tab = Some(uid);
+        }
+        if let Some(lang) = out.copy_as {
+            ctx.copy_text(copy_as(&self.tabs[i].req, &auth, lang));
+            let label = COPY_AS.iter().find(|(_, l)| *l == lang).map_or(lang, |(n, _)| *n);
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép request dạng {label}")));
+        }
+        if out.save && self.modal.is_none() {
+            // A save already on its way queues this one (see save_state).
+            self.save_tab(ctx, i);
+        }
+        if out.popout {
+            self.pop_out_tab(uid);
+        }
+    }
+
+    /// Moves a tab into its own window; the tab bar moves on to a neighbour.
+    fn pop_out_tab(&mut self, uid: u64) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.uid == uid) {
+            t.popped = true;
+            self.fix_active();
+        }
+    }
+
+    /// Puts a popped-out tab back in the tab bar, with its edits and response, and selects it.
+    fn pop_in_tab(&mut self, uid: u64) {
+        if let Some(i) = self.tabs.iter().position(|t| t.uid == uid) {
+            self.tabs[i].popped = false;
+            self.active = i;
+            self.env_edit = None;
+        }
+    }
+
+    /// Separate windows for the request tabs the user popped out (see kit::popup_window): each
+    /// draws the same tab state as the main window would, with its own Send, keys and dialogs.
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        let uids: Vec<u64> = self.tabs.iter().filter(|t| t.popped).map(|t| t.uid).collect();
+        if uids.is_empty() {
+            self.focus_popup = None;
+            return;
+        }
+        let rp = crate::theme::relay(p);
+        let p = &rp;
+        // The main page may be hidden: answers, tokens and saves still have to land.
+        self.poll(ctx);
+        if self.tabs.iter().any(|t| t.popped && (t.sending.is_some() || t.token_req.is_some())) || self.save.is_some() {
+            // Popup windows are drawn within the main window's frame: waking it wakes them.
+            ctx.request_repaint_after_for(std::time::Duration::from_millis(250), egui::ViewportId::ROOT);
+        }
+        // Live streams ask for frames while a window shows them (see apix::Live).
+        crate::apix::mark_page_drawn(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
+        for t in self.tabs.iter_mut().filter(|t| t.popped) {
+            if let Some(l) = t.live.as_mut() {
+                l.poll();
+            }
+        }
+        if let Some(uid) = self.focus_popup.take() {
+            ctx.send_viewport_cmd_to(popup_viewport(uid), egui::ViewportCommand::Focus);
+        }
+        for uid in uids {
+            let Some(t) = self.tabs.iter().find(|t| t.uid == uid) else { continue };
+            let title = popup_title(&t.req);
+            let ev = kit::popup_window(ctx, p, popup_key(uid), "push", &title, |ui| {
+                *ui.visuals_mut() = crate::theme::visuals(p);
+                // The tab may have closed (Ctrl+W, deleted from the tree) earlier this frame.
+                let Some(i) = self.tabs.iter().position(|t| t.uid == uid) else { return };
+                let pctx = ui.ctx().clone();
+                // A dialog open for another window: this one waits, so nothing here replaces it.
+                if self.modal.is_some() && self.modal_tab != Some(uid) && modal_elsewhere(&pctx, p) {
+                    let there = self.modal_tab.filter(|u| self.tabs.iter().any(|t| t.uid == *u && t.popped)).map_or(egui::ViewportId::ROOT, popup_viewport);
+                    pctx.send_viewport_cmd_to(there, egui::ViewportCommand::Focus);
+                }
+                self.status_row(ui, p);
+                self.tab_view(ui, p, &pctx, i);
+                // Each window reads only its own keys, so Ctrl+W here closes this tab only.
+                if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::W)) {
+                    self.request_close(vec![uid]);
+                }
+                if self.modal.is_some() && self.modal_tab == Some(uid) {
+                    self.modal_ui(&pctx, p);
+                }
+            });
+            if ev != kit::PopupEvent::Open {
+                self.pop_in_tab(uid);
+            }
+        }
     }
 
     /// Postman's environment picker (top right) with a quick look at the variables.
@@ -1221,6 +1344,7 @@ impl Api {
             Others(usize),
             All,
             Dup(usize),
+            PopOut(u64),
         }
         let mut act = None;
         let mut add = false;
@@ -1229,7 +1353,8 @@ impl Api {
             egui::ScrollArea::horizontal().id_salt("api-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (i, t) in self.tabs.iter().enumerate() {
+                    // Tabs in their own window are not in the bar until they come back.
+                    for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| !t.popped) {
                         let on = i == self.active;
                         let m = if t.req["type"] == "ws" { live_kind(t.req["url"].as_str().unwrap_or("")) } else { t.req["method"].as_str().unwrap_or("GET") };
                         let name = t.req["name"].as_str().unwrap_or("");
@@ -1277,6 +1402,10 @@ impl Api {
                                 act = Some(A::Dup(i));
                                 ui.close();
                             }
+                            if ui.button(tr("Mở trong cửa sổ riêng")).clicked() {
+                                act = Some(A::PopOut(t.uid));
+                                ui.close();
+                            }
                             if ui.button(tr("Đóng tab")).clicked() {
                                 act = Some(A::Close(i));
                                 ui.close();
@@ -1310,7 +1439,8 @@ impl Api {
                 (c && ((tab && !i.modifiers.shift) || i.key_pressed(egui::Key::PageDown)), c && ((tab && i.modifiers.shift) || i.key_pressed(egui::Key::PageUp)), c && !i.modifiers.shift && i.key_pressed(egui::Key::D))
             });
             if next || prev {
-                self.active = cycle_tab(self.tabs.len(), self.active, prev);
+                let shown: Vec<bool> = self.tabs.iter().map(|t| !t.popped).collect();
+                self.active = cycle_shown(&shown, self.active, prev);
             }
             if dup {
                 act = Some(A::Dup(self.active.min(self.tabs.len() - 1)));
@@ -1321,9 +1451,11 @@ impl Api {
             Some(A::Others(i)) => {
                 let keep = self.tabs[i].uid;
                 self.active = i;
-                self.request_close(self.tabs.iter().map(|t| t.uid).filter(|u| *u != keep).collect());
+                // The tabs in the bar: those in their own window stay open.
+                self.request_close(self.tabs.iter().filter(|t| !t.popped).map(|t| t.uid).filter(|u| *u != keep).collect());
             }
-            Some(A::All) => self.request_close(self.tabs.iter().map(|t| t.uid).collect()),
+            Some(A::All) => self.request_close(self.tabs.iter().filter(|t| !t.popped).map(|t| t.uid).collect()),
+            Some(A::PopOut(uid)) => self.pop_out_tab(uid),
             Some(A::Dup(i)) => {
                 let mut req = self.tabs[i].req.clone();
                 req["name"] = json!(format!("{} Copy", req["name"].as_str().unwrap_or("")));
@@ -1900,7 +2032,7 @@ impl Api {
         let mut close_tabs: Option<(bool, Vec<u64>)> = None;
         let mut delete_env: Option<String> = None;
         let mut clear_history = false;
-        let i = self.active.min(self.tabs.len().saturating_sub(1));
+        let i = self.modal_index();
         let tab_names: HashMap<u64, (String, bool)> = self.tabs.iter().map(|t| (t.uid, (t.req["name"].as_str().unwrap_or("").to_string(), t.dirty))).collect();
         let hist_n = self.history.len();
         let env_vars = |id: &str| self.state.as_ref().and_then(|s| s["environments"].as_array()?.iter().find(|e| e["id"] == id)?["values"].as_array().map(Vec::len)).unwrap_or(0);
@@ -2248,6 +2380,14 @@ impl Api {
         if !close && self.modal.is_none() {
             self.modal = Some(m);
         }
+        if self.modal.is_none() {
+            self.modal_tab = None;
+        }
+    }
+
+    /// The tab a dialog is about: the one it was opened for, else the active one.
+    fn modal_index(&self) -> usize {
+        self.modal_tab.and_then(|u| self.tabs.iter().position(|t| t.uid == u)).unwrap_or_else(|| self.active.min(self.tabs.len().saturating_sub(1)))
     }
 }
 
@@ -2449,6 +2589,55 @@ fn short(s: &str, n: usize) -> String {
 /// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
 /// stays, else its nearest neighbour to the right, else to the left.
 /// The tab after (or before) the active one, wrapping round.
+/// The popup_window key of a popped-out request tab.
+fn popup_key(uid: u64) -> (&'static str, u64) {
+    ("api-tab", uid)
+}
+
+/// The window kit::popup_window opens for `popup_key(uid)`.
+fn popup_viewport(uid: u64) -> egui::ViewportId {
+    kit::popup_viewport_id(&popup_key(uid))
+}
+
+/// A popped-out tab's window title: "<METHOD> <name>" (WS or SSE for a live session).
+fn popup_title(req: &Value) -> String {
+    let m = if req["type"] == "ws" { live_kind(req["url"].as_str().unwrap_or("")).to_string() } else { req["method"].as_str().unwrap_or("GET").to_uppercase() };
+    let name = req["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() { m } else { format!("{m} {name}") }
+}
+
+/// The tab the bar should show: `active` when it is shown, else the next shown one, else the
+/// one before (`shown[i]` false = the tab is in its own window).
+fn nearest_shown(shown: &[bool], active: usize) -> usize {
+    let a = active.min(shown.len().saturating_sub(1));
+    (a..shown.len()).find(|i| shown[*i]).or_else(|| (0..a).rev().find(|i| shown[*i])).unwrap_or(a)
+}
+
+/// Ctrl+Tab over the tabs in the bar only (those in their own window are skipped).
+fn cycle_shown(shown: &[bool], active: usize, back: bool) -> usize {
+    let mut i = active;
+    for _ in 0..shown.len() {
+        i = cycle_tab(shown.len(), i, back);
+        if shown[i] {
+            return i;
+        }
+    }
+    active
+}
+
+/// While a dialog waits in another window (a popped-out tab's, or the main one), this window
+/// shows a small blocking note so nothing here can replace that dialog. True: "go there" clicked.
+fn modal_elsewhere(ctx: &egui::Context, p: &Palette) -> bool {
+    let mut go = false;
+    egui::Modal::new(egui::Id::NULL.with("api-modal-elsewhere")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(RichText::new(tr("Một hộp thoại đang chờ ở cửa sổ khác")).family(crate::theme::semibold()).size(14.0));
+        ui.add_space(10.0);
+        go = kit::primary_btn(ui, p, "external", tr("Chuyển tới cửa sổ đó")).clicked();
+    });
+    go
+}
+
 fn cycle_tab(len: usize, active: usize, back: bool) -> usize {
     if len == 0 {
         return 0;
@@ -2858,6 +3047,8 @@ struct Out {
     copy_as: Option<&'static str>,
     /// "Copy as cURL" with the variables filled in from the active environment.
     copy_filled: bool,
+    /// "Open in its own window" clicked.
+    popout: bool,
 }
 
 /// The URL box's id, so Ctrl+L can focus it.
@@ -3109,13 +3300,16 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
         let mut name = t.req["name"].as_str().unwrap_or("").to_string();
-        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 200.0).max(120.0))).changed() {
+        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 230.0).max(120.0))).changed() {
             t.req["name"] = json!(name);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if t.dirty || t.id.is_none() { tr("Lưu ●") } else { tr("Lưu") };
             if kit::btn(ui, p, "save", label).on_hover_text(tr("Ctrl+S: lưu vào Relay")).clicked() {
                 out.save = true;
+            }
+            if !t.popped && kit::icon_btn(ui, p, "external", tr("Mở trong cửa sổ riêng")).clicked() {
+                out.popout = true;
             }
             if kit::icon_btn(ui, p, "brackets", tr("Đoạn code (cURL, fetch, Python, Go…)")).clicked() {
                 out.code = true;
@@ -6187,13 +6381,16 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
         let mut name = t.req["name"].as_str().unwrap_or("").to_string();
-        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 260.0).max(120.0))).changed() {
+        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 290.0).max(120.0))).changed() {
             t.req["name"] = json!(name);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if t.dirty || t.id.is_none() { tr("Lưu ●") } else { tr("Lưu") };
             if kit::btn(ui, p, "save", label).on_hover_text(tr("Ctrl+S: lưu vào Relay")).clicked() {
                 out.save = true;
+            }
+            if !t.popped && kit::icon_btn(ui, p, "external", tr("Mở trong cửa sổ riêng")).clicked() {
+                out.popout = true;
             }
             ui.label(RichText::new(if sse { "Server-Sent Events" } else { "WebSocket" }).size(12.0).color(method_color(kind, p)));
         });
@@ -6639,5 +6836,43 @@ mod color_tests {
                 assert!(c >= 4.5, "{s} on {}: {c:.2}", p.id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn active_tab_skips_popped_out_ones() {
+        // Tabs 1 and 2 are in their own windows.
+        let shown = [true, false, false, true];
+        assert_eq!(nearest_shown(&shown, 0), 0);
+        assert_eq!(nearest_shown(&shown, 1), 3);
+        assert_eq!(nearest_shown(&shown, 2), 3);
+        assert_eq!(nearest_shown(&[true, true, false], 2), 1);
+        assert_eq!(nearest_shown(&[true, false], 9), 0);
+        // None shown, or no tabs: nothing better than where it was (clamped).
+        assert_eq!(nearest_shown(&[false, false], 1), 1);
+        assert_eq!(nearest_shown(&[], 3), 0);
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_over_the_bar_only() {
+        let shown = [true, false, true, false];
+        assert_eq!(cycle_shown(&shown, 0, false), 2);
+        assert_eq!(cycle_shown(&shown, 2, false), 0);
+        assert_eq!(cycle_shown(&shown, 0, true), 2);
+        assert_eq!(cycle_shown(&[true], 0, false), 0);
+        assert_eq!(cycle_shown(&[false, false], 0, false), 0);
+    }
+
+    #[test]
+    fn popup_titles_and_window_ids() {
+        assert_eq!(popup_title(&json!({ "type": "request", "method": "post", "name": " Create user " })), "POST Create user");
+        assert_eq!(popup_title(&json!({ "type": "request", "name": "" })), "GET");
+        assert_eq!(popup_title(&json!({ "type": "ws", "url": "wss://x/socket", "name": "Echo" })), "WS Echo");
+        assert_ne!(popup_viewport(1), popup_viewport(2));
+        assert_eq!(popup_viewport(7), kit::popup_viewport_id(&("api-tab", 7u64)));
     }
 }
