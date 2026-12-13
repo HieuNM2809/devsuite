@@ -96,6 +96,518 @@ fn undo_warning(pushed: bool, merge: bool) -> Option<String> {
     Some(parts.join("\n\n"))
 }
 
+// ------------------------------------------------------------------ merge commits: parent picker
+
+/// `git revert` / `git cherry-pick` of a merge commit against parent `n` (1-based, `-m n`).
+fn mainline_args(op: &str, n: usize, sha: &str) -> Vec<String> {
+    let mut a = vec![op.to_string()];
+    if op == "revert" {
+        a.push("--no-edit".into());
+    }
+    a.extend(["-m".to_string(), n.max(1).to_string(), sha.to_string()]);
+    a
+}
+
+/// How a merge commit's parent is shown in the picker: number, short SHA, the branches pointing
+/// at it and its subject.
+fn parent_label(n: usize, sha: &str, refs: &[String], subject: &str) -> String {
+    let mut s = format!("{n}. {}", short(sha));
+    if !refs.is_empty() {
+        s.push_str(&format!("  [{}]", refs.join(", ")));
+    }
+    if !subject.is_empty() {
+        s.push_str(&format!("  {subject}"));
+    }
+    s
+}
+
+// ------------------------------------------------------------------ rewrite unpushed commits
+
+/// One git command of a multi-step run: (label, arguments, stdin).
+type Step = (String, Vec<String>, Option<String>);
+
+/// A commit offered for rewriting: not on any remote yet.
+#[derive(Clone, Debug, PartialEq)]
+struct PlanCommit {
+    sha: String,
+    parents: Vec<String>,
+    author: String,
+    time: i64,
+    /// The whole message (subject, blank line, body).
+    msg: String,
+}
+
+impl PlanCommit {
+    fn subject(&self) -> &str {
+        self.msg.lines().next().unwrap_or("")
+    }
+}
+
+/// `git log` format the plan reads: one record per commit, ended by \x1e.
+const PLAN_LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%at%x1f%B%x1e";
+/// At most this many unpushed commits are offered.
+const PLAN_MAX: usize = 30;
+
+fn parse_plan_log(out: &str) -> Vec<PlanCommit> {
+    out.split('\x1e')
+        .filter_map(|rec| {
+            let rec = rec.trim_start_matches(['\r', '\n']);
+            let f: Vec<&str> = rec.splitn(5, '\x1f').collect();
+            (f.len() == 5 && f[0].len() == 40).then(|| PlanCommit {
+                sha: f[0].to_string(),
+                parents: f[1].split_whitespace().map(str::to_string).collect(),
+                author: f[2].to_string(),
+                time: f[3].trim().parse().unwrap_or(0),
+                msg: f[4].replace("\r\n", "\n").trim_end().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// From `git log HEAD --not --remotes` (newest first): the commit to rebuild on and the commits
+/// to rewrite, oldest first. A root commit cannot be rewritten this way: it becomes the base.
+fn plan_from_log(mut commits: Vec<PlanCommit>) -> Result<(String, Vec<PlanCommit>), String> {
+    if commits.is_empty() {
+        return Err(crate::i18n::t("Không có commit nào chưa push để sắp xếp lại.").to_string());
+    }
+    if commits.iter().any(|c| c.parents.len() > 1) {
+        return Err(crate::i18n::t("Trong các commit chưa push có merge commit: sắp xếp lại sẽ làm phẳng lần merge đó. Hãy dùng git rebase trong Terminal.").to_string());
+    }
+    commits.truncate(PLAN_MAX);
+    let base = match commits.last().and_then(|c| c.parents.first()).cloned() {
+        Some(b) => b,
+        None => {
+            let root = commits.pop().map(|c| c.sha).unwrap_or_default();
+            if commits.is_empty() {
+                return Err(crate::i18n::t("Chỉ có commit gốc của repository: không có gì để sắp xếp lại.").to_string());
+            }
+            root
+        }
+    };
+    commits.reverse();
+    Ok((base, commits))
+}
+
+/// What happens to a commit of the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanAct {
+    Pick,
+    Reword,
+    /// Into the commit kept before it, both messages kept.
+    Squash,
+    /// Into the commit kept before it, its own message dropped.
+    Fixup,
+    Drop,
+}
+
+impl PlanAct {
+    fn word(self) -> &'static str {
+        match self {
+            PlanAct::Pick => "pick",
+            PlanAct::Reword => "reword",
+            PlanAct::Squash => "squash",
+            PlanAct::Fixup => "fixup",
+            PlanAct::Drop => "drop",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlanItem {
+    c: PlanCommit,
+    act: PlanAct,
+    /// The new message, for Reword.
+    msg: String,
+}
+
+/// The history-rewrite plan for the unpushed commits of `branch`, shown and confirmed before
+/// anything runs.
+struct RewritePlan {
+    branch: String,
+    /// The branch tip before the rewrite (to go back to).
+    orig: String,
+    base: String,
+    items: Vec<PlanItem>,
+    /// The commits' SHAs in their original order, oldest first.
+    order: Vec<String>,
+    req: Option<Pending>,
+    error: Option<String>,
+}
+
+impl RewritePlan {
+    fn reset(&mut self) {
+        let order = self.order.clone();
+        self.items.sort_by_key(|i| order.iter().position(|s| *s == i.c.sha));
+        for it in &mut self.items {
+            it.act = PlanAct::Pick;
+            it.msg = it.c.msg.clone();
+        }
+    }
+}
+
+/// The git commands carrying out a plan: build the kept commits again on `base` in a detached
+/// HEAD (cherry-pick, amend for reword / squash / fixup), then point `branch` at the result.
+/// The branch itself does not move until the very last step, so stopping half way loses nothing.
+fn plan_steps(branch: &str, base: &str, items: &[PlanItem], order: &[String]) -> Result<Vec<Step>, String> {
+    let label = crate::i18n::t("Viết lại lịch sử").to_string();
+    let s = |args: &[&str], input: Option<String>| -> Step { (label.clone(), args.iter().map(|a| a.to_string()).collect(), input) };
+    if items.iter().all(|i| i.act == PlanAct::Drop) {
+        return Err(crate::i18n::t("Phải giữ lại ít nhất một commit.").to_string());
+    }
+    let unchanged = items.iter().all(|i| i.act == PlanAct::Pick || (i.act == PlanAct::Reword && i.msg.trim() == i.c.msg.trim()));
+    let original_order = items.iter().map(|i| &i.c.sha).eq(order.iter());
+    if unchanged && original_order {
+        return Err(crate::i18n::t("Kế hoạch chưa thay đổi gì.").to_string());
+    }
+    let mut out = vec![s(&["checkout", "--detach", base], None)];
+    // The message of the commit being built, for squash.
+    let mut cur: Option<String> = None;
+    for it in items {
+        let sha = it.c.sha.as_str();
+        match it.act {
+            PlanAct::Drop => {}
+            PlanAct::Pick => {
+                out.push(s(&["cherry-pick", "--allow-empty", sha], None));
+                cur = Some(it.c.msg.clone());
+            }
+            PlanAct::Reword => {
+                let m = it.msg.trim().to_string();
+                if m.is_empty() {
+                    return Err(crate::i18n::tf(format!("Message mới của {} đang trống.", short(sha))));
+                }
+                out.push(s(&["cherry-pick", "--allow-empty", sha], None));
+                out.push(s(&["commit", "--amend", "--allow-empty", "-F", "-"], Some(m.clone())));
+                cur = Some(m);
+            }
+            PlanAct::Squash | PlanAct::Fixup => {
+                let Some(prev) = cur.as_ref() else {
+                    return Err(crate::i18n::tf(format!("{} không có commit nào phía trên để gộp vào.", short(sha))));
+                };
+                out.push(s(&["cherry-pick", "-n", sha], None));
+                if it.act == PlanAct::Squash {
+                    let m = format!("{}\n\n{}", prev.trim_end(), it.c.msg.trim_end());
+                    out.push(s(&["commit", "--amend", "--allow-empty", "-F", "-"], Some(m.clone())));
+                    cur = Some(m);
+                } else {
+                    out.push(s(&["commit", "--amend", "--allow-empty", "--no-edit"], None));
+                }
+            }
+        }
+    }
+    out.push(s(&["checkout", "-B", branch], None));
+    Ok(out)
+}
+
+/// The plan as git's own todo list, for the confirmation.
+fn plan_summary(items: &[PlanItem]) -> String {
+    items
+        .iter()
+        .map(|it| {
+            let subj = if it.act == PlanAct::Reword { it.msg.lines().next().unwrap_or("").to_string() } else { it.c.subject().to_string() };
+            format!("{:<7} {}  {}", it.act.word(), short(&it.c.sha), subj)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A rewrite that stopped half way (a conflict, an empty commit): where it came from and the
+/// steps still to run.
+struct Stuck {
+    branch: String,
+    orig: String,
+    rest: Vec<Step>,
+}
+
+// ------------------------------------------------------------------ commit message helpers
+
+/// Conventional Commits types: (type, what it is for).
+fn cc_types() -> [(&'static str, &'static str); 11] {
+    [
+        ("feat", crate::i18n::t("Tính năng mới")),
+        ("fix", crate::i18n::t("Sửa lỗi")),
+        ("docs", crate::i18n::t("Tài liệu")),
+        ("style", crate::i18n::t("Định dạng, không đổi logic")),
+        ("refactor", crate::i18n::t("Tái cấu trúc, không đổi hành vi")),
+        ("perf", crate::i18n::t("Hiệu năng")),
+        ("test", crate::i18n::t("Kiểm thử")),
+        ("build", crate::i18n::t("Build, thư viện phụ thuộc")),
+        ("ci", "CI"),
+        ("chore", crate::i18n::t("Việc vặt, không đổi mã chạy")),
+        ("revert", crate::i18n::t("Hoàn tác commit trước")),
+    ]
+}
+
+/// A Conventional Commits header: `type(scope)!: description`.
+#[derive(Debug, PartialEq, Default, Clone)]
+struct CcHeader {
+    ty: String,
+    scope: String,
+    breaking: bool,
+    desc: String,
+}
+
+fn parse_cc(summary: &str) -> Option<CcHeader> {
+    let (head, desc) = summary.split_once(':')?;
+    let (head, breaking) = match head.strip_suffix('!') {
+        Some(h) => (h, true),
+        None => (head, false),
+    };
+    let (ty, scope) = match head.split_once('(') {
+        Some((t, rest)) => (t, rest.strip_suffix(')')?),
+        None => (head, ""),
+    };
+    let ok = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+    (!ty.is_empty() && ty.chars().all(|c| c.is_ascii_alphabetic()) && ok(scope) && !scope.contains(' ')).then(|| CcHeader { ty: ty.to_string(), scope: scope.to_string(), breaking, desc: desc.trim_start().to_string() })
+}
+
+/// The summary with its Conventional Commits prefix set to `ty(scope)!`: an existing prefix is
+/// replaced, otherwise the prefix goes in front.
+fn cc_apply(summary: &str, ty: &str, scope: &str, breaking: bool) -> String {
+    let desc = parse_cc(summary).map(|h| h.desc).unwrap_or_else(|| summary.trim_start().to_string());
+    let scope = scope.trim();
+    let mut s = ty.to_string();
+    if !scope.is_empty() {
+        s.push_str(&format!("({scope})"));
+    }
+    if breaking {
+        s.push('!');
+    }
+    format!("{s}: {desc}")
+}
+
+/// Hints for a message that follows Conventional Commits (empty when it looks right).
+fn cc_hints(summary: &str, description: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let Some(h) = parse_cc(summary.trim()) else {
+        if !summary.trim().is_empty() {
+            out.push(crate::i18n::t("Thiếu tiền tố type: (ví dụ feat: hoặc fix(api):)"));
+        }
+        return out;
+    };
+    if !cc_types().iter().any(|(t, _)| *t == h.ty) {
+        out.push(crate::i18n::t("Type lạ: thường dùng feat, fix, docs, refactor, perf, test, build, ci, chore, revert"));
+    }
+    if h.desc.trim().is_empty() {
+        out.push(crate::i18n::t("Thiếu mô tả sau dấu hai chấm"));
+    }
+    if h.desc.trim_end().ends_with('.') {
+        out.push(crate::i18n::t("Không cần dấu chấm cuối dòng tóm tắt"));
+    }
+    if h.breaking && !description.contains("BREAKING CHANGE") {
+        out.push(crate::i18n::t("Có ! (thay đổi phá vỡ): nên giải thích trong mô tả bằng dòng BREAKING CHANGE:"));
+    }
+    out
+}
+
+/// The longest line of a text, in characters (commit bodies wrap at 72).
+fn longest_line(text: &str) -> usize {
+    text.lines().map(|l| l.chars().count()).max().unwrap_or(0)
+}
+
+/// A template as (summary, description): `#` comment lines are left out (as git does with
+/// `commit.template`), the first remaining line is the summary.
+fn split_template(t: &str) -> (String, String) {
+    let lines: Vec<&str> = t.lines().filter(|l| !l.starts_with('#')).collect();
+    let summary = lines.first().map(|s| s.trim_end().to_string()).unwrap_or_default();
+    let rest = lines.get(1..).unwrap_or(&[]).join("\n");
+    (summary, rest.trim_matches(['\n', '\r']).trim_end().to_string())
+}
+
+/// Commit templates and helper settings, kept in native-git.json.
+#[derive(Default)]
+struct CommitPrefs {
+    templates: Vec<String>,
+    conventional: bool,
+    dirty: bool,
+}
+
+/// A template action waiting for confirmation.
+enum TplAsk {
+    /// Replace the message being written with this template.
+    Use(String),
+    Delete(usize),
+}
+
+// ------------------------------------------------------------------ .gitignore quick add
+
+/// The `.gitignore` lines offered for an untracked path: the file itself, every file with its
+/// extension, and each folder it is in (outermost last). Paths are anchored at the root.
+fn ignore_candidates(path: &str) -> Vec<String> {
+    let raw = path.replace('\\', "/");
+    // An untracked folder shows as "dir/": it is offered as a folder pattern.
+    let dir_entry = raw.ends_with('/');
+    let path = raw.trim_matches('/');
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.push(if dir_entry { format!("/{path}/") } else { format!("/{path}") });
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if !dir_entry {
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            if !stem.is_empty() && !ext.is_empty() && !ext.contains(' ') {
+                out.push(format!("*.{ext}"));
+            }
+        }
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    for k in (1..parts.len()).rev() {
+        out.push(format!("/{}/", parts[..k].join("/")));
+    }
+    out.dedup();
+    out
+}
+
+/// `.gitignore` text with `pattern` added on its own line (keeping the file's line ending);
+/// None when the exact line is there already.
+fn append_ignore(text: &str, pattern: &str) -> Option<String> {
+    if text.lines().any(|l| l.trim() == pattern) {
+        return None;
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    out.push_str(pattern);
+    out.push_str(nl);
+    Some(out)
+}
+
+// ------------------------------------------------------------------ worktrees and submodules
+
+#[derive(Clone, Debug, PartialEq)]
+struct Worktree {
+    path: PathBuf,
+    branch: Option<String>,
+    sha: String,
+    main: bool,
+    locked: bool,
+    /// The folder is gone (`git worktree prune` would drop it).
+    missing: bool,
+}
+
+/// A `HEAD` file: the branch ("ref: refs/heads/x") or the detached SHA.
+fn parse_head_file(text: &str) -> (Option<String>, String) {
+    let t = text.trim();
+    match t.strip_prefix("ref:") {
+        Some(r) => (Some(r.trim().trim_start_matches("refs/heads/").to_string()), String::new()),
+        None => (None, t.to_string()),
+    }
+}
+
+/// The repository's worktrees, read from the git directory (no git run): the main one, then
+/// each linked one in `<common>/worktrees/*`. `git_dir` may itself be a linked worktree's.
+fn list_worktrees(git_dir: &std::path::Path) -> Vec<Worktree> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok();
+    let common = match read(git_dir.join("commondir")) {
+        Some(c) => {
+            let c = PathBuf::from(c.trim());
+            lexical(&if c.is_absolute() { c } else { git_dir.join(c) })
+        }
+        None => git_dir.to_path_buf(),
+    };
+    let mut out = Vec::new();
+    if common.file_name().is_some_and(|n| n == ".git") {
+        if let Some(main) = common.parent() {
+            let (branch, sha) = parse_head_file(&read(common.join("HEAD")).unwrap_or_default());
+            out.push(Worktree { path: main.to_path_buf(), branch, sha, main: true, locked: false, missing: !main.exists() });
+        }
+    }
+    let mut linked: Vec<Worktree> = std::fs::read_dir(common.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let d = e.path();
+            let gitdir = read(d.join("gitdir"))?;
+            let dot = PathBuf::from(gitdir.trim());
+            let dot = lexical(&if dot.is_absolute() { dot } else { d.join(dot) });
+            let path = dot.parent()?.to_path_buf();
+            let (branch, sha) = parse_head_file(&read(d.join("HEAD")).unwrap_or_default());
+            Some(Worktree { missing: !path.exists(), path, branch, sha, main: false, locked: d.join("locked").exists() })
+        })
+        .collect();
+    linked.sort_by(|a, b| a.path.cmp(&b.path));
+    out.extend(linked);
+    out
+}
+
+/// A path with its "." and ".." parts worked out on paper (no file system access, so no
+/// \\?\ prefix as `canonicalize` would add on Windows).
+fn lexical(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Two folder paths name the same place (case and slashes aside, as on Windows).
+fn same_dir(a: &std::path::Path, b: &str) -> bool {
+    let n = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    n(&a.to_string_lossy()) == n(b)
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Submodule {
+    name: String,
+    path: String,
+    url: String,
+    branch: Option<String>,
+    /// The commit the superproject records (`git ls-files -s`), once read.
+    sha: Option<String>,
+}
+
+/// `.gitmodules`: `[submodule "name"]` sections with path / url / branch.
+fn parse_gitmodules(text: &str) -> Vec<Submodule> {
+    let mut out: Vec<Submodule> = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let l = line.trim();
+        if l.starts_with('#') || l.starts_with(';') || l.is_empty() {
+            continue;
+        }
+        if let Some(h) = l.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            let name = h.trim().strip_prefix("submodule").map(|n| n.trim().trim_matches('"').to_string());
+            if let Some(name) = name {
+                out.push(Submodule { name, ..Default::default() });
+            }
+            continue;
+        }
+        let (Some(s), Some((k, v))) = (out.last_mut(), l.split_once('=')) else { continue };
+        let v = v.trim().trim_matches('"').to_string();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "path" => s.path = v.replace('\\', "/"),
+            "url" => s.url = v,
+            "branch" => s.branch = Some(v),
+            _ => {}
+        }
+    }
+    out.retain(|s| !s.path.is_empty());
+    out
+}
+
+/// `git ls-files -s -z`: the gitlinks (mode 160000) as path → recorded commit.
+fn parse_gitlinks(out: &str) -> std::collections::HashMap<String, String> {
+    out.split('\0')
+        .filter_map(|e| {
+            let (meta, path) = e.trim_start_matches(['\r', '\n']).split_once('\t')?;
+            let mut m = meta.split_whitespace();
+            (m.next()? == "160000").then_some(())?;
+            Some((path.to_string(), m.next()?.to_string()))
+        })
+        .collect()
+}
+
 /// One file of `git diff --name-status -z` (and its `--numstat -z` counts).
 #[derive(Clone, Debug, PartialEq, Default)]
 struct CmpFile {
@@ -446,6 +958,23 @@ struct Repo {
     ahead_behind: std::collections::HashMap<String, (u64, u64)>,
     /// Ctrl+F: put the cursor in the history filter on the next frame.
     focus_filter: bool,
+    /// The unpushed-commits plan being edited.
+    plan: Option<RewritePlan>,
+    /// Commands still to run of a multi-step run, and how many it had.
+    steps: std::collections::VecDeque<Step>,
+    steps_total: usize,
+    /// The history rewrite running now: (branch, tip before).
+    rewrite: Option<(String, String)>,
+    stuck: Option<Stuck>,
+    /// Linked worktrees and submodules (read-only lists in the sidebar).
+    worktrees: Vec<Worktree>,
+    submodules: Vec<Submodule>,
+    sub_req: Option<Pending>,
+    /// A folder to open in a new repository tab (a worktree or submodule).
+    open_req: Option<String>,
+    /// Conventional Commits helper fields.
+    cc: CcHeader,
+    tpl_ask: Option<TplAsk>,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -468,6 +997,12 @@ enum PKind {
     Upstream { branch: String },
     /// `input` goes to git's stdin (a patch for `git apply`).
     Confirm { text: String, label: String, args: Vec<String>, input: Option<String> },
+    /// Revert / cherry-pick a merge commit: pick the parent (mainline) it is measured against;
+    /// `a` holds the 1-based parent number. `parents` are the picker's labels.
+    Mainline { op: &'static str, sha: String, subject: String, parents: Vec<String> },
+    /// Several git commands in a row, stopping at the first that fails. `rewrite` is (branch,
+    /// tip before) when they rewrite a branch's history.
+    Steps { text: String, label: String, steps: Vec<Step>, rewrite: Option<(String, String)> },
 }
 
 impl Prompt {
@@ -475,6 +1010,7 @@ impl Prompt {
         let a = match &kind {
             PKind::Rename { old } => old.clone(),
             PKind::Reset { .. } => "mixed".into(),
+            PKind::Mainline { .. } => "1".into(),
             _ => String::new(),
         };
         Self { kind, a, b: String::new(), flag: true, focused: false }
@@ -794,6 +1330,17 @@ impl Repo {
             ab_req: None,
             ahead_behind: Default::default(),
             focus_filter: false,
+            plan: None,
+            steps: Default::default(),
+            steps_total: 0,
+            rewrite: None,
+            stuck: None,
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            sub_req: None,
+            open_req: None,
+            cc: CcHeader { ty: "feat".into(), ..Default::default() },
+            tpl_ask: None,
         };
         r.git_dir = git_dir(&r.path);
         r.refresh(ctx);
@@ -806,6 +1353,101 @@ impl Repo {
 
     fn refresh(&mut self, ctx: &egui::Context) {
         self.snap_req = Some(backend::post(ctx, "/git/snapshot", json!({ "repo": self.path, "all": true, "limit": self.limit })));
+        self.load_links(ctx);
+    }
+
+    /// Worktrees (from the git directory) and submodules (`.gitmodules`, then the commits the
+    /// superproject records for them). Read only.
+    fn load_links(&mut self, ctx: &egui::Context) {
+        self.worktrees = list_worktrees(&self.git_dir);
+        let known: std::collections::HashMap<String, String> = self.submodules.iter().filter_map(|s| s.sha.clone().map(|h| (s.path.clone(), h))).collect();
+        self.submodules = parse_gitmodules(&std::fs::read_to_string(PathBuf::from(&self.path).join(".gitmodules")).unwrap_or_default());
+        for s in &mut self.submodules {
+            s.sha = known.get(&s.path).cloned();
+        }
+        if !self.submodules.is_empty() && self.sub_req.is_none() {
+            let mut args: Vec<String> = vec!["ls-files".into(), "-s".into(), "-z".into(), "--".into()];
+            args.extend(self.submodules.iter().map(|s| s.path.clone()));
+            self.sub_req = Some(backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": args })));
+        }
+    }
+
+    /// Why the unpushed commits cannot be rewritten now, if they cannot.
+    fn plan_blocker(&self) -> Option<&'static str> {
+        let Some(snap) = self.snap.as_ref() else { return Some(crate::i18n::t("Đang đọc repository…")) };
+        let st = &snap["status"];
+        if self.op_req.is_some() || !self.steps.is_empty() {
+            Some(crate::i18n::t("Đang chạy…"))
+        } else if st["head"].as_str().is_none() {
+            Some(crate::i18n::t("Đang ở detached HEAD: checkout một branch trước."))
+        } else if op_state(&self.git_dir).is_some() || self.stuck.is_some() {
+            Some(crate::i18n::t("Đang dở một merge / rebase / cherry-pick: xong hoặc huỷ nó trước."))
+        } else if !st["staged"].as_array().is_none_or(Vec::is_empty) || st["unstaged"].as_array().is_some_and(|a| a.iter().any(|f| !f["untracked"].as_bool().unwrap_or(false))) {
+            Some(crate::i18n::t("Có thay đổi chưa commit: commit hoặc stash trước."))
+        } else {
+            None
+        }
+    }
+
+    /// Opens the plan for the current branch's unpushed commits (loads them first).
+    fn open_plan(&mut self, ctx: &egui::Context) {
+        if let Some(why) = self.plan_blocker() {
+            kit::toast(ctx, kit::Kind::Error, why);
+            return;
+        }
+        let branch = self.head_name();
+        let orig = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).unwrap_or("").to_string();
+        let args: Vec<String> = vec!["log".into(), PLAN_LOG_FORMAT.into(), format!("--max-count={}", PLAN_MAX + 1), "HEAD".into(), "--not".into(), "--remotes".into(), "--".into()];
+        let req = backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": args }));
+        self.plan = Some(RewritePlan { branch, orig, base: String::new(), items: Vec::new(), order: Vec::new(), req: Some(req), error: None });
+    }
+
+    /// Starts a multi-step run; each step runs after the one before succeeds.
+    fn start_steps(&mut self, ctx: &egui::Context, steps: Vec<Step>, rewrite: Option<(String, String)>) {
+        if self.op_req.is_some() {
+            kit::toast(ctx, kit::Kind::Error, crate::i18n::t("Đang chạy…"));
+            return;
+        }
+        self.plan = None;
+        self.stuck = None;
+        self.steps_total = steps.len();
+        self.steps = steps.into();
+        self.rewrite = rewrite;
+        self.next_step(ctx);
+    }
+
+    fn next_step(&mut self, ctx: &egui::Context) {
+        let Some((label, args, input)) = self.steps.pop_front() else { return };
+        let n = self.steps_total - self.steps.len();
+        let label = if self.steps_total > 1 { format!("{label} {n}/{}", self.steps_total) } else { label };
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.git_input(ctx, &label, &a, input);
+    }
+
+    /// The confirmation for reverting / cherry-picking `sha`: a merge commit asks which parent
+    /// is the mainline.
+    fn pick_prompt(&self, op: &'static str, sha: &str, subject: &str) -> Prompt {
+        let head = self.head_name();
+        let rows = self.snap.as_ref().and_then(|s| s["rows"].as_array());
+        let parents: Vec<String> = rows.and_then(|a| a.iter().find(|r| r["sha"] == sha)).and_then(|r| r["parents"].as_array()).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        if parents.len() > 1 {
+            let by_sha = self.snap.as_ref().map(|s| s["refs"]["bySha"].clone()).unwrap_or(Value::Null);
+            let labels = parents
+                .iter()
+                .enumerate()
+                .map(|(i, ps)| {
+                    let subj = rows.and_then(|a| a.iter().find(|r| r["sha"] == ps.as_str())).and_then(|r| r["subject"].as_str()).unwrap_or("");
+                    let refs: Vec<String> = by_sha.get(ps).and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t["name"].as_str()).map(str::to_string).collect()).unwrap_or_default();
+                    parent_label(i + 1, ps, &refs, subj)
+                })
+                .collect();
+            return Prompt::new(PKind::Mainline { op, sha: sha.to_string(), subject: subject.to_string(), parents: labels });
+        }
+        if op == "revert" {
+            Prompt::confirm(crate::i18n::tf(format!("Tạo commit đảo ngược {} \"{}\" trên {head}?", short(sha), subject)), "Revert", &["revert", "--no-edit", sha])
+        } else {
+            Prompt::confirm(crate::i18n::tf(format!("Cherry-pick {} \"{}\" vào {head}?", short(sha), subject)), "Cherry-pick", &["cherry-pick", sha])
+        }
     }
 
     fn select(&mut self, ctx: &egui::Context, sha: &str) {
@@ -1160,6 +1802,31 @@ impl Repo {
             };
             self.path_hits = Some((q, hits));
         }
+        if let Some(r) = self.sub_req.as_ref().and_then(Pending::poll) {
+            self.sub_req = None;
+            let links = r.ok().filter(|v| v["code"].as_i64() == Some(0)).map(|v| parse_gitlinks(v["stdout"].as_str().unwrap_or(""))).unwrap_or_default();
+            for s in &mut self.submodules {
+                s.sha = links.get(&s.path).cloned();
+            }
+        }
+        if let Some(pl) = self.plan.as_mut() {
+            if let Some(r) = pl.req.as_ref().and_then(Pending::poll) {
+                pl.req = None;
+                let commits = match r {
+                    Ok(v) if v["code"].as_i64() == Some(0) => Ok(parse_plan_log(v["stdout"].as_str().unwrap_or(""))),
+                    Ok(v) => Err(v["stderr"].as_str().unwrap_or("").trim().to_string()),
+                    Err(e) => Err(e),
+                };
+                match commits.and_then(plan_from_log) {
+                    Ok((base, commits)) => {
+                        pl.base = base;
+                        pl.order = commits.iter().map(|c| c.sha.clone()).collect();
+                        pl.items = commits.into_iter().map(|c| PlanItem { msg: c.msg.clone(), c, act: PlanAct::Pick }).collect();
+                    }
+                    Err(e) => pl.error = Some(e),
+                }
+            }
+        }
         if let Some(r) = self.ab_req.as_ref().and_then(Pending::poll) {
             self.ab_req = None;
             self.ahead_behind = r.ok().filter(|v| v["code"].as_i64() == Some(0)).map(|v| parse_ahead_behind(v["stdout"].as_str().unwrap_or(""))).unwrap_or_default();
@@ -1295,7 +1962,27 @@ impl Repo {
                 Ok(v) => {
                     let code = v["code"].as_i64().unwrap_or(-1);
                     let text = format!("{}{}", v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or("")).trim().to_string();
+                    if code == 0 && !self.steps.is_empty() {
+                        // A multi-step run goes on; the result shows once it is done.
+                        self.next_step(ctx);
+                        return;
+                    }
+                    if code != 0 && self.steps_total > 0 {
+                        // Stopped half way: keep what is left for "continue".
+                        if let Some((branch, orig)) = self.rewrite.take() {
+                            self.stuck = Some(Stuck { branch, orig, rest: self.steps.drain(..).collect() });
+                        }
+                        self.steps.clear();
+                        self.steps_total = 0;
+                    }
                     if code == 0 {
+                        self.steps_total = 0;
+                        if let Some((branch, orig)) = self.rewrite.take() {
+                            self.output = Some((crate::i18n::tf(format!("Đã viết lại {branch}. Bản trước ở {} — Reset branch về commit đó nếu muốn lấy lại.", short(&orig))), false));
+                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã viết lại {branch}")));
+                            self.refresh(ctx);
+                            return;
+                        }
                         if label == "Commit" {
                             self.message.clear();
                             self.description.clear();
@@ -1314,6 +2001,11 @@ impl Repo {
                     }
                 }
                 Err(e) => {
+                    if let Some((branch, orig)) = self.rewrite.take() {
+                        self.stuck = Some(Stuck { branch, orig, rest: self.steps.drain(..).collect() });
+                    }
+                    self.steps.clear();
+                    self.steps_total = 0;
                     kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label} lỗi: {e}")));
                     self.output = Some((crate::i18n::tf(format!("{label} lỗi: {e}")), true));
                 }
@@ -1333,6 +2025,7 @@ pub struct Git {
     clone_dir: String,
     clone_req: Option<(PathBuf, Pending)>,
     open_err: Option<String>,
+    prefs: CommitPrefs,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -1340,6 +2033,12 @@ struct Saved {
     open: Vec<String>,
     active: usize,
     recent: Vec<String>,
+    /// Commit message templates the user saved.
+    #[serde(default)]
+    templates: Vec<String>,
+    /// The Conventional Commits helper is shown under the commit summary.
+    #[serde(default)]
+    conventional: bool,
 }
 
 fn saved_path() -> PathBuf {
@@ -1352,7 +2051,8 @@ impl Git {
         let repos: Vec<Repo> = s.open.into_iter().filter(|p| PathBuf::from(p).join(".git").exists()).map(|p| Repo::new(ctx, p)).collect();
         let active = s.active.min(repos.len().saturating_sub(1));
         let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
-        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None };
+        let prefs = CommitPrefs { templates: s.templates, conventional: s.conventional, dirty: false };
+        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs };
         // Test switch: DEVSUITE_NATIVE_GIT_REPO=<path> shows that repository without saving the list.
         if let Ok(path) = std::env::var("DEVSUITE_NATIVE_GIT_REPO") {
             g.repos.push(Repo::new(ctx, path));
@@ -1388,8 +2088,8 @@ impl Git {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s =Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone() };
-        let _ = std::fs::write(saved_path(), serde_json::to_string_pretty(&s).unwrap_or_default());
+        let s = Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone(), templates: self.prefs.templates.clone(), conventional: self.prefs.conventional };
+        let _ = crate::theme::write_atomic(&saved_path(), &serde_json::to_string_pretty(&s).unwrap_or_default());
     }
 
     fn open(&mut self, ctx: &egui::Context, path: &str) -> Result<(), String> {
@@ -1525,7 +2225,14 @@ impl Git {
             return;
         }
         let repo = &mut self.repos[self.active];
-        repo_ui(ui, p, repo, &ctx, actions);
+        repo_ui(ui, p, repo, &ctx, actions, &mut self.prefs);
+        // A worktree or submodule asked to be opened in its own tab.
+        if let Some(path) = self.repos.get_mut(self.active).and_then(|r| r.open_req.take()) {
+            self.open_folder(&ctx, &path);
+        }
+        if std::mem::take(&mut self.prefs.dirty) {
+            self.save();
+        }
     }
 
     fn open_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
@@ -1594,7 +2301,7 @@ impl Git {
     }
 }
 
-fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
+fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>, prefs: &mut CommitPrefs) {
     let busy = repo.op_req.is_some();
     // Toolbar, like the WebView app's: icon-over-label buttons in groups.
     kit::toolbar_frame(p).show(ui, |ui| {
@@ -1643,6 +2350,15 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 }
                 if ui.add_enabled(repo.can_undo(), egui::Button::new(crate::i18n::t("Hoàn tác commit cuối"))).on_hover_text(crate::i18n::t("Bỏ commit cuối, giữ thay đổi của nó ở trạng thái stage (git reset --soft HEAD~1)")).clicked() {
                     repo.undo_commit(ctx);
+                }
+                let blocker = repo.plan_blocker();
+                let b = ui.add_enabled(blocker.is_none(), egui::Button::new(crate::i18n::t("Sắp xếp lại commit chưa push…")));
+                let b = match blocker {
+                    Some(why) => b.on_disabled_hover_text(why),
+                    None => b.on_hover_text(crate::i18n::t("Đổi thứ tự, gộp, sửa message hoặc bỏ các commit chưa push; xem kế hoạch và xác nhận trước khi chạy")),
+                };
+                if b.clicked() {
+                    repo.open_plan(ctx);
                 }
                 ui.separator();
                 if ui.button(crate::i18n::t("Thêm remote…")).clicked() {
@@ -1762,7 +2478,9 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         if hide {
             repo.output = None;
         }
-        if let Some((name, cmd)) = op_state(&repo.git_dir) {
+        if repo.stuck.is_some() {
+            stuck_ui(ui, p, repo, busy);
+        } else if let Some((name, cmd)) = op_state(&repo.git_dir) {
             let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
             egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1793,6 +2511,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         }
     });
     prompt_ui(ctx, p, repo);
+    plan_ui(ctx, p, repo);
     let Some(snap) = repo.snap.clone() else {
         match repo.snap_err.clone().filter(|_| repo.snap_req.is_none()) {
             // The repository could not be read (moved, deleted, not a repository any more).
@@ -1858,7 +2577,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         egui::Panel::left("git-detail-files").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("git-detail-scroll").auto_shrink(false).show(ui, |ui| {
                 if repo.selected.as_deref() == Some("WIP") {
-                    wip_ui(ui, p, repo, &snap, ctx, actions);
+                    wip_ui(ui, p, repo, &snap, ctx, actions, prefs);
                 } else {
                     detail_ui(ui, p, repo, ctx, actions);
                 }
@@ -2198,6 +2917,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             });
         }
     }
+    links_ui(ui, p, repo);
     if prompt.is_some() {
         repo.prompt = prompt;
     }
@@ -2218,6 +2938,89 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git(ctx, &label, &a);
+    }
+}
+
+/// The sidebar's read-only Worktrees (when there is more than the main one) and Submodules
+/// sections. Double-click opens one in its own tab.
+fn links_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
+    let mut open: Option<String> = None;
+    let menu = |ui: &mut egui::Ui, path: &str, can_open: bool, open: &mut Option<String>| {
+        if ui.add_enabled(can_open, egui::Button::new(crate::i18n::t("Mở trong tab mới"))).clicked() {
+            *open = Some(path.to_string());
+            ui.close();
+        }
+        if ui.add_enabled(can_open, egui::Button::new(crate::i18n::t("Hiện trong Explorer"))).clicked() {
+            let _ = devsuite_server::onedrive::open_in_shell(std::path::Path::new(path), false);
+            ui.close();
+        }
+        if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+            ui.ctx().copy_text(path.to_string());
+            ui.close();
+        }
+    };
+    if repo.worktrees.len() > 1 {
+        let (open_sec, _) = kit::section(ui, p, "worktrees", "Worktrees", repo.worktrees.len(), false, None);
+        if open_sec {
+            for w in &repo.worktrees {
+                let path = w.path.to_string_lossy().replace('/', "\\");
+                let name = w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                let here = same_dir(&w.path, &repo.path);
+                let mut extra = w.branch.clone().unwrap_or_else(|| short(&w.sha).to_string());
+                if w.main {
+                    extra = crate::i18n::tf(format!("{extra} · chính"));
+                }
+                if w.locked {
+                    extra = crate::i18n::tf(format!("{extra} · đã khoá"));
+                }
+                if w.missing {
+                    extra = crate::i18n::tf(format!("{extra} · thiếu thư mục"));
+                }
+                let tip = if here { crate::i18n::tf(format!("{path}\nĐang mở ở tab này")) } else { crate::i18n::tf(format!("{path}\nNhấp đúp để mở trong tab mới")) };
+                let r = ref_row(ui, p, "folder", &name, &extra, here, false, Some(tip));
+                let can = !here && !w.missing;
+                if r.double_clicked() && can {
+                    open = Some(path.clone());
+                }
+                r.context_menu(|ui| menu(ui, &path, can, &mut open));
+            }
+        }
+    }
+    if !repo.submodules.is_empty() {
+        let (open_sec, _) = kit::section(ui, p, "submodules", "Submodules", repo.submodules.len(), false, None);
+        if open_sec {
+            for s in &repo.submodules {
+                let full = PathBuf::from(&repo.path).join(s.path.replace('/', "\\"));
+                let path = full.to_string_lossy().into_owned();
+                let ready = full.join(".git").exists();
+                let sha = s.sha.as_deref().map(short).unwrap_or("").to_string();
+                let extra = match (ready, sha.is_empty()) {
+                    (true, _) => sha,
+                    (false, true) => crate::i18n::t("chưa khởi tạo").to_string(),
+                    (false, false) => crate::i18n::tf(format!("{sha} · chưa khởi tạo")),
+                };
+                let mut tip = format!("{}\n{}", s.path, s.url);
+                if let Some(b) = &s.branch {
+                    tip.push_str(&format!("\nbranch: {b}"));
+                }
+                tip.push('\n');
+                tip.push_str(if ready { crate::i18n::t("Nhấp đúp để mở trong tab mới") } else { crate::i18n::t("Chưa khởi tạo: chạy git submodule update --init trong Terminal") });
+                let r = ref_row(ui, p, "git", &s.path, &extra, false, false, Some(tip));
+                if r.double_clicked() && ready {
+                    open = Some(path.clone());
+                }
+                r.context_menu(|ui| {
+                    menu(ui, &path, ready, &mut open);
+                    if ui.button(crate::i18n::t("Copy URL")).clicked() {
+                        ui.ctx().copy_text(s.url.clone());
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+    if open.is_some() {
+        repo.open_req = open;
     }
 }
 
@@ -2505,12 +3308,14 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                         prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Checkout {} ở trạng thái detached HEAD? Commit tạo ra sau đó không thuộc branch nào cho tới khi bạn tạo branch.", short(&sha_s))), "Checkout", &["checkout", &sha_s]));
                         ui.close();
                     }
-                    if ui.button("Cherry-pick…").clicked() {
-                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Cherry-pick {} \"{}\" vào {head}?", short(&sha_s), subj)), "Cherry-pick", &["cherry-pick", &sha_s]));
+                    let merge = r["parents"].as_array().is_some_and(|a| a.len() > 1);
+                    let tip = |r: egui::Response| if merge { r.on_hover_text(crate::i18n::t("Merge commit: chọn cha làm mốc (-m)")) } else { r };
+                    if tip(ui.button("Cherry-pick…")).clicked() {
+                        prompt = Some(repo.pick_prompt("cherry-pick", &sha_s, subj));
                         ui.close();
                     }
-                    if ui.button("Revert…").clicked() {
-                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Tạo commit đảo ngược {} \"{}\" trên {head}?", short(&sha_s), subj)), "Revert", &["revert", "--no-edit", &sha_s]));
+                    if tip(ui.button("Revert…")).clicked() {
+                        prompt = Some(repo.pick_prompt("revert", &sha_s, subj));
                         ui.close();
                     }
                     ui.separator();
@@ -2608,7 +3413,7 @@ fn drop_menu_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo, rows: &[Value
             ui.label(RichText::new(subj(&src)).size(12.0).color(p.fg2));
             ui.separator();
             if ui.button(crate::i18n::tf(format!("Cherry-pick {} vào {head}", short(&src)))).clicked() {
-                pick = Some(Prompt::confirm(crate::i18n::tf(format!("Cherry-pick {} \"{}\" vào {head}?", short(&src), subj(&src))), "Cherry-pick", &["cherry-pick", &src]));
+                pick = Some(repo.pick_prompt("cherry-pick", &src, &subj(&src)));
             }
             if ui.button(crate::i18n::tf(format!("Rebase {head} lên {dst_label}"))).clicked() {
                 pick = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase {head} lên {dst_label}? Các commit của {head} sẽ được viết lại.")), "Rebase", &["rebase", &dst]));
@@ -2750,7 +3555,7 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     }
 }
 
-fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context, actions: &mut Vec<Action>) {
+fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context, actions: &mut Vec<Action>, prefs: &mut CommitPrefs) {
     let st = &snap["status"];
     let unstaged = st["unstaged"].as_array().cloned().unwrap_or_default();
     let staged = st["staged"].as_array().cloned().unwrap_or_default();
@@ -2867,10 +3672,18 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                                 ui.close();
                             }
                             if untracked {
-                                if ui.button(crate::i18n::t("Thêm vào .gitignore")).clicked() {
-                                    ignore = Some(path.clone());
-                                    ui.close();
-                                }
+                                ui.menu_button(crate::i18n::t("Thêm vào .gitignore"), |ui| {
+                                    let existing = repo_ignores(&repo.path);
+                                    for pat in ignore_candidates(&path) {
+                                        let has = existing.iter().any(|l| l.trim() == pat);
+                                        let r = ui.add_enabled(!has, egui::Button::new(RichText::new(&pat).monospace()));
+                                        let r = if has { r.on_disabled_hover_text(crate::i18n::t("Đã có trong .gitignore")) } else { r };
+                                        if r.clicked() {
+                                            ignore = Some(pat.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                });
                                 if ui.button(crate::i18n::t("Xoá file…")).clicked() {
                                     prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá file chưa track {path}? File không nằm trong git nên không khôi phục được.")), crate::i18n::t("Xoá"), &["clean", "-f", "--", &path]));
                                     ui.close();
@@ -2886,16 +3699,43 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     ui.separator();
     list(ui, crate::i18n::t("Đã stage"), &staged, true, repo);
     ui.separator();
+    // Templates and the Conventional Commits switch above the message.
+    commit_tools_ui(ui, p, repo, prefs);
+    if prefs.conventional {
+        conventional_ui(ui, p, repo);
+    }
     // Summary line with a character count (72 is the usual limit), description under it.
     let mut typing = false;
+    let amber = Color32::from_rgb(0xd2, 0x99, 0x22);
     ui.horizontal(|ui| {
         let n = repo.message.chars().count();
         let w = (ui.available_width() - 52.0).max(80.0);
-        typing |= ui.add(egui::TextEdit::singleline(&mut repo.message).hint_text(crate::i18n::t("Tóm tắt commit")).desired_width(w)).has_focus();
-        let color = if n > 72 { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg3 };
-        ui.label(RichText::new(format!("{n}/72")).size(11.5).color(color)).on_hover_text(crate::i18n::t("Dòng tóm tắt nên ngắn hơn 72 ký tự"));
+        let r = ui.add(egui::TextEdit::singleline(&mut repo.message).hint_text(if prefs.conventional { "feat(scope): …" } else { crate::i18n::t("Tóm tắt commit") }).desired_width(w));
+        typing |= r.has_focus();
+        if r.changed() {
+            // Typing a prefix by hand updates the helper's fields.
+            if let Some(h) = parse_cc(&repo.message) {
+                repo.cc = h;
+            }
+        }
+        let color = if n > 72 { amber } else if n > 50 { p.fg2 } else { p.fg3 };
+        ui.label(RichText::new(format!("{n}/72")).size(11.5).color(color)).on_hover_text(crate::i18n::t("Dòng tóm tắt nên ngắn hơn 72 ký tự (lý tưởng dưới 50)"));
     });
     typing |= ui.add(egui::TextEdit::multiline(&mut repo.description).hint_text(crate::i18n::t("Mô tả (tuỳ chọn)")).desired_rows(3).desired_width(f32::INFINITY)).has_focus();
+    // The body: its longest line against git's usual 72 columns, and the Conventional hints.
+    let long = longest_line(&repo.description);
+    let hints = if prefs.conventional { cc_hints(&repo.message, &repo.description) } else { Vec::new() };
+    if long > 0 || !hints.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if long > 0 {
+                let lines = repo.description.lines().count();
+                ui.label(RichText::new(crate::i18n::tf(format!("Mô tả: {lines} dòng, dài nhất {long}/72"))).size(11.5).color(if long > 72 { amber } else { p.fg3 })).on_hover_text(crate::i18n::t("Git hiển thị phần mô tả tốt nhất khi mỗi dòng không quá 72 ký tự"));
+            }
+            for h in &hints {
+                ui.label(RichText::new(format!("• {h}")).size(11.5).color(amber));
+            }
+        });
+    }
     let commit_key = typing && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
     let mut commit: Option<(Vec<String>, String)> = None;
     let mut undo = false;
@@ -2942,18 +3782,19 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
         }
     });
     ui.label(RichText::new(crate::i18n::t("Nhấp đúp vào file để stage hoặc bỏ stage.")).size(11.5).color(p.fg3));
-    if let Some(path) = ignore {
+    if let Some(pat) = ignore {
         let gi = PathBuf::from(&repo.path).join(".gitignore");
-        let mut text = std::fs::read_to_string(&gi).unwrap_or_default();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let text = std::fs::read_to_string(&gi).unwrap_or_default();
+        match append_ignore(&text, &pat) {
+            Some(text) => {
+                repo.output = Some(match crate::theme::write_atomic(&gi, &text) {
+                    Ok(()) => (crate::i18n::tf(format!("Đã thêm {pat} vào .gitignore")), false),
+                    Err(e) => (crate::i18n::tf(format!("Không ghi được .gitignore: {e}")), true),
+                });
+                repo.refresh(ctx);
+            }
+            None => kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("{pat} đã có trong .gitignore"))),
         }
-        text.push_str(&format!("/{path}\n"));
-        repo.output = Some(match std::fs::write(&gi, text) {
-            Ok(()) => (crate::i18n::tf(format!("Đã thêm /{path} vào .gitignore")), false),
-            Err(e) => (crate::i18n::tf(format!("Không ghi được .gitignore: {e}")), true),
-        });
-        repo.refresh(ctx);
     }
     if let Some(path) = merge_open {
         repo.open_merge(&path);
@@ -2981,12 +3822,352 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     }
 }
 
+/// The repository's `.gitignore` lines (to grey out patterns already there).
+fn repo_ignores(repo: &str) -> Vec<String> {
+    std::fs::read_to_string(PathBuf::from(repo).join(".gitignore")).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// The repository's `commit.template` file, if it sets one: `~/` is the home folder, a relative
+/// path is taken from the work tree (as git does).
+fn repo_commit_template(repo: &str) -> Option<String> {
+    let out = devsuite_server::git::run_git(repo, &["config".into(), "--get".into(), "commit.template".into()], None).ok()?;
+    let raw = out.stdout.trim();
+    if out.code != 0 || raw.is_empty() {
+        return None;
+    }
+    let path = match raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        Some(rest) => dirs::home_dir()?.join(rest),
+        None => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { PathBuf::from(repo).join(p) }
+        }
+    };
+    std::fs::read_to_string(path).ok()
+}
+
+/// Puts a template in the commit box.
+fn use_template(repo: &mut Repo, text: &str) {
+    let (s, d) = split_template(text);
+    repo.message = s;
+    repo.description = d;
+    if let Some(h) = parse_cc(&repo.message) {
+        repo.cc = h;
+    }
+}
+
+/// The row above the commit message: templates (saved ones, the repository's commit.template,
+/// save the current message) and the Conventional Commits switch.
+fn commit_tools_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, prefs: &mut CommitPrefs) {
+    let empty = repo.message.trim().is_empty() && repo.description.trim().is_empty();
+    let mut pick: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let b = kit::btn(ui, p, "note", crate::i18n::t("Mẫu")).on_hover_text(crate::i18n::t("Mẫu message commit"));
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(300.0);
+            ui.label(RichText::new(crate::i18n::t("Mẫu đã lưu")).size(12.0).color(p.fg3));
+            if prefs.templates.is_empty() {
+                ui.label(RichText::new(crate::i18n::t("Chưa có mẫu nào. Soạn một message rồi lưu nó làm mẫu.")).size(12.0).color(p.fg3));
+            }
+            for (i, t) in prefs.templates.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let first = t.lines().next().unwrap_or("").to_string();
+                    let shown = kit::elide(ui, if first.trim().is_empty() { "…" } else { &first }, 240.0, 13.0);
+                    if ui.add(egui::Button::new(shown).min_size(egui::vec2(250.0, 24.0))).on_hover_text(t).clicked() {
+                        pick = Some(t.clone());
+                        ui.close();
+                    }
+                    if kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá mẫu")).clicked() {
+                        repo.tpl_ask = Some(TplAsk::Delete(i));
+                        ui.close();
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button(crate::i18n::t("Mẫu của repo (commit.template)")).clicked() {
+                match repo_commit_template(&repo.path) {
+                    Some(t) => pick = Some(t),
+                    None => kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Repository này không đặt commit.template")),
+                }
+                ui.close();
+            }
+            let current = compose_message(&repo.message, &repo.description);
+            let can = !current.is_empty() && !prefs.templates.contains(&current);
+            if ui.add_enabled(can, egui::Button::new(crate::i18n::t("Lưu message hiện tại làm mẫu"))).clicked() {
+                prefs.templates.push(current);
+                prefs.dirty = true;
+                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã lưu mẫu"));
+                ui.close();
+            }
+        });
+        let mut on = prefs.conventional;
+        if ui.checkbox(&mut on, "Conventional Commits").on_hover_text(crate::i18n::t("Chọn type, scope và đánh dấu thay đổi phá vỡ; gợi ý theo quy ước conventionalcommits.org")).changed() {
+            prefs.conventional = on;
+            prefs.dirty = true;
+        }
+    });
+    if let Some(t) = pick {
+        if empty {
+            use_template(repo, &t);
+        } else {
+            repo.tpl_ask = Some(TplAsk::Use(t));
+        }
+    }
+    // Confirmations: replacing what is typed, deleting a template.
+    let Some(ask) = repo.tpl_ask.as_ref() else { return };
+    let (title, text, ok) = match ask {
+        TplAsk::Use(_) => (crate::i18n::t("Thay message đang soạn?"), crate::i18n::t("Message và mô tả đang soạn sẽ được thay bằng mẫu này.").to_string(), crate::i18n::t("Thay")),
+        TplAsk::Delete(i) => (
+            crate::i18n::t("Xoá mẫu?"),
+            crate::i18n::tf(format!("Xoá mẫu \"{}\"? Không thể hoàn tác.", prefs.templates.get(*i).and_then(|t| t.lines().next()).unwrap_or(""))),
+            crate::i18n::t("Xoá"),
+        ),
+    };
+    let mut answer: Option<bool> = None;
+    let m = egui::Modal::new(egui::Id::NULL.with("git-tpl-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ui.ctx(), |ui| {
+        ui.set_width(400.0);
+        ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap());
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                answer = Some(true);
+            }
+            if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if m.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    match (answer, repo.tpl_ask.take()) {
+        (Some(true), Some(TplAsk::Use(t))) => use_template(repo, &t),
+        (Some(true), Some(TplAsk::Delete(i))) => {
+            if i < prefs.templates.len() {
+                prefs.templates.remove(i);
+                prefs.dirty = true;
+            }
+        }
+        (None, a) => repo.tpl_ask = a,
+        _ => {}
+    }
+}
+
+/// The Conventional Commits helper: type, scope and the breaking-change mark, written into the
+/// summary's prefix as they change.
+fn conventional_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let types = cc_types();
+        let known = types.iter().any(|(t, _)| *t == repo.cc.ty);
+        egui::ComboBox::from_id_salt("git-cc-type").width(96.0).selected_text(RichText::new(if repo.cc.ty.is_empty() { "type" } else { repo.cc.ty.as_str() }).monospace()).show_ui(ui, |ui| {
+            for (t, what) in types {
+                let r = ui.selectable_label(repo.cc.ty == t, RichText::new(format!("{t:<9}")).monospace()).on_hover_text(what);
+                if r.clicked() && repo.cc.ty != t {
+                    repo.cc.ty = t.to_string();
+                    changed = true;
+                }
+            }
+        });
+        if !known && !repo.cc.ty.is_empty() {
+            ui.label(RichText::new("?").color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(crate::i18n::t("Type lạ: thường dùng feat, fix, docs, refactor, perf, test, build, ci, chore, revert"));
+        }
+        let r = ui.add(egui::TextEdit::singleline(&mut repo.cc.scope).hint_text("scope").desired_width(110.0)).on_hover_text(crate::i18n::t("Phạm vi (tuỳ chọn), ví dụ api, ui, git"));
+        if r.changed() {
+            repo.cc.scope.retain(|c| !c.is_whitespace() && c != '(' && c != ')' && c != ':');
+            changed = true;
+        }
+        if ui.checkbox(&mut repo.cc.breaking, crate::i18n::t("Phá vỡ (!)")).on_hover_text(crate::i18n::t("Thay đổi không tương thích ngược: thêm ! sau type và một dòng BREAKING CHANGE: trong mô tả")).changed() {
+            changed = true;
+            if repo.cc.breaking && !repo.description.contains("BREAKING CHANGE") {
+                if !repo.description.trim().is_empty() {
+                    repo.description = format!("{}\n\n", repo.description.trim_end());
+                }
+                repo.description.push_str("BREAKING CHANGE: ");
+            }
+        }
+        let desc_n = parse_cc(&repo.message).map_or(repo.message.chars().count(), |h| h.desc.chars().count());
+        ui.label(RichText::new(crate::i18n::tf(format!("mô tả {desc_n} ký tự"))).size(11.5).color(p.fg3));
+    });
+    if changed {
+        repo.message = cc_apply(&repo.message, &repo.cc.ty, &repo.cc.scope, repo.cc.breaking);
+    }
+}
+
+/// The plan editor for the unpushed commits: each commit's action, the order (↑ / ↓), a new
+/// message for reword. "Review" turns the plan into a confirmation listing what will run;
+/// nothing touches the branch before that is confirmed.
+fn plan_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
+    // The confirmation is open on top: wait for it (Cancel comes back here).
+    if repo.prompt.is_some() {
+        return;
+    }
+    let busy = repo.op_req.is_some();
+    let Some(pl) = repo.plan.as_mut() else { return };
+    let mut close = false;
+    let mut review: Option<Prompt> = None;
+    let m = egui::Modal::new(egui::Id::NULL.with("git-plan")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        ui.set_width(680.0);
+        ui.horizontal(|ui| {
+            icons::show(ui, "commits", 16.0, p.accent);
+            ui.label(RichText::new(crate::i18n::t("Sắp xếp lại commit chưa push")).family(crate::theme::semibold()).size(16.0));
+        });
+        ui.add_space(4.0);
+        if let Some(e) = &pl.error {
+            ui.add(egui::Label::new(RichText::new(e).color(p.fg2)).wrap());
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = kit::btn(ui, p, "", crate::i18n::t("Đóng")).clicked());
+            return;
+        }
+        if pl.req.is_some() {
+            kit::loading(ui, p, crate::i18n::t("Đang đọc commit chưa push…"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked());
+            return;
+        }
+        let n = pl.items.len();
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("{} trên {} chưa có trên remote nào, cũ nhất ở trên. Branch chỉ đổi sau khi bạn xem lại và xác nhận.", count_word(n, "commit"), pl.branch))).color(p.fg2)).wrap());
+        ui.add_space(8.0);
+        let mut mv: Option<(usize, usize)> = None;
+        egui::ScrollArea::vertical().id_salt("git-plan-list").max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+            for i in 0..n {
+                let it = &mut pl.items[i];
+                egui::Frame::new().fill(if it.act == PlanAct::Drop { p.bg2 } else { p.bg }).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui.add_enabled_ui(i > 0, |ui| kit::btn(ui, p, "arrow-up", "")).inner.on_hover_text(crate::i18n::t("Lên trên (cũ hơn)")).clicked() {
+                            mv = Some((i, i - 1));
+                        }
+                        if ui.add_enabled_ui(i + 1 < n, |ui| kit::btn(ui, p, "arrow-down", "")).inner.on_hover_text(crate::i18n::t("Xuống dưới (mới hơn)")).clicked() {
+                            mv = Some((i, i + 1));
+                        }
+                        ui.add_space(4.0);
+                        kit::seg(ui, p, &mut it.act, &[(PlanAct::Pick, "pick"), (PlanAct::Reword, "reword"), (PlanAct::Squash, "squash"), (PlanAct::Fixup, "fixup"), (PlanAct::Drop, "drop")]);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(short(&it.c.sha)).monospace().size(12.0).color(p.fg3));
+                        let subj = it.c.subject().to_string();
+                        let room = ui.available_width() - 4.0;
+                        let shown = kit::elide(ui, &subj, room, 13.0);
+                        let mut t = RichText::new(&shown).color(if it.act == PlanAct::Drop { p.fg3 } else { p.fg });
+                        if it.act == PlanAct::Drop {
+                            t = t.strikethrough();
+                        }
+                        ui.label(t).on_hover_text(format!("{}\n{} — {}", it.c.msg, it.c.author, fmt_date(it.c.time)));
+                    });
+                    if it.act == PlanAct::Reword {
+                        ui.add(egui::TextEdit::multiline(&mut it.msg).desired_rows(3).desired_width(f32::INFINITY).hint_text(crate::i18n::t("Message mới")));
+                        let first = it.msg.lines().next().map_or(0, |l| l.chars().count());
+                        ui.label(RichText::new(format!("{first}/72")).size(11.5).color(if first > 72 { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg3 }));
+                    }
+                });
+                ui.add_space(3.0);
+            }
+        });
+        if let Some((a, b)) = mv {
+            pl.items.swap(a, b);
+        }
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("pick: giữ · reword: sửa message · squash: gộp vào commit phía trên, giữ cả hai message · fixup: gộp, bỏ message của nó · drop: bỏ commit")).size(11.5).color(p.fg3)).wrap());
+        let steps = plan_steps(&pl.branch, &pl.base, &pl.items, &pl.order);
+        if let Err(e) = &steps {
+            ui.add_space(4.0);
+            ui.label(RichText::new(e).size(12.5).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+        }
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let ok = steps.is_ok() && !busy;
+            if ui.add_enabled(ok, kit::primary(crate::i18n::t("Xem lại…"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                if let Ok(steps) = steps {
+                    let drops = pl.items.iter().filter(|i| i.act == PlanAct::Drop).count();
+                    let mut text = crate::i18n::tf(format!("Viết lại {} commit chưa push của {}:", pl.items.len(), pl.branch));
+                    text.push_str("\n\n");
+                    text.push_str(&plan_summary(&pl.items));
+                    text.push_str("\n\n");
+                    text.push_str(&crate::i18n::tf(format!("Các commit giữ lại sẽ có SHA mới. Bản cũ của {} ở {}: nếu cần, Reset branch về đó để lấy lại.", pl.branch, short(&pl.orig))));
+                    if drops > 0 {
+                        text.push_str("\n");
+                        text.push_str(&crate::i18n::tf(format!("{drops} commit bị bỏ sẽ không còn trên branch.")));
+                    }
+                    review = Some(Prompt::new(PKind::Steps { text, label: crate::i18n::t("Viết lại lịch sử").into(), steps, rewrite: Some((pl.branch.clone(), pl.orig.clone())) }));
+                }
+            }
+            if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                close = true;
+            }
+            if kit::btn(ui, p, "refresh", crate::i18n::t("Đặt lại")).on_hover_text(crate::i18n::t("Về thứ tự ban đầu, mọi commit là pick")).clicked() {
+                pl.reset();
+            }
+        });
+    });
+    if close || (m.should_close() && review.is_none()) {
+        repo.plan = None;
+    } else if review.is_some() {
+        repo.prompt = review;
+    }
+}
+
+/// A history rewrite that stopped half way (conflict, empty commit): continue once resolved,
+/// or go back to the branch as it was (it has not moved).
+fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
+    let Some(s) = repo.stuck.as_ref() else { return };
+    let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
+    let picking = repo.git_dir.join("CHERRY_PICK_HEAD").exists();
+    let (branch, rest) = (s.branch.clone(), s.rest.clone());
+    let mut cont = false;
+    let mut back = false;
+    egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let text = if conflicts > 0 {
+                crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục; {branch} chưa bị đổi."))
+            } else {
+                crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng ({} lệnh còn lại); {branch} chưa bị đổi.", rest.len()))
+            };
+            ui.label(RichText::new(text).family(crate::theme::semibold()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                back = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tf(format!("Huỷ, quay về {branch}…"))).min_size(egui::vec2(0.0, 30.0))).clicked();
+                if conflicts > 0 && ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Mở trình gộp 3 bên")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    if let Some(f) = repo.first_conflict() {
+                        repo.open_merge(&f);
+                    }
+                }
+                cont = ui.add_enabled(!busy && conflicts == 0, kit::primary(crate::i18n::t("Tiếp tục"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
+            });
+        });
+    });
+    let ctx = ui.ctx().clone();
+    if cont {
+        let Some(s) = repo.stuck.take() else { return };
+        let mut steps = Vec::new();
+        if picking {
+            steps.push((crate::i18n::t("Viết lại lịch sử").to_string(), vec!["-c".into(), "core.editor=true".into(), "cherry-pick".into(), "--continue".into()], None));
+        }
+        steps.extend(s.rest);
+        let rewrite = Some((s.branch, s.orig));
+        if steps.is_empty() {
+            repo.stuck = None;
+        } else {
+            repo.start_steps(&ctx, steps, rewrite);
+        }
+    } else if back {
+        let label = crate::i18n::t("Huỷ viết lại").to_string();
+        // Only the detached work in progress is thrown away: the branch never moved.
+        let steps = vec![(label.clone(), vec!["reset".into(), "--hard".into(), "-q".into()], None), (label.clone(), vec!["checkout".into(), branch.clone()], None)];
+        let text = crate::i18n::tf(format!("Bỏ phần đã viết lại dở (đang ở detached HEAD) và checkout lại {branch} như trước khi bắt đầu? {branch} không bị đổi."));
+        repo.prompt = Some(Prompt::new(PKind::Steps { text, label, steps, rewrite: None }));
+    }
+}
+
 fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
     // Another command still running: wait for it rather than refuse the click.
     let busy = repo.op_req.is_some();
     let remotes = repo.snap.as_ref().map(remote_branch_names).unwrap_or_default();
+    let repo_head = repo.head_name();
     let Some(pr) = repo.prompt.as_mut() else { return };
     let mut go: Option<(String, Vec<String>, Option<String>)> = None;
+    let mut go_steps: Option<(Vec<Step>, Option<(String, String)>)> = None;
     let mut cancel = false;
     let input = match &pr.kind {
         PKind::Confirm { input, .. } => input.clone(),
@@ -3002,7 +4183,9 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
             PKind::Remote => crate::i18n::t("Thêm remote"),
             PKind::Stash => crate::i18n::t("Stash thay đổi"),
             PKind::Upstream { .. } => crate::i18n::t("Đặt upstream"),
-            PKind::Confirm { label, .. } => label.as_str(),
+            PKind::Confirm { label, .. } | PKind::Steps { label, .. } => label.as_str(),
+            PKind::Mainline { op: "revert", .. } => crate::i18n::t("Revert merge commit"),
+            PKind::Mainline { .. } => crate::i18n::t("Cherry-pick merge commit"),
         };
         ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
         ui.add_space(8.0);
@@ -3081,6 +4264,27 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 ui.label(text);
                 (true, label.clone(), args.clone(), true)
             }
+            PKind::Mainline { op, sha, subject, parents } => {
+                let head = repo_head.clone();
+                let what = if *op == "revert" { crate::i18n::tf(format!("Tạo commit đảo ngược merge {} \"{subject}\" trên {head}.", short(sha))) } else { crate::i18n::tf(format!("Cherry-pick merge {} \"{subject}\" vào {head}.", short(sha))) };
+                ui.add(egui::Label::new(RichText::new(what).color(p.fg2)).wrap());
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::i18n::t("Lấy thay đổi so với cha nào (mainline, -m)?")).family(crate::theme::semibold()));
+                for (i, l) in parents.iter().enumerate() {
+                    ui.radio_value(&mut pr.a, (i + 1).to_string(), RichText::new(l).monospace().size(12.0));
+                }
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Thường chọn cha 1: branch đã nhận lần merge. Khi đó thay đổi mà branch kia mang vào được đảo ngược (revert) hoặc chép sang (cherry-pick).")).size(12.0).color(p.fg3)).wrap());
+                let n: usize = pr.a.parse().unwrap_or(1);
+                let label = if *op == "revert" { "Revert" } else { "Cherry-pick" };
+                (n >= 1 && n <= parents.len(), label.to_string(), mainline_args(op, n, sha), *op == "revert")
+            }
+            PKind::Steps { text, label, steps, .. } => {
+                ui.add(egui::Label::new(text.as_str()).wrap());
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::i18n::tf(format!("{} lệnh git, dừng ở lệnh đầu tiên lỗi.", steps.len()))).size(12.0).color(p.fg3));
+                (true, label.clone(), Vec::new(), true)
+            }
         };
         if busy {
             ui.add_space(6.0);
@@ -3095,10 +4299,13 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 let fill = if danger { red() } else { p.accent };
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ok = ok && !busy;
-                if ui.add_enabled(ok, egui::Button::new(RichText::new(&label).color(Color32::WHITE)).fill(fill)).clicked() || (ok && enter && !danger) {
-                    go = Some((label.clone(), args.clone(), input.clone()));
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(&label).color(Color32::WHITE)).fill(fill).min_size(egui::vec2(0.0, 30.0))).clicked() || (ok && enter && !danger) {
+                    match &pr.kind {
+                        PKind::Steps { steps, rewrite, .. } => go_steps = Some((steps.clone(), rewrite.clone())),
+                        _ => go = Some((label.clone(), args.clone(), input.clone())),
+                    }
                 }
-                if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                     cancel = true;
                 }
             });
@@ -3107,7 +4314,10 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
     if m.should_close() {
         cancel = true;
     }
-    if let Some((label, args, input)) = go {
+    if let Some((steps, rewrite)) = go_steps {
+        repo.prompt = None;
+        repo.start_steps(ctx, steps, rewrite);
+    } else if let Some((label, args, input)) = go {
         repo.prompt = None;
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git_input(ctx, &label, &a, input);
@@ -4546,6 +5756,246 @@ mod tests {
         for k in ["Ctrl+F", "Ctrl+Shift+F", "Ctrl+Shift+L", "Ctrl+Shift+P", "Ctrl+Shift+S", "Ctrl+B", "Ctrl+Shift+T", "Ctrl+Shift+U"] {
             assert!(keys.contains(&k), "{k}");
         }
+    }
+
+    #[test]
+    fn merge_parent_picker_args() {
+        let sha = "a".repeat(40);
+        assert_eq!(mainline_args("revert", 2, &sha), ["revert", "--no-edit", "-m", "2", sha.as_str()]);
+        assert_eq!(mainline_args("cherry-pick", 1, &sha), ["cherry-pick", "-m", "1", sha.as_str()]);
+        assert_eq!(mainline_args("revert", 0, &sha)[3], "1", "never -m 0");
+        assert_eq!(parent_label(1, &sha, &["main".into()], "fix x"), "1. aaaaaaaa  [main]  fix x");
+        assert_eq!(parent_label(2, &sha, &[], ""), "2. aaaaaaaa");
+    }
+
+    fn pc(sha: char, parents: &[char], msg: &str) -> PlanCommit {
+        PlanCommit { sha: sha.to_string().repeat(40), parents: parents.iter().map(|c| c.to_string().repeat(40)).collect(), author: "t".into(), time: 0, msg: msg.into() }
+    }
+
+    fn items(v: &[(&PlanCommit, PlanAct)]) -> Vec<PlanItem> {
+        v.iter().map(|(c, a)| PlanItem { c: (*c).clone(), act: *a, msg: c.msg.clone() }).collect()
+    }
+
+    #[test]
+    fn plan_log_and_base() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let out = format!("{b}\x1f{a}\x1fAn\x1f1700000100\x1ftwo\r\n\r\nbody\n\x1e\n{a}\x1f\x1fAn\x1f1700000000\x1fone\n\x1e\n");
+        let c = parse_plan_log(&out);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].subject(), c[0].msg.as_str(), c[0].parents.len()), ("two", "two\n\nbody", 1));
+        assert!(c[1].parents.is_empty());
+        // The root commit becomes the base; the rest oldest first.
+        let (base, list) = plan_from_log(vec![pc('c', &['b'], "3"), pc('b', &['a'], "2"), pc('a', &[], "1")]).unwrap();
+        assert_eq!(base, "a".repeat(40));
+        assert_eq!(list.iter().map(|x| x.msg.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+        let (base, list) = plan_from_log(vec![pc('c', &['b'], "3")]).unwrap();
+        assert_eq!((base.as_str(), list.len()), ("b".repeat(40).as_str(), 1));
+        assert!(plan_from_log(vec![]).is_err());
+        assert!(plan_from_log(vec![pc('a', &[], "root")]).is_err());
+        assert!(plan_from_log(vec![pc('m', &['a', 'b'], "merge")]).is_err());
+        // At most PLAN_MAX: the newest ones.
+        let many: Vec<PlanCommit> = (0..40).map(|i| PlanCommit { sha: format!("{i:040}"), parents: vec![format!("{:040}", i + 1)], author: String::new(), time: 0, msg: i.to_string() }).collect();
+        let (base, list) = plan_from_log(many).unwrap();
+        assert_eq!(list.len(), PLAN_MAX);
+        assert_eq!(base, format!("{:040}", PLAN_MAX));
+        assert_eq!(list.last().unwrap().msg, "0");
+    }
+
+    #[test]
+    fn plan_to_git_steps() {
+        let (one, two, three) = (pc('1', &['0'], "one"), pc('2', &['1'], "two"), pc('3', &['2'], "three"));
+        let order: Vec<String> = [&one, &two, &three].iter().map(|c| c.sha.clone()).collect();
+        let args = |s: &[Step]| s.iter().map(|x| x.1.join(" ")).collect::<Vec<_>>();
+        // Nothing changed: nothing to run.
+        assert!(plan_steps("main", "base", &items(&[(&one, PlanAct::Pick), (&two, PlanAct::Pick), (&three, PlanAct::Pick)]), &order).is_err());
+        // Reordered.
+        let s = plan_steps("main", "base", &items(&[(&two, PlanAct::Pick), (&one, PlanAct::Pick), (&three, PlanAct::Pick)]), &order).unwrap();
+        let cp = |c: &PlanCommit| format!("cherry-pick --allow-empty {}", c.sha);
+        assert_eq!(args(&s), vec!["checkout --detach base".to_string(), cp(&two), cp(&one), cp(&three), "checkout -B main".to_string()]);
+        // Squash, fixup, drop and reword.
+        let mut it = items(&[(&one, PlanAct::Reword), (&two, PlanAct::Squash), (&three, PlanAct::Drop)]);
+        it[0].msg = "  one, better \n".into();
+        let s = plan_steps("main", "base", &it, &order).unwrap();
+        assert_eq!(s.len(), 6);
+        assert_eq!(s[2].1.join(" "), "commit --amend --allow-empty -F -");
+        assert_eq!(s[2].2.as_deref(), Some("one, better"));
+        assert_eq!(s[3].1.join(" "), format!("cherry-pick -n {}", two.sha));
+        assert_eq!(s[4].2.as_deref(), Some("one, better\n\ntwo"));
+        assert_eq!(s.last().unwrap().1.join(" "), "checkout -B main");
+        let s = plan_steps("main", "base", &items(&[(&one, PlanAct::Pick), (&two, PlanAct::Fixup), (&three, PlanAct::Pick)]), &order).unwrap();
+        assert_eq!(s[3].1.join(" "), "commit --amend --allow-empty --no-edit");
+        assert!(s[3].2.is_none());
+        // Squash with nothing kept above it, everything dropped, an empty new message.
+        assert!(plan_steps("main", "base", &items(&[(&one, PlanAct::Drop), (&two, PlanAct::Squash), (&three, PlanAct::Pick)]), &order).is_err());
+        assert!(plan_steps("main", "base", &items(&[(&one, PlanAct::Drop), (&two, PlanAct::Drop), (&three, PlanAct::Drop)]), &order).is_err());
+        let mut it = items(&[(&one, PlanAct::Reword), (&two, PlanAct::Pick), (&three, PlanAct::Pick)]);
+        it[0].msg = " \n".into();
+        assert!(plan_steps("main", "base", &it, &order).is_err());
+        // A reword that keeps the same text is no change.
+        assert!(plan_steps("main", "base", &items(&[(&one, PlanAct::Reword), (&two, PlanAct::Pick), (&three, PlanAct::Pick)]), &order).is_err());
+        let sum = plan_summary(&items(&[(&one, PlanAct::Pick), (&two, PlanAct::Drop)]));
+        assert_eq!(sum, format!("pick    11111111  one\ndrop    22222222  two"));
+    }
+
+    #[test]
+    fn conventional_commits() {
+        assert_eq!(parse_cc("feat(api)!: add x"), Some(CcHeader { ty: "feat".into(), scope: "api".into(), breaking: true, desc: "add x".into() }));
+        assert_eq!(parse_cc("fix: y").map(|h| (h.ty, h.scope, h.breaking)), Some(("fix".into(), String::new(), false)));
+        assert_eq!(parse_cc("Fix the thing"), None);
+        assert_eq!(parse_cc("see: http://x"), Some(CcHeader { ty: "see".into(), scope: String::new(), breaking: false, desc: "http://x".into() }));
+        assert_eq!(parse_cc("a b: c"), None);
+        assert_eq!(parse_cc("feat(a b): c"), None);
+        assert_eq!(cc_apply("add login", "feat", "", false), "feat: add login");
+        assert_eq!(cc_apply("feat: add login", "fix", "auth", true), "fix(auth)!: add login");
+        assert_eq!(cc_apply("fix(auth)!: add login", "fix", " ", false), "fix: add login");
+        assert_eq!(cc_apply("", "docs", "", false), "docs: ");
+        assert!(cc_hints("feat: add x", "").is_empty());
+        assert_eq!(cc_hints("add x", "").len(), 1);
+        assert!(cc_hints("", "").is_empty());
+        assert_eq!(cc_hints("feat: add x.", "").len(), 1);
+        assert_eq!(cc_hints("feat!: drop y", "").len(), 1);
+        assert!(cc_hints("feat!: drop y", "BREAKING CHANGE: y is gone").is_empty());
+        assert_eq!(cc_hints("wip: ", "").len(), 2, "unknown type and no description");
+        assert_eq!(longest_line("ab\nabcdé\n"), 5);
+        assert_eq!(longest_line(""), 0);
+    }
+
+    #[test]
+    fn templates_split() {
+        assert_eq!(split_template("feat: \n\nWhy:\n"), ("feat:".to_string(), "Why:".to_string()));
+        assert_eq!(split_template("# comment\nSummary\n# more\n\nBody\nline 2\n"), ("Summary".to_string(), "Body\nline 2".to_string()));
+        assert_eq!(split_template(""), (String::new(), String::new()));
+        // A saved template round-trips through compose_message.
+        let t = compose_message("fix(x): y", "Refs: #1");
+        let (s, d) = split_template(&t);
+        assert_eq!(compose_message(&s, &d), t);
+    }
+
+    #[test]
+    fn gitignore_quick_add() {
+        assert_eq!(ignore_candidates("build/out/app.log"), ["/build/out/app.log", "*.log", "/build/out/", "/build/"]);
+        assert_eq!(ignore_candidates("notes.txt"), ["/notes.txt", "*.txt"]);
+        assert_eq!(ignore_candidates(".env"), ["/.env"], "a dot file has no extension to ignore");
+        assert_eq!(ignore_candidates("tmp/"), ["/tmp/"]);
+        assert_eq!(ignore_candidates("out/build.d/"), ["/out/build.d/", "/out/"], "a folder gets no *.ext");
+        assert_eq!(ignore_candidates("a\\b\\c.rs"), ["/a/b/c.rs", "*.rs", "/a/b/", "/a/"]);
+        assert!(ignore_candidates("").is_empty());
+        assert_eq!(append_ignore("", "/x"), Some("/x\n".into()));
+        assert_eq!(append_ignore("a\nb", "*.log"), Some("a\nb\n*.log\n".into()));
+        assert_eq!(append_ignore("a\r\n", "/x"), Some("a\r\n/x\r\n".into()));
+        assert_eq!(append_ignore("a\n  /x  \n", "/x"), None);
+    }
+
+    #[test]
+    fn submodules_and_gitlinks() {
+        let gm = "\u{feff}[submodule \"libs/a\"]\n\tpath = libs/a\n\turl = https://example.invalid/a.git\n; note\n[submodule \"b\"]\n  path=vendor\\b\n  url = ../b.git\n  branch = main\n[core]\n  bare = false\n[submodule \"nopath\"]\n url = x\n";
+        let s = parse_gitmodules(gm);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].name.as_str(), s[0].path.as_str(), s[0].url.as_str(), s[0].branch.as_deref()), ("libs/a", "libs/a", "https://example.invalid/a.git", None));
+        assert_eq!((s[1].path.as_str(), s[1].branch.as_deref()), ("vendor/b", Some("main")));
+        let sha = "c".repeat(40);
+        let links = parse_gitlinks(&format!("160000 {sha} 0\tlibs/a\0100644 {} 0\tREADME.md\0", "d".repeat(40)));
+        assert_eq!(links.len(), 1);
+        assert_eq!(links["libs/a"], sha);
+        assert_eq!(parse_head_file("ref: refs/heads/feat/x\n"), (Some("feat/x".into()), String::new()));
+        assert_eq!(parse_head_file(&format!("{sha}\n")), (None, sha.clone()));
+        assert!(same_dir(std::path::Path::new("D:\\Repo\\x\\"), "d:/repo/X"));
+        assert!(!same_dir(std::path::Path::new("D:\\Repo\\x"), "D:/Repo/y"));
+        assert_eq!(lexical(std::path::Path::new("C:/r/.git/worktrees/wt/../..")), PathBuf::from("C:/r/.git"));
+        assert_eq!(lexical(std::path::Path::new("a/./b/../c")), PathBuf::from("a/c"));
+    }
+
+    #[test]
+    fn worktrees_from_the_git_dir() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (main, wt) = (root.join("main"), root.join("wt"));
+        let g = main.join(".git");
+        std::fs::create_dir_all(g.join("worktrees").join("wt")).unwrap();
+        std::fs::create_dir_all(g.join("worktrees").join("gone")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wg = g.join("worktrees").join("wt");
+        std::fs::write(wg.join("gitdir"), format!("{}\n", wt.join(".git").to_string_lossy().replace('\\', "/"))).unwrap();
+        std::fs::write(wg.join("HEAD"), format!("{}\n", "e".repeat(40))).unwrap();
+        std::fs::write(wg.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wg.join("locked"), "").unwrap();
+        let gone = g.join("worktrees").join("gone");
+        std::fs::write(gone.join("gitdir"), format!("{}\n", root.join("missing").join(".git").to_string_lossy())).unwrap();
+        std::fs::write(gone.join("HEAD"), "ref: refs/heads/old\n").unwrap();
+        let check = |list: Vec<Worktree>| {
+            assert_eq!(list.len(), 3);
+            assert!(list[0].main && list[0].branch.as_deref() == Some("main") && same_dir(&list[0].path, &main.to_string_lossy()));
+            let w = list.iter().find(|w| same_dir(&w.path, &wt.to_string_lossy())).unwrap();
+            assert!(w.locked && !w.missing && w.branch.is_none() && w.sha == "e".repeat(40));
+            let gone = list.iter().find(|w| w.branch.as_deref() == Some("old")).unwrap();
+            assert!(gone.missing);
+        };
+        // From the main checkout, and from inside the linked worktree (its own git dir).
+        check(list_worktrees(&g));
+        check(list_worktrees(&wg));
+        // A repository with no linked worktrees: just the main one.
+        std::fs::remove_dir_all(g.join("worktrees")).unwrap();
+        assert_eq!(list_worktrees(&g).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A plan carried out by real git on a throwaway repository with a throwaway "remote":
+    /// reorder, reword, squash and drop, then the branch keeps its upstream.
+    #[test]
+    fn plan_runs_in_a_temp_repo() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (remote, work) = (root.join("remote"), root.join("work"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let run = |dir: &std::path::Path, a: &[&str], input: Option<&str>| {
+            let args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            devsuite_server::git::run_git(&dir.to_string_lossy(), &args, input).unwrap()
+        };
+        if run(&remote, &["init", "-q", "--bare"], None).code != 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // No git on this machine.
+        }
+        let git = |a: &[&str]| run(&work, a, None);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        let commit = |file: &str, msg: &str| {
+            std::fs::write(work.join(file), file).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", msg]);
+        };
+        commit("base", "base");
+        git(&["remote", "add", "origin", &remote.to_string_lossy()]);
+        assert_eq!(git(&["push", "-q", "-u", "origin", "main"]).code, 0);
+        for f in ["one", "two", "three", "four"] {
+            commit(f, f);
+        }
+        let log = git(&["log", PLAN_LOG_FORMAT, "--max-count=31", "HEAD", "--not", "--remotes", "--"]);
+        let (base, commits) = plan_from_log(parse_plan_log(&log.stdout)).unwrap();
+        assert_eq!(commits.iter().map(|c| c.subject()).collect::<Vec<_>>(), ["one", "two", "three", "four"]);
+        let order: Vec<String> = commits.iter().map(|c| c.sha.clone()).collect();
+        let mut it: Vec<PlanItem> = commits.into_iter().map(|c| PlanItem { msg: c.msg.clone(), c, act: PlanAct::Pick }).collect();
+        // four first, one reworded, two squashed into it, three dropped.
+        it.rotate_right(1);
+        it[1].act = PlanAct::Reword;
+        it[1].msg = "one, reworded".into();
+        it[2].act = PlanAct::Squash;
+        it[3].act = PlanAct::Drop;
+        for (_, args, input) in plan_steps("main", &base, &it, &order).unwrap() {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run(&work, &a, input.as_deref());
+            assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+        }
+        let out = git(&["log", "--format=%s|%b", "-3"]);
+        let lines: Vec<&str> = out.stdout.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines, ["one, reworded|two", "four|", "base|"]);
+        assert!(!work.join("three").exists() && work.join("two").exists());
+        let st = git(&["status", "-sb"]);
+        assert!(st.stdout.starts_with("## main...origin/main [ahead 2]"), "{}", st.stdout);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The `path:` search and the ahead / behind read, run by real git on a throwaway repository.
