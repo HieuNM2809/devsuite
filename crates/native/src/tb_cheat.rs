@@ -1,14 +1,16 @@
 //! Toolbox page "Tra cứu nhanh": built-in reference sheets (Git, Docker, Linux shell, PowerShell,
-//! SQL, regex, HTTP status codes and headers, Vim, Markdown, cron, kubectl, SSH). Each entry is a
-//! snippet and a one-line description. A search across every sheet ignores case and Vietnamese
-//! marks; clicking an entry copies its snippet; starred entries are kept in native-tb-cheat.json
-//! and listed in the "Yêu thích" sheet.
+//! SQL and its window functions, regex, HTTP status codes and headers, Vim, Markdown, cron,
+//! kubectl, SSH, Rust, Python, CSS flexbox / grid) plus the user's own entries ("Của tôi"). Each
+//! entry is a snippet and a one-line description. A search across every sheet ignores case and
+//! Vietnamese marks and highlights what matched; clicking an entry copies its snippet (with a
+//! toast); starred entries and the user's own entries are kept in native-tb-cheat.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,24 +38,122 @@ const fn e(key: &'static str, code: &'static str, desc: &'static str) -> Entry {
     Entry { key, code, desc }
 }
 
+/// An entry the user added (kept in native-tb-cheat.json).
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Custom {
+    /// Unique among the user's entries; the entry's id is "custom:<key>".
+    pub key: String,
+    pub code: String,
+    pub desc: String,
+}
+
+/// The sheet id of the user's own entries.
+pub const CUSTOM_ID: &str = "custom";
+/// The name of the user's own sheet (shown through `t`).
+const CUSTOM_NAME: &str = "Của tôi";
+const CUSTOM_ICON: &str = "edit";
+
+/// The sheet index the user's own entries take in (sheet, entry) pairs: one past the built-in ones.
+pub fn custom_si() -> usize {
+    SHEETS.len()
+}
+
 /// The id of an entry, as saved in the favourites: "sheet:key".
 pub fn entry_id(s: &Sheet, e: &Entry) -> String {
     format!("{}:{}", s.id, e.key)
 }
 
-/// The sheet and entry indexes of an id.
-pub fn find(id: &str) -> Option<(usize, usize)> {
+/// What a row shows, for a built-in entry or one of the user's.
+pub struct Item<'a> {
+    pub id: String,
+    pub code: &'a str,
+    /// In the current language (the user's own text as typed).
+    pub desc: String,
+    pub sheet: String,
+    pub icon: &'static str,
+    pub custom: bool,
+}
+
+pub fn item(custom: &[Custom], si: usize, ei: usize) -> Option<Item<'_>> {
+    if si == custom_si() {
+        let c = custom.get(ei)?;
+        return Some(Item { id: format!("{CUSTOM_ID}:{}", c.key), code: &c.code, desc: c.desc.clone(), sheet: t(CUSTOM_NAME).to_string(), icon: CUSTOM_ICON, custom: true });
+    }
+    let s = SHEETS.get(si)?;
+    let e = s.entries.get(ei)?;
+    Some(Item { id: entry_id(s, e), code: e.code, desc: t(e.desc).to_string(), sheet: t(s.name).to_string(), icon: s.icon, custom: false })
+}
+
+fn id_at(custom: &[Custom], si: usize, ei: usize) -> String {
+    item(custom, si, ei).map(|x| x.id).unwrap_or_default()
+}
+
+/// The sheet and entry indexes of an id (the user's entries included).
+pub fn find(id: &str, custom: &[Custom]) -> Option<(usize, usize)> {
     let (sid, key) = id.split_once(':')?;
+    if sid == CUSTOM_ID {
+        return custom.iter().position(|c| c.key == key).map(|ei| (custom_si(), ei));
+    }
     let si = SHEETS.iter().position(|s| s.id == sid)?;
     let ei = SHEETS[si].entries.iter().position(|e| e.key == key)?;
     Some((si, ei))
+}
+
+// ---------- the user's entries ----------
+
+/// A key not used by any of the user's entries, from a seed (the time it was made).
+pub fn new_key(custom: &[Custom], seed: u64) -> String {
+    let base = format!("{seed:x}");
+    let mut k = base.clone();
+    let mut n = 2;
+    while custom.iter().any(|c| c.key == k) {
+        k = format!("{base}-{n}");
+        n += 1;
+    }
+    k
+}
+
+/// Adds an entry (`key` None) or changes one; returns its key. The snippet is trimmed and must not
+/// be empty; the description is put on one line.
+pub fn upsert(custom: &mut Vec<Custom>, key: Option<&str>, code: &str, desc: &str, seed: u64) -> Result<String, &'static str> {
+    let code = code.trim_matches(|c: char| c == '\n' || c == '\r').trim_end().to_string();
+    if code.trim().is_empty() {
+        return Err("Đoạn mã đang trống");
+    }
+    let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    match key.and_then(|k| custom.iter_mut().find(|c| c.key == k)) {
+        Some(c) => {
+            c.code = code;
+            c.desc = desc;
+            Ok(c.key.clone())
+        }
+        None => {
+            let k = new_key(custom, seed);
+            custom.push(Custom { key: k.clone(), code, desc });
+            Ok(k)
+        }
+    }
+}
+
+/// Removes one of the user's entries and its star; true when it was there.
+pub fn remove_custom(custom: &mut Vec<Custom>, favs: &mut Vec<String>, key: &str) -> bool {
+    let before = custom.len();
+    custom.retain(|c| c.key != key);
+    let id = format!("{CUSTOM_ID}:{key}");
+    favs.retain(|f| *f != id);
+    custom.len() != before
 }
 
 // ---------- search ----------
 
 /// Lower case without accents or Vietnamese marks ("Nhánh" and "nhanh" match).
 pub fn fold(s: &str) -> String {
-    s.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(crate::palette::fold).collect()
+    s.chars().filter(|c| !is_mark(*c)).map(crate::palette::fold).collect()
+}
+
+fn is_mark(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
 }
 
 /// The search words of a query, folded.
@@ -67,13 +167,22 @@ fn haystack(s: &Sheet, e: &Entry) -> String {
     fold(&format!("{}\n{}\n{}\n{}\n{}\n{}", e.code, e.desc, t(e.desc), s.name, t(s.name), e.key))
 }
 
-/// The entries matching every word of the query, grouped by sheet in sheet order; within a sheet
-/// the entries whose snippet holds every word come first. An empty query matches nothing.
-pub fn search(query: &str) -> Vec<(usize, usize)> {
+fn custom_haystack(c: &Custom) -> String {
+    fold(&format!("{}\n{}\n{}\n{}\n{}", c.code, c.desc, CUSTOM_NAME, t(CUSTOM_NAME), CUSTOM_ID))
+}
+
+/// The entries matching every word of the query, grouped by sheet in sheet order (the user's own
+/// last); within a sheet the entries whose snippet holds every word come first. An empty query
+/// matches nothing.
+pub fn search(query: &str, custom: &[Custom]) -> Vec<(usize, usize)> {
     let ws = words(query);
     if ws.is_empty() {
         return Vec::new();
     }
+    let all = |code: &str| {
+        let c = fold(code);
+        ws.iter().all(|w| c.contains(w.as_str()))
+    };
     let mut out = Vec::new();
     for (si, s) in SHEETS.iter().enumerate() {
         let mut hits: Vec<(bool, usize)> = s
@@ -84,32 +193,106 @@ pub fn search(query: &str) -> Vec<(usize, usize)> {
                 let hay = haystack(s, e);
                 ws.iter().all(|w| hay.contains(w.as_str()))
             })
-            .map(|(ei, e)| {
-                let code = fold(e.code);
-                (ws.iter().all(|w| code.contains(w.as_str())), ei)
-            })
+            .map(|(ei, e)| (all(e.code), ei))
             .collect();
         hits.sort_by_key(|h| !h.0);
         out.extend(hits.into_iter().map(|h| (si, h.1)));
     }
+    let mut hits: Vec<(bool, usize)> = custom
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let hay = custom_haystack(c);
+            ws.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(ei, c)| (all(&c.code), ei))
+        .collect();
+    hits.sort_by_key(|h| !h.0);
+    out.extend(hits.into_iter().map(|h| (custom_si(), h.1)));
     out
+}
+
+/// The byte ranges of `text` where a search word matches, ignoring case and marks like the
+/// search does; overlapping and touching matches are merged.
+pub fn highlight_ranges(text: &str, ws: &[String]) -> Vec<Range<usize>> {
+    // One folded char per char of the text, and the bytes it covers (with its combining marks).
+    let mut chars: Vec<char> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (b, c) in text.char_indices() {
+        let end = b + c.len_utf8();
+        if is_mark(c) {
+            if let Some(l) = spans.last_mut() {
+                l.1 = end;
+            }
+            continue;
+        }
+        chars.push(crate::palette::fold(c));
+        spans.push((b, end));
+    }
+    let mut on = vec![false; chars.len()];
+    for w in ws {
+        let wc: Vec<char> = w.chars().collect();
+        if wc.is_empty() || wc.len() > chars.len() {
+            continue;
+        }
+        for i in 0..=chars.len() - wc.len() {
+            if chars[i..i + wc.len()] == wc[..] {
+                on[i..i + wc.len()].fill(true);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < on.len() {
+        if on[i] {
+            let s = i;
+            while i < on.len() && on[i] {
+                i += 1;
+            }
+            out.push(spans[s].0..spans[i - 1].1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A text laid out with the search matches on a highlight background.
+fn hl_job(text: &str, ws: &[String], font: egui::FontId, color: Color32, hl: Color32, wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap;
+    let fmt = |bg: Color32| egui::TextFormat { font_id: font.clone(), color, background: bg, ..Default::default() };
+    let mut at = 0;
+    for r in highlight_ranges(text, ws) {
+        if r.start > at {
+            job.append(&text[at..r.start], 0.0, fmt(Color32::TRANSPARENT));
+        }
+        job.append(&text[r.clone()], 0.0, fmt(hl));
+        at = r.end;
+    }
+    if at < text.len() || text.is_empty() {
+        job.append(&text[at..], 0.0, fmt(Color32::TRANSPARENT));
+    }
+    job
 }
 
 /// Which sheet is shown.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pick {
     Favorites,
+    Custom,
     Sheet(usize),
 }
 
 /// The entries to list: the search results when there is a query, else the picked sheet (the
 /// favourites in the order they were starred, unknown ids skipped).
-pub fn view(pick: Pick, query: &str, favs: &[String]) -> Vec<(usize, usize)> {
+pub fn view(pick: Pick, query: &str, favs: &[String], custom: &[Custom]) -> Vec<(usize, usize)> {
     if !words(query).is_empty() {
-        return search(query);
+        return search(query, custom);
     }
     match pick {
-        Pick::Favorites => favs.iter().filter_map(|id| find(id)).collect(),
+        Pick::Favorites => favs.iter().filter_map(|id| find(id, custom)).collect(),
+        Pick::Custom => (0..custom.len()).map(|ei| (custom_si(), ei)).collect(),
         Pick::Sheet(si) => SHEETS.get(si).map_or(Vec::new(), |s| (0..s.entries.len()).map(|ei| (si, ei)).collect()),
     }
 }
@@ -144,8 +327,10 @@ pub struct Saved {
     /// Entry ids, in the order they were starred. Ids no longer in the data are kept, so a newer
     /// version's entries survive a round trip through an older one.
     pub favorites: Vec<String>,
-    /// The sheet open last ("fav" for the favourites).
+    /// The sheet open last ("fav" for the favourites, "custom" for the user's own).
     pub sheet: String,
+    /// The user's own entries.
+    pub custom: Vec<Custom>,
 }
 
 pub fn to_json(s: &Saved) -> String {
@@ -156,6 +341,20 @@ pub fn from_json(text: &str) -> Result<Saved, String> {
     let mut s: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut seen = std::collections::HashSet::new();
     s.favorites.retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
+    // A hand-edited file: no empty snippets, every key present and unique.
+    let mut keys = std::collections::HashSet::new();
+    let mut custom = Vec::new();
+    for (i, mut c) in std::mem::take(&mut s.custom).into_iter().enumerate() {
+        if c.code.trim().is_empty() {
+            continue;
+        }
+        if c.key.trim().is_empty() || c.key.contains(':') || keys.contains(&c.key) {
+            c.key = new_key(&custom, i as u64);
+        }
+        keys.insert(c.key.clone());
+        custom.push(c);
+    }
+    s.custom = custom;
     Ok(s)
 }
 
@@ -197,6 +396,10 @@ fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>
     });
 }
 
+fn now_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 // ---------- state ----------
 
 #[derive(Clone, PartialEq)]
@@ -204,7 +407,17 @@ struct ViewKey {
     pick: Pick,
     query: String,
     fav_rev: u64,
+    custom_rev: u64,
     english: bool,
+}
+
+/// The add / edit form for one of the user's entries.
+struct Editor {
+    /// None for a new entry.
+    key: Option<String>,
+    code: String,
+    desc: String,
+    focus: bool,
 }
 
 pub struct State {
@@ -214,6 +427,12 @@ pub struct State {
     favs: Vec<String>,
     /// Bumped when the favourites change.
     fav_rev: u64,
+    custom: Vec<Custom>,
+    /// Bumped when the user's entries change.
+    custom_rev: u64,
+    editor: Option<Editor>,
+    /// The key of the user's entry waiting for the delete confirmation.
+    confirm_del: Option<String>,
     view_key: Option<ViewKey>,
     view: Vec<(usize, usize)>,
     /// The highlighted entry, by id (kept while the list changes around it).
@@ -236,6 +455,10 @@ impl Default for State {
             query: String::new(),
             favs: Vec::new(),
             fav_rev: 0,
+            custom: Vec::new(),
+            custom_rev: 0,
+            editor: None,
+            confirm_del: None,
             view_key: None,
             view: Vec::new(),
             selected: None,
@@ -251,6 +474,11 @@ impl Default for State {
 
 /// The star of the favourites.
 const STAR: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x17);
+
+/// The background of a search match.
+fn hl_color(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgba_unmultiplied(0xe8, 0xa3, 0x17, 80) } else { Color32::from_rgba_unmultiplied(0xff, 0xcc, 0x33, 120) }
+}
 
 impl State {
     fn load(&mut self) {
@@ -269,13 +497,15 @@ impl State {
         };
         match from_json(&text) {
             Ok(s) => {
-                let (known, unknown): (Vec<String>, Vec<String>) = s.favorites.into_iter().partition(|f| find(f).is_some());
+                self.custom = s.custom;
+                let custom = &self.custom;
+                let (known, unknown): (Vec<String>, Vec<String>) = s.favorites.into_iter().partition(|f| find(f, custom).is_some());
                 self.favs = known;
                 self.unknown_favs = unknown;
-                self.pick = if s.sheet == "fav" {
-                    Pick::Favorites
-                } else {
-                    SHEETS.iter().position(|x| x.id == s.sheet).map_or(Pick::Sheet(0), Pick::Sheet)
+                self.pick = match s.sheet.as_str() {
+                    "fav" => Pick::Favorites,
+                    CUSTOM_ID => Pick::Custom,
+                    id => SHEETS.iter().position(|x| x.id == id).map_or(Pick::Sheet(0), Pick::Sheet),
                 };
             }
             Err(e) => self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e))),
@@ -288,27 +518,29 @@ impl State {
         }
         let sheet = match self.pick {
             Pick::Favorites => "fav".to_string(),
+            Pick::Custom => CUSTOM_ID.to_string(),
             Pick::Sheet(si) => SHEETS.get(si).map_or("", |s| s.id).to_string(),
         };
         let mut favorites = self.favs.clone();
         favorites.extend(self.unknown_favs.iter().cloned());
-        let saved = Saved { version: 1, favorites, sheet };
+        let saved = Saved { version: 2, favorites, sheet, custom: self.custom.clone() };
         save_in_background(data_path(), to_json(&saved), self.save_err.clone());
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, english: crate::i18n::english() };
+        let key = ViewKey { pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, custom_rev: self.custom_rev, english: crate::i18n::english() };
         if self.view_key.as_ref() == Some(&key) {
             return;
         }
         let query_changed = self.view_key.as_ref().is_none_or(|k| k.query != key.query || k.pick != key.pick);
-        self.view = view(self.pick, &self.query, &self.favs);
+        self.view = view(self.pick, &self.query, &self.favs, &self.custom);
         self.view_key = Some(key);
         // A new search or sheet starts at its first entry; otherwise the selection stays if it is
         // still listed.
-        let listed = |id: &String| self.view.iter().any(|&(si, ei)| entry_id(&SHEETS[si], &SHEETS[si].entries[ei]) == *id);
+        let custom = &self.custom;
+        let listed = |id: &String| self.view.iter().any(|&(si, ei)| id_at(custom, si, ei) == *id);
         if query_changed && !words(&self.query).is_empty() {
-            self.selected = self.view.first().map(|&(si, ei)| entry_id(&SHEETS[si], &SHEETS[si].entries[ei]));
+            self.selected = self.view.first().map(|&(si, ei)| id_at(custom, si, ei));
         } else if query_changed || !self.selected.as_ref().is_some_and(listed) {
             self.selected = None;
         }
@@ -323,7 +555,7 @@ impl State {
     }
 
     fn toggle_fav(&mut self, ctx: &egui::Context, si: usize, ei: usize) {
-        let id = entry_id(&SHEETS[si], &SHEETS[si].entries[ei]);
+        let Some(id) = item(&self.custom, si, ei).map(|x| x.id) else { return };
         let on = toggle(&mut self.favs, &id);
         self.fav_rev += 1;
         self.save();
@@ -332,17 +564,61 @@ impl State {
     }
 
     fn copy(&mut self, ctx: &egui::Context, si: usize, ei: usize, now: f64) {
-        let e = &SHEETS[si].entries[ei];
-        ctx.copy_text(e.code.to_string());
-        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {}", short(e.code))));
-        let id = entry_id(&SHEETS[si], e);
-        self.copied = Some((id.clone(), now));
-        self.selected = Some(id);
+        let Some(it) = item(&self.custom, si, ei) else { return };
+        ctx.copy_text(it.code.to_string());
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {}", short(it.code))));
+        self.copied = Some((it.id.clone(), now));
+        self.selected = Some(it.id);
     }
 
     fn sel_pos(&self) -> Option<usize> {
         let id = self.selected.as_ref()?;
-        self.view.iter().position(|&(si, ei)| entry_id(&SHEETS[si], &SHEETS[si].entries[ei]) == *id)
+        self.view.iter().position(|&(si, ei)| id_at(&self.custom, si, ei) == *id)
+    }
+
+    /// Opens the form for a new entry of the user's own.
+    fn start_new(&mut self) {
+        self.editor = Some(Editor { key: None, code: String::new(), desc: String::new(), focus: true });
+        if self.pick != Pick::Custom || !self.query.is_empty() {
+            self.open(Pick::Custom);
+        }
+    }
+
+    fn start_edit(&mut self, ei: usize) {
+        if let Some(c) = self.custom.get(ei) {
+            self.editor = Some(Editor { key: Some(c.key.clone()), code: c.code.clone(), desc: c.desc.clone(), focus: true });
+        }
+    }
+
+    fn commit_editor(&mut self, ctx: &egui::Context) {
+        let Some(ed) = &self.editor else { return };
+        match upsert(&mut self.custom, ed.key.as_deref(), &ed.code, &ed.desc, now_seed()) {
+            Ok(key) => {
+                let msg = if ed.key.is_some() { t("Đã lưu thay đổi") } else { t("Đã thêm mục riêng") };
+                self.editor = None;
+                self.custom_rev += 1;
+                self.selected = Some(format!("{CUSTOM_ID}:{key}"));
+                self.scroll_to_sel = true;
+                self.save();
+                kit::toast(ctx, kit::Kind::Ok, msg);
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, t(e)),
+        }
+    }
+
+    fn delete_custom(&mut self, ctx: &egui::Context, key: &str) {
+        let n = self.favs.len();
+        if remove_custom(&mut self.custom, &mut self.favs, key) {
+            self.custom_rev += 1;
+            if self.favs.len() != n {
+                self.fav_rev += 1;
+            }
+            if self.editor.as_ref().is_some_and(|e| e.key.as_deref() == Some(key)) {
+                self.editor = None;
+            }
+            self.save();
+            kit::toast(ctx, kit::Kind::Info, t("Đã xoá mục riêng"));
+        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -383,15 +659,62 @@ impl State {
                 .show(ui, |ui| self.sheets(ui, p));
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 10))).show(ui, |ui| self.entries(ui, p, now, false));
         }
+        self.confirm_dialog(&ctx, p);
+    }
+
+    /// Asks before deleting one of the user's entries.
+    fn confirm_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(key) = self.confirm_del.clone() else { return };
+        let Some(c) = self.custom.iter().find(|c| c.key == key) else {
+            self.confirm_del = None;
+            return;
+        };
+        let what = short(&c.code);
+        let mut close = false;
+        let mut delete = false;
+        let r = egui::Modal::new(egui::Id::NULL.with("tb-cheat-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(t("Xoá mục riêng?")).size(15.0).family(crate::theme::semibold()).color(p.fg));
+            ui.add_space(6.0);
+            ui.label(RichText::new(what).monospace().color(p.fg2));
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Không hoàn tác được.")).size(12.0).color(p.fg3));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                if ui.add(kit::primary(t("Xoá"), p).min_size(Vec2::new(80.0, 30.0))).clicked() {
+                    delete = true;
+                }
+                if kit::btn(ui, p, "close", t("Huỷ")).clicked() {
+                    close = true;
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                delete = true;
+            }
+        });
+        if r.should_close() {
+            close = true;
+        }
+        if delete {
+            self.confirm_del = None;
+            self.delete_custom(ctx, &key);
+        } else if close {
+            self.confirm_del = None;
+        }
     }
 
     fn keys(&mut self, ctx: &egui::Context, now: f64) {
+        if self.confirm_del.is_some() {
+            return;
+        }
         let search_id = egui::Id::NULL.with("tb-cheat-search");
         let focused = ctx.memory(|m| m.focused());
         let free = focused.is_none() || focused == Some(search_id);
-        let (find, up, down, enter, fav) = ctx.input_mut(|i| {
+        let (find, new, up, down, enter, fav) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
                 free && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                 free && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                 free && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
@@ -401,6 +724,9 @@ impl State {
         if find {
             self.focus_search = true;
         }
+        if new {
+            self.start_new();
+        }
         if (up || down) && !self.view.is_empty() {
             let next = match (self.sel_pos(), down) {
                 (None, _) => 0,
@@ -408,7 +734,7 @@ impl State {
                 (Some(c), false) => c.saturating_sub(1),
             };
             let (si, ei) = self.view[next];
-            self.selected = Some(entry_id(&SHEETS[si], &SHEETS[si].entries[ei]));
+            self.selected = Some(id_at(&self.custom, si, ei));
             self.scroll_to_sel = true;
         }
         if let Some(pos) = self.sel_pos() {
@@ -462,12 +788,16 @@ impl State {
                 if narrow {
                     let label = match self.pick {
                         Pick::Favorites => format!("★ {}", t("Yêu thích")),
+                        Pick::Custom => t(CUSTOM_NAME).to_string(),
                         Pick::Sheet(si) => t(SHEETS[si].name).to_string(),
                     };
                     let mut pick = None;
                     egui::ComboBox::from_id_salt("tb-cheat-picker").selected_text(label).width(picker_w - 8.0).height(420.0).show_ui(ui, |ui| {
                         if ui.selectable_label(self.pick == Pick::Favorites, format!("★ {} ({})", t("Yêu thích"), self.favs.len())).clicked() {
                             pick = Some(Pick::Favorites);
+                        }
+                        if ui.selectable_label(self.pick == Pick::Custom, format!("{} ({})", t(CUSTOM_NAME), self.custom.len())).clicked() {
+                            pick = Some(Pick::Custom);
                         }
                         for (si, s) in SHEETS.iter().enumerate() {
                             if ui.selectable_label(self.pick == Pick::Sheet(si), t(s.name)).clicked() {
@@ -486,7 +816,7 @@ impl State {
     /// The list of sheets on the left. While searching, each shows its number of matches.
     fn sheets(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let searching = !words(&self.query).is_empty();
-        let mut counts = vec![0usize; SHEETS.len()];
+        let mut counts = vec![0usize; SHEETS.len() + 1];
         if searching {
             for &(si, _) in &self.view {
                 counts[si] += 1;
@@ -499,6 +829,11 @@ impl State {
             let r = kit::tree_row(ui, p, "star", t("Yêu thích"), &fav_n, false, !searching && self.pick == Pick::Favorites);
             if r.clicked() {
                 pick = Some(Pick::Favorites);
+            }
+            let own_n = if searching { counts[custom_si()] } else { self.custom.len() };
+            let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &own_n.to_string(), false, !searching && self.pick == Pick::Custom);
+            if r.on_hover_text(t("Các mục bạn tự thêm (Ctrl+N)")).clicked() {
+                pick = Some(Pick::Custom);
             }
             ui.add_space(4.0);
             let y = ui.cursor().top();
@@ -518,17 +853,66 @@ impl State {
         }
     }
 
+    /// The add / edit form of the user's own entries, above the list.
+    fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let Some(ed) = &mut self.editor else { return };
+        let mut save = false;
+        let mut cancel = false;
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
+            let title = if ed.key.is_some() { t("Sửa mục riêng") } else { t("Thêm mục riêng") };
+            ui.label(RichText::new(title).size(13.5).family(crate::theme::semibold()).color(p.fg));
+            ui.add_space(6.0);
+            ui.label(RichText::new(t("Đoạn mã")).size(12.0).color(p.fg2));
+            let code = ui.add(egui::TextEdit::multiline(&mut ed.code).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(f32::INFINITY).hint_text(t("Lệnh hoặc đoạn mã sẽ được sao chép")));
+            if ed.focus {
+                code.request_focus();
+                ed.focus = false;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Mô tả")).size(12.0).color(p.fg2));
+            ui.add(egui::TextEdit::singleline(&mut ed.desc).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).hint_text(t("Một dòng giải thích (tuỳ chọn)")));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ok = !ed.code.trim().is_empty();
+                if ui.add_enabled(ok, kit::primary(t("Lưu"), p).min_size(Vec2::new(80.0, 30.0))).on_hover_text(t("Ctrl+Enter")).clicked() {
+                    save = true;
+                }
+                if kit::btn(ui, p, "close", t("Huỷ")).on_hover_text(t("Esc")).clicked() {
+                    cancel = true;
+                }
+            });
+            let (ce, esc) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if ce && !ed.code.trim().is_empty() {
+                save = true;
+            }
+            if esc {
+                cancel = true;
+            }
+        });
+        ui.add_space(8.0);
+        if save {
+            self.commit_editor(&ctx);
+        } else if cancel {
+            self.editor = None;
+        }
+    }
+
     fn entries(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64, narrow: bool) {
         let ctx = ui.ctx().clone();
         let searching = !words(&self.query).is_empty();
         // Header: what is listed and how many.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size.y = 30.0;
             let (icon, title) = if searching {
                 ("search", t("Kết quả tìm kiếm"))
             } else {
                 match self.pick {
                     Pick::Favorites => ("star", t("Yêu thích")),
+                    Pick::Custom => (CUSTOM_ICON, t(CUSTOM_NAME)),
                     Pick::Sheet(si) => (SHEETS[si].icon, t(SHEETS[si].name)),
                 }
             };
@@ -538,13 +922,20 @@ impl State {
             let n = self.view.len();
             let count = if searching { tf(format!("{} kết quả", n)) } else { tf(format!("{} mục", n)) };
             ui.label(RichText::new(count).size(12.0).color(p.fg3));
-            if !narrow {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích")).size(11.5).color(p.fg3));
-                });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add = kit::btn(ui, p, "plus", if narrow { "" } else { t("Thêm mục") });
+                if add.on_hover_text(t("Thêm một mục của riêng bạn (Ctrl+N)")).clicked() {
+                    self.start_new();
+                }
+                if !narrow {
+                    ui.label(RichText::new(t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích")).size(11.5).color(p.fg3)).on_hover_text(t(
+                        "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nChuột phải mục riêng: sửa / xoá",
+                    ));
+                }
+            });
         });
         ui.add_space(6.0);
+        self.editor_ui(ui, p);
 
         if self.view.is_empty() {
             if searching {
@@ -555,6 +946,16 @@ impl State {
                 if clear {
                     self.query.clear();
                 }
+            } else if self.pick == Pick::Custom {
+                if self.editor.is_none() {
+                    let mut add = false;
+                    kit::empty_state(ui, p, CUSTOM_ICON, RichText::new(t("Chưa có mục riêng nào")).family(crate::theme::semibold()), t("Lưu các lệnh bạn hay dùng; chúng được tìm cùng mọi bảng. Chuột phải một mục để sửa hoặc xoá."), |ui| {
+                        add = ui.add(kit::primary(t("Thêm mục"), p).min_size(Vec2::new(0.0, 30.0))).clicked();
+                    });
+                    if add {
+                        self.start_new();
+                    }
+                }
             } else {
                 kit::empty_state(ui, p, "star", RichText::new(t("Chưa có mục yêu thích")).family(crate::theme::semibold()), t("Bấm ngôi sao cạnh một mục để ghim nó vào đây."), |_| {});
             }
@@ -562,33 +963,34 @@ impl State {
         }
 
         let scroll_to = std::mem::take(&mut self.scroll_to_sel);
+        let ws = words(&self.query);
         let mut copy = None;
         let mut star = None;
         let mut pick = None;
+        let mut edit = None;
+        let mut delete = None;
         let show_sheet = searching || self.pick == Pick::Favorites;
         egui::ScrollArea::vertical().id_salt("tb-cheat-entries").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut last_sheet = None;
             for &(si, ei) in &self.view {
-                let s = &SHEETS[si];
-                let en = &s.entries[ei];
-                let id = entry_id(s, en);
+                let Some(it) = item(&self.custom, si, ei) else { continue };
                 // Search results are grouped under their sheet's name.
                 if searching && last_sheet != Some(si) {
                     if last_sheet.is_some() {
                         ui.add_space(8.0);
                     }
-                    let h = group_heading(ui, p, s);
+                    let h = group_heading(ui, p, it.icon, &it.sheet);
                     if h.clicked() {
-                        pick = Some(Pick::Sheet(si));
+                        pick = Some(if it.custom { Pick::Custom } else { Pick::Sheet(si) });
                     }
                     last_sheet = Some(si);
                 }
-                let fav = self.favs.contains(&id);
-                let sel = self.selected.as_ref() == Some(&id);
-                let copied = self.copied.as_ref().is_some_and(|c| c.0 == id);
-                let label = if show_sheet && !searching { Some(s) } else { None };
-                let (resp, starred) = entry_row(ui, p, (si, ei), en, label, fav, sel, copied, narrow);
+                let fav = self.favs.contains(&it.id);
+                let sel = self.selected.as_ref() == Some(&it.id);
+                let copied = self.copied.as_ref().is_some_and(|c| c.0 == it.id);
+                let label = if show_sheet && !searching { Some(it.sheet.as_str()) } else { None };
+                let (resp, starred) = entry_row(ui, p, (si, ei), &it, &ws, label, fav, sel, copied, narrow);
                 if starred {
                     star = Some((si, ei));
                 } else if resp.clicked() {
@@ -596,6 +998,23 @@ impl State {
                 }
                 if sel && scroll_to {
                     resp.scroll_to_me(None);
+                }
+                if it.custom {
+                    let key = self.custom.get(ei).map(|c| c.key.clone()).unwrap_or_default();
+                    resp.context_menu(|ui| {
+                        if ui.button(t("Sao chép")).clicked() {
+                            copy = Some((si, ei));
+                            ui.close();
+                        }
+                        if ui.button(t("Sửa")).clicked() {
+                            edit = Some(ei);
+                            ui.close();
+                        }
+                        if ui.button(t("Xoá…")).clicked() {
+                            delete = Some(key.clone());
+                            ui.close();
+                        }
+                    });
                 }
             }
             ui.add_space(8.0);
@@ -609,24 +1028,30 @@ impl State {
         if let Some(pk) = pick {
             self.open(pk);
         }
+        if let Some(ei) = edit {
+            self.start_edit(ei);
+        }
+        if let Some(k) = delete {
+            self.confirm_del = Some(k);
+        }
     }
 }
 
 /// A sheet's name above its search results; clicking opens the sheet.
-fn group_heading(ui: &mut egui::Ui, p: &Palette, s: &Sheet) -> egui::Response {
+fn group_heading(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
     let hover = resp.hovered();
-    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(13.0)), s.icon, 13.0, p.fg3);
+    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(13.0)), icon, 13.0, p.fg3);
     let font = egui::FontId::new(12.0, crate::theme::semibold());
-    ui.painter().text(egui::pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, t(s.name).to_uppercase(), font, if hover { p.accent } else { p.fg2 });
+    ui.painter().text(egui::pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, name.to_uppercase(), font, if hover { p.accent } else { p.fg2 });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Mở bảng này"))
 }
 
 /// One entry: the snippet in a code chip, the description beside it (under it when narrow), and
-/// a copy mark and a star on the right. Returns the row's response and whether the star was
-/// clicked.
+/// a copy mark and a star on the right; search matches are highlighted. Returns the row's
+/// response and whether the star was clicked.
 #[allow(clippy::too_many_arguments)]
-fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), en: &Entry, sheet: Option<&Sheet>, fav: bool, sel: bool, copied: bool, narrow: bool) -> (egui::Response, bool) {
+fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws: &[String], sheet: Option<&str>, fav: bool, sel: bool, copied: bool, narrow: bool) -> (egui::Response, bool) {
     let full_w = ui.available_width();
     let (pad_x, pad_y, chip_pad, actions_w, gap) = (8.0, 6.0, 7.0, 54.0, 14.0);
     let inner_w = (full_w - 2.0 * pad_x - actions_w).max(80.0);
@@ -635,9 +1060,11 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), en: &Entry, s
         (cw, (inner_w - cw - gap).max(60.0))
     };
     let painter = ui.painter().clone();
-    let code_g = painter.layout(en.code.to_string(), egui::FontId::monospace(12.5), p.fg, code_w - 2.0 * chip_pad);
-    let desc_g = painter.layout(t(en.desc).to_string(), egui::FontId::proportional(13.0), p.fg, desc_w);
-    let label_g = sheet.map(|s| painter.layout_no_wrap(t(s.name).to_string(), egui::FontId::proportional(11.0), p.fg3));
+    let hl = hl_color(p);
+    let code_g = painter.layout_job(hl_job(it.code, ws, egui::FontId::monospace(12.5), p.fg, hl, code_w - 2.0 * chip_pad));
+    let desc_text = if it.desc.is_empty() { "—" } else { it.desc.as_str() };
+    let desc_g = painter.layout_job(hl_job(desc_text, ws, egui::FontId::proportional(13.0), p.fg2, hl, desc_w));
+    let label_g = sheet.map(|s| painter.layout_no_wrap(s.to_string(), egui::FontId::proportional(11.0), p.fg3));
     let chip_h = code_g.size().y + 8.0;
     let label_h = label_g.as_ref().map_or(0.0, |g| g.size().y + 2.0);
     let right_h = desc_g.size().y + label_h;
@@ -689,6 +1116,7 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), en: &Entry, s
     let star_clicked = star.clicked();
     star.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if fav { t("Bỏ khỏi Yêu thích (Ctrl+D)") } else { t("Thêm vào Yêu thích (Ctrl+D)") });
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if it.custom { resp.on_hover_text(t("Bấm để sao chép · chuột phải để sửa hoặc xoá")) } else { resp };
     (resp, star_clicked)
 }
 
@@ -1191,6 +1619,132 @@ pub static SHEETS: &[Sheet] = &[
             e("sftp", "sftp user@host", "Phiên truyền tệp tương tác (get, put, ls)"),
         ],
     },
+    Sheet {
+        id: "rust",
+        name: "Rust",
+        icon: "code",
+        entries: &[
+            e("new", "cargo new myapp", "Tạo dự án chương trình mới (--lib cho thư viện)"),
+            e("run", "cargo run --release", "Build bản tối ưu rồi chạy"),
+            e("check", "cargo check", "Kiểm tra lỗi biên dịch, nhanh hơn build"),
+            e("test", "cargo test -- --nocapture", "Chạy test, in cả println! của test"),
+            e("test-one", "cargo test parse_ -- --exact", "Chạy test theo tên (bỏ --exact để lọc theo phần tên)"),
+            e("clippy", "cargo clippy --all-targets -- -D warnings", "Lint, coi mọi cảnh báo là lỗi"),
+            e("fmt", "cargo fmt --all", "Định dạng toàn bộ mã nguồn"),
+            e("add", "cargo add serde --features derive", "Thêm thư viện vào Cargo.toml"),
+            e("tree", "cargo tree -i <crate>", "Xem crate nào kéo một thư viện vào"),
+            e("doc", "cargo doc --open", "Tạo tài liệu và mở trong trình duyệt"),
+            e("struct", "#[derive(Debug, Clone, PartialEq)]\nstruct Point { x: f64, y: f64 }", "Khai báo struct kèm các trait thường dùng"),
+            e("enum", "enum Shape { Circle(f64), Rect { w: f64, h: f64 } }", "Enum có dữ liệu đi kèm"),
+            e("match", "match v {\n    Some(x) if x > 0 => x,\n    Some(_) | None => 0,\n}", "So khớp mẫu, có điều kiện phụ"),
+            e("if-let", "if let Some(x) = opt { /* … */ }", "Chỉ xử lý khi khớp một mẫu"),
+            e("let-else", "let Some(x) = opt else { return; };", "Lấy giá trị hoặc thoát sớm"),
+            e("question", "let n: i32 = s.parse()?;", "Trả lỗi về hàm gọi bằng toán tử ?"),
+            e("result", "fn read() -> Result<String, Box<dyn std::error::Error>> {\n    Ok(std::fs::read_to_string(\"a.txt\")?)\n}", "Hàm trả Result với kiểu lỗi chung"),
+            e("iter", "let v: Vec<i32> = xs.iter().filter(|x| **x > 0).map(|x| x * 2).collect();", "Lọc và biến đổi bằng iterator"),
+            e("hashmap", "*map.entry(key).or_insert(0) += 1;", "Đếm số lần xuất hiện bằng HashMap"),
+            e("string", "let s = format!(\"{name} is {age}\");", "Tạo chuỗi có biến lồng vào"),
+            e("impl-trait", "impl std::fmt::Display for Point {\n    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        write!(f, \"({}, {})\", self.x, self.y)\n    }\n}", "Cài trait Display để in bằng {}"),
+            e("generic", "fn largest<T: PartialOrd + Copy>(xs: &[T]) -> T", "Hàm generic có ràng buộc trait"),
+            e("arc-mutex", "let n = Arc::new(Mutex::new(0));\n*n.lock().unwrap() += 1;", "Chia sẻ dữ liệu có khóa giữa các luồng"),
+            e("thread", "let h = std::thread::spawn(move || work());\nh.join().unwrap();", "Chạy việc trên luồng khác rồi đợi"),
+            e("test-mod", "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn works() { assert_eq!(2 + 2, 4); }\n}", "Khung module test"),
+            e("lifetime", "fn first<'a>(a: &'a str, b: &str) -> &'a str", "Chú thích vòng đời cho tham chiếu trả về"),
+        ],
+    },
+    Sheet {
+        id: "python",
+        name: "Python",
+        icon: "terminal",
+        entries: &[
+            e("venv", "python -m venv .venv", "Tạo môi trường ảo trong thư mục .venv"),
+            e("activate", ".venv\\Scripts\\activate   # Windows\nsource .venv/bin/activate  # Linux, macOS", "Kích hoạt môi trường ảo"),
+            e("pip-install", "pip install -r requirements.txt", "Cài các thư viện trong requirements.txt"),
+            e("pip-freeze", "pip freeze > requirements.txt", "Ghi danh sách thư viện đang cài"),
+            e("http-server", "python -m http.server 8000", "Phục vụ thư mục hiện tại qua HTTP"),
+            e("json-tool", "python -m json.tool data.json", "Định dạng đẹp một tệp JSON"),
+            e("main", "if __name__ == \"__main__\":\n    main()", "Chỉ chạy khi tệp được chạy trực tiếp"),
+            e("fstring", "f\"{name!r} has {total:,.2f} ({ratio:.1%})\"", "f-string: repr, phân cách nghìn, phần trăm"),
+            e("list-comp", "[x * 2 for x in xs if x > 0]", "Tạo list bằng biểu thức gọn"),
+            e("dict-comp", "{k: v for k, v in pairs if v is not None}", "Tạo dict bằng biểu thức gọn"),
+            e("enumerate", "for i, item in enumerate(items, start=1):", "Lặp kèm số thứ tự"),
+            e("zip", "for a, b in zip(xs, ys, strict=True):", "Lặp song song hai danh sách (báo lỗi nếu khác độ dài)"),
+            e("sorted", "sorted(users, key=lambda u: (u.age, u.name), reverse=True)", "Sắp xếp theo nhiều khoá"),
+            e("with-open", "with open(\"a.txt\", encoding=\"utf-8\") as f:\n    lines = f.read().splitlines()", "Đọc tệp văn bản, tự đóng tệp"),
+            e("pathlib", "from pathlib import Path\nfor p in Path(\".\").rglob(\"*.py\"):\n    print(p)", "Duyệt tệp đệ quy bằng pathlib"),
+            e("try", "try:\n    x = int(s)\nexcept ValueError as e:\n    print(e)\nfinally:\n    cleanup()", "Bắt lỗi và dọn dẹp"),
+            e("dataclass", "from dataclasses import dataclass\n\n@dataclass\nclass Point:\n    x: float\n    y: float = 0.0", "Lớp dữ liệu tự sinh __init__, __repr__, __eq__"),
+            e("typing", "def find(xs: list[int], v: int) -> int | None:", "Gợi ý kiểu cho tham số và kết quả"),
+            e("counter", "from collections import Counter\nCounter(words).most_common(3)", "Đếm và lấy 3 phần tử nhiều nhất"),
+            e("defaultdict", "from collections import defaultdict\ngroups = defaultdict(list)", "Dict tự tạo giá trị mặc định"),
+            e("json", "import json\ndata = json.loads(text)\ntext = json.dumps(data, ensure_ascii=False, indent=2)", "Đọc và ghi JSON, giữ nguyên tiếng Việt"),
+            e("datetime", "from datetime import datetime\ndatetime.now().strftime(\"%Y-%m-%d %H:%M\")", "Ngày giờ hiện tại thành chuỗi"),
+            e("argparse", "import argparse\nap = argparse.ArgumentParser()\nap.add_argument(\"path\")\nargs = ap.parse_args()", "Đọc tham số dòng lệnh"),
+            e("requests", "import requests\nr = requests.get(url, timeout=10)\nr.raise_for_status()\ndata = r.json()", "Gọi HTTP GET và đọc JSON (cần cài requests)"),
+            e("pytest", "pytest -q -k \"parse and not slow\"", "Chạy test pytest theo biểu thức tên"),
+            e("asyncio", "import asyncio\nasync def main():\n    await asyncio.gather(job(1), job(2))\nasyncio.run(main())", "Chạy nhiều tác vụ bất đồng bộ cùng lúc"),
+        ],
+    },
+    Sheet {
+        id: "sql-window",
+        name: "SQL: hàm cửa sổ",
+        icon: "table",
+        entries: &[
+            e("row-number", "ROW_NUMBER() OVER (ORDER BY created_at)", "Đánh số thứ tự liên tục 1, 2, 3…"),
+            e("partition", "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC)", "Đánh số lại từ 1 trong từng nhóm"),
+            e("rank", "RANK() OVER (ORDER BY score DESC)", "Xếp hạng, bằng điểm thì cùng hạng và bỏ số (1, 1, 3)"),
+            e("dense-rank", "DENSE_RANK() OVER (ORDER BY score DESC)", "Xếp hạng không bỏ số (1, 1, 2)"),
+            e("ntile", "NTILE(4) OVER (ORDER BY total)", "Chia thành 4 nhóm gần bằng nhau (tứ phân vị)"),
+            e("percent-rank", "PERCENT_RANK() OVER (ORDER BY total)", "Vị trí tương đối từ 0 đến 1"),
+            e("lag", "LAG(total, 1, 0) OVER (ORDER BY day)", "Giá trị của dòng trước (mặc định 0)"),
+            e("lead", "LEAD(total) OVER (ORDER BY day)", "Giá trị của dòng sau"),
+            e("first-value", "FIRST_VALUE(price) OVER (PARTITION BY item ORDER BY day)", "Giá trị đầu tiên trong nhóm"),
+            e("last-value", "LAST_VALUE(price) OVER (PARTITION BY item ORDER BY day\n  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", "Giá trị cuối nhóm; cần khung cả nhóm"),
+            e("running-total", "SUM(amount) OVER (ORDER BY day ROWS UNBOUNDED PRECEDING)", "Tổng luỹ kế"),
+            e("moving-avg", "AVG(amount) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)", "Trung bình trượt 7 dòng"),
+            e("share", "amount * 100.0 / SUM(amount) OVER (PARTITION BY dept)", "Tỷ lệ phần trăm trong nhóm"),
+            e("count-over", "COUNT(*) OVER (PARTITION BY customer_id)", "Số dòng của nhóm, gắn vào từng dòng"),
+            e("top-n", "SELECT * FROM (\n  SELECT *, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn FROM emp\n) t WHERE rn <= 3;", "Lấy 3 dòng đầu của mỗi nhóm"),
+            e("dedupe", "DELETE FROM t WHERE id IN (\n  SELECT id FROM (\n    SELECT id, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn FROM t\n  ) x WHERE rn > 1\n);", "Xoá bản trùng, giữ dòng có id nhỏ nhất"),
+            e("named-window", "SELECT SUM(x) OVER w, AVG(x) OVER w FROM t\nWINDOW w AS (PARTITION BY g ORDER BY d);", "Đặt tên cửa sổ để dùng lại"),
+            e("range", "SUM(amount) OVER (ORDER BY day RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW)", "(PostgreSQL) Khung theo khoảng giá trị, không theo số dòng"),
+            e("filter", "COUNT(*) FILTER (WHERE status = 'paid') OVER (PARTITION BY customer_id)", "(PostgreSQL) Đếm có điều kiện trong cửa sổ"),
+            e("gaps", "day - CAST(ROW_NUMBER() OVER (ORDER BY day) AS int) AS grp", "Tìm chuỗi ngày liên tiếp (gaps and islands, PostgreSQL)"),
+        ],
+    },
+    Sheet {
+        id: "css-layout",
+        name: "CSS Flexbox / Grid",
+        icon: "sliders",
+        entries: &[
+            e("flex", "display: flex;", "Bật flexbox: con xếp thành hàng"),
+            e("direction", "flex-direction: column;", "Xếp con theo cột (row-reverse, column-reverse)"),
+            e("justify", "justify-content: space-between;", "Chia khoảng theo trục chính (center, flex-end, space-around, space-evenly)"),
+            e("align-items", "align-items: center;", "Căn theo trục phụ (stretch, flex-start, baseline)"),
+            e("center", "display: flex;\njustify-content: center;\nalign-items: center;", "Căn giữa cả hai chiều"),
+            e("wrap", "flex-wrap: wrap;", "Cho con xuống dòng khi hết chỗ"),
+            e("gap", "gap: 12px 16px;", "Khoảng cách giữa các con (hàng, cột), dùng cho cả flex và grid"),
+            e("grow", "flex: 1;", "Con giãn ra chiếm phần còn trống"),
+            e("flex-shorthand", "flex: 0 0 200px;", "Không giãn, không co, rộng 200px"),
+            e("min-width", "min-width: 0;", "Cho phép con flex co nhỏ hơn nội dung (sửa tràn chữ)"),
+            e("align-self", "align-self: flex-end;", "Căn riêng một con"),
+            e("order", "order: -1;", "Đổi thứ tự hiển thị của một con"),
+            e("push-right", "margin-left: auto;", "Đẩy con (và các con sau) sang phải"),
+            e("grid", "display: grid;\ngrid-template-columns: repeat(3, 1fr);", "Lưới 3 cột bằng nhau"),
+            e("auto-fill", "grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));", "Lưới tự chia số cột theo chiều rộng"),
+            e("areas", "grid-template-areas:\n  \"head head\"\n  \"side main\";\ngrid-template-columns: 240px 1fr;", "Đặt tên vùng cho bố cục trang"),
+            e("grid-area", "grid-area: main;", "Đặt phần tử vào vùng đã đặt tên"),
+            e("span", "grid-column: 1 / -1;", "Trải từ cột đầu tới cột cuối"),
+            e("span-n", "grid-column: span 2;", "Chiếm 2 cột"),
+            e("rows", "grid-template-rows: auto 1fr auto;", "Đầu, thân giãn, chân trang"),
+            e("place-items", "place-items: center;", "Căn giữa mọi ô của grid (align + justify)"),
+            e("place-self", "place-self: end center;", "Căn riêng một ô của grid"),
+            e("auto-flow", "grid-auto-flow: dense;", "Lấp chỗ trống bằng các phần tử sau"),
+            e("auto-rows", "grid-auto-rows: minmax(100px, auto);", "Chiều cao các hàng tự sinh"),
+            e("subgrid", "grid-template-columns: subgrid;", "Con dùng chung đường lưới với cha"),
+            e("container-query", "container-type: inline-size;\n@container (min-width: 600px) { .card { display: grid; } }", "Đổi bố cục theo chiều rộng khung chứa"),
+        ],
+    },
 ];
 
 // ---- end data ----
@@ -1211,26 +1765,26 @@ mod tests {
 
     #[test]
     fn search_ignores_marks_and_case() {
-        let git_status = find("git:status").unwrap();
+        let git_status = find("git:status", &[]).unwrap();
         for q in ["trạng thái", "trang thai", "TRANG THAI", "Trạng"] {
-            assert!(search(q).contains(&git_status), "{q}");
+            assert!(search(q, &[]).contains(&git_status), "{q}");
         }
     }
 
     #[test]
     fn search_needs_every_word_and_matches_snippets() {
-        let r = search("docker logs");
-        assert!(r.contains(&find("docker:logs").unwrap()));
+        let r = search("docker logs", &[]);
+        assert!(r.contains(&find("docker:logs", &[]).unwrap()));
         assert!(r.iter().all(|&(si, _)| SHEETS[si].id == "docker"), "every word must match");
-        assert!(search("kubectl port-forward").contains(&find("kubectl:port-forward").unwrap()));
-        assert!(search("404").contains(&find("http-status:404").unwrap()));
-        assert!(search("zzzz qqqq").is_empty());
-        assert!(search("   ").is_empty());
+        assert!(search("kubectl port-forward", &[]).contains(&find("kubectl:port-forward", &[]).unwrap()));
+        assert!(search("404", &[]).contains(&find("http-status:404", &[]).unwrap()));
+        assert!(search("zzzz qqqq", &[]).is_empty());
+        assert!(search("   ", &[]).is_empty());
     }
 
     #[test]
     fn search_groups_by_sheet_with_snippet_matches_first() {
-        let r = search("log");
+        let r = search("log", &[]);
         let mut sheets: Vec<usize> = r.iter().map(|x| x.0).collect();
         sheets.dedup();
         let mut sorted = sheets.clone();
@@ -1261,19 +1815,19 @@ mod tests {
                 assert_eq!(e.code.trim(), e.code, "{id}: snippet has outer spaces");
                 assert!(entry_ids.insert(id.clone()), "duplicate id {id}");
                 assert!(codes.insert(e.code), "{id}: same snippet twice in {}", s.id);
-                assert_eq!(find(&id), Some((SHEETS.iter().position(|x| x.id == s.id).unwrap(), s.entries.iter().position(|x| x.key == e.key).unwrap())));
+                assert_eq!(find(&id, &[]), Some((SHEETS.iter().position(|x| x.id == s.id).unwrap(), s.entries.iter().position(|x| x.key == e.key).unwrap())));
             }
         }
-        assert_eq!(SHEETS.len(), 13);
+        assert_eq!(SHEETS.len(), 17);
     }
 
     #[test]
     fn view_lists_sheet_favourites_or_results() {
-        assert_eq!(view(Pick::Sheet(1), "", &[]).len(), SHEETS[1].entries.len());
+        assert_eq!(view(Pick::Sheet(1), "", &[], &[]).len(), SHEETS[1].entries.len());
         let favs = vec!["ssh:connect".to_string(), "no:such".to_string(), "git:status".to_string()];
-        assert_eq!(view(Pick::Favorites, "", &favs), vec![find("ssh:connect").unwrap(), find("git:status").unwrap()]);
-        assert_eq!(view(Pick::Favorites, "cherry", &favs), search("cherry"));
-        assert!(view(Pick::Sheet(99), "", &[]).is_empty());
+        assert_eq!(view(Pick::Favorites, "", &favs, &[]), vec![find("ssh:connect", &[]).unwrap(), find("git:status", &[]).unwrap()]);
+        assert_eq!(view(Pick::Favorites, "cherry", &favs, &[]), search("cherry", &[]));
+        assert!(view(Pick::Sheet(99), "", &[], &[]).is_empty());
     }
 
     #[test]
@@ -1287,7 +1841,7 @@ mod tests {
 
     #[test]
     fn saved_round_trips_and_cleans_up() {
-        let s = Saved { version: 1, favorites: vec!["git:status".into(), "future:entry".into()], sheet: "fav".into() };
+        let s = Saved { version: 2, favorites: vec!["git:status".into(), "future:entry".into()], sheet: "fav".into(), custom: vec![Custom { key: "a1".into(), code: "ls".into(), desc: "x".into() }] };
         assert_eq!(from_json(&to_json(&s)).unwrap(), s);
         let s = from_json("\u{feff}{\"favorites\":[\"a:b\",\"a:b\",\"\",\"c:d\"]}").unwrap();
         assert_eq!(s.favorites, vec!["a:b".to_string(), "c:d".to_string()]);
@@ -1300,5 +1854,101 @@ mod tests {
         assert_eq!(short("git status"), "git status");
         assert_eq!(short("BEGIN;\nCOMMIT;"), "BEGIN;…");
         assert_eq!(short(&"x".repeat(80)).chars().count(), 61);
+    }
+
+    fn own() -> Vec<Custom> {
+        vec![
+            Custom { key: "a".into(), code: "npm run dev -- --port 5174".into(), desc: "Chạy máy chủ phát triển".into() },
+            Custom { key: "b".into(), code: "git log --author=me".into(), desc: "".into() },
+        ]
+    }
+
+    #[test]
+    fn custom_entries_are_found_listed_and_searched() {
+        let c = own();
+        assert_eq!(find("custom:b", &c), Some((custom_si(), 1)));
+        assert_eq!(find("custom:zz", &c), None);
+        let it = item(&c, custom_si(), 0).unwrap();
+        assert!(it.custom);
+        assert_eq!(it.id, "custom:a");
+        assert!(item(&c, custom_si(), 5).is_none());
+        assert_eq!(view(Pick::Custom, "", &[], &c), vec![(custom_si(), 0), (custom_si(), 1)]);
+        // The user's entries come after every built-in sheet in the results.
+        let r = search("may chu phat trien", &c);
+        assert_eq!(r, vec![(custom_si(), 0)]);
+        let r = search("git log", &c);
+        assert_eq!(r.last(), Some(&(custom_si(), 1)));
+        assert!(r.iter().any(|x| SHEETS[x.0.min(SHEETS.len() - 1)].id == "git"));
+        // Starred own entries show in the favourites.
+        let favs = vec!["custom:b".to_string(), "git:status".to_string()];
+        assert_eq!(view(Pick::Favorites, "", &favs, &c), vec![(custom_si(), 1), find("git:status", &[]).unwrap()]);
+    }
+
+    #[test]
+    fn upsert_adds_edits_and_validates() {
+        let mut c = Vec::new();
+        assert_eq!(upsert(&mut c, None, "  \n ", "x", 1), Err("Đoạn mã đang trống"));
+        let k = upsert(&mut c, None, "\nls -la  \n", "  liệt kê\n tệp ", 255).unwrap();
+        assert_eq!(k, "ff");
+        assert_eq!(c[0], Custom { key: "ff".into(), code: "ls -la".into(), desc: "liệt kê tệp".into() });
+        // Same seed: a new key all the same.
+        let k2 = upsert(&mut c, None, "pwd", "", 255).unwrap();
+        assert_eq!(k2, "ff-2");
+        assert_eq!(upsert(&mut c, Some("ff"), "ls", "d", 9).unwrap(), "ff");
+        assert_eq!((c.len(), c[0].code.as_str(), c[0].desc.as_str()), (2, "ls", "d"));
+        // An unknown key adds a new entry.
+        upsert(&mut c, Some("nope"), "whoami", "", 1).unwrap();
+        assert_eq!(c.len(), 3);
+        // Indentation inside a snippet is kept.
+        upsert(&mut c, None, "a:\n  b", "", 2).unwrap();
+        assert_eq!(c[3].code, "a:\n  b");
+    }
+
+    #[test]
+    fn remove_custom_drops_its_star() {
+        let mut c = own();
+        let mut favs = vec!["custom:a".to_string(), "git:status".to_string()];
+        assert!(remove_custom(&mut c, &mut favs, "a"));
+        assert_eq!(c.len(), 1);
+        assert_eq!(favs, vec!["git:status".to_string()]);
+        assert!(!remove_custom(&mut c, &mut favs, "a"));
+    }
+
+    #[test]
+    fn saved_custom_is_cleaned() {
+        let s = from_json(r#"{"custom":[{"key":"x","code":"a"},{"key":"x","code":"b"},{"code":"  "},{"key":"","code":"c"},{"key":"p:q","code":"d"}]}"#).unwrap();
+        let codes: Vec<&str> = s.custom.iter().map(|c| c.code.as_str()).collect();
+        assert_eq!(codes, vec!["a", "b", "c", "d"]);
+        let keys: HashSet<&str> = s.custom.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys.len(), 4);
+        assert!(s.custom.iter().all(|c| !c.key.is_empty() && !c.key.contains(':')));
+        // An older file without own entries still loads.
+        assert!(from_json(r#"{"version":1,"favorites":["git:status"]}"#).unwrap().custom.is_empty());
+    }
+
+    #[test]
+    fn highlight_finds_matches_ignoring_marks() {
+        let ws = words("trang thai");
+        let text = "Xem trạng thái ngắn";
+        let r = highlight_ranges(text, &ws);
+        let parts: Vec<&str> = r.iter().map(|x| &text[x.clone()]).collect();
+        assert_eq!(parts, vec!["trạng", "thái"]);
+        // Overlapping words merge into one range.
+        let r = highlight_ranges("git status", &words("git status gi"));
+        assert_eq!(r, vec![0..3, 4..10]);
+        assert_eq!(highlight_ranges("GIT", &words("git")), vec![0..3]);
+        // Decomposed marks stay inside the match.
+        let d = "Nha\u{301}nh x";
+        assert_eq!(&d[highlight_ranges(d, &words("nhanh"))[0].clone()], "Nha\u{301}nh");
+        assert!(highlight_ranges("abc", &[]).is_empty());
+        assert!(highlight_ranges("ab", &words("abc")).is_empty());
+        assert_eq!(highlight_ranges("aaaa", &words("aa")), vec![0..4]);
+    }
+
+    #[test]
+    fn new_key_skips_used_ones() {
+        let c = vec![Custom { key: "a".into(), ..Default::default() }, Custom { key: "a-2".into(), ..Default::default() }];
+        assert_eq!(new_key(&c, 10), "a-3");
+        assert_eq!(new_key(&c, 11), "b");
     }
 }
