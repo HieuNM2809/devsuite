@@ -2,6 +2,101 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 6 and the audit fixes
+
+Changes made after the build described in the next entry. The version number has not been raised yet.
+
+### Native app: all tools
+- **Settings files are never wiped.** If `native.json` cannot be read or parsed, it is copied to `native.json.bad-<time>`, nothing is written over it, and a red banner offers **Reload** [*Đọc lại*] or **Overwrite** [*Ghi đè*]. The same rule now covers the settings of Git, Code, OneDrive, Mermaid, Calendar, Toolbox and its pages, Database production markers and saved queries, and Elasticsearch connections. A broken file is set aside as `.bad-<time>`; a file that is locked or unreadable is simply not written that run.
+- **Saves are atomic everywhere:** a temporary file with its own name, flushed to disk, then renamed. A crash or full disk leaves the old file or the new one, never half of one. The rename is retried briefly when an antivirus or OneDrive holds the file.
+- **Backups:** secret-looking Terminal profile variables are left out of the OneDrive backup (restore takes them from this PC); files over 64 MB are skipped so a backup can always be restored; restart after a restore waits until the app has fully closed.
+- **Less CPU while idle:** spinners, skeletons, toasts and the lock screen no longer redraw the window non-stop, and most auto-refreshes pause while the window is minimised.
+- **Readable status colours:** green, amber and red text keeps 4.5:1 contrast in every theme. Buttons are 30 px high, and destructive confirmations use one red button style.
+- **Backend calls never hang:** a crash in a background call becomes an error instead of an endless "loading", calls time out, and error messages mask passwords and tokens.
+- Vietnamese spelling in the UI is now consistent: *Xoá*, *Huỷ*, *Sao chép*, *Làm mới*.
+
+### Native app: command palette, shortcuts sheet and notifications
+- **Palette:** start the query with `>` to search only commands and settings. Ctrl+Shift+C copies the selected item's path (or name). Remove a recent entry with Delete or its ×. Hover the footer for all palette keys.
+- **F1 sheet:** new groups for the palette, Linux and Elasticsearch, more API and Calendar keys. Esc clears the filter before closing.
+- **Notifications:** filter by kind (all, errors, success, info) and by text, copy all, copy one. **Clear all** takes a second click. Notes from an earlier day show their date.
+
+### Native app: Terminal
+- **New:** closing a tab that is running a command, or a live SSH or AI session, asks first. **Reopen closed tab** (tab menu, or the button on the empty page). Tab menu: duplicate, move left / right, close others, close tabs to the right. Ctrl+Tab / Ctrl+Shift+Tab switch tabs. When scrolled back, a pill shows how many lines back you are; click it or press Ctrl+Shift+End to go to the end.
+- **Fixed (security):** pasted text can no longer end a bracketed paste early and run the rest as typed keys. SSH targets are checked (no leading `-`, no spaces). Built-in shells start from their full system paths, and relative `PATH` folders are skipped. A dropped file name with quotes is quoted safely for PowerShell. New tabs and agents start in the folder reported by DevSuite's own shell hook, so program output cannot choose it.
+- **Fixed:** a broken `native-terminal.json` is no longer replaced by defaults.
+
+### Native app: Code
+- **New:** **Discard changes** per file in Source Control (tracked files go back to HEAD; new files go to the Recycle Bin). The search panel can clear results, collapse / expand all, and copy paths, `path:line:col` and lines. **Copy relative path** in the Source Control menu. The commit button shows *Committing…*.
+- **Fixed (data loss):** a failed commit or a failed save from the close dialog no longer drops your edits. Explorer **Delete** sends items to the Recycle Bin in the background and keeps unsaved tabs open. Saves keep the file's attributes and permissions.
+- **Fixed:** a slow older search no longer replaces newer results; a failed `git status` shows the error instead of "Loading…"; case-only renames work and invalid names are explained; auto-save timers no longer keep the window busy.
+
+### Native app: Git
+- **New:** the view refreshes when the window gets focus back. Merge editor: **Alt+1 … Alt+4** pick ours / theirs / both / both (theirs first), **Ctrl+S** saves, copy buttons on each side, **Clear all picks** [*Bỏ chọn hết*], and a shortcut card.
+- **Fixed (security):** unsafe submodule paths (absolute, UNC, `..`) are ignored. Branch, tag, rename and remote names are checked against git's rules, a leading `-` is refused, and clone passes `--` before the URL.
+- **Fixed (data loss):** a history rewrite re-checks the repository right before it starts, and **Abandon, back to <branch>** keeps unstaged edits. The merge editor writes the whole file or nothing, asks if the file changed elsewhere, keeps an unclosed conflict's base text and keeps the file's line endings. **Add to .gitignore** keeps the file's encoding and line endings.
+- **Fixed:** closing a tab asks while a command runs or the merge editor has unsaved work; closing a tab on the left no longer switches repository; F5 no longer stacks refreshes.
+
+### Native app: Database and Elasticsearch
+- **Database, new:** rows per page (100 / 200 / 500 / 1000), type a page number to jump there, **Ctrl+/** toggles comments in the query editor.
+- **Database, fixed:** changing page or refreshing no longer throws away unsaved cell edits. Filter values such as `nan` or `-007` are quoted. Deleting a saved query asks first. Query editors are written to disk on exit.
+- **Database, fixed (safety):** more statements count as writes for the production guard (EXEC, DO, COPY, LOAD, `SELECT … INTO`, `EXPLAIN ANALYZE`, VACUUM and others). If the production markers file is broken, every connection asks before a write. `DEVSUITE_NATIVE_DB_ENV` can never relabel a production connection.
+- **Elasticsearch, new:** console **Ctrl+I** formats the request body, **Ctrl+/** comments lines, **Ctrl+↑ / Ctrl+↓** jump between requests, **cURL** copies the selected requests as `curl` commands, and a keyboard button lists the console keys.
+- **Elasticsearch, fixed:** console edits made from another view, or just before closing, are saved. Large answers are no longer rebuilt on every frame. A connection file that cannot be read is never overwritten. Auto-refresh pauses while minimised.
+
+### Native app: API
+- **New:** export a collection or folder as Postman v2.1 (right-click). OAuth 2.0 auth is kept when importing. Tests and captures accept full JSONPath (`$..id`, `items[*].n`, `items[-1]`). The sidebar search matches the method too, hides folders with no match, and Esc clears it. **Copy URL** in the request menu. Enter saves in Save As.
+- **New:** the API screens are now in Vietnamese, with method and status colours readable in every theme.
+- **Fixed (security):** `native-api-history.json` masks passwords in URLs, secret query parameters, secret params, form fields and JSON keys, and OAuth token replies.
+- **Fixed:** two saves at once can no longer undo each other; a new response no longer shows the previous body; `CURL` and `curl.exe` imports work and a bad command leaves no empty tab; `200` vs `200.0` checks agree; a malformed JSON path fails. Live WebSocket / SSE streams stop redrawing the window while the page is hidden.
+
+### Native app: Linux, OneDrive, Mermaid, Calendar
+- **Linux, new:** Ctrl+1 … Ctrl+6 switch tabs, a keyboard button lists the shortcuts, Ctrl+Enter / Esc in the server form, a Docker filter (Ctrl+F) and a copy-ID button per container.
+- **Linux, fixed:** user and host are checked before an SSH window opens (no shell or option injection). Several confirmed actions can run at once. Ports outside 1–65535 are refused. Deleting a saved command or clearing history takes two clicks. Esc clears every filter box.
+- **OneDrive, new:** Esc cancels a pending cut.
+- **OneDrive, fixed (data loss):** copying other text now ends a cut, so a later Ctrl+V cannot move the cut files. Two sources with the same name are refused. An existing `*.devsuite-part` file is never overwritten. A folder can no longer be pasted into itself through a short name, junction or `.\`.
+- **Mermaid, new:** + / − zoom, 0 fits, 1 shows actual size (outside text boxes). **Copy Mermaid code** in the Share menu.
+- **Mermaid, fixed (data loss):** New, Open, Recent, Sample and opening from Code or OneDrive ask before dropping unsaved changes; saving over a file changed on disk asks; Clear history asks; Replace all keeps the old text in History. A dead render worker no longer leaves "Đang vẽ…" forever, and a bad colour no longer crashes it.
+- **Calendar, new:** the lunar popup is an almanac: the selected day's solar term (*tiết khí*), auspicious hours (*giờ hoàng đạo*) and holidays, with a copy button, plus an **Upcoming** [*Sắp tới*] list of the next holidays with a countdown.
+- **Calendar, fixed:** a touchpad swipe turns one month at a time; navigation stays within 1900–2100; clicking a day opens the browser when the embedded view failed.
+
+### Native app: Gõ Việt
+- **New:** the converter has **Decomposed → precomposed** and **Precomposed → decomposed** (NFD ⇄ NFC), a one-step **Undo** [*Hoàn tác*] and a Clear button.
+- **Fixed:** keys typed by other programs (password managers, remote or on-screen keyboards) end the current word, so the hook never deletes text it did not type. Digits no longer expand abbreviations (`ko1` stays `ko1`). `Ww` keeps the capital (`Wwindows` → `Windows`). Text with separate accent marks converts correctly.
+
+### Native app: Code syntax colours
+- New colour roles: string escapes, regex literals, CSS selectors and values, C / C++ / C# preprocessor lines, Batch variables and labels.
+- About 70 more file extensions and names map to the nearest highlighter (Zig, Elixir, Julia, Perl, shaders, ERB, Jinja, Sass and more).
+- Fixed: comments right after a number, Bash here-strings, `url(//…)` in CSS, C++ digit separators, `.5` and `-1px`.
+
+### Native app: Toolbox pages
+- **JSON:** tree search (Ctrl+F, Enter / Shift+Enter, Esc), Ctrl+O / Ctrl+S, **Save…** for generated code. Fixed freezes on long lines, big CSV and large copies; saves are atomic and off the UI thread; the big viewer no longer steals pastes meant for other fields.
+- **Regex:** use the Replace result as the new test text (with undo). Only one search runs at a time; Clear can be undone.
+- **Programmer calculator:** `n!`, `fact`, `ncr`, `npr`, `cbrt`, `log2`, `trunc`, `sign`, `asin` / `acos` / `atan` / `atan2`, `deg`, `rad`, `popcnt`, `rol` / `ror` and RoL / RoR buttons. Fixed `-0` in the IEEE-754 tab.
+- **Encoding and hashes:** SHA-384, CRC-32 and an SRI (`sha384-…`) row; the compare box accepts SRI strings. Dropping a file switches to file hashing.
+- **Code formatter:** **Detect** [*Nhận dạng*] (Ctrl+Shift+F) picks the mode from the content, **Undo** [*Hoàn tác*] (Ctrl+Z) restores the input after Sample, Clear, Swap or Open, drag and drop a file.
+- **Fake data:** a **Character pattern** [*Mẫu ký tự*] column (`#` digit, `@` lower, `^` upper, `*` either, e.g. `ORD-####-^^`) and Ctrl+Z after deleting columns or loading a preset. Values like `007` keep their zeros.
+- **Units:** Alt+↑ / Alt+↓ step through categories; a warning below absolute zero.
+- **Time:** a city search popup (by name or offset such as `+7`), 30 more cities, copy the world clock, click a meeting-planner hour to copy it for every city, Excel / .NET ticks / FILETIME rows. Far-future years no longer crash the page.
+- **Text:** **Squeeze spaces** [*Gộp khoảng trắng*] line tool and drop a text file to load it. Windows line endings are kept.
+- **Unicode:** a shortcut tooltip; edits made while a big text is analysed are no longer lost.
+- **Network:** `mailto:`, `tel:`, `javascript:` and `file:` links are read correctly; the merge list has undo.
+- **Text compare:** copy a change to the left or right (Alt+← / Alt+→) and save an edited file back. UTF-16 files open.
+- **Markdown:** Enter continues lists, quotes and tasks; Tab / Shift+Tab nest list items; the **H** button picks a heading level; preview checkboxes can be clicked; pasting a URL over selected text makes a link; drop a `.md` file to open it or an image to link it; preview links to `.md` files open them. Fixed an image reload loop and kept the draft safe on exit and when its file is broken.
+- **CSV table:** save back to the file (Ctrl+S, Ctrl+Shift+S save as; delimiter, line endings and BOM kept), block selection (Shift+arrows, drag, Ctrl+A) with copy, cut, clear and sum / average, redo (Ctrl+Y), find and replace (Ctrl+H), Ctrl+arrow to the table edge. Fixed: pasted blank cells shifting rows, and exports clearing the "unsaved" flag.
+- **Notes:** renaming a note updates `[[links]]` to it; delete a single trash item forever; word count. A failed save is retried and written on close.
+- **Snippets:** favourites (★ filter, Ctrl+Shift+S). An unreadable library shows **Retry** / **Start a new library** and is never overwritten.
+- **Timers:** Pomodoro **S** skips the phase, separate auto-start for breaks and work, *Done at HH:MM* for running timers, pause / resume all countdowns.
+- **Cheat sheets:** right-click an entry to copy, star or copy a built-in into your own sheet; F2 edits and Delete deletes your entries; import and export your entries as JSON.
+- **System monitor:** a read-only **Startup** tab (Run, RunOnce and Startup folders; Ctrl+F, Ctrl+C, F5).
+- **Log viewer:** a time range (From / To) and a level chart over time; click a column to filter to that span.
+- **Environment variables:** the system PATH (read-only), **Export .env…** and **Import .env…** with a review of the differences. Variables that can change how programs start (`NODE_OPTIONS`, `LD_PRELOAD`, `GIT_SSH`, …) start unticked with a warning. The backup holds only the rows being written.
+- **Colours:** **Import from text** finds every colour code in pasted CSS, SCSS, Tailwind or JSON. Ctrl+V pastes a colour, Ctrl+Shift+C copies the hex code, Ctrl+Shift+S saves it.
+- **Images:** redo (Ctrl+Y / Ctrl+Shift+Z), Ctrl+Shift+C copies the image, the batch tab lists failed files. Undo memory is capped, saves are atomic, and huge SVGs open scaled down.
+- **QR codes:** **Copy SVG code**. Wi-Fi passwords and one-time-password (`otpauth://`) codes are never kept in the history.
+
+### How this was checked
+Every change was compile-checked against this branch, and new logic has unit tests. None of the UI changes in this entry has been tried in a running app yet.
+
 ## Unreleased (after 0.2.0)
 
 Built as `dist\DevSuite-0.2.0-setup.exe`. The version number has not been raised yet.

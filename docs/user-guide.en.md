@@ -28,9 +28,17 @@ Every tool keeps its state while you switch: open files, terminal sessions, quer
 - Own windows open again on the next start, at the place and size they had.
 - Ctrl+Alt+L locks DevSuite from an own window too. While DevSuite is locked, own windows are hidden; they come back after unlocking.
 
+**Command palette, shortcuts and notifications (native app):**
+
+- In the command palette (Ctrl+K), start with `>` to search only commands and settings. **Ctrl+Shift+C** copies the selected item's path (or its name). With the box empty, **Delete** (or the × that shows on hover) removes a recent entry. Hover the footer to see every palette key.
+- **F1** lists the shortcuts of every tool. Type to filter; Esc clears the filter first, then closes.
+- The notification panel filters by kind (all, errors, success, info) and by text, copies one note or all of them, and needs a second click for **Clear all** [*Xoá hết*]. A note from an earlier day shows its date.
+
+**If a settings file is damaged (native app):** DevSuite never writes over a settings file it cannot read. A file that does not parse is copied next to itself as `<name>.bad-<time>` and the tool starts with its defaults; a file that is locked or unreadable is left alone for that run. For the main `native.json`, a red banner above the tools offers **Reload** [*Đọc lại*] (after you fix or restore the file) or **Overwrite** [*Ghi đè*] (the `.bad` copy stays).
+
 ---
 
-## 1. Database (Navicat-style)
+## 1. Database
 
 The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis and Elasticsearch/OpenSearch.
 
@@ -64,18 +72,24 @@ The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQ
   | Ctrl+C / Ctrl+Shift+C | Copy the selected cells / with the column names |
   | Shift+Enter | Show the cell's value |
   | Ctrl+D | Show / hide the row detail panel |
+  | Ctrl+/ | Comment / uncomment the lines under the cursor or selection |
 
 - Query history shows how long each run took and how many rows it returned, or its error.
+- In a table's data view, the footer picks **rows per page** (100, 200, 500 or 1000); click the page number to type the page to go to. Changing page or refreshing never throws away unsaved cell edits: save or discard them first.
+- **Production connections:** a statement that writes (including `EXEC`, `COPY`, `SELECT … INTO` and `EXPLAIN ANALYZE`) asks first. If the file that marks production connections cannot be read, every connection asks before a write until it is fixed.
+- Deleting a saved query asks first, in the row itself.
 - **Elasticsearch, more:**
   - The search page has a **query builder** (Ctrl+B): rows of field, operator and value joined by AND or OR. The bool query is shown before it is applied; you can copy it or open it in the Console (it is not run there).
   - **Saved searches** per connection. Deleting one takes a second click.
   - **Overview** and **Nodes** can refresh on their own at an interval you pick (read-only requests), and show the time of the last update.
   - The mapping tree shows field types. Click a field to copy its path; right-click to copy the path or type, or to send the field to the query builder.
   - The document pane can copy the `GET` request of the document.
+  - **Console keys:** **Ctrl+I** (or **Format** [*Định dạng*]) formats the JSON body of the request at the cursor or of the selected ones, **Ctrl+/** comments the selected lines with `#`, **Ctrl+↑ / Ctrl+↓** jump to the previous / next request, and **cURL** copies the selected requests as `curl` commands (`$ES_URL` stands for the cluster address). The keyboard icon in the console toolbar lists them.
+  - Console edits are saved from any view and when the tab closes. Auto refresh pauses while the window is minimised.
 
 Connections are shared with the standalone Strata app.
 
-## 2. API (Postman-style)
+## 2. API
 
 The API tool is Relay. It opens already signed in, so there is no login screen. DevSuite keeps its own local account.
 
@@ -105,7 +119,13 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
   | Ctrl+L | Go to the URL box |
   | F3 / Shift+F3 | Next / previous match when searching the response |
 
-## 3. Code (VS Code-style)
+- Right-click a collection or folder for **Export to Postman v2.1…** [*Xuất ra Postman v2.1…*]. WebSocket and SSE requests are left out, and the message says so. OAuth 2.0 settings are kept when a Postman collection is imported.
+- Tests and captures accept JSONPath such as `$..id`, `items[*].n`, `items[-1]` and `['a.b']`. A malformed path fails the check.
+- The sidebar search also matches the method (for example `post`), hides folders with no match, and shows everything inside a folder whose name matches. Esc clears it.
+- The request's right-click menu has **Copy URL** [*Sao chép URL*]. In **Save As**, Enter saves.
+- The history file (`native-api-history.json`) masks passwords in URLs, secret query parameters, params and form fields, secret JSON keys and OAuth token replies. The history shown in the app is unchanged.
+
+## 3. Code
 
 - **Open folder** shows the Explorer. Recent folders are listed on the welcome screen. **Ctrl+O** opens a single file and **Ctrl+N** creates a new one.
 - **Ctrl+P** opens a file quickly. **Ctrl+Shift+P** opens the command palette. **Ctrl+Shift+F** searches and replaces in the whole folder.
@@ -117,6 +137,10 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - **In the native app:** `Ctrl+\` splits the editor into two groups (drag a tab across, or move it with Ctrl+Alt+arrows). **Ctrl+Shift+O** lists the symbols of the file (functions, types, Markdown headings) to jump to. **Replace all** in the folder first shows a preview per file with checkboxes. The **Open changes** [*Mở thay đổi*] button compares the file with HEAD side by side, including unsaved edits.
 - **Breadcrumbs (native app):** the path above the editor is clickable. A folder reveals it in the Explorer, the file name opens Go to Symbol, and the symbols around the caret jump to their place. Leading folders fold into "…" when the row is narrow.
 - **Ctrl+Shift+T** reopens the last closed tab at its old caret (also in the tab menu and the command palette). `Ctrl+Shift+\` jumps to the matching bracket and back. The tab menu has **Close tabs to the right** [*Đóng các tab bên phải*] and **Close saved tabs** [*Đóng các tab đã lưu*]; the palette has *View: close saved editors* [*View: Đóng các editor đã lưu*].
+- **Source Control (native app):** right-click a changed file for **Discard changes…** [*Huỷ thay đổi…*] (asks first): a tracked file goes back to HEAD, a new file goes to the Recycle Bin. Renames and conflicts are left to Git. The menu also has **Copy relative path** [*Copy đường dẫn tương đối*].
+- **Delete** in the Explorer (native app) moves items to the Recycle Bin and leaves tabs with unsaved changes open.
+- The search panel (native app) can clear its results and collapse or expand all files. Right-click a file to copy its path or open it, or a hit to copy the line or `path:line:col`.
+- If a commit or a save from the close dialog fails, the tab keeps your edits and stays open.
 
 ## 4. Git: code review first
 
@@ -135,9 +159,9 @@ Open a repository with **Open repository** or from Code ("Open in Git"). The Git
 
 Comments and "viewed" marks are saved per repository and range, so you can stop and come back.
 
-### Comparing changes (WebStorm-style diff viewer)
+### Comparing changes (side-by-side diff viewer)
 
-Every diff in the Git tool opens in a side-by-side comparison like WebStorm's **Show Diff**. This includes Review, Local Changes, commit details and file history.
+Every diff in the Git tool opens in a side-by-side comparison. This includes Review, Local Changes, commit details and file history.
 
 - The **old version is on the left and the new one on the right**, with syntax highlighting and word-level changes.
   - The titles above each side say which version it is: merge base, commit, *Index (staged)* or *Working tree*.
@@ -146,13 +170,13 @@ Every diff in the Git tool opens in a side-by-side comparison like WebStorm's **
 - **Two panes / One column** [*Hai bên / Một cột*] switches between side-by-side and inline layout.
 - **Ignore whitespace** [*Bỏ qua khoảng trắng*] hides changes that are only indentation or trailing spaces.
 - **Collapse unchanged** [*Thu gọn đoạn không đổi*] folds the parts that did not change.
-- **The working-tree side can be edited.** Fix a line right in the diff, as in WebStorm. Ctrl+S saves. Edits are also saved automatically when you open another file.
+- **The working-tree side can be edited.** Fix a line right in the diff. Ctrl+S saves. Edits are also saved automatically when you open another file.
 - In Review, issues are highlighted on their line with the message at the end of the line, a coloured dot in the gutter and a mark on the scrollbar. Comments appear as blocks under their line. To add one, click a line number or right-click → *Add review comment*.
 - **Compare / Git diff** [*So sánh / Diff git*] in the file header switches to the classic unified git diff. Use it to stage or discard single hunks. The choice is remembered.
 
 ### Analyze code before commit
 
-Like WebStorm's commit dialog, the **Analyze code** [*Phân tích code*] box under the commit message is ticked by default. When you press **Commit**, DevSuite checks only the **staged** lines with the same rules as Review: secrets, `debugger`, `console.log`, conflict markers, new TODOs and so on. If something is found, a dialog lists it with file, line and code. You can **Cancel**, **Review it** (opens Review of your working tree), or **Commit anyway**.
+The **Analyze code** [*Phân tích code*] box under the commit message is ticked by default. When you press **Commit**, DevSuite checks only the **staged** lines with the same rules as Review: secrets, `debugger`, `console.log`, conflict markers, new TODOs and so on. If something is found, a dialog lists it with file, line and code. You can **Cancel**, **Review it** (opens Review of your working tree), or **Commit anyway**.
 
 **Automatic checks include:**
 
@@ -195,6 +219,11 @@ Like WebStorm's commit dialog, the **Analyze code** [*Phân tích code*] box und
   | Ctrl+Shift+T | New tag at HEAD |
   | Esc | Close the viewer / clear the search box |
 
+- The view refreshes itself when the DevSuite window gets the focus back.
+- The branch, tag, remote and rename dialogs check the name as you type (git's rules, names already in use, no leading `-`) and say what is wrong under the field.
+- Closing a repository tab asks first while a command is running or the merge editor has unsaved work.
+- **Merge editor:** for the current conflict, **Alt+1** takes ours, **Alt+2** theirs, **Alt+3** both, **Alt+4** both with theirs first; **Ctrl+S** saves. Each side of a conflict has a copy button, **Clear all picks** [*Bỏ chọn hết*] starts over, and the keyboard button lists the keys. If the file was changed elsewhere since you opened it, saving asks first.
+
 ## 5. Terminal
 
 Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** and **WSL**, whichever are installed.
@@ -209,7 +238,10 @@ Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **G
 - **Tab colour:** the tab menu gives a tab a colour bar, or removes it.
 - A tab whose program rang the bell (BEL) and that you have not looked at since gets a marker.
 - **Save output to file…** [*Lưu output ra file…*] (tab or pane menu) saves the whole scrollback and screen as a text file named `terminal-<tab title>-<date>-<time>.txt` by default.
-- The info button on the tab bar lists the keys: Ctrl+Shift+T new tab, Ctrl+Shift+W close, Ctrl+= / Ctrl+- / Ctrl+0 font size, Ctrl+Shift+F find, Ctrl+Shift+P saved commands, Ctrl+Shift+↑ / ↓ jump between commands, Alt+Shift+D split, Ctrl+click opens a link.
+- The info button on the tab bar lists the keys: Ctrl+Shift+T new tab, Ctrl+Shift+W close, **Ctrl+Tab / Ctrl+Shift+Tab** next / previous tab, Ctrl+= / Ctrl+- / Ctrl+0 font size, Ctrl+Shift+F find, Ctrl+Shift+P saved commands, Ctrl+Shift+↑ / ↓ jump between commands, Alt+Shift+D split, Ctrl+click opens a link.
+- **Closing a busy tab** (a command still running, or a live SSH or AI session) asks first and lists what would stop.
+- **Reopen closed tab** [*Mở lại tab vừa đóng*], in the tab menu or on the empty page after the last tab closes, opens the last closed tab again with its shell, folder, name and colour. The tab menu also has **Duplicate tab**, **Move left** / **Move right**, **Close others** and **Close tabs to the right**.
+- When you scroll back, a pill shows how many lines back you are. Click it, or press **Ctrl+Shift+End**, to go to the end.
 - **AI agents:** the buttons on the right of the tab bar open **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** or **OpenCode** in a new tab, in the current tab's folder (right-click a button to pick another folder). A dimmed button means that CLI is not installed: clicking it opens a PowerShell tab with the install command typed in (for example `npm install -g @anthropic-ai/claude-code`) so you can review it and press Enter. **↻** checks again after installing.
 
 ## 6. Calendar
@@ -227,6 +259,7 @@ The tab shows **Google Calendar**, **Google Tasks** and **Google Keep** (notes) 
 - On the Calendar page, a view switcher (day, week, month, schedule) and a **New event** [*Sự kiện mới*] button.
 - The keyboard button lists the keys. While DevSuite has the keyboard (a click in the Google page takes it away): **R** or **F5** reload, **D / W / M / A** day, week, month or schedule view, **T** today, **N** or **C** new event. Ctrl+= / Ctrl+− / Ctrl+0 zoom the page even while the page has the keyboard. Click in the page to type there; Google's own shortcuts then work.
 - In a narrow window the buttons show only their icons.
+- **Lunar almanac:** under the grid of the lunar month popup, the selected day (or today) shows its solar and lunar dates, Can Chi, solar term (*tiết khí*), the six auspicious hours (*giờ hoàng đạo*) with their times, and its holidays; the copy button puts it all on the clipboard. **Upcoming** [*Sắp tới*] counts down to the next four holidays; click one to show it in the grid. The wheel or a touchpad swipe turns one month at a time, within 1900–2100.
 
 ## 7. Mermaid
 
@@ -238,7 +271,8 @@ A diagram editor: write Mermaid code on the left and see the diagram on the righ
 - **Copy SVG**, **Export SVG** and **Export PNG** (2× resolution, on the theme background).
 - Syntax errors show under the diagram, and the last good diagram stays visible.
 - Mermaid diagrams also render in Markdown previews in Code, and `.mmd` files from Code or OneDrive open here.
-- **In the native app:** **Ctrl+F** / **Ctrl+H** open a find bar over the editor (match highlights, match case, previous / next, replace, replace all). A **recent files** menu lists the `.mmd` files you opened or saved. The editor and preview can sit side by side or stacked, each with its own splitter. The error banner shows the line and column; click it to jump there. The samples menu has a filter box.
+- **In the native app:** **Ctrl+F** / **Ctrl+H** open a find bar over the editor (match highlights, match case, previous / next, replace, replace all). A **recent files** menu lists the `.mmd` files you opened or saved. The editor and preview can sit side by side or stacked, each with its own splitter. The error banner shows the line and column; click it to jump there. The samples menu has a filter box. Outside the text boxes, **+ / −** zoom, **0** fits and **1** shows the actual size. The Share menu has **Copy Mermaid code** [*Copy mã Mermaid*].
+- **Before losing work (native app):** New, Open, Recent, a sample, and opening a file from Code or OneDrive ask first when the open file has unsaved changes (save, discard or cancel). Saving over a file that changed on disk asks whether to overwrite or reload. **Replace all** keeps the old text in History, and clearing History asks first.
 
 ## 8. Linux: server administration over SSH
 
@@ -279,6 +313,11 @@ Right-click a server in the list to open a terminal, edit, duplicate, copy the `
 - **F5** refreshes. **Ctrl+F** goes to the open tab's filter, or to the server search.
 - Right-click a process to copy its command line or PID.
 - Lists say so when nothing matches, and a list that fails to load offers a retry.
+- **Ctrl+1 … Ctrl+6** switch between the server's tabs, and the keyboard button in the header lists all shortcuts. Esc clears any filter box.
+- In the server form, **Ctrl+Enter** saves and **Esc** cancels; Ctrl+Enter also saves in the saved-command editor. Ports outside 1–65535 are refused, and a save error shows inside the form.
+- The Docker list has a filter by name, image or ID (Ctrl+F), and each container has a button to copy its ID.
+- Several confirmed actions can run at once; each running line names its server. Deleting a saved command or clearing the history takes a second click.
+- The user and host are checked before an SSH window opens: only plain characters are accepted, so a saved server cannot inject a command.
 
 ## 9. OneDrive
 
@@ -307,6 +346,7 @@ If no OneDrive folder is found, install and sign in to the Windows OneDrive app,
 - With nothing selected, the details panel sums up the folder by sync state and shows the drive's free space.
 - **Rename** (F2) selects the name without the extension, warns about invalid or reserved Windows names as you type, and asks before changing the extension. An unchanged name does nothing.
 - The right-click menu also has **Open with…** (the Windows dialog) and **Copy name**.
+- **Cut and paste:** Esc with nothing selected cancels a pending cut. Copying any other text also ends a cut, so a later Ctrl+V cannot move the cut items by accident. A paste is refused when two items have the same name, or when a folder would land inside itself.
 
 ## 10. Arke (file explorer)
 
@@ -329,7 +369,7 @@ Small developer utilities, one page each, in the native app's sidebar. The list 
 | Group | Pages |
 |---|---|
 | Development [*Lập trình*] | JSON, programmer calculator, code formatter, fake data, encoding and hashes, unit converter, time and generators (timestamps, cron, UUID, passwords) |
-| Text [*Văn bản*] | Text tools, Unicode characters, regex tester, text compare, Markdown |
+| Text [*Văn bản*] | Text tools, Unicode characters, regex tester, text compare, Markdown, CSV table |
 | System [*Hệ thống*] | System monitor, log viewer, environment variables and PATH, network (IP/CIDR, DNS, port check) |
 | Design [*Thiết kế*] | Colours, images, QR codes |
 | Notes [*Ghi chép*] | Timers and Pomodoro, cheat sheets, notes and todos, snippets |
@@ -340,25 +380,33 @@ Small developer utilities, one page each, in the native app's sidebar. The list 
 - Each page remembers its work while DevSuite runs, and saves its settings to `native-tb-<name>.json` in the data folder (for example your notes, snippets, saved colours or timers).
 - Handy keys on the pages: F3 / Shift+F3 next / previous match (regex, log viewer), F7 / Shift+F7 next / previous change (text compare), Ctrl+Enter generate (fake data, time) or copy (snippets), Ctrl+N new note or snippet, Space / L / R start, lap and reset on the stopwatch.
 - Timers keep running while you use another tool, and show a toast when they end.
+- Many pages have a keyboard icon whose tooltip lists the page's shortcuts.
 
 ### What the pages can do
 
-- **Markdown** (new page): an editor with Markdown colours and a format bar (heading, bold, italic, strikethrough, code, link, quote, lists, checklist, table, rule), a live preview with synced scrolling and a draggable split (double-click resets it), a contents panel that moves both panes, word / character / line counts and reading time. Open and save `.md`, export HTML, copy HTML. The draft is kept between runs. Keys: Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+Shift+C copy HTML, Ctrl+B / Ctrl+I bold / italic, Ctrl+E code, Ctrl+K link, Ctrl+Shift+X strikethrough, Ctrl+Shift+8 list, Ctrl+Shift+L checklist.
-- **JSON:** a **Compare** [*So sánh*] tab diffs the document against a second one by path (objects by key, arrays by index, `1` equals `1.0`), with a filter, a copyable report and "show in tree". **Repair JSON** [*Sửa JSON*] fixes comments, single or curly quotes, bare keys, missing or trailing commas, `True` / `None` / `NaN`, numbers such as `+1`, `.5` or `0x1F`, and unclosed brackets. Also makes Go structs and JSON Schema, and copies a path as JavaScript or Python.
-- **Regex:** a **Line by line** [*Từng dòng*] tab tests each line (contains a match, or matches the whole line), filters, and copies the matching or non-matching lines. The copy menu gives find-all code for JavaScript, Python, Go, Java, C# and PHP. **Saved patterns** keep their flags and replace template.
-- **Programmer calculator:** variables (`x = 5`, listed and clickable), `gcd`, `lcm`, `exp`, `hypot`, a list of functions and constants to insert, and an **IEEE-754** tab (f32 / f64, clickable bits coloured by field, exact decimal value, neighbours, ULP). Clearing history or variables asks first. Alt+1 … Alt+5 switch tabs.
-- **Encoding and hashes:** checks the signature of an HS256 / HS384 / HS512 JWT with a secret you type (kept in memory only), HMAC with MD5, SHA-1, SHA-256, SHA-384 or SHA-512 and a MAC compare, an image preview when Base64 decodes to a picture, and a URL split into parts with a query table. Ctrl+O opens a file, Ctrl+Shift+C copies the result.
-- **Time and generators:** a world clock of the cities you choose (with daylight saving, now or at the typed moment), relative and written-out inputs (`3 days ago`, `hôm qua`, `+2h`, `14:30`, `1 May 2024`, nginx log times), the ISO week, working days that skip Vietnamese public holidays (including lunar Tết and Hùng Kings' Day) with a list of them, and 5 / 10 / 20 / 50 next cron runs.
-- **Text tools:** wrap at N columns, unique lines and duplicate counts (optionally ignoring case), keep or drop the lines that match a search, and stats (distinct words, average word length, longest line, top 10 words).
-- **Text compare:** copy the patch of one change only (pick it with F7), reload the files from disk (F5, asks if you edited them). Keys: F7 / Shift+F7 or Alt+↓ / Alt+↑ next / previous change, Ctrl+Shift+C copy the patch, Ctrl+S save the patch, Shift+wheel scrolls sideways.
-- **Notes:** tags (chips in the editor and the list, `#tag` in the search), export a note to `.md`. Keys: Ctrl+N new note, Ctrl+F search, Ctrl+E edit / view, Ctrl+Shift+P pin / unpin, Ctrl+Shift+S export.
-- **Snippets:** nested folders with filter chips, a colour dot per language, and VS Code style `${1:text}` tab stops, asked for in order in the fill-in form.
-- **System monitor:** a small bar per CPU core, network and disk throughput graphs, and a process tree you can fold. The sort, view and tab are remembered. Keys: Ctrl+F find a process, ↑ / ↓ select, ← / → fold / unfold in the tree, Delete end the selected process (asks first).
-- **Log viewer:** several files as tabs, bookmarks per file (a dot in the gutter and a mark on the scrollbar), saved highlight rules (regex → colour), and export of the lines shown to a new file. Keys: Ctrl+O open, Ctrl+W close the tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs, Ctrl+F filter, F3 / Shift+F3 next / previous match, Ctrl+G go to line, Ctrl+F2 bookmark the line, F2 / Shift+F2 next / previous bookmark, Ctrl+C copy the selected lines, Ctrl+A select all, Enter open / fold JSON, Ctrl+Home / Ctrl+End top / bottom, Ctrl+Shift+S export.
-- **Environment variables:** a **user PATH editor** that works on a draft: reorder (Alt+↑ / Alt+↓), add, remove (Delete), drop repeated and missing folders. Nothing is written until you have reviewed the changes and confirmed; the old value is backed up first, and only your user PATH is changed. Copy variables as PowerShell, cmd or bash, and filter PATH (Ctrl+F).
-- **Colours:** a 50–950 shade scale, an export card (scale, harmony, saved swatches or a saved palette) as CSS, SCSS, Tailwind or JSON, to copy or save to a file, and **named palettes**. Deleting a palette or clearing all asks first.
-- **Images:** an **Info** tab (camera, lens, dates, exposure, aperture, ISO, focal length, GPS, author, copyright, ICC profile; copy all), the expected file size on the Export tab, and a **Batch** tab that converts many files (pick or drop) to PNG, JPEG, WebP, BMP, GIF or ICO with a quality and a longest-side limit, with progress and Stop. Existing files are never overwritten (`name-2.ext`).
-- **QR codes:** **scan** a QR code from a picture (Ctrl+O, drop, or paste with Ctrl+V), a **batch** mode that saves one code per line to a folder as PNG or SVG, a **logo** in the middle (PNG, clipboard or SVG; error correction goes to H), and a badge that shows whether the code reads back correctly.
+- **Markdown** (new page): an editor with Markdown colours and a format bar (heading, bold, italic, strikethrough, code, link, quote, lists, checklist, table, rule), a live preview with synced scrolling and a draggable split (double-click resets it), a contents panel that moves both panes, word / character / line counts and reading time. Open and save `.md`, export HTML, copy HTML. The draft is kept between runs. Keys: Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+Shift+C copy HTML, Ctrl+B / Ctrl+I bold / italic, Ctrl+E code, Ctrl+K link, Ctrl+Shift+X strikethrough, Ctrl+Shift+8 list, Ctrl+Shift+L checklist. **Enter** continues a bullet, numbered, task or quote line (Enter on an empty item ends the list); **Tab / Shift+Tab** nest and un-nest list items; the **H** button picks heading 1–6 or plain text. Click a checkbox in the preview to tick it in the source. Pasting a URL over selected text makes a link. Drop a `.md` file to open it, or an image to insert a link to it. Preview links to other `.md` files open them.
+- **JSON:** a **Compare** [*So sánh*] tab diffs the document against a second one by path (objects by key, arrays by index, `1` equals `1.0`), with a filter, a copyable report and "show in tree". **Repair JSON** [*Sửa JSON*] fixes comments, single or curly quotes, bare keys, missing or trailing commas, `True` / `None` / `NaN`, numbers such as `+1`, `.5` or `0x1F`, and unclosed brackets. Also makes Go structs and JSON Schema, and copies a path as JavaScript or Python. **Ctrl+F** searches keys and values in the tree (Enter / Shift+Enter step through the results, Esc clears). Ctrl+O opens a file, Ctrl+S saves, and generated code has a **Save…** button. Very long lines and big files go to a read-only viewer so the page stays responsive.
+- **Regex:** a **Line by line** [*Từng dòng*] tab tests each line (contains a match, or matches the whole line), filters, and copies the matching or non-matching lines. The copy menu gives find-all code for JavaScript, Python, Go, Java, C# and PHP. **Saved patterns** keep their flags and replace template. A button makes the Replace result the new test text, with undo, and clearing the test text can be undone.
+- **Programmer calculator:** variables (`x = 5`, listed and clickable), `gcd`, `lcm`, `exp`, `hypot`, a list of functions and constants to insert, and an **IEEE-754** tab (f32 / f64, clickable bits coloured by field, exact decimal value, neighbours, ULP). Clearing history or variables asks first. Alt+1 … Alt+5 switch tabs. More functions: postfix `n!`, `fact`, `ncr`, `npr`, `cbrt`, `log2`, `trunc`, `sign`, `asin`, `acos`, `atan`, `atan2`, `deg`, `rad`, `popcnt`, and `rol` / `ror(x, n[, bits])`, with RoL / RoR buttons on the bit grid.
+- **Encoding and hashes:** checks the signature of an HS256 / HS384 / HS512 JWT with a secret you type (kept in memory only), HMAC with MD5, SHA-1, SHA-256, SHA-384 or SHA-512 and a MAC compare, an image preview when Base64 decodes to a picture, and a URL split into parts with a query table. Ctrl+O opens a file, Ctrl+Shift+C copies the result. Hashes include SHA-384, CRC-32 and an **SRI** row (the `integrity` value for `<script>` tags); the compare box accepts `sha256-` / `sha384-` / `sha512-` strings. Dropping a file switches to file hashing.
+- **Time and generators:** a world clock of the cities you choose (with daylight saving, now or at the typed moment), relative and written-out inputs (`3 days ago`, `hôm qua`, `+2h`, `14:30`, `1 May 2024`, nginx log times), the ISO week, working days that skip Vietnamese public holidays (including lunar Tết and Hùng Kings' Day) with a list of them, and 5 / 10 / 20 / 50 next cron runs. **Add city…** [*Thêm thành phố…*] opens a search by name (with or without marks) or offset (`+7`, `UTC+5:30`); Enter adds the first match. The world clock has a copy-all button, and clicking an hour in the meeting planner copies that hour for every city. The converter also shows Excel dates, .NET ticks and Windows FILETIME.
+- **Text tools:** wrap at N columns, unique lines and duplicate counts (optionally ignoring case), keep or drop the lines that match a search, and stats (distinct words, average word length, longest line, top 10 words). **Squeeze spaces** [*Gộp khoảng trắng*] turns runs of spaces and tabs into one space. Drop a text file on the page to load it. Line tools keep Windows line endings.
+- **Text compare:** copy the patch of one change only (pick it with F7), reload the files from disk (F5, asks if you edited them). Keys: F7 / Shift+F7 or Alt+↓ / Alt+↑ next / previous change, Ctrl+Shift+C copy the patch, Ctrl+S save the patch, Shift+wheel scrolls sideways. **Alt+← / Alt+→** (or the toolbar arrows) copy the selected change to the left or right side, and an opened file you edited can be saved back (marked •). UTF-16 files open.
+- **Notes:** tags (chips in the editor and the list, `#tag` in the search), export a note to `.md`. Keys: Ctrl+N new note, Ctrl+F search, Ctrl+E edit / view, Ctrl+Shift+P pin / unpin, Ctrl+Shift+S export. Renaming a note updates `[[old title]]` links in other notes. A single trash item can be deleted forever (asks first). The editor shows a word count.
+- **Snippets:** nested folders with filter chips, a colour dot per language, and numbered `${1:text}` tab stops, asked for in order in the fill-in form. Star favourites (Ctrl+Shift+S or the star button) and show only them with the **★** chip.
+- **System monitor:** a small bar per CPU core, network and disk throughput graphs, and a process tree you can fold. The sort, view and tab are remembered. Keys: Ctrl+F find a process, ↑ / ↓ select, ← / → fold / unfold in the tree, Delete end the selected process (asks first). A read-only **Startup** [*Khởi động*] tab lists the apps that start with Windows (Run, RunOnce and the Startup folders): Ctrl+F search, Ctrl+C copy the command, F5 reload. Turn them on or off in Windows Settings.
+- **Log viewer:** several files as tabs, bookmarks per file (a dot in the gutter and a mark on the scrollbar), saved highlight rules (regex → colour), and export of the lines shown to a new file. Keys: Ctrl+O open, Ctrl+W close the tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs, Ctrl+F filter, F3 / Shift+F3 next / previous match, Ctrl+G go to line, Ctrl+F2 bookmark the line, F2 / Shift+F2 next / previous bookmark, Ctrl+C copy the selected lines, Ctrl+A select all, Enter open / fold JSON, Ctrl+Home / Ctrl+End top / bottom, Ctrl+Shift+S export. A **time range** (From / To; ISO 8601, Apache, syslog or plain times) keeps the lines whose timestamp falls inside it, and a **chart** shows line counts by level over time: click a column to filter to that span, Shift+click to widen the range.
+- **Environment variables:** a **user PATH editor** that works on a draft: reorder (Alt+↑ / Alt+↓), add, remove (Delete), drop repeated and missing folders. Nothing is written until you have reviewed the changes and confirmed; the old value is backed up first, and only your user PATH is changed. Copy variables as PowerShell, cmd or bash, and filter PATH (Ctrl+F). The **system PATH** is shown read-only. **Export .env…** saves your user variables as a `.env` file (secret values only if you tick it). **Import .env…** shows what would be added or changed and writes only the ticked rows, after backing up those rows. Variables that change how programs start (`NODE_OPTIONS`, `LD_PRELOAD`, `GIT_SSH`, …) start unticked, with a warning.
+- **Colours:** a 50–950 shade scale, an export card (scale, harmony, saved swatches or a saved palette) as CSS, SCSS, Tailwind or JSON, to copy or save to a file, and **named palettes**. Deleting a palette or clearing all asks first. **Import from text…** finds every hex, rgb, hsl, hsv and oklch value in pasted CSS, SCSS, Tailwind or JSON, to save as a palette or as saved colours. Outside text boxes: Ctrl+V pastes a colour, Ctrl+Shift+C copies its hex code, Ctrl+Shift+S saves it.
+- **Images:** an **Info** tab (camera, lens, dates, exposure, aperture, ISO, focal length, GPS, author, copyright, ICC profile; copy all), the expected file size on the Export tab, and a **Batch** tab that converts many files (pick or drop) to PNG, JPEG, WebP, BMP, GIF or ICO with a quality and a longest-side limit, with progress and Stop. Existing files are never overwritten (`name-2.ext`). Redo with Ctrl+Y or Ctrl+Shift+Z; Ctrl+Shift+C copies the image. The batch tab lists every failed file.
+- **QR codes:** **scan** a QR code from a picture (Ctrl+O, drop, or paste with Ctrl+V), a **batch** mode that saves one code per line to a folder as PNG or SVG, a **logo** in the middle (PNG, clipboard or SVG; error correction goes to H), and a badge that shows whether the code reads back correctly. **Copy SVG code** puts the SVG on the clipboard. Wi-Fi passwords and `otpauth://` codes are never kept in the history.
+- **Code formatter:** **Detect** [*Nhận dạng*] (Ctrl+Shift+F) picks the mode from the input. After Sample, Clear, Swap or opening a file replaced the input, **Undo** [*Hoàn tác*] (Ctrl+Z outside the editor) brings it back. Drop a file on the page to open it.
+- **Fake data:** a **Character pattern** [*Mẫu ký tự*] column: `#` digit, `@` lower case, `^` upper case, `*` letter or digit, `\` keeps the next character (for example `ORD-####-^^`). Ctrl+Z undoes loading a preset, deleting a column or clearing all columns.
+- **Unit converter:** Alt+↑ / Alt+↓ step through the categories.
+- **Network:** links without a host (`mailto:`, `tel:`, `file:`, `javascript:`) are read correctly, and replacing or clearing the merge list can be undone.
+- **Timers:** in Pomodoro, **S** skips the current phase, and auto-start is set separately for breaks and for work. Running countdowns and Pomodoro show when they will end (*Xong lúc HH:MM*), and the countdown list can pause or resume all.
+- **Cheat sheets:** right-click an entry to copy it, star it, or copy a built-in one into your own sheet to edit. **F2** edits and **Delete** deletes your selected entry. Your entries can be exported and imported as JSON.
+- **CSV table** [*Bảng CSV*]: open, edit and filter CSV / TSV, and convert to JSON, SQL, Markdown or HTML. **Ctrl+S** saves back to the file (keeping its delimiter, line endings and BOM) and **Ctrl+Shift+S** saves as. Select a block with Shift+arrows, Shift+click, a mouse drag or Ctrl+A; Ctrl+C / Ctrl+X copy or cut it as TSV, Delete clears it, and the status bar shows its sum and average. Ctrl+Y redoes, **Ctrl+H** finds and replaces in the shown rows, and Ctrl+arrow jumps to the edge of the table.
 
 ## 12. Gõ Việt (native app)
 
@@ -370,7 +418,8 @@ A Vietnamese input method for every app on the PC, with a page of its own in the
 - **Abbreviations** [*Từ tắt*]: one word, replaced as you type. **Ctrl+F** searches them, Esc clears the search. Rows with a problem (empty, containing a space, or a repeat of an earlier one) are marked. **Delete all** needs a second click. The option *follow capitals* [*Theo chữ hoa khi gõ*] (off by default) makes `Vn` give *Việt Nam* and `VN` give *VIỆT NAM*.
 - **Engine simulator** [*Mô phỏng bộ máy*]: type keys and see the text the input method would produce with the current settings (abbreviations not included), for example `Vieejt` → *Việt*. Keys typed there are not changed by the hook while DevSuite's window has focus.
 - A card shows the keys of Telex, VNI and VIQR. Live examples show the effect of the tone place and spell check options.
-- **Converter:** Telex or VNI keys to marked text, **Unicode → VIQR** (`Việt Nam` → `Vie^.t Nam`) and **VIQR → Unicode**.
+- **Converter:** Telex or VNI keys to marked text, **Unicode → VIQR** (`Việt Nam` → `Vie^.t Nam`) and **VIQR → Unicode**. Two buttons convert between letters with separate accent marks and single precomposed letters (*Tổ hợp → dựng sẵn* / *Dựng sẵn → tổ hợp*); **Undo** [*Hoàn tác*] reverts the last conversion.
+- Keys sent by other programs (password managers, remote or on-screen keyboards) end the word being typed, so the input method never deletes text it did not type. Digits stick to the word and do not expand abbreviations (`ko1` stays `ko1`).
 - If another Vietnamese input method is running, the page says so: stop one of the two.
 
 ---
@@ -389,6 +438,8 @@ Everything is in `%APPDATA%\DevSuite`:
 
 Database connections are stored by Strata in its own folder.
 
+A native settings file that could not be read is kept next to itself as `<name>.bad-<time>` (see *If a settings file is damaged* at the top).
+
 The uninstaller asks whether to delete `%APPDATA%\DevSuite`.
 
 ## Troubleshooting
@@ -401,4 +452,5 @@ The uninstaller asks whether to delete `%APPDATA%\DevSuite`.
 | Services tab is empty | The server does not use systemd (for example Alpine or a container). Use **Run command** or **Logs** with a file. |
 | OneDrive state does not change | The OneDrive app must be running and signed in. "Free up space" on a file that is open in another app waits until it is closed. |
 | Arke download fails | DevSuite needs to reach github.com. A "SHA-256 mismatch" means the file was changed on the way; nothing is installed. |
+| A red banner says the settings file could not be read (native app) | `native.json` was damaged and was copied to `native.json.bad-<time>`. Fix or restore the file and click **Reload**, or click **Overwrite** to keep the current settings. |
 | Browser mode | Run `devsuite-web.exe` and open the printed address. File dialogs then become simple path prompts. |
