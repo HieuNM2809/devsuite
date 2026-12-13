@@ -204,6 +204,9 @@ struct Run {
     image: Option<String>,
     /// `<img width>`, in points.
     width: Option<f32>,
+    /// Image title: `Some` for Markdown images (`![alt](src "title")`, maybe empty) and
+    /// `<img title>`; a lone image's caption comes from it (or from the alt text).
+    title: Option<String>,
 }
 
 impl Run {
@@ -239,7 +242,12 @@ enum Block {
     Details { summary: Vec<Run>, open: bool, blocks: Vec<Block> },
     /// Footnote definitions by label, in the order they are first referenced (number = index + 1).
     Footnotes(Vec<(String, Vec<Block>)>),
+    /// A definition list: each term with its definitions (`Term` then `: definition` lines).
+    DefList(Vec<DefEntry>),
 }
+
+/// One term of a definition list and its definitions.
+type DefEntry = (Vec<Run>, Vec<Vec<Block>>);
 
 enum Frame {
     Root(Vec<Block>),
@@ -249,13 +257,15 @@ enum Frame {
     Note(String, Vec<Block>),
     Center(Vec<Block>),
     Details(Vec<Run>, bool, Vec<Block>),
+    DefList(Vec<DefEntry>),
+    Def(Vec<Block>),
 }
 
 impl Frame {
     fn blocks(&mut self) -> Option<&mut Vec<Block>> {
         match self {
-            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) => Some(b),
-            Frame::List(..) => None,
+            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
+            Frame::List(..) | Frame::DefList(_) => None,
         }
     }
 
@@ -289,7 +299,8 @@ struct Parse {
     runs: Vec<Run>,
     style: Run,
     code: Option<(String, String)>,
-    image: Option<(String, String)>,
+    /// An image being read: (URL, alt text so far, title).
+    image: Option<(String, String, String)>,
     table: Option<Table>,
     html: Vec<Open>,
     html_buf: Option<String>,
@@ -327,7 +338,7 @@ impl Parse {
     fn text(&mut self, t: &str) {
         if let Some((_, c)) = self.code.as_mut() {
             c.push_str(t);
-        } else if let Some((_, alt)) = self.image.as_mut() {
+        } else if let Some((_, alt, _)) = self.image.as_mut() {
             alt.push_str(t);
         } else {
             // pulldown-cmark splits text at delimiters: join pieces in the same style.
@@ -375,7 +386,7 @@ impl Parse {
             Event::End(t) => self.end(t),
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
-                if let Some((_, alt)) = self.image.as_mut() {
+                if let Some((_, alt, _)) = self.image.as_mut() {
                     alt.push_str(&t);
                 } else {
                     self.runs.push(Run { text: t.to_string(), code: true, ..self.style.clone() });
@@ -483,7 +494,20 @@ impl Parse {
             Tag::Strong => self.style.strong = true,
             Tag::Strikethrough => self.style.strike = true,
             Tag::Link { dest_url, .. } => self.style.link = Some(dest_url.to_string()),
-            Tag::Image { dest_url, .. } => self.image = Some((dest_url.to_string(), String::new())),
+            Tag::Image { dest_url, title, .. } => self.image = Some((dest_url.to_string(), String::new(), title.to_string())),
+            Tag::DefinitionList => {
+                self.flush();
+                self.stack.push(Frame::DefList(vec![]));
+            }
+            Tag::DefinitionListTitle => {
+                self.flush();
+                self.style = Run::default();
+            }
+            Tag::DefinitionListDefinition => {
+                self.flush();
+                self.style = Run::default();
+                self.stack.push(Frame::Def(vec![]));
+            }
             _ => {}
         }
     }
@@ -560,8 +584,35 @@ impl Parse {
             TagEnd::Strikethrough => self.style.strike = false,
             TagEnd::Link => self.style.link = None,
             TagEnd::Image => {
-                if let Some((url, alt)) = self.image.take() {
-                    self.runs.push(Run { text: alt, image: Some(url), link: self.style.link.clone(), ..Default::default() });
+                if let Some((url, alt, title)) = self.image.take() {
+                    self.runs.push(Run { text: alt, image: Some(url), link: self.style.link.clone(), title: Some(title), ..Default::default() });
+                }
+            }
+            TagEnd::DefinitionListTitle => {
+                let runs = self.take_runs();
+                if let Some(Frame::DefList(entries)) = self.stack.last_mut() {
+                    entries.push((runs, vec![]));
+                } else if !runs.is_empty() {
+                    self.push(Block::Para(runs));
+                }
+            }
+            TagEnd::DefinitionListDefinition => {
+                self.close_md();
+                if let Some(Frame::Def(blocks)) = self.pop_if(|f| matches!(f, Frame::Def(_))) {
+                    if let Some(Frame::DefList(entries)) = self.stack.last_mut() {
+                        match entries.last_mut() {
+                            Some((_, defs)) => defs.push(blocks),
+                            None => entries.push((vec![], vec![blocks])),
+                        }
+                    }
+                }
+            }
+            TagEnd::DefinitionList => {
+                self.close_md();
+                if let Some(Frame::DefList(entries)) = self.pop_if(|f| matches!(f, Frame::DefList(_))) {
+                    if !entries.is_empty() {
+                        self.push(Block::DefList(entries));
+                    }
                 }
             }
             _ => {}
@@ -569,7 +620,7 @@ impl Parse {
     }
 
     fn math_run(&mut self, t: &str) {
-        if let Some((_, alt)) = self.image.as_mut() {
+        if let Some((_, alt, _)) = self.image.as_mut() {
             alt.push_str(t);
         } else {
             self.runs.push(Run { text: tex_pretty(t.trim()), math: true, ..self.style.clone() });
@@ -711,7 +762,7 @@ impl Parse {
         let get = |k: &str| at.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let Some(src) = get("src") else { return };
         let width = get("width").filter(|w| !w.contains('%')).and_then(|w| w.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f32>().ok()).filter(|w| *w > 0.0);
-        self.runs.push(Run { text: get("alt").unwrap_or_default(), image: Some(src), width, link: self.style.link.clone(), ..Default::default() });
+        self.runs.push(Run { text: get("alt").unwrap_or_default(), image: Some(src), width, link: self.style.link.clone(), title: get("title"), ..Default::default() });
     }
 
     fn html_open(&mut self, name: &str, rest: &str, heading: Option<u8>) {
@@ -795,6 +846,17 @@ impl Parse {
                     self.notes.push((label, blocks));
                     continue;
                 }
+                Some(Frame::DefList(entries)) => Block::DefList(entries),
+                Some(Frame::Def(blocks)) => {
+                    if let Some(Frame::DefList(entries)) = self.stack.last_mut() {
+                        match entries.last_mut() {
+                            Some((_, defs)) => defs.push(blocks),
+                            None => entries.push((vec![], vec![blocks])),
+                        }
+                        continue;
+                    }
+                    Block::DefList(vec![(vec![], vec![blocks])])
+                }
                 Some(Frame::Root(_)) | None => break,
             };
             self.push(b);
@@ -826,7 +888,7 @@ fn parse(text: &str) -> Vec<Block> {
         }
         None => text,
     };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH | Options::ENABLE_DEFINITION_LIST;
     for ev in Parser::new_ext(body, opts) {
         p.event(ev);
     }
@@ -1553,6 +1615,12 @@ fn outline_into(blocks: &[Block], o: &mut Outline, toc: bool) {
             }
             Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(|c| runs(o, c)),
             Block::Footnotes(notes) => notes.iter().for_each(|(_, b)| outline_into(b, o, false)),
+            Block::DefList(entries) => {
+                for (term, defs) in entries {
+                    runs(o, term);
+                    defs.iter().for_each(|d| outline_into(d, o, toc));
+                }
+            }
             Block::Code { .. } | Block::Math { .. } | Block::Rule => {}
         }
     }
@@ -1670,7 +1738,10 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
     let side = if cx.center { 0.5 } else { 0.0 };
     match b {
         Block::Heading { level, runs, slug } => heading_ui(ui, *level, runs, slug, env, cx),
-        Block::Para(runs) => inline_ui(ui, runs, env, cx, lh, false, side),
+        Block::Para(runs) => match figure_caption(runs).filter(|_| runs.iter().any(|r| r.image.as_deref().is_some_and(|u| !matches!(source(u, env), Source::Text { .. })))) {
+            Some(caption) => figure_ui(ui, runs, &caption, env, cx, lh, side),
+            None => inline_ui(ui, runs, env, cx, lh, false, side),
+        },
         Block::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") => diagram_ui(ui, text, env, cx, key_of(("mmd-code", text, i, cx.depth))),
         Block::Math { tex, text } => math_block_ui(ui, tex, text, env, cx, key_of(("math", tex, i, cx.depth))),
         Block::Code { lang, text } => code_ui(ui, lang, text, env, cx, key_of(("code", text, lang, i, cx.depth))),
@@ -1687,6 +1758,7 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
         Block::Center(inner) => blocks_ui(ui, inner, env, Cx { center: true, tight: false, ..cx }, None),
         Block::Details { summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx),
         Block::Footnotes(notes) => footnotes_ui(ui, notes, env, cx),
+        Block::DefList(entries) => deflist_ui(ui, entries, env, cx),
     }
 }
 
@@ -1874,6 +1946,47 @@ fn heading_ui(ui: &mut egui::Ui, level: u8, runs: &[Run], slug: &str, env: &mut 
     }
     let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
     reveal(ui, slug, rect.expand(8.0), egui::Align::TOP);
+    if !slug.is_empty() {
+        let line = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), (size * 1.25).round()));
+        anchor_button(ui, line, slug, p);
+    }
+}
+
+/// The text a heading's link button copies: its `#anchor`, as a link inside the document.
+fn anchor_link(slug: &str) -> String {
+    format!("#{slug}")
+}
+
+/// A "link" icon left of a heading, shown while the heading is hovered: copies `#slug` and
+/// scrolls the heading to the top (as on GitHub).
+fn anchor_button(ui: &mut egui::Ui, line: egui::Rect, slug: &str, p: &Palette) {
+    let id = egui::Id::NULL.with(("md-anchor-link", slug));
+    let now = ui.input(|i| i.time);
+    let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 1.5);
+    let r = egui::Rect::from_center_size(egui::pos2(line.left() - 13.0, line.center().y), egui::vec2(22.0, 22.0));
+    let zone = egui::Rect::from_min_max(egui::pos2(r.left(), line.top()), line.max);
+    if !copied && !ui.rect_contains_pointer(zone) {
+        return;
+    }
+    let resp = ui.interact(r, id, egui::Sense::click());
+    let (h, _) = crate::kit::anim(ui, &resp);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, 5.0, p.bg3.gamma_multiply(h));
+    }
+    let (icon, color) = if copied { ("check", crate::kit::GREEN) } else { ("link", crate::theme::mix(p.fg3, p.accent, h)) };
+    crate::icons::paint(ui, r, icon, 14.0, color);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_text(if copied { crate::i18n::t("Đã chép liên kết") } else { crate::i18n::t("Chép liên kết tới mục này") });
+    if resp.clicked() {
+        ui.ctx().copy_text(anchor_link(slug));
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+        goto_anchor(ui.ctx(), slug);
+    }
+    if copied {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
 }
 
 fn code_ui(ui: &mut egui::Ui, lang: &str, code: &str, env: &mut Env, cx: Cx, salt: u64) {
@@ -1888,7 +2001,68 @@ fn code_ui(ui: &mut egui::Ui, lang: &str, code: &str, env: &mut Env, cx: Cx, sal
             ui.add(egui::Label::new(job).extend());
         });
     });
-    copy_button(ui, r.response.rect, text, salt, p);
+    let frame = r.response.rect;
+    if let Some(name) = lang_display(lang) {
+        // The language in the top-right corner, moved left while the copy button shows.
+        let hovered = ui.rect_contains_pointer(frame);
+        let right = if hovered { frame.right() - 42.0 } else { frame.right() - 10.0 };
+        let font = egui::FontId::proportional((cx.size * 0.72).round());
+        let galley = ui.painter().layout_no_wrap(name, font, p.fg3);
+        let pill = egui::Rect::from_min_size(egui::pos2(right - galley.size().x - 12.0, frame.top() + 7.0), egui::vec2(galley.size().x + 12.0, galley.size().y + 4.0));
+        ui.painter().rect_filled(pill, 4.0, p.bg2);
+        ui.painter().galley(pill.min + egui::vec2(6.0, 2.0), galley, p.fg3);
+    }
+    copy_button(ui, frame, text, salt, p);
+}
+
+/// The name shown on a code block for its fence language: well-known names spelled out, other
+/// fences as written (cut to 20 characters); none for a bare fence.
+fn lang_display(lang: &str) -> Option<String> {
+    let l = lang.trim();
+    if l.is_empty() {
+        return None;
+    }
+    let name = match l.to_ascii_lowercase().as_str() {
+        "rs" | "rust" => "Rust",
+        "js" | "javascript" | "mjs" | "cjs" | "node" => "JavaScript",
+        "ts" | "typescript" | "mts" | "cts" => "TypeScript",
+        "jsx" => "JSX",
+        "tsx" => "TSX",
+        "py" | "python" | "python3" => "Python",
+        "go" | "golang" => "Go",
+        "sh" | "bash" | "shell" | "zsh" | "console" | "shell-session" => "Shell",
+        "ps" | "ps1" | "powershell" | "pwsh" => "PowerShell",
+        "bat" | "cmd" | "batch" => "Batch",
+        "json" | "jsonc" | "json5" => "JSON",
+        "yaml" | "yml" => "YAML",
+        "toml" => "TOML",
+        "ini" | "cfg" | "conf" => "INI",
+        "html" | "htm" => "HTML",
+        "xml" | "svg" => "XML",
+        "css" => "CSS",
+        "scss" | "sass" => "SCSS",
+        "sql" | "mysql" | "pgsql" | "postgresql" | "sqlite" => "SQL",
+        "md" | "markdown" => "Markdown",
+        "c" | "h" => "C",
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" => "C++",
+        "cs" | "csharp" | "c#" => "C#",
+        "java" => "Java",
+        "kt" | "kotlin" => "Kotlin",
+        "swift" => "Swift",
+        "rb" | "ruby" => "Ruby",
+        "php" => "PHP",
+        "lua" => "Lua",
+        "dart" => "Dart",
+        "vue" => "Vue",
+        "graphql" | "gql" => "GraphQL",
+        "dockerfile" | "docker" => "Dockerfile",
+        "makefile" | "make" => "Makefile",
+        "diff" | "patch" => "Diff",
+        "mermaid" | "mmd" => "Mermaid",
+        "txt" | "text" | "plain" | "plaintext" => "Text",
+        _ => return Some(l.chars().take(20).collect()),
+    };
+    Some(name.to_string())
 }
 
 fn code_job(text: &str, lang: &str, p: &Palette, size: f32, lh: f32) -> Arc<LayoutJob> {
@@ -1979,12 +2153,22 @@ fn alert_style(k: BlockQuoteKind, dark: bool) -> (Color32, &'static str, &'stati
     }
 }
 
+/// An alert's background: its colour faintly over the page (a little stronger in dark themes).
+fn alert_fill(color: Color32, bg: Color32, dark: bool) -> Color32 {
+    crate::theme::mix(bg, color, if dark { 0.12 } else { 0.07 })
+}
+
 fn quote_ui(ui: &mut egui::Ui, kind: Option<BlockQuoteKind>, blocks: &[Block], env: &mut Env, cx: Cx) {
     let p = env.p;
     let bar = (cx.size * 0.25).round();
     let alert = kind.map(|k| alert_style(k, p.dark));
-    let v = if alert.is_some() { 4 } else { 0 };
-    let r = egui::Frame::new().inner_margin(egui::Margin { left: (bar + cx.size).round().min(120.0) as i8, right: 0, top: v, bottom: v }).show(ui, |ui| {
+    let (v, right) = if alert.is_some() { ((cx.size * 0.6).round().min(40.0) as i8, (cx.size * 0.8).round().min(60.0) as i8) } else { (0, 0) };
+    let mut frame = egui::Frame::new().inner_margin(egui::Margin { left: (bar + cx.size).round().min(120.0) as i8, right, top: v, bottom: v });
+    if let Some((color, _, _)) = alert {
+        // A tinted callout; the bar squares off its left side.
+        frame = frame.fill(alert_fill(color, p.bg, p.dark)).corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 });
+    }
+    let r = frame.show(ui, |ui| {
         if let Some((color, icon, title)) = alert {
             ui.spacing_mut().interact_size.y = (cx.size * 1.5).round();
             ui.horizontal(|ui| {
@@ -2132,6 +2316,24 @@ fn fit_columns(natural: &[f32], room: f32, min: f32) -> Vec<f32> {
     w
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Shade {
+    Head,
+    Stripe,
+    Plain,
+}
+
+/// Fill of table row `r` (0 is the header row): a header shade, then zebra stripes on every
+/// second body row.
+fn row_shade(r: usize, has_head: bool) -> Shade {
+    match r {
+        0 if has_head => Shade::Head,
+        0 => Shade::Plain,
+        _ if r % 2 == 0 => Shade::Stripe,
+        _ => Shade::Plain,
+    }
+}
+
 /// A GitHub-style table: cell borders, bold header, shaded even rows, column alignment; wider
 /// than the column, it scrolls sideways.
 fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[Vec<Vec<Run>>], env: &mut Env, cx: Cx, salt: u64) {
@@ -2153,6 +2355,7 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
     let widths = fit_columns(&natural, ui.available_width() - chrome, (cx.size * 5.0).round());
     let total = widths.iter().sum::<f32>() + chrome;
     let stripe = crate::theme::mix(p.bg, p.bg2, 0.75);
+    let head_fill = crate::theme::mix(p.bg2, p.border, if p.dark { 0.3 } else { 0.25 });
     let stroke = egui::Stroke::new(1.0, p.border);
     egui::ScrollArea::horizontal().id_salt(("md-table", salt)).show(ui, |ui| {
         let o = ui.cursor().min;
@@ -2179,8 +2382,13 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
                 x += w + 2.0 * px + 1.0;
             }
             let rh = (h + 2.0 * py).round();
-            if r > 0 && r % 2 == 0 {
-                fills.push(egui::Shape::rect_filled(egui::Rect::from_min_size(egui::pos2(o.x, y), egui::vec2(total, rh)), 0.0, stripe));
+            let fill = match row_shade(r, !head.is_empty()) {
+                Shade::Head => Some(head_fill),
+                Shade::Stripe => Some(stripe),
+                Shade::Plain => None,
+            };
+            if let Some(c) = fill {
+                fills.push(egui::Shape::rect_filled(egui::Rect::from_min_size(egui::pos2(o.x, y), egui::vec2(total, rh)), 0.0, c));
             }
             y += rh + 1.0;
             lines.push(y - 1.0);
@@ -2198,6 +2406,50 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
         }
         ui.allocate_rect(egui::Rect::from_min_max(o, egui::pos2(right, y)), egui::Sense::hover());
     });
+}
+
+/// The caption of a paragraph that is one Markdown image and nothing else (not a link): its
+/// title, else its alt text. HTML `<img>` gets one only from a `title` attribute.
+fn figure_caption(runs: &[Run]) -> Option<String> {
+    let mut it = runs.iter().filter(|r| r.image.is_some() || !r.text.trim().is_empty());
+    let r = it.next()?;
+    if it.next().is_some() || r.image.is_none() || r.link.is_some() {
+        return None;
+    }
+    let title = r.title.as_deref()?.trim();
+    let caption = if title.is_empty() { r.text.trim() } else { title };
+    (!caption.is_empty()).then(|| caption.to_string())
+}
+
+/// A lone image with its caption underneath, small and muted, aligned like the image.
+fn figure_ui(ui: &mut egui::Ui, runs: &[Run], caption: &str, env: &mut Env, cx: Cx, lh: f32, align: f32) {
+    inline_ui(ui, runs, env, cx, lh, false, align);
+    ui.add_space((cx.size * 0.35).round());
+    let size = (cx.size * 0.85).round();
+    let run = [Run { text: caption.to_string(), italic: true, ..Default::default() }];
+    inline_ui(ui, &run, env, Cx { fg: env.p.fg3, size, ..cx }, (size * 1.45).round(), false, align);
+}
+
+/// A definition list: each term in semibold, its definitions indented under it.
+fn deflist_ui(ui: &mut egui::Ui, entries: &[DefEntry], env: &mut Env, cx: Cx) {
+    let lh = (cx.size * 1.5).round();
+    let indent = (cx.size * 1.25).round();
+    let inner = Cx { center: false, tight: true, ..cx };
+    for (k, (term, defs)) in entries.iter().enumerate() {
+        if k > 0 {
+            ui.add_space((cx.size * 0.75).round());
+        }
+        if !term.is_empty() {
+            inline_ui(ui, term, env, cx, lh, true, 0.0);
+        }
+        for (d, blocks) in defs.iter().enumerate() {
+            ui.add_space(if d == 0 { (cx.size * 0.2).round() } else { (cx.size * 0.4).round() });
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.vertical(|ui| blocks_ui(ui, blocks, env, inner, None));
+            });
+        }
+    }
 }
 
 fn details_ui(ui: &mut egui::Ui, summary: &[Run], open: bool, blocks: &[Block], env: &mut Env, cx: Cx) {
@@ -2260,7 +2512,7 @@ fn pending_anchor(ctx: &egui::Context) -> Option<String> {
 }
 
 /// Asks the preview to scroll to an anchor (a heading slug, a footnote) on the next pass.
-fn goto_anchor(ctx: &egui::Context, name: &str) {
+pub fn goto_anchor(ctx: &egui::Context, name: &str) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(anchor_id(), (name.to_string(), pass)));
     ctx.request_repaint();
@@ -2809,4 +3061,90 @@ mod tests {
         assert_eq!(o.web, vec!["https://x.io/b.svg".to_string(), "https://x.io/c.png".to_string()]);
     }
 
+    #[test]
+    fn definition_lists_pair_terms_with_definitions() {
+        let b = parse("Apple\n: Red fruit\n: Also green\n\nPear\n\n: Soft\n");
+        let Some(Block::DefList(entries)) = b.first() else { panic!("{b:?}") };
+        assert_eq!(b.len(), 1);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(text(&entries[0].0), "Apple");
+        assert_eq!(entries[0].1, vec![vec![para("Red fruit")], vec![para("Also green")]]);
+        assert_eq!(text(&entries[1].0), "Pear");
+        assert_eq!(entries[1].1, vec![vec![para("Soft")]]);
+    }
+
+    #[test]
+    fn definition_terms_keep_inline_styles() {
+        let b = parse("*Term* here\n: def\n");
+        let Some(Block::DefList(entries)) = b.first() else { panic!("{b:?}") };
+        assert!(entries[0].0[0].italic);
+        assert_eq!(text(&entries[0].0), "Term here");
+    }
+
+    #[test]
+    fn markdown_images_keep_their_title() {
+        let b = parse("![A cat](cat.png \"Our cat\")\n\n![Dog](dog.png)\n");
+        let img = |alt: &str, url: &str, title: &str| Run { text: alt.into(), image: Some(url.into()), title: Some(title.into()), ..Default::default() };
+        assert_eq!(b, vec![Block::Para(vec![img("A cat", "cat.png", "Our cat")]), Block::Para(vec![img("Dog", "dog.png", "")])]);
+    }
+
+    #[test]
+    fn captions_come_from_lone_images() {
+        let img = |alt: &str, title: Option<&str>| Run { text: alt.into(), image: Some("a.png".into()), title: title.map(String::from), ..Default::default() };
+        assert_eq!(figure_caption(&[img("Alt", Some("Title"))]), Some("Title".into()));
+        assert_eq!(figure_caption(&[img("Alt", Some(""))]), Some("Alt".into()));
+        assert_eq!(figure_caption(&[run(" "), img("Alt", Some("")), run("\n")]), Some("Alt".into()));
+        // HTML <img> without a title, an empty alt, text beside it, or a linked image: no caption.
+        assert_eq!(figure_caption(&[img("Alt", None)]), None);
+        assert_eq!(figure_caption(&[img("", Some(""))]), None);
+        assert_eq!(figure_caption(&[img("Alt", Some("T")), run("more")]), None);
+        assert_eq!(figure_caption(&[img("Alt", Some("T")), img("B", Some("U"))]), None);
+        assert_eq!(figure_caption(&[Run { link: Some("https://x.io".into()), ..img("Alt", Some("T")) }]), None);
+        assert_eq!(figure_caption(&[run("just text")]), None);
+    }
+
+    #[test]
+    fn html_img_title_is_kept() {
+        let b = parse("<p><img src=\"a.png\" alt=\"A\" title=\"Shot\"></p>\n");
+        let found = format!("{b:?}");
+        assert!(found.contains("title: Some(\"Shot\")"), "{found}");
+    }
+
+    #[test]
+    fn code_languages_have_display_names() {
+        assert_eq!(lang_display(""), None);
+        assert_eq!(lang_display("  "), None);
+        assert_eq!(lang_display("rs").as_deref(), Some("Rust"));
+        assert_eq!(lang_display("TS").as_deref(), Some("TypeScript"));
+        assert_eq!(lang_display("c++").as_deref(), Some("C++"));
+        assert_eq!(lang_display("yml").as_deref(), Some("YAML"));
+        assert_eq!(lang_display("zig").as_deref(), Some("zig"));
+        assert_eq!(lang_display("averyveryverylongfencelanguage").map(|s| s.chars().count()), Some(20));
+    }
+
+    #[test]
+    fn table_rows_are_shaded_header_then_zebra() {
+        assert_eq!(row_shade(0, true), Shade::Head);
+        assert_eq!(row_shade(0, false), Shade::Plain);
+        assert_eq!(row_shade(1, true), Shade::Plain);
+        assert_eq!(row_shade(2, true), Shade::Stripe);
+        assert_eq!(row_shade(3, true), Shade::Plain);
+        assert_eq!(row_shade(4, true), Shade::Stripe);
+    }
+
+    #[test]
+    fn alert_fill_is_a_faint_tint() {
+        let (bg, blue) = (Color32::from_rgb(255, 255, 255), Color32::from_rgb(9, 105, 218));
+        let light = alert_fill(blue, bg, false);
+        assert_ne!(light, bg);
+        assert!(light.r() > 230 && light.b() > 240, "{light:?}");
+        let dark_bg = Color32::from_rgb(13, 17, 23);
+        let dark = alert_fill(Color32::from_rgb(68, 147, 248), dark_bg, true);
+        assert!(dark.b() > dark_bg.b() && dark.b() < 60, "{dark:?}");
+    }
+
+    #[test]
+    fn heading_links_copy_the_anchor() {
+        assert_eq!(anchor_link("install--now"), "#install--now");
+    }
 }
