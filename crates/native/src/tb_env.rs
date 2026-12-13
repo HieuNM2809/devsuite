@@ -20,7 +20,9 @@
 //! Never written during a screenshot run, never by the tests. The user's variables can also be
 //! exported to a .env file and imported from one: an import shows every change (new, changed,
 //! same, skipped; nothing is removed, PATH is left to the editor) and writes only the confirmed
-//! rows, after a backup .env of all the user's variables. Everything else goes through
+//! rows, after a backup .env of the old values of those rows (the newest five backups are kept).
+//! Names that change how other programs run (NODE_OPTIONS, PATHEXT…) start unticked, with a
+//! warning. Everything else goes through
 //! Windows' own dialog (rundll32 sysdm.cpl,EditEnvironmentVariables).
 //! The machine PATH (HKLM) is shown read-only with the editor's flags (missing, duplicate).
 
@@ -327,7 +329,8 @@ pub fn export_line(sh: Shell, name: &str, value: &str) -> Option<String> {
     }
     match sh {
         Shell::PowerShell => {
-            let v = value.replace('\'', "''");
+            // Curly single quotes end the string in PowerShell too: each is doubled.
+            let v = crate::terminal::ps_single(value);
             if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 Some(format!("$env:{name} = '{v}'"))
             } else if !name.contains(['{', '}', '`']) {
@@ -626,6 +629,61 @@ pub fn import_plan(current: &[RegVal], parsed: &[(String, String)]) -> Vec<Impor
     out
 }
 
+/// Variables that change how other programs start or what code they load (a project's .env
+/// with `NODE_OPTIONS=--require …` would run that file in every Node process). An import lists
+/// them unticked, with a warning.
+const RISKY_VARS: &[&str] = &[
+    "NODE_OPTIONS", "NODE_PATH", "PATHEXT", "COMSPEC", "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_PROXY_COMMAND",
+    "GIT_EDITOR", "GIT_PAGER", "GIT_TEMPLATE_DIR", "EDITOR", "VISUAL", "PAGER", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PERL5OPT", "PERL5LIB", "PERLLIB", "RUBYOPT", "RUBYLIB",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DOTNET_STARTUP_HOOKS", "COR_ENABLE_PROFILING", "RUSTC_WRAPPER", "RUSTC", "CARGO_BUILD_RUSTC_WRAPPER",
+    "SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMDATA", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
+];
+/// Name prefixes of the same kind (git's config by environment, .NET profilers, npm's config).
+const RISKY_PREFIXES: &[&str] = &["GIT_CONFIG", "COR_PROFILER", "CORECLR_", "COMPLUS_", "NPM_CONFIG_"];
+
+/// Whether `name` is one of the variables that change how other programs run (RISKY_VARS).
+pub fn risky_var(name: &str) -> bool {
+    let n = name.trim().to_uppercase();
+    RISKY_VARS.contains(&n.as_str()) || RISKY_PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// Whether an import row starts ticked: it would write something, and its name is not risky.
+pub fn import_default_pick(r: &ImportRow) -> bool {
+    matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && !risky_var(&r.name)
+}
+
+/// File names of the .env import backups start with this.
+const IMPORT_BACKUP_PREFIX: &str = "native-env-user-backup-";
+/// How many import backups are kept.
+const IMPORT_BACKUPS_KEPT: usize = 5;
+
+/// The backup an import writes before it changes anything: only the rows it is about to write,
+/// with the value each has now (`now`: the user's variables). A row that is new gets a comment
+/// line, as there is nothing to restore but removing it. Other variables (and their secrets) are
+/// not copied.
+pub fn import_backup_text(now: &[RegVal], rows: &[ImportRow], stamp: &str) -> String {
+    let mut out = format!("# HKCU\\Environment ({stamp}): the values before the import\n");
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for r in rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
+        match now.iter().find(|v| v.name.eq_ignore_ascii_case(&r.name)) {
+            Some(v) => pairs.push((v.name.as_str(), v.value.as_str())),
+            None => out.push_str(&format!("# {} was not set\n", r.name.replace(['\r', '\n'], " "))),
+        }
+    }
+    out.push_str(&to_dotenv(&pairs).0);
+    out
+}
+
+/// The import backups among `names` (file names in the data folder) to delete so that only the
+/// newest `keep` stay. The time stamp in the name sorts by time.
+pub fn import_backups_to_prune(names: &[String], keep: usize) -> Vec<String> {
+    let mut ours: Vec<&String> = names.iter().filter(|n| n.starts_with(IMPORT_BACKUP_PREFIX) && n.ends_with(".env")).collect();
+    ours.sort();
+    let extra = ours.len().saturating_sub(keep);
+    ours.into_iter().take(extra).cloned().collect()
+}
+
 /// Where a variable of the process comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
@@ -877,9 +935,17 @@ fn run_with_timeout(path: &Path, args: &[&str], limit: Duration) -> Result<Optio
     Ok(Some((code, ho.join().unwrap_or_default(), he.join().unwrap_or_default())))
 }
 
+/// The program the Tools view may run for `cmd`: the first runnable hit in an absolute PATH
+/// folder. Relative entries (".", "bin") and the current folder are never used: they resolve
+/// against DevSuite's own working folder, where anyone could have left a `git.exe`.
+fn tool_program(cmd: &str, dirs: &[String], pathext: &[String], exists: impl Fn(&Path) -> bool) -> Option<Hit> {
+    let abs: Vec<String> = dirs.iter().filter(|d| Path::new(d.as_str()).is_absolute()).cloned().collect();
+    which(cmd, &abs, pathext, exists).into_iter().find(|h| h.runnable && h.path.is_absolute())
+}
+
 /// Finds `tool` on PATH and runs its version command.
 fn probe(tool: &ToolSpec, dirs: &[String], pathext: &[String]) -> ToolStatus {
-    let Some(hit) = which(tool.cmd, dirs, pathext, file_exists).into_iter().find(|h| h.runnable) else {
+    let Some(hit) = tool_program(tool.cmd, dirs, pathext, file_exists) else {
         return ToolStatus::NotFound;
     };
     match run_with_timeout(&hit.path, tool.args, TOOL_TIMEOUT) {
@@ -1091,7 +1157,8 @@ fn read_user_vars() -> Result<Vec<RegVal>, String> {
 }
 
 /// Writes the confirmed rows of a .env import: checks every value it changes is still what the
-/// review showed, keeps all the user's variables in a backup .env file, writes, and tells running
+/// review showed, keeps the old values of those rows in a backup .env file (the newest five are
+/// kept), writes, and tells running
 /// programs. Gives the backup file's path. Never in a screenshot run, never from the tests.
 fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, String> {
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || cfg!(test) {
@@ -1109,11 +1176,17 @@ fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, String> {
             return Err(tf(format!("Biến {} vừa bị thay đổi ở nơi khác. Đọc lại (F5) rồi nhập lại.", r.name)));
         }
     }
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup = devsuite_server::default_data_dir().join(format!("native-env-user-backup-{stamp}.env"));
-    let pairs: Vec<(&str, &str)> = now.iter().map(|v| (v.name.as_str(), v.value.as_str())).collect();
-    let (text, _) = to_dotenv(&pairs);
-    crate::theme::write_atomic(&backup, &format!("# HKCU\\Environment ({stamp})\n{text}"))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let data = devsuite_server::default_data_dir();
+    let backup = data.join(format!("{IMPORT_BACKUP_PREFIX}{stamp}.env"));
+    crate::theme::write_atomic(&backup, &import_backup_text(&now, rows, &stamp))?;
+    // Keep only the newest few (older ones held every variable, secrets included).
+    if let Ok(rd) = std::fs::read_dir(&data) {
+        let names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        for n in import_backups_to_prune(&names, IMPORT_BACKUPS_KEPT) {
+            let _ = std::fs::remove_file(data.join(n));
+        }
+    }
     #[cfg(windows)]
     {
         for r in rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
@@ -1240,7 +1313,6 @@ use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
 const ROW_H: f32 = 30.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1732,10 +1804,10 @@ impl State {
         });
         if stale > 0 {
             ui.add_space(4.0);
-            egui::Frame::new().fill(kit::mix(p.bg, AMBER, 0.12)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            egui::Frame::new().fill(kit::mix(p.bg, kit::AMBER, 0.12)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    crate::icons::show(ui, "info", 14.0, AMBER);
+                    crate::icons::show(ui, "info", 14.0, kit::warn_text(p));
                     ui.label(RichText::new(tf(format!("{stale} biến khác với registry. DevSuite nhận biến môi trường lúc khởi động: mở lại DevSuite để dùng giá trị mới."))).size(12.0).color(p.fg));
                 });
             });
@@ -1775,7 +1847,7 @@ impl State {
         let cy = rect.center().y;
         let name_col = match r.sync {
             SyncState::Same => p.fg,
-            _ => AMBER,
+            _ => kit::warn_text(p),
         };
         let name = elide_font(ui, &r.name, name_w - 12.0, &mono);
         ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, name, mono.clone(), name_col);
@@ -1846,10 +1918,10 @@ impl State {
                 ui.label(RichText::new(origin_label(r.origin)).size(12.0).color(p.fg2)).on_hover_text(origin_tip(r.origin));
                 match &r.sync {
                     SyncState::Changed(_) => {
-                        ui.label(RichText::new(t("Khác registry")).size(12.0).color(AMBER));
+                        ui.label(RichText::new(t("Khác registry")).size(12.0).color(kit::warn_text(p)));
                     }
                     SyncState::NotLoaded => {
-                        ui.label(RichText::new(t("Chưa nạp vào DevSuite")).size(12.0).color(AMBER));
+                        ui.label(RichText::new(t("Chưa nạp vào DevSuite")).size(12.0).color(kit::warn_text(p)));
                     }
                     SyncState::Same => {}
                 }
@@ -1942,8 +2014,8 @@ impl State {
             };
             ui.label(RichText::new(tf(format!("{} mục", snap.path.len()))).size(12.0).color(p.fg2));
             chip(ui, missing, tf(format!("{missing} thư mục không tồn tại")), kit::RED);
-            chip(ui, dups, tf(format!("{dups} mục trùng")), AMBER);
-            chip(ui, shadow, tf(format!("{shadow} mục có lệnh bị che")), AMBER);
+            chip(ui, dups, tf(format!("{dups} mục trùng")), kit::warn_text(p));
+            chip(ui, shadow, tf(format!("{shadow} mục có lệnh bị che")), kit::warn_text(p));
         });
         ui.add_space(8.0);
         if snap.path.is_empty() {
@@ -1986,9 +2058,9 @@ impl State {
         let (icon, col, tip) = if !e.exists {
             ("alert", kit::RED, t("Thư mục không tồn tại"))
         } else if e.dup_of.is_some() {
-            ("copy", AMBER, t("Trùng với một mục phía trước"))
+            ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
         } else if !e.shadowed.is_empty() {
-            ("eye-off", AMBER, t("Có lệnh bị mục phía trước che"))
+            ("eye-off", kit::warn_text(p), t("Có lệnh bị mục phía trước che"))
         } else {
             ("check", kit::GREEN, t("Không có vấn đề"))
         };
@@ -2015,7 +2087,7 @@ impl State {
         let tc = if !e.exists { kit::RED } else if e.dup_of.is_some() { p.fg3 } else { p.fg };
         ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, shown, mono, tc);
         if fw > 0.0 {
-            ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &flag_text, egui::FontId::proportional(11.5), AMBER);
+            ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &flag_text, egui::FontId::proportional(11.5), kit::warn_text(p));
         }
         if show_badge {
             let col = match e.source {
@@ -2049,7 +2121,7 @@ impl State {
                     ui.label(RichText::new(t("Thư mục không tồn tại: Windows bỏ qua mục này.")).size(12.0).color(kit::RED));
                 }
                 if let Some(j) = e.dup_of {
-                    ui.label(RichText::new(tf(format!("Trùng với mục #{}: lần xuất hiện này không có tác dụng.", j + 1))).size(12.0).color(AMBER));
+                    ui.label(RichText::new(tf(format!("Trùng với mục #{}: lần xuất hiện này không có tác dụng.", j + 1))).size(12.0).color(kit::warn_text(p)));
                 } else if e.exists {
                     ui.label(RichText::new(tf(format!("{} lệnh chạy được (theo PATHEXT).", e.commands))).size(12.0).color(p.fg2));
                 }
@@ -2089,7 +2161,7 @@ impl State {
             ui.add_space(6.0);
             ui.label(RichText::new(tf(format!("{} mục", snap.sys_path.len()))).size(12.0).color(p.fg2));
             ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::RED } else { p.fg3 }));
-            ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { AMBER } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
         });
         ui.add_space(4.0);
         egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -2126,7 +2198,7 @@ impl State {
                 let (icon, col, tip) = if f.missing {
                     ("alert", kit::RED, t("Thư mục không tồn tại"))
                 } else if f.dup_of.is_some() {
-                    ("copy", AMBER, t("Trùng với một mục phía trước"))
+                    ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else {
                     ("check", kit::GREEN, t("Không có vấn đề"))
                 };
@@ -2142,7 +2214,7 @@ impl State {
                 let tc = if f.missing { kit::RED } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, elide_font(ui, raw, pw, &mono), mono, tc);
                 if nw > 0.0 {
-                    ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), AMBER);
+                    ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), kit::warn_text(p));
                 }
                 let mut b = row_buttons(ui, rect, btn_w);
                 if kit::icon_btn(&mut b, p, "copy", t("Sao chép đường dẫn")).clicked() {
@@ -2175,7 +2247,7 @@ impl State {
             ui.add_space(4.0);
             ui.label(RichText::new(tf(format!("HKCU\\Environment · {} biến sẽ được xuất · PATH không xuất (dùng thẻ PATH)", pairs.len() - skipped))).size(12.0).color(p.fg2));
             if skipped > 0 {
-                ui.label(RichText::new(tf(format!("Bỏ {skipped} biến có tên không ghi được vào .env"))).size(12.0).color(AMBER));
+                ui.label(RichText::new(tf(format!("Bỏ {skipped} biến có tên không ghi được vào .env"))).size(12.0).color(kit::warn_text(p)));
             }
             if secret_n > 0 {
                 ui.checkbox(&mut dlg.secrets, tf(format!("Kèm {secret_n} giá trị bí mật (file sẽ chứa chúng ở dạng văn bản thường, không mã hoá)")));
@@ -2250,7 +2322,7 @@ impl State {
         };
         let (parsed, bad) = parse_dotenv(&text);
         let rows = import_plan(&current, &parsed);
-        let pick = rows.iter().map(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))).collect();
+        let pick = rows.iter().map(import_default_pick).collect();
         self.import_dlg = Some(ImportDlg { file: path.display().to_string(), rows, pick, bad, reveal: false, err: None, done: false });
     }
 
@@ -2277,7 +2349,14 @@ impl State {
             });
             if !dlg.bad.is_empty() {
                 let lines: Vec<String> = dlg.bad.iter().take(8).map(|(l, _)| l.to_string()).collect();
-                ui.label(RichText::new(tf(format!("{} dòng không đọc được (dòng {})", dlg.bad.len(), lines.join(", ")))).size(12.0).color(AMBER));
+                ui.label(RichText::new(tf(format!("{} dòng không đọc được (dòng {})", dlg.bad.len(), lines.join(", ")))).size(12.0).color(kit::warn_text(p)));
+            }
+            let risky = dlg.rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && risky_var(&r.name)).count();
+            if risky > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    crate::icons::show(ui, "alert", 14.0, kit::warn_text(p));
+                    ui.label(RichText::new(tf(format!("{risky} biến đổi cách chương trình khác chạy (vd. NODE_OPTIONS, PATHEXT) nên chưa được chọn. Chỉ chọn nếu bạn tin file này."))).size(12.0).color(kit::warn_text(p)));
+                });
             }
             ui.add_space(6.0);
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
@@ -2294,12 +2373,15 @@ impl State {
                             ui.add_enabled_ui(writable, |ui| ui.checkbox(&mut dlg.pick[i], ""));
                             let (mark, col) = match &r.kind {
                                 ImportKind::New => ("+", kit::GREEN),
-                                ImportKind::Change(_) => ("~", AMBER),
+                                ImportKind::Change(_) => ("~", kit::warn_text(p)),
                                 ImportKind::Same => ("=", p.fg3),
                                 ImportKind::Skip(_) => ("×", p.fg3),
                             };
                             ui.label(RichText::new(mark).monospace().strong().color(col));
                             ui.label(RichText::new(&r.name).monospace().color(if writable { p.fg } else { p.fg3 }));
+                            if writable && risky_var(&r.name) {
+                                crate::icons::show(ui, "alert", 13.0, kit::warn_text(p)).on_hover_text(t("Biến này đổi cách chương trình khác chạy (có thể chạy mã lạ). Chỉ chọn nếu bạn tin file này."));
+                            }
                             let newv = shown_value(&r.name, &r.value, reveal);
                             let text = match &r.kind {
                                 ImportKind::Change(old) => format!("{}  →  {}", shown_value(&r.name, old, reveal), newv),
@@ -2312,7 +2394,7 @@ impl State {
                 });
             });
             ui.add_space(8.0);
-            ui.label(RichText::new(t("Không biến nào bị xoá: chỉ thêm hoặc đổi các dòng được chọn. Mọi biến của người dùng được lưu ra một file sao lưu .env trước khi ghi. Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
+            ui.label(RichText::new(t("Không biến nào bị xoá: chỉ thêm hoặc đổi các dòng được chọn. Giá trị cũ của các dòng đó được lưu ra một file sao lưu .env trước khi ghi (giữ 5 bản mới nhất). Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
             if let Some(e) = &dlg.err {
                 ui.add_space(4.0);
                 ui.label(RichText::new(e).color(kit::RED));
@@ -2446,8 +2528,8 @@ impl State {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.label(RichText::new(tf(format!("{} mục", ed.entries.len()))).size(12.0).color(p.fg2));
             ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::RED } else { p.fg3 }));
-            ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { AMBER } else { p.fg3 }));
-            ui.label(RichText::new(tf(format!("{in_sys} mục đã có trong PATH hệ thống"))).size(12.0).color(if in_sys > 0 { AMBER } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{in_sys} mục đã có trong PATH hệ thống"))).size(12.0).color(if in_sys > 0 { kit::warn_text(p) } else { p.fg3 }));
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt khi đã chọn một dòng:\nAlt+↑ / Alt+↓  chuyển lên / xuống\nDelete  bỏ mục\n↑ / ↓  chọn dòng trên / dưới"));
         });
         ui.add_space(6.0);
@@ -2493,9 +2575,9 @@ impl State {
                 let (icon, col, tip) = if f.missing {
                     ("alert", kit::RED, t("Thư mục không tồn tại"))
                 } else if f.dup_of.is_some() {
-                    ("copy", AMBER, t("Trùng với một mục phía trước"))
+                    ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else if f.in_system {
-                    ("info", AMBER, t("Đã có trong PATH hệ thống (được tìm trước): mục này không có tác dụng"))
+                    ("info", kit::warn_text(p), t("Đã có trong PATH hệ thống (được tìm trước): mục này không có tác dụng"))
                 } else {
                     ("check", kit::GREEN, t("Không có vấn đề"))
                 };
@@ -2514,7 +2596,7 @@ impl State {
                 let tc = if f.missing { kit::RED } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, elide_font(ui, &ed.entries[i], pw, &mono), mono, tc);
                 if nw > 0.0 {
-                    ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), AMBER);
+                    ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), kit::warn_text(p));
                 }
                 let mut b = row_buttons(ui, rect, btn_w);
                 if kit::icon_btn(&mut b, p, "trash", t("Bỏ mục (Delete)")).clicked() {
@@ -2592,7 +2674,7 @@ impl State {
                             DiffKind::Same => ("  ", p.fg3),
                             DiffKind::Added => ("+ ", kit::GREEN),
                             DiffKind::Removed => ("− ", kit::RED),
-                            DiffKind::Moved => ("↕ ", AMBER),
+                            DiffKind::Moved => ("↕ ", kit::warn_text(p)),
                         };
                         let mut text = RichText::new(format!("{mark}{s}")).monospace().size(12.0).color(col);
                         if *k == DiffKind::Removed {
@@ -2607,7 +2689,7 @@ impl State {
                 ui.label(RichText::new(t("PATH của người dùng sẽ trống: các lệnh cài cho riêng bạn (npm, pip, cargo…) sẽ không chạy được theo tên.")).size(12.0).color(kit::RED));
             }
             if value.chars().count() > 2047 {
-                ui.label(RichText::new(t("PATH dài hơn 2047 ký tự: một số chương trình cũ có thể cắt bớt.")).size(12.0).color(AMBER));
+                ui.label(RichText::new(t("PATH dài hơn 2047 ký tự: một số chương trình cũ có thể cắt bớt.")).size(12.0).color(kit::warn_text(p)));
             }
             ui.label(RichText::new(t("Giá trị cũ được lưu vào một file sao lưu trước khi ghi. Chương trình đang chạy (cả DevSuite) giữ PATH cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
             if let Some(e) = ed.err.as_deref().filter(|e| !e.is_empty()) {
@@ -2691,7 +2773,7 @@ impl State {
                 let (label, col) = if Some(k) == winner {
                     (t("Được dùng"), kit::GREEN)
                 } else if !h.runnable {
-                    (t("Không chạy trực tiếp"), AMBER)
+                    (t("Không chạy trực tiếp"), kit::warn_text(p))
                 } else {
                     (t("Bị che"), p.fg3)
                 };
@@ -2759,9 +2841,9 @@ impl State {
                     ToolStatus::Done { path, version: Some(v), .. } => (kit::GREEN, v.clone(), p.fg, path.display().to_string()),
                     ToolStatus::Done { path, version: None, line, code } => {
                         let msg = if line.is_empty() { tf(format!("Lỗi (mã {})", code.map_or("?".to_string(), |c| c.to_string()))) } else { line.clone() };
-                        (AMBER, msg, AMBER, path.display().to_string())
+                        (kit::warn_text(p), msg, kit::warn_text(p), path.display().to_string())
                     }
-                    ToolStatus::Timeout { path } => (AMBER, tf(format!("Quá {} giây, đã dừng", TOOL_TIMEOUT.as_secs())), AMBER, path.display().to_string()),
+                    ToolStatus::Timeout { path } => (kit::warn_text(p), tf(format!("Quá {} giây, đã dừng", TOOL_TIMEOUT.as_secs())), kit::warn_text(p), path.display().to_string()),
                     ToolStatus::Failed { path, err } => (kit::RED, tf(format!("Không chạy được: {err}")), kit::RED, path.display().to_string()),
                 };
                 ui.painter().circle_filled(egui::pos2(x + 4.0, top), 4.0, dot);
@@ -2999,6 +3081,66 @@ mod tests {
         assert_eq!(plan.iter().filter(|r| r.name == "DUP").count(), 1);
         assert_eq!(get("DUP").value, "b", "the last value wins");
         assert!(get("TOOLS").expand, "an expandable value stays expandable");
+    }
+
+    #[test]
+    fn risky_import_names_start_unticked() {
+        for n in ["NODE_OPTIONS", "node_options", "PATHEXT", "ComSpec", "PSModulePath", "PYTHONSTARTUP", "PYTHONPATH", "JAVA_TOOL_OPTIONS", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "COR_PROFILER_PATH", "npm_config_script_shell"] {
+            assert!(risky_var(n), "{n}");
+        }
+        for n in ["JAVA_HOME", "API_URL", "GOPATH", "NODE_ENV", "MY_GIT_SSH"] {
+            assert!(!risky_var(n), "{n}");
+        }
+        let row = |n: &str, kind: ImportKind| ImportRow { name: n.into(), value: "x".into(), kind, expand: false };
+        assert!(import_default_pick(&row("JAVA_HOME", ImportKind::New)));
+        assert!(import_default_pick(&row("JAVA_HOME", ImportKind::Change("y".into()))));
+        assert!(!import_default_pick(&row("NODE_OPTIONS", ImportKind::New)));
+        assert!(!import_default_pick(&row("GIT_SSH_COMMAND", ImportKind::Change("ssh".into()))));
+        assert!(!import_default_pick(&row("KEEP", ImportKind::Same)));
+    }
+
+    #[test]
+    fn import_backup_holds_only_the_changed_rows() {
+        let now = vec![rv("API_TOKEN", "secret-not-touched", false), rv("JAVA_HOME", r"C:\jdk17", false), rv("Keep", "1", false)];
+        let rows = vec![
+            ImportRow { name: "JAVA_HOME".into(), value: r"C:\jdk21".into(), kind: ImportKind::Change(r"C:\jdk17".into()), expand: false },
+            ImportRow { name: "NEW_ONE".into(), value: "x".into(), kind: ImportKind::New, expand: false },
+            ImportRow { name: "Keep".into(), value: "1".into(), kind: ImportKind::Same, expand: false },
+        ];
+        let text = import_backup_text(&now, &rows, "20261213-101010");
+        assert!(text.contains("JAVA_HOME="), "{text}");
+        assert!(text.contains("jdk17"), "{text}");
+        assert!(text.contains("# NEW_ONE was not set"), "{text}");
+        assert!(!text.contains("API_TOKEN") && !text.contains("secret-not-touched") && !text.contains("Keep="), "{text}");
+        let (parsed, bad) = parse_dotenv(&text);
+        assert!(bad.is_empty());
+        assert_eq!(parsed, vec![("JAVA_HOME".to_string(), r"C:\jdk17".to_string())]);
+    }
+
+    #[test]
+    fn import_backups_keep_the_newest_five() {
+        let mut names: Vec<String> = (1..=7).map(|d| format!("native-env-user-backup-2026120{d}-120000.env")).collect();
+        names.push("native-env-path-backup-20260101-000000.txt".into());
+        names.push("other.env".into());
+        names.reverse();
+        let gone = import_backups_to_prune(&names, 5);
+        assert_eq!(gone, vec!["native-env-user-backup-20261201-120000.env".to_string(), "native-env-user-backup-20261202-120000.env".to_string()]);
+        assert!(import_backups_to_prune(&names[..3], 5).is_empty());
+    }
+
+    #[test]
+    fn tools_never_run_from_relative_path_entries() {
+        let dirs: Vec<String> = [".", "bin", r"C:\Git\cmd"].map(String::from).to_vec();
+        let ext = vec![".exe".to_string()];
+        let exists = |p: &Path| p.file_name().is_some_and(|n| n == "git.exe");
+        let hit = tool_program("git", &dirs, &ext, exists).unwrap();
+        assert_eq!(hit.path, PathBuf::from(r"C:\Git\cmd\git.exe"));
+        assert!(tool_program("git", &dirs[..2], &ext, exists).is_none());
+    }
+
+    #[test]
+    fn powershell_export_doubles_curly_quotes() {
+        assert_eq!(export_line(Shell::PowerShell, "MSG", "a\u{2019};calc;\u{2018}"), Some("$env:MSG = 'a\u{2019}\u{2019};calc;\u{2018}\u{2018}'".into()));
     }
 
     #[test]

@@ -36,8 +36,24 @@ impl Profile {
     }
 }
 
+/// The folders of PATH that are absolute. A relative entry (".", "bin") would be looked up
+/// against DevSuite's own working folder, so a program planted there could be run instead.
+pub(crate) fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| abs_dirs(std::env::split_paths(&p))).unwrap_or_default()
+}
+
+fn abs_dirs(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    dirs.filter(|d| d.is_absolute()).collect()
+}
+
 fn on_path(exe: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()))
+    path_dirs().into_iter().map(|d| d.join(exe)).find(|f| f.is_file())
+}
+
+/// `%SystemRoot%\System32\<exe>` as a full path, so a bare `cmd.exe` is never searched for.
+fn system32(exe: &str) -> String {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|r| r.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe).to_string_lossy().into_owned()
 }
 
 /// AI coding agents with a CLI, shown as quick-launch buttons when found on PATH:
@@ -58,7 +74,7 @@ const AGENTS: &[(&str, &str, [u8; 3])] = &[
 fn agents() -> &'static [(&'static str, &'static str, [u8; 3])] {
     static FOUND: std::sync::OnceLock<Vec<(&'static str, &'static str, [u8; 3])>> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = path_dirs();
         if let Some(h) = dirs::home_dir() {
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".bun").join("bin"));
@@ -79,13 +95,13 @@ fn profiles() -> Vec<Profile> {
     if let Some(p) = on_path("pwsh.exe") {
         v.push(Profile::builtin("pwsh", "PowerShell 7", p.to_string_lossy().into_owned(), &["-NoLogo"]));
     }
-    v.push(Profile::builtin("powershell", "Windows PowerShell", "powershell.exe".into(), &["-NoLogo"]));
-    v.push(Profile::builtin("cmd", "Command Prompt", "cmd.exe".into(), &[]));
+    v.push(Profile::builtin("powershell", "Windows PowerShell", system32(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoLogo"]));
+    v.push(Profile::builtin("cmd", "Command Prompt", system32("cmd.exe"), &[]));
     let bash = [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"].iter().map(PathBuf::from).find(|p| p.is_file());
     if let Some(b) = bash {
         v.push(Profile::builtin("gitbash", "Git Bash", b.to_string_lossy().into_owned(), &["--login", "-i"]));
     }
-    let wsl = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\wsl.exe");
+    let wsl = PathBuf::from(system32("wsl.exe"));
     if wsl.is_file() {
         v.push(Profile::builtin("wsl", "WSL", wsl.to_string_lossy().into_owned(), &[]));
     }
@@ -238,7 +254,7 @@ fn new_nonce() -> String {
 }
 
 /// PowerShell shell integration, run after the user's profile: wraps `prompt` to send
-/// D (exit code of the last command), the folder (OSC 9;9), A (prompt start) and B (input
+/// D (exit code of the last command), the folder (P, with the nonce), A (prompt start) and B (input
 /// start), and wraps PSReadLine's `PSConsoleHostReadLine` to send C with the command line.
 const PS_HOOK: &str = r#"
 Import-Module PSReadLine -ErrorAction SilentlyContinue
@@ -249,7 +265,7 @@ function global:prompt {
   $code = if ($ok) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
   $e = [char]27; $b = [char]7; $k = $global:__dsK
   $loc = $executionContext.SessionState.Path.CurrentLocation
-  $cwd = if ($loc.Provider.Name -eq 'FileSystem') { "$e]9;9;$($loc.ProviderPath)$b" } else { '' }
+  $cwd = if ($loc.Provider.Name -eq 'FileSystem') { "$e]133;P;$k;Cwd=$($loc.ProviderPath)$b" } else { '' }
   $p = if ($global:__dsPrompt) { & $global:__dsPrompt } else { "PS $loc> " }
   "$e]133;D;$k;$code$b$cwd$e]133;A;$k$b$p$e]133;B;$k$b"
 }
@@ -269,20 +285,19 @@ if (Test-Path Function:\PSConsoleHostReadLine) {
 /// first, A / B around PS1 last (prompt tools rebuild PS1 every time). Every mark carries the
 /// session's nonce, taken from the environment and kept in a shell variable. PS0 sends C with the
 /// command line (base64 of the last history entry), or C alone when bash kept the line out
-/// of its history (HISTCONTROL): the terminal then reads it off the screen. The folder is a
-/// Windows path (OSC 9;9) in Git Bash and an OSC 7 URL with the Linux path in WSL.
+/// of its history (HISTCONTROL): the terminal then reads it off the screen. The folder goes in a
+/// P mark with the nonce: a Windows path in Git Bash, the Linux path in WSL.
 const BASH_HOOK: &str = r#"
 __ds_k=${DEVSUITE_TERM_NONCE-}; unset DEVSUITE_TERM_NONCE
 [ -f /etc/profile ] && . /etc/profile
 if [ -f ~/.bash_profile ]; then . ~/.bash_profile; elif [ -f ~/.bash_login ]; then . ~/.bash_login; elif [ -f ~/.profile ]; then . ~/.profile; elif [ -f ~/.bashrc ]; then . ~/.bashrc; fi
 __ds_pre() {
-  local c=$? d
+  local c=$?
   printf '\e]133;D;%s;%s\a' "$__ds_k" "$c"
   if [ -n "${WSL_DISTRO_NAME-}" ]; then
-    d=${PWD//\%/%25}
-    printf '\e]7;file://%s%s\a' "$WSL_DISTRO_NAME" "${d//;/%3B}"
+    printf '\e]133;P;%s;Cwd=%s\a' "$__ds_k" "$PWD"
   else
-    printf '\e]9;9;%s\a' "$(cygpath -w "$PWD" 2>/dev/null || pwd)"
+    printf '\e]133;P;%s;Cwd=%s\a' "$__ds_k" "$(cygpath -w "$PWD" 2>/dev/null || pwd)"
   fi
   return "$c"
 }
@@ -401,8 +416,12 @@ struct Cb {
     /// The shell sends C with the command line (our PowerShell hook does); otherwise the
     /// command is read off the grid when Enter is pressed.
     has_c: bool,
-    /// Working folder reported by the shell (OSC 9;9 or OSC 7), as a Windows path.
+    /// Working folder reported by our shell hook (OSC 133;P with the nonce), as a Windows path.
+    /// Only this one is used to start new tabs and agents in and is saved for restore.
     cwd: Option<PathBuf>,
+    /// The last folder reported by anything: the hook, or OSC 9;9 / OSC 7, which need no nonce
+    /// (a file printed with cat, or an ssh host, can send them). For display and links only.
+    shown: Option<PathBuf>,
     /// Set for a WSL session: the distro's name (told by the launcher, empty until then).
     /// Linux paths from the shell and in its output are then mapped to Windows ones.
     wsl: Option<String>,
@@ -472,8 +491,9 @@ impl Cb {
         Some(s.contents_between((bl - top) as u16, bc, (end - top) as u16, s.cursor_position().1).replace('\n', " "))
     }
 
-    /// A folder reported by the shell: a Windows path, or in WSL a Linux one.
-    fn set_cwd(&mut self, p: &str) {
+    /// A folder reported by the shell: a Windows path, or in WSL a Linux one. `trusted`: it came
+    /// with the session's nonce, so it may also become the tab's working folder (`cwd`).
+    fn set_cwd(&mut self, p: &str, trusted: bool) {
         let b = p.as_bytes();
         // "/C:/path", from a file URL, is a Windows path.
         let p = if b.len() > 2 && b[0] == b'/' && b[2] == b':' { &p[1..] } else { p };
@@ -487,7 +507,10 @@ impl Cb {
             _ => Some(PathBuf::from(p)),
         };
         if let Some(d) = dir {
-            self.cwd = Some(d);
+            if trusted {
+                self.cwd = Some(d.clone());
+            }
+            self.shown = Some(d);
         }
     }
 
@@ -571,6 +594,15 @@ impl vt100::Callbacks for Cb {
 
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         match params {
+            // 133 ; P ; nonce ; Cwd=<path>: the folder from our hook. The path may hold ';'.
+            [b"133", b"P", nonce, rest @ ..] => {
+                if !self.nonce.is_empty() && *nonce == self.nonce.as_bytes() {
+                    let v = String::from_utf8_lossy(&rest.join(&b";"[..])).into_owned();
+                    if let Some(p) = v.strip_prefix("Cwd=").filter(|p| !p.is_empty()) {
+                        self.set_cwd(p, true);
+                    }
+                }
+            }
             // 133 ; kind ; nonce [; argument]
             [b"133", k, nonce, rest @ ..] if !k.is_empty() => {
                 if !self.nonce.is_empty() && *nonce == self.nonce.as_bytes() {
@@ -580,7 +612,7 @@ impl vt100::Callbacks for Cb {
             [b"9", b"9", path, ..] => {
                 let p = String::from_utf8_lossy(path).trim_matches('"').to_string();
                 if !p.is_empty() {
-                    self.set_cwd(&p);
+                    self.set_cwd(&p, false);
                 }
             }
             [b"7", url, ..] => {
@@ -588,7 +620,7 @@ impl vt100::Callbacks for Cb {
                 let u = String::from_utf8_lossy(url);
                 if let Some(rest) = u.strip_prefix("file://") {
                     match rest.find('/') {
-                        Some(i) => self.set_cwd(&percent_decode(&rest[i..])),
+                        Some(i) => self.set_cwd(&percent_decode(&rest[i..]), false),
                         // No path: the WSL launcher naming its distro, before the shell starts.
                         None => {
                             let name = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
@@ -638,6 +670,8 @@ struct Session {
     id: u64,
     /// The last folder the shell reported and whether it exists (see cur_dir).
     dir_ok: Mutex<Option<(PathBuf, bool)>>,
+    /// The same for the last folder shown (see shown_dir).
+    shown_ok: Mutex<Option<(PathBuf, bool)>>,
     /// A name the user gave the tab (double-click on it); shown instead of the shell's title.
     name: Option<String>,
     /// A colour the user gave the tab (index into TAB_COLORS), drawn as a bar on top of it.
@@ -685,7 +719,7 @@ impl Session {
             "cmd" => {
                 // Inherited by every program cmd runs, nonce and all: cmd's marks only draw
                 // blocks, never a command "Run again" may run (Cb::no_c).
-                cmd.env("PROMPT", format!("$E]133;A;{nonce}$E\\$E]9;9;$P$E\\$P$G$E]133;B;{nonce}$E\\"));
+                cmd.env("PROMPT", format!("$E]133;A;{nonce}$E\\$E]133;P;{nonce};Cwd=$P$E\\$P$G$E]133;B;{nonce}$E\\"));
             }
             _ => {}
         }
@@ -731,7 +765,7 @@ impl Session {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), name: None, color: None })
+        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None })
     }
 
     fn send(&mut self, b: &[u8]) {
@@ -786,11 +820,28 @@ impl Session {
         }
     }
 
-    /// The folder the shell is in now (reported by the prompt), else the one it started in.
-    /// Whether the reported folder exists is looked up once per folder, not on every frame.
+    /// The folder the shell is in now (reported by our hook, with the nonce), else the one it
+    /// started in. New tabs, agents and restored tabs start here.
     fn cur_dir(&self) -> PathBuf {
-        let Some(d) = self.parser.lock().unwrap().callbacks().cwd.clone() else { return self.cwd.clone() };
-        let mut seen = self.dir_ok.lock().unwrap();
+        let d = self.parser.lock().unwrap().callbacks().cwd.clone();
+        self.existing(d, &self.dir_ok)
+    }
+
+    /// The folder last reported by anything (also OSC 9;9 / OSC 7 without the nonce, which
+    /// program output can forge), else cur_dir. Only for showing and for resolving links.
+    fn shown_dir(&self) -> PathBuf {
+        let d = self.parser.lock().unwrap().callbacks().shown.clone();
+        if d.is_none() {
+            return self.cur_dir();
+        }
+        self.existing(d, &self.shown_ok)
+    }
+
+    /// `d` if it is a folder, else the start folder. Whether it exists is looked up once per
+    /// folder (kept in `cache`), not on every frame.
+    fn existing(&self, d: Option<PathBuf>, cache: &Mutex<Option<(PathBuf, bool)>>) -> PathBuf {
+        let Some(d) = d else { return self.cwd.clone() };
+        let mut seen = cache.lock().unwrap();
         if seen.as_ref().is_none_or(|(p, _)| *p != d) {
             let ok = d.is_dir();
             *seen = Some((d.clone(), ok));
@@ -1567,9 +1618,7 @@ impl Terminal {
             crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t(why));
             return;
         }
-        let exe = on_path("ssh.exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| {
-            PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\OpenSSH\ssh.exe").to_string_lossy().into_owned()
-        });
+        let exe = on_path("ssh.exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| system32(r"OpenSSH\ssh.exe"));
         let p = Profile { id: "ssh", key: "ssh".into(), name: title, exe, args, dir: None, env: vec![] };
         self.spawn_profile(ctx, p, Self::home());
     }
@@ -1677,7 +1726,7 @@ impl Terminal {
         self.drops(ui, p, &ctx);
         if let Some(e) = &self.error {
             ui.add_space(gap);
-            ui.label(RichText::new(e).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
+            ui.label(RichText::new(e).color(crate::kit::bad_text(p)));
         }
         if self.tabs.is_empty() {
             self.empty_ui(ui, p, &ctx);
@@ -2120,7 +2169,7 @@ impl Terminal {
             // Links: URLs and file paths (path:line:col) under the pointer; Ctrl+click opens.
             if let Some(h) = ui.input(|i| i.pointer.hover_pos()).filter(|h| area.contains(*h)) {
                 let (r, c) = cell_at(h);
-                let cwd = t.cur_dir();
+                let cwd = t.shown_dir();
                 let link = {
                     let g = t.parser.lock().unwrap();
                     if g.screen().alternate_screen() { None } else { link_at_cell(g.screen(), r, c, &cwd, g.callbacks().wsl.as_deref()) }
@@ -2221,7 +2270,7 @@ impl Terminal {
                     edit = edit.font(egui::TextStyle::Monospace);
                 }
                 if f.error.is_some() {
-                    edit = edit.text_color(FAIL_RED);
+                    edit = edit.text_color(crate::kit::bad_text(p));
                 }
                 let r = ui.add(edit);
                 if std::mem::take(&mut f.focus) {
@@ -2256,7 +2305,7 @@ impl Terminal {
                 let label = if f.query.is_empty() {
                     RichText::new("")
                 } else if f.error.is_some() {
-                    RichText::new(crate::i18n::t("Biểu thức lỗi")).color(FAIL_RED)
+                    RichText::new(crate::i18n::t("Biểu thức lỗi")).color(crate::kit::bad_text(p))
                 } else if f.hits.is_empty() {
                     RichText::new(crate::i18n::t("Không có kết quả")).color(p.fg2)
                 } else {
@@ -2428,9 +2477,9 @@ impl Terminal {
                     // Built only when the tooltip shows.
                     let ring = bell && !on;
                     let b = b.on_hover_ui(|ui| {
-                        ui.label(format!("{} — {}", t.profile.name, t.cur_dir().display()));
+                        ui.label(format!("{} — {}", t.profile.name, t.shown_dir().display()));
                         if ring {
-                            ui.label(RichText::new(crate::i18n::t("Có chuông báo (BEL) từ tab này")).size(11.5).color(WARN_AMBER));
+                            ui.label(RichText::new(crate::i18n::t("Có chuông báo (BEL) từ tab này")).size(11.5).color(crate::kit::warn_text(p)));
                         }
                         ui.label(RichText::new(crate::i18n::t("Nhấp đúp để đổi tên")).size(11.5).color(p.fg3));
                     });
@@ -2922,7 +2971,7 @@ impl Terminal {
                 ui.label(crate::i18n::t("File khoá"));
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut h.key).hint_text(crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519")).desired_width(220.0));
-                    if ui.button(crate::i18n::t("Chọn…")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
                         let start = dirs::home_dir().map(|d| d.join(".ssh")).unwrap_or_default();
                         if let Some(f) = rfd::FileDialog::new().set_directory(start).pick_file() {
                             h.key = f.to_string_lossy().into_owned();
@@ -2936,21 +2985,27 @@ impl Terminal {
             let problem = ssh_target_problem(&h.target);
             if let Some(why) = problem {
                 ui.add_space(4.0);
-                ui.label(RichText::new(crate::i18n::t(why)).size(12.0).color(FAIL_RED));
+                ui.label(RichText::new(crate::i18n::t(why)).size(12.0).color(crate::kit::bad_text(p)));
             }
             ui.add_space(10.0);
             let ok = !h.target.trim().is_empty() && problem.is_none();
             ui.horizontal(|ui| {
-                if ui.add_enabled(ok, egui::Button::new(RichText::new(crate::i18n::t("Lưu & kết nối")).color(Color32::WHITE)).fill(p.accent)).clicked() {
-                    act = 2;
-                }
-                if ui.add_enabled(ok, egui::Button::new(crate::i18n::t("Lưu"))).clicked() {
-                    act = 1;
-                }
-                if ui.button(crate::i18n::t("Huỷ")).clicked() {
+                ui.add_enabled_ui(ok, |ui| {
+                    if crate::kit::primary_btn(ui, p, "", crate::i18n::t("Lưu & kết nối")).clicked() {
+                        act = 2;
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Lưu")).clicked() {
+                        act = 1;
+                    }
+                });
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                     act = 3;
                 }
             });
+            // Enter in any field saves and connects, as the main button does.
+            if ok && act == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none()) {
+                act = 2;
+            }
         });
         if r.should_close() && act == 0 {
             act = 3;
@@ -2981,7 +3036,7 @@ impl Terminal {
     /// Runs an agent CLI in a new tab through PowerShell, which stays open when the agent exits.
     fn launch_agent(&mut self, ctx: &egui::Context, cmd: &str, label: &str) {
         let cwd = self.tabs.get(self.active).map(|t| t.cur_dir()).unwrap_or_else(Self::home);
-        let shell = self.profiles.iter().find(|p| p.key == "pwsh").map(|p| p.exe.clone()).unwrap_or_else(|| "powershell.exe".into());
+        let shell = self.profiles.iter().find(|p| p.key == "pwsh").map(|p| p.exe.clone()).unwrap_or_else(|| system32(r"WindowsPowerShell\v1.0\powershell.exe"));
         let p = Profile { id: "agent", key: "agent".into(), name: label.to_string(), exe: shell, args: vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.to_string()], dir: None, env: vec![] };
         self.spawn_profile(ctx, p, cwd);
     }
@@ -3043,10 +3098,10 @@ impl Terminal {
             });
             ui.label(RichText::new(crate::i18n::t("Mỗi dòng có thể chạy như một lệnh riêng khi dán vào shell. Xem lại trước khi dán.")).size(12.0).color(p.fg3));
             if ends {
-                ui.label(RichText::new(crate::i18n::t("Đoạn dán kết thúc bằng xuống dòng — dòng cuối sẽ chạy ngay.")).size(12.0).color(WARN_AMBER));
+                ui.label(RichText::new(crate::i18n::t("Đoạn dán kết thúc bằng xuống dòng — dòng cuối sẽ chạy ngay.")).size(12.0).color(crate::kit::warn_text(p)));
             }
             if ask.mirror.is_some() {
-                ui.label(RichText::new(crate::i18n::t("Đang gửi phím tới cả hai khung: cả hai shell sẽ nhận đoạn dán.")).size(12.0).color(WARN_AMBER));
+                ui.label(RichText::new(crate::i18n::t("Đang gửi phím tới cả hai khung: cả hai shell sẽ nhận đoạn dán.")).size(12.0).color(crate::kit::warn_text(p)));
             }
             ui.add_space(8.0);
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
@@ -3179,11 +3234,11 @@ impl Terminal {
                 }
                 let dir = c.dir.trim();
                 if !dir.is_empty() && !is_remote(dir) && !Path::new(dir).is_dir() {
-                    ui.label(RichText::new(crate::i18n::t("Thư mục không tồn tại — tab sẽ mở ở thư mục hiện tại.")).size(12.0).color(WARN_AMBER));
+                    ui.label(RichText::new(crate::i18n::t("Thư mục không tồn tại — tab sẽ mở ở thư mục hiện tại.")).size(12.0).color(crate::kit::warn_text(p)));
                 }
                 let problem = c.problem();
                 if let Some(e) = &problem {
-                    ui.label(RichText::new(e.as_str()).size(12.0).color(FAIL_RED));
+                    ui.label(RichText::new(e.as_str()).size(12.0).color(crate::kit::bad_text(p)));
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -3207,7 +3262,7 @@ impl Terminal {
                                 if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                                     ed.confirm_del = None;
                                 }
-                                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá")).color(Color32::WHITE)).fill(FAIL_RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                                     delete = Some(i);
                                 }
                             });
@@ -3241,7 +3296,7 @@ impl Terminal {
                     }
                     if is_def {
                         child.label(RichText::new(crate::i18n::t("✓ Mặc định")).size(12.0).family(crate::theme::semibold()).color(p.accent));
-                    } else if child.add(egui::Button::new(RichText::new(crate::i18n::t("Đặt mặc định")).size(12.0)).min_size(egui::vec2(0.0, 24.0))).clicked() {
+                    } else if crate::kit::btn(&mut child, p, "", crate::i18n::t("Đặt mặc định")).clicked() {
                         make_default = Some(key.clone());
                     }
                 }
@@ -3426,7 +3481,7 @@ impl Terminal {
                                 if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                                     sp.confirm_del = None;
                                 }
-                                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá")).color(Color32::WHITE)).fill(FAIL_RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                                     delete = Some(i);
                                 }
                             });
@@ -3545,7 +3600,7 @@ fn export_tab(ctx: &egui::Context, t: &Session) {
         export_text(&all_lines(&mut g))
     };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let start = t.cur_dir();
+    let start = t.shown_dir();
     let Some(path) = rfd::FileDialog::new().set_directory(start).set_file_name(export_file_name(&t.title(), &stamp)).add_filter("Text", &["txt", "log"]).save_file() else { return };
     match std::fs::write(&path, text) {
         Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã lưu output vào {}", path.display()))),
@@ -3608,6 +3663,20 @@ fn split_drops(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (dirs, files)
 }
 
+/// The inside of a PowerShell single-quoted string. PowerShell ends such a string at any of
+/// U+0027, U+2018, U+2019, U+201A and U+201B, so each one is doubled: a dropped file named
+/// `x’;calc;’.txt` must stay a name and not become a command.
+pub(crate) fn ps_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A path as typed at a prompt of shell `kind`: quoted only when it has to be, the way that
 /// shell reads quotes, as a Linux path in WSL.
 fn quote_path(path: &Path, kind: &str) -> String {
@@ -3616,7 +3685,7 @@ fn quote_path(path: &Path, kind: &str) -> String {
     let sh = |s: String| if plain(&s, "") && !s.contains('\\') { s } else { format!("'{}'", s.replace('\'', "'\\''")) };
     match kind {
         "pwsh" | "powershell" | "agent" => {
-            if plain(&raw, "") { raw } else { format!("'{}'", raw.replace('\'', "''")) }
+            if plain(&raw, "") { raw } else { format!("'{}'", ps_single(&raw)) }
         }
         "wsl" => sh(win_to_wsl(&raw).unwrap_or(raw)),
         "gitbash" => sh(raw.replace('\\', "/")),
@@ -4082,7 +4151,8 @@ enum BlockAct {
 }
 
 const OK_GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
-const FAIL_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+/// Failed-command marks: the one red of the app.
+const FAIL_RED: Color32 = crate::kit::RED;
 
 fn fmt_took(d: std::time::Duration) -> String {
     let s = d.as_secs_f32();
@@ -4540,12 +4610,12 @@ mod tests {
         let mut p = wsl_parser();
         let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
         // What a session sends (seen in a real one): the launcher names the distro; before each
-        // prompt bash sends D and the folder (OSC 7), A and B go around the prompt, and after
+        // prompt bash sends D and the folder (P), A and B go around the prompt, and after
         // Enter comes C with the command.
         p.process(b"\x1b]7;file://Ubuntu\x07");
         assert_eq!(p.callbacks().wsl.as_deref(), Some("Ubuntu"));
         assert_eq!(p.callbacks().cwd, None);
-        let prompt = |code: i32, dir: &str| format!("\x1b]133;D;k;{code}\x07\x1b]7;file://Ubuntu{dir}\x07\x1b[?2004h\x1b]133;A;k\x07\x1b]0;me@pc: {dir}\x07me@pc:~$ \x1b]133;B;k\x07");
+        let prompt = |code: i32, dir: &str| format!("\x1b]133;D;k;{code}\x07\x1b]133;P;k;Cwd={dir}\x07\x1b[?2004h\x1b]133;A;k\x07\x1b]0;me@pc: {dir}\x07me@pc:~$ \x1b]133;B;k\x07");
         let run = |cmd: &str, out: &str| format!("{cmd}\r\n\x1b[?2004l\r\x1b]133;C;k;{}\x07{out}", b64(cmd));
         p.process(prompt(0, "/mnt/c/Users/me").as_bytes());
         assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"C:\Users\me")));
@@ -4581,18 +4651,18 @@ mod tests {
         let mut p = wsl_parser();
         // Until the launcher has named the distro only the drives can be mapped.
         p.process(b"\x1b]7;file://pc/home/me\x07");
-        assert_eq!(p.callbacks().cwd, None);
+        assert_eq!(p.callbacks().shown, None);
         p.process(b"\x1b]7;file://pc/mnt/d/a%3Bb%20100%25\x07");
-        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"D:\a;b 100%")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"D:\a;b 100%")));
         // The host of a URL with a path is not the distro (fish sends the machine's name).
         assert_eq!(p.callbacks().wsl.as_deref(), Some(""));
         p.process(b"\x1b]7;file://Ubuntu-24.04\x07\x1b]7;file://pc/home/me/Tr\xc6\xb0\xe1\xbb\x9dng\x07");
-        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\me\Trường")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\me\Trường")));
         // OSC 9;9 with a Linux path, and with a Windows one (wslpath -w in the user's own prompt).
         p.process(b"\x1b]9;9;/tmp\x07");
-        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"\\wsl.localhost\Ubuntu-24.04\tmp")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"\\wsl.localhost\Ubuntu-24.04\tmp")));
         p.process(b"\x1b]9;9;C:\\Windows\x07");
-        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"C:\Windows")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"C:\Windows")));
         // Not a distro's name: not taken.
         p.process(b"\x1b]7;file://a b\x07");
         assert_eq!(p.callbacks().wsl.as_deref(), Some("Ubuntu-24.04"));
@@ -4601,10 +4671,36 @@ mod tests {
         // a drive path in a URL still is the folder.
         let mut p = parser();
         p.process(b"\x1b]7;file://srv/home/me\x07\x1b]7;file://Ubuntu\x07\x1b]9;9;/home/me\x07");
-        assert_eq!(p.callbacks().cwd, None);
+        assert_eq!(p.callbacks().shown, None);
         assert_eq!(p.callbacks().wsl, None);
         p.process(b"\x1b]7;file://pc/C:/Program%20Files\x07");
-        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new("C:/Program Files")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new("C:/Program Files")));
+        // None of these came with the nonce: shown only, never the tab's working folder.
+        assert_eq!(p.callbacks().cwd, None);
+    }
+
+    #[test]
+    fn only_folder_reports_with_the_nonce_are_used() {
+        let mut p = parser();
+        // Program output (cat of a file, an ssh host) can send OSC 9;9 / OSC 7: shown only.
+        p.process(b"\x1b]9;9;C:\\Windows\x07");
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"C:\Windows")));
+        assert_eq!(p.callbacks().cwd, None);
+        // A P mark with a wrong nonce, or none, is ignored entirely.
+        p.process(b"\x1b]133;P;x;Cwd=C:\\Temp\x07\x1b]133;P;Cwd=C:\\Temp\x07");
+        assert_eq!(p.callbacks().cwd, None);
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"C:\Windows")));
+        // Our hook's mark: both. A ';' in the path survives the OSC split.
+        p.process(b"\x1b]133;P;k;Cwd=D:\\a;b\x07");
+        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"D:\a;b")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new(r"D:\a;b")));
+        // A later forged report moves what is shown, not the working folder.
+        p.process(b"\x1b]7;file://h/C:/Users\x07");
+        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"D:\a;b")));
+        assert_eq!(p.callbacks().shown.as_deref(), Some(Path::new("C:/Users")));
+        // Empty or network paths are not taken even with the nonce.
+        p.process(b"\x1b]133;P;k;Cwd=\x07\x1b]133;P;k;Cwd=\\\\203.0.113.5\\x\x07");
+        assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"D:\a;b")));
     }
 
     #[test]
@@ -4634,7 +4730,7 @@ mod tests {
         let c1 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "dir");
         let c2 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "bad");
         let feed = format!(
-            "\x1b]133;D;k;0\x07\x1b]9;9;C:\\Windows\x07\x1b]133;A;k\x07PS> \x1b]133;B;k\x07dir\r\n\x1b]133;C;k;{c1}\x07a\r\nb\r\n\x1b]133;D;k;0\x07\x1b]133;A;k\x07PS> \x1b]133;B;k\x07bad\r\n\x1b]133;C;k;{c2}\x07oops\r\n\x1b]133;D;k;1\x07\x1b]133;A;k\x07PS> \x1b]133;B;k\x07"
+            "\x1b]133;D;k;0\x07\x1b]133;P;k;Cwd=C:\\Windows\x07\x1b]133;A;k\x07PS>\x1b]133;B;k\x07dir\r\n\x1b]133;C;k;{c1}\x07a\r\nb\r\n\x1b]133;D;k;0\x07\x1b]133;A;k\x07PS> \x1b]133;B;k\x07bad\r\n\x1b]133;C;k;{c2}\x07oops\r\n\x1b]133;D;k;1\x07\x1b]133;A;k\x07PS> \x1b]133;B;k\x07"
         );
         p.process(feed.as_bytes());
         let cb = p.callbacks();
@@ -4905,9 +5001,9 @@ mod tests {
         assert!(!is_remote(r"\\wsl.localhost\Ubuntu\home") && !is_remote(r"\\WSL$\Ubuntu\home") && !is_remote(r"C:\Windows") && !is_remote("/home/me"));
         // As the folder (OSC 9;9, OSC 7) ...
         let mut p = wsl_parser();
-        p.process(b"\x1b]9;9;\\\\203.0.113.5\\x\x07\x1b]9;9;//203.0.113.5/x\x07\x1b]7;file://h//203.0.113.5/x\x07");
-        assert_eq!(p.callbacks().cwd, None);
-        p.process(b"\x1b]9;9;\\\\wsl.localhost\\Ubuntu\\home\\me\x07");
+        p.process(b"\x1b]9;9;\\\\203.0.113.5\\x\x07\x1b]9;9;//203.0.113.5/x\x07\x1b]7;file://h//203.0.113.5/x\x07\x1b]133;P;k;Cwd=//203.0.113.5/x\x07");
+        assert_eq!((&p.callbacks().cwd, &p.callbacks().shown), (&None, &None));
+        p.process(b"\x1b]133;P;k;Cwd=\\\\wsl.localhost\\Ubuntu\\home\\me\x07");
         assert_eq!(p.callbacks().cwd.as_deref(), Some(Path::new(r"\\wsl.localhost\Ubuntu\home\me")));
         // ... and as a link.
         let dir = std::env::temp_dir();
@@ -5206,11 +5302,26 @@ mod tests {
     }
 
     #[test]
+    fn shells_never_come_from_relative_folders() {
+        let dirs = abs_dirs([r"C:\Windows\System32", ".", r"bin", r"..\tools", r"D:\x", ""].iter().map(PathBuf::from));
+        assert_eq!(dirs, [PathBuf::from(r"C:\Windows\System32"), PathBuf::from(r"D:\x")]);
+        assert!(path_dirs().iter().all(|d| d.is_absolute()));
+        let cmd = system32("cmd.exe");
+        assert!(Path::new(&cmd).is_absolute() && cmd.to_ascii_lowercase().ends_with(r"\system32\cmd.exe"), "{cmd}");
+        for p in profiles().iter().filter(|p| ["powershell", "cmd", "wsl"].contains(&p.id)) {
+            assert!(Path::new(&p.exe).is_absolute(), "{}", p.exe);
+        }
+    }
+
+    #[test]
     fn dropped_paths_quoted_for_each_shell() {
         let q = |p: &str, k: &str| quote_path(Path::new(p), k);
         assert_eq!(q(r"C:\src\app", "pwsh"), r"C:\src\app");
         assert_eq!(q(r"C:\My Files\it's.txt", "pwsh"), r"'C:\My Files\it''s.txt'");
         assert_eq!(q(r"C:\a $b", "powershell"), r"'C:\a $b'");
+        // Curly single quotes end a PowerShell string too: each one is doubled.
+        assert_eq!(q("C:\\x\u{2019};calc;\u{2019}.txt", "pwsh"), "'C:\\x\u{2019}\u{2019};calc;\u{2019}\u{2019}.txt'");
+        assert_eq!(q("C:\\a\u{2018}b\u{201a}c\u{201b}d'e", "agent"), "'C:\\a\u{2018}\u{2018}b\u{201a}\u{201a}c\u{201b}\u{201b}d''e'");
         assert_eq!(q(r"C:\My Files\a&b.txt", "cmd"), r#""C:\My Files\a&b.txt""#);
         assert_eq!(q(r"C:\x\y.txt", "cmd"), r"C:\x\y.txt");
         assert_eq!(q(r"C:\My Files\a.txt", "wsl"), "'/mnt/c/My Files/a.txt'");
