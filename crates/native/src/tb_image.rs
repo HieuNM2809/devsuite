@@ -17,7 +17,8 @@ use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, RgbaImage
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 /// The largest side of the preview texture (GPU limit); bigger images are shown scaled down.
 const MAX_TEX: u32 = 8192;
@@ -393,6 +394,211 @@ fn orientation_label(o: Orientation) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------------------------
+// EXIF (a small TIFF reader: only the fields shown in the Info tab)
+// ---------------------------------------------------------------------------------------------
+
+struct Tiff<'a> {
+    d: &'a [u8],
+    le: bool,
+}
+
+impl Tiff<'_> {
+    fn u16(&self, at: usize) -> Option<u16> {
+        let b = self.d.get(at..at + 2)?;
+        Some(if self.le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    }
+    fn u32(&self, at: usize) -> Option<u32> {
+        let b = self.d.get(at..at + 4)?;
+        let a = [b[0], b[1], b[2], b[3]];
+        Some(if self.le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+    }
+    /// The entries of the IFD at `off`: tag → (type, count, value bytes).
+    fn ifd(&self, off: usize) -> Vec<(u16, u16, u32, &[u8])> {
+        let mut out = Vec::new();
+        let Some(n) = self.u16(off) else { return out };
+        for i in 0..n.min(512) as usize {
+            let e = off + 2 + i * 12;
+            let (Some(tag), Some(ty), Some(count)) = (self.u16(e), self.u16(e + 2), self.u32(e + 4)) else { break };
+            let unit = match ty {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => continue,
+            };
+            let len = unit * count as usize;
+            if len > 1 << 16 {
+                continue;
+            }
+            let data = if len <= 4 { self.d.get(e + 8..e + 8 + len) } else { self.u32(e + 8).and_then(|o| self.d.get(o as usize..o as usize + len)) };
+            if let Some(data) = data {
+                out.push((tag, ty, count, data));
+            }
+        }
+        out
+    }
+    fn rational(&self, b: &[u8], i: usize) -> Option<f64> {
+        let rd = |at: usize| -> Option<u32> {
+            let x = b.get(at..at + 4)?;
+            let a = [x[0], x[1], x[2], x[3]];
+            Some(if self.le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+        };
+        let (n, d) = (rd(i * 8)?, rd(i * 8 + 4)?);
+        (d != 0).then(|| n as f64 / d as f64)
+    }
+    fn number(&self, ty: u16, b: &[u8]) -> Option<f64> {
+        match ty {
+            3 => b.get(0..2).map(|x| if self.le { u16::from_le_bytes([x[0], x[1]]) } else { u16::from_be_bytes([x[0], x[1]]) } as f64),
+            4 => b.get(0..4).map(|x| if self.le { u32::from_le_bytes([x[0], x[1], x[2], x[3]]) } else { u32::from_be_bytes([x[0], x[1], x[2], x[3]]) } as f64),
+            5 => self.rational(b, 0),
+            _ => None,
+        }
+    }
+}
+
+fn ascii(b: &[u8]) -> Option<String> {
+    let s: String = String::from_utf8_lossy(b).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Trims a number to at most `dp` decimals ("2.80" → "2.8").
+fn trim_num(x: f64, dp: usize) -> String {
+    let s = format!("{x:.dp$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+/// The interesting EXIF fields of a raw EXIF chunk (TIFF header, optionally after "Exif\0\0"):
+/// camera, lens, software, dates, exposure, aperture, ISO, focal length, author, copyright, GPS.
+pub fn parse_exif(chunk: &[u8]) -> Vec<(&'static str, String)> {
+    let d = chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk);
+    let le = match d.get(0..4) {
+        Some([b'I', b'I', 42, 0]) => true,
+        Some([b'M', b'M', 0, 42]) => false,
+        _ => return Vec::new(),
+    };
+    let tf = Tiff { d, le };
+    let Some(ifd0) = tf.u32(4) else { return Vec::new() };
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut exif_ptr = None;
+    let mut gps_ptr = None;
+    let (mut make, mut model) = (None, None);
+    for (tag, ty, _, b) in tf.ifd(ifd0 as usize) {
+        match tag {
+            0x010F => make = ascii(b),
+            0x0110 => model = ascii(b),
+            0x0131 => out.extend(ascii(b).map(|s| (t("Phần mềm"), s))),
+            0x0132 => out.extend(ascii(b).map(|s| (t("Ngày sửa"), s))),
+            0x013B => out.extend(ascii(b).map(|s| (t("Tác giả"), s))),
+            0x8298 => out.extend(ascii(b).map(|s| (t("Bản quyền"), s))),
+            0x8769 => exif_ptr = tf.number(ty, b),
+            0x8825 => gps_ptr = tf.number(ty, b),
+            _ => {}
+        }
+    }
+    let camera = match (make, model) {
+        (Some(a), Some(b)) if b.starts_with(&a) => Some(b),
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    };
+    if let Some(c) = camera {
+        out.insert(0, (t("Máy ảnh"), c));
+    }
+    if let Some(p) = exif_ptr {
+        for (tag, ty, _, b) in tf.ifd(p as usize) {
+            match tag {
+                0x9003 => out.push((t("Ngày chụp"), ascii(b).unwrap_or_default())),
+                0x829A => {
+                    if let Some(v) = tf.rational(b, 0).filter(|v| *v > 0.0) {
+                        let s = if v < 1.0 { format!("1/{} s", (1.0 / v).round()) } else { format!("{} s", trim_num(v, 1)) };
+                        out.push((t("Phơi sáng"), s));
+                    }
+                }
+                0x829D => out.extend(tf.rational(b, 0).map(|v| (t("Khẩu độ"), format!("f/{}", trim_num(v, 1))))),
+                0x8827 => out.extend(tf.number(ty, b).map(|v| ("ISO", format!("{v}")))),
+                0x920A => out.extend(tf.rational(b, 0).map(|v| (t("Tiêu cự"), format!("{} mm", trim_num(v, 1))))),
+                0xA434 => out.extend(ascii(b).map(|s| (t("Ống kính"), s))),
+                _ => {}
+            }
+        }
+    }
+    if let Some(p) = gps_ptr {
+        let (mut lat, mut lon, mut lat_ref, mut lon_ref) = (None, None, b'N', b'E');
+        for (tag, _, count, b) in tf.ifd(p as usize) {
+            let dms = || -> Option<f64> { (count >= 3).then(|| Some(tf.rational(b, 0)? + tf.rational(b, 1)? / 60.0 + tf.rational(b, 2)? / 3600.0)).flatten() };
+            match tag {
+                1 => lat_ref = b.first().copied().unwrap_or(b'N'),
+                2 => lat = dms(),
+                3 => lon_ref = b.first().copied().unwrap_or(b'E'),
+                4 => lon = dms(),
+                _ => {}
+            }
+        }
+        if let (Some(la), Some(lo)) = (lat, lon) {
+            let la = if lat_ref == b'S' { -la } else { la };
+            let lo = if lon_ref == b'W' { -lo } else { lo };
+            out.push(("GPS", format!("{la:.6}, {lo:.6}")));
+        }
+    }
+    out.retain(|(_, v)| !v.is_empty());
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch convert
+// ---------------------------------------------------------------------------------------------
+
+/// The size of a `w`×`h` image fitted inside a `max`×`max` box (never enlarged; 0 = no limit).
+pub fn fit_within(w: u32, h: u32, max: u32) -> (u32, u32) {
+    if max == 0 || (w <= max && h <= max) {
+        return (w, h);
+    }
+    if w >= h {
+        resize_dims(w, h, Resize::Width(max))
+    } else {
+        resize_dims(w, h, Resize::Height(max))
+    }
+}
+
+/// `dir/stem.ext`, or `dir/stem-2.ext` … when that name is taken: files are never overwritten.
+pub fn unique_out(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !exists(&first) {
+        return first;
+    }
+    (2..).map(|k| dir.join(format!("{stem}-{k}.{ext}"))).find(|p| !exists(p)).unwrap()
+}
+
+/// A batch convert running on a worker thread.
+struct Batch {
+    total: usize,
+    done: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    /// The file being converted.
+    current: Arc<Mutex<String>>,
+    /// (files written, bytes written, folder, errors) at the end.
+    rx: mpsc::Receiver<(usize, u64, PathBuf, Vec<String>)>,
+}
+
+/// Converts one file: decode, fit inside `max`, encode, write to a free name in `dir`.
+fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], max: u32) -> Result<u64, String> {
+    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let img = decode_bytes(bytes, name, None)?.img;
+    let (w, h) = img.dimensions();
+    let (nw, nh) = fit_within(w, h, max);
+    let img = if (nw, nh) != (w, h) { img.resize_exact(nw, nh, FilterType::Lanczos3) } else { img };
+    let out = encode(&img, fmt, quality, ico)?;
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "image".into());
+    let path = unique_out(dir, &stem, fmt.ext(), |p| p.exists());
+    std::fs::write(&path, &out).map_err(|e| e.to_string())?;
+    Ok(out.len() as u64)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Worker jobs
 // ---------------------------------------------------------------------------------------------
 
@@ -408,6 +614,10 @@ struct Info {
     /// The original (decoded) size.
     orig: (u32, u32),
     gif: bool,
+    /// EXIF fields worth showing (label, value).
+    meta: Vec<(&'static str, String)>,
+    /// The embedded colour profile's size in bytes.
+    icc: Option<usize>,
 }
 
 struct Opened {
@@ -425,6 +635,8 @@ enum Msg {
     Saved(Result<(PathBuf, u64), String>),
     Uri(Result<String, String>),
     Copy(egui::ColorImage),
+    /// The encoded size for the export settings with this key.
+    Estimate(u64, Result<u64, String>),
 }
 
 /// The texture of an image, scaled down past the GPU limit.
@@ -454,13 +666,15 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
         let (img, nat) = rasterise_svg(&bytes, 0, 0, None)?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let (w, h) = img.dimensions();
-        let info = Info { name, path, format: "SVG".into(), mime: "image/svg+xml".into(), file_size: Some(size), color: "RGBA 8-bit".into(), orientation: None, orig: (w, h), gif: false };
+        let info = Info { name, path, format: "SVG".into(), mime: "image/svg+xml".into(), file_size: Some(size), color: "RGBA 8-bit".into(), orientation: None, orig: (w, h), gif: false, meta: Vec::new(), icc: None };
         let color = display_image(&img);
         return Ok(Opened { img, color, info, bytes: Some(Arc::new(bytes)), svg: Some((text, nat)) });
     }
     let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let fmt = reader.format().ok_or_else(|| t("Không nhận ra định dạng ảnh").to_string())?;
     let mut dec = reader.into_decoder().map_err(|e| e.to_string())?;
+    let meta = dec.exif_metadata().ok().flatten().map(|c| parse_exif(&c)).unwrap_or_default();
+    let icc = dec.icc_profile().ok().flatten().map(|v| v.len());
     let orientation = dec.orientation().ok().filter(|o| *o != Orientation::NoTransforms);
     let ct = dec.color_type();
     let img = DynamicImage::from_decoder(dec).map_err(|e| e.to_string())?;
@@ -474,13 +688,15 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
         orientation,
         orig: img.dimensions(),
         gif: fmt == ImageFormat::Gif,
+        meta,
+        icc,
     };
     let color = display_image(&img);
     Ok(Opened { img, color, info, bytes: Some(Arc::new(bytes)), svg: None })
 }
 
 fn from_pixels(img: DynamicImage, name: &str, format: &str) -> Opened {
-    let info = Info { name: name.into(), path: None, format: format.into(), mime: "image/png".into(), file_size: None, color: color_label(img.color()), orientation: None, orig: img.dimensions(), gif: false };
+    let info = Info { name: name.into(), path: None, format: format.into(), mime: "image/png".into(), file_size: None, color: color_label(img.color()), orientation: None, orig: img.dimensions(), gif: false, meta: Vec::new(), icc: None };
     let color = display_image(&img);
     Opened { img, color, info, bytes: None, svg: None }
 }
@@ -503,6 +719,9 @@ struct Saved {
     ico: Vec<u32>,
     keep: bool,
     hq: bool,
+    /// Batch: the longest side (0 = keep the size).
+    #[serde(default)]
+    batch_max: u32,
 }
 
 fn saved_path() -> PathBuf {
@@ -525,6 +744,7 @@ enum Tab {
     Export,
     Base64,
     Svg,
+    Batch,
 }
 
 /// The data URI's encoding: the file's own bytes, or a re-encode.
@@ -582,6 +802,12 @@ pub struct State {
     svg_h: u32,
     svg_keep: bool,
     svg_white: bool,
+    // export size estimate: settings key and size
+    estimate: Option<(u64, Result<u64, String>)>,
+    // batch
+    batch_files: Vec<PathBuf>,
+    batch_max: u32,
+    batch: Option<Batch>,
 }
 
 impl Default for State {
@@ -624,6 +850,10 @@ impl Default for State {
             svg_h: 0,
             svg_keep: true,
             svg_white: false,
+            estimate: None,
+            batch_files: Vec::new(),
+            batch_max: saved.as_ref().map_or(0, |s| s.batch_max.min(MAX_DIM)),
+            batch: None,
         }
     }
 }
@@ -659,9 +889,9 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { fmt: self.fmt, quality: self.quality, ico: self.ico_selected(), keep: self.keep, hq: self.hq };
+        let s = Saved { fmt: self.fmt, quality: self.quality, ico: self.ico_selected(), keep: self.keep, hq: self.hq, batch_max: self.batch_max };
         if let Ok(text) = serde_json::to_string(&s) {
-            let _ = std::fs::write(saved_path(), text);
+            let _ = crate::theme::write_atomic(&saved_path(), &text);
         }
     }
 
@@ -890,6 +1120,7 @@ impl State {
                     ctx.copy_image(c);
                     kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép ảnh"));
                 }
+                Msg::Estimate(key, r) => self.estimate = Some((key, r)),
             }
         }
     }
@@ -897,7 +1128,12 @@ impl State {
     /// Paste, drop and shortcuts.
     fn input(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
-        let (events, dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
+        let (events, mut dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
+        if self.tab == Tab::Batch && !dropped.is_empty() {
+            // On the batch tab, dropped files join the list instead of opening.
+            let paths: Vec<PathBuf> = dropped.drain(..).map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect();
+            self.add_batch_files(paths);
+        }
         if let Some(f) = dropped.into_iter().next() {
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let path = f.path().to_path_buf();
@@ -1001,6 +1237,7 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        self.poll_batch(&ctx);
         self.input(&ctx);
         self.toolbar(ui, p);
         ui.add_space(6.0);
@@ -1220,7 +1457,7 @@ impl State {
         egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let mut tab = self.tab;
-            kit::seg_fill(ui, p, &mut tab, &[(Tab::Info, t("Thông tin")), (Tab::Edit, t("Sửa")), (Tab::Export, t("Xuất")), (Tab::Base64, "Base64"), (Tab::Svg, "SVG")]);
+            kit::seg_fill(ui, p, &mut tab, &[(Tab::Info, t("Thông tin")), (Tab::Edit, t("Sửa")), (Tab::Export, t("Xuất")), (Tab::Base64, "Base64"), (Tab::Svg, "SVG"), (Tab::Batch, t("Hàng loạt"))]);
             self.tab = tab;
             ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1232,6 +1469,7 @@ impl State {
                     Tab::Export => self.export_tab(ui, p),
                     Tab::Base64 => self.base64_tab(ui, p),
                     Tab::Svg => self.svg_tab(ui, p),
+                    Tab::Batch => self.batch_tab(ui, p),
                 }
             });
         });
@@ -1276,6 +1514,7 @@ impl State {
             if info.gif {
                 row(ui, "GIF", t("Chỉ khung hình đầu").into());
             }
+            row(ui, t("Hồ sơ màu"), info.icc.map_or_else(|| t("Không có").to_string(), |n| format!("ICC ({})", human_size(n as u64))));
             ui.label(RichText::new(t("Hướng EXIF")).color(p.fg2));
             match info.orientation {
                 Some(o) => {
@@ -1303,6 +1542,35 @@ impl State {
                     ctx.copy_text(s);
                 }
             });
+        }
+        ui.add_space(6.0);
+        heading(ui, p, t("Siêu dữ liệu EXIF"));
+        if info.meta.is_empty() {
+            note(ui, p, t("Ảnh không có EXIF (máy ảnh, ngày chụp, GPS…)."));
+        } else {
+            egui::Grid::new("tb-image-exif").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (k, v) in &info.meta {
+                    ui.label(RichText::new(*k).color(p.fg2));
+                    let r = ui.add(egui::Label::new(RichText::new(v).color(p.fg)).sense(Sense::click()));
+                    if r.on_hover_text(t("Bấm để sao chép")).clicked() {
+                        ctx.copy_text(v.clone());
+                        kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {v}")));
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if kit::btn(ui, p, "copy", t("Sao chép tất cả")).clicked() {
+                    let all: String = info.meta.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+                    ctx.copy_text(all);
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
+                }
+            });
+            if info.meta.iter().any(|(k, _)| *k == "GPS") {
+                note(ui, p, t("Ảnh có toạ độ GPS. Ảnh lưu lại bằng công cụ này không giữ EXIF."));
+            } else {
+                note(ui, p, t("Ảnh lưu lại bằng công cụ này không giữ EXIF."));
+            }
         }
         if let Some(o) = apply_orient {
             self.edit(&ctx, Op::Orient(o));
@@ -1475,6 +1743,28 @@ impl State {
                 note(ui, p, t("Ảnh không vuông được đặt giữa nền trong suốt."));
             }
         }
+        ui.add_space(6.0);
+        let key = self.estimate_key();
+        ui.horizontal_wrapped(|ui| {
+            let ok = self.busy.is_none() && (self.fmt != OutFmt::Ico || self.ico.iter().any(|b| *b));
+            if ui.add_enabled(ok, egui::Button::new(t("Ước tính dung lượng")).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Mã hoá thử với các thiết lập này (không ghi file)")).clicked() {
+                self.estimate(&ctx, key);
+            }
+            match &self.estimate {
+                Some((k, Ok(n))) if *k == key => {
+                    let orig = self.doc.as_ref().and_then(|d| d.info.file_size);
+                    let mut s = format!("≈ {}", human_size(*n));
+                    if let Some(o) = orig.filter(|o| *o > 0) {
+                        s.push_str(&format!("  ({:+.0}%)", (*n as f64 / o as f64 - 1.0) * 100.0));
+                    }
+                    ui.label(RichText::new(s).monospace().color(p.fg)).on_hover_text(t("So với file gốc"));
+                }
+                Some((k, Err(e))) if *k == key => {
+                    ui.label(RichText::new(e).size(11.5).color(kit::RED));
+                }
+                _ => {}
+            }
+        });
         ui.add_space(8.0);
         let ok = self.busy.is_none() && (self.fmt != OutFmt::Ico || self.ico.iter().any(|b| *b));
         ui.horizontal_wrapped(|ui| {
@@ -1630,6 +1920,189 @@ impl State {
             self.render_svg(&ctx);
         }
         note(ui, p, t("Kết quả hiện ở khung xem; lưu PNG ở tab Xuất."));
+    }
+
+    /// What the size estimate depends on: the image and the export settings.
+    fn estimate_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let img = self.doc.as_ref().map_or(0, |d| Arc::as_ptr(&d.img) as usize);
+        (img, self.fmt.label(), self.quality, self.ico_selected()).hash(&mut h);
+        h.finish()
+    }
+
+    fn estimate(&mut self, ctx: &egui::Context, key: u64) {
+        let Some(doc) = &self.doc else { return };
+        let (img, fmt, q, ico) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected());
+        self.spawn(ctx, t("Đang ước tính…"), move || Msg::Estimate(key, encode(&img, fmt, q, &ico).map(|b| b.len() as u64)));
+    }
+
+    fn add_batch_files(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if !self.batch_files.contains(&p) {
+                self.batch_files.push(p);
+            }
+        }
+    }
+
+    fn poll_batch(&mut self, ctx: &egui::Context) {
+        let Some(b) = &self.batch else { return };
+        match b.rx.try_recv() {
+            Ok((n, bytes, dir, errors)) => {
+                let stopped = b.cancel.load(Ordering::Relaxed);
+                self.batch = None;
+                let head = if stopped { tf(format!("Đã dừng: {n} ảnh ({}) trong {}", human_size(bytes), dir.display())) } else { tf(format!("Đã chuyển {n} ảnh ({}) vào {}", human_size(bytes), dir.display())) };
+                if errors.is_empty() {
+                    kit::toast(ctx, kit::Kind::Ok, head);
+                } else {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("{head} · {} lỗi: {}", errors.len(), errors[0])));
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
+            Err(mpsc::TryRecvError::Disconnected) => self.batch = None,
+        }
+    }
+
+    fn start_batch(&mut self, ctx: &egui::Context) {
+        if self.batch.is_some() || self.batch_files.is_empty() {
+            return;
+        }
+        let mut d = rfd::FileDialog::new().set_title(t("Chọn thư mục lưu ảnh"));
+        if let Some(dir) = self.batch_files.first().and_then(|p| p.parent()) {
+            d = d.set_directory(dir);
+        }
+        let Some(dir) = d.pick_folder() else { return };
+        self.save_settings();
+        let files = self.batch_files.clone();
+        let (fmt, q, ico, max) = (self.fmt, self.quality, self.ico_selected(), self.batch_max);
+        let total = files.len();
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let current = Arc::new(Mutex::new(String::new()));
+        let (tx, rx) = mpsc::channel();
+        let (d2, c2, cur2, ctx2) = (done.clone(), cancel.clone(), current.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (mut n, mut bytes, mut errors) = (0usize, 0u64, Vec::new());
+            for f in &files {
+                if c2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                *cur2.lock().unwrap() = name.clone();
+                ctx2.request_repaint();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert_one(f, &dir, fmt, q, &ico, max))).unwrap_or_else(|_| Err(t("Lỗi khi xử lý ảnh").into()));
+                match r {
+                    Ok(b) => {
+                        n += 1;
+                        bytes += b;
+                    }
+                    Err(e) => errors.push(format!("{name}: {e}")),
+                }
+                d2.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = tx.send((n, bytes, dir, errors));
+            ctx2.request_repaint();
+        });
+        self.batch = Some(Batch { total, done, cancel, current, rx });
+    }
+
+    fn batch_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        heading(ui, p, t("Chuyển đổi hàng loạt"));
+        note(ui, p, t("Đổi định dạng và thu nhỏ nhiều ảnh một lúc; file gốc không bị sửa."));
+        let running = self.batch.is_some();
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if kit::btn(ui, p, "folder", t("Thêm ảnh…")).on_hover_text(t("Chọn nhiều ảnh, hoặc kéo thả file vào đây")).clicked() {
+                    if let Some(paths) = rfd::FileDialog::new().set_title(t("Chọn ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]).pick_files() {
+                        self.add_batch_files(paths);
+                    }
+                }
+                if !self.batch_files.is_empty() && kit::btn(ui, p, "close", t("Xoá danh sách")).clicked() {
+                    self.batch_files.clear();
+                }
+            });
+        });
+        if self.batch_files.is_empty() {
+            ui.add_space(4.0);
+            note(ui, p, t("Chưa có ảnh nào. Kéo thả file vào trang khi đang ở tab này."));
+        } else {
+            ui.add_space(4.0);
+            let mut remove = None;
+            egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().id_salt("tb-image-batch-list").max_height(150.0).show(ui, |ui| {
+                    for (i, f) in self.batch_files.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let w = ui.available_width() - 30.0;
+                            ui.label(RichText::new(kit::elide(ui, &name, w, 12.0)).size(12.0).color(p.fg)).on_hover_text(f.display().to_string());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !running && kit::icon_btn(ui, p, "x", t("Bỏ khỏi danh sách")).clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+            if let Some(i) = remove {
+                self.batch_files.remove(i);
+            }
+            note(ui, p, tf(format!("{} ảnh", self.batch_files.len())).as_str());
+        }
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!running, |ui| {
+            heading(ui, p, t("Định dạng"));
+            let mut fmt = self.fmt;
+            let items: Vec<(OutFmt, &str)> = OutFmt::ALL.iter().map(|f| (*f, f.label())).collect();
+            kit::seg_fill(ui, p, &mut fmt, &items);
+            self.fmt = fmt;
+            if self.fmt == OutFmt::Jpeg {
+                ui.horizontal(|ui| {
+                    ui.label(t("Chất lượng"));
+                    ui.add(egui::Slider::new(&mut self.quality, 1..=100));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                num(ui, t("Cạnh dài tối đa"), &mut self.batch_max, 0..=MAX_DIM);
+                ui.label(RichText::new("px").color(p.fg3));
+                for m in [0u32, 1024, 1920] {
+                    let label = if m == 0 { t("Giữ nguyên").to_string() } else { format!("{m}") };
+                    if kit::btn(ui, p, "", &label).clicked() {
+                        self.batch_max = m;
+                    }
+                }
+            });
+            note(ui, p, t("0 = giữ kích thước; ảnh nhỏ hơn không bị phóng to. Trùng tên thì thêm số, không ghi đè."));
+        });
+        ui.add_space(6.0);
+        match &self.batch {
+            Some(b) => {
+                let done = b.done.load(Ordering::Relaxed);
+                ui.add(egui::ProgressBar::new(done as f32 / b.total.max(1) as f32).desired_height(8.0).fill(p.accent));
+                let cur = b.current.lock().map(|s| s.clone()).unwrap_or_default();
+                let mut stop = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tf(format!("{done} / {}", b.total))).monospace().size(12.0).color(p.fg2));
+                    if kit::btn(ui, p, "stop", t("Dừng")).clicked() {
+                        stop = true;
+                    }
+                });
+                let w = ui.available_width();
+                note(ui, p, &kit::elide(ui, &cur, w, 11.5));
+                if stop {
+                    b.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            None => {
+                let ok = !self.batch_files.is_empty() && (self.fmt != OutFmt::Ico || self.ico.iter().any(|b| *b));
+                let label = tf(format!("Chuyển {} ảnh sang {}…", self.batch_files.len(), self.fmt.label()));
+                if ui.add_enabled(ok, kit::primary(label, p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục đích rồi bắt đầu")).clicked() {
+                    self.start_batch(&ctx);
+                }
+            }
+        }
     }
 
     fn overwrite_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -1830,5 +2303,133 @@ mod tests {
         let o = decode_bytes(svg.to_vec(), "a.svg".into(), None).unwrap();
         assert_eq!(o.info.format, "SVG");
         assert!(o.svg.is_some());
+    }
+
+    /// A little-endian EXIF chunk: IFD0 (make, model, software, Exif and GPS pointers), an Exif
+    /// IFD (date, exposure, f-number, ISO, focal length) and a GPS IFD.
+    fn sample_exif(big_endian: bool) -> Vec<u8> {
+        let mut d: Vec<u8> = Vec::new();
+        let w16 = |d: &mut Vec<u8>, v: u16| d.extend(if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+        let w32 = |d: &mut Vec<u8>, v: u32| d.extend(if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+        d.extend(if big_endian { *b"MM\0*" } else { *b"II*\0" });
+        w32(&mut d, 8);
+        // IFD0 at 8: 5 entries → ends at 8 + 2 + 60 + 4 = 74; data area from 74.
+        let data0 = 74u32;
+        w16(&mut d, 5);
+        let entry = |d: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            w16(d, tag);
+            w16(d, ty);
+            w32(d, count);
+            w32(d, val);
+        };
+        entry(&mut d, 0x010F, 2, 6, data0); // "Canon\0"
+        entry(&mut d, 0x0110, 2, 12, data0 + 6); // "Canon EOS R\0"
+        let sw = u32::from_le_bytes(*b"GIM\0");
+        entry(&mut d, 0x0131, 2, 4, if big_endian { u32::from_be_bytes(*b"GIM\0") } else { sw });
+        entry(&mut d, 0x8769, 4, 1, 100);
+        entry(&mut d, 0x8825, 4, 1, 220);
+        w32(&mut d, 0);
+        assert_eq!(d.len(), 74);
+        d.extend(b"Canon\0Canon EOS R\0");
+        d.resize(100, 0);
+        // Exif IFD at 100: 5 entries → data from 100 + 2 + 60 + 4 = 166.
+        w16(&mut d, 5);
+        entry(&mut d, 0x9003, 2, 20, 166);
+        entry(&mut d, 0x829A, 5, 1, 186);
+        entry(&mut d, 0x829D, 5, 1, 194);
+        let iso = if big_endian { 400u32 << 16 } else { 400 };
+        entry(&mut d, 0x8827, 3, 1, iso);
+        entry(&mut d, 0x920A, 5, 1, 202);
+        w32(&mut d, 0);
+        assert_eq!(d.len(), 166);
+        d.extend(b"2024:05:01 10:20:30\0");
+        w32(&mut d, 1);
+        w32(&mut d, 250);
+        w32(&mut d, 28);
+        w32(&mut d, 10);
+        w32(&mut d, 35);
+        w32(&mut d, 1);
+        assert_eq!(d.len(), 210);
+        d.resize(220, 0);
+        // GPS IFD at 220: 4 entries → data from 220 + 2 + 48 + 4 = 274.
+        w16(&mut d, 4);
+        let s_ref = if big_endian { u32::from_be_bytes(*b"S\0\0\0") } else { u32::from_le_bytes(*b"S\0\0\0") };
+        let e_ref = if big_endian { u32::from_be_bytes(*b"E\0\0\0") } else { u32::from_le_bytes(*b"E\0\0\0") };
+        entry(&mut d, 1, 2, 2, s_ref);
+        entry(&mut d, 2, 5, 3, 274);
+        entry(&mut d, 3, 2, 2, e_ref);
+        entry(&mut d, 4, 5, 3, 298);
+        w32(&mut d, 0);
+        assert_eq!(d.len(), 274);
+        for (n, den) in [(10u32, 1u32), (30, 1), (0, 1), (106, 1), (45, 1), (36, 1)] {
+            w32(&mut d, n);
+            w32(&mut d, den);
+        }
+        d
+    }
+
+    #[test]
+    fn exif_fields() {
+        for be in [false, true] {
+            let m = parse_exif(&sample_exif(be));
+            let get = |k: &str| m.iter().find(|(a, _)| *a == k).map(|x| x.1.clone());
+            assert_eq!(get(t("Máy ảnh")).as_deref(), Some("Canon EOS R"), "{m:?}");
+            assert_eq!(get(t("Phần mềm")).as_deref(), Some("GIM"));
+            assert_eq!(get(t("Ngày chụp")).as_deref(), Some("2024:05:01 10:20:30"));
+            assert_eq!(get(t("Phơi sáng")).as_deref(), Some("1/250 s"));
+            assert_eq!(get(t("Khẩu độ")).as_deref(), Some("f/2.8"));
+            assert_eq!(get("ISO").as_deref(), Some("400"));
+            assert_eq!(get(t("Tiêu cự")).as_deref(), Some("35 mm"));
+            assert_eq!(get("GPS").as_deref(), Some("-10.500000, 106.760000"));
+        }
+        // With the JPEG APP1 prefix too; junk and truncation never panic.
+        let mut pre = b"Exif\0\0".to_vec();
+        pre.extend(sample_exif(false));
+        assert!(!parse_exif(&pre).is_empty());
+        assert!(parse_exif(b"nope").is_empty());
+        let full = sample_exif(false);
+        for cut in 0..full.len() {
+            let _ = parse_exif(&full[..cut]);
+        }
+        assert_eq!(trim_num(2.80, 1), "2.8");
+        assert_eq!(trim_num(35.0, 1), "35");
+    }
+
+    #[test]
+    fn batch_sizes_and_names() {
+        assert_eq!(fit_within(4000, 3000, 1920), (1920, 1440));
+        assert_eq!(fit_within(3000, 4000, 1920), (1440, 1920));
+        assert_eq!(fit_within(800, 600, 1920), (800, 600));
+        assert_eq!(fit_within(800, 600, 0), (800, 600));
+        let dir = Path::new("out");
+        let taken = [dir.join("a.webp"), dir.join("a-2.webp")];
+        assert_eq!(unique_out(dir, "a", "webp", |p| taken.iter().any(|t| t == p)), dir.join("a-3.webp"));
+        assert_eq!(unique_out(dir, "b", "webp", |p| taken.iter().any(|t| t == p)), dir.join("b.webp"));
+    }
+
+    #[test]
+    fn batch_converts_into_a_temp_folder() {
+        let base = std::env::temp_dir().join(format!("devsuite-tb-image-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("pic.png");
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 100, image::Rgba([10, 20, 30, 255])));
+        std::fs::write(&src, encode(&img, OutFmt::Png, 90, &[]).unwrap()).unwrap();
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let n1 = convert_one(&src, &out, OutFmt::Jpeg, 80, &[], 150).unwrap();
+        let n2 = convert_one(&src, &out, OutFmt::Jpeg, 80, &[], 150).unwrap();
+        assert!(n1 > 0 && n2 > 0);
+        let a = image::open(out.join("pic.jpg")).unwrap();
+        assert_eq!(a.dimensions(), (150, 50));
+        assert!(out.join("pic-2.jpg").is_file(), "the second run never overwrites");
+        assert!(convert_one(&base.join("missing.png"), &out, OutFmt::Png, 80, &[], 0).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_settings_load_without_batch_fields() {
+        let s: Saved = serde_json::from_str("{\"fmt\":\"Png\",\"quality\":80,\"ico\":[16],\"keep\":true,\"hq\":false}").unwrap();
+        assert_eq!(s.batch_max, 0);
     }
 }
