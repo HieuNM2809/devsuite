@@ -23,8 +23,9 @@ const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-// fg3 is one step darker than GitHub's #8b949e: that reads at 2.996:1 on Mist and Rose, under 3:1.
-const LIGHT_FG: (Color32, Color32, Color32) = (hex(0x1f2328), hex(0x57606a), hex(0x8a939d));
+// fg3 (hints, counts, placeholder text) is held to 3:1 on every light surface it sits on, not just
+// the background: #8a939d read 2.5:1 on Paper's buttons (bg3) and 2.3:1 on the selection.
+const LIGHT_FG: (Color32, Color32, Color32) = (hex(0x1f2328), hex(0x57606a), hex(0x747d87));
 const DARK_FG: (Color32, Color32, Color32) = (hex(0xdfe1e5), hex(0xa8acb3), hex(0x7d828a));
 
 macro_rules! light {
@@ -163,9 +164,10 @@ fn apply_rest(ctx: &egui::Context, p: &Palette) {
         s.visuals.popup_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 36 }) };
         s.visuals.window_shadow = egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 40 }) };
         s.visuals.selection.bg_fill = p.sel;
-        s.spacing.scroll = egui::style::ScrollStyle::floating();
-        s.spacing.scroll.bar_width = 8.0;
+        s.spacing.scroll = scroll_style();
         s.interaction.tooltip_delay = 0.35;
+        // Tooltips wrap at a readable line length instead of egui's 500 px.
+        s.spacing.tooltip_width = TOOLTIP_W;
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(11.0, 4.0);
         s.spacing.interact_size.y = 26.0;
@@ -181,6 +183,27 @@ fn apply_rest(ctx: &egui::Context, p: &Palette) {
         ]
         .into();
     });
+}
+
+/// The widest a tooltip gets before it wraps (about 55 characters of 13 px text).
+pub const TOOLTIP_W: f32 = 360.0;
+
+/// Scroll bars: hidden until the pointer is over the scroll area, then a thin soft handle (text
+/// colour at low opacity, so it reads on every theme without the hard black/white bar) that widens
+/// to 8 px and darkens when the pointer reaches it. Rounded by the widgets' 6 px corners.
+pub fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 8.0,
+        floating_width: 3.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 1.0,
+        active_handle_opacity: 0.32,
+        interact_handle_opacity: 0.55,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.5,
+        ..egui::style::ScrollStyle::floating()
+    }
 }
 
 /// Fonts: Segoe UI (full Vietnamese) with emoji and symbol fallbacks, Cascadia/Consolas for mono.
@@ -1562,6 +1585,56 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "contrast too low:\n{}", fails.join("\n"));
+    }
+
+    /// Pairs beyond `CHECKS` that the shared widgets draw: text on the toolbar, on buttons and on
+    /// hovered buttons, hints on surfaces, the accent on surfaces and on the segmented pill.
+    #[test]
+    fn palettes_meet_wcag_on_every_surface() {
+        let pill = |p: &Palette| if p.dark { bg4(p) } else { Color32::WHITE };
+        let pairs: &[(&str, fn(&Palette) -> (Color32, Color32), f32)] = &[
+            ("fg-bg4", |p| (p.fg, bg4(p)), 4.5),
+            ("fg2-panel", |p| (p.fg2, p.panel), 4.5),
+            ("fg2-bg3", |p| (p.fg2, p.bg3), 4.5),
+            ("fg2-bg4", |p| (p.fg2, bg4(p)), 4.5),
+            ("fg3-bg2", |p| (p.fg3, p.bg2), 3.0),
+            ("fg3-bg3", |p| (p.fg3, p.bg3), 3.0),
+            ("fg3-panel", |p| (p.fg3, p.panel), 3.0),
+            ("accent-bg2", |p| (p.accent, p.bg2), 3.0),
+            ("accent-panel", |p| (p.accent, p.panel), 3.0),
+        ];
+        let mut fails = Vec::new();
+        for (name, p) in palettes() {
+            for (key, pair, min) in pairs {
+                let (a, b) = pair(&p);
+                let r = contrast(a, b);
+                if r < *min {
+                    fails.push(format!("{name}: {key} is {r:.3}, needs {min}"));
+                }
+            }
+            let r = contrast(p.accent, pill(&p));
+            if r < 3.0 {
+                fails.push(format!("{name}: accent on the segmented pill is {r:.3}"));
+            }
+        }
+        assert!(fails.is_empty(), "contrast too low:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn hints_stay_fainter_than_secondary_text() {
+        for (name, p) in palettes() {
+            assert!(contrast(p.fg3, p.bg) < contrast(p.fg2, p.bg), "{name}");
+            assert!(contrast(p.fg2, p.bg) < contrast(p.fg, p.bg), "{name}");
+        }
+    }
+
+    #[test]
+    fn scroll_bars_float_and_stay_soft() {
+        let s = scroll_style();
+        assert!(s.floating && s.foreground_color);
+        assert_eq!(s.dormant_handle_opacity, 0.0);
+        assert!(s.active_handle_opacity < s.interact_handle_opacity && s.interact_handle_opacity < 1.0);
+        assert!(s.floating_width < s.bar_width);
     }
 
     #[test]

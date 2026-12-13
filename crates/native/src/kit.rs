@@ -63,8 +63,9 @@ fn fx_fill(p: &Palette, h: f32, d: f32) -> Color32 {
 
 /// A 2 px accent ring while the widget has the keyboard focus (Tab, arrow keys): these widgets
 /// paint themselves, so egui's own focus look never shows on them. A click focuses too but shows
-/// no ring, like CSS :focus-visible.
-fn focus_ring(ui: &egui::Ui, p: &Palette, resp: &egui::Response, rect: egui::Rect, radius: f32) {
+/// no ring, like CSS :focus-visible. Tools that paint their own widgets call it too, so every
+/// keyboard focus in the app looks the same.
+pub fn focus_ring(ui: &egui::Ui, p: &Palette, resp: &egui::Response, rect: egui::Rect, radius: f32) {
     if resp.focused_via().is_some_and(|d| d != egui::FocusDirection::None) {
         ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
     }
@@ -135,6 +136,56 @@ pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(5)
 }
 
+/// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
+/// pressed. Always darker, never lighter, so the white label only gains contrast.
+fn solid_fill(base: Color32, h: f32, d: f32) -> Color32 {
+    mix(base, Color32::BLACK, h * 0.1 + d * 0.08)
+}
+
+/// A solid 30 px button with white text and an optional leading icon, painted like `btn` (hover,
+/// press sink, keyboard focus ring), unlike `primary`, whose egui fill does not react to hover.
+fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &str) -> egui::Response {
+    let font = egui::FontId::new(13.0, crate::theme::semibold());
+    let tw = if label.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x) };
+    let iw = if icon.is_empty() { 0.0 } else { 15.0 };
+    let gap = if iw > 0.0 && tw > 0.0 { 7.0 } else { 0.0 };
+    let w = if tw == 0.0 { 30.0 } else { tw + iw + gap + 26.0 };
+    let enabled = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (h, d) = if enabled { anim(ui, &resp) } else { (0.0, 0.0) };
+    let r = rect.translate(Vec2::new(0.0, d));
+    let fill = if enabled { solid_fill(base, h, d) } else { mix(base, p.bg, 0.45) };
+    if !p.dark && enabled {
+        ui.painter().rect_filled(r.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha((22.0 * (1.0 - d)) as u8));
+    }
+    ui.painter().rect_filled(r, 7.0, fill);
+    let mut x = r.center().x - (iw + gap + tw) / 2.0;
+    if iw > 0.0 {
+        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, Color32::WHITE);
+        x += iw + gap;
+    }
+    if tw > 0.0 {
+        ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, Color32::WHITE);
+    }
+    // White on the accent would hide a white ring: the ring sits just outside the button.
+    if resp.focused_via().is_some_and(|f| f != egui::FocusDirection::None) {
+        ui.painter().rect_stroke(r.expand(2.0), 9.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+    }
+    resp
+}
+
+/// The main action of a view as a painted 30 px accent button (hover darkens, press sinks).
+#[allow(dead_code)] // New: for tools moving off `primary`.
+pub fn primary_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
+    solid_btn(ui, p, p.accent, icon, label)
+}
+
+/// A destructive action (delete, drop, force push) as a solid red 30 px button.
+#[allow(dead_code)] // New: for confirmations in the tools.
+pub fn danger_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
+    solid_btn(ui, p, RED, icon, label)
+}
+
 
 
 /// `.toolbar`: the panel-coloured strip under a tool's tabs.
@@ -175,6 +226,40 @@ struct Toast {
     born: f64,
 }
 
+/// The colour of a toast's icon and side bar: blue, green or red, darkened (light themes) or
+/// lightened (dark ones) until it reads at 3:1 on the toast (bg3). Kit's GREEN is 2:1 on a light
+/// toast as it is.
+pub fn kind_color(p: &Palette, kind: Kind) -> Color32 {
+    let base = match kind {
+        Kind::Info => p.accent,
+        Kind::Ok => GREEN,
+        Kind::Error => RED,
+    };
+    crate::theme::readable(base, p.bg3, p.fg, 3.0)
+}
+
+/// The icon of a toast kind.
+pub fn kind_icon(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Info => "info",
+        Kind::Ok => "ok",
+        Kind::Error => "alert",
+    }
+}
+
+/// The most toasts on screen at once: a new one pushes out the oldest.
+const TOAST_MAX: usize = 5;
+
+/// Adds a toast to the stack: the same text again moves to the top (one toast, fresh timer) and
+/// the oldest drop out past `TOAST_MAX`.
+fn push_toast(list: &mut Vec<Toast>, t: Toast) {
+    list.retain(|x| x.text != t.text);
+    list.push(t);
+    if list.len() > TOAST_MAX {
+        list.drain(..list.len() - TOAST_MAX);
+    }
+}
+
 fn toasts_id() -> egui::Id {
     egui::Id::NULL.with("kit-toasts")
 }
@@ -182,6 +267,13 @@ fn toasts_id() -> egui::Id {
 /// Where `toasts_ui` last drew the toasts, and how many there were.
 fn toasts_rect_id() -> egui::Id {
     egui::Id::NULL.with("kit-toasts-rect")
+}
+
+/// A hovered toast's birth time after a frame of `dt` seconds: moved forward by the frame so its
+/// age stands still, never into the future, and with at least a second left once the pointer
+/// leaves.
+fn hold_born(born: f64, now: f64, dt: f64, life: f64) -> f64 {
+    (born + dt.max(0.0)).min(now).max(now - life + 1.0)
 }
 
 /// How long a toast stays, in seconds: errors stay longer.
@@ -330,12 +422,7 @@ pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
     let text = text.into();
     log(ctx, kind, text.clone());
     ctx.data_mut(|d| {
-        let list = d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id());
-        list.retain(|t| t.text != text);
-        list.push(Toast { kind, text, born: now });
-        if list.len() > 5 {
-            list.remove(0);
-        }
+        push_toast(d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()), Toast { kind, text, born: now });
     });
     ctx.request_repaint();
 }
@@ -352,6 +439,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         return;
     }
     let mut closed = None;
+    let mut hovered = None;
     let screen = ctx.content_rect();
     let shown = list.len();
     let area = egui::Area::new(egui::Id::NULL.with("kit-toasts-area"))
@@ -363,11 +451,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
             for (i, t) in list.iter().enumerate() {
                 let age = (now - t.born) as f32;
                 let fade = (age / 0.18).min(1.0);
-                let color = match t.kind {
-                    Kind::Info => p.accent,
-                    Kind::Ok => GREEN,
-                    Kind::Error => RED,
-                };
+                let color = kind_color(p, t.kind);
                 let r = egui::Frame::new()
                     .fill(p.bg3)
                     .stroke(Stroke::new(1.0, p.border))
@@ -377,18 +461,30 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
                     .multiply_with_opacity(fade)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            icons::show(ui, match t.kind { Kind::Info => "info", Kind::Ok => "ok", Kind::Error => "alert" }, 16.0, color);
-                            ui.add(egui::Label::new(&t.text).wrap());
+                            icons::show(ui, kind_icon(t.kind), 16.0, color);
+                            ui.add(egui::Label::new(RichText::new(&t.text).color(p.fg)).wrap().selectable(false));
                         });
                     });
                 let bar = egui::Rect::from_min_size(r.response.rect.min, egui::vec2(4.0, r.response.rect.height()));
                 ui.painter().rect_filled(bar, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, color);
-                if r.response.interact(Sense::click()).clicked() {
+                let resp = r.response.interact(Sense::click());
+                if resp.hovered() {
+                    hovered = Some(i);
+                    // A click closes it: the hover outline says it is clickable.
+                    ui.painter().rect_stroke(resp.rect, 6.0, Stroke::new(1.0, mix(p.border, color, 0.6)), egui::StrokeKind::Inside);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
                     closed = Some(i);
                 }
                 ui.add_space(6.0);
             }
         });
+    // A toast under the pointer does not run out while it is being read.
+    if let Some(i) = hovered {
+        let dt = ctx.input(|i| i.stable_dt) as f64;
+        list[i].born = hold_born(list[i].born, now, dt, toast_life(list[i].kind));
+    }
     if let Some(i) = closed {
         list.remove(i);
     }
@@ -451,17 +547,29 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     } else if h > 0.0 {
         ui.painter().rect_filled(full, 0.0, fx_fill(p, h, d));
     }
-    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0)), icon, 14.0, if strong { p.accent } else { p.fg3 });
+    let (icon_c, extra_c) = row_colors(p, strong, sel);
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0)), icon, 14.0, icon_c);
     let font = if strong { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
     let g = ui.painter().layout_no_wrap(text.to_string(), font, p.fg);
     let pos = egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0);
     let w = g.size().x;
     ui.painter().galley(pos, g, p.fg);
     if !extra.is_empty() {
-        ui.painter().text(egui::pos2(pos.x + w + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), p.fg3);
+        ui.painter().text(egui::pos2(pos.x + w + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), extra_c);
     }
     focus_ring(ui, p, &resp, full, 0.0);
     resp
+}
+
+/// A tree row's icon and extra-text colours: accent or hint grey, kept at 3:1 on the selection
+/// when the row is selected (the hint grey falls to 2.3:1 on the dark presets' selection).
+fn row_colors(p: &Palette, strong: bool, sel: bool) -> (Color32, Color32) {
+    let icon = if strong { p.accent } else { p.fg3 };
+    if !sel {
+        return (icon, p.fg3);
+    }
+    let on = |c| crate::theme::readable(c, p.sel, p.fg, 3.0);
+    (on(icon), on(p.fg3))
 }
 
 /// Tabs inside a tool (request / response parts, views): the same segmented control as
@@ -875,6 +983,84 @@ mod tests {
                 assert!(on >= DISABLED_CONTRAST, "{}: disabled {on:.2}:1", p.id);
                 assert!(on <= enabled * 0.75, "{}: disabled {on:.2}:1 vs enabled {enabled:.2}:1", p.id);
                 assert_eq!(c.a(), 255, "{}: opaque", p.id);
+            }
+        }
+    }
+
+    /// Every palette the app shows: presets, their high-contrast forms and Strata's / Relay's.
+    fn all_palettes() -> Vec<Palette> {
+        crate::theme::PRESETS.iter().flat_map(|p| [*p, crate::theme::high_contrast(*p), crate::theme::strata(p), crate::theme::relay(p)]).collect()
+    }
+
+    #[test]
+    fn toast_colours_read_on_the_toast() {
+        for p in all_palettes() {
+            for k in [Kind::Info, Kind::Ok, Kind::Error] {
+                let c = kind_color(&p, k);
+                assert!(crate::theme::contrast(c, p.bg3) >= 3.0, "{} {k:?}", p.id);
+            }
+            // The three kinds stay told apart.
+            assert_ne!(kind_color(&p, Kind::Ok), kind_color(&p, Kind::Error), "{}", p.id);
+        }
+        assert_ne!(kind_icon(Kind::Info), kind_icon(Kind::Ok));
+        assert_ne!(kind_icon(Kind::Ok), kind_icon(Kind::Error));
+    }
+
+    fn toast(text: &str, born: f64) -> Toast {
+        Toast { kind: Kind::Info, text: text.into(), born }
+    }
+
+    #[test]
+    fn toast_stack_keeps_the_newest_and_no_duplicates() {
+        let mut l = Vec::new();
+        for i in 0..8 {
+            push_toast(&mut l, toast(&format!("t{i}"), i as f64));
+        }
+        assert_eq!(l.len(), TOAST_MAX);
+        assert_eq!(l.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["t3", "t4", "t5", "t6", "t7"]);
+        // The same text again moves to the top with a fresh timer, still one toast.
+        push_toast(&mut l, toast("t4", 20.0));
+        assert_eq!(l.len(), TOAST_MAX);
+        assert_eq!(l.last().map(|t| (t.text.as_str(), t.born)), Some(("t4", 20.0)));
+        assert_eq!(l.iter().filter(|t| t.text == "t4").count(), 1);
+    }
+
+    #[test]
+    fn hovered_toasts_hold_their_age() {
+        let life = 4.0;
+        // Age 2 s stays 2 s over a 16 ms frame.
+        let born = hold_born(8.0, 10.016, 0.016, life);
+        assert!((10.016 - born - 2.0).abs() < 1e-9);
+        // Never born in the future.
+        assert_eq!(hold_born(9.99, 10.0, 0.5, life), 10.0);
+        // At least a second left once the pointer leaves.
+        assert_eq!(hold_born(5.0, 10.0, 0.016, life), 7.0);
+        assert!(10.0 - hold_born(5.0, 10.0, 0.016, life) < life);
+    }
+
+    #[test]
+    fn solid_buttons_darken_so_white_text_keeps_contrast() {
+        for p in all_palettes() {
+            for base in [p.accent, RED] {
+                let rest = crate::theme::contrast(Color32::WHITE, solid_fill(base, 0.0, 0.0));
+                let hover = crate::theme::contrast(Color32::WHITE, solid_fill(base, 1.0, 0.0));
+                let press = crate::theme::contrast(Color32::WHITE, solid_fill(base, 1.0, 1.0));
+                assert_eq!(solid_fill(base, 0.0, 0.0), base);
+                assert!(rest < hover && hover < press, "{}: {rest:.2} {hover:.2} {press:.2}", p.id);
+                assert!(rest >= 3.0, "{}: white on {:?} is {rest:.2}", p.id, base);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_tree_rows_keep_icons_and_hints_readable() {
+        for p in all_palettes() {
+            for strong in [false, true] {
+                let (icon, extra) = row_colors(&p, strong, true);
+                assert!(crate::theme::contrast(icon, p.sel) >= 3.0, "{} icon", p.id);
+                assert!(crate::theme::contrast(extra, p.sel) >= 3.0, "{} extra", p.id);
+                // Unselected rows keep the plain colours.
+                assert_eq!(row_colors(&p, strong, false), (if strong { p.accent } else { p.fg3 }, p.fg3));
             }
         }
     }

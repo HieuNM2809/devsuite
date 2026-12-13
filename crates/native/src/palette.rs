@@ -603,30 +603,29 @@ impl PaletteUi {
 /// right its state and shortcut.
 fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool) {
     let painter = ui.painter();
-    if on {
-        painter.rect_filled(r, 6.0, p.sel);
-    } else if hovered {
-        painter.rect_filled(r, 6.0, p.bg3);
+    let c = row_colors(p, on, hovered);
+    if let Some(fill) = c.fill {
+        painter.rect_filled(r, 6.0, fill);
     }
     let cy = r.center().y;
-    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 16.0, cy), egui::vec2(16.0, 16.0)), it.icon, 16.0, if on { p.accent } else { p.fg2 });
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 16.0, cy), egui::vec2(16.0, 16.0)), it.icon, 16.0, c.icon);
     // From the right edge inwards: shortcut, then state.
     let mut right = r.right() - 10.0;
     if !it.key.is_empty() {
-        let g = painter.layout_no_wrap(it.key.clone(), egui::FontId::proportional(11.5), p.fg2);
+        let g = painter.layout_no_wrap(it.key.clone(), egui::FontId::proportional(11.5), c.key);
         let kr = egui::Rect::from_min_size(egui::pos2(right - g.size().x, cy - g.size().y / 2.0), g.size());
-        painter.rect_stroke(kr.expand2(egui::vec2(5.0, 2.0)), 4.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
-        painter.galley(kr.min, g, p.fg2);
+        painter.rect_stroke(kr.expand2(egui::vec2(5.0, 2.0)), 4.0, Stroke::new(1.0, c.key_border), egui::StrokeKind::Outside);
+        painter.galley(kr.min, g, c.key);
         right = kr.left() - 14.0;
     }
     match it.mark {
         Mark::Current => {
-            icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 7.0, cy), egui::vec2(14.0, 14.0)), "check", 14.0, p.accent);
+            icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 7.0, cy), egui::vec2(14.0, 14.0)), "check", 14.0, c.accent);
             right -= 22.0;
         }
         Mark::Switch(v) => {
             let s = egui::Rect::from_min_max(egui::pos2(right - 26.0, cy - 7.0), egui::pos2(right, cy + 7.0));
-            painter.rect_filled(s, 7.0, if v { p.accent } else { theme::bg4(p) });
+            painter.rect_filled(s, 7.0, if v { c.accent } else { theme::bg4(p) });
             painter.circle_filled(egui::pos2(if v { s.right() - 7.0 } else { s.left() + 7.0 }, cy), 5.0, egui::Color32::WHITE);
             right -= 34.0;
         }
@@ -634,22 +633,53 @@ fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize
     }
     let left = r.left() + 34.0;
     let room = (right - left).max(20.0);
-    let mut job = title_job(&it.title, hits, p);
+    let mut job = title_job(&it.title, hits, p.fg, c.hit);
     job.wrap = egui::text::TextWrapping::truncate_at_width(if it.desc.is_empty() { room } else { room * 0.65 });
     let g = ui.fonts_mut(|f| f.layout_job(job));
     let tw = g.size().x;
     painter.galley(egui::pos2(left, cy - g.size().y / 2.0), g, p.fg);
     if !it.desc.is_empty() && room - tw > 30.0 {
-        let mut dj = egui::text::LayoutJob::simple_singleline(it.desc.clone(), egui::FontId::proportional(12.0), p.fg3);
+        let mut dj = egui::text::LayoutJob::simple_singleline(it.desc.clone(), egui::FontId::proportional(12.0), c.desc);
         dj.wrap = egui::text::TextWrapping::truncate_at_width(room - tw - 10.0);
         let dg = ui.fonts_mut(|f| f.layout_job(dj));
-        painter.galley(egui::pos2(left + tw + 10.0, cy - dg.size().y / 2.0), dg, p.fg3);
+        painter.galley(egui::pos2(left + tw + 10.0, cy - dg.size().y / 2.0), dg, c.desc);
+    }
+}
+
+/// The colours of one entry: on the selection or the hover fill, the accent, the secondary text
+/// and the hints are moved toward the text colour as far as they must to stay readable there
+/// (the dark presets' selection left the hint grey at 2.3:1 and the accent at 2.7:1).
+struct RowColors {
+    fill: Option<egui::Color32>,
+    icon: egui::Color32,
+    /// Matched title letters (text: 4.5:1).
+    hit: egui::Color32,
+    /// The check mark and an "on" switch.
+    accent: egui::Color32,
+    desc: egui::Color32,
+    key: egui::Color32,
+    key_border: egui::Color32,
+}
+
+fn row_colors(p: &Palette, on: bool, hovered: bool) -> RowColors {
+    let fill = if on { Some(p.sel) } else if hovered { Some(p.bg3) } else { None };
+    // The list itself sits on bg2.
+    let under = fill.unwrap_or(p.bg2);
+    let on_fill = |c, min| theme::readable(c, under, p.fg, min);
+    RowColors {
+        fill,
+        icon: on_fill(if on { p.accent } else { p.fg2 }, 3.0),
+        hit: on_fill(p.accent, 4.5),
+        accent: on_fill(p.accent, 3.0),
+        desc: on_fill(p.fg3, 3.0),
+        key: on_fill(p.fg2, 4.5),
+        key_border: if on { theme::mix(p.border, p.fg, 0.25) } else { p.border },
     }
 }
 
 /// The title with the matched characters (positions in chars) semibold in the accent colour.
-fn title_job(title: &str, hits: &[usize], p: &Palette) -> egui::text::LayoutJob {
-    let fmt = |hit: bool| egui::TextFormat { font_id: egui::FontId::new(13.5, if hit { theme::semibold() } else { egui::FontFamily::Proportional }), color: if hit { p.accent } else { p.fg }, ..Default::default() };
+fn title_job(title: &str, hits: &[usize], fg: egui::Color32, accent: egui::Color32) -> egui::text::LayoutJob {
+    let fmt = |hit: bool| egui::TextFormat { font_id: egui::FontId::new(13.5, if hit { theme::semibold() } else { egui::FontFamily::Proportional }), color: if hit { accent } else { fg }, ..Default::default() };
     let mut job = egui::text::LayoutJob::default();
     let mut run = String::new();
     let mut hit = false;
@@ -687,6 +717,34 @@ mod tests {
 
     fn titles(q: &str, items: &[Item], recent: &[String]) -> Vec<String> {
         rank(q, items, recent).into_iter().map(|(i, _, _)| items[i].title.clone()).collect()
+    }
+
+    #[test]
+    fn entries_stay_readable_on_every_fill() {
+        let all = theme::PRESETS.iter().flat_map(|p| [*p, theme::high_contrast(*p), theme::strata(p), theme::relay(p)]);
+        for p in all {
+            for (on, hovered) in [(false, false), (false, true), (true, false), (true, true)] {
+                let c = row_colors(&p, on, hovered);
+                let under = c.fill.unwrap_or(p.bg2);
+                let id = format!("{} on={on} hover={hovered}", p.id);
+                assert!(theme::contrast(c.icon, under) >= 3.0, "{id}: icon");
+                assert!(theme::contrast(c.accent, under) >= 3.0, "{id}: accent");
+                assert!(theme::contrast(c.desc, under) >= 3.0, "{id}: description");
+                assert!(theme::contrast(c.hit, under) >= 4.5, "{id}: matched letters");
+                assert!(theme::contrast(c.key, under) >= 4.5, "{id}: shortcut");
+            }
+            // The selection wins over the hover.
+            assert_eq!(row_colors(&p, true, true).fill, Some(p.sel));
+            assert_eq!(row_colors(&p, false, false).fill, None);
+        }
+    }
+
+    #[test]
+    fn matched_letters_take_the_given_colour() {
+        let (fg, acc) = (egui::Color32::from_gray(20), egui::Color32::from_rgb(0, 90, 200));
+        let job = title_job("Mở Git", &[3, 4, 5], fg, acc);
+        let colours: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+        assert_eq!(colours, [fg, acc]);
     }
 
     #[test]
