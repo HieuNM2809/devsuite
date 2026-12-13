@@ -1,4 +1,6 @@
 //! Vietnamese typing engine: turns the keys of one word (Telex or VNI) into Vietnamese text.
+//! Also: abbreviations that follow the case typed, a whole-text simulation of the keyboard hook,
+//! and VIQR text both ways.
 //!
 //! The word is always rebuilt from all its keys, so undoing a mark (typing it twice), editing
 //! with Backspace and restoring an English word are the same operation: render the keys again
@@ -666,6 +668,259 @@ pub fn strip_marks(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The abbreviation for `word`, if there is one. The exact key first; with `follow_case` a word
+/// typed with a capital or in capitals also finds its lower-case key and the text follows it:
+/// "Vn" gives "Việt Nam", "VN" gives "VIỆT NAM". Mixed case ("vN") is not an abbreviation.
+pub fn expand_abbrev(word: &str, list: &[(String, String)], follow_case: bool) -> Option<String> {
+    if word.is_empty() {
+        return None;
+    }
+    if let Some((_, v)) = list.iter().find(|(k, _)| !k.is_empty() && k == word) {
+        return Some(v.clone());
+    }
+    if !follow_case {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    if lower == word {
+        return None;
+    }
+    let (_, v) = list.iter().find(|(k, _)| !k.is_empty() && *k == lower)?;
+    let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+    let all_up = letters.len() >= 2 && letters.iter().all(|c| c.is_uppercase());
+    if all_up {
+        return Some(v.to_uppercase());
+    }
+    let mut it = word.chars();
+    let first_up = it.next().is_some_and(char::is_uppercase);
+    if first_up && it.all(|c| !c.is_uppercase()) {
+        let mut out = String::with_capacity(v.len());
+        let mut vc = v.chars();
+        if let Some(f) = vc.next() {
+            out.extend(f.to_uppercase());
+        }
+        out.extend(vc);
+        return Some(out);
+    }
+    None
+}
+
+/// What the input method puts on screen for `input` typed key by key, as the keyboard hook does
+/// it: letters (and VNI digits) build the word, any other character ends it and may expand an
+/// abbreviation first (not one stuck to a character before it, as in "a.vn"). The word still
+/// being typed at the end is not expanded.
+pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut ty = Typer::default();
+    let mut glued = false;
+    for c in input.chars() {
+        let word_key = c.is_ascii_alphabetic() || (o.method == Method::Vni && c.is_ascii_digit());
+        if word_key {
+            match ty.key(c, o) {
+                None => out.push(c),
+                Some(e) => {
+                    for _ in 0..e.back {
+                        out.pop();
+                    }
+                    out.push_str(&e.text);
+                }
+            }
+            continue;
+        }
+        if !glued {
+            if let Some(text) = expand(ty.shown()) {
+                for _ in 0..ty.shown().chars().count() {
+                    out.pop();
+                }
+                out.push_str(&text);
+            }
+        }
+        glued = !c.is_whitespace();
+        ty.reset();
+        out.push(c);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ VIQR
+
+/// VIQR marks: the shape after the vowel (^ ( +), then the tone (' ` ? ~ .).
+const VIQR_TONES: [char; 5] = ['\'', '`', '?', '~', '.'];
+
+fn viqr_shape(c: char) -> Option<Mark> {
+    match c {
+        '^' => Some(Mark::Hat),
+        '(' => Some(Mark::Breve),
+        '+' => Some(Mark::Horn),
+        _ => None,
+    }
+}
+
+/// Characters a backslash keeps as they are in VIQR text.
+fn viqr_escapable(c: char) -> bool {
+    viqr_shape(c).is_some() || VIQR_TONES.contains(&c) || matches!(c, 'd' | 'D' | '\\')
+}
+
+/// Can `v` (a plain vowel, lower case) take the shape `m`?
+fn shape_fits(v: char, m: Mark) -> bool {
+    matches!((v, m), ('a' | 'e' | 'o', Mark::Hat) | ('a', Mark::Breve) | ('o' | 'u', Mark::Horn))
+}
+
+/// A Vietnamese letter as (plain letter lower case, shape, tone 0–5); None for anything else.
+fn split_letter(c: char) -> Option<(char, Mark, u8)> {
+    let lc = c.to_lowercase().next().unwrap_or(c);
+    if lc == 'đ' {
+        return Some(('d', Mark::Bar, 0));
+    }
+    for cand in ['a', 'ă', 'â', 'e', 'ê', 'i', 'o', 'ô', 'ơ', 'u', 'ư', 'y'] {
+        for t in 0..=5u8 {
+            if toned(cand, t) == lc {
+                let (b, m) = match cand {
+                    'â' => ('a', Mark::Hat),
+                    'ê' => ('e', Mark::Hat),
+                    'ô' => ('o', Mark::Hat),
+                    'ă' => ('a', Mark::Breve),
+                    'ơ' => ('o', Mark::Horn),
+                    'ư' => ('u', Mark::Horn),
+                    other => (other, Mark::None),
+                };
+                return Some((b, m, t));
+            }
+        }
+    }
+    None
+}
+
+/// Unicode Vietnamese → VIQR ("Việt" → "Vie^.t"). Marks that the reader would take for marks
+/// are kept with a backslash ("ba." → "ba\."), so `from_viqr` gives the same text back.
+pub fn to_viqr(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    // A tone was written in this word: the reader takes no second one.
+    let mut toned_word = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1).copied();
+        let prev_letter = i > 0 && chars[i - 1].is_alphabetic();
+        if c == '\\' {
+            out.push('\\');
+            if next.is_some_and(viqr_escapable) {
+                out.push('\\');
+            }
+            toned_word = false;
+            continue;
+        }
+        let Some((b, m, t)) = split_letter(c) else {
+            if c == 'd' || c == 'D' {
+                out.push(c);
+                // "dd" at the start of a word reads as đ.
+                if !prev_letter && next.is_some_and(|n| n == 'd' || n == 'D') {
+                    out.push('\\');
+                }
+                continue;
+            }
+            if !c.is_ascii_alphabetic() {
+                toned_word = false;
+            }
+            out.push(c);
+            continue;
+        };
+        let up = c.is_uppercase();
+        if m == Mark::Bar {
+            out.push_str(if up { "DD" } else { "dd" });
+            continue;
+        }
+        out.push(if up { b.to_ascii_uppercase() } else { b });
+        let shape = match m {
+            Mark::Hat => Some('^'),
+            Mark::Breve => Some('('),
+            Mark::Horn => Some('+'),
+            _ => None,
+        };
+        out.extend(shape);
+        if t > 0 {
+            out.push(VIQR_TONES[t as usize - 1]);
+            toned_word = true;
+        }
+        // The next character, if the reader would take it as a mark of this vowel.
+        if let Some(n) = next {
+            let as_shape = shape.is_none() && t == 0 && viqr_shape(n).is_some_and(|nm| shape_fits(b, nm));
+            let as_tone = t == 0 && !toned_word && VIQR_TONES.contains(&n);
+            if as_shape || as_tone {
+                out.push('\\');
+            }
+        }
+    }
+    out
+}
+
+/// VIQR → Unicode Vietnamese ("Vie^.t Nam" → "Việt Nam"). After a vowel come its shape (^ ( +)
+/// and its tone (' ` ? ~ .); a word takes one tone, so the full stop after "chào" stays a full
+/// stop. "dd" at the start of a word is đ. A backslash keeps the next mark as it is.
+pub fn from_viqr(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut toned_word = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let prev_letter = out.chars().last().is_some_and(char::is_alphabetic);
+        if c == '\\' {
+            match chars.get(i + 1) {
+                Some(&n) if viqr_escapable(n) => {
+                    out.push(n);
+                    i += 2;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+            toned_word = false;
+            continue;
+        }
+        let lc = c.to_ascii_lowercase();
+        if lc == 'd' && !prev_letter && chars.get(i + 1).is_some_and(|n| n.eq_ignore_ascii_case(&'d')) {
+            out.push(if c.is_ascii_uppercase() { 'Đ' } else { 'đ' });
+            i += 2;
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            toned_word = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !is_vowel(lc) {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut m = Mark::None;
+        if let Some(nm) = chars.get(i).and_then(|&n| viqr_shape(n)) {
+            if shape_fits(lc, nm) {
+                m = nm;
+                i += 1;
+            }
+        }
+        let mut t = 0u8;
+        if !toned_word {
+            if let Some(p) = chars.get(i).and_then(|n| VIQR_TONES.iter().position(|x| x == n)) {
+                t = p as u8 + 1;
+                toned_word = true;
+                i += 1;
+            }
+        }
+        let v = toned(base(&L { c: lc, up: false, m, w: false }), t);
+        if c.is_ascii_uppercase() {
+            out.extend(v.to_uppercase());
+        } else {
+            out.push(v);
+        }
+    }
+    out
 }
 
 pub fn title_case(s: &str) -> String {
@@ -1436,6 +1691,96 @@ mod tests {
         let mut s = Screen::new(Opts { method: Method::Vni, ..Default::default() });
         s.keys(&"a1".repeat(20));
         assert_eq!(s.ty.shown(), s.text);
+    }
+
+    fn abbrevs() -> Vec<(String, String)> {
+        vec![("vn".into(), "Việt Nam".into()), ("ko".into(), "không".into()), ("".into(), "trống".into()), ("HN".into(), "Hà Nội".into())]
+    }
+
+    #[test]
+    fn abbreviations_follow_the_case_typed() {
+        let l = abbrevs();
+        assert_eq!(expand_abbrev("vn", &l, false).as_deref(), Some("Việt Nam"));
+        assert_eq!(expand_abbrev("Vn", &l, false), None);
+        assert_eq!(expand_abbrev("Vn", &l, true).as_deref(), Some("Việt Nam"));
+        assert_eq!(expand_abbrev("VN", &l, true).as_deref(), Some("VIỆT NAM"));
+        assert_eq!(expand_abbrev("Ko", &l, true).as_deref(), Some("Không"));
+        assert_eq!(expand_abbrev("KO", &l, true).as_deref(), Some("KHÔNG"));
+        // Mixed case, an unknown word, an empty word and an empty key are not abbreviations.
+        assert_eq!(expand_abbrev("vN", &l, true), None);
+        assert_eq!(expand_abbrev("xyz", &l, true), None);
+        assert_eq!(expand_abbrev("", &l, true), None);
+        // A key stored in capitals matches exactly only.
+        assert_eq!(expand_abbrev("HN", &l, true).as_deref(), Some("Hà Nội"));
+        assert_eq!(expand_abbrev("hn", &l, true), None);
+    }
+
+    #[test]
+    fn simulation_types_like_the_hook() {
+        let o = Opts::default();
+        let l = abbrevs();
+        let ex = |w: &str| expand_abbrev(w, &l, true);
+        assert_eq!(simulate("Vieejt Nam ddepj quas!", &o, ex), "Việt Nam đẹp quá!");
+        // Abbreviations expand when the word ends, not while it is typed, nor glued to a dot.
+        assert_eq!(simulate("toi o vn ", &o, ex), "toi o Việt Nam ");
+        assert_eq!(simulate("Vn, VN.", &o, ex), "Việt Nam, VIỆT NAM.");
+        assert_eq!(simulate("vn", &o, ex), "vn");
+        assert_eq!(simulate("hasaki.vn ", &o, ex), "hasaki.vn ");
+        assert_eq!(simulate("a@vn ", &o, ex), "a@vn ");
+        // English stays English, digits end a word in Telex.
+        assert_eq!(simulate("class windows 2024", &o, |_| None), "class windows 2024");
+        assert_eq!(simulate("as1", &o, |_| None), "á1");
+        // VNI: the digits are marks.
+        let v = Opts { method: Method::Vni, ..Default::default() };
+        assert_eq!(simulate("Vie65t Nam d9e5p qua1!", &v, |_| None), "Việt Nam đẹp quá!");
+        // Text that is not keys (already Vietnamese, other scripts) goes through.
+        assert_eq!(simulate("đã có dấu", &o, |_| None), "đã có dấu");
+        assert_eq!(simulate("", &o, |_| None), "");
+    }
+
+    #[test]
+    fn viqr_both_ways() {
+        for (u, q) in [
+            ("Việt Nam", "Vie^.t Nam"),
+            ("Đường", "DDu+o+`ng"),
+            ("người ơi", "ngu+o+`i o+i"),
+            ("Xin chào.", "Xin cha`o."),
+            ("Ai đó?", "Ai ddo'?"),
+            ("hoà bình", "hoa` bi`nh"),
+            ("ăn", "a(n"),
+            ("quả", "qua?"),
+            ("mỹ", "my~"),
+        ] {
+            assert_eq!(to_viqr(u), q, "to {u}");
+            assert_eq!(from_viqr(q), u, "from {q}");
+        }
+        // A mark that is only punctuation is kept with a backslash.
+        assert_eq!(to_viqr("Ba."), "Ba\\.");
+        assert_eq!(from_viqr("Ba\\."), "Ba.");
+        assert_eq!(from_viqr("Ba."), "Bạ");
+        assert_eq!(to_viqr("C++ u+1"), "C++ u\\+1");
+        assert_eq!(to_viqr("dd"), "d\\d");
+        assert_eq!(from_viqr("address"), "address");
+        assert_eq!(from_viqr("C:\\path"), "C:\\path");
+    }
+
+    #[test]
+    fn viqr_round_trip_of_every_syllable() {
+        let mut bad = vec![];
+        for syl in SYLLABLES.split_whitespace() {
+            for w in [syl.to_string(), title_case(syl), syl.to_uppercase()] {
+                for s in [w.clone(), format!("{w}."), format!("({w}?)"), format!("{w}\\'x")] {
+                    let back = from_viqr(&to_viqr(&s));
+                    if back != s {
+                        bad.push(format!("{s} -> {} -> {back}", to_viqr(&s)));
+                    }
+                }
+            }
+        }
+        for s in ["a^ b( c+ d' e` f? g~ h.", "100% ok? yes. no!", "dd dd. add", "\\\\ \\. \\x"] {
+            assert_eq!(from_viqr(&to_viqr(s)), s, "{s}");
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
