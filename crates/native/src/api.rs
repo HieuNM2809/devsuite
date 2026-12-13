@@ -11,6 +11,7 @@
 //! save, environment and globals editing, and collection tree actions.
 
 use crate::kit;
+use crate::i18n::{t as tr, tf};
 use crate::backend::{self, Pending};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Stroke};
@@ -19,26 +20,38 @@ use std::collections::{HashMap, HashSet};
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
-fn method_color(m: &str) -> Color32 {
-    match m {
-        "GET" => Color32::from_rgb(0x2e, 0xa0, 0x43),
-        "POST" => Color32::from_rgb(0xd2, 0x99, 0x22),
-        "PUT" => Color32::from_rgb(0x2f, 0x6f, 0xe4),
-        "PATCH" => Color32::from_rgb(0x8a, 0x57, 0xe5),
-        "DELETE" => Color32::from_rgb(0xcf, 0x22, 0x2e),
-        "WS" => Color32::from_rgb(0x0e, 0x9f, 0x9a),
-        "SSE" => Color32::from_rgb(0xe0, 0x6c, 0x1f),
-        _ => Color32::from_rgb(0x6e, 0x77, 0x81),
-    }
+/// The colour of a method label: a darker shade on light themes and a brighter one on dark
+/// themes, then nudged toward the text colour if the background still needs it (4.5:1).
+fn method_color(m: &str, p: &Palette) -> Color32 {
+    let (light, dark) = match m {
+        "GET" => (0x1a7f37, 0x3fb950),
+        "POST" => (0x9a6700, 0xd29922),
+        "PUT" => (0x0969da, 0x4c9aff),
+        "PATCH" => (0x8250df, 0xa98bf5),
+        "DELETE" => (0xcf222e, 0xff6b63),
+        "WS" => (0x0b7a75, 0x2bc4bd),
+        "SSE" => (0xbc4c00, 0xf0883e),
+        _ => (0x59636e, 0x9198a1),
+    };
+    themed(light, dark, p)
 }
 
-fn status_color(status: u64) -> Color32 {
-    match status {
-        200..=299 => Color32::from_rgb(0x2e, 0xa0, 0x43),
-        300..=399 => Color32::from_rgb(0x2f, 0x6f, 0xe4),
-        400..=499 => Color32::from_rgb(0xd2, 0x99, 0x22),
-        _ => Color32::from_rgb(0xcf, 0x22, 0x2e),
-    }
+/// The colour of an HTTP status: green 2xx, blue 3xx, amber 4xx, red 5xx, readable in every theme.
+fn status_color(status: u64, p: &Palette) -> Color32 {
+    let (light, dark) = match status {
+        200..=299 => (0x1a7f37, 0x3fb950),
+        300..=399 => (0x0969da, 0x4c9aff),
+        400..=499 => (0x9a6700, 0xd29922),
+        _ => (0xcf222e, 0xff6b63),
+    };
+    themed(light, dark, p)
+}
+
+/// The light or dark shade for the theme, kept at 4.5:1 on its background.
+fn themed(light: u32, dark: u32, p: &Palette) -> Color32 {
+    let c = if p.dark { dark } else { light };
+    let c = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    crate::theme::readable(c, p.bg, p.fg, 4.5)
 }
 
 const RED: Color32 = Color32::from_rgb(0xcf, 0x22, 0x2e);
@@ -352,7 +365,7 @@ impl Api {
             match r {
                 Ok(v) => self.state = Some(v["state"].clone()).filter(|s| s.is_object()).or(Some(json!({ "collections": [], "environments": [], "globals": [] }))),
                 Err(e) => {
-                    self.status = Some((format!("Could not load the Relay workspace: {e}"), true));
+                    self.status = Some((tf(format!("Không tải được workspace Relay: {e}")), true));
                     self.load_err = Some(e);
                 }
             }
@@ -360,9 +373,9 @@ impl Api {
         if let Some(r) = self.save.as_ref().and_then(Pending::poll) {
             self.save = None;
             self.status = Some(match r {
-                Ok(v) if v["readOnly"].as_bool() == Some(true) => ("Your Relay workspace is read-only: not saved".into(), true),
-                Ok(_) => ("Saved to Relay".into(), false),
-                Err(e) => (format!("Not saved: {e}"), true),
+                Ok(v) if v["readOnly"].as_bool() == Some(true) => (tr("Workspace Relay của bạn chỉ đọc: chưa lưu").into(), true),
+                Ok(_) => (tr("Đã lưu vào Relay").into(), false),
+                Err(e) => (tf(format!("Chưa lưu: {e}")), true),
             });
             // Changes made while that save was on its way: write the workspace as it is now.
             if std::mem::take(&mut self.save_again) {
@@ -391,7 +404,7 @@ impl Api {
                             let set = apply_captures(state, &t.req, &v);
                             if !set.is_empty() {
                                 self.state_dirty = true;
-                                kit::toast(ctx, kit::Kind::Ok, format!("Set {}", set.join(", ")));
+                                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã đặt biến: {}", set.join(", "))));
                             }
                         }
                         if !t.tests.is_empty() && t.res_tab == ResTab::Body && t.tests.iter().any(|x| !x.1) {
@@ -423,11 +436,11 @@ impl Api {
                         }
                         t.req["auth"]["oauth2"]["accessToken"] = json!(token_of(&v).unwrap_or_default());
                         t.dirty = true;
-                        kit::toast(ctx, kit::Kind::Ok, "Got a new access token");
+                        kit::toast(ctx, kit::Kind::Ok, tr("Đã lấy access token mới"));
                     }
                     // Only the answer's keys: its values may be secrets.
                     Ok(v) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không có access_token trong phản hồi (các khóa: {})", token_answer_keys(&v)))),
-                    Err(e) => kit::toast(ctx, kit::Kind::Error, format!("Token request failed: {e}")),
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Lấy token thất bại: {e}"))),
                 }
             }
         }
@@ -513,16 +526,16 @@ impl Api {
             if let Some(t) = self.tabs.last_mut() {
                 t.req = req;
             }
-            return Ok("Imported the cURL command into a new tab".into());
+            return Ok(tr("Đã nhập lệnh cURL vào một tab mới").into());
         }
         let got = crate::apix::import_text(text, file)?;
-        let state = self.state.as_mut().ok_or("The Relay workspace is not loaded yet")?;
+        let state = self.state.as_mut().ok_or(tr("Workspace Relay chưa tải xong"))?;
         let msg = match got {
             crate::apix::Imported::Collection(c) => {
                 if !state["collections"].is_array() {
                     state["collections"] = json!([]);
                 }
-                let msg = format!("Imported \"{}\" ({} requests)", c["name"].as_str().unwrap_or(""), count_requests(&c));
+                let msg = tf(format!("Đã nhập \"{}\" ({} request)", c["name"].as_str().unwrap_or(""), count_requests(&c)));
                 state["collections"].as_array_mut().unwrap().push(c);
                 self.nav = 0;
                 msg
@@ -531,7 +544,7 @@ impl Api {
                 if !state["environments"].is_array() {
                     state["environments"] = json!([]);
                 }
-                let msg = format!("Imported the environment \"{}\"", e["name"].as_str().unwrap_or(""));
+                let msg = tf(format!("Đã nhập môi trường \"{}\"", e["name"].as_str().unwrap_or("")));
                 state["environments"].as_array_mut().unwrap().push(e);
                 msg
             }
@@ -541,7 +554,7 @@ impl Api {
                 }
                 let n = rows.len();
                 state["globals"].as_array_mut().unwrap().extend(rows);
-                format!("Imported {n} global variables")
+                tf(format!("Đã nhập {n} biến global"))
             }
         };
         self.save_state(ctx);
@@ -557,7 +570,7 @@ impl Api {
     fn save_state(&mut self, ctx: &egui::Context) {
         if self.no_save {
             self.state_dirty = false;
-            self.status = Some(("Test mode: changes are not saved to Relay".into(), false));
+            self.status = Some((tr("Chế độ thử: thay đổi không được lưu vào Relay").into(), false));
             return;
         }
         let Some(state) = self.state.as_ref() else { return };
@@ -567,7 +580,7 @@ impl Api {
             self.save_again = true;
             return;
         }
-        self.status = Some(("Saving…".into(), false));
+        self.status = Some((tr("Đang lưu…").into(), false));
         self.save = Some(backend::spawn(ctx, relay_call(reqwest::Method::PUT, "/api/state", Some(json!({ "state": state })))));
     }
 
@@ -578,7 +591,7 @@ impl Api {
         match &t.id {
             Some(id) => {
                 if !replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
-                    self.status = Some(("This request no longer exists in Relay".into(), true));
+                    self.status = Some((tr("Request này không còn trong Relay").into(), true));
                     return;
                 }
                 t.dirty = false;
@@ -587,7 +600,7 @@ impl Api {
             None => {
                 let target = state["collections"].as_array().and_then(|c| c.first()).and_then(|c| c["id"].as_str()).unwrap_or("").to_string();
                 if target.is_empty() {
-                    self.status = Some(("Create a collection first".into(), true));
+                    self.status = Some((tr("Hãy tạo một collection trước").into(), true));
                     return;
                 }
                 self.modal = Some(Modal::SaveAs { name: t.req["name"].as_str().unwrap_or("Untitled Request").to_string(), target, close: false });
@@ -635,7 +648,7 @@ impl Api {
     /// asks where to go (and closes once saved); tabs without changes just close.
     fn close_saving(&mut self, ctx: &egui::Context, uids: &[u64]) {
         let Some(state) = self.state.as_mut() else {
-            self.status = Some(("The Relay workspace is not loaded: nothing was saved or closed".into(), true));
+            self.status = Some((tr("Workspace Relay chưa tải: chưa lưu và chưa đóng gì").into(), true));
             return;
         };
         let mut close = vec![];
@@ -662,11 +675,11 @@ impl Api {
         }
         self.close_tabs(&close);
         if !lost.is_empty() {
-            self.status = Some((format!("No longer in Relay, left open: {}", lost.join(", ")), true));
+            self.status = Some((tf(format!("Không còn trong Relay, vẫn để mở: {}", lost.join(", "))), true));
         }
         if let Some(first) = new_ones.first() {
             if new_ones.len() > 1 {
-                kit::toast(ctx, kit::Kind::Info, format!("{} new requests stay open: save each with Ctrl+S", new_ones.len() - 1));
+                kit::toast(ctx, kit::Kind::Info, tf(format!("{} request mới vẫn mở: lưu từng cái bằng Ctrl+S", new_ones.len() - 1)));
             }
             if let Some(i) = self.tabs.iter().position(|t| t.uid == *first) {
                 self.active = i;
@@ -911,14 +924,14 @@ impl Api {
         let mut new = false;
         egui::Panel::top("api-header").frame(egui::Frame::NONE).show(ui, |ui| {
             crate::kit::app_header(ui, p, "push", "Relay", Color32::from_rgb(0x7c, 0x5c, 0xff), |ui| {
-                new = crate::kit::flat_btn(ui, p, "plus", "New request").clicked();
-                import = crate::kit::flat_btn(ui, p, "import", "Import").on_hover_text("Postman collection or environment, OpenAPI / Swagger (JSON, YAML), cURL").clicked();
+                new = crate::kit::flat_btn(ui, p, "plus", tr("Request mới")).clicked();
+                import = crate::kit::flat_btn(ui, p, "import", tr("Nhập")).on_hover_text(tr("Collection hoặc môi trường Postman, OpenAPI / Swagger (JSON, YAML), cURL")).clicked();
                 if crate::kit::flat_btn(ui, p, "link", "WebSocket / SSE").clicked() {
                     self.new_live();
                 }
                 let w = (ui.available_width() * 0.4).min(380.0);
                 ui.add_space(((ui.available_width() - w) / 2.0 - 220.0).max(8.0));
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search requests…").desired_width(w));
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("Tìm request…")).desired_width(w));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(6.0);
                     self.env_picker(ui, p);
@@ -927,13 +940,13 @@ impl Api {
         });
         egui::Panel::bottom("api-status").frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let left = vec![if self.load.is_some() { "Loading…".to_string() } else { "● Ready".to_string() }];
-                let right = vec![format!("{} sent", self.history.len()), if self.save.is_some() { "Saving…".into() } else if self.state_dirty { "Unsaved environment changes".into() } else { "Relay workspace".into() }];
+                let left = vec![if self.load.is_some() { tr("Đang tải…").to_string() } else { tr("● Sẵn sàng").to_string() }];
+                let right = vec![tf(format!("{} đã gửi", self.history.len())), if self.save.is_some() { tr("Đang lưu…").into() } else if self.state_dirty { tr("Môi trường có thay đổi chưa lưu").into() } else { tr("Workspace Relay").into() }];
                 ui.scope(|ui| {
                     ui.set_width(ui.available_width() - 96.0);
                     crate::kit::status_bar(ui, p, &left, &right);
                 });
-                let label = format!("▤ Console{}", if self.log.is_empty() { String::new() } else { format!(" ({})", self.log.len()) });
+                let label = format!("▤ {}{}", tr("Console"), if self.log.is_empty() { String::new() } else { format!(" ({})", self.log.len()) });
                 let font = egui::FontId::proportional(11.5);
                 let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg2).size().x);
                 let (cr, r) = ui.allocate_exact_size(egui::vec2(tw + 16.0, 20.0), egui::Sense::click());
@@ -943,7 +956,7 @@ impl Api {
                     ui.painter().rect_filled(cr, 4.0, p.bg3);
                 }
                 ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, label, font, if self.console { p.accent } else { p.fg2 });
-                if r.on_hover_text(if self.console { "Hide the console" } else { "Show the console: requests as sent, after variables" }).clicked() {
+                if r.on_hover_text(if self.console { tr("Ẩn console") } else { tr("Hiện console: các request như đã gửi, sau khi điền biến") }).clicked() {
                     self.console = !self.console;
                 }
             });
@@ -957,6 +970,8 @@ impl Api {
         if import {
             self.modal = Some(Modal::Import { text: String::new() });
         }
+        // Live streams ask for frames only while this page was drawn lately (see apix::Live).
+        crate::apix::mark_page_drawn(ctx.cumulative_frame_nr());
         for t in &mut self.tabs {
             if let Some(l) = t.live.as_mut() {
                 l.poll();
@@ -966,7 +981,7 @@ impl Api {
         egui::Panel::left("api-tree").resizable(true).default_size(280.0).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 10, right: 8, top: 10, bottom: 6 })).show(ui, |ui| {
             // kit::seg_fill keeps the labels' own widths when one does not fit an equal share; the
             // search boxes below take the switch's real width so the two line up.
-            self.nav_w = ui.scope(|ui| kit::seg_fill(ui, p, &mut self.nav, &[(0u8, "Collections"), (1, "Environments"), (2, "History")])).response.rect.width();
+            self.nav_w = ui.scope(|ui| kit::seg_fill(ui, p, &mut self.nav, &[(0u8, tr("Collection")), (1, tr("Môi trường")), (2, tr("Lịch sử"))])).response.rect.width();
             ui.add_space(8.0);
             match self.nav {
                 1 => self.envs_ui(ui, p),
@@ -981,7 +996,7 @@ impl Api {
             if let Some((m, e)) = self.status.clone() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(m).size(12.0).color(if e { RED } else { p.fg2 }));
+                        ui.label(RichText::new(m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 }));
                         if kit::icon_btn(ui, p, "x", "").clicked() {
                             self.status = None;
                         }
@@ -1052,7 +1067,7 @@ impl Api {
             if let Some(lang) = out.copy_as {
                 ctx.copy_text(copy_as(&self.tabs[i].req, &auth, lang));
                 let label = COPY_AS.iter().find(|(_, l)| *l == lang).map_or(lang, |(n, _)| *n);
-                kit::toast(&ctx, kit::Kind::Ok, format!("Copied the request as {label}"));
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép request dạng {label}")));
             }
             if out.save {
                 // A save already on its way queues this one (see save_state).
@@ -1065,12 +1080,12 @@ impl Api {
     /// Postman's environment picker (top right) with a quick look at the variables.
     fn env_picker(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(state) = self.state.as_mut() else { return };
-        let eye = kit::icon_btn(ui, p, "eye", "Environment quick look");
+        let eye = kit::icon_btn(ui, p, "eye", tr("Xem nhanh môi trường"));
         let envs: Vec<(String, String)> = state["environments"].as_array().map(|a| a.iter().map(|e| (e["id"].as_str().unwrap_or("").to_string(), e["name"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
         let cur = state["activeEnv"].as_str().map(str::to_string);
-        let label = envs.iter().find(|(id, _)| Some(id) == cur.as_ref()).map(|(_, n)| n.clone()).unwrap_or_else(|| "No environment".into());
+        let label = envs.iter().find(|(id, _)| Some(id) == cur.as_ref()).map(|(_, n)| n.clone()).unwrap_or_else(|| tr("Không dùng môi trường").into());
         egui::ComboBox::from_id_salt("api-env").selected_text(RichText::new(label).size(12.5)).width(190.0).show_ui(ui, |ui| {
-            if ui.selectable_label(cur.is_none(), "No environment").clicked() {
+            if ui.selectable_label(cur.is_none(), tr("Không dùng môi trường")).clicked() {
                 state["activeEnv"] = Value::Null;
             }
             for (id, name) in &envs {
@@ -1083,18 +1098,18 @@ impl Api {
         egui::Popup::from_toggle_button_response(&eye).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(440.0);
             let env = state["environments"].as_array().and_then(|a| a.iter().find(|e| e["id"] == state["activeEnv"]));
-            for (title, rows, id) in [(env.map_or("No environment".to_string(), |e| e["name"].as_str().unwrap_or("").to_string()), env.map(|e| e["values"].clone()).unwrap_or(json!([])), env.and_then(|e| e["id"].as_str()).map(str::to_string)), ("Globals".to_string(), state["globals"].clone(), Some(String::new()))] {
+            for (title, rows, id) in [(env.map_or(tr("Không dùng môi trường").to_string(), |e| e["name"].as_str().unwrap_or("").to_string()), env.map(|e| e["values"].clone()).unwrap_or(json!([])), env.and_then(|e| e["id"].as_str()).map(str::to_string)), ("Globals".to_string(), state["globals"].clone(), Some(String::new()))] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title.clone()).family(crate::theme::semibold()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if id.is_some() && ui.link("Edit").clicked() {
+                        if id.is_some() && ui.link(tr("Sửa")).clicked() {
                             edit = id.clone();
                         }
                     });
                 });
                 let rows = rows.as_array().cloned().unwrap_or_default();
                 if rows.is_empty() {
-                    ui.label(RichText::new("No variables").size(12.0).color(p.fg3));
+                    ui.label(RichText::new(tr("Chưa có biến nào")).size(12.0).color(p.fg3));
                 }
                 egui::Grid::new(("eye", title.clone())).num_columns(2).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     for r in rows.iter().filter(|r| r["key"].as_str().is_some_and(|k| !k.is_empty())) {
@@ -1117,36 +1132,33 @@ impl Api {
         let n_col = self.state.as_ref().map_or(0, |s| s["collections"].as_array().map_or(0, Vec::len));
         let mut new_col = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Collections").family(crate::theme::bold()).size(14.0));
-            crate::kit::badge(ui, p, &n_col.to_string()).on_hover_text(format!("{n_col} collections · {n_req} requests"));
+            ui.label(RichText::new(tr("Collection")).family(crate::theme::bold()).size(14.0));
+            crate::kit::badge(ui, p, &n_col.to_string()).on_hover_text(tf(format!("{n_col} collection · {n_req} request")));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let b = kit::icon_btn(ui, p, "plus", "New…");
+                let b = kit::icon_btn(ui, p, "plus", tr("Tạo mới…"));
                 egui::Popup::menu(&b).show(|ui| {
-                    if ui.button("New request").clicked() {
+                    if ui.button(tr("Request mới")).clicked() {
                         self.new_request();
                         ui.close();
                     }
-                    if ui.button("New WebSocket / SSE").clicked() {
+                    if ui.button(tr("WebSocket / SSE mới")).clicked() {
                         self.new_live();
                         ui.close();
                     }
-                    if ui.button("New collection").clicked() {
+                    if ui.button(tr("Collection mới")).clicked() {
                         new_col = true;
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Import…").clicked() {
+                    if ui.button(tr("Nhập…")).clicked() {
                         self.modal = Some(Modal::Import { text: String::new() });
                         ui.close();
                     }
                 });
             });
         });
-        if new_col {
-            self.new_collection(ctx);
-        }
-        let search = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(self.nav_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-        let search = search.on_hover_text(crate::i18n::t("Tìm theo tên, URL hoặc phương thức (GET, POST…). Esc để xóa"));
+        let search = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("Tìm kiếm")).desired_width(self.nav_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+        let search = search.on_hover_text(tr("Tìm theo tên, URL hoặc phương thức (GET, POST…). Esc để xoá"));
         if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.filter.clear();
         }
@@ -1155,10 +1167,10 @@ impl Api {
         let mut clear_filter = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.load.is_some() {
-                ui.spinner();
+                kit::loading(ui, p, tr("Đang tải workspace Relay…"));
             } else if self.state.is_none() {
                 load_error_ui(ui, p, self.load_err.as_deref());
-                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                if kit::btn(ui, p, "refresh", tr("Thử lại")).clicked() {
                     retry = true;
                 }
             }
@@ -1169,11 +1181,15 @@ impl Api {
                     tree(ui, p, c, &f, ops, 0, open_id.as_deref());
                 }
                 if cols.is_empty() {
-                    ui.label(RichText::new("No collections yet. Use + to make one.").color(p.fg2));
+                    kit::empty_state(ui, p, "commits", RichText::new(tr("Chưa có collection nào")).family(crate::theme::semibold()), tr("Một collection gom các request của một dự án."), |ui| {
+                        if kit::primary_btn(ui, p, "plus", tr("Collection mới")).clicked() {
+                            new_col = true;
+                        }
+                    });
                 } else if !f.is_empty() && !cols.iter().any(|c| node_matches(c, &f)) {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(crate::i18n::tf(format!("Không có request nào khớp \"{}\"", self.filter.trim()))).size(12.5).color(p.fg2));
-                    if ui.add(egui::Button::new(crate::i18n::t("Xóa tìm kiếm")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    ui.label(RichText::new(tf(format!("Không có request nào khớp \"{}\"", self.filter.trim()))).size(12.5).color(p.fg2));
+                    if kit::btn(ui, p, "x", tr("Xoá tìm kiếm")).clicked() {
                         clear_filter = true;
                     }
                 }
@@ -1184,6 +1200,9 @@ impl Api {
         }
         if clear_filter {
             self.filter.clear();
+        }
+        if new_col {
+            self.new_collection(ctx);
         }
     }
 
@@ -1218,7 +1237,7 @@ impl Api {
                         } else if hov {
                             ui.painter().rect_filled(r, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, p.bg3);
                         }
-                        ui.painter().text(egui::pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, m, mf, method_color(m));
+                        ui.painter().text(egui::pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, m, mf, method_color(m, p));
                         ui.painter().text(egui::pos2(r.left() + 18.0 + mw, r.center().y), egui::Align2::LEFT_CENTER, &name, nf, if on { p.fg } else { p.fg2 });
                         let x = egui::Rect::from_center_size(egui::pos2(r.right() - 14.0, r.center().y), egui::vec2(16.0, 16.0));
                         let over_x = ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| x.contains(pos));
@@ -1245,26 +1264,26 @@ impl Api {
                         }
                         let url = t.req["url"].as_str().unwrap_or("").to_string();
                         resp.on_hover_text(url).context_menu(|ui| {
-                            if ui.button("Duplicate tab").clicked() {
+                            if ui.button(tr("Nhân bản tab")).clicked() {
                                 act = Some(A::Dup(i));
                                 ui.close();
                             }
-                            if ui.button("Close tab").clicked() {
+                            if ui.button(tr("Đóng tab")).clicked() {
                                 act = Some(A::Close(i));
                                 ui.close();
                             }
-                            if ui.button("Close other tabs").clicked() {
+                            if ui.button(tr("Đóng các tab khác")).clicked() {
                                 act = Some(A::Others(i));
                                 ui.close();
                             }
-                            if ui.button("Close all tabs").clicked() {
+                            if ui.button(tr("Đóng tất cả tab")).clicked() {
                                 act = Some(A::All);
                                 ui.close();
                             }
                         });
                     }
                     ui.add_space(4.0);
-                    add = kit::icon_btn(ui, p, "plus", "New request (Ctrl+T)").clicked();
+                    add = kit::icon_btn(ui, p, "plus", tr("Request mới (Ctrl+T)")).clicked();
                 });
             });
         });
@@ -1310,19 +1329,19 @@ impl Api {
     fn envs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut add = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Environments").family(crate::theme::bold()).size(14.0));
+            ui.label(RichText::new(tr("Môi trường")).family(crate::theme::bold()).size(14.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                add = kit::icon_btn(ui, p, "plus", "New environment").clicked();
+                add = kit::icon_btn(ui, p, "plus", tr("Môi trường mới")).clicked();
             });
         });
         ui.add_space(6.0);
         if self.state.is_none() {
             // A spinner only while loading: it repaints every frame.
             if self.load.is_some() {
-                ui.spinner();
+                kit::loading(ui, p, tr("Đang tải workspace Relay…"));
             } else {
                 load_error_ui(ui, p, self.load_err.as_deref());
-                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                if kit::btn(ui, p, "refresh", tr("Thử lại")).clicked() {
                     let ctx = ui.ctx().clone();
                     self.retry_load(&ctx);
                 }
@@ -1362,12 +1381,12 @@ impl Api {
                 edit = Some(if is_globals { String::new() } else { id.clone() });
             }
             if !is_globals {
-                resp.on_hover_text("Click to edit · right-click to make it active").context_menu(|ui| {
-                    if ui.button(if on { "Deactivate" } else { "Set active" }).clicked() {
+                resp.on_hover_text(tr("Bấm để sửa · chuột phải để dùng môi trường này")).context_menu(|ui| {
+                    if ui.button(if on { tr("Ngừng dùng") } else { tr("Dùng môi trường này") }).clicked() {
                         pick = Some(if on { Value::Null } else { json!(id) });
                         ui.close();
                     }
-                    if ui.button("Edit").clicked() {
+                    if ui.button(tr("Sửa")).clicked() {
                         edit = Some(id.clone());
                         ui.close();
                     }
@@ -1381,7 +1400,7 @@ impl Api {
             self.env_edit = Some(e);
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("The active environment (picker at the top right) fills {{variables}}. Tests can set variables from responses.").size(11.5).color(p.fg3));
+        ui.label(RichText::new(tr("Môi trường đang dùng (chọn ở góc trên bên phải) điền các {{biến}}. Tests có thể đặt biến từ phản hồi.")).size(11.5).color(p.fg3));
     }
 
     /// Edits one environment's variables (or the globals) in the main area.
@@ -1418,28 +1437,28 @@ impl Api {
                         changed = true;
                     }
                     if active {
-                        kit::badge(ui, p, "active");
+                        kit::badge(ui, p, tr("đang dùng"));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = kit::btn(ui, p, "x", "Close").clicked();
-                    save = ui.add(kit::primary("Save", p)).on_hover_text("Ctrl+S").clicked();
+                    close = kit::btn(ui, p, "x", tr("Đóng")).clicked();
+                    save = kit::primary_btn(ui, p, "save", tr("Lưu")).on_hover_text("Ctrl+S").clicked();
                     if !id.is_empty() {
                         if !active {
-                            activate = kit::btn(ui, p, "check", "Set active").clicked();
+                            activate = kit::btn(ui, p, "check", tr("Dùng môi trường này")).clicked();
                         }
-                        delete = kit::btn(ui, p, "trash", "").on_hover_text("Delete environment").clicked();
+                        delete = kit::btn(ui, p, "trash", "").on_hover_text(tr("Xoá môi trường")).clicked();
                     }
                 });
             });
             ui.add_space(4.0);
-            ui.label(RichText::new(if id.is_empty() { "Variables available in every request, whatever the environment." } else { "Variables used as {{name}} in URLs, headers, bodies and auth while this environment is active." }).size(12.0).color(p.fg3));
+            ui.label(RichText::new(if id.is_empty() { tr("Các biến dùng được trong mọi request, dù đang dùng môi trường nào.") } else { tr("Các biến dùng dạng {{tên}} trong URL, header, body và auth khi môi trường này đang được dùng.") }).size(12.0).color(p.fg3));
             ui.add_space(10.0);
             let rows = if id.is_empty() { target } else { &mut target["values"] };
             env_toolbar(ui, p, rows, &mut self.env_mask);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut bulk = None;
-                if kv_table_ex(ui, p, rows, "env-vars", false, &mut bulk, ("Variable", "Value"), None, self.env_mask) {
+                if kv_table_ex(ui, p, rows, "env-vars", false, &mut bulk, (tr("Biến"), tr("Giá trị")), None, self.env_mask) {
                     changed = true;
                 }
             });
@@ -1468,18 +1487,18 @@ impl Api {
     /// Requests sent in this session, newest first.
     fn history_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("History").family(crate::theme::bold()).size(14.0));
+            ui.label(RichText::new(tr("Lịch sử")).family(crate::theme::bold()).size(14.0));
             crate::kit::badge(ui, p, &self.history.len().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.history.is_empty() && kit::icon_btn(ui, p, "trash", "Clear history").clicked() {
+                if !self.history.is_empty() && kit::icon_btn(ui, p, "trash", tr("Xoá lịch sử")).clicked() {
                     self.modal = Some(Modal::ClearHistory);
                 }
             });
         });
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search URL, name, method or status").desired_width(self.nav_w));
+        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("Tìm URL, tên, phương thức hoặc mã trạng thái")).desired_width(self.nav_w));
         ui.add_space(6.0);
         if self.history.is_empty() {
-            ui.label(RichText::new("Requests you send will show up here, grouped by day.").color(p.fg3));
+            kit::empty_state(ui, p, "history", RichText::new(tr("Chưa gửi request nào")).family(crate::theme::semibold()), tr("Các request bạn gửi sẽ hiện ở đây, nhóm theo ngày."), |_| {});
             return;
         }
         {
@@ -1547,18 +1566,19 @@ impl Api {
                 if resp.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.bg3);
                 }
-                ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m));
+                ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m, p));
                 ui.painter().text(egui::pos2(r.left() + 46.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, crate::apix::time_label(h.at), egui::FontId::proportional(10.5), p.fg3);
-                let ok = h.status.starts_with('2');
-                ui.painter().text(egui::pos2(r.right() - 6.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("{} · {} ms", h.status, h.ms), egui::FontId::proportional(11.0), if ok { crate::kit::GREEN } else { crate::kit::RED });
+                let sc = h.status.parse::<u64>().map_or(kit::bad_text(p), |s| status_color(s, p));
+                let st = if h.status == "Error" { tr("Lỗi") } else { h.status.as_str() };
+                ui.painter().text(egui::pos2(r.right() - 6.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("{st} · {} ms", h.ms), egui::FontId::proportional(11.0), sc);
                 let url: String = if url.chars().count() > 40 { url.chars().take(39).chain(['…']).collect() } else { url.to_string() };
                 ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 29.0), egui::Align2::LEFT_CENTER, url, egui::FontId::proportional(12.0), p.fg2);
-                let resp = resp.on_hover_text("Open in a new tab with its response");
+                let resp = resp.on_hover_text(tr("Mở trong tab mới cùng phản hồi của nó"));
                 if resp.clicked() {
                     reopen = Some(k);
                 }
                 resp.context_menu(|ui| {
-                    if ui.button("Open").clicked() {
+                    if ui.button(tr("Mở")).clicked() {
                         reopen = Some(k);
                         ui.close();
                     }
@@ -1566,7 +1586,7 @@ impl Api {
                         resend = Some(k);
                         ui.close();
                     }
-                    if ui.button("Copy URL").clicked() {
+                    if ui.button(tr("Sao chép URL")).clicked() {
                         ui.ctx().copy_text(h.req["url"].as_str().unwrap_or("").to_string());
                         ui.close();
                     }
@@ -1592,7 +1612,7 @@ impl Api {
                             ui.close();
                         }
                     }
-                    if ui.button(RichText::new("Remove from history").color(RED)).clicked() {
+                    if ui.button(RichText::new(tr("Xoá khỏi lịch sử")).color(kit::bad_text(p))).clicked() {
                         remove = Some(k);
                         ui.close();
                     }
@@ -1664,13 +1684,13 @@ impl Api {
 
     fn console_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Console").family(crate::theme::semibold()));
-            ui.label(RichText::new("requests as sent, after variables").size(11.5).color(p.fg3));
+            ui.label(RichText::new(tr("Console")).family(crate::theme::semibold()));
+            ui.label(RichText::new(tr("các request như đã gửi, sau khi điền biến")).size(11.5).color(p.fg3));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "x", "Hide console").clicked() {
+                if kit::icon_btn(ui, p, "x", tr("Ẩn console")).clicked() {
                     self.console = false;
                 }
-                if kit::icon_btn(ui, p, "trash", "Clear").clicked() {
+                if kit::icon_btn(ui, p, "trash", tr("Xoá hết")).clicked() {
                     self.log.clear();
                 }
             });
@@ -1678,23 +1698,23 @@ impl Api {
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             if self.log.is_empty() {
-                ui.label(RichText::new("Nothing sent yet.").color(p.fg3));
+                kit::empty_state(ui, p, "push", RichText::new(tr("Chưa gửi gì")).family(crate::theme::semibold()), tr("Mỗi request bạn gửi hiện ở đây, đúng như đã gửi đi."), |_| {});
             }
             for (i, e) in self.log.iter_mut().enumerate() {
                 let m = e.spec["method"].as_str().unwrap_or("").to_string();
                 let r = ui.horizontal(|ui| {
                     crate::icons::show(ui, if e.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                     ui.label(RichText::new(&e.at).monospace().size(11.5).color(p.fg3));
-                    ui.label(RichText::new(&m).monospace().size(11.5).color(method_color(&m)));
+                    ui.label(RichText::new(&m).monospace().size(11.5).color(method_color(&m, p)));
                     ui.add(egui::Label::new(RichText::new(e.spec["url"].as_str().unwrap_or("")).monospace().size(11.5)).truncate());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &e.response {
                         Ok(v) => {
                             let s = v["status"].as_u64().unwrap_or(0);
                             ui.label(RichText::new(format!("{} ms", v["ms"])).size(11.5).color(p.fg3));
-                            ui.label(RichText::new(s.to_string()).monospace().size(11.5).color(status_color(s)));
+                            ui.label(RichText::new(s.to_string()).monospace().size(11.5).color(status_color(s, p)));
                         }
                         Err(_) => {
-                            ui.label(RichText::new("Error").size(11.5).color(RED));
+                            ui.label(RichText::new(tr("Lỗi")).size(11.5).color(kit::bad_text(p)));
                         }
                     });
                 });
@@ -1705,17 +1725,17 @@ impl Api {
                     egui::Frame::new().fill(p.bg).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.push_id(i, |ui| {
                             let mut sections: Vec<(String, String)> = vec![];
-                            sections.push(("Request headers".into(), e.spec["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
+                            sections.push((tr("Header của request").into(), e.spec["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
                             let body = e.spec["body"].as_str().unwrap_or("");
                             if !body.is_empty() {
-                                sections.push(("Request body".into(), body.chars().take(4000).collect()));
+                                sections.push((tr("Body của request").into(), body.chars().take(4000).collect()));
                             }
                             match &e.response {
                                 Ok(v) => {
-                                    sections.push(("Response headers".into(), v["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
-                                    sections.push(("Response body".into(), v["body"].as_str().unwrap_or("").chars().take(4000).collect()));
+                                    sections.push((tr("Header của phản hồi").into(), v["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
+                                    sections.push((tr("Body của phản hồi").into(), v["body"].as_str().unwrap_or("").chars().take(4000).collect()));
                                 }
-                                Err(err) => sections.push(("Error".into(), err.clone())),
+                                Err(err) => sections.push((tr("Lỗi").into(), err.clone())),
                             }
                             for (t, s) in sections {
                                 ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
@@ -1742,13 +1762,13 @@ impl Api {
                 crate::icons::show(ui, "play", 18.0, p.accent);
                 ui.label(RichText::new(format!("Runner · {}", run.title)).family(crate::theme::bold()).size(18.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = kit::btn(ui, p, "x", "Close").clicked();
+                    close = kit::btn(ui, p, "x", tr("Đóng")).clicked();
                     if run.pending.is_some() && !run.stop {
-                        if kit::btn(ui, p, "", "Stop").clicked() {
+                        if kit::btn(ui, p, "", tr("Dừng")).clicked() {
                             run.stop = true;
                         }
                     } else {
-                        rerun = ui.add(kit::primary("Run again", p)).clicked();
+                        rerun = kit::primary_btn(ui, p, "play", tr("Chạy lại")).clicked();
                     }
                 });
             });
@@ -1756,11 +1776,11 @@ impl Api {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for (label, value, c) in [
-                    ("Requests", format!("{done} / {total}"), p.fg),
-                    ("Passed", pass.to_string(), GREEN),
-                    ("Failed", fail.to_string(), if fail > 0 { RED } else { p.fg }),
-                    ("HTTP errors", errors.to_string(), if errors > 0 { RED } else { p.fg }),
-                    ("Duration", if run.elapsed > 0 { format!("{} ms", run.elapsed) } else { format!("{} ms", run.started.elapsed().as_millis()) }, p.fg),
+                    ("Request", format!("{done} / {total}"), p.fg),
+                    (tr("Đạt"), pass.to_string(), kit::ok_text(p)),
+                    (tr("Trượt"), fail.to_string(), if fail > 0 { kit::bad_text(p) } else { p.fg }),
+                    (tr("Lỗi HTTP"), errors.to_string(), if errors > 0 { kit::bad_text(p) } else { p.fg }),
+                    (tr("Thời gian"), if run.elapsed > 0 { format!("{} ms", run.elapsed) } else { format!("{} ms", run.started.elapsed().as_millis()) }, p.fg),
                 ] {
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                         ui.vertical(|ui| {
@@ -1790,7 +1810,7 @@ impl Api {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let busy = run.pending.is_some();
-                        if ui.add_enabled(!busy && !run.rows.is_empty(), egui::Button::new(t("Sao chép báo cáo")).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
+                        if ui.add_enabled_ui(!busy && !run.rows.is_empty(), |ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).inner.on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
                             ui.ctx().copy_text(run_report(&run.title, &run.rows, run.elapsed));
                             kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép báo cáo chạy"));
                         }
@@ -1805,7 +1825,7 @@ impl Api {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let only_failed = self.run_failed_only;
                 if only_failed && !run.rows.is_empty() && !run.rows.iter().any(row_failed) {
-                    ui.label(RichText::new(crate::i18n::t("Không có request nào lỗi.")).color(GREEN));
+                    ui.label(RichText::new(tr("Không có request nào lỗi.")).color(kit::ok_text(p)));
                 }
                 for (i, r) in run.rows.iter().enumerate() {
                     if only_failed && !row_failed(r) {
@@ -1815,21 +1835,22 @@ impl Api {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}", i + 1)).color(p.fg3));
-                            ui.add_sized([56.0, 18.0], egui::Label::new(RichText::new(&r.method).size(11.0).family(crate::theme::bold()).color(method_color(&r.method))));
+                            ui.add_sized([56.0, 18.0], egui::Label::new(RichText::new(&r.method).size(11.0).family(crate::theme::bold()).color(method_color(&r.method, p))));
                             ui.label(RichText::new(&r.name).family(crate::theme::semibold()));
                             ui.add(egui::Label::new(RichText::new(&r.url).size(12.0).color(p.fg3)).truncate());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(RichText::new(format!("{} ms", r.ms)).size(12.0).color(p.fg3));
-                                ui.label(RichText::new(&r.status).size(12.0).color(if r.error { RED } else { GREEN }));
+                                let st = if r.status == "Error" { tr("Lỗi") } else { r.status.as_str() };
+                                ui.label(RichText::new(st).size(12.0).color(if r.error { kit::bad_text(p) } else { kit::ok_text(p) }));
                             });
                         });
                         for t in &r.tests {
                             ui.horizontal(|ui| {
                                 ui.add_space(30.0);
-                                ui.label(RichText::new(if t.1 { "PASS" } else { "FAIL" }).size(10.5).family(crate::theme::bold()).color(if t.1 { GREEN } else { RED }));
+                                ui.label(RichText::new(if t.1 { "PASS" } else { "FAIL" }).size(10.5).family(crate::theme::bold()).color(if t.1 { kit::ok_text(p) } else { kit::bad_text(p) }));
                                 ui.label(RichText::new(&t.0).size(12.0));
                                 if !t.1 {
-                                    ui.label(RichText::new(format!("got {}", t.2)).size(12.0).color(p.fg3));
+                                    ui.label(RichText::new(tf(format!("thực tế {}", t.2))).size(12.0).color(p.fg3));
                                 }
                             });
                         }
@@ -1838,12 +1859,12 @@ impl Api {
                 }
                 if run.pending.is_some() {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        kit::spinner(ui, 14.0, p.accent);
                         ui.label(RichText::new(run.queue.get(run.next.saturating_sub(1)).map(|q| q.1["name"].as_str().unwrap_or("").to_string()).unwrap_or_default()).color(p.fg2));
                     });
                 }
                 if total == 0 {
-                    ui.label(RichText::new("This folder has no requests.").color(p.fg3));
+                    kit::empty_state(ui, p, "folder", RichText::new(tr("Thư mục này chưa có request nào")).family(crate::theme::semibold()), tr("Thêm request vào thư mục rồi chạy lại."), |_| {});
                 }
             });
         });
@@ -1894,9 +1915,9 @@ impl Api {
             Modal::Import { text } => {
                 ui.set_width(620.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Import").family(crate::theme::semibold()).size(16.0));
+                    ui.label(RichText::new(tr("Nhập")).family(crate::theme::semibold()).size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::icon_btn(ui, p, "x", "Close").clicked() {
+                        if kit::icon_btn(ui, p, "x", tr("Đóng")).clicked() {
                             close = true;
                         }
                     });
@@ -1906,10 +1927,10 @@ impl Api {
                 let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
                 ui.painter().rect(r, 10.0, if hovering || resp.hovered() { p.sel } else { p.bg2 }, Stroke::new(1.0, if hovering { p.accent } else { crate::theme::border2(p) }), egui::StrokeKind::Inside);
                 crate::icons::paint(ui, egui::Rect::from_center_size(r.center() - egui::vec2(0.0, 22.0), egui::vec2(20.0, 20.0)), "import", 20.0, p.accent);
-                ui.painter().text(r.center() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, "Drop files here or click to choose", egui::FontId::new(13.5, crate::theme::semibold()), p.fg);
-                ui.painter().text(r.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, "Postman collection v2.0 / v2.1 or environment · OpenAPI 3 / Swagger 2 (JSON or YAML)", egui::FontId::proportional(11.5), p.fg3);
+                ui.painter().text(r.center() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, tr("Thả tệp vào đây hoặc bấm để chọn"), egui::FontId::new(13.5, crate::theme::semibold()), p.fg);
+                ui.painter().text(r.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, tr("Collection Postman v2.0 / v2.1 hoặc môi trường · OpenAPI 3 / Swagger 2 (JSON hoặc YAML)"), egui::FontId::proportional(11.5), p.fg3);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    if let Some(files) = rfd::FileDialog::new().set_title("Import into Relay").add_filter("Collections and API specs", &["json", "yaml", "yml"]).add_filter("All files", &["*"]).pick_files() {
+                    if let Some(files) = rfd::FileDialog::new().set_title(tr("Nhập vào Relay")).add_filter(tr("Collection và đặc tả API"), &["json", "yaml", "yml"]).add_filter(tr("Mọi tệp"), &["*"]).pick_files() {
                         for path in files {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             match std::fs::read(&path) {
@@ -1928,14 +1949,14 @@ impl Api {
                     }
                 }
                 ui.add_space(10.0);
-                ui.label(RichText::new("Or paste a cURL command, or the JSON / YAML text").size(12.0).color(p.fg2));
+                ui.label(RichText::new(tr("Hoặc dán một lệnh cURL, hay nội dung JSON / YAML")).size(12.0).color(p.fg2));
                 ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).hint_text("curl https://api.example.com/users -H 'Authorization: Bearer …'"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!text.trim().is_empty(), kit::primary("Import", p)).clicked() {
+                    if ui.add_enabled_ui(!text.trim().is_empty(), |ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).inner.clicked() {
                         import.push((std::mem::take(text), String::new()));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                         close = true;
                     }
                 });
@@ -1943,9 +1964,9 @@ impl Api {
             Modal::Code { lang } => {
                 ui.set_width(820.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Code snippet").family(crate::theme::semibold()).size(16.0));
+                    ui.label(RichText::new(tr("Đoạn code")).family(crate::theme::semibold()).size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::icon_btn(ui, p, "x", "Close").clicked() {
+                        if kit::icon_btn(ui, p, "x", tr("Đóng")).clicked() {
                             close = true;
                         }
                     });
@@ -1969,11 +1990,11 @@ impl Api {
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.add(kit::primary("Copy", p)).clicked() {
+                            if kit::primary_btn(ui, p, "copy", tr("Sao chép")).clicked() {
                                 ui.ctx().copy_text(code.clone());
-                                kit::toast(ui.ctx(), kit::Kind::Ok, "Copied the snippet");
+                                kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép đoạn code"));
                             }
-                            ui.label(RichText::new("Variables are filled from the active environment.").size(11.5).color(p.fg3));
+                            ui.label(RichText::new(tr("Các biến được điền từ môi trường đang dùng.")).size(11.5).color(p.fg3));
                         });
                     });
                 });
@@ -1982,8 +2003,8 @@ impl Api {
                 ui.set_width(440.0);
                 let dirty: Vec<&str> = uids.iter().filter_map(|u| tab_names.get(u)).filter(|(_, d)| *d).map(|(n, _)| n.as_str()).collect();
                 let title = match dirty.as_slice() {
-                    [one] => format!("Save changes to \"{}\"?", short(one, 40)),
-                    many => format!("Save changes to {} requests?", many.len()),
+                    [one] => tf(format!("Lưu thay đổi của \"{}\"?", short(one, 40))),
+                    many => tf(format!("Lưu thay đổi của {} request?", many.len())),
                 };
                 ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
@@ -1992,23 +2013,23 @@ impl Api {
                         ui.label(RichText::new(format!("•  {}", short(n, 60))).color(p.fg2));
                     }
                     if dirty.len() > 6 {
-                        ui.label(RichText::new(format!("…and {} more", dirty.len() - 6)).color(p.fg3));
+                        ui.label(RichText::new(tf(format!("…và {} request khác", dirty.len() - 6))).color(p.fg3));
                     }
                     ui.add_space(4.0);
                 }
-                ui.label(RichText::new("Your changes are lost if you close without saving.").color(p.fg2));
+                ui.label(RichText::new(tr("Thay đổi sẽ mất nếu bạn đóng mà không lưu.")).color(p.fg2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(kit::primary("Save", p).min_size(egui::vec2(84.0, 30.0))).clicked() {
+                        if kit::primary_btn(ui, p, "save", tr("Lưu")).clicked() {
                             close_tabs = Some((true, uids.clone()));
                             close = true;
                         }
-                        if ui.add(egui::Button::new("Don't save").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                        if kit::btn(ui, p, "", tr("Không lưu")).clicked() {
                             close_tabs = Some((false, uids.clone()));
                             close = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                        if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -2016,18 +2037,17 @@ impl Api {
             }
             Modal::DeleteEnv { id, name } => {
                 ui.set_width(420.0);
-                ui.label(RichText::new("Delete environment").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Xoá môi trường")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
-                let vars = if env_n == 1 { "1 variable".to_string() } else { format!("{env_n} variables") };
-                ui.label(format!("Delete \"{}\" and its {vars} from Relay? This cannot be undone.", short(name, 50)));
+                ui.label(tf(format!("Xoá \"{}\" cùng {env_n} biến của nó khỏi Relay? Không thể hoàn tác.", short(name, 50))));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(danger_btn("Delete")).clicked() {
+                        if kit::danger_btn(ui, p, "trash", tr("Xoá")).clicked() {
                             delete_env = Some(id.clone());
                             close = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                        if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -2035,17 +2055,17 @@ impl Api {
             }
             Modal::ClearHistory => {
                 ui.set_width(420.0);
-                ui.label(RichText::new("Clear history").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Xoá lịch sử")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
-                ui.label(format!("Remove all {hist_n} sent requests and their saved responses from the history? This cannot be undone."));
+                ui.label(tf(format!("Xoá cả {hist_n} request đã gửi và các phản hồi đã lưu khỏi lịch sử? Không thể hoàn tác.")));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(danger_btn("Clear")).clicked() {
+                        if kit::danger_btn(ui, p, "trash", tr("Xoá hết")).clicked() {
                             clear_history = true;
                             close = true;
                         }
-                        if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked() {
+                        if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                             close = true;
                         }
                     });
@@ -2053,12 +2073,12 @@ impl Api {
             }
             Modal::SaveAs { name, target, close: close_after } => {
                 ui.set_width(460.0);
-                ui.label(RichText::new("Save request").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Lưu request")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(8.0);
-                ui.label(RichText::new("Name").color(p.fg2));
+                ui.label(RichText::new(tr("Tên")).color(p.fg2));
                 ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                 ui.add_space(6.0);
-                ui.label(RichText::new("Save to").color(p.fg2));
+                ui.label(RichText::new(tr("Lưu vào")).color(p.fg2));
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for (id, path) in &folders {
                         if ui.add_sized([ui.available_width(), 24.0], egui::Button::selectable(target == id, path.as_str())).clicked() {
@@ -2068,60 +2088,62 @@ impl Api {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!name.trim().is_empty(), kit::primary("Save", p)).clicked() {
+                    // Enter saves, as in Rename and New folder (not while the name is empty).
+                    let ok = !name.trim().is_empty();
+                    if ui.add_enabled_ui(ok, |ui| kit::primary_btn(ui, p, "save", tr("Lưu"))).inner.clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         save_into = Some((target.clone(), name.trim().to_string(), *close_after));
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                         close = true;
                     }
                 });
             }
             Modal::Rename { id, name } => {
                 ui.set_width(380.0);
-                ui.label(RichText::new("Rename").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Đổi tên")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                 r.request_focus();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add(kit::primary("Rename", p)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if kit::primary_btn(ui, p, "", tr("Đổi tên")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         rename = Some((id.clone(), name.trim().to_string()));
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                         close = true;
                     }
                 });
             }
             Modal::NewFolder { parent, name } => {
                 ui.set_width(380.0);
-                ui.label(RichText::new("New folder").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Thư mục mới")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
                 ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY)).request_focus();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add(kit::primary("Create", p)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if kit::primary_btn(ui, p, "", tr("Tạo")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         folder = Some((parent.clone(), name.trim().to_string()));
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                         close = true;
                     }
                 });
             }
             Modal::Delete { id, name } => {
                 ui.set_width(400.0);
-                ui.label(RichText::new("Delete").family(crate::theme::semibold()).size(16.0));
+                ui.label(RichText::new(tr("Xoá")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
-                ui.label(format!("Delete \"{name}\" and everything in it from Relay?"));
+                ui.label(tf(format!("Xoá \"{name}\" và mọi thứ bên trong khỏi Relay?")));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(RED)).clicked() {
+                    if kit::danger_btn(ui, p, "trash", tr("Xoá")).clicked() {
                         delete = Some(id.clone());
                         close = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
                         close = true;
                     }
                 });
@@ -2321,7 +2343,7 @@ fn compare_pair(hist: &[crate::apix::Hist], a: i64, b: i64) -> Option<(usize, us
 
 /// The workspace did not load: what went wrong, in a line (Retry is added by the caller).
 fn load_error_ui(ui: &mut egui::Ui, p: &Palette, err: Option<&str>) {
-    ui.label(RichText::new(crate::i18n::t("Không tải được workspace Relay.")).color(RED));
+    ui.label(RichText::new(tr("Không tải được workspace Relay.")).color(kit::bad_text(p)));
     if let Some(e) = err {
         ui.add(egui::Label::new(RichText::new(short(e, 160)).size(11.5).color(p.fg3)).wrap());
     }
@@ -2398,7 +2420,7 @@ fn env_toolbar(ui: &mut egui::Ui, p: &Palette, rows: &Value, mask: &mut bool) {
         egui::Frame::new().fill(AMBER.gamma_multiply(0.14)).stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                crate::icons::show(ui, "alert", 13.0, AMBER);
+                crate::icons::show(ui, "alert", 13.0, kit::warn_text(p));
                 ui.label(RichText::new(tf(format!("Tên biến bị trùng: {}. Khi gửi, dòng bật cuối cùng được dùng.", dup.join(", ")))).size(12.0).color(p.fg));
             });
         });
@@ -2414,10 +2436,6 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-/// A red button for a destructive action, as tall as the others.
-fn danger_btn(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(Color32::WHITE)).fill(RED).min_size(egui::vec2(84.0, 30.0))
-}
 
 /// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
 /// stays, else its nearest neighbour to the right, else to the left.
@@ -2460,22 +2478,22 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             ui.painter().rect_filled(r, 5.0, p.bg3);
         }
         let x = r.left() + indent + 18.0;
-        ui.painter().text(egui::pos2(x + 16.0, r.center().y), egui::Align2::RIGHT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m));
+        ui.painter().text(egui::pos2(x + 16.0, r.center().y), egui::Align2::RIGHT_CENTER, m, egui::FontId::new(9.5, crate::theme::bold()), method_color(m, p));
         ui.painter().text(egui::pos2(x + 22.0, r.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), p.fg);
         let resp = resp.on_hover_text(url);
         if resp.clicked() {
             ops.push(TreeOp::Open(node.clone()));
         }
         resp.context_menu(|ui| {
-            if ui.button("Open").clicked() {
+            if ui.button(tr("Mở")).clicked() {
                 ops.push(TreeOp::Open(node.clone()));
                 ui.close();
             }
-            if ui.button("Rename").clicked() {
+            if ui.button(tr("Đổi tên")).clicked() {
                 ops.push(TreeOp::Rename(id.clone(), name.clone()));
                 ui.close();
             }
-            if ui.button("Duplicate").clicked() {
+            if ui.button(tr("Nhân bản")).clicked() {
                 ops.push(TreeOp::Duplicate(id.clone()));
                 ui.close();
             }
@@ -2485,7 +2503,7 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
                 ui.close();
             }
             ui.separator();
-            if ui.button(RichText::new("Delete").color(RED)).clicked() {
+            if ui.button(RichText::new(tr("Xoá")).color(kit::bad_text(p))).clicked() {
                 ops.push(TreeOp::Delete(id.clone(), name.clone()));
                 ui.close();
             }
@@ -2533,27 +2551,27 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             st.toggle(ui);
         }
     }
-    let resp = if over_run { resp.on_hover_text("Run all requests in order") } else { resp };
+    let resp = if over_run { resp.on_hover_text(tr("Chạy lần lượt mọi request")) } else { resp };
     resp.context_menu(|ui| {
-        if ui.button("▶  Run folder").clicked() {
+        if ui.button(tr("▶  Chạy thư mục")).clicked() {
             ops.push(TreeOp::Run(id.clone()));
             ui.close();
         }
         ui.separator();
-        if ui.button("Add request").clicked() {
+        if ui.button(tr("Thêm request")).clicked() {
             ops.push(TreeOp::NewRequest(id.clone()));
             ui.close();
         }
-        if ui.button("Add folder").clicked() {
+        if ui.button(tr("Thêm thư mục")).clicked() {
             ops.push(TreeOp::NewFolder(id.clone()));
             ui.close();
         }
         ui.separator();
-        if ui.button("Rename").clicked() {
+        if ui.button(tr("Đổi tên")).clicked() {
             ops.push(TreeOp::Rename(id.clone(), name.clone()));
             ui.close();
         }
-        if ui.button("Duplicate").clicked() {
+        if ui.button(tr("Nhân bản")).clicked() {
             ops.push(TreeOp::Duplicate(id.clone()));
             ui.close();
         }
@@ -2562,7 +2580,7 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             ui.close();
         }
         ui.separator();
-        if ui.button(RichText::new("Delete").color(RED)).clicked() {
+        if ui.button(RichText::new(tr("Xoá")).color(kit::bad_text(p))).clicked() {
             ops.push(TreeOp::Delete(id.clone(), name.clone()));
             ui.close();
         }
@@ -2853,7 +2871,7 @@ fn var_job(s: &str, vars: &HashMap<String, String>, p: &Palette, font: egui::Fon
         };
         let name = after[..j].trim();
         let known = name.starts_with('$') || vars.contains_key(name);
-        let c = if known { p.accent } else { RED };
+        let c = if known { p.accent } else { kit::bad_text(p) };
         job.append(&rest[i..i + j + 4], 0.0, egui::TextFormat { font_id: font.clone(), color: c, background: c.gamma_multiply(0.14), ..Default::default() });
         rest = &after[j + 2..];
     }
@@ -2878,13 +2896,13 @@ fn vars_hover(resp: egui::Response, s: &str, vars: &HashMap<String, String>, p: 
 /// `{{name}}` and its value, or that nothing defines it.
 fn var_line(ui: &mut egui::Ui, p: &Palette, n: &str, vars: &HashMap<String, String>) {
     let v = if n.starts_with('$') {
-        Some("(generated when sent)".to_string())
+        Some(tr("(tạo khi gửi)").to_string())
     } else if is_secret_var(vars, n) && vars.contains_key(n) {
         Some(crate::i18n::t("•••• (biến bí mật)").to_string())
     } else { vars.get(n).map(|v| if v.chars().count() > 200 { format!("{}…", v.chars().take(200).collect::<String>()) } else { v.clone() }) };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{{{{{n}}}}}")).monospace().color(if v.is_some() { p.accent } else { RED }));
-        ui.label(RichText::new(v.unwrap_or_else(|| "not defined in the active environment, collection or globals".into())).monospace().color(p.fg2));
+        ui.label(RichText::new(format!("{{{{{n}}}}}")).monospace().color(if v.is_some() { p.accent } else { kit::bad_text(p) }));
+        ui.label(RichText::new(v.unwrap_or_else(|| tr("chưa có trong môi trường đang dùng, collection hay globals").into())).monospace().color(p.fg2));
     });
 }
 
@@ -2907,7 +2925,7 @@ fn with_vars(job: egui::text::LayoutJob, vars: &HashMap<String, String>, p: &Pal
             if at < x {
                 out.append(&job.text[at..x], 0.0, sec.format.clone());
             }
-            let c = if name.starts_with('$') || vars.contains_key(name) { p.accent } else { RED };
+            let c = if name.starts_with('$') || vars.contains_key(name) { p.accent } else { kit::bad_text(p) };
             out.append(&job.text[x..y], 0.0, egui::TextFormat { color: c, background: c.gamma_multiply(0.14), ..sec.format.clone() });
             at = y;
         }
@@ -3078,7 +3096,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
         if crumbs.is_empty() && t.id.is_none() {
-            ui.label(RichText::new("Not saved").size(11.5).color(p.fg3));
+            ui.label(RichText::new(tr("Chưa lưu")).size(11.5).color(p.fg3));
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
         let mut name = t.req["name"].as_str().unwrap_or("").to_string();
@@ -3086,16 +3104,16 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             t.req["name"] = json!(name);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if t.dirty || t.id.is_none() { "Save ●" } else { "Save" };
-            if kit::btn(ui, p, "save", label).on_hover_text("Ctrl+S: save to Relay").clicked() {
+            let label = if t.dirty || t.id.is_none() { tr("Lưu ●") } else { tr("Lưu") };
+            if kit::btn(ui, p, "save", label).on_hover_text(tr("Ctrl+S: lưu vào Relay")).clicked() {
                 out.save = true;
             }
-            if kit::icon_btn(ui, p, "brackets", "Code snippet (cURL, fetch, Python, Go…)").clicked() {
+            if kit::icon_btn(ui, p, "brackets", tr("Đoạn code (cURL, fetch, Python, Go…)")).clicked() {
                 out.code = true;
             }
-            let copy = kit::icon_btn(ui, p, "copy", "Copy as cURL, fetch, Python or PowerShell");
+            let copy = kit::icon_btn(ui, p, "copy", tr("Sao chép dạng cURL, fetch, Python hoặc PowerShell"));
             egui::Popup::menu(&copy).show(|ui| {
-                ui.label(RichText::new("Copy as").size(11.5).color(p.fg3));
+                ui.label(RichText::new(tr("Sao chép dạng")).size(11.5).color(p.fg3));
                 for (label, lang) in COPY_AS {
                     if ui.button(label).clicked() {
                         out.copy_as = Some(lang);
@@ -3103,7 +3121,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                     }
                 }
                 ui.separator();
-                ui.label(RichText::new("With the folder's or collection's auth; {{variables}} stay as written").size(11.0).color(p.fg3));
+                ui.label(RichText::new(tr("Kèm auth của thư mục hoặc collection; các {{biến}} giữ nguyên")).size(11.0).color(p.fg3));
                 ui.separator();
                 if ui.button(crate::i18n::t("cURL (đã điền biến)")).on_hover_text(crate::i18n::t("Giá trị lấy từ môi trường đang dùng, collection và globals")).clicked() {
                     out.copy_filled = true;
@@ -3112,7 +3130,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             });
             let keys = kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt"));
             egui::Popup::menu(&keys).show(|ui| shortcuts_ui(ui, p));
-            if kit::icon_btn(ui, p, "import", "Import a curl command (you can also paste one into the URL box)").clicked() {
+            if kit::icon_btn(ui, p, "import", tr("Nhập một lệnh curl (cũng có thể dán thẳng vào ô URL)")).clicked() {
                 t.curl_paste = Some(String::new());
             }
         });
@@ -3122,13 +3140,13 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
     ui.horizontal(|ui| {
         let send_w = 104.0;
         let bar_w = ui.available_width() - send_w - 8.0;
-        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| {
             ui.set_width(bar_w - 10.0);
             ui.horizontal(|ui| {
                 let m = t.req["method"].as_str().unwrap_or("GET").to_string();
-                egui::ComboBox::from_id_salt("method").selected_text(RichText::new(&m).family(crate::theme::bold()).color(method_color(&m))).width(92.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("method").selected_text(RichText::new(&m).family(crate::theme::bold()).color(method_color(&m, p))).width(92.0).show_ui(ui, |ui| {
                     for x in METHODS {
-                        if ui.selectable_label(m == x, RichText::new(x).family(crate::theme::semibold()).color(method_color(x))).clicked() {
+                        if ui.selectable_label(m == x, RichText::new(x).family(crate::theme::semibold()).color(method_color(x, p))).clicked() {
                             t.req["method"] = json!(x);
                         }
                     }
@@ -3140,13 +3158,13 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                     let job = var_job(buf.as_str(), vars, p, egui::FontId::monospace(13.0));
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let r = ui.add(egui::TextEdit::singleline(&mut url).id(url_box_id(t.uid)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 28.0)).hint_text("Enter URL or paste cURL").desired_width(ui.available_width()).layouter(&mut lay));
+                let r = ui.add(egui::TextEdit::singleline(&mut url).id(url_box_id(t.uid)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 26.0)).hint_text(tr("Nhập URL hoặc dán cURL")).desired_width(ui.available_width()).layouter(&mut lay));
                 let r = vars_hover(r, &url, vars, p);
                 if r.changed() {
                     if url.trim_start().starts_with("curl ") || url.trim_start().starts_with("curl.exe ") {
                         match apply_curl(&mut t.req, &url) {
-                            Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, "Imported the curl command"),
-                            Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, format!("Could not read the curl command: {e}")),
+                            Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã nhập lệnh curl")),
+                            Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, tf(format!("Không đọc được lệnh curl: {e}"))),
                         }
                     } else {
                         t.req["url"] = json!(url);
@@ -3158,8 +3176,8 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 }
             });
         });
-        let label = if t.sending.is_some() { "Sending…" } else { "Send" };
-        let b = egui::Button::new(RichText::new(label).family(crate::theme::semibold()).size(14.0).color(Color32::WHITE)).fill(p.accent).corner_radius(8).min_size(egui::vec2(send_w, 36.0));
+        let label = if t.sending.is_some() { tr("Đang gửi…") } else { tr("Gửi") };
+        let b = kit::primary(label, p).min_size(egui::vec2(send_w, 30.0));
         if ui.add_enabled(t.sending.is_none(), b).on_hover_text("Ctrl+Enter").clicked() {
             out.send = true;
         }
@@ -3178,9 +3196,9 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
     if !unknown.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            crate::icons::show(ui, "alert", 12.0, AMBER);
-            ui.label(RichText::new(format!("Not defined: {}", unknown.iter().map(|n| format!("{{{{{n}}}}}")).collect::<Vec<_>>().join(", "))).monospace().size(12.0).color(AMBER));
-            ui.label(RichText::new("· sent as written; add them to the active environment, the collection's variables or globals").size(11.5).color(p.fg3));
+            crate::icons::show(ui, "alert", 12.0, kit::warn_text(p));
+            ui.label(RichText::new(tf(format!("Chưa định nghĩa: {}", unknown.iter().map(|n| format!("{{{{{n}}}}}")).collect::<Vec<_>>().join(", ")))).monospace().size(12.0).color(kit::warn_text(p)));
+            ui.label(RichText::new(tr("· gửi nguyên văn; hãy thêm chúng vào môi trường đang dùng, biến của collection hoặc globals")).size(11.5).color(p.fg3));
         });
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) && t.sending.is_none() {
@@ -3202,8 +3220,8 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         format!("Headers ({})", nh + auto_h),
         if body_mode == "none" { "Body".to_string() } else { "Body ●".to_string() },
         if nt > 0 { format!("Tests ({nt})") } else { "Tests".into() },
-        if nv > 0 { format!("Set variables ({nv})") } else { "Set variables".into() },
-        "Settings".to_string(),
+        if nv > 0 { tf(format!("Đặt biến ({nv})")) } else { tr("Đặt biến").into() },
+        tr("Cài đặt").to_string(),
     ];
     ui.push_id("req-tabs", |ui| {
         kit::tabs(ui, p, &mut t.req_tab, &[(ReqTab::Params, &labels[0]), (ReqTab::Auth, &labels[1]), (ReqTab::Headers, &labels[2]), (ReqTab::Body, &labels[3]), (ReqTab::Tests, &labels[4]), (ReqTab::Vars, &labels[5]), (ReqTab::Settings, &labels[6])]);
@@ -3225,7 +3243,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 let path_keys: Vec<String> = url.split(['/', '?', '&']).filter_map(|s| s.strip_prefix(':')).filter(|s| !s.is_empty()).map(str::to_string).collect();
                 if !path_keys.is_empty() {
                     ui.add_space(10.0);
-                    section_label(ui, p, "Path Variables");
+                    section_label(ui, p, tr("Biến đường dẫn"));
                     let mut pv: Vec<Value> = t.req["pathVars"].as_array().cloned().unwrap_or_default();
                     pv.retain(|x| path_keys.iter().any(|k| x["key"] == k.as_str()));
                     for k in &path_keys {
@@ -3241,7 +3259,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
             }
             ReqTab::Headers => {
                 let auto: Vec<(String, String)> = spec["headers"].as_array().map(|a| a.iter().filter_map(|h| Some((h[0].as_str()?.to_string(), h[1].as_str()?.to_string()))).filter(|(k, _)| !t.req["headers"].as_array().is_some_and(|hs| hs.iter().any(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|y| y.eq_ignore_ascii_case(k))))).collect()).unwrap_or_default();
-                egui::CollapsingHeader::new(RichText::new(format!("{} auto-generated headers", auto.len() + 1)).size(12.0).color(p.fg3)).id_salt("auto-h").show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(tf(format!("{} header tự sinh", auto.len() + 1))).size(12.0).color(p.fg3)).id_salt("auto-h").show(ui, |ui| {
                     egui::Grid::new("auto-h-grid").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
                         for (k, v) in auto.iter().chain(std::iter::once(&("User-Agent".to_string(), "DevSuite".to_string()))) {
                             ui.label(RichText::new(k).monospace().color(p.fg2));
@@ -3250,7 +3268,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                             ui.end_row();
                         }
                     });
-                    ui.label(RichText::new("Added from Body, Authorization and the client. A header you add with the same name wins.").size(11.5).color(p.fg3));
+                    ui.label(RichText::new(tr("Thêm từ Body, Authorization và trình gửi. Header bạn tự thêm cùng tên sẽ được dùng thay.")).size(11.5).color(p.fg3));
                 });
                 ui.add_space(4.0);
                 kv_table(ui, p, &mut t.req["headers"], "headers", false, &mut t.bulk, ("Key", "Value"), Some(vars));
@@ -3285,11 +3303,10 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         return;
     }
     if t.sending.is_some() {
-        ui.add_space(30.0);
+        kit::loading(ui, p, tr("Đang gửi request…"));
+        ui.add_space(8.0);
         ui.vertical_centered(|ui| {
-            ui.spinner();
-            ui.label(RichText::new("Sending request…").color(p.fg2));
-            if ui.button("Cancel").clicked() {
+            if kit::btn(ui, p, "x", tr("Huỷ")).clicked() {
                 t.sending = None;
             }
         });
@@ -3307,8 +3324,8 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 ui.painter().rect_filled(r, 14.0, p.bg2);
                 crate::icons::paint(ui, r, "push", 26.0, p.fg3);
                 ui.add_space(8.0);
-                ui.label(RichText::new("Response").family(crate::theme::semibold()).color(p.fg2));
-                ui.label(RichText::new("Enter the URL and click Send to get a response").size(12.0).color(p.fg3));
+                ui.label(RichText::new(tr("Phản hồi")).family(crate::theme::semibold()).color(p.fg2));
+                ui.label(RichText::new(tr("Nhập URL rồi bấm Gửi để nhận phản hồi")).size(12.0).color(p.fg3));
             });
         }
     }
@@ -3324,8 +3341,8 @@ fn curl_modal(ui: &mut egui::Ui, p: &Palette, t: &mut Tab) {
         .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
         .show(ui.ctx(), |ui| {
             ui.set_width(560.0);
-            ui.label(RichText::new("Import cURL").family(crate::theme::semibold()).size(15.0));
-            ui.label(RichText::new("Paste a curl command (bash, cmd or PowerShell style). It replaces this tab's method, URL, headers, body and auth.").size(12.0).color(p.fg2));
+            ui.label(RichText::new(tr("Nhập cURL")).family(crate::theme::semibold()).size(15.0));
+            ui.label(RichText::new(tr("Dán một lệnh curl (kiểu bash, cmd hoặc PowerShell). Nó thay phương thức, URL, header, body và auth của tab này.")).size(12.0).color(p.fg2));
             ui.add_space(6.0);
             if let Some(text) = t.curl_paste.as_mut() {
                 let r = ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).hint_text("curl -X POST 'https://api.example.com/items' -H 'Content-Type: application/json' --data-raw '{\"a\":1}'"));
@@ -3340,13 +3357,13 @@ fn curl_modal(ui: &mut egui::Ui, p: &Palette, t: &mut Tab) {
                         Ok(()) => {
                             ui.horizontal_wrapped(|ui| {
                                 let m = probe["method"].as_str().unwrap_or("GET").to_string();
-                                ui.label(RichText::new(&m).family(crate::theme::bold()).size(12.0).color(method_color(&m)));
+                                ui.label(RichText::new(&m).family(crate::theme::bold()).size(12.0).color(method_color(&m, p)));
                                 ui.add(egui::Label::new(RichText::new(short(probe["url"].as_str().unwrap_or(""), 90)).monospace().size(12.0)).truncate());
                             });
                             ui.label(RichText::new(curl_summary(&probe)).size(11.5).color(p.fg3));
                         }
                         Err(e) => {
-                            ui.label(RichText::new(crate::i18n::tf(format!("Chưa đọc được: {e}"))).size(11.5).color(AMBER));
+                            ui.label(RichText::new(tf(format!("Chưa đọc được: {e}"))).size(11.5).color(kit::warn_text(p)));
                         }
                     }
                 }
@@ -3354,17 +3371,18 @@ fn curl_modal(ui: &mut egui::Ui, p: &Palette, t: &mut Tab) {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    import = ui.add(kit::primary("Import", p)).clicked();
-                    close = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let ready = t.curl_paste.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    import = ui.add_enabled_ui(ready, |ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).inner.clicked();
+                    close = kit::btn(ui, p, "", tr("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
             });
         });
     if import {
         let text = t.curl_paste.take().unwrap_or_default();
         match apply_curl(&mut t.req, &text) {
-            Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, "Imported the curl command"),
+            Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã nhập lệnh curl")),
             Err(e) => {
-                kit::toast(ui.ctx(), kit::Kind::Error, format!("Could not read the curl command: {e}"));
+                kit::toast(ui.ctx(), kit::Kind::Error, tf(format!("Không đọc được lệnh curl: {e}")));
                 t.curl_paste = Some(text);
             }
         }
@@ -3401,7 +3419,7 @@ fn parse_cookies(r: &Value) -> Vec<Vec<String>> {
 
 fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate::apix::Hist]) {
     let status = r["status"].as_u64().unwrap_or(0);
-    let c = status_color(status);
+    let c = status_color(status, p);
     let cookies = parse_cookies(r);
     let nh = r["headers"].as_array().map_or(0, Vec::len);
     let pass = t.tests.iter().filter(|x| x.1).count();
@@ -3409,9 +3427,9 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
         "Body".to_string(),
         if cookies.is_empty() { "Cookies".into() } else { format!("Cookies ({})", cookies.len()) },
         format!("Headers ({nh})"),
-        if t.tests.is_empty() { "Test Results".into() } else { format!("Test Results ({pass}/{})", t.tests.len()) },
-        "Timing".to_string(),
-        "Diff".to_string(),
+        if t.tests.is_empty() { tr("Kết quả test").into() } else { tf(format!("Kết quả test ({pass}/{})", t.tests.len())) },
+        tr("Thời gian").to_string(),
+        tr("So sánh").to_string(),
     ];
     let raw: &str = r["body"].as_str().unwrap_or("");
     let b64 = r["bodyB64"].as_str();
@@ -3421,22 +3439,22 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             kit::tabs(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3]), (ResTab::Timing, &labels[4]), (ResTab::Diff, &labels[5])]);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if kit::icon_btn(ui, p, "save", "Save response to a file").clicked() {
+            if kit::icon_btn(ui, p, "save", tr("Lưu phản hồi ra tệp")).clicked() {
                 let (bytes, ext) = response_file(r, &ct);
-                if let Some(path) = rfd::FileDialog::new().set_title("Save response").set_file_name(format!("response.{ext}")).save_file() {
+                if let Some(path) = rfd::FileDialog::new().set_title(tr("Lưu phản hồi")).set_file_name(format!("response.{ext}")).save_file() {
                     match std::fs::write(&path, bytes) {
-                        Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, format!("Saved {}", path.display())),
+                        Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
                         Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e.to_string()),
                     }
                 }
             }
-            if b64.is_none() && kit::icon_btn(ui, p, "copy", "Copy body").clicked() {
+            if b64.is_none() && kit::icon_btn(ui, p, "copy", tr("Sao chép body")).clicked() {
                 ui.ctx().copy_text(raw.to_string());
-                kit::toast(ui.ctx(), kit::Kind::Ok, "Copied the response body");
+                kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép body của phản hồi"));
             }
             ui.add_space(6.0);
-            ui.label(RichText::new(crate::onedrive::fmt_size(r["size"].as_u64().unwrap_or(0))).size(12.5).color(GREEN));
-            ui.label(RichText::new(format!("{} ms", r["ms"])).size(12.5).color(GREEN));
+            ui.label(RichText::new(crate::onedrive::fmt_size(r["size"].as_u64().unwrap_or(0))).size(12.5).color(kit::ok_text(p)));
+            ui.label(RichText::new(format!("{} ms", r["ms"])).size(12.5).color(kit::ok_text(p)));
             egui::Frame::new().fill(c.gamma_multiply(0.15)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
                 ui.label(RichText::new(format!("{status} {}", r["reason"].as_str().unwrap_or(""))).family(crate::theme::semibold()).color(c));
             })
@@ -3510,10 +3528,10 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             // The views this body has: 0 Pretty, 1 Raw, 2 Tree (JSON), 3 Preview (HTML as text).
             let mut views: Vec<(usize, &str)> = vec![(0, "Pretty"), (1, "Raw")];
             if is_json {
-                views.push((2, "Tree"));
+                views.push((2, tr("Cây")));
             }
             if has_html {
-                views.push((3, "Preview"));
+                views.push((3, tr("Xem trước")));
             }
             if !views.iter().any(|v| v.0 == t.res_view) {
                 t.res_view = 0;
@@ -3527,7 +3545,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 pick = kit::segmented(ui, p, "res-view", sel, &names).map(|k| views[k].0);
                 ui.add_space(10.0);
                 crate::icons::show(ui, "search", 13.0, p.fg3);
-                let fr = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Find in response").desired_width(170.0)).on_hover_text("Enter / F3: next match · Shift+Enter / Shift+F3: previous");
+                let fr = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text(tr("Tìm trong phản hồi")).desired_width(170.0)).on_hover_text(tr("Enter / F3: kết quả kế · Shift+Enter / Shift+F3: kết quả trước"));
                 if fr.changed() {
                     ui.ctx().request_repaint();
                 }
@@ -3550,24 +3568,24 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 if !t.find.is_empty() {
                     let gap = ui.spacing().item_spacing.x;
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if kit::icon_btn(ui, p, "chevron-left", "Previous match (Shift+Enter)").clicked() {
+                    if kit::icon_btn(ui, p, "chevron-left", tr("Kết quả trước (Shift+Enter)")).clicked() {
                         step = Some(true);
                     }
-                    if kit::icon_btn(ui, p, "chevron-right", "Next match (Enter)").clicked() {
+                    if kit::icon_btn(ui, p, "chevron-right", tr("Kết quả kế (Enter)")).clicked() {
                         step = Some(false);
                     }
                     ui.add_space(4.0);
                     let label = match n {
-                        0 => "No matches".to_string(),
+                        0 => tr("Không có kết quả").to_string(),
                         _ => format!("{} / {}{}", t.find_cur.min(n - 1) + 1, n, if n >= crate::apix::FIND_CAP { "+" } else { "" }),
                     };
-                    ui.label(RichText::new(label).size(12.0).color(if n > 0 { p.fg2 } else { RED }));
+                    ui.label(RichText::new(label).size(12.0).color(if n > 0 { p.fg2 } else { kit::bad_text(p) }));
                     ui.spacing_mut().item_spacing.x = gap;
                 }
                 if is_json {
                     ui.add_space(8.0);
                     crate::icons::show(ui, "filter", 13.0, p.fg3);
-                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text("Filter the JSON (Pretty and Tree views): $.items[0].name, $.items[*].id, $..id, $['a key']");
+                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text(tr("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']"));
                     if fr.changed() {
                         ui.ctx().request_repaint();
                     }
@@ -3575,13 +3593,13 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                         t.apply_now = true;
                     }
                     if t.pending.is_some() {
-                        ui.spinner();
+                        kit::spinner(ui, 14.0, p.accent);
                     }
-                    if !t.jpath.is_empty() && kit::icon_btn(ui, p, "x", "Clear the filter").clicked() {
+                    if !t.jpath.is_empty() && kit::icon_btn(ui, p, "x", tr("Xoá bộ lọc")).clicked() {
                         t.jpath.clear();
                     }
                     if let Some(n) = &note {
-                        ui.label(RichText::new(n).size(12.0).color(RED));
+                        ui.label(RichText::new(n).size(12.0).color(kit::bad_text(p)));
                     }
                 }
                 if !ct.is_empty() {
@@ -3624,10 +3642,10 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 _ => &view.pretty,
             };
             if t.res_view == 1 && cut < raw.len() {
-                ui.label(RichText::new("Shown up to 2 MB; Save keeps the whole body.").size(11.5).color(p.fg3));
+                ui.label(RichText::new(tr("Chỉ hiện tối đa 2 MB; Lưu sẽ giữ toàn bộ body.")).size(11.5).color(p.fg3));
             }
             if t.res_view == 3 {
-                ui.label(RichText::new("The page's text, without its styles, scripts and pictures").size(11.5).color(p.fg3));
+                ui.label(RichText::new(tr("Chữ của trang, bỏ style, script và hình")).size(11.5).color(p.fg3));
             }
             let is_json = t.res_view == 0 && view.is_json;
             let hits: &[(usize, usize)] = &view.hits[t.res_view.min(3)];
@@ -3710,7 +3728,8 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 return;
             }
             if cookies.is_empty() {
-                ui.label(RichText::new("No cookies were set by this response.").color(p.fg3));
+                kit::empty_state(ui, p, "lock", RichText::new(tr("Không có cookie")).family(crate::theme::semibold()), tr("Phản hồi này không đặt cookie nào (Set-Cookie)."), |_| {});
+                return;
             }
             egui::ScrollArea::both().id_salt("res-cookies").auto_shrink(false).show(ui, |ui| {
                 egui::Grid::new("res-c").striped(true).num_columns(7).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -3733,7 +3752,8 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
         ResTab::Diff => diff_ui(ui, p, t, r, hist),
         ResTab::Tests => {
             if t.tests.is_empty() {
-                ui.label(RichText::new("No tests. Add checks in the request's Tests tab (status, time, header, JSON value…).").color(p.fg3));
+                kit::empty_state(ui, p, "check", RichText::new(tr("Chưa có test nào")).family(crate::theme::semibold()), tr("Thêm kiểm tra ở tab Tests của request (mã trạng thái, thời gian, header, giá trị JSON…)."), |_| {});
+                return;
             }
             egui::ScrollArea::vertical().id_salt("res-tests").auto_shrink(false).show(ui, |ui| {
                 for (label, ok, actual) in &t.tests {
@@ -3743,7 +3763,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                         });
                         ui.label(label);
                         if !ok {
-                            ui.label(RichText::new(format!("got: {actual}")).monospace().size(12.0).color(p.fg3));
+                            ui.label(RichText::new(tf(format!("thực tế: {actual}"))).monospace().size(12.0).color(p.fg3));
                         }
                     });
                 }
@@ -3766,10 +3786,10 @@ fn error_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, e: &str, out: &mut Out)
     egui::Frame::new().fill(RED.gamma_multiply(0.08)).stroke(Stroke::new(1.0, RED.gamma_multiply(0.45))).corner_radius(8).inner_margin(14).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            crate::icons::show(ui, "alert", 16.0, RED);
-            ui.label(RichText::new(title).family(crate::theme::semibold()).size(14.0).color(RED));
+            crate::icons::show(ui, "alert", 16.0, kit::bad_text(p));
+            ui.label(RichText::new(title).family(crate::theme::semibold()).size(14.0).color(kit::bad_text(p)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "refresh", "Retry").on_hover_text("Ctrl+Enter").clicked() {
+                if kit::btn(ui, p, "refresh", tr("Thử lại")).on_hover_text("Ctrl+Enter").clicked() {
                     out.send = true;
                 }
             });
@@ -3778,24 +3798,24 @@ fn error_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, e: &str, out: &mut Out)
         ui.add(egui::Label::new(RichText::new(hint).size(12.5)).wrap());
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if kind == ErrKind::Tls && verify && kit::btn(ui, p, "lock", "Turn off SSL verification").on_hover_text("For this request only (Settings tab). Only for local or test servers you trust.").clicked() {
+            if kind == ErrKind::Tls && verify && kit::btn(ui, p, "lock", tr("Tắt kiểm tra SSL")).on_hover_text(tr("Chỉ cho request này (tab Cài đặt). Chỉ dùng với máy chủ cục bộ hoặc máy chủ thử mà bạn tin.")).clicked() {
                 if !t.req["settings"].is_object() {
                     t.req["settings"] = json!({});
                 }
                 t.req["settings"]["verifySsl"] = json!(false);
                 t.dirty = true;
-                kit::toast(ui.ctx(), kit::Kind::Ok, "Certificate verification is off for this request: send it again");
+                kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã tắt kiểm tra chứng chỉ cho request này: hãy gửi lại"));
             }
-            if matches!(kind, ErrKind::Timeout | ErrKind::Redirects | ErrKind::Tls) && kit::btn(ui, p, "settings", "Request settings").clicked() {
+            if matches!(kind, ErrKind::Timeout | ErrKind::Redirects | ErrKind::Tls) && kit::btn(ui, p, "settings", tr("Cài đặt request")).clicked() {
                 t.req_tab = ReqTab::Settings;
             }
-            if kit::btn(ui, p, "copy", "Copy error").clicked() {
+            if kit::btn(ui, p, "copy", tr("Sao chép lỗi")).clicked() {
                 ui.ctx().copy_text(e.to_string());
-                kit::toast(ui.ctx(), kit::Kind::Ok, "Copied the error");
+                kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép lỗi"));
             }
         });
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(RichText::new("Details").size(12.0).color(p.fg3)).id_salt("err-details").show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new(tr("Chi tiết")).size(12.0).color(p.fg3)).id_salt("err-details").show(ui, |ui| {
             if !url.is_empty() {
                 ui.label(RichText::new(&url).monospace().size(12.0).color(p.fg2));
             }
@@ -3825,9 +3845,9 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
     let mut expand = false;
     let mut collapse = false;
     ui.horizontal(|ui| {
-        expand = kit::flat_btn(ui, p, "chevron-down", "Expand all").clicked();
-        collapse = kit::flat_btn(ui, p, "collapse", "Collapse all").clicked();
-        ui.label(RichText::new("Right-click a row to copy its value or path, or to filter by it").size(11.5).color(p.fg3));
+        expand = kit::flat_btn(ui, p, "chevron-down", tr("Mở hết")).clicked();
+        collapse = kit::flat_btn(ui, p, "collapse", tr("Thu gọn hết")).clicked();
+        ui.label(RichText::new(tr("Chuột phải một dòng để sao chép giá trị hay đường dẫn, hoặc lọc theo nó")).size(11.5).color(p.fg3));
     });
     if expand {
         crate::apix::container_paths(json, "$", 20_000, open);
@@ -3850,7 +3870,7 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
     let cur_row = hits.get((*cur).min(hits.len().saturating_sub(1))).copied();
     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
         if rows.is_empty() {
-            ui.label(RichText::new("Empty").color(p.fg3));
+            ui.label(RichText::new(tr("Trống")).color(p.fg3));
         }
         let mut sa = egui::ScrollArea::vertical().id_salt("res-tree").auto_shrink(false);
         if std::mem::take(go) {
@@ -3908,7 +3928,7 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
                     _ => full.clone().unwrap_or_else(|| row.path.clone()),
                 };
                 resp.on_hover_text(tip).context_menu(|ui| {
-                    if ui.button("Copy value").clicked() {
+                    if ui.button(tr("Sao chép giá trị")).clicked() {
                         ui.ctx().copy_text(match v {
                             Value::String(s) => s.clone(),
                             o => serde_json::to_string_pretty(o).unwrap_or_default(),
@@ -3916,11 +3936,11 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
                         ui.close();
                     }
                     if let Some(full) = &full {
-                        if ui.button("Copy path").clicked() {
+                        if ui.button(tr("Sao chép đường dẫn")).clicked() {
                             ui.ctx().copy_text(full.clone());
                             ui.close();
                         }
-                        if ui.button("Filter by this path").clicked() {
+                        if ui.button(tr("Lọc theo đường dẫn này")).clicked() {
                             *set_filter = Some(full.clone());
                             ui.close();
                         }
@@ -4019,7 +4039,7 @@ fn image_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, key: &str, b64: &str, c
                 crate::icons::show(ui, "file", 13.0, p.fg3);
                 ui.label(RichText::new(format!("{fmt} · {w} × {h} px · {}", crate::onedrive::fmt_size(bytes as u64))).size(12.0).color(p.fg2));
                 if scale < 0.999 {
-                    ui.label(RichText::new(format!("· shown at {:.0}%", scale * 100.0 * size.x / *w as f32)).size(12.0).color(p.fg3));
+                    ui.label(RichText::new(tf(format!("· hiển thị {:.0}%", scale * 100.0 * size.x / *w as f32))).size(12.0).color(p.fg3));
                 }
             });
             ui.add_space(4.0);
@@ -4032,7 +4052,7 @@ fn image_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, key: &str, b64: &str, c
         }
         Err(e) => {
             ui.add_space(20.0);
-            kit::empty_state(ui, p, "file", "This image cannot be shown", &format!("{} ({content_type}). Save it to open it in another app.", e.trim_end_matches('.')), |_| {});
+            kit::empty_state(ui, p, "file", tr("Không hiển thị được hình này"), &tf(format!("{} ({content_type}). Hãy lưu lại để mở bằng ứng dụng khác.", e.trim_end_matches('.'))), |_| {});
         }
     }
 }
@@ -4057,9 +4077,9 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
     let in_bulk = bulk.as_ref().is_some_and(|b| b.0 == id);
     if in_bulk {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("One per line as key:value. Start a line with // to disable it.").size(11.5).color(p.fg3));
+            ui.label(RichText::new(tr("Mỗi dòng một cặp key:value. Bắt đầu dòng bằng // để tắt nó.")).size(11.5).color(p.fg3));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("Key-Value Edit").clicked() {
+                if ui.link(tr("Sửa dạng bảng")).clicked() {
                     *bulk = None;
                 }
             });
@@ -4096,13 +4116,13 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
     let border = p.border;
     let (head, _) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::hover());
     ui.painter().rect(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, p.bg2, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    for (i, t) in ["", heads.0, heads.1, "Description"].iter().enumerate() {
+    for (i, t) in ["", heads.0, heads.1, tr("Mô tả")].iter().enumerate() {
         ui.painter().text(egui::pos2(head.left() + xs[i] + 8.0, head.center().y), egui::Align2::LEFT_CENTER, *t, egui::FontId::new(12.0, crate::theme::semibold()), p.fg2);
         if i > 0 {
             ui.painter().vline(head.left() + xs[i], head.y_range(), Stroke::new(1.0, border));
         }
     }
-    let bulk_r = egui::Rect::from_min_size(egui::pos2(head.right() - 72.0, head.top()), egui::vec2(68.0, 28.0));
+    let bulk_r = egui::Rect::from_min_size(egui::pos2(head.right() - 96.0, head.top()), egui::vec2(92.0, 28.0));
     if ui.interact(bulk_r, ui.scope_id().with((id, "bulk")), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         let text = arr
             .iter()
@@ -4112,7 +4132,7 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
             .join("\n");
         *bulk = Some((id.to_string(), text));
     }
-    ui.painter().text(bulk_r.right_center() - egui::vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, "Bulk Edit", egui::FontId::proportional(11.5), p.accent);
+    ui.painter().text(bulk_r.right_center() - egui::vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, tr("Sửa hàng loạt"), egui::FontId::proportional(11.5), p.accent);
     let n = arr.len();
     let mut add_row: Option<Value> = None;
     for i in 0..=n {
@@ -4140,14 +4160,14 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
                 }
             }
             let is_file = files && r["type"].as_str() == Some("file");
-            for (k, key, hint) in [(1usize, "key", heads.0), (2, "value", heads.1), (3, "description", "Description")] {
+            for (k, key, hint) in [(1usize, "key", heads.0), (2, "value", heads.1), (3, "description", tr("Mô tả"))] {
                 let mut rect = cell(k).shrink2(egui::vec2(6.0, 2.0));
                 if files && k == 1 {
                     // Text / File switch at the end of the key cell.
                     let sw = egui::Rect::from_min_size(egui::pos2(rect.right() - 40.0, rect.top()), egui::vec2(40.0, rect.height()));
                     rect.max.x -= 44.0;
                     let resp = ui.interact(sw, ui.scope_id().with("tf"), egui::Sense::click());
-                    ui.painter().text(sw.center(), egui::Align2::CENTER_CENTER, if is_file { "File ▾" } else { "Text ▾" }, egui::FontId::proportional(11.0), if resp.hovered() { p.accent } else { p.fg3 });
+                    ui.painter().text(sw.center(), egui::Align2::CENTER_CENTER, if is_file { tr("Tệp ▾") } else { tr("Chữ ▾") }, egui::FontId::proportional(11.0), if resp.hovered() { p.accent } else { p.fg3 });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         r["type"] = json!(if is_file { "text" } else { "file" });
                         row_changed = true;
@@ -4155,7 +4175,7 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
                 }
                 if is_file && k == 2 {
                     let src = r["src"].as_str().unwrap_or("").to_string();
-                    let label = if src.is_empty() { "Select file…".to_string() } else { std::path::Path::new(&src).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(src.clone()) };
+                    let label = if src.is_empty() { tr("Chọn tệp…").to_string() } else { std::path::Path::new(&src).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(src.clone()) };
                     if ui.put(rect, egui::Button::new(RichText::new(label).size(12.0)).small()).on_hover_text(&src).clicked() {
                         if let Some(f) = rfd::FileDialog::new().pick_file() {
                             r["src"] = json!(f.to_string_lossy());
@@ -4189,8 +4209,8 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
             if !phantom && hov {
                 let del = egui::Rect::from_center_size(cell(4).center() - egui::vec2(0.0, 0.0), egui::vec2(20.0, 20.0));
                 let resp = ui.interact(del, ui.scope_id().with("del"), egui::Sense::click());
-                crate::icons::paint(ui, del, "trash", 13.0, if resp.hovered() { RED } else { p.fg3 });
-                if resp.on_hover_text("Delete").clicked() {
+                crate::icons::paint(ui, del, "trash", 13.0, if resp.hovered() { kit::bad_text(p) } else { p.fg3 });
+                if resp.on_hover_text(tr("Xoá")).clicked() {
                     remove = Some(i);
                 }
             }
@@ -4233,12 +4253,12 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
                 }
             });
             b["rawLang"] = json!(lang);
-            if (lang == "json" || lang == "xml") && kit::btn(ui, p, "", "Beautify").on_hover_text("Indent the body; key order and {{variables}} stay as written").clicked() {
+            if (lang == "json" || lang == "xml") && kit::btn(ui, p, "", tr("Định dạng đẹp")).on_hover_text(tr("Thụt lề body; thứ tự khoá và các {{biến}} giữ nguyên")).clicked() {
                 let src = b["raw"].as_str().unwrap_or("");
                 let done = if lang == "json" { crate::apix::pretty_json(src, false) } else { crate::apix::pretty_xml(src) };
                 match done {
                     Some(x) => b["raw"] = json!(x),
-                    None => kit::toast(ui.ctx(), kit::Kind::Error, format!("Could not beautify: the {} is not well formed (brackets, quotes or tags do not match)", lang.to_uppercase())),
+                    None => kit::toast(ui.ctx(), kit::Kind::Error, tf(format!("Không định dạng được: {} không hợp lệ (ngoặc, dấu nháy hoặc thẻ không khớp)", lang.to_uppercase()))),
                 }
             }
         }
@@ -4252,7 +4272,7 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
                 // {{variables}} may stand for numbers: check the JSON with them replaced.
                 let probe = regex::Regex::new(r"\{\{[^}]*\}\}").map(|re| re.replace_all(&s, "0").into_owned()).unwrap_or_else(|_| s.clone());
                 if let Err(e) = serde_json::from_str::<Value>(&probe) {
-                    ui.label(RichText::new(format!("⚠ Invalid JSON: {e}")).size(12.0).color(RED));
+                    ui.label(RichText::new(tf(format!("⚠ JSON không hợp lệ: {e}"))).size(12.0).color(kit::bad_text(p)));
                 }
             }
             let is_json = lang == "json";
@@ -4286,15 +4306,15 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
         "binary" => {
             let path = b["file"].as_str().unwrap_or("").to_string();
             ui.horizontal(|ui| {
-                if kit::btn(ui, p, "file", if path.is_empty() { "Select file" } else { "Change file" }).clicked() {
+                if kit::btn(ui, p, "file", if path.is_empty() { tr("Chọn tệp") } else { tr("Đổi tệp") }).clicked() {
                     if let Some(f) = rfd::FileDialog::new().pick_file() {
                         b["file"] = json!(f.to_string_lossy());
                     }
                 }
                 if path.is_empty() {
-                    ui.label(RichText::new("The file's bytes are sent as the body.").color(p.fg3));
+                    ui.label(RichText::new(tr("Nội dung tệp được gửi làm body.")).color(p.fg3));
                 } else {
-                    let size = std::fs::metadata(&path).map(|m| crate::onedrive::fmt_size(m.len())).unwrap_or_else(|_| "missing".into());
+                    let size = std::fs::metadata(&path).map(|m| crate::onedrive::fmt_size(m.len())).unwrap_or_else(|_| tr("không tìm thấy").into());
                     ui.label(RichText::new(&path).monospace());
                     ui.label(RichText::new(size).color(p.fg3));
                 }
@@ -4304,7 +4324,7 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
             ui.columns(2, |cols| {
                 for (i, (k, rows)) in [("query", 12), ("variables", 12)].into_iter().enumerate() {
                     let ui = &mut cols[i];
-                    section_label(ui, p, if k == "query" { "QUERY" } else { "GRAPHQL VARIABLES" });
+                    section_label(ui, p, if k == "query" { "QUERY" } else { tr("BIẾN GRAPHQL") });
                     let mut s = b["graphql"][k].as_str().unwrap_or("").to_string();
                     if ui.add(egui::TextEdit::multiline(&mut s).font(egui::TextStyle::Monospace).code_editor().desired_rows(rows).desired_width(f32::INFINITY)).changed() {
                         b["graphql"][k] = json!(s);
@@ -4314,18 +4334,18 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
         }
         _ => {
             ui.add_space(10.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("This request does not have a body").color(p.fg3)));
+            ui.vertical_centered(|ui| ui.label(RichText::new(tr("Request này không có body")).color(p.fg3)));
         }
     }
 }
 
 const AUTH_TYPES: [(&str, &str, &str); 6] = [
-    ("inherit", "Inherit auth from parent", "Uses the auth of the folder or collection this request is in."),
-    ("none", "No Auth", "This request does not use any authorization."),
-    ("bearer", "Bearer Token", "Sends Authorization: Bearer <token>."),
-    ("basic", "Basic Auth", "Sends a username and password, base64 encoded."),
-    ("apikey", "API Key", "Sends a key/value pair in a header or the query string."),
-    ("oauth2", "OAuth 2.0", "Gets an access token from a token URL, then sends it as a Bearer token."),
+    ("inherit", "Kế thừa auth từ thư mục cha", "Dùng auth của thư mục hoặc collection chứa request này."),
+    ("none", "Không dùng auth", "Request này không dùng xác thực nào."),
+    ("bearer", "Bearer Token", "Gửi Authorization: Bearer <token>."),
+    ("basic", "Basic Auth", "Gửi tên đăng nhập và mật khẩu, mã hoá base64."),
+    ("apikey", "API Key", "Gửi một cặp key/value trong header hoặc query string."),
+    ("oauth2", "OAuth 2.0", "Lấy access token từ một token URL, rồi gửi nó dạng Bearer token."),
 ];
 
 fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String, String>, token: &mut Option<Pending>) {
@@ -4336,19 +4356,19 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(250.0);
-            section_label(ui, p, "AUTH TYPE");
+            section_label(ui, p, tr("KIỂU AUTH"));
             let cur = AUTH_TYPES.iter().find(|x| x.0 == ty).copied().unwrap_or(AUTH_TYPES[0]);
-            egui::ComboBox::from_id_salt("auth-type").selected_text(cur.1).width(230.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("auth-type").selected_text(tr(cur.1)).width(230.0).show_ui(ui, |ui| {
                 for (k, l, _) in AUTH_TYPES {
-                    if ui.selectable_label(ty == k, l).clicked() {
+                    if ui.selectable_label(ty == k, tr(l)).clicked() {
                         a["type"] = json!(k);
                     }
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(cur.2).size(12.0).color(p.fg3));
+            ui.label(RichText::new(tr(cur.2)).size(12.0).color(p.fg3));
             ui.add_space(4.0);
-            ui.label(RichText::new("Values may use {{variables}}.").size(11.5).color(p.fg3));
+            ui.label(RichText::new(tr("Giá trị có thể dùng {{biến}}.")).size(11.5).color(p.fg3));
         });
         ui.add_space(16.0);
         let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, 120.0), egui::Sense::hover());
@@ -4358,14 +4378,14 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
             match ty.as_str() {
                 "bearer" => auth_field(ui, p, a, ["bearer", "token"], "Token", true),
                 "basic" => {
-                    auth_field(ui, p, a, ["basic", "username"], "Username", false);
-                    auth_field(ui, p, a, ["basic", "password"], "Password", true);
+                    auth_field(ui, p, a, ["basic", "username"], tr("Tên đăng nhập"), false);
+                    auth_field(ui, p, a, ["basic", "password"], tr("Mật khẩu"), true);
                 }
                 "apikey" => {
                     auth_field(ui, p, a, ["apikey", "key"], "Key", false);
                     auth_field(ui, p, a, ["apikey", "value"], "Value", true);
                     ui.horizontal(|ui| {
-                        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new("Add to").color(p.fg2)));
+                        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(tr("Thêm vào")).color(p.fg2)));
                         let cur = a["apikey"]["in"].as_str().unwrap_or("header").to_string();
                         for (k, l) in [("header", "Header"), ("query", "Query Params")] {
                             if ui.radio(cur == k, l).clicked() {
@@ -4382,7 +4402,7 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                         a["oauth2"] = json!({ "grant": "client_credentials", "clientAuth": "header" });
                     }
                     ui.horizontal(|ui| {
-                        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new("Grant type").color(p.fg2)));
+                        ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(tr("Kiểu cấp quyền")).color(p.fg2)));
                         let g = a["oauth2"]["grant"].as_str().unwrap_or("client_credentials").to_string();
                         egui::ComboBox::from_id_salt("oa-grant").selected_text(if g == "password" { "Password Credentials" } else { "Client Credentials" }).width(220.0).show_ui(ui, |ui| {
                             if ui.selectable_label(g != "password", "Client Credentials").clicked() {
@@ -4398,13 +4418,13 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                     auth_field(ui, p, a, ["oauth2", "clientSecret"], "Client Secret", true);
                     auth_field(ui, p, a, ["oauth2", "scope"], "Scope", false);
                     if a["oauth2"]["grant"] == "password" {
-                        auth_field(ui, p, a, ["oauth2", "username"], "Username", false);
-                        auth_field(ui, p, a, ["oauth2", "password"], "Password", true);
+                        auth_field(ui, p, a, ["oauth2", "username"], tr("Tên đăng nhập"), false);
+                        auth_field(ui, p, a, ["oauth2", "password"], tr("Mật khẩu"), true);
                     }
                     ui.horizontal(|ui| {
                         ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new("Client auth").color(p.fg2)));
                         let cur = a["oauth2"]["clientAuth"].as_str().unwrap_or("header").to_string();
-                        for (k, l) in [("header", "Basic auth header"), ("body", "In the body")] {
+                        for (k, l) in [("header", tr("Header Basic auth")), ("body", tr("Trong body"))] {
                             if ui.radio(cur == k, l).clicked() {
                                 a["oauth2"]["clientAuth"] = json!(k);
                             }
@@ -4413,7 +4433,7 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let busy = token.is_some();
-                        if ui.add_enabled(!busy, kit::primary(if busy { "Getting token…" } else { "Get New Access Token" }, p)).clicked() {
+                        if ui.add_enabled_ui(!busy, |ui| kit::primary_btn(ui, p, "", if busy { tr("Đang lấy token…") } else { tr("Lấy access token mới") })).inner.clicked() {
                             let o = &a["oauth2"];
                             let r = |k: &str| resolve(o[k].as_str().unwrap_or(""), vars);
                             let mut form = vec![("grant_type".to_string(), if o["grant"] == "password" { "password".to_string() } else { "client_credentials".to_string() })];
@@ -4437,14 +4457,14 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                             *token = Some(backend::spawn(ui.ctx(), send_request(spec)));
                         }
                         if busy {
-                            ui.spinner();
+                            kit::spinner(ui, 14.0, p.accent);
                         }
                     });
-                    auth_field(ui, p, a, ["oauth2", "accessToken"], "Current token", true);
+                    auth_field(ui, p, a, ["oauth2", "accessToken"], tr("Token hiện tại"), true);
                 }
                 "inherit" | "none" => {
                     ui.add_space(20.0);
-                    ui.label(RichText::new(if ty == "none" { "No auth is sent with this request." } else { "Auth comes from the parent folder or collection." }).color(p.fg3));
+                    ui.label(RichText::new(if ty == "none" { tr("Request này không gửi auth nào.") } else { tr("Auth lấy từ thư mục cha hoặc collection.") }).color(p.fg3));
                 }
                 _ => {}
             }
@@ -4482,15 +4502,15 @@ fn settings_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
         ui.add_space(8.0);
     };
     let mut follow = s["followRedirects"].as_bool() != Some(false);
-    row(ui, "Automatically follow redirects", "Follow HTTP 3xx responses as redirects (up to 10).", &mut |ui| {
+    row(ui, tr("Tự động theo chuyển hướng"), tr("Theo các phản hồi HTTP 3xx như chuyển hướng (tối đa 10 lần)."), &mut |ui| {
         ui.checkbox(&mut follow, "");
     });
     let mut verify = s["verifySsl"].as_bool() != Some(false);
-    row(ui, "Enable SSL certificate verification", "Turn off for local servers with self-signed certificates.", &mut |ui| {
+    row(ui, tr("Kiểm tra chứng chỉ SSL"), tr("Tắt đi với máy chủ cục bộ dùng chứng chỉ tự ký."), &mut |ui| {
         ui.checkbox(&mut verify, "");
     });
     let mut timeout = s["timeout"].as_u64().unwrap_or(0);
-    row(ui, "Request timeout", "In milliseconds; 0 uses the default (60 s).", &mut |ui| {
+    row(ui, tr("Thời gian chờ request"), tr("Tính bằng mili giây; 0 dùng mặc định (60 s)."), &mut |ui| {
         ui.add(egui::DragValue::new(&mut timeout).range(0..=600_000).speed(100).suffix(" ms"));
     });
     if follow != (s["followRedirects"].as_bool() != Some(false)) {
@@ -4505,6 +4525,17 @@ fn settings_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
 }
 
 const SOURCES: [(&str, &str); 6] = [("status", "Status code"), ("time", "Response time (ms)"), ("size", "Size (bytes)"), ("header", "Header"), ("json", "JSON value"), ("body", "Body text")];
+/// The test sources as the Tests tab shows them (the names in `SOURCES` stay in the test labels).
+fn source_ui(k: &str) -> &'static str {
+    match k {
+        "time" => tr("Thời gian phản hồi (ms)"),
+        "size" => tr("Kích thước (byte)"),
+        "header" => "Header",
+        "json" => tr("Giá trị JSON"),
+        "body" => tr("Chữ trong body"),
+        _ => tr("Mã trạng thái"),
+    }
+}
 const OPS: [&str; 9] = ["equals", "not equals", "contains", "not contains", "greater than", "less than", "exists", "not exists", "matches regex"];
 
 fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
@@ -4512,16 +4543,16 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
         req["assertions"] = json!([]);
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Checks run on every response; results show under Test Results and in the Runner.").size(12.0).color(p.fg3));
+        ui.label(RichText::new(tr("Các kiểm tra chạy với mọi phản hồi; kết quả hiện ở Kết quả test và trong Runner.")).size(12.0).color(p.fg3));
     });
     ui.horizontal(|ui| {
-        section_label(ui, p, "QUICK ADD");
+        section_label(ui, p, tr("THÊM NHANH"));
         for (label, row) in [
-            ("Status is 200", json!({ "source": "status", "op": "equals", "value": "200" })),
+            (tr("Status là 200"), json!({ "source": "status", "op": "equals", "value": "200" })),
             ("Status < 400", json!({ "source": "status", "op": "less than", "value": "400" })),
-            ("Time < 1000 ms", json!({ "source": "time", "op": "less than", "value": "1000" })),
-            ("Body is JSON", json!({ "source": "header", "path": "content-type", "op": "contains", "value": "json" })),
-            ("JSON field exists", json!({ "source": "json", "path": "data.id", "op": "exists", "value": "" })),
+            (tr("Thời gian < 1000 ms"), json!({ "source": "time", "op": "less than", "value": "1000" })),
+            (tr("Body là JSON"), json!({ "source": "header", "path": "content-type", "op": "contains", "value": "json" })),
+            (tr("Có trường JSON"), json!({ "source": "json", "path": "data.id", "op": "exists", "value": "" })),
         ] {
             if ui.add(egui::Button::new(RichText::new(format!("+ {label}")).size(12.0)).corner_radius(10)).clicked() {
                 let mut r = row;
@@ -4537,7 +4568,7 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     let arr = req["assertions"].as_array_mut().unwrap();
     let mut remove = None;
     egui::Grid::new("tests-grid").num_columns(6).spacing([8.0, 6.0]).show(ui, |ui| {
-        for h in ["", "Check", "Header / JSON path", "Operator", "Expected", ""] {
+        for h in ["", tr("Kiểm tra"), tr("Header / đường dẫn JSON"), tr("Phép so"), tr("Mong đợi"), ""] {
             ui.label(RichText::new(h).size(12.0).color(p.fg3));
         }
         ui.end_row();
@@ -4549,9 +4580,9 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
                 }
             });
             let src = r["source"].as_str().unwrap_or("status").to_string();
-            egui::ComboBox::from_id_salt(("t-src", i)).selected_text(SOURCES.iter().find(|s| s.0 == src).map_or("Status code", |s| s.1)).width(160.0).show_ui(ui, |ui| {
-                for (k, l) in SOURCES {
-                    if ui.selectable_label(src == k, l).clicked() {
+            egui::ComboBox::from_id_salt(("t-src", i)).selected_text(source_ui(&src)).width(160.0).show_ui(ui, |ui| {
+                for (k, _) in SOURCES {
+                    if ui.selectable_label(src == k, source_ui(k)).clicked() {
                         r["source"] = json!(k);
                     }
                 }
@@ -4573,7 +4604,7 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
             if ui.add_enabled_ui(op != "exists" && op != "not exists", |ui| ui.add_sized([180.0, 24.0], egui::TextEdit::singleline(&mut v).font(egui::TextStyle::Monospace))).inner.changed() {
                 r["value"] = json!(v);
             }
-            if kit::icon_btn(ui, p, "trash", "Remove").clicked() {
+            if kit::icon_btn(ui, p, "trash", tr("Bỏ")).clicked() {
                 remove = Some(i);
             }
             ui.end_row();
@@ -4582,23 +4613,23 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     if let Some(i) = remove {
         arr.remove(i);
     }
-    if ui.button("+ Add check").clicked() {
+    if kit::btn(ui, p, "plus", tr("Thêm kiểm tra")).clicked() {
         arr.push(json!({ "enabled": true, "source": "status", "path": "", "op": "equals", "value": "200" }));
     }
     ui.add_space(6.0);
-    ui.label(RichText::new("JSON path: dot names and [index], e.g. data.items[0].name or $.token. Numbers compare as numbers.").size(11.5).color(p.fg3));
+    ui.label(RichText::new(tr("Đường dẫn JSON: tên nối bằng dấu chấm và [chỉ số], vd. data.items[0].name hoặc $.token. Số được so như số.")).size(11.5).color(p.fg3));
 }
 
 fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     if !req["captures"].is_array() {
         req["captures"] = json!([]);
     }
-    ui.label(RichText::new("After a response, copy values into variables of the active environment (or Globals when none is active) — e.g. a login token used by the next requests.").size(12.0).color(p.fg3));
+    ui.label(RichText::new(tr("Sau mỗi phản hồi, chép giá trị vào biến của môi trường đang dùng (hoặc Globals khi không dùng môi trường nào) — vd. token đăng nhập cho các request sau.")).size(12.0).color(p.fg3));
     ui.add_space(6.0);
     let arr = req["captures"].as_array_mut().unwrap();
     let mut remove = None;
     egui::Grid::new("cap-grid").num_columns(5).spacing([8.0, 6.0]).show(ui, |ui| {
-        for h in ["", "Variable", "From", "JSON path / header name", ""] {
+        for h in ["", tr("Biến"), tr("Lấy từ"), tr("Đường dẫn JSON / tên header"), ""] {
             ui.label(RichText::new(h).size(12.0).color(p.fg3));
         }
         ui.end_row();
@@ -4614,8 +4645,8 @@ fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
                 r["var"] = json!(var);
             }
             let src = r["source"].as_str().unwrap_or("json").to_string();
-            egui::ComboBox::from_id_salt(("c-src", i)).selected_text(match src.as_str() { "header" => "Header", "status" => "Status code", "body" => "Whole body", _ => "JSON value" }).width(130.0).show_ui(ui, |ui| {
-                for (k, l) in [("json", "JSON value"), ("header", "Header"), ("status", "Status code"), ("body", "Whole body")] {
+            egui::ComboBox::from_id_salt(("c-src", i)).selected_text(match src.as_str() { "header" => "Header", "status" => tr("Mã trạng thái"), "body" => tr("Toàn bộ body"), _ => tr("Giá trị JSON") }).width(130.0).show_ui(ui, |ui| {
+                for (k, l) in [("json", tr("Giá trị JSON")), ("header", "Header"), ("status", tr("Mã trạng thái")), ("body", tr("Toàn bộ body"))] {
                     if ui.selectable_label(src == k, l).clicked() {
                         r["source"] = json!(k);
                     }
@@ -4625,7 +4656,7 @@ fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
             if ui.add_enabled(src == "json" || src == "header", egui::TextEdit::singleline(&mut path).font(egui::TextStyle::Monospace).hint_text("data.access_token").desired_width(240.0)).changed() {
                 r["path"] = json!(path);
             }
-            if kit::icon_btn(ui, p, "trash", "Remove").clicked() {
+            if kit::icon_btn(ui, p, "trash", tr("Bỏ")).clicked() {
                 remove = Some(i);
             }
             ui.end_row();
@@ -4634,7 +4665,7 @@ fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     if let Some(i) = remove {
         arr.remove(i);
     }
-    if ui.button("+ Add variable").clicked() {
+    if kit::btn(ui, p, "plus", tr("Thêm biến")).clicked() {
         arr.push(json!({ "enabled": true, "var": "", "source": "json", "path": "" }));
     }
 }
@@ -5445,7 +5476,7 @@ fn is_curl_text(text: &str) -> bool {
 fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let w = shell_words(cmd.trim());
     if !w.first().is_some_and(|x| x.eq_ignore_ascii_case("curl") || x.eq_ignore_ascii_case("curl.exe")) {
-        return Err("not a curl command".into());
+        return Err(tr("không phải lệnh curl").into());
     }
     // Short options written together with their value (-XPOST, -H'Accept: x', -uuser:pw).
     let mut w2: Vec<String> = vec![];
@@ -5987,21 +6018,21 @@ impl Api {
                 ui.painter().rect_filled(icon, 12.0, Color32::from_white_alpha(45));
                 crate::icons::paint(ui, icon, "push", 30.0, Color32::WHITE);
                 let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
-                let greet = if hour < 12 { "Good morning" } else if hour < 18 { "Good afternoon" } else { "Good evening" };
+                let greet = if hour < 12 { tr("Chào buổi sáng") } else if hour < 18 { tr("Chào buổi chiều") } else { tr("Chào buổi tối") };
                 ui.painter().text(r.left_top() + egui::vec2(112.0, 46.0), egui::Align2::LEFT_CENTER, format!("{greet}, DevSuite"), egui::FontId::new(24.0, crate::theme::bold()), Color32::WHITE);
-                ui.painter().text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, "Send HTTP requests, WebSocket and SSE, import Postman, OpenAPI or cURL.", egui::FontId::proportional(13.0), Color32::WHITE);
+                ui.painter().text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, tr("Gửi request HTTP, WebSocket và SSE; nhập Postman, OpenAPI hoặc cURL."), egui::FontId::proportional(13.0), Color32::WHITE);
                 let mut b = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(r.left_top() + egui::vec2(112.0, 94.0), egui::vec2(400.0, 32.0))));
                 b.horizontal(|ui| {
-                    new = ui.add(egui::Button::new(RichText::new("+  New request").family(crate::theme::semibold()).color(c1)).fill(Color32::WHITE).min_size(egui::vec2(0.0, 30.0))).clicked();
+                    new = ui.add(egui::Button::new(RichText::new(tr("+  Request mới")).family(crate::theme::semibold()).color(c1)).fill(Color32::WHITE).min_size(egui::vec2(0.0, 30.0))).clicked();
                     // Outlined in white on a darker veil, readable on both ends of the gradient.
-                    import = ui.add(egui::Button::new(RichText::new("Import").family(crate::theme::semibold()).color(Color32::WHITE)).fill(Color32::from_black_alpha(46)).stroke(egui::Stroke::new(1.5, Color32::WHITE)).min_size(egui::vec2(0.0, 30.0))).clicked();
+                    import = ui.add(egui::Button::new(RichText::new(tr("Nhập")).family(crate::theme::semibold()).color(Color32::WHITE)).fill(Color32::from_black_alpha(46)).stroke(egui::Stroke::new(1.5, Color32::WHITE)).min_size(egui::vec2(0.0, 30.0))).clicked();
                 });
                 ui.add_space(16.0);
                 // Counts
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let cw = (w - 3.0 * 12.0) / 4.0;
-                    for (n, label, icon) in [(n_col, "Collections", "commits"), (n_req, "Requests", "push"), (n_env, "Environments", "remote"), (self.history.len(), "Sent", "history")] {
+                    for (n, label, icon) in [(n_col, tr("Collection"), "commits"), (n_req, "Request", "push"), (n_env, tr("Môi trường"), "remote"), (self.history.len(), tr("Đã gửi"), "history")] {
                         egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(14).show(ui, |ui| {
                             ui.set_width(cw - 30.0);
                             ui.label(RichText::new(n.to_string()).size(24.0).family(crate::theme::bold()));
@@ -6021,28 +6052,28 @@ impl Api {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             crate::icons::show(ui, "history", 15.0, p.fg2);
-                            ui.label(RichText::new("Recent requests").family(crate::theme::semibold()));
+                            ui.label(RichText::new(tr("Request gần đây")).family(crate::theme::semibold()));
                         });
                         ui.separator();
                         if self.history.is_empty() {
                             ui.add_space(18.0);
-                            ui.vertical_centered(|ui| ui.label(RichText::new("Requests you send will show up here.").color(p.fg3)));
+                            ui.vertical_centered(|ui| ui.label(RichText::new(tr("Các request bạn gửi sẽ hiện ở đây.")).color(p.fg3)));
                             ui.add_space(18.0);
                         }
                         for (k, h) in self.history.iter().enumerate().rev().take(8) {
                             let (req, st, ms) = (&h.req, &h.status, h.ms);
                             let m = if req["type"] == "ws" { live_kind(req["url"].as_str().unwrap_or("")) } else { req["method"].as_str().unwrap_or("GET") };
                             let resp = ui.horizontal(|ui| {
-                                ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(m).size(11.0).family(crate::theme::semibold()).color(method_color(m))));
+                                ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(m).size(11.0).family(crate::theme::semibold()).color(method_color(m, p))));
                                 let url = req["url"].as_str().unwrap_or("");
                                 ui.add(egui::Label::new(RichText::new(url).size(12.5)).truncate());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(RichText::new(format!("{ms} ms")).size(11.5).color(p.fg3));
-                                    let ok = st.starts_with('2');
-                                    ui.label(RichText::new(st).size(11.5).color(if ok { crate::kit::GREEN } else { crate::kit::RED }));
+                                    let sc = st.parse::<u64>().map_or(kit::bad_text(p), |s| status_color(s, p));
+                                    ui.label(RichText::new(if st == "Error" { tr("Lỗi") } else { st.as_str() }).size(11.5).color(sc));
                                 });
                             });
-                            if resp.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open in a new tab with its response").clicked() {
+                            if resp.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Mở trong tab mới cùng phản hồi của nó")).clicked() {
                                 reopen = Some(k);
                             }
                         }
@@ -6053,10 +6084,10 @@ impl Api {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             crate::icons::show(ui, "command", 15.0, p.fg2);
-                            ui.label(RichText::new("Quick actions").family(crate::theme::semibold()));
+                            ui.label(RichText::new(tr("Thao tác nhanh")).family(crate::theme::semibold()));
                         });
                         ui.separator();
-                        for (icon, title, desc, act) in [("plus", "New request", "Open an empty request tab", 0), ("import", "Import", "Postman, OpenAPI / Swagger (JSON, YAML) or a curl command", 1), ("copy", "Copy as code", "In a request tab, the copy button next to Save: cURL, fetch, Python, PowerShell", 2)] {
+                        for (icon, title, desc, act) in [("plus", tr("Request mới"), tr("Mở một tab request trống"), 0), ("import", tr("Nhập"), tr("Postman, OpenAPI / Swagger (JSON, YAML) hoặc một lệnh curl"), 1), ("copy", tr("Sao chép dạng code"), tr("Trong tab request, nút sao chép cạnh Lưu: cURL, fetch, Python, PowerShell"), 2)] {
                             let r = ui.horizontal(|ui| {
                                 let (ir, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                                 ui.painter().rect_filled(ir, 8.0, crate::kit::accent_bg(p));
@@ -6151,23 +6182,23 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             t.req["name"] = json!(name);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if t.dirty || t.id.is_none() { "Save ●" } else { "Save" };
-            if kit::btn(ui, p, "save", label).on_hover_text("Ctrl+S: save to Relay").clicked() {
+            let label = if t.dirty || t.id.is_none() { tr("Lưu ●") } else { tr("Lưu") };
+            if kit::btn(ui, p, "save", label).on_hover_text(tr("Ctrl+S: lưu vào Relay")).clicked() {
                 out.save = true;
             }
-            ui.label(RichText::new(if sse { "Server-Sent Events" } else { "WebSocket" }).size(12.0).color(method_color(kind)));
+            ui.label(RichText::new(if sse { "Server-Sent Events" } else { "WebSocket" }).size(12.0).color(method_color(kind, p)));
         });
     });
     ui.add_space(6.0);
     let mut go = false;
     ui.horizontal(|ui| {
         let btn_w = 118.0;
-        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 1)).show(ui, |ui| {
             ui.set_width(ui.available_width() - btn_w - 18.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind).family(crate::theme::bold()).size(12.0).color(method_color(kind)));
+                ui.label(RichText::new(kind).family(crate::theme::bold()).size(12.0).color(method_color(kind, p)));
                 let mut url = url_raw.clone();
-                let r = ui.add(egui::TextEdit::singleline(&mut url).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 26.0)).font(egui::FontId::monospace(13.0)).hint_text("wss://example.com/socket  or  https://example.com/events").desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(&mut url).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 26.0)).font(egui::FontId::monospace(13.0)).hint_text(tr("wss://example.com/socket  hoặc  https://example.com/events")).desired_width(f32::INFINITY));
                 if r.changed() {
                     t.req["url"] = json!(url);
                 }
@@ -6176,8 +6207,9 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                 }
             });
         });
-        let b = if connected { egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE)).fill(RED).min_size(egui::vec2(btn_w, 34.0)).corner_radius(8) } else { kit::primary("Connect", p).min_size(egui::vec2(btn_w, 34.0)) };
-        if ui.add(b).clicked() {
+        // Both 30 px, in the same slot so the URL box keeps its width.
+        let b = if connected { ui.add_sized([btn_w, 30.0], |ui: &mut egui::Ui| kit::danger_btn(ui, p, "", tr("Ngắt kết nối"))) } else { ui.add_sized([btn_w, 30.0], |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", tr("Kết nối"))) };
+        if b.clicked() {
             if connected {
                 if let Some(l) = t.live.as_mut() {
                     l.close();
@@ -6197,23 +6229,24 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
     // Status line.
     ui.horizontal(|ui| {
         let (txt, c) = match state {
-            Some(crate::apix::LiveState::Connecting) => ("Connecting…", Color32::from_rgb(0xd2, 0x99, 0x22)),
-            Some(crate::apix::LiveState::Open) => ("Connected", GREEN),
-            _ => ("Not connected", p.fg3),
+            Some(crate::apix::LiveState::Connecting) => (tr("Đang kết nối…"), kit::warn_text(p)),
+            Some(crate::apix::LiveState::Open) => (tr("Đã kết nối"), kit::ok_text(p)),
+            _ => (tr("Chưa kết nối"), p.fg3),
         };
         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, c);
         ui.label(RichText::new(txt).size(12.0).color(c));
         if let Some(l) = &t.live {
             let (n_in, n_out) = (l.log.iter().filter(|m| m.kind == 1).count(), l.log.iter().filter(|m| m.kind == 2).count());
-            ui.label(RichText::new(format!("· {n_in} received{}", if sse { String::new() } else { format!(" · {n_out} sent") })).size(12.0).color(p.fg3));
+            let txt = if sse { tf(format!("· đã nhận {n_in}")) } else { tf(format!("· đã nhận {n_in} · đã gửi {n_out}")) };
+            ui.label(RichText::new(txt).size(12.0).color(p.fg3));
         }
     });
     ui.add_space(6.0);
     // Message composer (WebSocket) and headers.
     let sel = if t.req_tab == ReqTab::Headers { 1 } else { 0 };
     let nh = t.req["headers"].as_array().map_or(0, |a| a.iter().filter(|h| h["key"].as_str().is_some_and(|k| !k.is_empty())).count());
-    let heads = [if sse { "Info".to_string() } else { "Message".to_string() }, if nh > 0 { format!("Headers ({nh})") } else { "Headers".to_string() }];
+    let heads = [if sse { tr("Thông tin").to_string() } else { tr("Tin nhắn").to_string() }, if nh > 0 { format!("Headers ({nh})") } else { "Headers".to_string() }];
     if let Some(k) = kit::segmented(ui, p, "live-tab", sel, &[&heads[0], &heads[1]]) {
         t.req_tab = if k == 1 { ReqTab::Headers } else { ReqTab::Body };
     }
@@ -6230,14 +6263,14 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Subprotocols").color(p.fg2));
                 let mut pr = t.req["protocols"].as_str().unwrap_or("").to_string();
-                if ui.add(egui::TextEdit::singleline(&mut pr).hint_text("e.g. graphql-ws, mqtt").desired_width(320.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut pr).hint_text(tr("vd. graphql-ws, mqtt")).desired_width(320.0)).changed() {
                     t.req["protocols"] = json!(pr);
                 }
             });
         }
-        ui.label(RichText::new("Headers are sent with the handshake; {{variables}} are filled from the active environment.").size(11.5).color(p.fg3));
+        ui.label(RichText::new(tr("Header được gửi kèm lúc bắt tay; các {{biến}} được điền từ môi trường đang dùng.")).size(11.5).color(p.fg3));
     } else if sse {
-        ui.label(RichText::new("Server-Sent Events only receive: connect, and each event shows up below with its event name. Use Headers for a token.").size(12.0).color(p.fg2));
+        ui.label(RichText::new(tr("Server-Sent Events chỉ nhận: kết nối, rồi mỗi sự kiện hiện ở dưới kèm tên sự kiện. Dùng Headers để gửi token.")).size(12.0).color(p.fg2));
     } else {
         let mut msg = t.req["message"].as_str().unwrap_or("").to_string();
         let fmt = t.req["msgFormat"].as_str().unwrap_or("json").to_string();
@@ -6261,18 +6294,18 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             });
             ui.vertical(|ui| {
                 let open = state == Some(crate::apix::LiveState::Open);
-                if ui.add_enabled(open, kit::primary("Send", p).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Ctrl+Enter").on_disabled_hover_text("Connect first").clicked() {
+                if ui.add_enabled(open, kit::primary(tr("Gửi"), p).min_size(egui::vec2(110.0, 30.0))).on_hover_text("Ctrl+Enter").on_disabled_hover_text(tr("Hãy kết nối trước")).clicked() {
                     send = true;
                 }
-                egui::ComboBox::from_id_salt("live-fmt").width(100.0).selected_text(if fmt == "json" { "JSON" } else { "Text" }).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("live-fmt").width(100.0).selected_text(if fmt == "json" { "JSON" } else { tr("Chữ") }).show_ui(ui, |ui| {
                     if ui.selectable_label(fmt == "json", "JSON").clicked() {
                         t.req["msgFormat"] = json!("json");
                     }
-                    if ui.selectable_label(fmt != "json", "Text").clicked() {
+                    if ui.selectable_label(fmt != "json", tr("Chữ")).clicked() {
                         t.req["msgFormat"] = json!("text");
                     }
                 });
-                if fmt == "json" && ui.button("Format").clicked() {
+                if fmt == "json" && kit::btn(ui, p, "", tr("Định dạng")).clicked() {
                     if let Some(x) = crate::apix::pretty_json(&msg, false) {
                         msg = x;
                     }
@@ -6285,10 +6318,10 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         if send {
             let text = resolve(&msg, vars);
             if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
-                kit::toast(ui.ctx(), kit::Kind::Error, "The message is not valid JSON (switch the format to Text to send it as is)");
+                kit::toast(ui.ctx(), kit::Kind::Error, tr("Tin nhắn không phải JSON hợp lệ (đổi định dạng sang Chữ để gửi nguyên văn)"));
             } else if let Some(l) = t.live.as_mut() {
                 if !l.send(&text) {
-                    kit::toast(ui.ctx(), kit::Kind::Error, "Not connected");
+                    kit::toast(ui.ctx(), kit::Kind::Error, tr("Chưa kết nối"));
                 }
             }
         }
@@ -6299,14 +6332,14 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
     ui.add_space(8.0);
     // Message log.
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Messages").family(crate::theme::semibold()));
-        ui.add(egui::TextEdit::singleline(&mut t.live_filter).hint_text("Filter").desired_width(200.0));
+        ui.label(RichText::new(tr("Tin nhắn")).family(crate::theme::semibold()));
+        ui.add(egui::TextEdit::singleline(&mut t.live_filter).hint_text(tr("Lọc")).desired_width(200.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(l) = t.live.as_mut() {
-                if kit::icon_btn(ui, p, "trash", "Clear messages").clicked() {
+                if kit::icon_btn(ui, p, "trash", tr("Xoá tin nhắn")).clicked() {
                     l.log.clear();
                 }
-                if kit::icon_btn(ui, p, "copy", "Copy all messages").clicked() {
+                if kit::icon_btn(ui, p, "copy", tr("Sao chép mọi tin nhắn")).clicked() {
                     let all: Vec<String> = l.log.iter().map(|m| format!("{} {} {}", crate::apix::time_label(m.at), ["·", "↓", "↑", "!"][m.kind as usize], m.text)).collect();
                     ui.ctx().copy_text(all.join("\n"));
                 }
@@ -6318,8 +6351,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         ui.set_width(ui.available_width());
         ui.set_min_height(ui.available_height() - 4.0);
         let Some(l) = t.live.as_mut() else {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(if sse { "Connect to start receiving events" } else { "Connect, then send messages; replies show up here" }).color(p.fg3)));
+            kit::empty_state(ui, p, "link", RichText::new(tr("Chưa kết nối")).family(crate::theme::semibold()), if sse { tr("Kết nối để bắt đầu nhận sự kiện") } else { tr("Kết nối rồi gửi tin nhắn; phản hồi hiện ở đây") }, |_| {});
             return;
         };
         let f = t.live_filter.to_lowercase();
@@ -6330,9 +6362,9 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                     continue;
                 }
                 let (arrow, c) = match m.kind {
-                    1 => ("↓", GREEN),
+                    1 => ("↓", kit::ok_text(p)),
                     2 => ("↑", p.accent),
-                    3 => ("!", RED),
+                    3 => ("!", kit::bad_text(p)),
                     _ => ("•", p.fg3),
                 };
                 let one: String = m.text.lines().next().unwrap_or("").chars().take(220).collect();
@@ -6340,11 +6372,11 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                     ui.add_sized([12.0, 18.0], egui::Label::new(RichText::new(arrow).size(13.0).family(crate::theme::bold()).color(c)));
                     ui.label(RichText::new(crate::apix::time_label(m.at)).size(11.0).monospace().color(p.fg3));
                     if !m.tag.is_empty() {
-                        egui::Frame::new().fill(method_color("SSE").gamma_multiply(0.15)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, -1)).show(ui, |ui| {
-                            ui.label(RichText::new(&m.tag).size(10.5).color(method_color("SSE")));
+                        egui::Frame::new().fill(method_color("SSE", p).gamma_multiply(0.15)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, -1)).show(ui, |ui| {
+                            ui.label(RichText::new(&m.tag).size(10.5).color(method_color("SSE", p)));
                         });
                     }
-                    let col = if m.kind == 0 { p.fg2 } else if m.kind == 3 { RED } else { p.fg };
+                    let col = if m.kind == 0 { p.fg2 } else if m.kind == 3 { kit::bad_text(p) } else { p.fg };
                     ui.add(egui::Label::new(RichText::new(one).monospace().size(12.0).color(col)).truncate());
                 });
                 let row = resp.response.interact(egui::Sense::click());
@@ -6361,7 +6393,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                         ui.horizontal_top(|ui| {
                             let job = if pretty.trim_start().starts_with(['{', '[']) { json_job(&pretty, p) } else { egui::text::LayoutJob::simple(pretty.clone(), egui::FontId::monospace(12.5), p.fg, ui.available_width() - 30.0) };
                             ui.add(egui::Label::new(job).selectable(true));
-                            if kit::icon_btn(ui, p, "copy", "Copy").clicked() {
+                            if kit::icon_btn(ui, p, "copy", tr("Sao chép")).clicked() {
                                 ui.ctx().copy_text(m.text.clone());
                             }
                         });
@@ -6385,12 +6417,12 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
             let wait = tm["wait"].as_f64().unwrap_or(total);
             let dl = tm["download"].as_f64().unwrap_or(0.0);
             let rows: Vec<(&str, &str, Option<f64>, Color32)> = vec![
-                ("DNS lookup", "Looked up just before the request", dns, Color32::from_rgb(0x0e, 0x9f, 0x9a)),
-                ("Waiting (TTFB)", "Connect, TLS and the server's work, until the response headers", Some(wait), Color32::from_rgb(0xd2, 0x99, 0x22)),
-                ("Content download", "Reading the response body", Some(dl), Color32::from_rgb(0x2f, 0x6f, 0xe4)),
+                (tr("Tra DNS"), tr("Tra ngay trước khi gửi request"), dns, Color32::from_rgb(0x0e, 0x9f, 0x9a)),
+                (tr("Chờ (TTFB)"), tr("Kết nối, TLS và phần việc của máy chủ, tới khi có header phản hồi"), Some(wait), Color32::from_rgb(0xd2, 0x99, 0x22)),
+                (tr("Tải nội dung"), tr("Đọc body của phản hồi"), Some(dl), Color32::from_rgb(0x2f, 0x6f, 0xe4)),
             ];
             let span = rows.iter().filter_map(|x| x.2).sum::<f64>().max(1.0);
-            ui.label(RichText::new(format!("Total {total:.0} ms")).family(crate::theme::semibold()).size(14.0));
+            ui.label(RichText::new(tf(format!("Tổng {total:.0} ms"))).family(crate::theme::semibold()).size(14.0));
             ui.add_space(6.0);
             let mut x0 = 0.0;
             for (label, help, v, c) in rows {
@@ -6414,9 +6446,9 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
                 });
             }
             ui.add_space(2.0);
-            ui.label(RichText::new("The DNS time is measured on a separate lookup just before sending; when the system has the name cached it is close to 0.").size(11.0).color(p.fg3));
+            ui.label(RichText::new(tr("Thời gian DNS đo bằng một lần tra riêng ngay trước khi gửi; khi hệ thống đã nhớ tên này thì gần bằng 0.")).size(11.0).color(p.fg3));
         } else {
-            ui.label(RichText::new(format!("Total {total:.0} ms (send again for the breakdown)")).color(p.fg2));
+            ui.label(RichText::new(tf(format!("Tổng {total:.0} ms (gửi lại để xem chi tiết)"))).color(p.fg2));
         }
         ui.add_space(14.0);
         // This request across the history.
@@ -6426,9 +6458,9 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
             v.drain(..n.saturating_sub(60));
             v
         };
-        ui.label(RichText::new("This request over time").family(crate::theme::semibold()).size(14.0));
+        ui.label(RichText::new(tr("Request này qua thời gian")).family(crate::theme::semibold()).size(14.0));
         if runs.len() < 2 {
-            ui.label(RichText::new("Send it a few more times to see a chart of its response times.").size(12.0).color(p.fg3));
+            ui.label(RichText::new(tr("Gửi thêm vài lần để xem biểu đồ thời gian phản hồi.")).size(12.0).color(p.fg3));
             return;
         }
         let mut ms: Vec<u64> = runs.iter().map(|h| h.ms).collect();
@@ -6436,7 +6468,7 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
         let avg = ms.iter().sum::<u64>() as f64 / ms.len() as f64;
         let p95 = ms[((ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(ms.len() - 1)];
         ui.horizontal(|ui| {
-            for (k, v) in [("runs", ms.len().to_string()), ("min", format!("{} ms", ms[0])), ("avg", format!("{avg:.0} ms")), ("p95", format!("{p95} ms")), ("max", format!("{} ms", ms[ms.len() - 1]))] {
+            for (k, v) in [(tr("lần chạy"), ms.len().to_string()), ("min", format!("{} ms", ms[0])), ("avg", format!("{avg:.0} ms")), ("p95", format!("{p95} ms")), ("max", format!("{} ms", ms[ms.len() - 1]))] {
                 ui.label(RichText::new(k).size(11.5).color(p.fg3));
                 ui.label(RichText::new(v).size(12.5).family(crate::theme::semibold()));
                 ui.add_space(8.0);
@@ -6473,8 +6505,8 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
                 tip = Some(format!("{} · {}\n{} · {} ms", crate::apix::day_label(run.at, crate::apix::now_ms()), crate::apix::time_label(run.at), run.status, run.ms));
             }
         }
-        ui.painter().text(egui::pos2(plot.left(), rr.bottom()), egui::Align2::LEFT_BOTTOM, "older", egui::FontId::proportional(10.0), p.fg3);
-        ui.painter().text(egui::pos2(plot.right(), rr.bottom()), egui::Align2::RIGHT_BOTTOM, "newest", egui::FontId::proportional(10.0), p.fg3);
+        ui.painter().text(egui::pos2(plot.left(), rr.bottom()), egui::Align2::LEFT_BOTTOM, tr("cũ hơn"), egui::FontId::proportional(10.0), p.fg3);
+        ui.painter().text(egui::pos2(plot.right(), rr.bottom()), egui::Align2::RIGHT_BOTTOM, tr("mới nhất"), egui::FontId::proportional(10.0), p.fg3);
         if let Some(tip) = tip {
             chart.on_hover_text_at_pointer(tip);
         }
@@ -6486,7 +6518,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     let now = crate::apix::now_ms();
     let mut choices: Vec<(String, Value)> = vec![];
     if let Some(prev) = &t.prev {
-        choices.push((format!("Previous response in this tab · {} · {} ms", prev["status"], prev["ms"]), prev.clone()));
+        choices.push((tf(format!("Phản hồi trước trong tab này · {} · {} ms", prev["status"], prev["ms"])), prev.clone()));
     }
     let kept = crate::apix::keep_response(r);
     for h in hist.iter().rev().filter(|h| crate::apix::same_request(&h.req, &t.req)) {
@@ -6500,13 +6532,12 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
         }
     }
     if choices.is_empty() {
-        ui.add_space(10.0);
-        ui.label(RichText::new("Nothing to compare yet: send this request again (or open it from History) and the changes between the two responses show up here.").color(p.fg3));
+        kit::empty_state(ui, p, "compare", RichText::new(tr("Chưa có gì để so sánh")).family(crate::theme::semibold()), tr("Gửi lại request này (hoặc mở nó từ Lịch sử); thay đổi giữa hai phản hồi sẽ hiện ở đây."), |_| {});
         return;
     }
     t.diff_with = t.diff_with.min(choices.len() - 1);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Compare with").color(p.fg2));
+        ui.label(RichText::new(tr("So với")).color(p.fg2));
         egui::ComboBox::from_id_salt("diff-with").width(360.0).selected_text(&choices[t.diff_with].0).show_ui(ui, |ui| {
             for (k, (label, _)) in choices.iter().enumerate() {
                 if ui.selectable_label(t.diff_with == k, label).clicked() {
@@ -6527,13 +6558,13 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     let adds = lines.iter().filter(|x| x.0 == Op::Add).count();
     let dels = lines.iter().filter(|x| x.0 == Op::Del).count();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("+{adds}")).family(crate::theme::semibold()).color(GREEN));
-        ui.label(RichText::new(format!("−{dels}")).family(crate::theme::semibold()).color(RED));
-        ui.label(RichText::new("lines · JSON keys are sorted first, so only real changes show").size(11.5).color(p.fg3));
+        ui.label(RichText::new(format!("+{adds}")).family(crate::theme::semibold()).color(kit::ok_text(p)));
+        ui.label(RichText::new(format!("−{dels}")).family(crate::theme::semibold()).color(kit::bad_text(p)));
+        ui.label(RichText::new(tr("dòng · khoá JSON được sắp xếp trước, nên chỉ hiện thay đổi thật")).size(11.5).color(p.fg3));
     });
     ui.add_space(4.0);
     if adds + dels == 0 {
-        ui.label(RichText::new("The two responses are the same.").color(p.fg2));
+        ui.label(RichText::new(tr("Hai phản hồi giống nhau.")).color(p.fg2));
         return;
     }
     // Changed lines with 3 lines of context; long unchanged runs fold.
@@ -6560,7 +6591,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
                     while k < lines.len() && !near[k] {
                         k += 1;
                     }
-                    ui.label(RichText::new(format!("    ··· {} unchanged lines", k - start)).size(11.0).color(p.fg3));
+                    ui.label(RichText::new(tf(format!("    ··· {} dòng không đổi", k - start))).size(11.0).color(p.fg3));
                     continue;
                 }
                 let (o, l) = &lines[k];
@@ -6573,11 +6604,31 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
                 if bg != Color32::TRANSPARENT {
                     ui.painter().rect_filled(rr, 0.0, bg);
                 }
-                ui.painter().text(egui::pos2(rr.left() + 4.0, rr.center().y), egui::Align2::LEFT_CENTER, sign, font.clone(), if *o == Op::Add { GREEN } else if *o == Op::Del { RED } else { p.fg3 });
+                ui.painter().text(egui::pos2(rr.left() + 4.0, rr.center().y), egui::Align2::LEFT_CENTER, sign, font.clone(), if *o == Op::Add { kit::ok_text(p) } else if *o == Op::Del { kit::bad_text(p) } else { p.fg3 });
                 ui.painter().text(egui::pos2(rr.left() + 20.0, rr.center().y), egui::Align2::LEFT_CENTER, l, font.clone(), fg);
                 k += 1;
                 shown += 1;
             }
         });
     });
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    /// Method and status labels keep 4.5:1 on the page background of every built-in theme.
+    #[test]
+    fn method_and_status_colors_are_readable_in_every_theme() {
+        for p in crate::theme::PRESETS {
+            for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "WS", "SSE", "HEAD"] {
+                let c = crate::theme::contrast(method_color(m, p), p.bg);
+                assert!(c >= 4.5, "{m} on {}: {c:.2}", p.id);
+            }
+            for s in [200, 301, 404, 500] {
+                let c = crate::theme::contrast(status_color(s, p), p.bg);
+                assert!(c >= 4.5, "{s} on {}: {c:.2}", p.id);
+            }
+        }
+    }
 }
