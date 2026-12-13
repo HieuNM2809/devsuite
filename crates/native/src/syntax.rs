@@ -136,8 +136,12 @@ impl Lang {
         match name.as_str() {
             "cargo.lock" | "poetry.lock" | "uv.lock" | "pipfile" => return Lang::Toml,
             "composer.lock" | "flake.lock" | "pipfile.lock" | ".prettierrc" | ".eslintrc" | ".babelrc" => return Lang::Json,
-            "yarn.lock" => return Lang::Yaml,
+            "yarn.lock" | "pubspec.lock" | ".clang-format" | ".clang-tidy" | ".yamllint" => return Lang::Yaml,
+            ".swcrc" | ".jshintrc" | ".jscsrc" | ".stylelintrc" | ".watchmanconfig" => return Lang::Json,
             "jenkinsfile" => return Lang::Java,
+            "justfile" | ".justfile" => return Lang::Makefile,
+            "cmakelists.txt" | ".envrc" | "pkgbuild" | "apkbuild" => return Lang::Shell,
+            "build.bazel" | "workspace.bazel" | "module.bazel" | "tiltfile" | "sconstruct" | "sconscript" => return Lang::Python,
             _ => {}
         }
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -162,6 +166,21 @@ impl Lang {
             "tsv" | "tab" => Lang::Tsv,
             "pyi" | "bzl" | "star" => Lang::Python,
             "fish" | "ksh" => Lang::Shell,
+            // Close relatives colored with a sibling's rules (no lexer of their own yet).
+            "jl" | "nim" | "gd" | "pyx" | "pxd" => Lang::Python,
+            "ex" | "exs" | "cr" | "rake" | "gemspec" | "podspec" | "ru" => Lang::Ruby,
+            "pl" | "pm" | "cmake" | "bats" | "zsh-theme" | "ebuild" => Lang::Shell,
+            "zig" | "glsl" | "vert" | "frag" | "comp" | "geom" | "hlsl" | "fx" | "cginc" | "metal" | "m" => Lang::C,
+            "mm" | "ino" | "cu" | "cuh" | "ipp" | "inl" | "tpp" | "c++" | "h++" => Lang::Cpp,
+            "erb" | "ejs" | "hbs" | "handlebars" | "mustache" | "njk" | "jinja" | "jinja2" | "j2" | "twig" | "liquid" | "jsp" | "cshtml" | "razor" | "vbhtml" | "shtml" | "heex" | "leex" => Lang::Html,
+            "sass" | "styl" | "pcss" | "postcss" => Lang::Css,
+            "webmanifest" | "har" | "geojson" | "topojson" | "ndjson" | "jsonld" | "avsc" | "gltf" => Lang::Json,
+            "storyboard" | "xib" | "iml" | "kml" | "gpx" | "rss" | "atom" | "xlf" | "xliff" | "ps1xml" | "manifest" | "pom" | "drawio" | "fxml" | "xul" | "rdf" | "wxs" => Lang::Xml,
+            "service" | "socket" | "timer" | "desktop" | "reg" | "inf" | "cnf" | "url" | "prefs" => Lang::Ini,
+            "psrc" | "pssc" => Lang::PowerShell,
+            "tfstate" | "tfplan" => Lang::Json,
+            "nomad" => Lang::Hcl,
+            "rmd" | "qmd" => Lang::Markdown,
             "groovy" | "gradle" => Lang::Java,
             "mdx" => Lang::Markdown,
             "jsonl" | "ipynb" => Lang::Json,
@@ -221,6 +240,11 @@ impl Lang {
             "swift" => Lang::Swift,
             "dart" => Lang::Dart,
             "scala" => Lang::Scala,
+            "perl" => Lang::Shell,
+            "elixir" | "crystal" => Lang::Ruby,
+            "julia" => Lang::Python,
+            "groovy" => Lang::Java,
+            "kotlin" => Lang::Kotlin,
             _ => return None,
         })
     }
@@ -262,6 +286,14 @@ impl Lang {
             "apache" | "apacheconf" | "htaccess" | "nginxconf" => Lang::Nginx,
             "terraform" => Lang::Hcl,
             "rscript" => Lang::R,
+            "perl" => Lang::Shell,
+            "elixir" | "crystal" => Lang::Ruby,
+            "julia" | "starlark" | "bazel" | "gdscript" => Lang::Python,
+            "objc" | "objective-c" | "objectivec" | "glsl" | "hlsl" | "zig" => Lang::C,
+            "objcpp" | "objective-cpp" | "cuda" | "arduino" => Lang::Cpp,
+            "jinja" | "jinja2" | "django" | "handlebars" | "erb" | "twig" | "liquid" | "razor" | "blade" => Lang::Html,
+            "cmake" => Lang::Shell,
+            "groovy" | "gradle" => Lang::Java,
             "markdown" => Lang::Markdown,
             "mermaid" => Lang::Mermaid,
             "yaml" => Lang::Yaml,
@@ -303,15 +335,23 @@ pub struct Colors {
     /// Diff lines.
     add: Color32,
     del: Color32,
+    /// `\n`, `\x41`, `\u{1F600}` inside strings.
+    esc: Color32,
+    /// JS `/re/g` literals.
+    regex: Color32,
+    /// CSS selectors (`a`, `.class`, `#id`, `:hover`).
+    sel: Color32,
+    /// CSS property values (`red`, `block`, `#fff`).
+    cssval: Color32,
 }
 
 impl Colors {
     pub fn new(dark: bool, fg: Color32) -> Self {
         let h = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         if dark {
-            Colors { plain: fg, kw: h(0x569cd6), ctl: h(0xc586c0), string: h(0xce9178), comment: h(0x6a9955), number: h(0xb5cea8), typ: h(0x4ec9b0), func: h(0xdcdcaa), key: h(0x9cdcfe), tag: h(0x569cd6), attr: h(0x9cdcfe), punct: h(0xa8acb3), add: h(0x81b88b), del: h(0xf48771) }
+            Colors { plain: fg, kw: h(0x569cd6), ctl: h(0xc586c0), string: h(0xce9178), comment: h(0x6a9955), number: h(0xb5cea8), typ: h(0x4ec9b0), func: h(0xdcdcaa), key: h(0x9cdcfe), tag: h(0x569cd6), attr: h(0x9cdcfe), punct: h(0xa8acb3), add: h(0x81b88b), del: h(0xf48771), esc: h(0xd7ba7d), regex: h(0xd16969), sel: h(0xd7ba7d), cssval: h(0xce9178) }
         } else {
-            Colors { plain: fg, kw: h(0x0000ff), ctl: h(0xaf00db), string: h(0xa31515), comment: h(0x008000), number: h(0x098658), typ: h(0x267f99), func: h(0x795e26), key: h(0x0451a5), tag: h(0x800000), attr: h(0xe50000), punct: h(0x57606a), add: h(0x22863a), del: h(0xcb2431) }
+            Colors { plain: fg, kw: h(0x0000ff), ctl: h(0xaf00db), string: h(0xa31515), comment: h(0x008000), number: h(0x098658), typ: h(0x267f99), func: h(0x795e26), key: h(0x0451a5), tag: h(0x800000), attr: h(0xe50000), punct: h(0x57606a), add: h(0x22863a), del: h(0xcb2431), esc: h(0xee0000), regex: h(0x811f3f), sel: h(0x800000), cssval: h(0x0451a5) }
         }
     }
 }
@@ -379,10 +419,16 @@ struct Spec {
     lua_long: bool,
     /// PowerShell `@" … "@` here-strings.
     here_strings: bool,
+    /// Batch `%VAR%`, `%%i`, `%~dp0`, `!VAR!`, `:label` lines and `@echo`.
+    percent_vars: bool,
+    /// `'` between digits is a separator: C++14 `1'000'000`.
+    digit_quote: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Str {
+    /// Escapes still skip the next character but are not colored (Python `r"\d"`).
+    dim_esc: bool,
     /// Python f-string / C# `$"…"`: `{expr}` is code, `{{` is a literal brace.
     fmt: bool,
     /// No escape character.
@@ -412,7 +458,7 @@ fn spec(lang: Lang) -> Spec {
     const SLASH: &[&str] = &["//"];
     const HASH: &[&str] = &["#"];
     const CBLOCK: Option<(&str, &str)> = Some(("/*", "*/"));
-    let base = Spec { line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false, nested: false, esc: b'\\', raw: b"", raw_triple: false, raw_prefix: false, cs_strings: false, swift: false, lua_long: false, here_strings: false };
+    let base = Spec { line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false, nested: false, esc: b'\\', raw: b"", raw_triple: false, raw_prefix: false, cs_strings: false, swift: false, lua_long: false, here_strings: false, percent_vars: false, digit_quote: false };
     match lang {
         Lang::Rust => Spec {
             kw: &["as", "async", "const", "crate", "dyn", "enum", "extern", "false", "fn", "impl", "let", "mod", "move", "mut", "pub", "ref", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "where", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"],
@@ -433,7 +479,7 @@ fn spec(lang: Lang) -> Spec {
         Lang::Python => Spec {
             line: HASH,
             block: None,
-            kw: &["and", "as", "assert", "async", "class", "def", "del", "global", "is", "lambda", "nonlocal", "not", "or", "None", "True", "False", "self", "print"],
+            kw: &["and", "as", "assert", "async", "class", "def", "del", "global", "is", "lambda", "nonlocal", "not", "or", "None", "True", "False", "self", "cls"],
             triple: true,
             prefixes: &["r", "u", "b", "f", "rb", "br", "fr", "rf"],
             ..base
@@ -442,7 +488,7 @@ fn spec(lang: Lang) -> Spec {
         Lang::Java => Spec { kw: JAVA_KW, triple: true, ..base },
         Lang::CSharp => Spec { kw: JAVA_KW, triple: true, raw_triple: true, hash: Hash::Directive, cs_strings: true, ..base },
         Lang::Kotlin => Spec { kw: JAVA_KW, triple: true, raw_triple: true, interp: b"\"", interp_names: true, nested: true, ..base },
-        Lang::C | Lang::Cpp => Spec { kw: C_KW, hash: Hash::Directive, prefixes: &["L", "u", "U", "u8", "R", "LR", "uR", "UR", "u8R"], ..base },
+        Lang::C | Lang::Cpp => Spec { kw: C_KW, hash: Hash::Directive, digit_quote: true, prefixes: &["L", "u", "U", "u8", "R", "LR", "uR", "UR", "u8R"], ..base },
         Lang::Swift => Spec { kw: SWIFT_KW, quotes: b"\"", triple: true, hash: Hash::Directive, nested: true, swift: true, ..base },
         Lang::Dart => Spec { kw: DART_KW, triple: true, interp: b"\"'", interp_names: true, prefixes: &["r"], raw_prefix: true, nested: true, ..base },
         Lang::Scala => Spec { kw: SCALA_KW, triple: true, raw_triple: true, nested: true, ..base },
@@ -469,7 +515,7 @@ fn spec(lang: Lang) -> Spec {
             here_strings: true,
             ..base
         },
-        Lang::Batch => Spec { line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, esc: 0, ..base },
+        Lang::Batch => Spec { line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, esc: 0, percent_vars: true, ..base },
         // `#` is a MySQL comment only before a space: `#temp` is a T-SQL temp table.
         Lang::Sql => Spec { line: &["--", "# ", "#\t"], kw: SQL_KW, ci: true, types: false, ..base },
         Lang::GraphQl => Spec { line: HASH, block: None, quotes: b"\"", kw: GQL_KW, dollar_vars: true, triple: true, keys: b':', ..base },
@@ -562,11 +608,12 @@ fn line_end(b: &[u8], i: usize) -> usize {
     b[i..].iter().position(|&x| x == b'\n').map_or(b.len(), |k| i + k)
 }
 
-/// End of a number at `i`: `0xFF_u8`, `1_000`, `1.5e-3`, `2.0f64`, `10n`.
-fn number_end(b: &[u8], i: usize) -> usize {
+/// End of a number at `i`: `0xFF_u8`, `1_000`, `1.5e-3`, `2.0f64`, `10n`, `.5`; with `dq`, C++ `1'000`.
+fn number_end(b: &[u8], i: usize, dq: bool) -> usize {
     let n = b.len();
+    let sep = |j: usize| b[j] == b'_' || (dq && b[j] == b'\'' && j > i && b[j - 1].is_ascii_hexdigit() && b.get(j + 1).is_some_and(u8::is_ascii_hexdigit));
     let digits = |mut j: usize, hex: bool| {
-        while j < n && (b[j] == b'_' || if hex { b[j].is_ascii_hexdigit() } else { b[j].is_ascii_digit() }) {
+        while j < n && (sep(j) || if hex { b[j].is_ascii_hexdigit() } else { b[j].is_ascii_digit() }) {
             j += 1;
         }
         j
@@ -690,7 +737,13 @@ fn string(t: &str, i: usize, q: usize, s: &Spec, c: &Colors, o: &mut Out, st: St
                     continue;
                 }
             }
-            j += 2;
+            let e = escape_end(b, j, esc);
+            if !st.dim_esc {
+                o.push(seg, j, c.string);
+                o.push(j, e, c.esc);
+                seg = e;
+            }
+            j = e;
             continue;
         }
         if x == ch && (!triple || b[j..].starts_with(&[ch, ch, ch])) {
@@ -746,6 +799,78 @@ fn string(t: &str, i: usize, q: usize, s: &Spec, c: &Colors, o: &mut Out, st: St
     let j = j.min(n);
     o.push(seg, j, c.string);
     j
+}
+
+/// End of a Batch variable at `i`: `%%i`, `%1`, `%*`, `%~dp0`, `%NAME%`, `%PATH:a=b%`, `!NAME!`.
+fn batch_var_end(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    let ch = b[i];
+    if ch != b'%' && ch != b'!' {
+        return None;
+    }
+    let x = *b.get(i + 1)?;
+    if ch == b'%' {
+        if x == b'%' {
+            return b.get(i + 2).is_some_and(|y| y.is_ascii_alphabetic()).then_some(i + 3);
+        }
+        if x.is_ascii_digit() || x == b'*' {
+            return Some(i + 2);
+        }
+        if x == b'~' {
+            let mut j = i + 2;
+            while j < n && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            return Some(if j < n && b[j].is_ascii_digit() { j + 1 } else { j });
+        }
+    }
+    if !(x.is_ascii_alphabetic() || x == b'_') {
+        return None;
+    }
+    let body = b[i + 1..].iter().take(80).position(|&y| y == ch || y == b'\n' || y == b'"' || (ch == b'!' && y == b' '))?;
+    (b[i + 1 + body] == ch).then_some(i + 2 + body)
+}
+
+/// End of the escape sequence whose escape character is at `j`: `\n`, `\x41`, `\u00e9`,
+/// `\u{1F600}`, `\U0001F600`, `\N{DASH}`, `\012`, `` `n ``. Always past `j + 1`, on a char boundary.
+fn escape_end(b: &[u8], j: usize, esc: u8) -> usize {
+    let n = b.len();
+    let Some(&x) = b.get(j + 1) else { return n };
+    let hex = |from: usize, max: usize| from + b[from.min(n)..].iter().take(max).take_while(|y| y.is_ascii_hexdigit()).count();
+    // A line continuation `\` + CRLF.
+    let e = if x == b'\r' && b.get(j + 2) == Some(&b'\n') {
+        j + 3
+    } else if esc != b'\\' {
+        j + 1 + utf8_len(x)
+    } else {
+        match x {
+            b'x' => hex(j + 2, 2),
+            b'u' | b'N' if b.get(j + 2) == Some(&b'{') => b[j + 2..].iter().take(12).position(|&y| y == b'}' || y == b'\n' || y == b'"').filter(|&k| b[j + 2 + k] == b'}').map_or(j + 2, |k| j + 3 + k),
+            b'u' => hex(j + 2, 4),
+            b'U' => hex(j + 2, 8),
+            b'0'..=b'7' => j + 2 + b[j + 2..].iter().take(2).take_while(|y| (b'0'..=b'7').contains(y)).count(),
+            _ => j + 1 + utf8_len(x),
+        }
+    };
+    e.min(n)
+}
+
+/// Colors a quoted range `from..to` in `base`, its `\` escapes in the escape color.
+fn escaped(b: &[u8], from: usize, to: usize, base: Color32, c: &Colors, o: &mut Out) {
+    let mut seg = from;
+    let mut j = from + 1;
+    while j < to {
+        if b[j] == b'\\' {
+            let e = escape_end(b, j, b'\\').min(to);
+            o.push(seg, j, base);
+            o.push(j, e, c.esc);
+            seg = e;
+            j = e;
+        } else {
+            j += 1;
+        }
+    }
+    o.push(seg, to, base);
 }
 
 /// End of the line that closes a here-document started before `from` (the `EOF` line itself).
@@ -811,6 +936,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
     let mut i = start;
     // A here-document word seen on this line: its body starts on the next one.
     let mut heredoc: Option<(usize, usize)> = None;
+    let mut def_next = false;
     while i < n {
         let ch = b[i];
         if ch == b'\n' {
@@ -826,6 +952,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             i += 1;
             continue;
         }
+        let def = std::mem::replace(&mut def_next, false);
         // Lua `[[long string]]`, `[==[…]==]` and `--[[long comment]]`.
         if s.lua_long && (ch == b'[' || b[i..].starts_with(b"--[")) {
             let k = if ch == b'[' { i } else { i + 2 };
@@ -845,8 +972,9 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 continue;
             }
         }
-        // Line comment (not inside a word, so `a#b` in shells stays plain).
-        if s.line.iter().any(|l| starts_with_ci(&b[i..], l.as_bytes(), s.ci)) && (i == 0 || !ident_byte(b[i - 1]) || ch == b'/') {
+        // Line comment. In shells `a#b` is a word, and Batch `rem` needs a word start; elsewhere
+        // `x = 1# c` (Python, Ruby) and `x=1--c` (Lua, SQL) are comments.
+        if s.line.iter().any(|l| starts_with_ci(&b[i..], l.as_bytes(), s.ci) && (i == 0 || !ident_byte(b[i - 1]) || !((s.dollar_vars && l.starts_with('#')) || l.as_bytes()[0].is_ascii_alphabetic()))) {
             let end = line_end(b, i);
             o.push(i, end, c.comment);
             i = end;
@@ -858,7 +986,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             if b.get(k) == Some(&b'"') {
                 let pre = &b[i..k];
                 let verbatim = pre.contains(&b'@');
-                i = string(t, i, k, s, c, o, Str { fmt: pre.contains(&b'$'), raw: verbatim, ml: verbatim, plain: false });
+                i = string(t, i, k, s, c, o, Str { fmt: pre.contains(&b'$'), raw: verbatim, ml: verbatim, plain: false, dim_esc: false });
                 continue;
             }
         }
@@ -876,8 +1004,27 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         }
         if s.regex && ch == b'/' && regex_start(b, start, i) {
             if let Some(end) = regex_end(b, i) {
-                o.push(i, end, c.string);
+                o.push(i, end, c.regex);
                 i = end;
+                continue;
+            }
+        }
+        // Batch `%VAR%`, `%%i`, `%~dp0`, `%1`, `!VAR!`; `:label` lines; `@` before a command.
+        if s.percent_vars {
+            if let Some(end) = batch_var_end(b, i) {
+                o.push(i, end, c.key);
+                i = end;
+                continue;
+            }
+            if ch == b':' && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic()) && at_line_start(b, i) {
+                let end = line_end(b, i);
+                o.push(i, end, c.func);
+                i = end;
+                continue;
+            }
+            if ch == b'@' {
+                o.push(i, i + 1, c.punct);
+                i += 1;
                 continue;
             }
         }
@@ -896,8 +1043,9 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             i = j;
             continue;
         }
-        if ch.is_ascii_digit() && (i == 0 || !ident_byte(b[i - 1])) {
-            let j = number_end(b, i);
+        let dot_num = ch == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) && (i == 0 || !(ident_byte(b[i - 1]) || b[i - 1] == b'.'));
+        if (ch.is_ascii_digit() && (i == 0 || !ident_byte(b[i - 1]))) || dot_num {
+            let j = number_end(b, i, s.digit_quote);
             o.push(i, j, c.number);
             i = j;
             continue;
@@ -913,8 +1061,16 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         if s.heredoc && heredoc.is_none() && b[i..].starts_with(b"<<") {
             let mut k = i + 2;
             // PHP `<<<EOT`; shell `<<-EOF`; Ruby `<<~EOS`.
+            let triple = b.get(k) == Some(&b'<');
             if matches!(b.get(k), Some(b'-' | b'~' | b'<')) {
                 k += 1;
+            }
+            // Bash `cat <<< "TEXT"` is a here-string (one word), not a here-document: shells are
+            // the specs whose `'…'` strings are raw.
+            if triple && s.raw.contains(&b'\'') {
+                o.push(i, k, c.punct);
+                i = k;
+                continue;
             }
             // `cat << EOF` in shells; elsewhere `a << B` is a shift / append.
             while s.dollar_vars && k < n && b[k] == b' ' {
@@ -994,8 +1150,9 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 }
                 if s.quotes.contains(&b[j]) {
                     let fmt = word.bytes().any(|x| x | 0x20 == b'f');
-                    let raw = s.raw_prefix && word.bytes().any(|x| x | 0x20 == b'r');
-                    i = string(t, i, j, s, c, o, Str { fmt, raw, ml: false, plain: raw });
+                    let rawish = word.bytes().any(|x| x | 0x20 == b'r');
+                    let raw = s.raw_prefix && rawish;
+                    i = string(t, i, j, s, c, o, Str { fmt, raw, ml: false, plain: raw, dim_esc: rawish });
                     continue;
                 }
             }
@@ -1015,13 +1172,15 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 c.kw
             } else if is(CONTROL) && !s.kw.is_empty() {
                 c.ctl
-            } else if next == b'(' || (next == b'!' && matches!(after, b'(' | b'[' | b'{')) {
+            } else if def || next == b'(' || (next == b'!' && matches!(after, b'(' | b'[' | b'{')) {
                 c.func
             } else if s.types && word.as_bytes()[0].is_ascii_uppercase() {
                 c.typ
             } else {
                 c.plain
             };
+            // The name after `fn` / `def` / `function` is a function even before `<T>` or a newline.
+            def_next = color == c.kw && matches!(word, "fn" | "def" | "function" | "func" | "fun");
             o.push(i, j, color);
             i = j;
             continue;
@@ -1061,11 +1220,40 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 i = end;
                 continue;
             }
-            // Preprocessor lines `#include`, `#region` (only at a line start: JS `#private` stays code).
-            if s.hash == Hash::Directive && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic()) && at_line_start(b, i) {
-                let end = line_end(b, i);
-                o.push(i, end, c.typ);
-                i = end;
+            // Preprocessor directives `#include`, `# define`, `#region` (only at a line start: JS
+            // `#private` stays code). As in Dark+: the directive in control color, `<header>` as a
+            // string, the macro name in keyword color, the rest of the line as code (so a trailing
+            // `// comment` is a comment).
+            let ws = i + 1 + b[i + 1..].iter().take_while(|&&x| x == b' ' || x == b'\t').count();
+            if s.hash == Hash::Directive && b.get(ws).is_some_and(|x| x.is_ascii_alphabetic()) && at_line_start(b, i) {
+                let mut we = ws;
+                while we < n && ident_byte(b[we]) {
+                    we += 1;
+                }
+                o.push(i, we, c.ctl);
+                let le = line_end(b, we);
+                let k = we + b[we..le].iter().take_while(|&&x| x == b' ' || x == b'\t').count();
+                i = we;
+                match &t[ws..we] {
+                    "include" | "import" | "include_next" if b.get(k) == Some(&b'<') => {
+                        let e = b[k..le].iter().position(|&x| x == b'>').map_or(le, |p| k + p + 1);
+                        o.push(k, e, c.string);
+                        i = e;
+                    }
+                    "define" | "undef" | "ifdef" | "ifndef" => {
+                        let mut e = k;
+                        while e < le && ident_byte(b[e]) {
+                            e += 1;
+                        }
+                        o.push(k, e, if b.get(e) == Some(&b'(') { c.func } else { c.kw });
+                        i = e;
+                    }
+                    w @ ("error" | "warning" | "region" | "endregion") if b.get(k) != Some(&b'(') => {
+                        o.push(k, le, if w.ends_with("region") { c.plain } else { c.string });
+                        i = le;
+                    }
+                    _ => {}
+                }
                 continue;
             }
         }
@@ -1216,7 +1404,13 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
                 k += 1;
             }
             let is_key = k < n && (b[k] == b':' || (b[k] == b'=' && kind == Data::Toml));
-            o.push(i, j, if is_key { c.key } else { c.string });
+            let base = if is_key { c.key } else { c.string };
+            // `'…'` has no escapes in YAML and TOML.
+            if ch == b'"' {
+                escaped(b, i, j, base, c, o);
+            } else {
+                o.push(i, j, base);
+            }
             i = j;
             continue;
         }
@@ -1581,83 +1775,207 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
     }
 }
 
+/// Whether the CSS statement at `i` is a selector: a `{` comes before any `;` or `}` (strings and
+/// SCSS `#{…}` interpolation skipped).
+fn css_selector_ahead(b: &[u8], i: usize) -> bool {
+    let n = b.len();
+    let mut j = i;
+    while j < n {
+        match b[j] {
+            b'{' => return true,
+            b';' | b'}' => return false,
+            b'#' if b.get(j + 1) == Some(&b'{') => {
+                j = b[j..].iter().position(|&x| x == b'}').map_or(n, |k| j + k);
+            }
+            q @ (b'"' | b'\'') => {
+                j += 1;
+                while j < n && b[j] != q && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    false
+}
+
+/// CSS / SCSS / Less, colored like Dark+: selectors, property names, values, `@rules`,
+/// `!important`, `url(…)`, numbers with units, `#hex` colors and `//` comments (SCSS, Less).
 fn css(t: &str, start: usize, c: &Colors, o: &mut Out) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum M {
+        /// `a.b:hover > #id`
+        Sel,
+        /// A property name, before its `:`.
+        Prop,
+        /// After the property's `:`.
+        Val,
+        /// An `@media …` / `@include …` statement.
+        At,
+    }
     let b = t.as_bytes();
     let n = b.len();
     let mut depth = 0i32;
+    let mut m = M::Sel;
+    let mut stmt = true;
     let mut i = start;
     while i < n {
         let ch = b[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         if b[i..].starts_with(b"/*") {
             let end = t[i + 2..].find("*/").map(|k| i + 2 + k + 2).unwrap_or(n);
             o.push(i, end, c.comment);
             i = end;
             continue;
         }
-        if b[i..].starts_with(b"//") {
-            let end = t[i..].find('\n').map(|k| i + k).unwrap_or(n);
+        // `//` comments (SCSS, Less), but not inside `a://b`.
+        if b[i..].starts_with(b"//") && (i == start || b[i - 1].is_ascii_whitespace() || b"{};,".contains(&b[i - 1])) {
+            let end = line_end(b, i);
             o.push(i, end, c.comment);
             i = end;
             continue;
         }
-        if ch == b'"' || ch == b'\'' {
-            // `"a\"b"`: a backslash escapes the next character.
-            let mut j = i + 1;
-            while j < n && b[j] != ch && b[j] != b'\n' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
+        if stmt && !b"{};".contains(&ch) {
+            stmt = false;
+            m = if ch == b'@' {
+                M::At
+            } else if ch == b'$' || (depth > 0 && !css_selector_ahead(b, i)) {
+                M::Prop
+            } else {
+                M::Sel
+            };
+        }
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        match ch {
+            b'"' | b'\'' => {
+                let mut j = i + 1;
+                while j < n && b[j] != ch && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(n);
+                escaped(b, i, end, c.string, c, o);
+                i = end;
+                continue;
             }
-            let end = (j + 1).min(n);
-            o.push(i, end, c.string);
-            i = end;
-            continue;
+            b'{' | b'}' | b';' => {
+                depth += match ch {
+                    b'{' => 1,
+                    b'}' => -1,
+                    _ => 0,
+                };
+                o.push(i, i + 1, c.punct);
+                stmt = true;
+                i += 1;
+                continue;
+            }
+            b':' if m == M::Prop => {
+                o.push(i, i + 1, c.punct);
+                m = M::Val;
+                i += 1;
+                continue;
+            }
+            b'!' | b'@' if next.is_ascii_alphabetic() => {
+                let mut j = i + 1;
+                while j < n && (ident_byte(b[j]) || b[j] == b'-') {
+                    j += 1;
+                }
+                // `!important` in keyword color; `@media`, `@include` in control color; Less
+                // `@var` inside a value is a variable.
+                o.push(i, j, if ch == b'!' { c.kw } else if m == M::Val { c.key } else { c.ctl });
+                i = j;
+                continue;
+            }
+            // Attribute selectors `[type="text" i]`.
+            b'[' if m == M::Sel => {
+                o.push(i, i + 1, c.punct);
+                let mut j = i + 1;
+                let ns = j;
+                while j < n && (ident_byte(b[j]) || b[j] == b'-') {
+                    j += 1;
+                }
+                o.push(ns, j, c.attr);
+                i = j;
+                continue;
+            }
+            // SCSS `#{$x}` interpolation.
+            b'#' if next == b'{' => {
+                let close = b[i..].iter().position(|&x| x == b'}' || x == b'\n').map_or(n, |k| i + k);
+                o.push(i, i + 2, c.kw);
+                o.push(i + 2, close, c.key);
+                o.push(close, (close + 1).min(n), c.kw);
+                i = (close + 1).min(n);
+                continue;
+            }
+            _ => {}
         }
-        if ch == b'{' || ch == b'}' {
-            depth += if ch == b'{' { 1 } else { -1 };
-            o.push(i, i + 1, c.punct);
-            i += 1;
-            continue;
-        }
-        if ch == b'@' {
+        let sel = m == M::Sel;
+        if ch.is_ascii_digit() || (!sel && (ch == b'.' || ch == b'-') && next.is_ascii_digit()) || (!sel && ch == b'-' && next == b'.') {
             let mut j = i + 1;
-            while j < n && (ident_byte(b[j]) || b[j] == b'-') {
+            while j < n && (b[j].is_ascii_digit() || b[j] == b'.') {
                 j += 1;
             }
-            o.push(i, j, c.ctl);
-            i = j;
-            continue;
-        }
-        if depth > 0 && (ch.is_ascii_digit() || (ch == b'#' && i + 1 < n && b[i + 1].is_ascii_hexdigit())) {
-            let mut j = i + 1;
-            while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'.' || b[j] == b'%') {
+            // Units: `px`, `em`, `%`, `deg`.
+            while j < n && (b[j].is_ascii_alphabetic() || b[j] == b'%') {
                 j += 1;
             }
             o.push(i, j, c.number);
             i = j;
             continue;
         }
-        if ident_byte(ch) || ch == b'-' || ch == b'.' || ch == b'#' || ch == b'$' {
-            let mut j = i + 1;
-            while j < n && (ident_byte(b[j]) || b[j] == b'-') {
-                j += 1;
-            }
-            let mut k = j;
-            while k < n && b[k] == b' ' {
-                k += 1;
-            }
-            let color = if depth > 0 && k < n && b[k] == b':' {
-                c.key
-            } else if depth > 0 {
-                if k < n && b[k] == b'(' { c.func } else { c.string }
-            } else {
-                c.tag
-            };
-            o.push(i, j, color);
-            i = j;
+        // A word, with its prefix: `.class`, `#id`, `:hover`, `::before`, `%placeholder`, `$var`, `--x`.
+        let prefix = match ch {
+            b':' if sel => 1 + (next == b':') as usize,
+            b'.' | b'%' if sel => 1,
+            b'.' if m == M::Prop => 1,
+            b'#' | b'$' => 1,
+            _ => 0,
+        };
+        let mut j = i + prefix;
+        while j < n && (ident_byte(b[j]) || b[j] == b'-') {
+            j += 1;
+        }
+        let word = &t[i..j];
+        if j == i + prefix || word.bytes().all(|x| x == b'-') {
+            let w = utf8_len(ch);
+            o.push(i, (i + w).min(n), c.punct);
+            i += w;
             continue;
         }
-        let w = utf8_len(ch);
-        o.push(i, (i + w).min(n), c.punct);
-        i += w;
+        let mut k = j;
+        while k < n && b[k] == b' ' {
+            k += 1;
+        }
+        let call = b.get(j) == Some(&b'(');
+        // `url(//cdn/x.png)`: the unquoted address is a string.
+        if call && word.eq_ignore_ascii_case("url") {
+            let q = j + 1 + b[j + 1..].iter().take_while(|&&x| x == b' ').count();
+            if !matches!(b.get(q), Some(b'"' | b'\'')) {
+                if let Some(p) = b[q..line_end(b, q)].iter().position(|&x| x == b')') {
+                    o.push(i, j, c.func);
+                    o.push(j, j + 1, c.punct);
+                    o.push(j + 1, q + p, c.string);
+                    o.push(q + p, q + p + 1, c.punct);
+                    i = q + p + 1;
+                    continue;
+                }
+            }
+        }
+        let color = match m {
+            M::Sel => c.sel,
+            M::Prop if call => c.func,
+            M::Prop => c.attr,
+            _ if call => c.func,
+            _ if ch == b'$' || word.starts_with("--") => c.key,
+            M::At if b.get(k) == Some(&b':') => c.attr,
+            M::At if matches!(word, "and" | "not" | "only" | "or") => c.kw,
+            _ => c.cssval,
+        };
+        o.push(i, j, color);
+        i = j;
     }
 }
 
@@ -2110,7 +2428,7 @@ mod tests {
         assert_eq!(Lang::from_shebang("#!/usr/bin/env node\n"), Some(Lang::JavaScript));
         assert_eq!(Lang::from_shebang("#!/usr/bin/env -S deno run --allow-net\n"), Some(Lang::TypeScript));
         assert_eq!(Lang::from_shebang("#!/usr/bin/env pwsh\r\n"), Some(Lang::PowerShell));
-        assert_eq!(Lang::from_shebang("#!/usr/bin/perl"), None);
+        assert_eq!(Lang::from_shebang("#!/usr/bin/awk -f"), None);
         assert_eq!(Lang::from_shebang("echo no shebang"), None);
         assert_eq!(Lang::detect(Some(Path::new("deploy")), "#!/bin/bash\nset -e\n"), Lang::Shell);
         assert_eq!(Lang::detect(Some(Path::new("tool.py")), "#!/bin/bash\n"), Lang::Python);
@@ -2158,7 +2476,7 @@ mod tests {
     fn sections_cover_text_for_every_language() {
         let nasty = "x = \"unterminated ${a\n'é' r#\"raw é\"# `t ${ {}` /re[/]x/ 0x1F_u8 1e-3 $# $(A) ${B}\n<script>if (a < b) {}</script>{{ x }} {#if y}\n@@ -1,2 +1 @@\n-a\n+b\n<<EOF\nbody\nEOF\nk: |\n  v\n\"\"\"\nñ # z\n``` rust\nlet\n```\n,\"q\nq\",é";
         for l in Lang::ALL {
-            for src in [nasty, "", "\n", "'", "\"", "${", "#", "<", "---\n"] {
+            for src in [nasty, "", "\n", "'", "\"", "${", "#", "<", "---\n", "a{b:url(", "#{", "[x", "@m (", "\\", "\"\\", "\"\\u{", "\"\\x", "\"\\\r", "%~", "%%", "!x", "# define", "#include <", ".5", "1'", "<<<"] {
                 let j = run(src, l);
                 let mut at = 0;
                 for s in &j.sections {
@@ -2333,7 +2651,7 @@ mod tests {
         assert_eq!(color(sw, Lang::Swift, "greet"), c.func);
         assert_eq!(color(sw, Lang::Swift, "\"Hi"), c.string);
         assert_eq!(color(sw, Lang::Swift, "multi"), c.string);
-        assert_eq!(color(sw, Lang::Swift, "#if"), c.typ);
+        assert_eq!(color(sw, Lang::Swift, "#if"), c.ctl);
 
         let da = "final name = 'Bob';\nprint('Hi $name, ${name.length}');\n@override\n";
         assert_eq!(color(da, Lang::Dart, "final"), c.kw);
@@ -2420,7 +2738,7 @@ mod tests {
         let nested = "x = `${a ? `in ${b}` : '}'} end`";
         assert_eq!(color(nested, l, "end"), c.string);
         let re = "const r = /\"[a-z]+/g; const s = \"x\";";
-        assert_eq!(color(re, l, "[a-z]"), c.string);
+        assert_eq!(color(re, l, "[a-z]"), c.regex);
         assert_eq!(color_n(re, l, "const", 1), c.kw);
         assert_eq!(color("let x = a / b / c;", l, "b /"), FG);
         let cls = "class A { #n = 1; m() { return this.#n; } }";
@@ -2610,7 +2928,7 @@ mod tests {
         assert_eq!(color(rb, Lang::Ruby, "b}"), FG);
         assert_eq!(color(rb, Lang::Ruby, " c\""), c.string);
         assert_eq!(color(rb, Lang::Ruby, "# x"), c.comment);
-        assert_eq!(color("#include <stdio.h>\nint x;", Lang::C, "#include"), c.typ);
+        assert_eq!(color("#include <stdio.h>\nint x;", Lang::C, "#include"), c.ctl);
         assert_eq!(color("#include <stdio.h>\nint x;", Lang::C, "int"), c.kw);
         assert_eq!(color("var s = \"\"\"\n  text \"q\"\n  \"\"\";", Lang::Java, "text"), c.string);
     }
@@ -2662,7 +2980,7 @@ mod tests {
         assert_eq!(color("@class = 1", l, "@class"), c.func);
         let raw = "var r = \"\"\"\nC:\\ \"x\"\n\"\"\"; int y;";
         assert_eq!(color(raw, l, "int"), c.kw);
-        assert_eq!(color("#region Name\nclass A {}", l, "#region"), c.typ);
+        assert_eq!(color("#region Name\nclass A {}", l, "#region"), c.ctl);
     }
 
     #[test]
@@ -2790,9 +3108,9 @@ mod tests {
     fn css_string_escapes() {
         let c = cs();
         let src = ".a::before { content: \"\\\"\"; color: red; }";
-        assert_eq!(color(src, Lang::Css, "color"), c.key);
-        assert_eq!(color(src, Lang::Css, "red"), c.string);
-        assert_eq!(color("a { content: \"x\n} b { color: red }", Lang::Css, "b {"), c.tag);
+        assert_eq!(color(src, Lang::Css, "color"), c.attr);
+        assert_eq!(color(src, Lang::Css, "red"), c.cssval);
+        assert_eq!(color("a { content: \"x\n} b { color: red }", Lang::Css, "b {"), c.sel);
     }
 
     #[test]
@@ -2804,5 +3122,223 @@ mod tests {
         assert_eq!(color(src, l, "${yes"), c.kw);
         assert_eq!(color(src, l, "let"), c.kw);
         assert_eq!(color("const q = 'it\\'s'; let m = 2;", l, "2"), c.number);
+    }
+
+    #[test]
+    fn escapes_have_their_own_color() {
+        let c = cs();
+        let src = "let s = \"a\\nb \\u{1F600} \\x41z\";";
+        assert_eq!(color(src, Lang::Rust, "\\n"), c.esc);
+        assert_eq!(color(src, Lang::Rust, "b \\u"), c.string);
+        assert_eq!(color(src, Lang::Rust, "\\u{"), c.esc);
+        assert_eq!(color(src, Lang::Rust, "600}"), c.esc);
+        assert_eq!(color(src, Lang::Rust, "41z"), c.esc);
+        assert_eq!(color(src, Lang::Rust, "z\""), c.string);
+        // Python raw strings: `\d` is not an escape, but `\"` still does not close.
+        let py = "p = r\"\\d\\\"x\" ; s = \"\\t\" # c";
+        assert_eq!(color(py, Lang::Python, "\\d"), c.string);
+        assert_eq!(color(py, Lang::Python, "x\""), c.string);
+        assert_eq!(color(py, Lang::Python, "\\t"), c.esc);
+        assert_eq!(color(py, Lang::Python, "# c"), c.comment);
+        assert_eq!(color("s = \"\\N{DASH} x\"", Lang::Python, "H}"), c.esc);
+        assert_eq!(color("s = \"\\N{DASH} x\"", Lang::Python, " x"), c.string);
+        // Octal and PowerShell backtick escapes.
+        assert_eq!(color("char *s = \"\\0123\";", Lang::C, "3\""), c.string);
+        assert_eq!(color("char *s = \"\\0123\";", Lang::C, "12"), c.esc);
+        assert_eq!(color("$s = \"a`tb\"", Lang::PowerShell, "`t"), c.esc);
+        assert_eq!(color("$s = \"a`tb\"", Lang::PowerShell, "b\""), c.string);
+        // Template literals, JSON, YAML, TOML and CSS strings.
+        assert_eq!(color("x = `a\\n${b}`", Lang::JavaScript, "\\n"), c.esc);
+        assert_eq!(color("{\"k\\\"ey\": \"v\\u00e9\"}", Lang::Json, "\\\"ey"), c.esc);
+        assert_eq!(color("{\"k\\\"ey\": \"v\\u00e9\"}", Lang::Json, "ey"), c.key);
+        assert_eq!(color("{\"k\\\"ey\": \"v\\u00e9\"}", Lang::Json, "\\u00e9"), c.esc);
+        assert_eq!(color("a: \"x\\ty\"\nb: 'c\\d'", Lang::Yaml, "\\t"), c.esc);
+        assert_eq!(color("a: \"x\\ty\"\nb: 'c\\d'", Lang::Yaml, "\\d"), c.string);
+        assert_eq!(color("p = 'C:\\dir'\nq = \"\\n\"", Lang::Toml, "\\dir"), c.string);
+        assert_eq!(color("p = 'C:\\dir'\nq = \"\\n\"", Lang::Toml, "\\n"), c.esc);
+        assert_eq!(color("a::after { content: \"\\201C\"; }", Lang::Css, "\\201C"), c.esc);
+        // Go raw strings and C# verbatim strings have none.
+        assert_eq!(color("p := `a\\n`", Lang::Go, "\\n"), c.string);
+        assert_eq!(color("var p = @\"C:\\new\";", Lang::CSharp, "\\new"), c.string);
+        // Light theme escape color is Light+'s.
+        let light = Colors::new(false, FG);
+        assert_eq!(light.esc, Color32::from_rgb(0xee, 0, 0));
+    }
+
+    #[test]
+    fn comments_right_after_a_number_or_word() {
+        let c = cs();
+        assert_eq!(color("x = 1# note", Lang::Python, "# note"), c.comment);
+        assert_eq!(color("x = a# note", Lang::Ruby, "# note"), c.comment);
+        assert_eq!(color("local x=1--note", Lang::Lua, "--note"), c.comment);
+        assert_eq!(color("select 1--note", Lang::Sql, "--note"), c.comment);
+        // Shell words keep `#`, Batch `rem` needs a word start.
+        assert_eq!(color("echo a#b", Lang::Shell, "#b"), c.punct);
+        assert_eq!(color("set item rem", Lang::Batch, "rem"), FG);
+        assert_eq!(color("$a = 1 //c", Lang::Php, "//c"), c.comment);
+        assert_eq!(color("$a = $b//c", Lang::Php, "//c"), c.comment);
+    }
+
+    #[test]
+    fn numbers_with_separators_and_leading_dots() {
+        let c = cs();
+        let cpp = "int n = 1'000'000; char q = 'x';";
+        assert_eq!(color(cpp, Lang::Cpp, "000;"), c.number);
+        assert_eq!(color(cpp, Lang::Cpp, "'x'"), c.string);
+        assert_eq!(color("int h = 0xFF'FF;", Lang::C, "FF;"), c.number);
+        assert_eq!(color("x = .5 + a.b", Lang::JavaScript, ".5"), c.number);
+        assert_eq!(color("x = .5 + a.b", Lang::JavaScript, "b"), FG);
+        assert_eq!(color("for i in 0..5 {}", Lang::Rust, "5"), c.number);
+        assert_eq!(color("for i in 0..5 {}", Lang::Rust, ".5"), c.punct);
+        assert_eq!(color("v = 1_000.5e-3j", Lang::Python, "e-3j"), c.number);
+    }
+
+    #[test]
+    fn preprocessor_like_dark_plus() {
+        let c = cs();
+        let l = Lang::C;
+        let src = "#include <stdio.h>\n#  define MAX(a, b) ((a) > (b))\n#define N 10 // ten\n#endif /* x */\n#error stop here\nint x;";
+        assert_eq!(color(src, l, "#include"), c.ctl);
+        assert_eq!(color(src, l, "<stdio.h>"), c.string);
+        assert_eq!(color(src, l, "#  define"), c.ctl);
+        assert_eq!(color(src, l, "MAX"), c.func);
+        assert_eq!(color(src, l, "N 10"), c.kw);
+        assert_eq!(color(src, l, "10"), c.number);
+        assert_eq!(color(src, l, "// ten"), c.comment);
+        assert_eq!(color(src, l, "/* x */"), c.comment);
+        assert_eq!(color(src, l, "stop"), c.string);
+        assert_eq!(color(src, l, "int"), c.kw);
+        assert_eq!(color("#include \"my.h\"\n", l, "\"my.h\""), c.string);
+        assert_eq!(color("#region Big part\n#endregion\n", Lang::CSharp, "Big"), FG);
+        assert_eq!(color("#region Big part\n#endregion\n", Lang::CSharp, "#endregion"), c.ctl);
+    }
+
+    #[test]
+    fn function_names_after_def_keywords() {
+        let c = cs();
+        assert_eq!(color("fn parse<T>(x: T) {}", Lang::Rust, "parse"), c.func);
+        assert_eq!(color("fn parse<T>(x: T) {}", Lang::Rust, "T>"), c.typ);
+        assert_eq!(color("func (r *R) Name() {}", Lang::Go, "R)"), c.typ);
+        assert_eq!(color("function\n  go2() {}", Lang::JavaScript, "go2"), c.func);
+        assert_eq!(color("let f = function () {}; x", Lang::JavaScript, "x"), FG);
+    }
+
+    #[test]
+    fn shell_here_string_is_not_a_heredoc() {
+        let c = cs();
+        let src = "cat <<< \"HELLO\"\necho done";
+        assert_eq!(color(src, Lang::Shell, "echo"), c.kw);
+        assert_eq!(color(src, Lang::Shell, "HELLO"), c.string);
+        // PHP `<<<EOT` still is one.
+        let php = "$s = <<<EOT\nbody $x\nEOT;\necho 1;";
+        assert_eq!(color(php, Lang::Php, "body"), c.string);
+        assert_eq!(color(php, Lang::Php, "echo"), c.kw);
+    }
+
+    #[test]
+    fn batch_variables_and_labels() {
+        let c = cs();
+        let l = Lang::Batch;
+        let src = "@echo off\nset P=%~dp0\nfor %%f in (*.txt) do echo %%f %1 !N!\n:loop\necho %PATH:~0,5% 50%% ok!\ngoto :loop";
+        assert_eq!(color(src, l, "@"), c.punct);
+        assert_eq!(color(src, l, "echo off"), c.kw);
+        assert_eq!(color(src, l, "%~dp0"), c.key);
+        assert_eq!(color(src, l, "%%f in"), c.key);
+        assert_eq!(color(src, l, "%1"), c.key);
+        assert_eq!(color(src, l, "!N!"), c.key);
+        assert_eq!(color(src, l, ":loop"), c.func);
+        assert_eq!(color(src, l, "%PATH"), c.key);
+        assert_eq!(color(src, l, "5% "), c.key);
+        assert_eq!(color(src, l, "ok!"), FG);
+    }
+
+    #[test]
+    fn css_selectors_properties_and_values() {
+        let c = cs();
+        let l = Lang::Css;
+        let src = "a.btn:hover > #main, [type=\"text\"] {\n  color: #fff !important;\n  margin: -1px .5em 0;\n  background: url(//cdn.x/i.png) no-repeat;\n  --gap: 4px;\n  width: calc(var(--gap) * 2);\n}\n@media screen and (max-width: 600px) {\n  .card { display: none }\n}";
+        assert_eq!(color(src, l, "a.btn"), c.sel);
+        assert_eq!(color(src, l, ":hover"), c.sel);
+        assert_eq!(color(src, l, "#main"), c.sel);
+        assert_eq!(color(src, l, "type"), c.attr);
+        assert_eq!(color(src, l, "\"text\""), c.string);
+        assert_eq!(color(src, l, "color"), c.attr);
+        assert_eq!(color(src, l, "#fff"), c.cssval);
+        assert_eq!(color(src, l, "!important"), c.kw);
+        assert_eq!(color(src, l, "-1px"), c.number);
+        assert_eq!(color(src, l, ".5em"), c.number);
+        assert_eq!(color(src, l, "url"), c.func);
+        assert_eq!(color(src, l, "//cdn"), c.string);
+        assert_eq!(color(src, l, "no-repeat"), c.cssval);
+        assert_eq!(color(src, l, "--gap:"), c.attr);
+        assert_eq!(color(src, l, "calc"), c.func);
+        assert_eq!(color_n(src, l, "--gap", 1), c.key);
+        assert_eq!(color(src, l, "@media"), c.ctl);
+        assert_eq!(color(src, l, "screen"), c.cssval);
+        assert_eq!(color(src, l, "and"), c.kw);
+        assert_eq!(color(src, l, "max-width"), c.attr);
+        assert_eq!(color(src, l, "600px"), c.number);
+        assert_eq!(color(src, l, ".card"), c.sel);
+        assert_eq!(color(src, l, "display"), c.attr);
+        assert_eq!(color(src, l, "none"), c.cssval);
+        // SCSS: nested selectors, variables, `//` comments, interpolation.
+        let scss = "$main: #333;\n.nav {\n  // note\n  &:hover { color: $main; }\n  .item-#{$i} { width: 10% }\n}";
+        assert_eq!(color(scss, l, "$main:"), c.attr);
+        assert_eq!(color(scss, l, "// note"), c.comment);
+        assert_eq!(color(scss, l, ":hover"), c.sel);
+        assert_eq!(color_n(scss, l, "$main", 1), c.key);
+        assert_eq!(color(scss, l, "#{"), c.kw);
+        assert_eq!(color(scss, l, "width"), c.attr);
+        assert_eq!(color(scss, l, "10%"), c.number);
+        // Light+ property names are red, values blue.
+        let light = Colors::new(false, FG);
+        assert_eq!(light.attr, Color32::from_rgb(0xe5, 0, 0));
+        assert_eq!(light.cssval, Color32::from_rgb(0x04, 0x51, 0xa5));
+    }
+
+    #[test]
+    fn more_file_types() {
+        for (p, l) in [
+            ("Justfile", Lang::Makefile),
+            ("CMakeLists.txt", Lang::Shell),
+            ("toolchain.cmake", Lang::Shell),
+            ("BUILD.bazel", Lang::Python),
+            ("Tiltfile", Lang::Python),
+            ("main.jl", Lang::Python),
+            ("player.gd", Lang::Python),
+            ("mix.exs", Lang::Ruby),
+            ("app.gemspec", Lang::Ruby),
+            ("script.pl", Lang::Shell),
+            ("main.zig", Lang::C),
+            ("shader.frag", Lang::C),
+            ("View.m", Lang::C),
+            ("View.mm", Lang::Cpp),
+            ("kernel.cu", Lang::Cpp),
+            ("sketch.ino", Lang::Cpp),
+            ("page.erb", Lang::Html),
+            ("index.hbs", Lang::Html),
+            ("base.jinja2", Lang::Html),
+            ("Index.cshtml", Lang::Html),
+            ("style.sass", Lang::Css),
+            ("site.webmanifest", Lang::Json),
+            ("points.geojson", Lang::Json),
+            ("terraform.tfstate", Lang::Json),
+            ("Main.storyboard", Lang::Xml),
+            ("app.service", Lang::Ini),
+            ("my.cnf", Lang::Ini),
+            ("pubspec.lock", Lang::Yaml),
+            (".clang-format", Lang::Yaml),
+            ("report.Rmd", Lang::Markdown),
+            ("build.gradle", Lang::Java),
+            ("build.gradle.kts", Lang::Kotlin),
+        ] {
+            assert_eq!(lang(p), l, "{p}");
+        }
+        for (info, l) in [("perl", Lang::Shell), ("elixir", Lang::Ruby), ("julia", Lang::Python), ("objc", Lang::C), ("cuda", Lang::Cpp), ("jinja", Lang::Html), ("cmake", Lang::Shell), ("groovy", Lang::Java), ("scss", Lang::Css), ("hbs", Lang::Html)] {
+            assert_eq!(Lang::from_fence(info), l, "{info}");
+        }
+        assert_eq!(Lang::from_shebang("#!/usr/bin/env perl\n"), Some(Lang::Shell));
+        assert_eq!(Lang::from_shebang("#!/usr/bin/env elixir\n"), Some(Lang::Ruby));
+        assert_eq!(Lang::from_shebang("#!/usr/bin/env julia\n"), Some(Lang::Python));
     }
 }
