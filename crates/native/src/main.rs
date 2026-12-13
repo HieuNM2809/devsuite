@@ -529,6 +529,8 @@ struct App {
     /// Where popped-out windows are now; written into the settings when they are saved
     /// (the window builder keeps reading the saved place, so a move is never fought).
     popout_live: std::collections::BTreeMap<String, [f32; 4]>,
+    /// Pixels per point of the main window, for placing popped-out windows.
+    ppp: f32,
     /// A sidebar entry being dragged to a new place.
     drag: Option<Tool>,
     shortcuts: bool,
@@ -603,6 +605,7 @@ impl App {
             in_popout: None,
             focus_popout: None,
             popout_live: Default::default(),
+            ppp: 1.0,
             drag: None,
             shortcuts: panel == "shortcuts",
             shortcuts_q: String::new(),
@@ -1285,7 +1288,8 @@ impl App {
             .with_min_inner_size([520.0, 360.0])
             .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
         if let Some([x, y, w, h]) = self.settings.popout_rects.get(t.label()).copied() {
-            if w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite() {
+            // A monitor that was unplugged would leave the window off-screen: then the OS picks.
+            if w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite() && on_screen(x, y, w, self.ppp) {
                 b = b.with_position([x, y]).with_inner_size([w.max(520.0), h.max(360.0)]);
             }
         }
@@ -1318,13 +1322,15 @@ impl App {
                 ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
             }
             let top = self.settings.popout_top.contains(&t);
-            let builder = self.popout_builder(t, top);
+            // Shown again explicitly: while locked the window was hidden, and egui only sends
+            // a visibility change when the builder names one.
+            let builder = self.popout_builder(t, top).with_visible(true);
             let (closed, act) = ctx.clone().show_viewport_immediate(id, builder, |ui, _class| {
                 let p = self.palette;
                 let (closed, outer, inner) = ui.ctx().input(|i| (i.viewport().close_requested(), i.viewport().outer_rect, i.viewport().inner_rect));
                 // Remember where the window is, so it comes back there (saved with the settings).
                 if let (Some(o), Some(n)) = (outer, inner) {
-                    if n.width() > 100.0 && n.height() > 100.0 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)) {
+                    if n.width() > 100.0 && n.height() > 100.0 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false) || i.viewport().maximized.unwrap_or(false)) {
                         self.popout_live.insert(t.label().to_string(), [o.min.x, o.min.y, n.width(), n.height()]);
                     }
                 }
@@ -1802,6 +1808,7 @@ impl eframe::App for App {
         let p = self.palette;
         let mut actions = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
+        self.ppp = ctx.pixels_per_point();
         self.popouts_ui(&ctx, frame, &mut actions);
         kit::set_note_source(&ctx, self.settings.tool.label());
         if std::mem::take(&mut self.fade) {
@@ -1999,5 +2006,59 @@ mod shell_tests {
         let (size, text) = fit_label("A very long tool name", 52.0, measure);
         assert_eq!(size, 9.0);
         assert!(text.ends_with('…') && measure(&text, 9.0) <= 52.0);
+    }
+}
+
+
+/// Whether a window whose top-left corner is at (x, y) points, w points wide, keeps its title bar
+/// on the desktop as it is now (all monitors together), so it can still be grabbed.
+fn on_screen(x: f32, y: f32, w: f32, ppp: f32) -> bool {
+    match desktop_rect() {
+        Some([l, t, r, b]) => {
+            let ppp = if ppp > 0.0 { ppp } else { 1.0 };
+            let (l, t, r, b) = (l as f32 / ppp, t as f32 / ppp, r as f32 / ppp, b as f32 / ppp);
+            on_desktop(x, y, w, [l, t, r, b])
+        }
+        None => true,
+    }
+}
+
+/// At least 120 points of the title bar inside the desktop rectangle [left, top, right, bottom].
+fn on_desktop(x: f32, y: f32, w: f32, d: [f32; 4]) -> bool {
+    let [l, t, r, b] = d;
+    let visible = (x + w).min(r) - x.max(l);
+    visible >= 120.0f32.min(w) && y >= t - 4.0 && y <= b - 40.0
+}
+
+/// The virtual desktop (every monitor) in physical pixels.
+#[cfg(windows)]
+fn desktop_rect() -> Option<[i32; 4]> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+    let (x, y, w, h) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)) };
+    (w > 0 && h > 0).then_some([x, y, x + w, y + h])
+}
+
+#[cfg(not(windows))]
+fn desktop_rect() -> Option<[i32; 4]> {
+    None
+}
+
+#[cfg(test)]
+mod popout_place_tests {
+    use super::on_desktop;
+
+    #[test]
+    fn windows_off_the_desktop_are_not_restored() {
+        let d = [0.0, 0.0, 1920.0, 1080.0];
+        assert!(on_desktop(100.0, 100.0, 1100.0, d));
+        assert!(on_desktop(-900.0, 50.0, 1100.0, d), "200 points still on screen");
+        assert!(!on_desktop(2000.0, 100.0, 1100.0, d), "on a monitor that is gone");
+        assert!(!on_desktop(-1100.0, 100.0, 1100.0, d));
+        assert!(!on_desktop(100.0, 1070.0, 1100.0, d), "title bar below the screen");
+        assert!(!on_desktop(100.0, -300.0, 1100.0, d), "title bar above the screen");
     }
 }
