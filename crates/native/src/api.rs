@@ -2270,10 +2270,7 @@ fn env_toolbar(ui: &mut egui::Ui, p: &Palette, rows: &Value, mask: &mut bool) {
     let secrets = list.iter().filter(|r| r["key"].as_str().is_some_and(crate::apix::is_secret_key)).count();
     ui.horizontal(|ui| {
         ui.set_min_height(30.0);
-        ui.label(RichText::new(tf(format!("{n} biến"))).size(12.0).color(p.fg2));
-        if secrets > 0 {
-            ui.label(RichText::new(tf(format!("· {secrets} bí mật"))).size(12.0).color(p.fg3));
-        }
+        ui.label(RichText::new(tf(format!("{n} biến · {secrets} bí mật"))).size(12.0).color(p.fg2));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if kit::btn(ui, p, "copy", t("Sao chép dạng .env")).on_hover_text(t("Các biến đang bật, mỗi dòng TÊN=giá trị")).clicked() {
                 ui.ctx().copy_text(crate::apix::dotenv_text(rows));
@@ -5208,7 +5205,7 @@ fn shell_words(s: &str) -> Vec<String> {
 
 /// One line about an imported request: headers, body, auth and settings.
 fn curl_summary(req: &Value) -> String {
-    let mut parts = vec![crate::i18n::tf(format!("{} header", req["headers"].as_array().map_or(0, Vec::len)))];
+    let mut parts = vec![format!("{} header", req["headers"].as_array().map_or(0, Vec::len))];
     let body = &req["body"];
     match body["mode"].as_str().unwrap_or("none") {
         "raw" => parts.push(format!("body raw ({})", body["rawLang"].as_str().unwrap_or("text"))),
