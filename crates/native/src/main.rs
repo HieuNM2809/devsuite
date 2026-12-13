@@ -1206,7 +1206,7 @@ impl App {
         let Some((path, start, asked, done)) = self.shot.as_mut() else { return };
         if done.load(std::sync::atomic::Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if !*asked && start.elapsed().as_secs_f32() > std::env::var("DEVSUITE_NATIVE_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0) {
+        } else if !*asked && start.elapsed().as_secs_f32() > std::env::var("DEVSUITE_NATIVE_SHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0_f32).min(SHOT_MAX_SECS as f32 / 2.0) {
             *asked = true;
             let (path, done) = (path.clone(), done.clone());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
@@ -1938,13 +1938,26 @@ fn main() -> eframe::Result {
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && !shell::single_instance() {
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0])
-            .with_position(if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { egui::pos2(-4000.0, 100.0) } else { egui::pos2(80.0, 40.0) }),
-        ..Default::default()
-    };
+    let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
+    if shot {
+        // A screenshot run skips the lock, so it must never become a usable window: it takes no
+        // input, never takes focus, and ends by itself whatever happens.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(SHOT_MAX_SECS));
+            std::process::exit(3);
+        });
+    }
+    let mut viewport = egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0])
+        .with_position(if shot { egui::pos2(-4000.0, 100.0) } else { egui::pos2(80.0, 40.0) });
+    if shot {
+        viewport = viewport.with_mouse_passthrough(true).with_active(false).with_taskbar(false);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("DevSuite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
+
+/// The longest a screenshot run may live.
+const SHOT_MAX_SECS: u64 = 60;
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
