@@ -828,6 +828,12 @@ mod win {
         }
     }
 
+    /// A key sent by another program ends the word we know, unless it is a modifier (remapping
+    /// tools send those around real keys) or a key that means nothing (the mask of Alt menus).
+    fn foreign_key_ends_word(vk: u32) -> bool {
+        !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE8 | 0xFF)
+    }
+
     /// Keys that type a character other than a blank: digits, letters, the numpad, punctuation.
     fn types_char(code: u16) -> bool {
         matches!(code, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
@@ -1064,7 +1070,8 @@ mod win {
             return false;
         }
         // End of a word: expand an abbreviation, then type the key again after it.
-        let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || is_digit;
+        // A digit without Shift glues ("ko1", "vn2024" are codes); with Shift it is ! ( ) and the like.
+        let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || (is_digit && shift);
         let glued = std::mem::replace(&mut s.glued, types_char(code));
         s.sentence = vnengine::next_sentence(s.sentence, sentence_char(code, shift));
         if ends && s.cfg.macros_on && !glued {
@@ -1094,7 +1101,17 @@ mod win {
                 PROBE_SEEN.store(true, Ordering::SeqCst);
                 return LRESULT(1);
             }
-            if kb.dwExtraInfo != MAGIC && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+            if kb.dwExtraInfo != MAGIC && (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+                // Another program typed (a password manager, a remote or on-screen keyboard,
+                // another input method): the text before the caret is not the word we know any
+                // more. Left alone, the next mark would delete its characters.
+                if (w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN) && foreign_key_ends_word(kb.vkCode) {
+                    let mut s = lock();
+                    s.typer.reset();
+                    s.glued = false;
+                    s.sentence = vnengine::Sentence::Mid;
+                }
+            } else if kb.dwExtraInfo != MAGIC {
                 // A panic must not cross into Windows (that ends the whole app): the word is
                 // dropped and the key passes.
                 let eat = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(w.0 as u32, kb))).unwrap_or_else(|_| {
@@ -1438,6 +1455,17 @@ mod win {
         }
 
         #[test]
+        fn keys_sent_by_other_programs_end_the_word_except_modifiers() {
+            for vk in [0x41u32, 0x5A, 0x30, 0x08, 0x20, 0x0D, 0xE7, 0xBE, 0x25] {
+                assert!(foreign_key_ends_word(vk), "{vk:#x}");
+            }
+            // Shift, Ctrl, Alt (both sides), Caps Lock, Win, the mask keys.
+            for vk in [0x10u32, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xE8, 0xFF] {
+                assert!(!foreign_key_ends_word(vk), "{vk:#x}");
+            }
+        }
+
+        #[test]
         fn keys_that_type_a_character_glue_the_next_word() {
             for code in [0x30u16, 0x39, 0x41, 0x5A, 0x60, 0x6E, 0x6F, 0xBA, 0xBE, 0xBF, 0xC0, 0xDB, 0xDE, 0xE2] {
                 assert!(types_char(code), "{code:#x}");
@@ -1461,6 +1489,8 @@ pub struct VietkeyTab {
     stopped: bool,
     try_text: String,
     conv: String,
+    /// The converter's text before its last conversion (one step back).
+    conv_undo: Option<String>,
     new_app: String,
     /// The apps with a window, read when the picker is opened, and the picker's search.
     apps: Vec<String>,
@@ -1585,7 +1615,7 @@ fn own_exe() -> String {
 
 impl VietkeyTab {
     pub fn new() -> Self {
-        Self { try_text: String::new(), conv: crate::i18n::t("Gõ hoặc dán văn bản vào đây rồi bấm một nút bên dưới.").to_string(), ..Default::default() }
+        Self::default()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2334,41 +2364,71 @@ impl VietkeyTab {
 
     fn convert_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &Config) {
         card(ui, p, "Chuyển đổi văn bản", |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.conv).desired_rows(4).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut self.conv).desired_rows(4).desired_width(f32::INFINITY).hint_text(crate::i18n::t("Gõ hoặc dán văn bản vào đây rồi bấm một nút bên dưới.")));
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                let method = if c.method == Method::Telex { "Telex" } else { "VNI" };
-                let typed = crate::i18n::tf(format!("{method} → có dấu"));
-                if crate::kit::btn(ui, p, "keyboard", &typed).on_hover_text(crate::i18n::t("Đọc văn bản như phím gõ với cài đặt hiện tại (không gồm gõ tắt): Vieejt → Việt")).clicked() {
-                    let o = c.opts();
-                    self.conv = vnengine::simulate(&self.conv, &o, |_| None);
-                }
-                if crate::kit::btn(ui, p, "swap", crate::i18n::t("VIQR → Unicode")).on_hover_text("Vie^.t Nam → Việt Nam").clicked() {
-                    self.conv = vnengine::from_viqr(&self.conv);
-                }
-                if crate::kit::btn(ui, p, "swap", crate::i18n::t("Unicode → VIQR")).on_hover_text("Việt Nam → Vie^.t Nam").clicked() {
-                    self.conv = vnengine::to_viqr(&self.conv);
-                }
+            // What a button made of the text; it replaces the text and can be taken back once.
+            let mut out: Option<String> = None;
+            let empty = self.conv.is_empty();
+            ui.add_enabled_ui(!empty, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let method = if c.method == Method::Telex { "Telex" } else { "VNI" };
+                    let typed = crate::i18n::tf(format!("{method} → có dấu"));
+                    if crate::kit::btn(ui, p, "keyboard", &typed).on_hover_text(crate::i18n::t("Đọc văn bản như phím gõ với cài đặt hiện tại (không gồm gõ tắt): Vieejt → Việt")).clicked() {
+                        out = Some(vnengine::simulate(&self.conv, &c.opts(), |_| None));
+                    }
+                    if crate::kit::btn(ui, p, "swap", crate::i18n::t("VIQR → Unicode")).on_hover_text("Vie^.t Nam → Việt Nam").clicked() {
+                        out = Some(vnengine::from_viqr(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "swap", crate::i18n::t("Unicode → VIQR")).on_hover_text("Việt Nam → Vie^.t Nam").clicked() {
+                        out = Some(vnengine::to_viqr(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "swap", crate::i18n::t("Tổ hợp → dựng sẵn"))
+                        .on_hover_text(crate::i18n::t("Ghép dấu rời (chữ chép từ macOS, một số trang web) vào chữ cái: tìm kiếm và so sánh mới khớp"))
+                        .clicked()
+                    {
+                        out = Some(vnengine::compose(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "swap", crate::i18n::t("Dựng sẵn → tổ hợp")).on_hover_text(crate::i18n::t("Tách dấu thành ký tự rời (Unicode tổ hợp, NFD)")).clicked() {
+                        out = Some(vnengine::decompose(&self.conv));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Bỏ dấu")).clicked() {
+                        out = Some(vnengine::strip_marks(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("VIẾT HOA")).clicked() {
+                        out = Some(self.conv.to_uppercase());
+                    }
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("viết thường")).clicked() {
+                        out = Some(self.conv.to_lowercase());
+                    }
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Viết Hoa Đầu Từ")).clicked() {
+                        out = Some(vnengine::title_case(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "copy", crate::i18n::t("Chép")).clicked() {
+                        ui.ctx().copy_text(self.conv.clone());
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép"));
+                    }
+                    if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                        out = Some(String::new());
+                    }
+                });
             });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if crate::kit::btn(ui, p, "edit", crate::i18n::t("Bỏ dấu")).clicked() {
-                    self.conv = vnengine::strip_marks(&self.conv);
+            if let Some(text) = self.conv_undo.as_ref() {
+                ui.add_space(4.0);
+                let tip = crate::i18n::tf(format!("Trả lại văn bản trước lần chuyển cuối ({} ký tự)", text.chars().count()));
+                if crate::kit::btn(ui, p, "history", crate::i18n::t("Hoàn tác")).on_hover_text(tip).clicked() {
+                    self.conv = self.conv_undo.take().unwrap_or_default();
                 }
-                if crate::kit::btn(ui, p, "edit", crate::i18n::t("VIẾT HOA")).clicked() {
-                    self.conv = self.conv.to_uppercase();
+            }
+            if let Some(text) = out {
+                if text == self.conv {
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::t("Văn bản không đổi."));
+                } else {
+                    self.conv_undo = Some(std::mem::replace(&mut self.conv, text));
                 }
-                if crate::kit::btn(ui, p, "edit", crate::i18n::t("viết thường")).clicked() {
-                    self.conv = self.conv.to_lowercase();
-                }
-                if crate::kit::btn(ui, p, "edit", crate::i18n::t("Viết Hoa Đầu Từ")).clicked() {
-                    self.conv = vnengine::title_case(&self.conv);
-                }
-                if crate::kit::btn(ui, p, "copy", crate::i18n::t("Chép")).clicked() {
-                    ui.ctx().copy_text(self.conv.clone());
-                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép"));
-                }
-            });
+            }
         });
     }
 }
