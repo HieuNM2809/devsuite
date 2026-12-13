@@ -361,6 +361,36 @@ struct Spec {
     dash_words: bool,
     /// `/re/flags` literals (JS, TS).
     regex: bool,
+    /// Block comments nest: `/* a /* b */ c */` (Rust, Swift, Kotlin, Scala, Dart).
+    nested: bool,
+    /// The escape character inside strings (`\`, PowerShell `` ` ``); 0 = none (Batch).
+    esc: u8,
+    /// Quotes whose strings have no escapes: Go `` `raw` ``, shell `'…'`.
+    raw: &'static [u8],
+    /// `"""` strings have no escapes (Kotlin, Scala, C# raw literals).
+    raw_triple: bool,
+    /// String prefixes make raw strings with no escapes or interpolation (Dart `r'…'`).
+    raw_prefix: bool,
+    /// C# `@"verbatim"`, `$"interpolated {x}"`, `$@"…"`.
+    cs_strings: bool,
+    /// Swift `"\(expr)"` interpolation and `#"raw"#` strings.
+    swift: bool,
+    /// Lua `[[long strings]]`, `[==[…]==]` and `--[[long comments]]`.
+    lua_long: bool,
+    /// PowerShell `@" … "@` here-strings.
+    here_strings: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Str {
+    /// Python f-string / C# `$"…"`: `{expr}` is code, `{{` is a literal brace.
+    fmt: bool,
+    /// No escape character.
+    raw: bool,
+    /// May span lines.
+    ml: bool,
+    /// No interpolation.
+    plain: bool,
 }
 
 const C_KW: &[&str] = &["auto", "char", "const", "double", "enum", "extern", "float", "inline", "int", "long", "register", "short", "signed", "sizeof", "static", "struct", "typedef", "union", "unsigned", "void", "volatile", "bool", "true", "false", "NULL", "nullptr", "class", "namespace", "template", "typename", "public", "private", "protected", "virtual", "override", "new", "delete", "this", "operator", "using", "constexpr", "auto", "include", "define", "ifdef", "ifndef", "endif", "pragma"];
@@ -382,7 +412,7 @@ fn spec(lang: Lang) -> Spec {
     const SLASH: &[&str] = &["//"];
     const HASH: &[&str] = &["#"];
     const CBLOCK: Option<(&str, &str)> = Some(("/*", "*/"));
-    let base = Spec { line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false };
+    let base = Spec { line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false, nested: false, esc: b'\\', raw: b"", raw_triple: false, raw_prefix: false, cs_strings: false, swift: false, lua_long: false, here_strings: false };
     match lang {
         Lang::Rust => Spec {
             kw: &["as", "async", "const", "crate", "dyn", "enum", "extern", "false", "fn", "impl", "let", "mod", "move", "mut", "pub", "ref", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "where", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"],
@@ -390,6 +420,7 @@ fn spec(lang: Lang) -> Spec {
             multiline_strings: true,
             prefixes: &["r", "b", "br", "c", "cr"],
             hash: Hash::Attr,
+            nested: true,
             ..base
         },
         Lang::JavaScript | Lang::TypeScript => Spec {
@@ -407,19 +438,20 @@ fn spec(lang: Lang) -> Spec {
             prefixes: &["r", "u", "b", "f", "rb", "br", "fr", "rf"],
             ..base
         },
-        Lang::Go => Spec { kw: &["chan", "const", "defer", "func", "go", "interface", "map", "package", "range", "struct", "type", "var", "nil", "true", "false", "string", "int", "int64", "int32", "uint", "byte", "rune", "bool", "error", "float64", "any", "fallthrough"], quotes: b"\"'`", ..base },
-        Lang::Java | Lang::CSharp => Spec { kw: JAVA_KW, triple: true, hash: if lang == Lang::CSharp { Hash::Directive } else { Hash::Off }, ..base },
-        Lang::Kotlin => Spec { kw: JAVA_KW, triple: true, interp: b"\"", interp_names: true, ..base },
-        Lang::C | Lang::Cpp => Spec { kw: C_KW, hash: Hash::Directive, ..base },
-        Lang::Swift => Spec { kw: SWIFT_KW, quotes: b"\"", triple: true, hash: Hash::Directive, ..base },
-        Lang::Dart => Spec { kw: DART_KW, triple: true, interp: b"\"'", interp_names: true, prefixes: &["r"], ..base },
-        Lang::Scala => Spec { kw: SCALA_KW, triple: true, ..base },
+        Lang::Go => Spec { kw: &["chan", "const", "defer", "func", "go", "interface", "map", "package", "range", "struct", "type", "var", "nil", "true", "false", "string", "int", "int64", "int32", "uint", "byte", "rune", "bool", "error", "float64", "any", "fallthrough"], quotes: b"\"'`", raw: b"`", ..base },
+        Lang::Java => Spec { kw: JAVA_KW, triple: true, ..base },
+        Lang::CSharp => Spec { kw: JAVA_KW, triple: true, raw_triple: true, hash: Hash::Directive, cs_strings: true, ..base },
+        Lang::Kotlin => Spec { kw: JAVA_KW, triple: true, raw_triple: true, interp: b"\"", interp_names: true, nested: true, ..base },
+        Lang::C | Lang::Cpp => Spec { kw: C_KW, hash: Hash::Directive, prefixes: &["L", "u", "U", "u8", "R", "LR", "uR", "UR", "u8R"], ..base },
+        Lang::Swift => Spec { kw: SWIFT_KW, quotes: b"\"", triple: true, hash: Hash::Directive, nested: true, swift: true, ..base },
+        Lang::Dart => Spec { kw: DART_KW, triple: true, interp: b"\"'", interp_names: true, prefixes: &["r"], raw_prefix: true, nested: true, ..base },
+        Lang::Scala => Spec { kw: SCALA_KW, triple: true, raw_triple: true, nested: true, ..base },
         Lang::R => Spec { line: HASH, block: None, kw: R_KW, types: false, ..base },
-        Lang::Php => Spec { line: &["//", "#"], kw: &["abstract", "array", "as", "class", "clone", "const", "declare", "echo", "extends", "final", "function", "global", "implements", "include", "include_once", "instanceof", "interface", "isset", "list", "namespace", "new", "null", "print", "private", "protected", "public", "require", "require_once", "static", "trait", "true", "false", "unset", "var", "fn", "self", "parent", "php"], dollar_vars: true, interp: b"\"", interp_names: true, ..base },
-        Lang::Ruby => Spec { line: HASH, block: None, kw: &["alias", "and", "begin", "class", "def", "defined?", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "self", "super", "true", "false", "undef", "ensure", "require", "attr_accessor", "puts"], interp: b"\"`", sigil: b'#', ..base },
-        Lang::Lua => Spec { line: &["--"], block: Some(("--[[", "]]")), kw: &["and", "function", "local", "nil", "not", "or", "repeat", "true", "false", "self", "require"], types: false, ..base },
-        Lang::Shell => Spec { line: HASH, block: None, kw: SHELL_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, ..base },
-        Lang::Dockerfile => Spec { line: HASH, block: None, kw: DOCKER_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, ..base },
+        Lang::Php => Spec { line: &["//", "#"], kw: &["abstract", "array", "as", "class", "clone", "const", "declare", "echo", "extends", "final", "function", "global", "implements", "include", "include_once", "instanceof", "interface", "isset", "list", "namespace", "new", "null", "print", "private", "protected", "public", "require", "require_once", "static", "trait", "true", "false", "unset", "var", "fn", "self", "parent", "php"], dollar_vars: true, interp: b"\"", interp_names: true, heredoc: true, ..base },
+        Lang::Ruby => Spec { line: HASH, block: Some(("=begin", "\n=end")), heredoc: true, kw: &["alias", "and", "begin", "class", "def", "defined?", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "self", "super", "true", "false", "undef", "ensure", "require", "attr_accessor", "puts"], interp: b"\"`", sigil: b'#', ..base },
+        Lang::Lua => Spec { line: &["--"], block: None, lua_long: true, kw: &["and", "function", "local", "nil", "not", "or", "repeat", "true", "false", "self", "require"], types: false, ..base },
+        Lang::Shell => Spec { line: HASH, block: None, kw: SHELL_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
+        Lang::Dockerfile => Spec { line: HASH, block: None, kw: DOCKER_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
         Lang::Makefile => Spec { line: HASH, block: None, kw: MAKE_KW, dollar_vars: true, types: false, ..base },
         Lang::PowerShell => Spec {
             line: HASH,
@@ -430,9 +462,14 @@ fn spec(lang: Lang) -> Spec {
             multiline_strings: true,
             types: false,
             dash_words: true,
+            esc: b'`',
+            raw: b"'",
+            interp: b"\"",
+            interp_names: true,
+            here_strings: true,
             ..base
         },
-        Lang::Batch => Spec { line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, ..base },
+        Lang::Batch => Spec { line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, esc: 0, ..base },
         // `#` is a MySQL comment only before a space: `#temp` is a T-SQL temp table.
         Lang::Sql => Spec { line: &["--", "# ", "#\t"], kw: SQL_KW, ci: true, types: false, ..base },
         Lang::GraphQl => Spec { line: HASH, block: None, quotes: b"\"", kw: GQL_KW, dollar_vars: true, triple: true, keys: b':', ..base },
@@ -575,13 +612,18 @@ fn char_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// The `}` closing an interpolation whose inside starts at `from` (nested braces and strings skipped).
 fn brace_end(b: &[u8], from: usize, multiline: bool) -> Option<usize> {
+    group_end(b, from, multiline, b'{', b'}')
+}
+
+/// The `close` byte ending a group whose inside starts at `from` (nested groups and strings skipped).
+fn group_end(b: &[u8], from: usize, multiline: bool, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = from;
     while j < b.len() {
         match b[j] {
-            b'{' => depth += 1,
-            b'}' if depth == 0 => return Some(j),
-            b'}' => depth -= 1,
+            x if x == open => depth += 1,
+            x if x == close && depth == 0 => return Some(j),
+            x if x == close => depth -= 1,
             b'\n' if !multiline => return None,
             q @ (b'"' | b'\'' | b'`') => {
                 j += 1;
@@ -621,19 +663,33 @@ fn dollar_end(b: &[u8], i: usize, ci: bool) -> usize {
 }
 
 /// A string whose color starts at `i` (a prefix like `f` included) and whose quote is at `q`;
-/// returns its end. `fmt`: Python f-string, `{expr}` is code.
-fn string(t: &str, i: usize, q: usize, s: &Spec, c: &Colors, o: &mut Out, fmt: bool) -> usize {
+/// returns its end.
+fn string(t: &str, i: usize, q: usize, s: &Spec, c: &Colors, o: &mut Out, st: Str) -> usize {
     let b = t.as_bytes();
     let n = b.len();
     let ch = b[q];
+    let fmt = st.fmt;
     let triple = s.triple && (ch == b'"' || ch == b'\'') && b[q..].starts_with(&[ch, ch, ch]);
-    let multiline = triple || s.multiline_strings || ch == b'`';
-    let interp = s.interp.contains(&ch);
+    let multiline = triple || s.multiline_strings || ch == b'`' || st.ml;
+    let interp = !st.plain && s.interp.contains(&ch);
+    let esc = if st.raw || s.raw.contains(&ch) || (triple && s.raw_triple) { 0 } else { s.esc };
     let mut seg = i;
     let mut j = q + if triple { 3 } else { 1 };
     while j < n {
         let x = b[j];
-        if x == b'\\' {
+        if esc != 0 && x == esc {
+            // Swift `\(expr)`: the expression as code.
+            if s.swift && b.get(j + 1) == Some(&b'(') {
+                if let Some(close) = group_end(b, j + 2, multiline, b'(', b')') {
+                    o.push(seg, j, c.string);
+                    o.push(j, j + 2, c.kw);
+                    code(&t[..close], j + 2, s, c, o);
+                    o.push(close, close + 1, c.kw);
+                    seg = close + 1;
+                    j = close + 1;
+                    continue;
+                }
+            }
             j += 2;
             continue;
         }
@@ -697,7 +753,8 @@ fn heredoc_end(t: &str, from: usize, word: &str) -> usize {
     let mut p = from;
     for line in t[from..].split_inclusive('\n') {
         let end = p + line.len();
-        if line.trim() == word {
+        // PHP closes with `EOT;` or `EOT,`.
+        if line.trim().trim_end_matches([';', ',', ')']) == word {
             return if line.ends_with('\n') { end - 1 } else { end };
         }
         p = end;
@@ -769,10 +826,20 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             i += 1;
             continue;
         }
-        // Block comment.
+        // Lua `[[long string]]`, `[==[…]==]` and `--[[long comment]]`.
+        if s.lua_long && (ch == b'[' || b[i..].starts_with(b"--[")) {
+            let k = if ch == b'[' { i } else { i + 2 };
+            if let Some(end) = lua_long_end(t, k) {
+                o.push(i, end, if ch == b'[' { c.string } else { c.comment });
+                i = end;
+                continue;
+            }
+        }
+        // Block comment (Ruby `=begin` only at a line start).
         if let Some((open, close)) = s.block {
-            if b[i..].starts_with(open.as_bytes()) {
-                let end = t[i + open.len()..].find(close).map(|k| i + open.len() + k + close.len()).unwrap_or(n);
+            if b[i..].starts_with(open.as_bytes()) && (ch != b'=' || at_line_start(b, i)) {
+                let from = i + open.len();
+                let end = if s.nested { nested_end(b, from, open.as_bytes(), close.as_bytes()) } else { t[from..].find(close).map(|k| from + k + close.len()).unwrap_or(n) };
                 o.push(i, end, c.comment);
                 i = end;
                 continue;
@@ -785,8 +852,26 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             i = end;
             continue;
         }
+        // C# `@"verbatim"`, `$"{interpolated}"`, `$@"…"`.
+        if s.cs_strings && (ch == b'@' || ch == b'$') {
+            let k = i + b[i..].iter().take(4).take_while(|&&x| x == b'@' || x == b'$').count();
+            if b.get(k) == Some(&b'"') {
+                let pre = &b[i..k];
+                let verbatim = pre.contains(&b'@');
+                i = string(t, i, k, s, c, o, Str { fmt: pre.contains(&b'$'), raw: verbatim, ml: verbatim, plain: false });
+                continue;
+            }
+        }
+        // PowerShell `@" … "@` here-strings: the closing `"@` starts a line.
+        if s.here_strings && ch == b'@' && matches!(b.get(i + 1), Some(b'"' | b'\'')) {
+            let close = [b'\n', b[i + 1], b'@'];
+            let end = b[i + 2..].windows(3).position(|w| w == close).map_or(n, |k| i + 2 + k + 3);
+            o.push(i, end, c.string);
+            i = end;
+            continue;
+        }
         if s.quotes.contains(&ch) {
-            i = string(t, i, i, s, c, o, false);
+            i = string(t, i, i, s, c, o, Str::default());
             continue;
         }
         if s.regex && ch == b'/' && regex_start(b, start, i) {
@@ -827,10 +912,12 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         }
         if s.heredoc && heredoc.is_none() && b[i..].starts_with(b"<<") {
             let mut k = i + 2;
-            if matches!(b.get(k), Some(b'-' | b'~')) {
+            // PHP `<<<EOT`; shell `<<-EOF`; Ruby `<<~EOS`.
+            if matches!(b.get(k), Some(b'-' | b'~' | b'<')) {
                 k += 1;
             }
-            while k < n && b[k] == b' ' {
+            // `cat << EOF` in shells; elsewhere `a << B` is a shift / append.
+            while s.dollar_vars && k < n && b[k] == b' ' {
                 k += 1;
             }
             let quoted = matches!(b.get(k), Some(b'\'' | b'"'));
@@ -870,19 +957,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 if s.hash == Hash::Attr && raw {
                     let h = b[j..].iter().take_while(|&&x| x == b'#').count();
                     if b.get(j + h) == Some(&b'"') {
-                        let mut k = j + h + 1;
-                        let end = loop {
-                            match t[k..].find('"') {
-                                None => break n,
-                                Some(p) => {
-                                    let q = k + p + 1;
-                                    if b[q..].len() >= h && b[q..q + h].iter().all(|&x| x == b'#') {
-                                        break q + h;
-                                    }
-                                    k = q;
-                                }
-                            }
-                        };
+                        let end = hashed_end(t, j + h + 1, h);
                         o.push(i, end, c.string);
                         i = end;
                         continue;
@@ -905,9 +980,22 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                         continue;
                     }
                 }
+                // C++ `R"delim( … )delim"`.
+                if s.hash == Hash::Directive && word.ends_with('R') && b[j] == b'"' {
+                    let ds = j + 1;
+                    if let Some(p) = b[ds..].iter().take(17).position(|&x| x == b'(') {
+                        let close = format!("){}\"", &t[ds..ds + p]);
+                        let body = ds + p + 1;
+                        let end = t[body..].find(&close).map_or(n, |k| body + k + close.len());
+                        o.push(i, end, c.string);
+                        i = end;
+                        continue;
+                    }
+                }
                 if s.quotes.contains(&b[j]) {
                     let fmt = word.bytes().any(|x| x | 0x20 == b'f');
-                    i = string(t, i, j, s, c, o, fmt);
+                    let raw = s.raw_prefix && word.bytes().any(|x| x | 0x20 == b'r');
+                    i = string(t, i, j, s, c, o, Str { fmt, raw, ml: false, plain: raw });
                     continue;
                 }
             }
@@ -939,6 +1027,16 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             continue;
         }
         if ch == b'#' {
+            // Swift `#"raw \ string"#`.
+            if s.swift {
+                let h = b[i..].iter().take_while(|&&x| x == b'#').count();
+                if b.get(i + h) == Some(&b'"') {
+                    let end = hashed_end(t, i + h + 1, h);
+                    o.push(i, end, c.string);
+                    i = end;
+                    continue;
+                }
+            }
             // Rust attributes `#[…]` / `#![…]`, nested brackets included.
             if s.hash == Hash::Attr && matches!(b.get(i + 1), Some(b'[' | b'!')) {
                 let mut depth = 0i32;
@@ -975,6 +1073,60 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         o.push(i, (i + w).min(n), if ch.is_ascii_punctuation() { c.punct } else { c.plain });
         i += w;
     }
+}
+
+/// End of a `"…"###` raw string whose body starts at `from` (Rust `r#"…"#`, Swift `#"…"#`).
+fn hashed_end(t: &str, from: usize, h: usize) -> usize {
+    let b = t.as_bytes();
+    let mut k = from;
+    loop {
+        match t[k..].find('"') {
+            None => return b.len(),
+            Some(p) => {
+                let q = k + p + 1;
+                if b[q..].len() >= h && b[q..q + h].iter().all(|&x| x == b'#') {
+                    return q + h;
+                }
+                k = q;
+            }
+        }
+    }
+}
+
+/// End of a block comment whose inside starts at `from`, counting nested `open`s.
+fn nested_end(b: &[u8], from: usize, open: &[u8], close: &[u8]) -> usize {
+    let mut depth = 1usize;
+    let mut j = from;
+    while j < b.len() {
+        if b[j..].starts_with(close) {
+            j += close.len();
+            depth -= 1;
+            if depth == 0 {
+                return j;
+            }
+        } else if b[j..].starts_with(open) {
+            j += open.len();
+            depth += 1;
+        } else {
+            j += 1;
+        }
+    }
+    b.len()
+}
+
+/// End of a Lua long bracket `[==[ … ]==]` opening at `k`, or None when `k` is not one.
+fn lua_long_end(t: &str, k: usize) -> Option<usize> {
+    let b = t.as_bytes();
+    if b.get(k) != Some(&b'[') {
+        return None;
+    }
+    let level = b[k + 1..].iter().take_while(|&&x| x == b'=').count();
+    if b.get(k + 1 + level) != Some(&b'[') {
+        return None;
+    }
+    let body = k + level + 2;
+    let close = format!("]{}]", "=".repeat(level));
+    Some(t[body..].find(&close).map_or(b.len(), |p| body + p + close.len()))
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -1449,7 +1601,12 @@ fn css(t: &str, start: usize, c: &Colors, o: &mut Out) {
             continue;
         }
         if ch == b'"' || ch == b'\'' {
-            let end = t[i + 1..].find(ch as char).map(|k| i + 1 + k + 1).unwrap_or(n);
+            // `"a\"b"`: a backslash escapes the next character.
+            let mut j = i + 1;
+            while j < n && b[j] != ch && b[j] != b'\n' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(n);
             o.push(i, end, c.string);
             i = end;
             continue;
@@ -2456,5 +2613,196 @@ mod tests {
         assert_eq!(color("#include <stdio.h>\nint x;", Lang::C, "#include"), c.typ);
         assert_eq!(color("#include <stdio.h>\nint x;", Lang::C, "int"), c.kw);
         assert_eq!(color("var s = \"\"\"\n  text \"q\"\n  \"\"\";", Lang::Java, "text"), c.string);
+    }
+    #[test]
+    fn nested_block_comments() {
+        let c = cs();
+        let src = "/* a /* b */ still */ let x = 1;";
+        assert_eq!(color(src, Lang::Rust, "still"), c.comment);
+        assert_eq!(color(src, Lang::Rust, "let"), c.kw);
+        for l in [Lang::Swift, Lang::Kotlin, Lang::Scala, Lang::Dart] {
+            assert_eq!(color(src, l, "still"), c.comment, "{l:?}");
+        }
+        // C, Java, JS do not nest: the first `*/` closes.
+        assert_eq!(color("/* a /* b */ int x;", Lang::C, "int"), c.kw);
+        assert_eq!(color("/* a /* b */ var x;", Lang::JavaScript, "var"), c.kw);
+        // Unterminated nesting runs to the end without panicking.
+        assert_eq!(color("/* /* */ x", Lang::Rust, "x"), c.comment);
+    }
+
+    #[test]
+    fn go_raw_strings() {
+        let c = cs();
+        let l = Lang::Go;
+        let src = "p := `C:\\dir\\`\nfmt.Println(\"a\\\"b\", p)";
+        assert_eq!(color(src, l, "C:"), c.string);
+        assert_eq!(color(src, l, "Println"), c.func);
+        assert_eq!(color(src, l, "b\""), c.string);
+        assert_eq!(color(src, l, ", p"), c.punct);
+        assert_eq!(color("x := `a\nb` + 1", l, "b`"), c.string);
+        assert_eq!(color("r := '\\''; n := 2", l, "2"), c.number);
+    }
+
+    #[test]
+    fn csharp_verbatim_and_interpolated_strings() {
+        let c = cs();
+        let l = Lang::CSharp;
+        let src = "var p = @\"C:\\temp\\\"; var n = 1;";
+        assert_eq!(color(src, l, "temp"), c.string);
+        assert_eq!(color_n(src, l, "var", 1), c.kw);
+        assert_eq!(color(src, l, "1;"), c.number);
+        assert_eq!(color("var q = @\"say \"\"hi\"\"\"; int k;", l, "int"), c.kw);
+        let i = "var s = $\"Hi {user.Name}, {{literal}} {n + 1}\";";
+        assert_eq!(color(i, l, "$\"Hi"), c.string);
+        assert_eq!(color(i, l, "{user"), c.kw);
+        assert_eq!(color(i, l, "user"), FG);
+        assert_eq!(color(i, l, "literal"), c.string);
+        assert_eq!(color(i, l, "1}"), c.number);
+        assert_eq!(color("var v = $@\"C:\\{dir}\\\"; int z;", l, "int"), c.kw);
+        assert_eq!(color("@class = 1", l, "@class"), c.func);
+        let raw = "var r = \"\"\"\nC:\\ \"x\"\n\"\"\"; int y;";
+        assert_eq!(color(raw, l, "int"), c.kw);
+        assert_eq!(color("#region Name\nclass A {}", l, "#region"), c.typ);
+    }
+
+    #[test]
+    fn java_kotlin_strings() {
+        let c = cs();
+        assert_eq!(color("String s = \"a\\\"b\"; int x;", Lang::Java, "int"), c.kw);
+        assert_eq!(color("char q = '\\''; int y;", Lang::Java, "int"), c.kw);
+        let kt = "val p = \"\"\"C:\\\"\"\"\nval n = \"$x\"";
+        assert_eq!(color_n(kt, Lang::Kotlin, "val", 1), c.kw);
+        assert_eq!(color(kt, Lang::Kotlin, "$x"), c.key);
+        assert_eq!(color("val t = \"\"\"a ${b} c\"\"\"", Lang::Kotlin, "${"), c.kw);
+    }
+
+    #[test]
+    fn cpp_raw_strings() {
+        let c = cs();
+        let l = Lang::Cpp;
+        let src = "auto s = R\"x(a \")\" // no)x\"; int n = 1;";
+        assert_eq!(color(src, l, "// no"), c.string);
+        assert_eq!(color(src, l, "int"), c.kw);
+        assert_eq!(color("auto t = u8R\"(C:\\)\"; int m;", l, "int"), c.kw);
+        assert_eq!(color("auto w = L\"wide\"; int k;", l, "wide"), c.string);
+        assert_eq!(color("auto w = L\"wide\"; int k;", l, "int"), c.kw);
+        assert_eq!(color("int R = 2;", l, "R"), c.typ);
+    }
+
+    #[test]
+    fn swift_interpolation_and_raw() {
+        let c = cs();
+        let l = Lang::Swift;
+        let src = "let s = \"Hi \\(user.name + 1)!\"";
+        assert_eq!(color(src, l, "\"Hi"), c.string);
+        assert_eq!(color(src, l, "\\("), c.kw);
+        assert_eq!(color(src, l, "user"), FG);
+        assert_eq!(color(src, l, "1)"), c.number);
+        assert_eq!(color(src, l, ")!"), c.kw);
+        assert_eq!(color(src, l, "!\""), c.string);
+        let raw = "let r = #\"C:\\ \"q\" \\(no)\"#; let z = 2";
+        assert_eq!(color(raw, l, "no"), c.string);
+        assert_eq!(color_n(raw, l, "let", 1), c.kw);
+        assert_eq!(color(raw, l, "2"), c.number);
+        assert_eq!(color("let x = \"a\\nb\"", l, "b\""), c.string);
+    }
+
+    #[test]
+    fn dart_raw_strings() {
+        let c = cs();
+        let l = Lang::Dart;
+        let src = "var p = r'C:\\'; var n = '$x';";
+        assert_eq!(color_n(src, l, "var", 1), c.kw);
+        assert_eq!(color(src, l, "$x"), c.key);
+        assert_eq!(color("var q = r'$y'; int k;", l, "$y"), c.string);
+    }
+
+    #[test]
+    fn php_strings_and_heredoc() {
+        let c = cs();
+        let l = Lang::Php;
+        let src = "<?php\n$s = \"Hi $name\";\n$t = <<<EOT\nbody $x # no\nEOT;\necho 'C:\\\\';\n# c\n";
+        assert_eq!(color(src, l, "$s"), c.key);
+        assert_eq!(color(src, l, "$name"), c.key);
+        assert_eq!(color(src, l, "<<<EOT"), c.ctl);
+        assert_eq!(color(src, l, "body"), c.string);
+        assert_eq!(color(src, l, "# no"), c.string);
+        assert_eq!(color(src, l, "echo"), c.kw);
+        assert_eq!(color(src, l, "# c"), c.comment);
+    }
+
+    #[test]
+    fn ruby_block_comments_and_heredoc() {
+        let c = cs();
+        let l = Lang::Ruby;
+        let src = "=begin\ndef not_code\n=end\ndef f\n  sql = <<~SQL\n    SELECT 1 # no\n  SQL\n  items << VALUE\nend\n";
+        assert_eq!(color(src, l, "not_code"), c.comment);
+        assert_eq!(color_n(src, l, "def", 1), c.kw);
+        assert_eq!(color(src, l, "<<~SQL"), c.ctl);
+        assert_eq!(color(src, l, "SELECT"), c.string);
+        assert_eq!(color(src, l, "# no"), c.string);
+        assert_eq!(color(src, l, "VALUE"), c.typ);
+        assert_eq!(color("x =begin_y", l, "begin_y"), FG);
+    }
+
+    #[test]
+    fn lua_long_strings_and_comments() {
+        let c = cs();
+        let l = Lang::Lua;
+        let src = "--[==[ a ]] still ]==]\nlocal s = [[x -- y]]\nlocal t = a[1] -- c\nlocal u = [=[ ]] ]=] .. 'q'";
+        assert_eq!(color(src, l, "still"), c.comment);
+        assert_eq!(color(src, l, "local"), c.kw);
+        assert_eq!(color(src, l, "-- y"), c.string);
+        assert_eq!(color(src, l, "1]"), c.number);
+        assert_eq!(color(src, l, "-- c"), c.comment);
+        assert_eq!(color(src, l, "]] ]=]"), c.string);
+        assert_eq!(color(src, l, ".."), c.punct);
+        assert_eq!(color("--[ not long\nx = 1", l, "1"), c.number);
+        assert_eq!(color("--[[ open", l, "open"), c.comment);
+    }
+
+    #[test]
+    fn shell_powershell_batch_quotes() {
+        let c = cs();
+        let sh = "echo 'C:\\' # c\nls";
+        assert_eq!(color(sh, Lang::Shell, "# c"), c.comment);
+        assert_eq!(color("echo 'no $x'", Lang::Shell, "$x"), c.string);
+        assert_eq!(color("RUN echo 'C:\\' && ls # c", Lang::Dockerfile, "# c"), c.comment);
+        assert_eq!(color("cat << EOF\nbody\nEOF\n", Lang::Shell, "body"), c.string);
+
+        let l = Lang::PowerShell;
+        let ps = "$p = \"C:\\Users\\\"; $n = 1 # c";
+        assert_eq!(color(ps, l, "$n"), c.key);
+        assert_eq!(color(ps, l, "# c"), c.comment);
+        assert_eq!(color("$s = \"a`\"b $name\"; $z", l, "$name"), c.key);
+        assert_eq!(color("$s = \"a`\"b $name\"; $z", l, "b "), c.string);
+        assert_eq!(color("$q = 'it''s $no'", l, "$no"), c.string);
+        let here = "$h = @\"\nline \"quoted\" # x\n\"@\nWrite-Host $h";
+        assert_eq!(color(here, l, "# x"), c.string);
+        assert_eq!(color(here, l, "quoted"), c.string);
+        assert_eq!(color(here, l, "Write-Host"), FG);
+        assert_eq!(color("<# block\ncomment #>\n$a", l, "comment"), c.comment);
+
+        assert_eq!(color("echo \"C:\\dir\\\" & set X=1", Lang::Batch, "set"), c.kw);
+    }
+
+    #[test]
+    fn css_string_escapes() {
+        let c = cs();
+        let src = ".a::before { content: \"\\\"\"; color: red; }";
+        assert_eq!(color(src, Lang::Css, "color"), c.key);
+        assert_eq!(color(src, Lang::Css, "red"), c.string);
+        assert_eq!(color("a { content: \"x\n} b { color: red }", Lang::Css, "b {"), c.tag);
+    }
+
+    #[test]
+    fn typescript_template_with_escapes() {
+        let c = cs();
+        let l = Lang::TypeScript;
+        let src = "const s: string = `a \\` \\${no} ${yes}`; let n = 1;";
+        assert_eq!(color(src, l, "no"), c.string);
+        assert_eq!(color(src, l, "${yes"), c.kw);
+        assert_eq!(color(src, l, "let"), c.kw);
+        assert_eq!(color("const q = 'it\\'s'; let m = 2;", l, "2"), c.number);
     }
 }
