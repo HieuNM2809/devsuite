@@ -137,6 +137,15 @@ fn postman_auth(a: &Value) -> Value {
             let at = get(&a["apikey"], "in");
             json!({ "type": "apikey", "apikey": { "key": get(&a["apikey"], "key"), "value": get(&a["apikey"], "value"), "in": if at.is_empty() { "header".to_string() } else { at } } })
         }
+        "oauth2" => {
+            let o = &a["oauth2"];
+            let grant = if get(o, "grant_type") == "password_credentials" { "password" } else { "client_credentials" };
+            let client_auth = if get(o, "client_authentication") == "body" { "body" } else { "header" };
+            json!({ "type": "oauth2", "oauth2": {
+                "grant": grant, "clientAuth": client_auth, "accessTokenUrl": get(o, "accessTokenUrl"), "clientId": get(o, "clientId"),
+                "clientSecret": get(o, "clientSecret"), "scope": get(o, "scope"), "username": get(o, "username"), "password": get(o, "password"),
+                "accessToken": get(o, "accessToken") } })
+        }
         "" => json!({ "type": "inherit" }),
         _ => json!({ "type": "none" }),
     }
@@ -197,6 +206,183 @@ fn postman_item(it: &Value) -> Value {
     }
     r["auth"] = if q["auth"].is_object() { postman_auth(&q["auth"]) } else { json!({ "type": "inherit" }) };
     r
+}
+
+/// Postman's `[{ key, value, type }]` list of auth settings.
+fn pm_auth_list(pairs: &[(&str, &str)]) -> Value {
+    Value::Array(pairs.iter().map(|(k, v)| json!({ "key": k, "value": v, "type": "string" })).collect())
+}
+
+/// An auth setting in Postman's shape; None for "inherit" (Postman leaves it out).
+fn auth_to_postman(a: &Value) -> Option<Value> {
+    let s = |kind: &str, field: &str| a[kind][field].as_str().unwrap_or("").to_string();
+    Some(match a["type"].as_str().unwrap_or("inherit") {
+        "none" => json!({ "type": "noauth" }),
+        "bearer" => json!({ "type": "bearer", "bearer": pm_auth_list(&[("token", &s("bearer", "token"))]) }),
+        "basic" => json!({ "type": "basic", "basic": pm_auth_list(&[("username", &s("basic", "username")), ("password", &s("basic", "password"))]) }),
+        "apikey" => {
+            let at = s("apikey", "in");
+            json!({ "type": "apikey", "apikey": pm_auth_list(&[("key", &s("apikey", "key")), ("value", &s("apikey", "value")), ("in", if at.is_empty() { "header" } else { &at })]) })
+        }
+        "oauth2" => {
+            let grant = if s("oauth2", "grant") == "password" { "password_credentials" } else { "client_credentials" };
+            let client_auth = if s("oauth2", "clientAuth") == "body" { "body" } else { "header" };
+            let mut rows: Vec<(&str, String)> = vec![("grant_type", grant.into()), ("client_authentication", client_auth.into())];
+            for k in ["accessTokenUrl", "clientId", "clientSecret", "scope", "username", "password", "accessToken"] {
+                rows.push((k, s("oauth2", k)));
+            }
+            let pairs: Vec<(&str, &str)> = rows.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            json!({ "type": "oauth2", "oauth2": pm_auth_list(&pairs) })
+        }
+        _ => return None,
+    })
+}
+
+/// Key/value rows in Postman's shape (`disabled` instead of `enabled`).
+fn pm_rows(rows: &Value, with_desc: bool) -> Value {
+    Value::Array(
+        rows.as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|r| r["key"].as_str().is_some_and(|k| !k.is_empty()) || r["value"].as_str().is_some_and(|v| !v.is_empty()))
+            .map(|r| {
+                let mut o = json!({ "key": text_of(&r["key"]), "value": text_of(&r["value"]) });
+                if r["enabled"].as_bool() == Some(false) {
+                    o["disabled"] = json!(true);
+                }
+                if with_desc && r["description"].as_str().is_some_and(|d| !d.is_empty()) {
+                    o["description"] = r["description"].clone();
+                }
+                o
+            })
+            .collect(),
+    )
+}
+
+/// A URL in Postman's object shape: raw, protocol, host and path parts, query and path variables.
+fn pm_url(req: &Value) -> Value {
+    let raw = req["url"].as_str().unwrap_or("");
+    let mut u = json!({ "raw": raw });
+    let base = raw.split(['?', '#']).next().unwrap_or("");
+    let rest = match base.split_once("://") {
+        Some((proto, r)) if !proto.is_empty() && proto.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            u["protocol"] = json!(proto);
+            r
+        }
+        _ => base,
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            u["port"] = json!(port);
+            h
+        }
+        _ => host,
+    };
+    if !host.is_empty() {
+        // A {{variable}} host stays whole; a name splits at its dots.
+        u["host"] = if host.contains("{{") { json!([host]) } else { Value::Array(host.split('.').map(|h| json!(h)).collect()) };
+    }
+    if !path.is_empty() {
+        u["path"] = Value::Array(path.split('/').map(|s| json!(s)).collect());
+    }
+    let q = pm_rows(&req["params"], true);
+    if q.as_array().is_some_and(|a| !a.is_empty()) {
+        u["query"] = q;
+    }
+    let pv = pm_rows(&req["pathVars"], true);
+    if pv.as_array().is_some_and(|a| !a.is_empty()) {
+        u["variable"] = pv;
+    }
+    u
+}
+
+fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
+    let name = node["name"].as_str().unwrap_or("").to_string();
+    match node["type"].as_str().unwrap_or("request") {
+        "folder" | "collection" => {
+            let mut f = json!({ "name": name, "item": pm_items(node, skipped) });
+            if let Some(d) = node["description"].as_str().filter(|d| !d.is_empty()) {
+                f["description"] = json!(d);
+            }
+            if let Some(a) = auth_to_postman(&node["auth"]) {
+                f["auth"] = a;
+            }
+            Some(f)
+        }
+        "request" => {
+            let mut r = json!({ "method": node["method"].as_str().unwrap_or("GET"), "header": pm_rows(&node["headers"], true), "url": pm_url(node) });
+            if let Some(d) = node["description"].as_str().filter(|d| !d.is_empty()) {
+                r["description"] = json!(d);
+            }
+            if let Some(a) = auth_to_postman(&node["auth"]) {
+                r["auth"] = a;
+            }
+            let b = &node["body"];
+            match b["mode"].as_str().unwrap_or("none") {
+                "raw" => r["body"] = json!({ "mode": "raw", "raw": text_of(&b["raw"]), "options": { "raw": { "language": b["rawLang"].as_str().unwrap_or("text") } } }),
+                "urlencoded" => r["body"] = json!({ "mode": "urlencoded", "urlencoded": pm_rows(&b["urlencoded"], false) }),
+                "formdata" => {
+                    let rows: Vec<Value> = b["formdata"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter(|x| x["key"].as_str().is_some_and(|k| !k.is_empty()))
+                        .map(|x| {
+                            let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": text_of(&x["fileName"]) }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
+                            if x["enabled"].as_bool() == Some(false) {
+                                o["disabled"] = json!(true);
+                            }
+                            o
+                        })
+                        .collect();
+                    r["body"] = json!({ "mode": "formdata", "formdata": rows });
+                }
+                "graphql" => r["body"] = json!({ "mode": "graphql", "graphql": { "query": text_of(&b["graphql"]["query"]), "variables": text_of(&b["graphql"]["variables"]) } }),
+                _ => {}
+            }
+            Some(json!({ "name": name, "request": r }))
+        }
+        // WebSocket / SSE sessions have no place in a Postman v2.1 collection.
+        _ => {
+            *skipped += 1;
+            None
+        }
+    }
+}
+
+fn pm_items(node: &Value, skipped: &mut usize) -> Vec<Value> {
+    node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|it| pm_item(it, skipped)).collect()
+}
+
+/// A collection or folder as a Postman Collection v2.1 file, which Postman, Insomnia, Bruno
+/// and Hoppscotch all import. Also returns how many live WebSocket / SSE requests were left out
+/// (that format has no place for them).
+pub fn export_postman(node: &Value) -> (Value, usize) {
+    let mut skipped = 0;
+    let name = node["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Relay");
+    let mut info = json!({ "name": name, "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" });
+    if let Some(d) = node["description"].as_str().filter(|d| !d.is_empty()) {
+        info["description"] = json!(d);
+    }
+    let mut out = json!({ "info": info, "item": pm_items(node, &mut skipped) });
+    if let Some(a) = auth_to_postman(&node["auth"]) {
+        out["auth"] = a;
+    }
+    let vars = pm_rows(&node["variables"], false);
+    if vars.as_array().is_some_and(|a| !a.is_empty()) {
+        out["variable"] = vars;
+    }
+    (out, skipped)
+}
+
+/// A file name for an export: the name without characters Windows refuses, never empty.
+pub fn export_file_name(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
+    let clean = clean.trim().trim_end_matches('.').trim();
+    format!("{}.postman_collection.json", if clean.is_empty() { "collection" } else { clean })
 }
 
 const METHODS: [&str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "trace"];
@@ -954,12 +1140,168 @@ fn mask_auth(a: &mut Value) {
     }
 }
 
-/// A history entry as written to disk: auth secrets and credential headers (request and
-/// response, Set-Cookie included) masked. Kept in memory as sent.
+/// A query, form or variable name whose value is a credential (or the API key's own name).
+fn is_secret_param(k: &str, also: &str) -> bool {
+    let k = k.trim();
+    is_secret_key(k) || (!also.is_empty() && k == also) || matches!(k.to_ascii_lowercase().as_str(), "key" | "sig" | "code" | "pw" | "pass" | "client_secret" | "refresh_token" | "access_token" | "id_token")
+}
+
+/// A URL with any `user:password@` before the host masked ("https://••••@host/").
+pub fn mask_userinfo(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((sc, r)) => (format!("{sc}://"), r),
+        None => (String::new(), url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}{}@{}", mask_secret(&rest[..at]), &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// Key/value rows (params, path variables, form fields) with secret-named values masked.
+fn mask_rows(rows: &mut Value, also: &str) {
+    for r in rows.as_array_mut().map(Vec::as_mut_slice).unwrap_or(&mut []) {
+        if r["key"].as_str().is_some_and(|k| is_secret_param(k, also)) {
+            if let Some(v) = r["value"].as_str().map(mask_secret) {
+                r["value"] = json!(v);
+            }
+        }
+    }
+}
+
+/// A JSON key whose value is a credential. Narrower than a query name: "code" or "key" in a
+/// JSON body is usually an error code or a plain field, kept readable in the history.
+fn is_secret_json_key(k: &str) -> bool {
+    is_secret_key(k) || matches!(k.trim().to_ascii_lowercase().as_str(), "pw" | "pass")
+}
+
+/// JSON with the values of secret-named keys masked, at any depth. True when something changed.
+fn mask_json(v: &mut Value) -> bool {
+    let mut changed = false;
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                if is_secret_json_key(k) && !matches!(x, Value::Null | Value::Bool(_) | Value::Object(_) | Value::Array(_)) {
+                    let masked = json!(mask_secret(&text_of(x)));
+                    if *x != masked {
+                        *x = masked;
+                        changed = true;
+                    }
+                } else {
+                    changed |= mask_json(x);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                changed |= mask_json(x);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// `a=1&b=2` text with secret-named values masked; None when the text is not such a form.
+fn mask_form_text(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || !t.contains('=') || t.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let ok = t.split('&').all(|kv| kv.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '%'))));
+    if !ok {
+        return None;
+    }
+    Some(t.split('&').map(|kv| match kv.split_once('=') {
+        Some((k, v)) if !v.is_empty() && is_secret_param(k, "") => format!("{k}={}", mask_secret(v)),
+        _ => kv.to_string(),
+    }).collect::<Vec<_>>().join("&"))
+}
+
+/// A body text (JSON or a form) with its secret values masked; other text as it is.
+fn mask_body_text(s: &str) -> String {
+    let t = s.trim_start();
+    if t.starts_with(['{', '[']) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+            return if mask_json(&mut v) { serde_json::to_string_pretty(&v).unwrap_or_default() } else { s.to_string() };
+        }
+        // Cut or broken JSON: mask "secret": "value" pairs found in the text.
+        return mask_json_like(s);
+    }
+    mask_form_text(s).unwrap_or_else(|| s.to_string())
+}
+
+/// `"secretName": "value"` pairs in text that is not valid JSON (a body cut in the middle).
+fn mask_json_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(q) = rest.find('"') {
+        out.push_str(&rest[..q]);
+        let after = &rest[q + 1..];
+        let Some(e) = after.find('"') else {
+            out.push_str(&rest[q..]);
+            return out;
+        };
+        let key = &after[..e];
+        let tail = &after[e + 1..];
+        let colon = tail.trim_start();
+        if is_secret_json_key(key) && colon.starts_with(':') {
+            let val = colon[1..].trim_start();
+            if let Some(v) = val.strip_prefix('"') {
+                // Skip the string value (escapes included); an unclosed one runs to the end.
+                let mut end = v.len();
+                let mut esc = false;
+                for (i, c) in v.char_indices() {
+                    match c {
+                        _ if esc => esc = false,
+                        '\\' => esc = true,
+                        '"' => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(&format!("\"{key}\": \"{MASK}\""));
+                rest = if end < v.len() { &v[end + 1..] } else { "" };
+                continue;
+            }
+        }
+        out.push('"');
+        out.push_str(key);
+        out.push('"');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A history entry as written to disk: auth secrets, credential headers (request and response,
+/// Set-Cookie included), passwords in URLs, secret-named query parameters, path variables, form
+/// fields and JSON keys in both bodies masked (a token reply keeps its shape, not its token).
+/// Kept in memory as sent.
 pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     let mut req = req.clone();
+    // The API key's own parameter name, when it goes in the query.
+    let key_name = req["auth"]["apikey"]["key"].as_str().unwrap_or("").to_string();
     if req["auth"].is_object() {
         mask_auth(&mut req["auth"]);
+    }
+    if let Some(u) = req["url"].as_str().map(|u| mask_query(&mask_userinfo(u), &key_name)) {
+        req["url"] = json!(u);
+    }
+    mask_rows(&mut req["params"], &key_name);
+    mask_rows(&mut req["pathVars"], "");
+    if req["body"].is_object() {
+        mask_rows(&mut req["body"]["urlencoded"], "");
+        mask_rows(&mut req["body"]["formdata"], "");
+        for path in [["raw", ""], ["graphql", "variables"]] {
+            let slot = if path[1].is_empty() { &mut req["body"][path[0]] } else { &mut req["body"][path[0]][path[1]] };
+            if let Some(t) = slot.as_str().map(mask_body_text) {
+                *slot = json!(t);
+            }
+        }
     }
     if let Some(hs) = req["headers"].as_array_mut() {
         for h in hs {
@@ -975,9 +1317,12 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
         return (req, resp);
     }
     // The final URL may carry an API key in its query (auth "in query", maybe inherited).
-    let key_name = req["auth"]["apikey"]["key"].as_str().unwrap_or("").to_string();
-    if let Some(u) = resp["url"].as_str().map(|u| mask_query(u, &key_name)) {
+    if let Some(u) = resp["url"].as_str().map(|u| mask_query(&mask_userinfo(u), &key_name)) {
         resp["url"] = json!(u);
+    }
+    // A token reply ({"access_token": …} or access_token=…&…) keeps its shape, not its secrets.
+    if let Some(b) = resp["body"].as_str().map(mask_body_text) {
+        resp["body"] = json!(b);
     }
     for side in ["headers", "reqHeaders", "requestHeaders"] {
         if let Some(hs) = resp[side].as_array_mut() {
@@ -1000,7 +1345,7 @@ pub fn mask_query(url: &str, also: &str) -> String {
     let parts: Vec<String> = query
         .split('&')
         .map(|kv| match kv.split_once('=') {
-            Some((k, v)) if !v.is_empty() && (is_secret_key(k) || (!also.is_empty() && k == also) || matches!(k.to_ascii_lowercase().as_str(), "key" | "sig" | "code")) => format!("{k}={}", mask_secret(v)),
+            Some((k, v)) if !v.is_empty() && is_secret_param(k, also) => format!("{k}={}", mask_secret(v)),
             _ => kv.to_string(),
         })
         .collect();
@@ -1045,14 +1390,14 @@ pub fn save_history(h: &[Hist]) {
     });
 }
 
-/// "Today", "Yesterday", the weekday this week, else the date.
+/// "Hôm nay" (Today), "Hôm qua" (Yesterday), the weekday this week, else the date.
 pub fn day_label(at: i64, now: i64) -> String {
     use chrono::{Datelike, TimeZone};
     let (Some(d), Some(n)) = (chrono::Local.timestamp_millis_opt(at).single(), chrono::Local.timestamp_millis_opt(now).single()) else { return String::new() };
     let days = (n.date_naive() - d.date_naive()).num_days();
     match days {
-        0 => "Today".into(),
-        1 => "Yesterday".into(),
+        0 => crate::i18n::t("Hôm nay").into(),
+        1 => crate::i18n::t("Hôm qua").into(),
         2..=6 => format!("{} · {}", d.weekday(), d.format("%d/%m")),
         _ if d.year() == n.year() => d.format("%d/%m").to_string(),
         _ => d.format("%d/%m/%Y").to_string(),
@@ -2923,6 +3268,42 @@ mod jar_tests {
     }
 
     #[test]
+    fn history_file_masks_urls_bodies_and_token_replies() {
+        assert_eq!(mask_userinfo("https://bob:pw@h.test/p?q=1"), "https://••••@h.test/p?q=1");
+        assert_eq!(mask_userinfo("https://h.test/a@b"), "https://h.test/a@b", "an @ in the path is not userinfo");
+        assert_eq!(mask_userinfo("h.test/x"), "h.test/x");
+        assert_eq!(mask_userinfo("https://{{u}}:{{p}}@h"), "https://{{u}}••••{{p}}@h");
+        let req = json!({ "url": "https://bob:hunter2@h.test/v1?api_key=K1&q=ok&mykey=K2", "auth": { "type": "apikey", "apikey": { "key": "mykey", "value": "K2", "in": "query" } },
+            "params": [{ "key": "api_key", "value": "K1" }, { "key": "q", "value": "ok" }, { "key": "mykey", "value": "K2" }],
+            "pathVars": [{ "key": "token", "value": "PV" }],
+            "body": { "mode": "raw", "raw": "{\"user\":\"bob\",\"password\":\"P1\",\"nested\":{\"client_secret\":\"P2\",\"n\":3}}",
+                "urlencoded": [{ "key": "password", "value": "P3" }, { "key": "user", "value": "bob" }],
+                "formdata": [{ "key": "refresh_token", "value": "P4", "type": "text" }],
+                "graphql": { "query": "{ me }", "variables": "{\"apiKey\":\"P5\"}" } } });
+        let resp = json!({ "status": 200, "url": "https://bob:hunter2@h.test/v1?api_key=K1", "headers": [],
+            "body": "{\"access_token\":\"T1\",\"refresh_token\":\"T2\",\"expires_in\":3600,\"scope\":\"read\"}" });
+        let (r, s) = redact_entry(&req, Some(&resp));
+        let text = format!("{r} {s}");
+        for secret in ["hunter2", "K1", "K2", "PV", "P1", "P2", "P3", "P4", "P5", "T1", "T2"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(r["params"][1]["value"], "ok");
+        assert_eq!(r["body"]["urlencoded"][1]["value"], "bob");
+        assert!(r["url"].as_str().unwrap().contains("q=ok"));
+        let body: Value = serde_json::from_str(s["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["expires_in"], 3600);
+        assert_eq!(body["scope"], "read");
+        assert_eq!(body["access_token"], MASK);
+        // A form token reply, a cut JSON body, and text that is neither stay readable.
+        assert_eq!(mask_body_text("access_token=T9&scope=repo&token_type=bearer"), "access_token=••••&scope=repo&token_type=••••");
+        assert_eq!(mask_body_text("{\"a\":1,\"id_token\":\"X\\\"Y\",\"pw\":\"cut"), "{\"a\":1,\"id_token\": \"••••\",\"pw\": \"••••\"");
+        assert_eq!(mask_body_text("<html>password=1 here</html>"), "<html>password=1 here</html>");
+        assert_eq!(mask_body_text("{\"ok\":true}"), "{\"ok\":true}", "untouched JSON keeps its text");
+        assert_eq!(mask_body_text("{\"code\":404,\"key\":\"name\"}"), "{\"code\":404,\"key\":\"name\"}");
+        assert_eq!(mask_body_text("[{\"name\":\"ä\"}"), "[{\"name\":\"ä\"}");
+    }
+
+    #[test]
     fn time_stats_of_a_run() {
         assert_eq!(time_stats(&[]), None);
         assert_eq!(time_stats(&[30, 10, 20]), Some(Stats { min: 10, avg: 20, p95: 30, max: 30 }));
@@ -3211,6 +3592,74 @@ mod tests {
         assert_eq!(get["pathVars"][0]["value"], "7");
         assert_eq!(get["params"][0]["key"], "full");
         assert_eq!(c["items"][1]["body"]["mode"], "raw");
+    }
+
+    #[test]
+    fn exports_postman_and_reads_it_back() {
+        let mut col = collection("Shop / v2");
+        col["description"] = json!("Orders");
+        col["auth"] = json!({ "type": "bearer", "bearer": { "token": "{{tok}}" } });
+        col["variables"] = json!([{ "key": "base", "value": "https://api.example.com", "enabled": true }, { "key": "", "value": "" }]);
+        let mut f = folder("Users");
+        f["auth"] = json!({ "type": "oauth2", "oauth2": { "grant": "password", "clientAuth": "body", "accessTokenUrl": "https://id/t", "clientId": "c", "username": "u" } });
+        let mut get = request("Get user", "GET", "{{base}}/users/:id?full=1");
+        get["params"] = json!([{ "key": "full", "value": "1", "enabled": true }, { "key": "x", "value": "2", "enabled": false }]);
+        get["pathVars"] = json!([{ "key": "id", "value": "7", "enabled": true }]);
+        get["headers"] = json!([{ "key": "Accept", "value": "application/json", "description": "fmt", "enabled": true }, { "key": "X-Off", "value": "1", "enabled": false }]);
+        let mut post = request("Create", "POST", "https://api.example.com:8443/v1/users");
+        post["body"]["mode"] = json!("raw");
+        post["body"]["raw"] = json!("{\"a\":1}");
+        post["auth"] = json!({ "type": "none" });
+        let mut form = request("Upload", "PUT", "http://h/u");
+        form["body"]["mode"] = json!("formdata");
+        form["body"]["formdata"] = json!([{ "key": "name", "value": "n", "type": "text", "enabled": true }, { "key": "file", "type": "file", "fileName": "C:/a.png", "enabled": true }]);
+        let ws = json!({ "type": "ws", "name": "Feed", "url": "wss://h/feed" });
+        f["items"] = json!([get, ws]);
+        col["items"] = json!([f, post, form]);
+
+        let (pm, skipped) = export_postman(&col);
+        assert_eq!(skipped, 1);
+        assert!(pm["info"]["schema"].as_str().unwrap().contains("v2.1"));
+        assert_eq!(pm["item"][0]["auth"]["oauth2"].as_array().unwrap().iter().find(|r| r["key"] == "grant_type").unwrap()["value"], "password_credentials");
+        let url = &pm["item"][1]["request"]["url"];
+        assert_eq!(url["protocol"], "https");
+        assert_eq!(url["host"], json!(["api", "example", "com"]));
+        assert_eq!(url["port"], "8443");
+        assert_eq!(url["path"], json!(["v1", "users"]));
+        assert_eq!(pm["item"][0]["item"][0]["request"]["url"]["host"], json!(["{{base}}"]));
+        assert_eq!(pm["variable"].as_array().unwrap().len(), 1, "empty rows are left out");
+
+        let Ok(Imported::Collection(back)) = import_text(&pm.to_string(), "") else { panic!("does not read back") };
+        assert_eq!(back["name"], "Shop / v2");
+        assert_eq!(back["description"], "Orders");
+        assert_eq!(back["auth"]["bearer"]["token"], "{{tok}}");
+        assert_eq!(back["variables"][0]["value"], "https://api.example.com");
+        let users = &back["items"][0];
+        assert_eq!(users["type"], "folder");
+        assert_eq!(users["auth"]["oauth2"]["grant"], "password");
+        assert_eq!(users["auth"]["oauth2"]["clientAuth"], "body");
+        assert_eq!(users["auth"]["oauth2"]["accessTokenUrl"], "https://id/t");
+        let g = &users["items"][0];
+        assert_eq!(users["items"].as_array().unwrap().len(), 1);
+        assert_eq!(g["url"], "{{base}}/users/:id?full=1");
+        assert_eq!(g["auth"]["type"], "inherit");
+        assert_eq!(g["params"][1]["enabled"], false);
+        assert_eq!(g["pathVars"][0]["value"], "7");
+        assert_eq!(g["headers"][0]["description"], "fmt");
+        assert_eq!(g["headers"][1]["enabled"], false);
+        let p = &back["items"][1];
+        assert_eq!(p["method"], "POST");
+        assert_eq!(p["auth"]["type"], "none");
+        assert_eq!(p["body"]["raw"], "{\"a\":1}");
+        assert_eq!(p["body"]["rawLang"], "json");
+        let u = &back["items"][2];
+        assert_eq!(u["body"]["formdata"][1]["type"], "file");
+        assert_eq!(u["body"]["formdata"][1]["fileName"], "C:/a.png");
+        assert_eq!(u["body"]["formdata"][0]["value"], "n");
+
+        assert_eq!(export_file_name("Shop / v2"), "Shop _ v2.postman_collection.json");
+        assert_eq!(export_file_name(" ?* "), "__.postman_collection.json");
+        assert_eq!(export_file_name("..."), "collection.postman_collection.json");
     }
 
     #[test]

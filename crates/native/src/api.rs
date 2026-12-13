@@ -227,6 +227,8 @@ enum TreeOp {
     Rename(String, String),
     Duplicate(String),
     Delete(String, String),
+    /// A collection or folder written out as a Postman v2.1 file.
+    Export(String),
 }
 
 pub struct Api {
@@ -270,6 +272,9 @@ pub struct Api {
     run_failed_only: bool,
     /// Why the workspace could not be loaded (shown with Retry instead of a spinner).
     load_err: Option<String>,
+    /// A save asked for while another was on its way: sent once that one is back, so two
+    /// writes of the whole workspace never race (an older one landing last would undo the newer).
+    save_again: bool,
 }
 
 
@@ -330,6 +335,7 @@ impl Api {
             hist_mark: None,
             run_failed_only: false,
             load_err: None,
+            save_again: false,
         }
     }
 
@@ -358,6 +364,10 @@ impl Api {
                 Ok(_) => ("Saved to Relay".into(), false),
                 Err(e) => (format!("Not saved: {e}"), true),
             });
+            // Changes made while that save was on its way: write the workspace as it is now.
+            if std::mem::take(&mut self.save_again) {
+                self.save_state(ctx);
+            }
         }
         for t in &mut self.tabs {
             if let Some(r) = t.sending.as_ref().and_then(Pending::poll) {
@@ -390,7 +400,11 @@ impl Api {
                         t.prev = t.response.take().or_else(|| t.prev.take());
                         t.diff_cache = None;
                         t.response = Some(v);
+                        // A new body: the cached parse is keyed by time, status and length,
+                        // which a quick local API can repeat with a different body.
                         t.view = None;
+                        t.parsed = None;
+                        t.img = None;
                         t.error = None;
                     }
                     Err(e) => {
@@ -491,10 +505,14 @@ impl Api {
     /// Imports a cURL command, a Postman collection or environment, or an OpenAPI document.
     fn import_now(&mut self, ctx: &egui::Context, text: &str, file: &str) -> Result<String, String> {
         let text = text.trim();
-        if text.len() > 5 && text[..5].eq_ignore_ascii_case("curl ") {
+        if is_curl_text(text) {
+            // Read first: a command that cannot be read leaves no empty tab behind.
+            let mut req = blank_request("Untitled Request");
+            apply_curl(&mut req, text)?;
             self.new_request();
-            let t = self.tabs.last_mut().unwrap();
-            apply_curl(&mut t.req, text)?;
+            if let Some(t) = self.tabs.last_mut() {
+                t.req = req;
+            }
             return Ok("Imported the cURL command into a new tab".into());
         }
         let got = crate::apix::import_text(text, file)?;
@@ -544,6 +562,11 @@ impl Api {
         }
         let Some(state) = self.state.as_ref() else { return };
         self.state_dirty = false;
+        if self.save.is_some() {
+            // One write at a time; the next one carries everything changed meanwhile.
+            self.save_again = true;
+            return;
+        }
         self.status = Some(("Saving…".into(), false));
         self.save = Some(backend::spawn(ctx, relay_call(reqwest::Method::PUT, "/api/state", Some(json!({ "state": state })))));
     }
@@ -747,6 +770,18 @@ impl Api {
                 let Some(state) = self.state.as_mut() else { return };
                 if dup_node(&mut state["collections"], &id) {
                     self.save_state(ctx);
+                }
+            }
+            TreeOp::Export(id) => {
+                let Some(node) = self.state.as_ref().and_then(|s| find_node(s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]), &id)) else { return };
+                let (pm, skipped) = crate::apix::export_postman(node);
+                let name = node["name"].as_str().unwrap_or("").to_string();
+                let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất collection (Postman v2.1)")).set_file_name(crate::apix::export_file_name(&name)).add_filter("JSON", &["json"]).save_file() else { return };
+                let text = serde_json::to_string_pretty(&pm).unwrap_or_default();
+                match crate::theme::write_atomic(&path, &text) {
+                    Ok(_) if skipped > 0 => kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("Đã xuất \"{name}\"; bỏ qua {skipped} phiên WebSocket / SSE (Postman v2.1 không có chỗ cho chúng)"))),
+                    Ok(_) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất \"{name}\" ra {}", path.display()))),
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không xuất được: {e}"))),
                 }
             }
         }
@@ -1019,7 +1054,8 @@ impl Api {
                 let label = COPY_AS.iter().find(|(_, l)| *l == lang).map_or(lang, |(n, _)| *n);
                 kit::toast(&ctx, kit::Kind::Ok, format!("Copied the request as {label}"));
             }
-            if out.save && self.save.is_none() {
+            if out.save {
+                // A save already on its way queues this one (see save_state).
                 self.save_tab(&ctx, i);
             }
         });
@@ -1109,9 +1145,14 @@ impl Api {
         if new_col {
             self.new_collection(ctx);
         }
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(self.nav_w));
+        let search = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(self.nav_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+        let search = search.on_hover_text(crate::i18n::t("Tìm theo tên, URL hoặc phương thức (GET, POST…). Esc để xóa"));
+        if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.filter.clear();
+        }
         ui.add_space(6.0);
         let mut retry = false;
+        let mut clear_filter = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.load.is_some() {
                 ui.spinner();
@@ -1129,11 +1170,20 @@ impl Api {
                 }
                 if cols.is_empty() {
                     ui.label(RichText::new("No collections yet. Use + to make one.").color(p.fg2));
+                } else if !f.is_empty() && !cols.iter().any(|c| node_matches(c, &f)) {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(crate::i18n::tf(format!("Không có request nào khớp \"{}\"", self.filter.trim()))).size(12.5).color(p.fg2));
+                    if ui.add(egui::Button::new(crate::i18n::t("Xóa tìm kiếm")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                        clear_filter = true;
+                    }
                 }
             }
         });
         if retry {
             self.retry_load(ctx);
+        }
+        if clear_filter {
+            self.filter.clear();
         }
     }
 
@@ -2398,7 +2448,7 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
     let name = node["name"].as_str().unwrap_or("").to_string();
     if kind == "request" || kind == "ws" {
         let url = node["url"].as_str().unwrap_or("");
-        if !f.is_empty() && !name.to_lowercase().contains(f) && !url.to_lowercase().contains(f) {
+        if !f.is_empty() && !node_matches(node, f) {
             return;
         }
         let m = if kind == "ws" { live_kind(url) } else { node["method"].as_str().unwrap_or("GET") };
@@ -2429,6 +2479,11 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
                 ops.push(TreeOp::Duplicate(id.clone()));
                 ui.close();
             }
+            if ui.add_enabled(!url.is_empty(), egui::Button::new(crate::i18n::t("Sao chép URL"))).clicked() {
+                ui.ctx().copy_text(url.to_string());
+                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép URL"));
+                ui.close();
+            }
             ui.separator();
             if ui.button(RichText::new("Delete").color(RED)).clicked() {
                 ops.push(TreeOp::Delete(id.clone(), name.clone()));
@@ -2437,6 +2492,13 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
         });
         return;
     }
+    // While searching, a folder shows when its name or something inside it matches; a folder
+    // whose own name matches shows everything inside it.
+    let name_hit = !f.is_empty() && name.to_lowercase().contains(f);
+    if !f.is_empty() && !name_hit && !node_matches(node, f) {
+        return;
+    }
+    let child_f = if name_hit { "" } else { f };
     let cid = egui::Id::NULL.with(("api-tree", id.as_str()));
     let default = depth == 0 && node["open"].as_bool().unwrap_or(false);
     let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default);
@@ -2495,6 +2557,11 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             ops.push(TreeOp::Duplicate(id.clone()));
             ui.close();
         }
+        if ui.button(crate::i18n::t("Xuất ra Postman v2.1…")).on_hover_text(crate::i18n::t("Một tệp JSON mà Postman, Insomnia, Bruno và Hoppscotch đều nhập được")).clicked() {
+            ops.push(TreeOp::Export(id.clone()));
+            ui.close();
+        }
+        ui.separator();
         if ui.button(RichText::new("Delete").color(RED)).clicked() {
             ops.push(TreeOp::Delete(id.clone(), name.clone()));
             ui.close();
@@ -2503,8 +2570,21 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
     st.store(ui.ctx());
     if is_open {
         for it in node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            tree(ui, p, it, f, ops, depth + 1, open_id);
+            tree(ui, p, it, child_f, ops, depth + 1, open_id);
         }
+    }
+}
+
+/// Whether a tree node matches the sidebar search (`f` already lower case): a request by name,
+/// URL or method; a folder or collection by its name or anything inside it.
+fn node_matches(node: &Value, f: &str) -> bool {
+    if f.is_empty() {
+        return true;
+    }
+    let has = |k: &str| node[k].as_str().is_some_and(|s| s.to_lowercase().contains(f));
+    match node["type"].as_str().unwrap_or("request") {
+        "request" | "ws" => has("name") || has("url") || node["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(f.trim())),
+        _ => has("name") || node["items"].as_array().is_some_and(|a| a.iter().any(|it| node_matches(it, f))),
     }
 }
 
@@ -4574,8 +4654,8 @@ fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
         if !name.is_empty() {
             cur = cur.get(name)?;
         }
-        for idx in rest.split('[').filter(|s| !s.is_empty()) {
-            let n: usize = idx.trim_end_matches(']').trim().parse().ok()?;
+        for idx in rest.split('[').skip(1) {
+            let n: usize = idx.strip_suffix(']')?.trim().parse().ok()?;
             cur = cur.get(n)?;
         }
     }
@@ -4589,20 +4669,41 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// A JSON value at a path: a plain path ("data.items[0].id") first; else full JSONPath
+/// ("$..id", "items[*].name", "items[-1]", "['a.b']"). Several matches read as a JSON array.
+fn json_value(v: &Value, path: &str) -> Option<String> {
+    if let Some(x) = json_path(v, path) {
+        return Some(value_text(x));
+    }
+    let (found, _) = crate::apix::json_query_capped(v, path, 1_000, crate::apix::QUERY_NODES).ok()?;
+    match found.len() {
+        0 => None,
+        1 => Some(value_text(&found[0])),
+        _ => Some(Value::Array(found).to_string()),
+    }
+}
+
 /// The value a check or capture reads from the response (None = not there).
+#[cfg(test)]
 fn response_value(source: &str, path: &str, resp: &Value) -> Option<String> {
+    response_value_in(source, path, resp, &mut None)
+}
+
+/// `response_value` with the JSON body parsed once for all the checks of a response.
+fn response_value_in(source: &str, path: &str, resp: &Value, parsed: &mut Option<Option<Value>>) -> Option<String> {
     match source {
         "status" => Some(resp["status"].as_u64().unwrap_or(0).to_string()),
         "time" => Some(resp["ms"].as_u64().unwrap_or(0).to_string()),
         "size" => Some(resp["size"].as_u64().unwrap_or(0).to_string()),
         "header" => resp["headers"].as_array().and_then(|a| a.iter().find(|h| h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case(path.trim())))).and_then(|h| h[1].as_str()).map(str::to_string),
-        "json" => serde_json::from_str::<Value>(resp["body"].as_str().unwrap_or("")).ok().and_then(|v| json_path(&v, path).map(value_text)),
+        "json" => parsed.get_or_insert_with(|| serde_json::from_str::<Value>(resp["body"].as_str().unwrap_or("")).ok()).as_ref().and_then(|v| json_value(v, path)),
         _ => Some(resp["body"].as_str().unwrap_or("").to_string()),
     }
 }
 
 fn run_tests(req: &Value, resp: &Value) -> Vec<TestResult> {
     let mut out = vec![];
+    let mut parsed = None;
     for a in req["assertions"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if a["enabled"].as_bool() == Some(false) {
             continue;
@@ -4611,14 +4712,16 @@ fn run_tests(req: &Value, resp: &Value) -> Vec<TestResult> {
         let path = a["path"].as_str().unwrap_or("");
         let op = a["op"].as_str().unwrap_or("equals");
         let want = a["value"].as_str().unwrap_or("");
-        let got = response_value(src, path, resp);
+        let got = response_value_in(src, path, resp, &mut parsed);
         let num = |s: &str| s.trim().parse::<f64>().ok();
+        // "200" equals "200.0": numbers compare as numbers, both ways.
+        let same = |g: &str| g == want || matches!((num(g), num(want)), (Some(x), Some(y)) if x == y);
         let ok = match (op, &got) {
             ("exists", g) => g.is_some(),
             ("not exists", g) => g.is_none(),
             (_, None) => false,
-            ("equals", Some(g)) => g == want || matches!((num(g), num(want)), (Some(x), Some(y)) if x == y),
-            ("not equals", Some(g)) => g != want,
+            ("equals", Some(g)) => same(g),
+            ("not equals", Some(g)) => !same(g),
             ("contains", Some(g)) => g.contains(want),
             ("not contains", Some(g)) => !g.contains(want),
             ("greater than", Some(g)) => matches!((num(g), num(want)), (Some(x), Some(y)) if x > y),
@@ -4641,12 +4744,13 @@ fn run_tests(req: &Value, resp: &Value) -> Vec<TestResult> {
 /// Copies response values into the active environment (or globals). Returns the names set.
 fn apply_captures(state: &mut Value, req: &Value, resp: &Value) -> Vec<String> {
     let mut set = vec![];
+    let mut parsed = None;
     for c in req["captures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let var = c["var"].as_str().unwrap_or("").trim().to_string();
         if c["enabled"].as_bool() == Some(false) || var.is_empty() {
             continue;
         }
-        let Some(v) = response_value(c["source"].as_str().unwrap_or("json"), c["path"].as_str().unwrap_or(""), resp) else { continue };
+        let Some(v) = response_value_in(c["source"].as_str().unwrap_or("json"), c["path"].as_str().unwrap_or(""), resp, &mut parsed) else { continue };
         let active = state["activeEnv"].clone();
         let rows: &mut Value = match state["environments"].as_array_mut().and_then(|a| a.iter_mut().find(|e| e["id"] == active && !active.is_null())) {
             Some(env) => &mut env["values"],
@@ -5328,10 +5432,19 @@ fn curl_summary(req: &Value) -> String {
     parts.join(" · ")
 }
 
+/// Whether pasted text is a curl command ("curl …" or "curl.exe …", any case). Safe on any
+/// text: it never cuts inside a character.
+fn is_curl_text(text: &str) -> bool {
+    let t = text.trim_start();
+    let first = t.split_whitespace().next().unwrap_or("");
+    let rest = t[first.len()..].trim();
+    !rest.is_empty() && (first.eq_ignore_ascii_case("curl") || first.eq_ignore_ascii_case("curl.exe"))
+}
+
 /// Fills a request from a `curl …` command (method, URL, headers, body, basic auth).
 fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let w = shell_words(cmd.trim());
-    if w.first().map(|x| x.trim_end_matches(".exe")) != Some("curl") {
+    if !w.first().is_some_and(|x| x.eq_ignore_ascii_case("curl") || x.eq_ignore_ascii_case("curl.exe")) {
         return Err("not a curl command".into());
     }
     // Short options written together with their value (-XPOST, -H'Accept: x', -uuser:pw).
@@ -5787,6 +5900,56 @@ mod curl_tests {
         assert_eq!(active_after(4, 9, &[]), 3);
         assert_eq!(short("abcdef", 4), "abc…");
         assert_eq!(short("abc", 4), "abc");
+    }
+
+    #[test]
+    fn curl_text_is_recognised_in_any_case() {
+        assert!(is_curl_text("curl https://x"));
+        assert!(is_curl_text("  CURL.exe -X POST https://x"));
+        assert!(!is_curl_text("curl"));
+        assert!(!is_curl_text("curly https://x"));
+        assert!(!is_curl_text("ćurl https://x"));
+        assert!(!is_curl_text("{\"info\":{}}"));
+        let mut req = blank_request("x");
+        apply_curl(&mut req, "CURL -XPOST https://h/a").unwrap();
+        assert_eq!(req["method"], "POST");
+        assert_eq!(req["url"], "https://h/a");
+        assert!(apply_curl(&mut blank_request("x"), "wget https://h").is_err());
+    }
+
+    #[test]
+    fn checks_read_json_paths_and_compare_numbers() {
+        let resp = json!({ "status": 200, "body": r#"{"items":[{"id":1,"n":"a"},{"id":2,"n":"b"}],"a.b":"dot","total":3}"# });
+        assert_eq!(response_value("json", "items[0].id", &resp).as_deref(), Some("1"));
+        assert_eq!(response_value("json", "$.items[-1].n", &resp).as_deref(), Some("b"));
+        assert_eq!(response_value("json", "items[*].id", &resp).as_deref(), Some("[1,2]"));
+        assert_eq!(response_value("json", "$['a.b']", &resp).as_deref(), Some("dot"));
+        assert_eq!(response_value("json", "missing.x", &resp), None);
+        assert_eq!(response_value("json", "items[[", &resp), None);
+        let check = |op: &str, src: &str, path: &str, want: &str| run_tests(&json!({ "assertions": [{ "source": src, "path": path, "op": op, "value": want }] }), &resp)[0].1;
+        assert!(check("equals", "status", "", "200.0"));
+        assert!(!check("not equals", "status", "", "200.0"), "not equals agrees with equals on numbers");
+        assert!(check("not equals", "status", "", "201"));
+        assert!(check("equals", "json", "$..id", "[1,2]"));
+        assert!(check("greater than", "json", "total", "2"));
+        assert!(!check("matches regex", "json", "total", "(["), "a bad regex fails the check, no panic");
+    }
+
+    #[test]
+    fn sidebar_search_matches() {
+        let col = json!({ "type": "collection", "name": "Shop", "items": [
+            { "type": "folder", "name": "Users", "items": [{ "type": "request", "name": "List", "method": "GET", "url": "{{base}}/users" }] },
+            { "type": "folder", "name": "Empty", "items": [] },
+            { "type": "request", "name": "Create order", "method": "POST", "url": "/orders" },
+        ] });
+        assert!(node_matches(&col, ""));
+        assert!(node_matches(&col, "users"));
+        assert!(node_matches(&col["items"][0], "list"));
+        assert!(!node_matches(&col["items"][1], "list"), "an empty folder is hidden while searching");
+        assert!(node_matches(&col["items"][2], "post"));
+        assert!(!node_matches(&col["items"][0], "post"));
+        assert!(node_matches(&col, "shop"));
+        assert!(!node_matches(&col, "zzz"));
     }
 }
 
