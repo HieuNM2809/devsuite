@@ -1330,7 +1330,7 @@ impl State {
         target.enc = enc;
         target.edited = true;
         self.touch();
-        let msg = if into_left { t("Đã chép thay đổi sang bên trái") } else { t("Đã chép thay đổi sang bên phải") };
+        let msg = if into_left { t("Đã sao chép thay đổi sang bên trái") } else { t("Đã sao chép thay đổi sang bên phải") };
         kit::toast(ctx, kit::Kind::Ok, msg);
     }
 
@@ -1484,11 +1484,11 @@ impl State {
                 if self.view != View::Input {
                     let can = self.ready() && self.cur.is_some();
                     let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-left", "")).inner;
-                    if r.on_hover_text(t("Chép thay đổi đang chọn sang bên trái (Alt+←)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
+                    if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên trái (Alt+←)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
                         self.apply_change(&ctx, true);
                     }
                     let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-right", "")).inner;
-                    if r.on_hover_text(t("Chép thay đổi đang chọn sang bên phải (Alt+→)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
+                    if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên phải (Alt+→)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
                         self.apply_change(&ctx, false);
                     }
                 }
@@ -1525,7 +1525,7 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                     }
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
             });
         });
     }

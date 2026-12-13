@@ -1993,7 +1993,7 @@ impl Terminal {
                     let item = |ui: &mut egui::Ui, on: bool, text: &str, keys: &str| {
                         ui.add_enabled(on, egui::Button::new(text).shortcut_text(keys).min_size(egui::vec2(0.0, 24.0))).clicked()
                     };
-                    if item(ui, has_sel, crate::i18n::t("Chép"), "Ctrl+Shift+C") {
+                    if item(ui, has_sel, crate::i18n::t("Sao chép"), "Ctrl+Shift+C") {
                         menu = Some(PaneMenu::Copy);
                     }
                     if item(ui, true, crate::i18n::t("Dán"), "Ctrl+Shift+V") {
@@ -2003,7 +2003,7 @@ impl Terminal {
                         menu = Some(PaneMenu::SelectAll);
                     }
                     ui.separator();
-                    if item(ui, has_last, crate::i18n::t("Chép output lệnh cuối"), "") {
+                    if item(ui, has_last, crate::i18n::t("Sao chép output lệnh cuối"), "") {
                         menu = Some(PaneMenu::CopyLast);
                     }
                     if item(ui, true, crate::i18n::t("Tìm trong output"), "Ctrl+Shift+F") {
@@ -2200,13 +2200,13 @@ impl Terminal {
             match block_act {
                 Some(BlockAct::CopyCmd(c)) => {
                     ctx.copy_text(c);
-                    crate::kit::toast(&ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã chép lệnh"));
+                    crate::kit::toast(&ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép lệnh"));
                 }
                 Some(BlockAct::CopyOut(i)) => {
                     let text = block_output(t, i);
                     let n = text.lines().count();
                     ctx.copy_text(text);
-                    crate::kit::toast(&ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã chép {n} dòng output")));
+                    crate::kit::toast(&ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {n} dòng output")));
                 }
                 Some(BlockAct::Rerun(c, trusted)) => {
                     rerun(&ctx, t, &c, trusted);
@@ -2804,7 +2804,7 @@ impl Terminal {
                                                 hist_act = Some(BlockAct::Rerun(b.cmd.clone(), b.trusted));
                                                 ui.close();
                                             }
-                                            if ui.small_button("⧉").on_hover_text(crate::i18n::t("Chép output")).clicked() {
+                                            if ui.small_button("⧉").on_hover_text(crate::i18n::t("Sao chép output")).clicked() {
                                                 hist_act = Some(BlockAct::CopyOut(i));
                                                 ui.close();
                                             }
@@ -2840,7 +2840,7 @@ impl Terminal {
                     let text = block_output(t, i);
                     let n = text.lines().count();
                     ctx.copy_text(text);
-                    crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã chép {n} dòng output")));
+                    crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {n} dòng output")));
                 }
                 BlockAct::Rerun(c, trusted) => rerun(ctx, t, &c, trusted),
                 BlockAct::CopyCmd(c) => ctx.copy_text(c),
@@ -3944,7 +3944,7 @@ fn copy_last_output(ctx: &egui::Context, t: &Session) {
             let text = block_output(t, i);
             let n = text.lines().count();
             ctx.copy_text(text);
-            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã chép {n} dòng output")));
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {n} dòng output")));
         }
         None => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Chưa có lệnh nào chạy xong")),
     }
@@ -4239,9 +4239,9 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         let cmd_galley = painter.layout_no_wrap(shown, egui::FontId::monospace(11.5), p.fg2);
         let cmd_w = if hovered { cmd_galley.size().x + 10.0 } else { 0.0 };
         let btns: &[(&str, &str)] = if hovered && b.end.is_some() {
-            &[("copy", "Chép lệnh"), ("file", "Chép output"), ("refresh", "Chạy lại")]
+            &[("copy", "Sao chép lệnh"), ("file", "Sao chép output"), ("refresh", "Chạy lại")]
         } else if hovered {
-            &[("copy", "Chép lệnh"), ("file", "Chép output")]
+            &[("copy", "Sao chép lệnh"), ("file", "Sao chép output")]
         } else {
             &[]
         };

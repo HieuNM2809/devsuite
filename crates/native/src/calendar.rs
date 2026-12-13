@@ -1353,7 +1353,7 @@ impl Calendar {
                         go = Some(self.page);
                     }
                     // Labelled like its neighbours, so its icon and height match theirs.
-                    let r = crate::kit::btn(ui, p, "refresh", label("Tải lại"));
+                    let r = crate::kit::btn(ui, p, "refresh", label("Làm mới"));
                     tip(&r, crate::i18n::t("Phím tắt: R hoặc F5"));
                     if r.clicked() {
                         reload = true;
@@ -1681,7 +1681,7 @@ fn keys_ui(ui: &mut egui::Ui, p: &Palette, cal: bool) {
         ui.add_space(2.0);
     };
     head(ui, crate::i18n::t("Khi DevSuite giữ bàn phím"));
-    let mut own = vec![("R · F5", crate::i18n::t("Tải lại")), ("L", crate::i18n::t("Mở lịch âm")), ("← ↑ → ↓ · Enter", crate::i18n::t("Lịch âm: chọn ngày, mở ngày đó")), ("PgUp · PgDn · Home", crate::i18n::t("Lịch âm: đổi tháng (Shift: năm), về hôm nay"))];
+    let mut own = vec![("R · F5", crate::i18n::t("Làm mới")), ("L", crate::i18n::t("Mở lịch âm")), ("← ↑ → ↓ · Enter", crate::i18n::t("Lịch âm: chọn ngày, mở ngày đó")), ("PgUp · PgDn · Home", crate::i18n::t("Lịch âm: đổi tháng (Shift: năm), về hôm nay"))];
     if cal {
         own.extend([("D · W · M · A", crate::i18n::t("Xem theo ngày, tuần, tháng, lịch biểu")), ("T", crate::i18n::t("Về hôm nay")), ("N · C", crate::i18n::t("Tạo sự kiện mới"))]);
     }

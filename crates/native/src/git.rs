@@ -4558,7 +4558,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                     ui.radio_value(&mut pr.a, (i + 1).to_string(), RichText::new(l).monospace().size(12.0));
                 }
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Thường chọn cha 1: branch đã nhận lần merge. Khi đó thay đổi mà branch kia mang vào được đảo ngược (revert) hoặc chép sang (cherry-pick).")).size(12.0).color(p.fg3)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Thường chọn cha 1: branch đã nhận lần merge. Khi đó thay đổi mà branch kia mang vào được đảo ngược (revert) hoặc sao chép sang (cherry-pick).")).size(12.0).color(p.fg3)).wrap());
                 let n: usize = pr.a.parse().unwrap_or(1);
                 let label = if *op == "revert" { "Revert" } else { "Cherry-pick" };
                 (n >= 1 && n <= parents.len(), label.to_string(), mainline_args(op, n, sha), *op == "revert")
@@ -5207,7 +5207,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                     if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
                         if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép báo cáo")).clicked() {
                             ctx.copy_text(review_report(rv, d, &head_name));
-                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã copy báo cáo review"));
+                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép báo cáo review"));
                         }
                     }
                 });

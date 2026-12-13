@@ -3100,8 +3100,8 @@ impl Code {
                     }
                     item(ui, crate::i18n::t("Hiện trong Arke"), "arke");
                     ui.separator();
-                    item(ui, crate::i18n::t("Copy đường dẫn"), "copy");
-                    item(ui, crate::i18n::t("Copy đường dẫn tương đối"), "copy-rel");
+                    item(ui, crate::i18n::t("Sao chép đường dẫn"), "copy");
+                    item(ui, crate::i18n::t("Sao chép đường dẫn tương đối"), "copy-rel");
                     ui.separator();
                     item(ui, crate::i18n::t("Đổi tên…      F2"), "rename");
                     item(ui, crate::i18n::t("Xoá       Del"), "delete");
@@ -3271,11 +3271,11 @@ impl Code {
                         open = Some((f.path.clone(), f.hits.first().map(|h| h.line).unwrap_or(1), 1, 0));
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
                         ui.ctx().copy_text(f.path.display().to_string());
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy đường dẫn tương đối")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép đường dẫn tương đối")).clicked() {
                         let rel = root.as_ref().and_then(|r| f.path.strip_prefix(r).ok()).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| f.path.display().to_string());
                         ui.ctx().copy_text(rel);
                         ui.close();
@@ -3308,11 +3308,11 @@ impl Code {
                         open = Some((f.path.clone(), h.line, h.col, h.len));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button(crate::i18n::t("Copy dòng")).clicked() {
+                        if ui.button(crate::i18n::t("Sao chép dòng")).clicked() {
                             ui.ctx().copy_text(h.text.trim().to_string());
                             ui.close();
                         }
-                        if ui.button(crate::i18n::t("Copy đường dẫn:dòng")).clicked() {
+                        if ui.button(crate::i18n::t("Sao chép đường dẫn:dòng")).clicked() {
                             ui.ctx().copy_text(format!("{}:{}:{}", f.path.display(), h.line, h.col));
                             ui.close();
                         }
@@ -3416,18 +3416,18 @@ impl Code {
                         open_diff = Some(i);
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
                         ctx.copy_text(it.full.display().to_string());
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy đường dẫn tương đối")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép đường dẫn tương đối")).clicked() {
                         ctx.copy_text(it.rel.clone());
                         ui.close();
                     }
                     ui.separator();
                     let kind = discard_kind(it.x, it.y);
                     let r = ui.add_enabled(kind.is_some(), egui::Button::new(crate::i18n::t("Huỷ thay đổi…")));
-                    let r = if kind.is_none() { r.on_disabled_hover_text(crate::i18n::t("Đổi tên, copy hay xung đột merge: hãy dùng Git")) } else { r };
+                    let r = if kind.is_none() { r.on_disabled_hover_text(crate::i18n::t("Đổi tên, sao chép hay xung đột merge: hãy dùng Git")) } else { r };
                     if r.clicked() {
                         if let Some(kind) = kind {
                             discard = Some(Modal::Discard { rel: it.rel.clone(), full: it.full.clone(), kind });
@@ -3860,7 +3860,7 @@ impl Code {
                             }
                             if has_path {
                                 ui.separator();
-                                for (label, what) in [(crate::i18n::t("Copy đường dẫn"), "copy"), (crate::i18n::t("Copy đường dẫn tương đối"), "copy-rel"), (crate::i18n::t("Hiện trong Explorer"), "reveal")] {
+                                for (label, what) in [(crate::i18n::t("Sao chép đường dẫn"), "copy"), (crate::i18n::t("Sao chép đường dẫn tương đối"), "copy-rel"), (crate::i18n::t("Hiện trong Explorer"), "reveal")] {
                                     if ui.button(label).clicked() {
                                         menu = Some((id, what));
                                         ui.close();

@@ -1024,7 +1024,7 @@ impl OneDrive {
                 pill(ui, txt, fg, bg);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
-                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V copy, cắt, dán · Ctrl+Shift+C copy đường dẫn · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
+                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
         });
         if let Some(path) = rq.goto.take() {
             let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
@@ -1298,9 +1298,9 @@ impl OneDrive {
                             rq.open_many = files.iter().take(20).cloned().collect();
                         }
                     }
-                    if crate::kit::btn(ui, p, "copy", t("Copy đường dẫn")).on_hover_text("Ctrl+Shift+C").clicked() {
+                    if crate::kit::btn(ui, p, "copy", t("Sao chép đường dẫn")).on_hover_text("Ctrl+Shift+C").clicked() {
                         ui.ctx().copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
-                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã copy {} đường dẫn", paths.len())));
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", paths.len())));
                     }
                     if crate::kit::btn(ui, p, "download", t("Giữ trên máy")).on_hover_text(t("Luôn giữ trên máy này")).clicked() {
                         rq.pin = Some((paths.clone(), true));
@@ -1712,16 +1712,16 @@ impl OneDrive {
             ui.close();
         }
         ui.separator();
-        if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+        if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
             ui.ctx().copy_text(sel.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
             ui.close();
         }
-        if ui.button(crate::i18n::t("Copy tên")).clicked() {
+        if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
             ui.ctx().copy_text(sel.iter().map(|x| name_of(x)).collect::<Vec<_>>().join("\r\n"));
             ui.close();
         }
         ui.separator();
-        if ui.button(crate::i18n::tf(format!("Copy{n}    Ctrl+C"))).on_hover_text(crate::i18n::t("Copy để dán vào thư mục OneDrive khác (Ctrl+V)")).clicked() {
+        if ui.button(crate::i18n::tf(format!("Sao chép{n}    Ctrl+C"))).on_hover_text(crate::i18n::t("Sao chép để dán vào thư mục OneDrive khác (Ctrl+V)")).clicked() {
             rq.clip = Some((sel.clone(), false));
             ui.close();
         }
@@ -1732,7 +1732,7 @@ impl OneDrive {
         if let Some(c) = &self.clip {
             let into_dir = e.dir && sel.len() == 1;
             let label = if into_dir { crate::i18n::t("Dán vào thư mục này") } else { crate::i18n::t("Dán vào đây    Ctrl+V") };
-            let tip = if c.cut { crate::i18n::tf(format!("Chuyển {} mục đã cắt", c.paths.len())) } else { crate::i18n::tf(format!("Dán {} mục đã copy", c.paths.len())) };
+            let tip = if c.cut { crate::i18n::tf(format!("Chuyển {} mục đã cắt", c.paths.len())) } else { crate::i18n::tf(format!("Dán {} mục đã sao chép", c.paths.len())) };
             if ui.button(label).on_hover_text(tip).clicked() {
                 rq.paste_into = if into_dir { Some(e.path.clone()) } else { self.cwd.clone() };
                 ui.close();
@@ -1885,9 +1885,9 @@ impl OneDrive {
                 if crate::kit::btn(ui, p, "external", if e.dir { t("Mở thư mục") } else { t("Mở") }).clicked() {
                     rq.open = Some(e.clone());
                 }
-                if crate::kit::btn(ui, p, "copy", t("Copy đường dẫn")).clicked() {
+                if crate::kit::btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
                     ui.ctx().copy_text(e.path.display().to_string());
-                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã copy {} đường dẫn", 1)));
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", 1)));
                 }
                 if crate::kit::btn(ui, p, "folder", t("Hiện trong Explorer")).clicked() {
                     let _ = od::open_in_shell(&e.path, true);
@@ -1989,7 +1989,7 @@ impl OneDrive {
             } else if m.shift && key(Key::C) && !picked.is_empty() {
                 // Copy as path, as Ctrl+Shift+C in Explorer.
                 ctx.copy_text(picked.iter().map(|e| e.path.display().to_string()).collect::<Vec<_>>().join("\r\n"));
-                crate::kit::toast(&ctx, crate::kit::Kind::Info, crate::i18n::tf(format!("Đã copy {} đường dẫn", picked.len())));
+                crate::kit::toast(&ctx, crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", picked.len())));
             } else if key(Key::F) {
                 ctx.memory_mut(|mem| mem.request_focus(filter_id()));
             }
@@ -3156,7 +3156,7 @@ impl OneDrive {
                             rq.locate = Some(f.clone());
                             ui.close();
                         }
-                        if ui.button(t("Copy đường dẫn")).clicked() {
+                        if ui.button(t("Sao chép đường dẫn")).clicked() {
                             ui.ctx().copy_text(f.display().to_string());
                             ui.close();
                         }
@@ -3185,7 +3185,7 @@ impl OneDrive {
         ctx.copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
         let n = paths.len();
         self.clip = Some(Clip { paths, cut });
-        let msg = if cut { crate::i18n::tf(format!("Đã cắt {n} mục: mở thư mục đích rồi Ctrl+V")) } else { crate::i18n::tf(format!("Đã copy {n} mục: mở thư mục đích rồi Ctrl+V")) };
+        let msg = if cut { crate::i18n::tf(format!("Đã cắt {n} mục: mở thư mục đích rồi Ctrl+V")) } else { crate::i18n::tf(format!("Đã sao chép {n} mục: mở thư mục đích rồi Ctrl+V")) };
         crate::kit::toast(ctx, crate::kit::Kind::Info, msg);
     }
 
@@ -3207,7 +3207,7 @@ impl OneDrive {
         }
         let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| self.in_onedrive(s) && s.symlink_metadata().is_ok()).collect();
         if srcs.is_empty() {
-            return err(crate::i18n::t("Các mục đã copy không còn, hoặc không nằm trong OneDrive.").into());
+            return err(crate::i18n::t("Các mục đã sao chép không còn, hoặc không nằm trong OneDrive.").into());
         }
         let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
         match plan_paste(&srcs, &dest, cut, &probe) {
@@ -3241,7 +3241,7 @@ impl OneDrive {
         }
         let cut = j.cut;
         self.pasting = None;
-        let mut msg = if cut { crate::i18n::tf(format!("Đã chuyển {} mục", g.items_done)) } else { crate::i18n::tf(format!("Đã copy {} mục", g.items_done)) };
+        let mut msg = if cut { crate::i18n::tf(format!("Đã chuyển {} mục", g.items_done)) } else { crate::i18n::tf(format!("Đã sao chép {} mục", g.items_done)) };
         if g.skipped > 0 {
             msg += &crate::i18n::tf(format!(" · bỏ qua {} mục trùng tên", g.skipped));
         }
@@ -3277,12 +3277,12 @@ impl OneDrive {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0).color(p.accent));
                     let n = (g.items_done + 1).min(g.items.max(1));
-                    let label = if cut { crate::i18n::tf(format!("Đang chuyển {}/{} mục", n, g.items)) } else { crate::i18n::tf(format!("Đang copy {}/{} mục", n, g.items)) };
+                    let label = if cut { crate::i18n::tf(format!("Đang chuyển {}/{} mục", n, g.items)) } else { crate::i18n::tf(format!("Đang sao chép {}/{} mục", n, g.items)) };
                     ui.label(RichText::new(label).family(crate::theme::semibold()).color(p.fg));
                     ui.add(egui::ProgressBar::new(share(g.done, g.total)).desired_width(180.0).desired_height(8.0).fill(p.accent));
                     ui.label(RichText::new(format!("{} / {}", fmt_size(g.done), fmt_size(g.total))).size(12.0).color(p.fg2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::kit::btn(ui, p, "stop", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau phần đang chép; file chép dở được bỏ đi")).clicked() {
+                        if crate::kit::btn(ui, p, "stop", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau phần đang sao chép; file sao chép dở được bỏ đi")).clicked() {
                             stop = true;
                         }
                         let w = ui.available_width() - 8.0;
@@ -3329,7 +3329,7 @@ impl OneDrive {
                 ui.add(egui::Label::new(RichText::new(crate::i18n::t("Ghi đè: file cùng tên được thay bằng bản dán, thư mục cùng tên được gộp. Bỏ qua: chỉ dán những mục chưa có.")).size(12.5).color(p.fg2)).wrap());
                 if pend.cut {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khi không đổi chỗ thẳng được (gộp thư mục, khác ổ đĩa), bản gốc được chuyển vào Thùng rác sau khi chép xong.")).size(12.0).color(p.fg3)).wrap());
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khi không đổi chỗ thẳng được (gộp thư mục, khác ổ đĩa), bản gốc được chuyển vào Thùng rác sau khi sao chép xong.")).size(12.0).color(p.fg3)).wrap());
                 }
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3490,7 +3490,7 @@ impl OneDrive {
                                     locate = Some(e.path.clone());
                                     ui.close();
                                 }
-                                if ui.button(t("Copy đường dẫn")).clicked() {
+                                if ui.button(t("Sao chép đường dẫn")).clicked() {
                                     ui.ctx().copy_text(e.path.display().to_string());
                                     ui.close();
                                 }
@@ -3527,9 +3527,9 @@ impl OneDrive {
                         close = true;
                     }
                     let has = !large.is_empty() || !groups.is_empty();
-                    if c.done && has && crate::kit::btn(ui, p, "copy", t("Copy báo cáo")).on_hover_text(t("Copy danh sách dạng văn bản")).clicked() {
+                    if c.done && has && crate::kit::btn(ui, p, "copy", t("Sao chép báo cáo")).on_hover_text(t("Sao chép danh sách dạng văn bản")).clicked() {
                         ui.ctx().copy_text(report_text(kind, large, groups));
-                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, t("Đã copy báo cáo"));
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, t("Đã sao chép báo cáo"));
                     }
                     if c.done && crate::kit::btn(ui, p, "refresh", t("Chạy lại")).clicked() {
                         stop = true;
