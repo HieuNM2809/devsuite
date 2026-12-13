@@ -658,6 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("{what}. Không tạo được bản sao: {c}", "{what}. Could not make a copy: {c}"),
             ("{what}. Sẽ không ghi vào file này cho tới khi mở lại DevSuite", "{what}. Nothing will be written to this file until DevSuite is reopened"),
             ("{} dùng bảng mã DevSuite không giữ được; hãy sửa file bằng tay", "{} uses an encoding DevSuite cannot keep; edit the file by hand"),
             ("Sao chép SHA", "Copy SHA"),
