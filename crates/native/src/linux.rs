@@ -232,6 +232,8 @@ pub struct Linux {
     overview: Option<Value>,
     overview_req: Option<Pending>,
     overview_at: Option<std::time::Instant>,
+    /// When the shown overview arrived (the age in the connection pill).
+    overview_ok_at: Option<std::time::Instant>,
     /// Auto refresh in seconds, 0 = off (one of `REFRESH`).
     refresh: u32,
     /// Server groups folded in the list.
@@ -250,8 +252,8 @@ pub struct Linux {
     conn: HashMap<String, Conn>,
     /// The server the pending overview is for.
     overview_host: Option<String>,
-    /// CPU and memory % per server, oldest first.
-    hist: HashMap<String, Vec<[f32; 2]>>,
+    /// CPU %, memory % and the 1-minute load as % of the cores, per server, oldest first.
+    hist: HashMap<String, Vec<[f32; 3]>>,
     procs: Vec<Proc>,
     procs_req: Option<Pending>,
     procs_at: Option<std::time::Instant>,
@@ -272,6 +274,12 @@ pub struct Linux {
     log_err: Option<String>,
     log_req: Option<Pending>,
     log_at: Option<std::time::Instant>,
+    /// The shown log is frozen: reads (Follow keeps going) wait in `log_pending`.
+    log_paused: bool,
+    /// The newest read while paused: stdout and stderr.
+    log_pending: Option<(String, String)>,
+    /// Lines shown by level: 0 all, 1 warnings and errors, 2 errors only.
+    log_level: u8,
     confirm: Option<Confirm>,
     /// A confirmed action running: its command, the server id and the request.
     act_req: Option<(String, String, Pending)>,
@@ -302,6 +310,7 @@ impl Linux {
             overview: None,
             overview_req: None,
             overview_at: None,
+            overview_ok_at: None,
             refresh: if REFRESH.contains(&prefs.refresh) { prefs.refresh } else { default_refresh() },
             collapsed: prefs.collapsed.into_iter().collect(),
             tab: Tab::Overview,
@@ -337,6 +346,9 @@ impl Linux {
             log_err: None,
             log_req: None,
             log_at: None,
+            log_paused: false,
+            log_pending: None,
+            log_level: 0,
             confirm: None,
             act_req: None,
             snips: load_json(&snippets_path()),
@@ -374,6 +386,8 @@ impl Linux {
         self.log_req = None;
         self.log_at = None;
         self.log_follow = false;
+        self.log_paused = false;
+        self.log_pending = None;
         self.hist_pos = None;
         self.draft.clear();
     }
@@ -460,6 +474,7 @@ impl Linux {
                     self.conn.insert(host.clone(), Conn::Up);
                     push_sample(self.hist.entry(host).or_default(), &v);
                     self.overview = Some(v);
+                    self.overview_ok_at = Some(std::time::Instant::now());
                     self.error = None;
                 }
                 Err(e) => {
@@ -487,8 +502,14 @@ impl Linux {
             self.log_req = None;
             match r {
                 Ok(v) if v["code"].as_i64().unwrap_or(0) == 0 => {
-                    self.log_text = v["stdout"].as_str().unwrap_or("").to_string();
-                    self.log_hint = v["stderr"].as_str().unwrap_or("").trim().to_string();
+                    let (out, hint) = (v["stdout"].as_str().unwrap_or("").to_string(), v["stderr"].as_str().unwrap_or("").trim().to_string());
+                    // Paused: the view stays as it is, the newest read waits.
+                    if self.log_paused {
+                        self.log_pending = Some((out, hint));
+                    } else {
+                        self.log_text = out;
+                        self.log_hint = hint;
+                    }
                     self.log_err = None;
                 }
                 // A missing file or a denied read: stop following so it is not retried every 3 s.
@@ -1059,10 +1080,14 @@ impl Linux {
         let name_w = measure(ui, &name, egui::FontId::new(14.5, crate::theme::bold()));
         // Buttons on the right: Terminal SSH, Edit, refresh, more, with spacing.
         const BUTTONS_W: f32 = 300.0;
-        let one_row = ui.available_width() >= name_w + 150.0 + tabs_w + BUTTONS_W;
+        // The connection pill (about 110 px) shows once the server has been read in this session.
+        let state = self.selected.as_ref().and_then(|id| self.conn.get(id)).copied();
+        let badge_w = if state.is_some() { 110.0 } else { 0.0 };
+        let one_row = ui.available_width() >= name_w + 150.0 + badge_w + tabs_w + BUTTONS_W;
         ui.horizontal(|ui| {
-            let name_room = (ui.available_width() - BUTTONS_W).max(60.0);
+            let name_room = (ui.available_width() - BUTTONS_W - badge_w).max(60.0);
             ui.add(egui::Label::new(RichText::new(crate::kit::elide(ui, &name, name_room, 14.5)).family(crate::theme::bold()).size(14.5).color(p.fg))).on_hover_text(&name);
+            conn_badge(ui, p, state, self.overview_ok_at.filter(|_| self.overview.is_some()).map(|t| t.elapsed().as_secs()), self.refresh);
             let room = if one_row { 150.0f32.max(ui.available_width() - tabs_w - BUTTONS_W - 12.0) } else { ui.available_width() - BUTTONS_W };
             let short = crate::kit::elide(ui, &addr, room.min(260.0), 12.5);
             if !short.is_empty() {
@@ -1597,8 +1622,11 @@ impl Linux {
             let code = o["code"].as_i64().unwrap_or(-1);
             let mut text = format!("{}{}", o["stdout"].as_str().unwrap_or(""), o["stderr"].as_str().unwrap_or(""));
             let mut copy = false;
+            let mut save = false;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("exit {code}")).family(crate::theme::semibold()).color(if code == 0 { good(p) } else { bad(p) }));
+                let n = text.lines().count();
+                ui.label(RichText::new(crate::i18n::tf(format!("{n} dòng"))).size(12.0).color(p.fg3));
                 // How long it took and where it ran: the server may have been switched since.
                 if let Some(m) = &self.cmd_meta {
                     let mut meta = m.took.map(fmt_took).unwrap_or_default();
@@ -1610,11 +1638,18 @@ impl Linux {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    copy = crate::kit::btn(ui, p, "copy", "").on_hover_text("Copy").clicked();
+                    let empty = text.is_empty();
+                    save = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu kết quả ra file…")).clicked();
+                    copy = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép kết quả")).clicked();
                 });
             });
             if copy {
                 ctx.copy_text(text.clone());
+                crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kết quả"));
+            }
+            if save {
+                let host = self.cmd_meta.as_ref().map(|m| m.host_name.clone()).unwrap_or_default();
+                save_text(ctx, &save_name(&host, &self.cmd, "txt"), &text);
             }
             card(ui, p, |ui| {
                 egui::ScrollArea::both().id_salt("linux-cmd-out").auto_shrink(false).show(ui, |ui| {
@@ -1639,6 +1674,8 @@ impl Linux {
                 self.log_err = None;
                 self.log_req = None;
                 self.log_follow = false;
+                self.log_paused = false;
+                self.log_pending = None;
             }
             let k = self.log_kind as usize;
             let hint = match self.log_kind {
@@ -1685,11 +1722,22 @@ impl Linux {
             self.load_log(ctx);
         }
         ui.add_space(4.0);
+        // F8 pauses / resumes the view; Ctrl+S saves what is shown.
+        let keys_free = self.confirm.is_none() && self.del_ask.is_none() && self.snip_edit.is_none();
+        let (pause_key, save_key) = if keys_free {
+            ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::F8), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)))
+        } else {
+            (false, false)
+        };
         let q = self.log_filter.trim().to_lowercase();
-        let shown: std::borrow::Cow<str> = if q.is_empty() { std::borrow::Cow::Borrowed(self.log_text.as_str()) } else { std::borrow::Cow::Owned(filter_lines(&self.log_text, &q)) };
+        // Owned: a resume below replaces the text it was made from.
+        let shown: String = if q.is_empty() && self.log_level == 0 { self.log_text.clone() } else { filter_log(&self.log_text, &q, self.log_level) };
         let mut copy = false;
+        let mut save = save_key && !self.log_text.is_empty();
+        let mut pause = pause_key && !self.log_text.is_empty();
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.log_filter).id(egui::Id::NULL.with("linux-lfilter")).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.4).clamp(120.0, 260.0)));
+            ui.add(egui::TextEdit::singleline(&mut self.log_filter).id(egui::Id::NULL.with("linux-lfilter")).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.3).clamp(120.0, 240.0)));
+            crate::kit::seg(ui, p, &mut self.log_level, &[(0, crate::i18n::t("Tất cả")), (1, crate::i18n::t("Cảnh báo")), (2, crate::i18n::t("Lỗi"))]);
             if !self.log_text.is_empty() {
                 let (n, total) = (shown.lines().count(), self.log_text.lines().count());
                 ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng"))).size(12.0).color(p.fg3));
@@ -1697,15 +1745,38 @@ impl Linux {
             if self.log_req.is_some() {
                 ui.add(egui::Spinner::new().size(12.0).color(p.accent));
             }
-            if let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) {
-                ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                copy = crate::kit::btn(ui, p, "copy", "").on_hover_text("Copy").clicked();
+                let has = !self.log_text.is_empty();
+                save |= ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu ra file… (Ctrl+S)")).clicked();
+                copy = ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép các dòng đang hiện")).clicked();
+                let (icon, tip) = if self.log_paused { ("play", crate::i18n::t("Tiếp tục cập nhật (F8)")) } else { ("pause", crate::i18n::t("Tạm dừng: giữ nguyên nội dung đang xem (F8)")) };
+                pause |= ui.add_enabled_ui(has || self.log_paused, |ui| crate::kit::btn(ui, p, icon, "")).inner.on_hover_text(tip).clicked();
+                if self.log_paused {
+                    let text = if self.log_pending.is_some() { crate::i18n::t("Đã tạm dừng · có dữ liệu mới") } else { crate::i18n::t("Đã tạm dừng") };
+                    ui.label(RichText::new(text).size(12.0).color(warn(p)));
+                }
             });
         });
+        if let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) {
+            ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
+        }
         if copy {
             ctx.copy_text(shown.to_string());
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} dòng", shown.lines().count())));
+        }
+        if save {
+            let base = self.log_targets[self.log_kind as usize].trim().rsplit('/').next().unwrap_or("").to_string();
+            let name = save_name(self.host().and_then(|h| h["name"].as_str()).unwrap_or(""), if base.is_empty() { "journal" } else { &base }, "log");
+            save_text(ctx, &name, &shown);
+        }
+        if pause {
+            self.log_paused = !self.log_paused;
+            if !self.log_paused {
+                if let Some((out, hint)) = self.log_pending.take() {
+                    self.log_text = out;
+                    self.log_hint = hint;
+                }
+            }
         }
         if let Some(e) = &self.log_err {
             ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
@@ -1718,6 +1789,10 @@ impl Linux {
             if self.log_err.is_none() {
                 ui.label(RichText::new(crate::i18n::t("Chọn file log, unit systemd hoặc container Docker rồi bấm Xem.")).color(p.fg2));
             }
+            return;
+        }
+        if shown.is_empty() && !self.log_text.is_empty() {
+            ui.label(RichText::new(crate::i18n::t("Không có dòng nào khớp bộ lọc.")).size(12.5).color(p.fg2));
             return;
         }
         // Errors red, warnings amber; selectable so lines can be copied.
@@ -1805,20 +1880,72 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
-/// A gauge card; `spark` adds the recent history under the bar.
-fn meter(ui: &mut egui::Ui, p: &Palette, title: &str, pct: f32, detail: String, spark: Option<&[f32]>) {
+/// A gauge card; `big` replaces the "NN%" figure, `spark` adds the recent history under the bar.
+fn meter(ui: &mut egui::Ui, p: &Palette, title: &str, pct: f32, big: Option<String>, detail: String, spark: Option<&[f32]>) -> egui::Response {
     egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
         ui.set_width(220.0);
         ui.label(RichText::new(title.to_uppercase()).size(11.5).color(p.fg3));
-        ui.label(RichText::new(format!("{pct:.0}%")).size(24.0).family(crate::theme::semibold()));
+        ui.label(RichText::new(big.unwrap_or_else(|| format!("{pct:.0}%"))).size(24.0).family(crate::theme::semibold()));
         let color = if pct > 90.0 { bad(p) } else if pct > 70.0 { warn(p) } else { p.accent };
-        ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_height(6.0));
+        ui.add(egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0)).fill(color).desired_height(6.0));
         if let Some(vals) = spark {
             ui.add_space(4.0);
             sparkline(ui, p, vals);
         }
         ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.fg3)).truncate());
-    });
+    })
+    .response
+}
+
+/// A rounded chip tinted with `c`: icon and text, `tip` on hover.
+fn alert_chip(ui: &mut egui::Ui, p: &Palette, c: Color32, icon: &str, text: &str, tip: Option<String>) {
+    let r = egui::Frame::new()
+        .fill(crate::kit::mix(p.bg2, c, if p.dark { 0.18 } else { 0.1 }))
+        .stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, c, 0.4)))
+        .corner_radius(13)
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                crate::icons::paint(ui, ir, icon, 13.0, c);
+                ui.label(RichText::new(text).size(12.5).color(p.fg));
+            });
+        })
+        .response;
+    if let Some(t) = tip {
+        r.on_hover_text(t);
+    }
+}
+
+/// The connection pill in the header: a dot and a word; hover tells when it was last read.
+fn conn_badge(ui: &mut egui::Ui, p: &Palette, state: Option<Conn>, age: Option<u64>, refresh: u32) {
+    let Some(state) = state else { return };
+    let (c, text) = match state {
+        Conn::Up => (good(p), crate::i18n::t("Đã kết nối")),
+        Conn::Busy => (warn(p), crate::i18n::t("Đang kết nối…")),
+        Conn::Down => (bad(p), crate::i18n::t("Mất kết nối")),
+    };
+    let r = egui::Frame::new()
+        .fill(crate::kit::mix(p.bg2, c, if p.dark { 0.16 } else { 0.09 }))
+        .corner_radius(11)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, c);
+                ui.label(RichText::new(text).size(11.5).color(p.fg2));
+            });
+        })
+        .response;
+    let mut tip = match age {
+        Some(s) => crate::i18n::tf(format!("Cập nhật {}", ago_label(s))),
+        None => String::new(),
+    };
+    let auto = if refresh == 0 { crate::i18n::t("Tự làm mới: tắt").to_string() } else { crate::i18n::tf(format!("Tự làm mới mỗi {refresh} s")) };
+    tip = if tip.is_empty() { auto } else { format!("{tip}\n{auto}") };
+    r.on_hover_text(tip);
 }
 
 /// The last `HIST_MAX` samples as a line with a light fill, newest on the right, 0–100 % high.
@@ -1851,12 +1978,32 @@ fn sparkline(ui: &mut egui::Ui, p: &Palette, vals: &[f32]) {
     }
 }
 
-fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 2]]) {
+fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]]) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let mem = &o["mem"];
         let total = mem["total"].as_u64().unwrap_or(1).max(1);
         let used = mem["used"].as_u64().unwrap_or(0);
         let load: Vec<String> = o["load"].as_array().map(|a| a.iter().map(|x| format!("{:.2}", x.as_f64().unwrap_or(0.0))).collect()).unwrap_or_default();
+        // What needs a look, as chips over the cards.
+        let alerts = health_alerts(o);
+        ui.horizontal_wrapped(|ui| {
+            if alerts.is_empty() {
+                alert_chip(ui, p, good(p), "check", crate::i18n::t("Không có gì bất thường"), None);
+            }
+            for a in &alerts {
+                let c = if a.level() >= 2 { bad(p) } else { warn(p) };
+                let (text, tip) = match a {
+                    Alert::Mem(v) => (crate::i18n::tf(format!("Bộ nhớ {v}%")), None),
+                    Alert::Swap(v) => (crate::i18n::tf(format!("Swap {v}%")), None),
+                    Alert::Disk(m, v) => (crate::i18n::tf(format!("Ổ {m} đầy {v}%")), None),
+                    Alert::Load(l, n) => (crate::i18n::tf(format!("Tải {l:.2} trên {n} lõi")), None),
+                    Alert::Failed(v) => (crate::i18n::tf(format!("{} dịch vụ lỗi", v.len())), Some(v.join("\n"))),
+                    Alert::Crashed(v) => (crate::i18n::tf(format!("{} container lỗi", v.len())), Some(v.join("\n"))),
+                };
+                alert_chip(ui, p, c, "alert", &text, tip);
+            }
+        });
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             // System card, as in the WebView app's overview.
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
@@ -1872,12 +2019,19 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 2]]) {
             });
             let cpu_hist: Vec<f32> = hist.iter().map(|s| s[0]).collect();
             let mem_hist: Vec<f32> = hist.iter().map(|s| s[1]).collect();
-            meter(ui, p, "CPU", o["cpu"].as_f64().unwrap_or(0.0) as f32, format!("{} cores · load {}", o["ncpu"], load.join(" ")), Some(&cpu_hist));
-            meter(ui, p, crate::i18n::t("Bộ nhớ"), used as f32 * 100.0 / total as f32, format!("{} / {}", crate::onedrive::fmt_size(used), crate::onedrive::fmt_size(total)), Some(&mem_hist));
+            let load_hist: Vec<f32> = hist.iter().map(|s| s[2]).collect();
+            meter(ui, p, "CPU", o["cpu"].as_f64().unwrap_or(0.0) as f32, None, format!("{} cores · load {}", o["ncpu"], load.join(" ")), Some(&cpu_hist));
+            meter(ui, p, crate::i18n::t("Bộ nhớ"), used as f32 * 100.0 / total as f32, None, format!("{} / {}", crate::onedrive::fmt_size(used), crate::onedrive::fmt_size(total)), Some(&mem_hist));
+            // Load as a share of the cores: the bar fills at one waiting task per core.
+            if !load.is_empty() {
+                let lp = load_pct(o);
+                meter(ui, p, crate::i18n::t("Tải hệ thống"), lp, Some(load[0].clone()), format!("{} · {} cores", load.join(" / "), o["ncpu"]), Some(&load_hist))
+                    .on_hover_text(crate::i18n::tf(format!("Tải 1 / 5 / 15 phút. {lp:.0}% số lõi đang bận; trên 100% là có việc phải chờ.")));
+            }
             let st = mem["swapTotal"].as_u64().unwrap_or(0);
             if st > 0 {
                 let su = mem["swapUsed"].as_u64().unwrap_or(0);
-                meter(ui, p, "Swap", su as f32 * 100.0 / st as f32, format!("{} / {}", crate::onedrive::fmt_size(su), crate::onedrive::fmt_size(st)), None);
+                meter(ui, p, "Swap", su as f32 * 100.0 / st as f32, None, format!("{} / {}", crate::onedrive::fmt_size(su), crate::onedrive::fmt_size(st)), None);
             }
         });
         ui.add_space(8.0);
@@ -1903,8 +2057,7 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 2]]) {
                 });
             }
         });
-        let failed: Vec<String> = o["services"].as_array().map(|a| a.iter().filter(|s| s["active"] == "failed").filter_map(|s| s["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
-        if !failed.is_empty() {
+        if let Some(Alert::Failed(failed)) = alerts.iter().find(|a| matches!(a, Alert::Failed(_))) {
             ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Dịch vụ lỗi: {}", failed.join(", ")))).color(bad(p))).wrap());
         }
         let users: Vec<String> = o["users"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -2383,6 +2536,118 @@ fn filter_lines(text: &str, q: &str) -> String {
     text.lines().filter(|l| l.to_lowercase().contains(q)).collect::<Vec<_>>().join("\n")
 }
 
+/// The lines containing `q` (lowercase; empty for any) at level `min` or above (`line_level`).
+fn filter_log(text: &str, q: &str, min: u8) -> String {
+    text.lines().filter(|l| line_level(l) >= min && (q.is_empty() || l.to_lowercase().contains(q))).collect::<Vec<_>>().join("\n")
+}
+
+/// A file name for saved output: "<server>-<what>.<ext>", each part reduced to letters, digits
+/// and single dashes, at most 40 characters ("web-1-df-h.txt").
+fn save_name(host: &str, what: &str, ext: &str) -> String {
+    let slug = |s: &str| -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                out.push(c.to_ascii_lowercase());
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        let out: String = out.trim_matches(|c| c == '-' || c == '.').chars().take(40).collect();
+        out.trim_end_matches(['-', '.']).to_string()
+    };
+    let parts: Vec<String> = [slug(host), slug(what)].into_iter().filter(|s| !s.is_empty()).collect();
+    let base = if parts.is_empty() { "output".to_string() } else { parts.join("-") };
+    format!("{base}.{ext}")
+}
+
+/// Asks where to save `text` on this PC (nothing is written on the server) and says how it went.
+fn save_text(ctx: &egui::Context, name: &str, text: &str) {
+    let ext = name.rsplit('.').next().unwrap_or("txt").to_string();
+    let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::t("Lưu thành")).set_file_name(name).add_filter(ext.as_str(), &[ext.as_str()]).add_filter(crate::i18n::t("Mọi file"), &["*"]).save_file() else { return };
+    match std::fs::write(&path, text) {
+        Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã lưu: {}", path.display()))),
+        Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không lưu được file: {e}"))),
+    }
+}
+
+/// Things worth a look in an overview, worst first.
+#[derive(Debug, PartialEq)]
+enum Alert {
+    /// Memory used, %.
+    Mem(u8),
+    /// Swap used, %.
+    Swap(u8),
+    /// A disk's mount and % used.
+    Disk(String, u8),
+    /// The 1-minute load and the number of cores.
+    Load(f64, u64),
+    /// Failed systemd units.
+    Failed(Vec<String>),
+    /// Containers that exited with an error.
+    Crashed(Vec<String>),
+}
+
+impl Alert {
+    /// 2 red, 1 amber.
+    fn level(&self) -> u8 {
+        match self {
+            Alert::Mem(p) | Alert::Disk(_, p) => if *p >= 95 { 2 } else { 1 },
+            Alert::Swap(_) => 1,
+            Alert::Load(l, n) => if *l >= 2.0 * (*n).max(1) as f64 { 2 } else { 1 },
+            Alert::Failed(_) | Alert::Crashed(_) => 2,
+        }
+    }
+}
+
+/// The alerts of an overview: memory ≥ 90 %, swap ≥ 80 %, a disk ≥ 90 %, a 1-minute load above
+/// the core count, failed units, containers exited with an error. Red ones first.
+fn health_alerts(o: &Value) -> Vec<Alert> {
+    let pct = |used: u64, total: u64| if total == 0 { 0 } else { (used as f64 * 100.0 / total as f64).round().min(100.0) as u8 };
+    let mut v = Vec::new();
+    let mem = &o["mem"];
+    let m = pct(mem["used"].as_u64().unwrap_or(0), mem["total"].as_u64().unwrap_or(0));
+    if m >= 90 {
+        v.push(Alert::Mem(m));
+    }
+    let s = pct(mem["swapUsed"].as_u64().unwrap_or(0), mem["swapTotal"].as_u64().unwrap_or(0));
+    if s >= 80 {
+        v.push(Alert::Swap(s));
+    }
+    for d in o["disks"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let p = d["pct"].as_u64().unwrap_or(0).min(100) as u8;
+        if p >= 90 {
+            v.push(Alert::Disk(d["mount"].as_str().unwrap_or("?").to_string(), p));
+        }
+    }
+    let ncpu = o["ncpu"].as_u64().unwrap_or(0);
+    let load1 = o["load"][0].as_f64().unwrap_or(0.0);
+    if ncpu > 0 && load1 > ncpu as f64 {
+        v.push(Alert::Load(load1, ncpu));
+    }
+    let failed: Vec<String> = o["services"].as_array().map(|a| a.iter().filter(|s| s["active"] == "failed").filter_map(|s| s["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if !failed.is_empty() {
+        v.push(Alert::Failed(failed));
+    }
+    let crashed: Vec<String> = o["docker"].as_array().map(|a| a.iter().filter(|d| docker_level(&docker_state(d), d["status"].as_str().unwrap_or("")) == 2).filter_map(|d| d["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if !crashed.is_empty() {
+        v.push(Alert::Crashed(crashed));
+    }
+    // Stable: same-level alerts keep the order above.
+    v.sort_by_key(|a| std::cmp::Reverse(a.level()));
+    v
+}
+
+/// "vừa xong", "12 giây trước", "3 phút trước", "2 giờ trước".
+fn ago_label(secs: u64) -> String {
+    match secs {
+        0..=4 => crate::i18n::t("vừa xong").to_string(),
+        5..=59 => crate::i18n::tf(format!("{secs} giây trước")),
+        60..=3599 => crate::i18n::tf(format!("{} phút trước", secs / 60)),
+        _ => crate::i18n::tf(format!("{} giờ trước", secs / 3600)),
+    }
+}
+
 /// The first `n` whitespace-separated fields of `line` and the rest, inner spacing kept.
 fn fields(line: &str, n: usize) -> Option<(Vec<&str>, &str)> {
     let mut out = Vec::with_capacity(n);
@@ -2486,14 +2751,25 @@ fn host_matches(h: &Value, q: &str) -> bool {
     q.is_empty() || ["name", "host", "user", "group"].iter().any(|k| h[*k].as_str().unwrap_or("").to_lowercase().contains(q))
 }
 
-/// Adds an overview's CPU and memory % to a server's history, keeping the last `HIST_MAX`.
-fn push_sample(h: &mut Vec<[f32; 2]>, o: &Value) {
+/// Adds an overview's CPU %, memory % and load (`load_pct`) to a server's history, keeping the
+/// last `HIST_MAX`.
+fn push_sample(h: &mut Vec<[f32; 3]>, o: &Value) {
     let total = o["mem"]["total"].as_u64().unwrap_or(0);
     let mem = if total > 0 { o["mem"]["used"].as_u64().unwrap_or(0) as f32 * 100.0 / total as f32 } else { 0.0 };
-    h.push([o["cpu"].as_f64().unwrap_or(0.0) as f32, mem]);
+    h.push([o["cpu"].as_f64().unwrap_or(0.0) as f32, mem, load_pct(o)]);
     if h.len() > HIST_MAX {
         h.drain(..h.len() - HIST_MAX);
     }
+}
+
+/// The 1-minute load as % of the cores (100 = every core busy; above 100 work is queued). 0
+/// without a load or core count.
+fn load_pct(o: &Value) -> f32 {
+    let n = o["ncpu"].as_u64().unwrap_or(0);
+    if n == 0 {
+        return 0.0;
+    }
+    (o["load"][0].as_f64().unwrap_or(0.0) * 100.0 / n as f64) as f32
 }
 
 /// Sparkline points: `cap` slots across `rect`, the newest value on the right edge, 0 at the bottom.
@@ -2642,16 +2918,16 @@ mod tests {
     fn keeps_recent_samples() {
         let mut h = Vec::new();
         push_sample(&mut h, &json!({ "cpu": 12.5, "mem": { "total": 1000, "used": 250 } }));
-        assert_eq!(h, vec![[12.5, 25.0]]);
+        assert_eq!(h, vec![[12.5, 25.0, 0.0]]);
         // A missing CPU (one /proc/stat read) or memory counts as 0.
         push_sample(&mut h, &json!({ "cpu": null, "mem": { "total": 0 } }));
-        assert_eq!(h[1], [0.0, 0.0]);
+        assert_eq!(h[1], [0.0, 0.0, 0.0]);
         for i in 0..200 {
             push_sample(&mut h, &json!({ "cpu": i as f64, "mem": { "total": 100, "used": 1 } }));
         }
         assert_eq!(h.len(), HIST_MAX);
-        assert_eq!(h.last(), Some(&[199.0, 1.0]));
-        assert_eq!(h[0], [(200 - HIST_MAX) as f32, 1.0]);
+        assert_eq!(h.last(), Some(&[199.0, 1.0, 0.0]));
+        assert_eq!(h[0], [(200 - HIST_MAX) as f32, 1.0, 0.0]);
     }
 
     #[test]
@@ -2891,5 +3167,79 @@ mod tests {
         assert_eq!(exec_error(&json!({ "code": 1, "stderr": " tail: cannot open 'x'\n" })), "tail: cannot open 'x'");
         assert_eq!(exec_error(&json!({ "code": 2, "stderr": "" })), "exit 2");
         assert_eq!(exec_error(&json!({ "code": null })), "exit ?");
+    }
+
+    #[test]
+    fn load_as_share_of_cores() {
+        assert_eq!(load_pct(&json!({ "ncpu": 4, "load": [2.0, 1.0, 0.5] })), 50.0);
+        assert_eq!(load_pct(&json!({ "ncpu": 2, "load": [3.0] })), 150.0);
+        assert_eq!(load_pct(&json!({ "load": [3.0] })), 0.0);
+        assert_eq!(load_pct(&json!({ "ncpu": 2 })), 0.0);
+        let mut h = Vec::new();
+        push_sample(&mut h, &json!({ "cpu": 1.0, "ncpu": 4, "load": [1.0], "mem": { "total": 10, "used": 5 } }));
+        assert_eq!(h, vec![[1.0, 50.0, 25.0]]);
+    }
+
+    #[test]
+    fn health_alerts_of_an_overview() {
+        let calm = json!({ "ncpu": 4, "load": [1.0], "mem": { "total": 100, "used": 50, "swapTotal": 0 }, "disks": [{ "mount": "/", "pct": 40 }], "services": [{ "name": "ssh", "active": "active" }], "docker": [{ "name": "web", "state": "running", "status": "Up 1 hour" }] });
+        assert!(health_alerts(&calm).is_empty());
+        assert!(health_alerts(&Value::Null).is_empty());
+        let busy = json!({
+            "ncpu": 2, "load": [3.0, 2.0, 1.0],
+            "mem": { "total": 100, "used": 92, "swapTotal": 10, "swapUsed": 9 },
+            "disks": [{ "mount": "/", "pct": 97 }, { "mount": "/data", "pct": 91 }, { "mount": "/boot", "pct": 30 }],
+            "services": [{ "name": "nginx", "active": "failed" }, { "name": "ssh", "active": "active" }],
+            "docker": [{ "name": "db", "state": "exited", "status": "Exited (1) 2 hours ago" }, { "name": "old", "state": "exited", "status": "Exited (0) 1 day ago" }]
+        });
+        let a = health_alerts(&busy);
+        // Red first (disk ≥ 95, failed units, crashed containers), then amber, each in its own order.
+        assert_eq!(
+            a,
+            vec![
+                Alert::Disk("/".into(), 97),
+                Alert::Failed(vec!["nginx".into()]),
+                Alert::Crashed(vec!["db".into()]),
+                Alert::Mem(92),
+                Alert::Swap(90),
+                Alert::Disk("/data".into(), 91),
+                Alert::Load(3.0, 2),
+            ]
+        );
+        assert_eq!(Alert::Load(4.0, 2).level(), 2);
+        assert_eq!(Alert::Load(2.5, 2).level(), 1);
+        assert_eq!(Alert::Mem(95).level(), 2);
+    }
+
+    #[test]
+    fn log_level_filter() {
+        let text = "boot ok\nWARNING: disk\nerror: x failed\nrequest done\n";
+        assert_eq!(filter_log(text, "", 0), "boot ok\nWARNING: disk\nerror: x failed\nrequest done");
+        assert_eq!(filter_log(text, "", 1), "WARNING: disk\nerror: x failed");
+        assert_eq!(filter_log(text, "", 2), "error: x failed");
+        assert_eq!(filter_log(text, "disk", 1), "WARNING: disk");
+        assert_eq!(filter_log(text, "done", 2), "");
+    }
+
+    #[test]
+    fn saved_file_names() {
+        assert_eq!(save_name("Web 1", "df -h", "txt"), "web-1-df-h.txt");
+        assert_eq!(save_name("", "/var/log/syslog", "log"), "var-log-syslog.log");
+        assert_eq!(save_name("db", "nginx.service", "log"), "db-nginx.service.log");
+        assert_eq!(save_name("Máy chủ", "", "txt"), "m-y-ch.txt");
+        assert_eq!(save_name("", "   ", "txt"), "output.txt");
+        assert_eq!(save_name("", "!!!", "txt"), "output.txt");
+        let long = save_name("", &"a".repeat(100), "txt");
+        assert_eq!(long, format!("{}.txt", "a".repeat(40)));
+        // Never a path: slashes and backslashes become dashes.
+        assert!(!save_name("a/b\\c", "..\\x", "txt").contains(['/', '\\']));
+    }
+
+    #[test]
+    fn ago_labels() {
+        assert_eq!(ago_label(0), crate::i18n::t("vừa xong"));
+        assert_eq!(ago_label(30), crate::i18n::tf("30 giây trước".to_string()));
+        assert_eq!(ago_label(125), crate::i18n::tf("2 phút trước".to_string()));
+        assert_eq!(ago_label(7300), crate::i18n::tf("2 giờ trước".to_string()));
     }
 }
