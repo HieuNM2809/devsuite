@@ -6242,7 +6242,7 @@ mod tests {
         let c = curl_text(&console_requests(t));
         let parts: Vec<&str> = c.split("\n\n").collect();
         assert_eq!(parts[0], "curl -X GET \"$ES_URL/a\"");
-        assert_eq!(parts[1], "curl -X POST \"$ES_URL/b\" -H 'Content-Type: application/json' -d '{\"q\":\"it'\''s\"}'");
+        assert_eq!(parts[1], "curl -X POST \"$ES_URL/b\" -H 'Content-Type: application/json' -d '{\"q\":\"it'\\''s\"}'");
         assert_eq!(parts[2], "curl -I \"$ES_URL/x\"");
         assert!(parts[3].starts_with("curl -X POST \"$ES_URL/_bulk\" -H 'Content-Type: application/x-ndjson' --data-binary '{\"index\":{}}\n{\"a\":1}\n'"));
     }

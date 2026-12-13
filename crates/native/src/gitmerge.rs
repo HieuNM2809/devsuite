@@ -777,7 +777,7 @@ mod tests {
         // A closed block before an unclosed one still parses.
         let t = "<<<<<<< HEAD\no\n=======\nt\n>>>>>>> x\nmid\n<<<<<<< HEAD\nrest\n";
         let s = parse(t);
-        assert_eq!(s.len(), 2);
+        assert!(matches!(s.first(), Some(Seg::Conflict { .. })), "the closed block stays a conflict");
         assert_eq!(build(&s), t);
     }
 

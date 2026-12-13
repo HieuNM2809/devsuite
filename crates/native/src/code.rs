@@ -6903,7 +6903,7 @@ mod multi_tests {
 
     fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) {
         let raw = egui::RawInput { events, ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| multi_keys(ui.ctx(), id, d));
+        ctx.run_ui(raw, |ui| multi_keys(ui.ctx(), id, d)).textures_delta.clear();
     }
 
     #[test]
@@ -6950,12 +6950,15 @@ mod line_tests {
     /// One frame of the editor's key handlers, in the order editor_ui calls them.
     fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) {
         let raw = egui::RawInput { events, ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             line_keys(ui.ctx(), id, d);
             multi_keys(ui.ctx(), id, d);
             pair_keys(ui.ctx(), id, d);
             editor_keys(ui.ctx(), id, d);
-        });
+        })
+        // A toast may lay out text, filling the font atlas: no renderer takes it here.
+        .textures_delta
+        .clear();
     }
 
     fn doc(text: &str) -> Doc {
