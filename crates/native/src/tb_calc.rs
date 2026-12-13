@@ -53,6 +53,8 @@ pub mod engine {
         FloatOverflow,
         ShiftRange,
         Domain(&'static str),
+        BadAssign,
+        Reserved(String),
     }
 
     /// An error at a character position (0-based, in chars) of the input.
@@ -93,6 +95,8 @@ pub mod engine {
                 FloatOverflow => t("Tràn số thực: kết quả là vô cực").into(),
                 ShiftRange => t("Số bit dịch phải từ 0 đến 127").into(),
                 Domain(f) => tf(format!("Giá trị nằm ngoài miền xác định của {f}")),
+                BadAssign => t("Vế trái của '=' phải là một tên biến, vd. x = 5").into(),
+                Reserved(n) => tf(format!("'{n}' là tên dành sẵn, không gán được")),
             }
         }
     }
@@ -101,7 +105,91 @@ pub mod engine {
         Err(CalcError { pos, kind })
     }
 
-    pub const FUNCS: &[&str] = &["sqrt", "abs", "min", "max", "round", "floor", "ceil", "log", "ln", "sin", "cos", "tan"];
+    pub const FUNCS: &[&str] = &["sqrt", "abs", "min", "max", "round", "floor", "ceil", "log", "ln", "exp", "sin", "cos", "tan", "hypot", "gcd", "lcm"];
+
+    /// The functions with their call form and a short description (Vietnamese, shown via `t`).
+    pub const FUNC_INFO: &[(&str, &str, &str)] = &[
+        ("sqrt", "sqrt(x)", "Căn bậc hai (số chính phương cho kết quả nguyên)"),
+        ("abs", "abs(x)", "Giá trị tuyệt đối"),
+        ("min", "min(a, b, …)", "Số nhỏ nhất"),
+        ("max", "max(a, b, …)", "Số lớn nhất"),
+        ("round", "round(x)", "Làm tròn tới số nguyên gần nhất"),
+        ("floor", "floor(x)", "Làm tròn xuống"),
+        ("ceil", "ceil(x)", "Làm tròn lên"),
+        ("log", "log(x) · log(x, b)", "Logarit cơ số 10, hoặc cơ số b"),
+        ("ln", "ln(x)", "Logarit tự nhiên"),
+        ("exp", "exp(x)", "e mũ x"),
+        ("sin", "sin(x)", "Sin (radian)"),
+        ("cos", "cos(x)", "Cos (radian)"),
+        ("tan", "tan(x)", "Tan (radian)"),
+        ("hypot", "hypot(a, b)", "Cạnh huyền: căn của a² + b²"),
+        ("gcd", "gcd(a, b, …)", "Ước chung lớn nhất (số nguyên)"),
+        ("lcm", "lcm(a, b, …)", "Bội chung nhỏ nhất (số nguyên)"),
+    ];
+
+    /// Names that are not variables: the constants and `ans`.
+    pub const CONSTS: &[&str] = &["pi", "π", "e", "tau", "ans"];
+
+    /// User variables (`x = 5`), by exact name.
+    pub type Vars = std::collections::BTreeMap<String, Val>;
+
+    /// Whether `name` is a function or a constant (case-insensitive), so not assignable.
+    pub fn is_reserved(name: &str) -> bool {
+        let l = name.to_lowercase();
+        FUNCS.contains(&l.as_str()) || CONSTS.contains(&l.as_str())
+    }
+
+    /// A letter or `_`, then letters, digits or `_`.
+    pub fn valid_name(s: &str) -> bool {
+        let mut c = s.chars();
+        c.next().is_some_and(|f| f.is_alphabetic() || f == '_') && c.all(|x| x.is_alphanumeric() || x == '_')
+    }
+
+    /// Splits `name = expr`: the name and the char offset where `expr` starts; None when the
+    /// input has no `=`.
+    pub fn split_assign(src: &str) -> Result<Option<(String, usize)>, CalcError> {
+        let Some(at) = src.find('=') else { return Ok(None) };
+        let lhs = &src[..at];
+        let name = lhs.trim();
+        let start = lhs.chars().take_while(|c| c.is_whitespace()).count();
+        if !valid_name(name) {
+            return err(start, ErrKind::BadAssign);
+        }
+        if is_reserved(name) {
+            return err(start, ErrKind::Reserved(name.to_string()));
+        }
+        Ok(Some((name.to_string(), src[..at + 1].chars().count())))
+    }
+
+    /// Runs one line: an expression, or `name = expr`. Returns the name assigned (if any) and the
+    /// value; error positions count from the start of the whole line.
+    pub fn run(src: &str, ans: Option<Val>, vars: &Vars) -> Result<(Option<String>, Val), CalcError> {
+        match split_assign(src)? {
+            None => eval_vars(src, ans, vars).map(|v| (None, v)),
+            Some((name, off)) => {
+                let rhs: String = src.chars().skip(off).collect();
+                eval_vars(&rhs, ans, vars).map(|v| (Some(name), v)).map_err(|mut e| {
+                    e.pos += off;
+                    e
+                })
+            }
+        }
+    }
+
+    /// A value as saved text: integers in decimal, floats in Rust's shortest round-trip form.
+    pub fn val_store(v: Val) -> String {
+        match v {
+            Val::Int(i) => i.to_string(),
+            Val::Float(f) => format!("{f:?}"),
+        }
+    }
+
+    pub fn val_load(s: &str) -> Option<Val> {
+        if let Ok(i) = s.parse::<i128>() {
+            return Some(Val::Int(i));
+        }
+        s.parse::<f64>().ok().filter(|f| f.is_finite()).map(Val::Float)
+    }
 
     #[derive(Clone, Debug, PartialEq)]
     enum Tok {
@@ -279,6 +367,7 @@ pub mod engine {
         toks: &'a [Token],
         i: usize,
         ans: Option<Val>,
+        vars: &'a Vars,
     }
 
     impl Parser<'_> {
@@ -389,7 +478,10 @@ pub mod engine {
                         "tau" => Ok(Val::Float(std::f64::consts::TAU)),
                         "ans" => self.ans.ok_or(CalcError { pos: t.pos, kind: ErrKind::NoAns }),
                         l if FUNCS.contains(&l) => err(t.pos, ErrKind::NeedParen(lower)),
-                        _ => err(t.pos, ErrKind::UnknownName(name)),
+                        _ => match self.vars.get(&name) {
+                            Some(v) => Ok(*v),
+                            None => err(t.pos, ErrKind::UnknownName(name)),
+                        },
                     }
                 }
                 Tok::End => err(t.pos, ErrKind::UnexpectedEnd),
@@ -400,11 +492,16 @@ pub mod engine {
 
     /// Evaluates an expression; `ans` is the value of the name `ans` (the last result).
     pub fn eval(src: &str, ans: Option<Val>) -> Result<Val, CalcError> {
+        eval_vars(src, ans, &Vars::new())
+    }
+
+    /// Like `eval`, with user variables.
+    pub fn eval_vars(src: &str, ans: Option<Val>, vars: &Vars) -> Result<Val, CalcError> {
         if src.trim().is_empty() {
             return err(0, ErrKind::Empty);
         }
         let toks = lex(src)?;
-        let mut p = Parser { toks: &toks, i: 0, ans };
+        let mut p = Parser { toks: &toks, i: 0, ans, vars };
         let v = p.expr()?;
         let t = p.peek();
         match t.tok {
@@ -622,6 +719,30 @@ pub mod engine {
                 }
                 fin(x().ln(), pos)
             }
+            "exp" => {
+                want(1, 1)?;
+                fin(x().exp(), pos)
+            }
+            "hypot" => {
+                want(2, 2)?;
+                fin(args[0].as_f64().hypot(args[1].as_f64()), pos)
+            }
+            "gcd" | "lcm" => {
+                want(2, usize::MAX)?;
+                let op: &'static str = if name == "gcd" { "gcd" } else { "lcm" };
+                let mut acc: u128 = if name == "gcd" { 0 } else { 1 };
+                for a in args {
+                    let v = to_int(*a, op, pos)?.unsigned_abs();
+                    acc = if name == "gcd" {
+                        gcd(acc, v)
+                    } else if acc == 0 || v == 0 {
+                        0
+                    } else {
+                        (acc / gcd(acc, v)).checked_mul(v).ok_or(CalcError { pos, kind: ErrKind::Overflow })?
+                    };
+                }
+                i128::try_from(acc).map(Val::Int).map_err(|_| CalcError { pos, kind: ErrKind::Overflow })
+            }
             "sin" | "cos" | "tan" => {
                 want(1, 1)?;
                 fin(
@@ -635,6 +756,13 @@ pub mod engine {
             }
             _ => err(pos, ErrKind::UnknownName(name.to_string())),
         }
+    }
+
+    fn gcd(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
     }
 
     // ---------- formatting ----------
@@ -912,9 +1040,297 @@ pub mod engine {
         out
     }
 
+    // ---------- IEEE-754 ----------
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum FloatClass {
+        Zero,
+        Subnormal,
+        Normal,
+        Inf,
+        NaN,
+    }
+
+    /// The three fields of a binary32 / binary64 bit pattern.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct FloatFields {
+        pub sign: u64,
+        pub exp: u64,
+        pub frac: u64,
+        pub exp_bits: u32,
+        pub frac_bits: u32,
+    }
+
+    impl FloatFields {
+        pub fn bias(&self) -> i64 {
+            (1i64 << (self.exp_bits - 1)) - 1
+        }
+        pub fn class(&self) -> FloatClass {
+            let max = (1u64 << self.exp_bits) - 1;
+            match (self.exp, self.frac) {
+                (0, 0) => FloatClass::Zero,
+                (0, _) => FloatClass::Subnormal,
+                (e, 0) if e == max => FloatClass::Inf,
+                (e, _) if e == max => FloatClass::NaN,
+                _ => FloatClass::Normal,
+            }
+        }
+        /// The power of two the significand is scaled by: exp − bias, or 1 − bias for subnormals.
+        pub fn unbiased(&self) -> i64 {
+            if self.exp == 0 { 1 - self.bias() } else { self.exp as i64 - self.bias() }
+        }
+    }
+
+    pub fn float_width(single: bool) -> u32 {
+        if single { 32 } else { 64 }
+    }
+
+    pub fn float_fields(bits: u64, single: bool) -> FloatFields {
+        let (eb, fb) = if single { (8u32, 23u32) } else { (11, 52) };
+        FloatFields { sign: (bits >> (eb + fb)) & 1, exp: (bits >> fb) & ((1 << eb) - 1), frac: bits & ((1 << fb) - 1), exp_bits: eb, frac_bits: fb }
+    }
+
+    pub fn float_to_bits(f: f64, single: bool) -> u64 {
+        if single { (f as f32).to_bits() as u64 } else { f.to_bits() }
+    }
+
+    pub fn float_from_bits(bits: u64, single: bool) -> f64 {
+        if single { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) }
+    }
+
+    /// The shortest text that reads back to the same bits ("inf", "-inf", "nan" for specials).
+    pub fn float_text(bits: u64, single: bool) -> String {
+        let f = float_from_bits(bits, single);
+        if f.is_nan() {
+            return "nan".into();
+        }
+        if f.is_infinite() {
+            return if f < 0.0 { "-inf".into() } else { "inf".into() };
+        }
+        if single { format!("{:?}", f32::from_bits(bits as u32)) } else { format!("{f:?}") }
+    }
+
+    /// The bit pattern of a value typed as an expression (or inf / -inf / nan).
+    pub fn parse_float_input(s: &str, single: bool) -> Result<u64, String> {
+        let l = s.trim().to_lowercase();
+        let special = match l.as_str() {
+            "inf" | "+inf" | "infinity" | "+infinity" | "∞" => Some(f64::INFINITY),
+            "-inf" | "-infinity" | "-∞" => Some(f64::NEG_INFINITY),
+            "nan" | "+nan" | "-nan" => Some(f64::NAN),
+            _ => None,
+        };
+        if let Some(f) = special {
+            return Ok(float_to_bits(f, single));
+        }
+        eval(s, None).map(|v| float_to_bits(v.as_f64(), single)).map_err(|e| tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message())))
+    }
+
+    /// A raw bit pattern written in hex (0x, spaces and `_` allowed).
+    pub fn parse_bits_hex(s: &str, single: bool) -> Result<u64, String> {
+        let clean: String = s.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
+        let clean = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")).unwrap_or(&clean);
+        let max = (float_width(single) / 4) as usize;
+        if clean.is_empty() {
+            return Err(t("Nhập các bit dạng hex").into());
+        }
+        if let Some(c) = clean.chars().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(tf(format!("Ký tự không phải hex '{c}'")));
+        }
+        if clean.len() > max {
+            return Err(tf(format!("Quá nhiều chữ số hex: tối đa {max}")));
+        }
+        u64::from_str_radix(clean, 16).map_err(|e| e.to_string())
+    }
+
+    /// The neighbouring representable value toward +∞ (`up`) or −∞; infinities and NaN stay.
+    pub fn float_step(bits: u64, single: bool, up: bool) -> u64 {
+        let f = float_from_bits(bits, single);
+        let sign_mask = 1u64 << (float_width(single) - 1);
+        if f.is_nan() || (f.is_infinite() && (f > 0.0) == up) {
+            return bits;
+        }
+        if f == 0.0 {
+            return if up { 1 } else { sign_mask | 1 };
+        }
+        if (bits & sign_mask == 0) == up { bits + 1 } else { bits - 1 }
+    }
+
+    /// The gap between |x| and the next value away from zero (the last finite value's gap for
+    /// the largest one). None for infinities and NaN.
+    pub fn float_ulp(bits: u64, single: bool) -> Option<f64> {
+        let sign_mask = 1u64 << (float_width(single) - 1);
+        let a = bits & !sign_mask;
+        let x = float_from_bits(a, single);
+        if !x.is_finite() {
+            return None;
+        }
+        let next = float_from_bits(a + 1, single);
+        Some(if next.is_finite() { next - x } else { x - float_from_bits(a - 1, single) })
+    }
+
+    /// Multiplies a base-1e9 little-endian big number by `f`.
+    fn big_mul(limbs: &mut Vec<u32>, f: u32) {
+        let mut carry = 0u64;
+        for l in limbs.iter_mut() {
+            let v = *l as u64 * f as u64 + carry;
+            *l = (v % 1_000_000_000) as u32;
+            carry = v / 1_000_000_000;
+        }
+        while carry > 0 {
+            limbs.push((carry % 1_000_000_000) as u32);
+            carry /= 1_000_000_000;
+        }
+    }
+
+    fn big_text(limbs: &[u32]) -> String {
+        let mut s = limbs.last().map_or("0".to_string(), |l| l.to_string());
+        for l in limbs.iter().rev().skip(1) {
+            s.push_str(&format!("{l:09}"));
+        }
+        s
+    }
+
+    /// The exact decimal value of a finite float (every binary float is a finite decimal), e.g.
+    /// 0.1 → 0.1000000000000000055511151231257827021181583404541015625. None for inf / NaN.
+    pub fn exact_decimal(bits: u64, single: bool) -> Option<String> {
+        let ff = float_fields(bits, single);
+        let sign = if ff.sign == 1 { "-" } else { "" };
+        match ff.class() {
+            FloatClass::Inf | FloatClass::NaN => return None,
+            FloatClass::Zero => return Some(format!("{sign}0")),
+            _ => {}
+        }
+        let (m, e) = if ff.exp == 0 { (ff.frac, ff.unbiased() - ff.frac_bits as i64) } else { (ff.frac | (1 << ff.frac_bits), ff.unbiased() - ff.frac_bits as i64) };
+        let mut big = Vec::new();
+        let mut mm = m;
+        while mm > 0 {
+            big.push((mm % 1_000_000_000) as u32);
+            mm /= 1_000_000_000;
+        }
+        if e >= 0 {
+            let mut k = e;
+            while k > 0 {
+                let s = k.min(29);
+                big_mul(&mut big, 1 << s);
+                k -= s;
+            }
+            return Some(format!("{sign}{}", big_text(&big)));
+        }
+        // m · 2^−k = m · 5^k / 10^k.
+        let k = (-e) as usize;
+        let mut left = k;
+        while left > 0 {
+            let s = left.min(13);
+            big_mul(&mut big, 5u32.pow(s as u32));
+            left -= s;
+        }
+        let mut digits = big_text(&big);
+        if digits.len() <= k {
+            digits = format!("{}{digits}", "0".repeat(k + 1 - digits.len()));
+        }
+        let (int, frac) = digits.split_at(digits.len() - k);
+        let frac = frac.trim_end_matches('0');
+        Some(if frac.is_empty() { format!("{sign}{int}") } else { format!("{sign}{int}.{frac}") })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn variables_and_assignment() {
+            let mut vars = Vars::new();
+            assert_eq!(run("x = 5", None, &vars), Ok((Some("x".into()), Val::Int(5))));
+            vars.insert("x".into(), Val::Int(5));
+            vars.insert("rate_2".into(), Val::Float(0.5));
+            assert_eq!(run("x * 2 + 1", None, &vars), Ok((None, Val::Int(11))));
+            assert_eq!(run("y = x * rate_2", None, &vars), Ok((Some("y".into()), Val::Float(2.5))));
+            assert_eq!(eval_vars("X", None, &vars).unwrap_err().kind, ErrKind::UnknownName("X".into()));
+            // Errors in the right side point into the whole line.
+            assert_eq!(run("y = 1 +", None, &vars).unwrap_err().pos, 7);
+            assert_eq!(run("y = $", None, &vars).unwrap_err(), CalcError { pos: 4, kind: ErrKind::UnexpectedChar('$') });
+            assert_eq!(run("  2x = 1", None, &vars).unwrap_err(), CalcError { pos: 2, kind: ErrKind::BadAssign });
+            assert_eq!(run("= 1", None, &vars).unwrap_err().kind, ErrKind::BadAssign);
+            assert_eq!(run("PI = 3", None, &vars).unwrap_err().kind, ErrKind::Reserved("PI".into()));
+            assert_eq!(run("sqrt = 3", None, &vars).unwrap_err().kind, ErrKind::Reserved("sqrt".into()));
+            assert_eq!(run("x == 3", None, &vars).unwrap_err().kind, ErrKind::UnexpectedChar('='));
+            assert!(valid_name("_a1") && valid_name("tốc_độ") && !valid_name("1a") && !valid_name("a b") && !valid_name(""));
+            for v in [Val::Int(-42), Val::Int(i128::MAX), Val::Float(0.1), Val::Float(3.0), Val::Float(1e300), Val::Float(-2.5e-10)] {
+                assert_eq!(val_load(&val_store(v)), Some(v));
+            }
+            assert_eq!(val_load("abc"), None);
+        }
+
+        #[test]
+        fn more_functions() {
+            assert_eq!(int("gcd(12, 18)"), 6);
+            assert_eq!(int("gcd(-12, 18, 4)"), 2);
+            assert_eq!(int("lcm(4, 6)"), 12);
+            assert_eq!(int("lcm(4, 6, 10)"), 60);
+            assert_eq!(int("lcm(0, 5)"), 0);
+            assert_eq!(e("gcd(1.5, 3)"), (0, ErrKind::NeedInteger("gcd")));
+            assert_eq!(e("gcd(3)").1, ErrKind::ArgCount { name: "gcd".into(), min: 2, max: usize::MAX });
+            assert!(close(flt("exp(1)"), std::f64::consts::E));
+            assert!(close(flt("hypot(3, 4)"), 5.0));
+            assert!(FUNC_INFO.iter().all(|f| FUNCS.contains(&f.0)) && FUNC_INFO.len() == FUNCS.len());
+        }
+
+        #[test]
+        fn ieee754() {
+            let one = float_to_bits(1.0, false);
+            assert_eq!(one, 0x3FF0_0000_0000_0000);
+            assert_eq!(float_to_bits(1.0, true), 0x3F80_0000);
+            let f = float_fields(one, false);
+            assert_eq!((f.sign, f.exp, f.frac, f.bias(), f.unbiased(), f.class()), (0, 1023, 0, 1023, 0, FloatClass::Normal));
+            let f = float_fields(0xC000_0000, true);
+            assert_eq!((f.sign, f.exp, f.frac, f.unbiased()), (1, 128, 0, 1));
+            assert_eq!(float_fields(1, false).class(), FloatClass::Subnormal);
+            assert_eq!(float_fields(1, false).unbiased(), -1022);
+            assert_eq!(float_fields(0x8000_0000, true).class(), FloatClass::Zero);
+            assert_eq!(float_fields(0x7F80_0000, true).class(), FloatClass::Inf);
+            assert_eq!(float_fields(0x7FC0_0000, true).class(), FloatClass::NaN);
+            assert_eq!(float_text(float_to_bits(0.1, true), true), "0.1");
+            assert_eq!(float_text(float_to_bits(-0.0, false), false), "-0.0");
+            assert_eq!(float_text(0x7FF0_0000_0000_0000, false), "inf");
+            assert_eq!(float_text(0xFFF8_0000_0000_0000, false), "nan");
+            assert_eq!(parse_float_input("1/4", false), Ok(0x3FD0_0000_0000_0000));
+            assert_eq!(parse_float_input(" -INF ", true), Ok(0xFF80_0000));
+            assert!(float_from_bits(parse_float_input("nan", false).unwrap(), false).is_nan());
+            assert!(parse_float_input("1 +", false).is_err());
+            assert_eq!(parse_bits_hex("0x3ff0_0000 0000 0000", false), Ok(one));
+            assert!(parse_bits_hex("123456789", true).is_err());
+            assert!(parse_bits_hex("zz", true).is_err());
+            assert!(parse_bits_hex("", true).is_err());
+            // Text round trip for every class.
+            for b in [one, 1, 0x7FEF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, float_to_bits(0.1, false)] {
+                assert_eq!(parse_float_input(&float_text(b, false), false), Ok(b));
+            }
+        }
+
+        #[test]
+        fn ieee754_neighbours_and_exact() {
+            let one = float_to_bits(1.0, false);
+            assert_eq!(float_from_bits(float_step(one, false, true), false), 1.0 + f64::EPSILON);
+            assert_eq!(float_step(0, false, true), 1);
+            assert_eq!(float_step(0, true, false), 0x8000_0001);
+            assert_eq!(float_from_bits(float_step(float_to_bits(-1.0, false), false, true), false), -1.0 + f64::EPSILON / 2.0);
+            assert_eq!(float_step(0x7FF0_0000_0000_0000, false, true), 0x7FF0_0000_0000_0000);
+            assert_eq!(float_step(0x7FEF_FFFF_FFFF_FFFF, false, true), 0x7FF0_0000_0000_0000);
+            assert_eq!(float_ulp(one, false), Some(f64::EPSILON));
+            assert_eq!(float_ulp(float_to_bits(1.0, true), true), Some(f32::EPSILON as f64));
+            assert_eq!(float_ulp(0x7FF0_0000_0000_0000, false), None);
+            assert!(float_ulp(0x7FEF_FFFF_FFFF_FFFF, false).is_some_and(|u| u.is_finite() && u > 0.0));
+            assert_eq!(exact_decimal(float_to_bits(0.1, false), false).unwrap(), "0.1000000000000000055511151231257827021181583404541015625");
+            assert_eq!(exact_decimal(float_to_bits(0.1, true), true).unwrap(), "0.100000001490116119384765625");
+            assert_eq!(exact_decimal(float_to_bits(3.0, false), false).unwrap(), "3");
+            assert_eq!(exact_decimal(float_to_bits(-2.5, false), false).unwrap(), "-2.5");
+            assert_eq!(exact_decimal(float_to_bits(2f64.powi(70), false), false).unwrap(), "1180591620717411303424");
+            assert_eq!(exact_decimal(0x8000_0000, true).unwrap(), "-0");
+            assert_eq!(exact_decimal(0x7F80_0000, true), None);
+            let tiny = exact_decimal(1, false).unwrap();
+            assert!(tiny.starts_with(&format!("0.{}49406564584124654", "0".repeat(323))), "{tiny}");
+            assert_eq!(exact_decimal(float_to_bits(f64::MAX, false), false).unwrap().len(), 309);
+        }
 
         fn ev(s: &str) -> Val {
             eval(s, None).unwrap_or_else(|e| panic!("{s}: {e:?}"))
@@ -1154,6 +1570,7 @@ enum Tab {
     Data,
     Time,
     Base,
+    Float,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -1203,12 +1620,39 @@ struct Saved {
     time_unit: usize,
     base_from: u32,
     base_to: u32,
+    /// User variables as (name, value saved with `engine::val_store`).
+    vars: Vec<(String, String)>,
+    funcs_open: bool,
+    fl_single: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { tab: Tab::Calc, word: 64, signed: true, primary: Radix::Dec, history: Vec::new(), data_unit: 9, time_unit: 3, base_from: 10, base_to: 36 }
+        Saved { tab: Tab::Calc, word: 64, signed: true, primary: Radix::Dec, history: Vec::new(), data_unit: 9, time_unit: 3, base_from: 10, base_to: 36, vars: Vec::new(), funcs_open: false, fl_single: false }
     }
+}
+
+/// What an armed "clear all" button would clear.
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm {
+    History,
+    Vars,
+}
+
+/// The input after picking a function in the reference: a valid expression is wrapped
+/// (`sqrt(2+2)`), anything else gets `name(` appended.
+fn insert_func(input: &str, name: &str, valid: bool) -> String {
+    let tr = input.trim();
+    if valid && !tr.is_empty() && !tr.contains('=') {
+        format!("{name}({tr})")
+    } else {
+        format!("{}{}{name}(", input, if input.ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '_') { " * " } else { "" })
+    }
+}
+
+/// The input after picking a constant or a variable: appended, with ` * ` after a value.
+fn insert_name(input: &str, name: &str) -> String {
+    format!("{}{}{name}", input, if input.ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '_' || c == '.') { " * " } else { "" })
 }
 
 const HISTORY_MAX: usize = 200;
@@ -1226,9 +1670,19 @@ pub struct State {
     loaded: bool,
     s: Saved,
     input: String,
-    /// The input `result` was computed from, and the `ans` it used.
-    evaluated: Option<(String, Option<Val>)>,
+    /// The input `result` was computed from, the `ans` it used and the variables' revision.
+    evaluated: Option<(String, Option<Val>, u64)>,
     result: Option<Result<Val, CalcError>>,
+    /// The variable the input assigns (`x = …`), when it does.
+    assign: Option<String>,
+    vars: engine::Vars,
+    vars_rev: u64,
+    confirm: Option<Confirm>,
+    /// IEEE-754 tab: the bit pattern, and the value / hex fields being edited.
+    fl_bits: u64,
+    fl_in: String,
+    fl_hex: String,
+    fl_err: Option<String>,
     ans: Option<Val>,
     /// Position in the history while browsing it with ↑ / ↓ (None: editing the live input).
     hist_cursor: Option<usize>,
@@ -1248,6 +1702,14 @@ impl Default for State {
             input: String::new(),
             evaluated: None,
             result: None,
+            assign: None,
+            vars: engine::Vars::new(),
+            vars_rev: 0,
+            confirm: None,
+            fl_bits: engine::float_to_bits(0.1, false),
+            fl_in: "0.1".into(),
+            fl_hex: "3FB9 9999 9999 999A".into(),
+            fl_err: None,
             ans: None,
             hist_cursor: None,
             focus_input: true,
@@ -1297,6 +1759,43 @@ fn error_job(src: &str, pos: usize, p: &Palette) -> egui::text::LayoutJob {
     job
 }
 
+const AMBER: Color32 = Color32::from_rgb(0xd0, 0x8a, 0x1c);
+
+/// "Clear all" and "Cancel" for a right-to-left header row: Some(true) clears, Some(false) cancels.
+fn confirm_clear(ui: &mut egui::Ui, p: &Palette) -> Option<bool> {
+    let mut out = None;
+    if ui.add(egui::Button::new(RichText::new(t("Xoá hết")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, CONTROL_H))).clicked() {
+        out = Some(true);
+    }
+    if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+        out = Some(false);
+    }
+    out
+}
+
+fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
+    ui.add_space(4.0);
+    egui::Grid::new("tb-calc-keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+        for (k, d) in [
+            ("Enter", t("Tính và lưu vào lịch sử")),
+            ("↑ / ↓", t("Gọi lại lịch sử trong ô nhập")),
+            ("Esc", t("Xoá ô nhập")),
+            ("Alt+1 … 5", t("Chuyển thẻ")),
+            ("x = 5", t("Gán biến, dùng lại bằng tên")),
+        ] {
+            ui.label(RichText::new(k).font(mono(12.0)).color(p.accent));
+            ui.label(RichText::new(d).color(p.fg2));
+            ui.end_row();
+        }
+    });
+}
+
+/// The raw bits of a float in grouped upper-case hex, all digits shown.
+fn hex_bits(bits: u64, single: bool) -> String {
+    engine::group(&format!("{:0w$X}", bits, w = (engine::float_width(single) / 4) as usize), 4)
+}
+
 impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if !self.loaded {
@@ -1311,6 +1810,20 @@ impl State {
             self.s.time_unit = self.s.time_unit.min(engine::TIME.len() - 1);
             self.s.base_from = self.s.base_from.clamp(2, 36);
             self.s.base_to = self.s.base_to.clamp(2, 36);
+            self.vars = self.s.vars.iter().filter(|(n, _)| engine::valid_name(n) && !engine::is_reserved(n)).filter_map(|(n, v)| Some((n.clone(), engine::val_load(v)?))).collect();
+            if self.s.fl_single {
+                self.set_float_bits(engine::float_to_bits(0.1, true));
+            }
+        }
+        // Alt+1…5 switch the tabs (Ctrl+digits belong to the app's tool switcher).
+        let alt_tab = ui.input_mut(|i| {
+            [(egui::Key::Num1, Tab::Calc), (egui::Key::Num2, Tab::Float), (egui::Key::Num3, Tab::Data), (egui::Key::Num4, Tab::Time), (egui::Key::Num5, Tab::Base)]
+                .into_iter()
+                .find(|(k, _)| i.consume_key(egui::Modifiers::ALT, *k))
+                .map(|(_, t)| t)
+        });
+        if let Some(tab) = alt_tab {
+            self.s.tab = tab;
         }
         let before_tab = self.s.tab;
 
@@ -1322,8 +1835,11 @@ impl State {
                     ui,
                     p,
                     &mut self.s.tab,
-                    &[(Tab::Calc, t("Máy tính")), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số"))],
+                    &[(Tab::Calc, t("Máy tính")), (Tab::Float, "IEEE-754"), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số"))],
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt")).on_hover_ui(|ui| shortcuts_card(ui, p));
+                });
             });
         });
         ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom(), Stroke::new(1.0, p.border));
@@ -1341,6 +1857,7 @@ impl State {
                     Tab::Data => self.data_ui(ui, p),
                     Tab::Time => self.time_ui(ui, p),
                     Tab::Base => self.base_ui(ui, p),
+                    Tab::Float => self.float_ui(ui, p),
                 }
             });
         });
@@ -1358,18 +1875,33 @@ impl State {
         }
         if let Ok(text) = serde_json::to_string(&self.s) {
             std::thread::spawn(move || {
-                let _ = std::fs::write(saved_path(), text);
+                let _ = crate::theme::write_atomic(&saved_path(), &text);
             });
         }
     }
 
     fn evaluate(&mut self) {
-        let key = (self.input.clone(), self.ans);
+        let key = (self.input.clone(), self.ans, self.vars_rev);
         if self.evaluated.as_ref() == Some(&key) {
             return;
         }
-        self.result = if self.input.trim().is_empty() { None } else { Some(engine::eval(&self.input, self.ans)) };
+        self.assign = None;
+        self.result = if self.input.trim().is_empty() {
+            None
+        } else {
+            Some(engine::run(&self.input, self.ans, &self.vars).map(|(name, v)| {
+                self.assign = name;
+                v
+            }))
+        };
         self.evaluated = Some(key);
+    }
+
+    /// Copies the variables into the saved settings and marks them changed.
+    fn vars_changed(&mut self) {
+        self.s.vars = self.vars.iter().map(|(n, v)| (n.clone(), engine::val_store(*v))).collect();
+        self.vars_rev += 1;
+        self.dirty = true;
     }
 
     /// The integer the bit views show, and whether it is exact.
@@ -1397,10 +1929,17 @@ impl State {
         self.s.history.insert(0, item);
         self.s.history.truncate(HISTORY_MAX);
         self.ans = Some(v);
-        self.input = match v {
-            Val::Int(i) => engine::literal(i, self.s.primary.n()),
-            Val::Float(f) => engine::fmt_float(f),
-        };
+        if let Some(name) = self.assign.take() {
+            // `x = …`: keep the variable and start a fresh line.
+            self.vars.insert(name, v);
+            self.vars_changed();
+            self.input.clear();
+        } else {
+            self.input = match v {
+                Val::Int(i) => engine::literal(i, self.s.primary.n()),
+                Val::Float(f) => engine::fmt_float(f),
+            };
+        }
         self.hist_cursor = None;
         self.focus_input = true;
         self.dirty = true;
@@ -1423,12 +1962,16 @@ impl State {
                 ui.allocate_ui_with_layout(Vec2::new(hist_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(hist_w);
                     self.history_ui(ui, p);
+                    ui.add_space(12.0);
+                    self.vars_ui(ui, p);
                 });
             });
         } else {
             self.main_column(ui, p);
             ui.add_space(12.0);
             self.history_ui(ui, p);
+            ui.add_space(12.0);
+            self.vars_ui(ui, p);
         }
     }
 
@@ -1439,6 +1982,8 @@ impl State {
         self.result_ui(ui, p);
         ui.add_space(10.0);
         self.bits_ui(ui, p);
+        ui.add_space(10.0);
+        self.funcs_ui(ui, p);
     }
 
     fn input_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1534,7 +2079,7 @@ impl State {
                         }
                     });
                     ui.add_space(6.0);
-                    caption(ui, p, t("Phép toán: + − × ÷ // % ** & | ^ ~ << >>  ·  Hàm: sqrt abs min max round floor ceil log ln sin cos tan  ·  Hằng: pi e ans"));
+                    caption(ui, p, t("Gán biến bằng x = 5 rồi dùng x trong biểu thức · Danh sách hàm ở bên dưới"));
                 }
                 Some(Err(e)) => {
                     ui.horizontal(|ui| {
@@ -1552,15 +2097,32 @@ impl State {
 
     fn values_ui(&mut self, ui: &mut egui::Ui, p: &Palette, v: Val) {
         let main = engine::fmt_val(v);
+        let mut inspect = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("=").font(mono(22.0)).color(p.fg3));
+            let lead = match &self.assign {
+                Some(n) => format!("{n} ="),
+                None => "=".into(),
+            };
+            ui.label(RichText::new(lead).font(mono(22.0)).color(p.fg3));
             ui.add(egui::Label::new(RichText::new(&main).font(mono(22.0)).color(p.fg)).wrap());
             if matches!(v, Val::Float(_)) {
                 kit::badge(ui, p, "f64");
             } else {
                 kit::badge(ui, p, "i128");
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::btn(ui, p, "", "IEEE-754").on_hover_text(t("Xem số này được lưu thế nào dưới dạng số thực IEEE-754")).clicked() {
+                    inspect = true;
+                }
+            });
         });
+        if inspect {
+            self.open_float(v.as_f64());
+        }
+        if let Some(n) = &self.assign {
+            let n = n.clone();
+            caption(ui, p, &tf(format!("Nhấn Enter để lưu biến {n}")));
+        }
         let iv = engine::int_view(v);
         let (bits, signed) = (self.s.word, self.s.signed);
         if let Some((i, exact)) = iv {
@@ -1728,8 +2290,14 @@ impl State {
                 ui.label(RichText::new(t("Lịch sử")).family(crate::theme::semibold()));
                 kit::badge(ui, p, &self.s.history.len().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.s.history.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá lịch sử")).clicked() {
-                        clear = true;
+                    if self.confirm == Some(Confirm::History) {
+                        match confirm_clear(ui, p) {
+                            Some(true) => clear = true,
+                            Some(false) => self.confirm = None,
+                            None => {}
+                        }
+                    } else if !self.s.history.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá lịch sử")).clicked() {
+                        self.confirm = Some(Confirm::History);
                     }
                 });
             });
@@ -1781,6 +2349,7 @@ impl State {
         if clear {
             self.s.history.clear();
             self.hist_cursor = None;
+            self.confirm = None;
             self.dirty = true;
         }
         if let Some(i) = remove {
@@ -1793,6 +2362,346 @@ impl State {
             self.focus_input = true;
             self.s.tab = Tab::Calc;
         }
+    }
+
+    // ---------- variables and the function reference ----------
+
+    fn vars_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut insert: Option<String> = None;
+        let mut remove: Option<String> = None;
+        let mut clear = false;
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(CONTROL_H);
+                ui.label(RichText::new(t("Biến")).family(crate::theme::semibold()));
+                kit::badge(ui, p, &self.vars.len().to_string());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.confirm == Some(Confirm::Vars) {
+                        match confirm_clear(ui, p) {
+                            Some(true) => clear = true,
+                            Some(false) => self.confirm = None,
+                            None => {}
+                        }
+                    } else if !self.vars.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá mọi biến")).clicked() {
+                        self.confirm = Some(Confirm::Vars);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if self.vars.is_empty() {
+                caption(ui, p, t("Chưa có biến. Gõ x = 5 rồi Enter, sau đó dùng x trong biểu thức."));
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("tb-calc-vars").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (name, v) in &self.vars {
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                    let (hv, _) = kit::anim(ui, &resp);
+                    if hv > 0.0 {
+                        ui.painter().rect_filled(rect, 6.0, p.bg2.gamma_multiply(hv.max(0.6)));
+                    }
+                    let text = format!("{name} = {}", engine::fmt_val(*v));
+                    let shown = kit::elide_with(&text, w - 44.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(13.0), p.fg).size().x));
+                    ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, mono(13.0), p.fg);
+                    if resp.hovered() {
+                        let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
+                        if kit::icon_btn(&mut child, p, "close", t("Xoá biến này")).clicked() {
+                            remove = Some(name.clone());
+                        }
+                    }
+                    if remove.is_none() && resp.on_hover_text(t("Nhấn để chèn tên biến vào ô nhập")).clicked() {
+                        insert = Some(name.clone());
+                    }
+                }
+            });
+        });
+        if clear {
+            self.vars.clear();
+            self.confirm = None;
+            self.vars_changed();
+        } else if let Some(n) = remove {
+            self.vars.remove(&n);
+            self.vars_changed();
+        } else if let Some(n) = insert {
+            self.input = insert_name(&self.input, &n);
+            self.hist_cursor = None;
+            self.focus_input = true;
+        }
+    }
+
+    fn funcs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let valid = matches!(self.result, Some(Ok(_)));
+        let mut pick: Option<String> = None;
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+            let (h, _) = kit::anim(ui, &resp);
+            let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0, rect.center().y), Vec2::splat(16.0));
+            crate::icons::paint(ui, ir, if self.s.funcs_open { "chevron-down" } else { "chevron-right" }, 14.0, kit::mix(p.fg3, p.fg, h));
+            ui.painter().text(egui::pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, t("Hàm, hằng và phép toán"), egui::FontId::new(13.0, crate::theme::semibold()), kit::mix(p.fg2, p.fg, h));
+            if resp.on_hover_text(t("Mở / thu gọn danh sách")).clicked() {
+                self.s.funcs_open = !self.s.funcs_open;
+                self.dirty = true;
+            }
+            if !self.s.funcs_open {
+                return;
+            }
+            ui.add_space(6.0);
+            caption(ui, p, t("Nhấn một hàm để bọc biểu thức đang đúng, hoặc chèn vào cuối ô nhập."));
+            ui.add_space(6.0);
+            let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
+            egui::Grid::new("tb-calc-funcs").num_columns(cols * 2).spacing([10.0, 4.0]).show(ui, |ui| {
+                for row in engine::FUNC_INFO.chunks(cols) {
+                    for (name, sig, desc) in row {
+                        if kit::btn(ui, p, "", sig).on_hover_text(t(desc)).clicked() {
+                            pick = Some(insert_func(&self.input, name, valid));
+                        }
+                        ui.label(RichText::new(t(desc)).size(12.5).color(p.fg2));
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, p, t("Hằng"));
+                for (name, tip) in [("pi", "π ≈ 3.14159265"), ("e", "e ≈ 2.71828183"), ("tau", "τ = 2π ≈ 6.28318531"), ("ans", t("Kết quả lần trước"))] {
+                    if kit::btn(ui, p, "", name).on_hover_text(tip).clicked() {
+                        pick = Some(insert_name(&self.input, name));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            caption(ui, p, t("Phép toán: + − × ÷ · // chia lấy phần nguyên · % dư · ** luỹ thừa · & | ^ ~ << >> theo bit · số 0x / 0b / 0o, dấu _ để nhóm"));
+        });
+        if let Some(s) = pick {
+            self.input = s;
+            self.hist_cursor = None;
+            self.focus_input = true;
+        }
+    }
+
+    // ---------- IEEE-754 tab ----------
+
+    fn set_float_bits(&mut self, bits: u64) {
+        let single = self.s.fl_single;
+        self.fl_bits = bits;
+        self.fl_in = engine::float_text(bits, single);
+        self.fl_hex = hex_bits(bits, single);
+        self.fl_err = None;
+    }
+
+    /// Opens the IEEE-754 tab on `f`.
+    fn open_float(&mut self, f: f64) {
+        self.set_float_bits(engine::float_to_bits(f, self.s.fl_single));
+        self.s.tab = Tab::Float;
+        self.dirty = true;
+    }
+
+    fn float_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let single = self.s.fl_single;
+        let mut set: Option<u64> = None;
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t("Số thực dấu phẩy động IEEE-754")).family(crate::theme::semibold()));
+            caption(ui, p, t("Xem một số được lưu thế nào: bit dấu, số mũ và phần định trị. Nhấn vào một bit để đảo nó."));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut sg = single;
+                if kit::seg(ui, p, &mut sg, &[(false, "f64 · double"), (true, "f32 · float")]) && sg != single {
+                    let f = engine::float_from_bits(self.fl_bits, single);
+                    self.s.fl_single = sg;
+                    self.dirty = true;
+                    self.set_float_bits(engine::float_to_bits(f, sg));
+                }
+            });
+            let single = self.s.fl_single;
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, p, t("Giá trị"));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.fl_in).id(egui::Id::NULL.with("tb-calc-fl-in")).font(mono(14.0)).desired_width(260.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER).hint_text(t("số hoặc biểu thức, inf, nan")));
+                if r.changed() {
+                    match engine::parse_float_input(&self.fl_in, single) {
+                        Ok(b) => {
+                            self.fl_bits = b;
+                            self.fl_hex = hex_bits(b, single);
+                            self.fl_err = None;
+                        }
+                        Err(e) => self.fl_err = Some(e),
+                    }
+                }
+                ui.add_space(6.0);
+                caption(ui, p, t("Bit (hex)"));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.fl_hex).id(egui::Id::NULL.with("tb-calc-fl-hex")).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER));
+                if r.changed() {
+                    match engine::parse_bits_hex(&self.fl_hex, single) {
+                        Ok(b) => {
+                            self.fl_bits = b;
+                            self.fl_in = engine::float_text(b, single);
+                            self.fl_err = None;
+                        }
+                        Err(e) => self.fl_err = Some(e),
+                    }
+                }
+            });
+            if let Some(e) = &self.fl_err {
+                ui.label(RichText::new(e).color(kit::RED).size(12.5));
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, p, t("Mẫu"));
+                let (max, eps) = if single { ((f32::MAX).to_bits() as u64, engine::float_to_bits(f32::EPSILON as f64, true)) } else { (f64::MAX.to_bits(), f64::EPSILON.to_bits()) };
+                let presets: [(&str, &str, u64); 8] = [
+                    ("0.1", t("Không biểu diễn chính xác được trong hệ 2"), engine::float_to_bits(0.1, single)),
+                    ("1", "1.0", engine::float_to_bits(1.0, single)),
+                    ("-0", t("Số 0 âm"), engine::float_to_bits(-0.0, single)),
+                    ("∞", t("Vô cực"), engine::float_to_bits(f64::INFINITY, single)),
+                    ("NaN", t("NaN (không phải số)"), engine::float_to_bits(f64::NAN, single)),
+                    ("max", t("Số hữu hạn lớn nhất"), max),
+                    ("min", t("Số dương nhỏ nhất (dưới chuẩn)"), 1),
+                    ("ε", t("Epsilon: khoảng cách từ 1 tới số kế tiếp"), eps),
+                ];
+                for (label, tip, bits) in presets {
+                    if kit::btn(ui, p, "", label).on_hover_text(tip).clicked() {
+                        set = Some(bits);
+                    }
+                }
+            });
+        });
+        let single = self.s.fl_single;
+        let bits = self.fl_bits;
+        let ff = engine::float_fields(bits, single);
+        ui.add_space(10.0);
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for (color, label) in [(kit::RED, t("Dấu (1 bit)").to_string()), (AMBER, tf(format!("Số mũ ({} bit)", ff.exp_bits))), (p.accent, tf(format!("Phần định trị ({} bit)", ff.frac_bits)))] {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, color);
+                    ui.label(RichText::new(label).size(12.0).color(p.fg2));
+                    ui.add_space(8.0);
+                }
+            });
+            ui.add_space(8.0);
+            if let Some(i) = Self::float_grid(ui, p, bits, ff) {
+                set = Some(bits ^ (1u64 << i));
+            }
+        });
+        ui.add_space(10.0);
+        let mut to_calc = false;
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let class = ff.class();
+            let class_name = match class {
+                engine::FloatClass::Zero => t("Số 0"),
+                engine::FloatClass::Subnormal => t("Dưới chuẩn (subnormal)"),
+                engine::FloatClass::Normal => t("Chuẩn (normal)"),
+                engine::FloatClass::Inf => t("Vô cực"),
+                engine::FloatClass::NaN => t("NaN (không phải số)"),
+            };
+            let eb = ff.exp_bits as usize;
+            let fb = ff.frac_bits as usize;
+            let exp = match class {
+                engine::FloatClass::Inf | engine::FloatClass::NaN => {
+                    let bin = format!("{:0eb$b}", ff.exp);
+                    tf(format!("{} = 0b{bin} (toàn bit 1)", ff.exp))
+                }
+                _ => format!("{} = 0b{:0eb$b}  →  2^{}", ff.exp, ff.exp, ff.unbiased()),
+            };
+            let lead = if matches!(class, engine::FloatClass::Normal) { "1" } else { "0" };
+            let frac_bin = format!("{:0fb$b}", ff.frac);
+            let frac_bin = frac_bin.trim_end_matches('0');
+            let frac = format!("0x{:0w$X}  ·  {lead}.{}", ff.frac, if frac_bin.is_empty() { "0" } else { frac_bin }, w = fb.div_ceil(4));
+            let mut rows: Vec<(String, String, bool)> = vec![
+                (t("Giá trị").to_string(), engine::float_text(bits, single), true),
+                (t("Loại").to_string(), class_name.to_string(), false),
+                (t("Dấu").to_string(), format!("{} ({})", ff.sign, if ff.sign == 1 { t("âm") } else { t("dương") }), false),
+                (t("Số mũ").to_string(), exp, false),
+                (t("Phần định trị").to_string(), frac, false),
+                ("Hex".to_string(), format!("0x{}", hex_bits(bits, single).replace(' ', "")), false),
+            ];
+            if let Some(x) = engine::exact_decimal(bits, single) {
+                rows.push((t("Giá trị chính xác").to_string(), x, false));
+            }
+            rows.push((t("Số liền dưới").to_string(), engine::float_text(engine::float_step(bits, single, false), single), false));
+            rows.push((t("Số liền trên").to_string(), engine::float_text(engine::float_step(bits, single, true), single), false));
+            if let Some(u) = engine::float_ulp(bits, single) {
+                rows.push(("ULP".to_string(), format!("{u:e}"), false));
+            }
+            Self::rows_ui(ui, p, "tb-calc-fl-rows", &rows);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if kit::btn(ui, p, "arrow-left", t("Số liền dưới")).on_hover_text(t("Giảm tới số biểu diễn được liền trước")).clicked() {
+                    set = Some(engine::float_step(bits, single, false));
+                }
+                if kit::btn(ui, p, "arrow-right", t("Số liền trên")).on_hover_text(t("Tăng tới số biểu diễn được liền sau")).clicked() {
+                    set = Some(engine::float_step(bits, single, true));
+                }
+                let finite = engine::float_from_bits(bits, single).is_finite();
+                if finite && kit::btn(ui, p, "calculator", t("Dùng trong máy tính")).clicked() {
+                    to_calc = true;
+                }
+            });
+        });
+        if let Some(b) = set {
+            self.set_float_bits(b);
+        }
+        if to_calc {
+            self.input = engine::float_text(self.fl_bits, single);
+            self.s.tab = Tab::Calc;
+            self.focus_input = true;
+            self.dirty = true;
+        }
+    }
+
+    /// The bits of a float, most significant first, coloured by field (sign, exponent,
+    /// fraction). Returns the bit clicked.
+    fn float_grid(ui: &mut egui::Ui, p: &Palette, bits: u64, ff: engine::FloatFields) -> Option<u32> {
+        let n = 1 + ff.exp_bits + ff.frac_bits;
+        let w = ui.available_width();
+        let per_row: u32 = if n == 32 || w >= 32.0 * 20.0 + 7.0 * 8.0 { 32 } else { 16 };
+        let (nib_gap, gap) = (8.0, 2.0);
+        let groups = (per_row / 4) as f32;
+        let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(10.0, 26.0);
+        let row_h = cell + 16.0;
+        let rows = n.div_ceil(per_row);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h * rows as f32), Sense::hover());
+        let mut clicked = None;
+        for row in 0..rows {
+            let mut x = rect.left();
+            let y = rect.top() + row as f32 * row_h;
+            for col in 0..per_row {
+                let Some(bit) = (n - 1).checked_sub(row * per_row + col) else { break };
+                if col > 0 {
+                    x += if col % 4 == 0 { nib_gap } else { gap };
+                }
+                let r = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(cell));
+                x += cell;
+                let on = (bits >> bit) & 1 == 1;
+                let (color, field) = if bit == n - 1 {
+                    (kit::RED, t("dấu"))
+                } else if bit >= ff.frac_bits {
+                    (AMBER, t("số mũ"))
+                } else {
+                    (p.accent, t("phần định trị"))
+                };
+                let resp = ui.interact(r, ui.scope_id().with(("tb-calc-fbit", bit)), Sense::click());
+                let (h, _) = kit::anim(ui, &resp);
+                let fill = if on { color } else { kit::mix(color.gamma_multiply(if p.dark { 0.18 } else { 0.12 }), p.bg3, h * 0.5) };
+                let stroke = Stroke::new(1.0, kit::mix(color.gamma_multiply(0.5), color, h));
+                ui.painter().rect(r, 4.0, fill, stroke, egui::StrokeKind::Inside);
+                let fg = if on { Color32::WHITE } else { p.fg2 };
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if on { "1" } else { "0" }, mono((cell * 0.55).clamp(9.0, 13.0)), fg);
+                if bit % 4 == 0 {
+                    ui.painter().text(egui::pos2(r.right(), r.bottom() + 2.0), egui::Align2::RIGHT_TOP, bit.to_string(), egui::FontId::proportional(10.0), p.fg3);
+                }
+                if resp.on_hover_text(tf(format!("Bit {bit} ({field}) — nhấn để đảo"))).clicked() {
+                    clicked = Some(bit);
+                }
+            }
+        }
+        clicked
     }
 
     // ---------- converters ----------
@@ -1986,5 +2895,34 @@ impl State {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn inserting_functions_and_names() {
+        assert_eq!(insert_func("2 + 2", "sqrt", true), "sqrt(2 + 2)");
+        assert_eq!(insert_func("", "sqrt", false), "sqrt(");
+        assert_eq!(insert_func("1 +", "sqrt", false), "1 +sqrt(");
+        assert_eq!(insert_func("x = 4", "sqrt", true), "x = 4 * sqrt(");
+        assert_eq!(insert_func("2 * (", "max", false), "2 * (max(");
+        assert_eq!(insert_name("", "pi"), "pi");
+        assert_eq!(insert_name("2", "pi"), "2 * pi");
+        assert_eq!(insert_name("2 + ", "x"), "2 + x");
+        assert_eq!(hex_bits(0x3FF0_0000_0000_0000, false), "3FF0 0000 0000 0000");
+        assert_eq!(hex_bits(0x3F80_0000, true), "3F80 0000");
+    }
+
+    #[test]
+    fn saved_defaults_and_old_files() {
+        let s: Saved = serde_json::from_str(r#"{"word":32,"history":[{"expr":"1+1","result":"2"}]}"#).unwrap();
+        assert_eq!(s.word, 32);
+        assert!(s.vars.is_empty() && !s.fl_single && s.tab == Tab::Calc);
+        let s: Saved = serde_json::from_str(r#"{"vars":[["x","5"],["y","0.5"]],"tab":"Float"}"#).unwrap();
+        assert_eq!(s.vars.len(), 2);
+        assert!(s.tab == Tab::Float);
     }
 }
