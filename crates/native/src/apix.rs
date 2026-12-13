@@ -1567,11 +1567,15 @@ enum Cmd {
     Close,
 }
 
-/// The frame the API page was last drawn in (+1, 0 = never). Live sessions read it from their
-/// network tasks: messages only ask for a repaint while the page is on screen.
+/// The main window's frame in which the API page, or a request tab popped out into its own
+/// window, was last drawn (+1, 0 = never). Live sessions read it from their network tasks:
+/// messages only ask for a repaint while the page is on screen. Always the root viewport's
+/// count: a network task has no current viewport, and popup windows are immediate viewports,
+/// drawn within the main window's frame (so waking the main window wakes them too).
 static PAGE_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Called by the API page each time it draws.
+/// Called by the API page (and by its popped-out tabs) each time it draws, with
+/// `ctx.cumulative_frame_nr_for(ViewportId::ROOT)`.
 pub fn mark_page_drawn(frame: u64) {
     PAGE_DRAWN.store(frame + 1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1623,7 +1627,7 @@ impl Live {
         let (w2, d2) = (waiting.clone(), dropped.clone());
         let emit = move |e: Ev| {
             use std::sync::atomic::Ordering;
-            let shown = shown_lately(PAGE_DRAWN.load(Ordering::Relaxed), ctx2.cumulative_frame_nr());
+            let shown = shown_lately(PAGE_DRAWN.load(Ordering::Relaxed), ctx2.cumulative_frame_nr_for(egui::ViewportId::ROOT));
             if !keep_event(matches!(e, Ev::In(..)), shown, w2.load(Ordering::Relaxed)) {
                 d2.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -1633,7 +1637,7 @@ impl Live {
             // Only while the API page is on screen, and at most ~30 times a second: a busy
             // stream in the background costs no frames (the page polls when it is shown again).
             if shown {
-                ctx2.request_repaint_after(std::time::Duration::from_millis(33));
+                ctx2.request_repaint_after_for(std::time::Duration::from_millis(33), egui::ViewportId::ROOT);
             }
         };
         let task = crate::backend::spawn_task(async move {
