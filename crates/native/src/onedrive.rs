@@ -62,6 +62,147 @@ const THUMB_JOBS: usize = 3;
 const THUMB_MAX_BYTES: u64 = 40 * 1024 * 1024;
 /// Text shown in the details panel: the start of the file.
 const TEXT_PREVIEW_BYTES: usize = 6 * 1024;
+/// Files kept in "Mở gần đây" and folders in "Truy cập nhanh".
+const RECENT_MAX: usize = 15;
+const FAVS_MAX: usize = 30;
+/// The large files report keeps the biggest LARGE_TOP; the duplicates report looks at most at
+/// DUP_MAX_FILES files.
+const LARGE_TOP: usize = 100;
+const DUP_MAX_FILES: usize = 200_000;
+/// Copying reads and writes this much at a time (progress, Stop), into "<name>.devsuite-part"
+/// renamed over the target once whole.
+const COPY_CHUNK: usize = 1 << 20;
+const PART_SUFFIX: &str = ".devsuite-part";
+
+/// The optional columns of the list (saved). The name is always shown.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Cols {
+    state: bool,
+    kind: bool,
+    modified: bool,
+    size: bool,
+}
+
+impl Default for Cols {
+    fn default() -> Self {
+        Self { state: true, kind: false, modified: true, size: true }
+    }
+}
+
+/// The columns drawn for a table `w` wide: the ones chosen, as many as fit (the state shrinks to
+/// a glyph first, then Modified and Type drop out).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ShownCols {
+    state: bool,
+    state_full: bool,
+    kind: bool,
+    modified: bool,
+    size: bool,
+}
+
+/// Items copied or cut with Ctrl+C / Ctrl+X, waiting for Ctrl+V.
+#[derive(Clone, Debug, PartialEq)]
+struct Clip {
+    paths: Vec<PathBuf>,
+    cut: bool,
+}
+
+/// One item of a paste: where it comes from, where it goes, and whether something is there.
+#[derive(Clone, Debug, PartialEq)]
+struct PasteItem {
+    src: PathBuf,
+    dst: PathBuf,
+    conflict: bool,
+}
+
+/// A paste waiting for "Overwrite / Skip / Cancel".
+struct PastePending {
+    items: Vec<PasteItem>,
+    cut: bool,
+}
+
+/// How far a paste has gone (bytes and items), shared with its thread.
+#[derive(Clone, Default, Debug)]
+struct PasteProg {
+    total: u64,
+    done: u64,
+    items: usize,
+    items_done: usize,
+    skipped: usize,
+    current: String,
+    errors: Vec<String>,
+    finished: bool,
+    stopped: bool,
+}
+
+/// A copy or move running on its own thread.
+struct PasteJob {
+    cancel: Arc<AtomicBool>,
+    shared: Arc<Mutex<PasteProg>>,
+    cut: bool,
+}
+
+/// The read-only reports of the "more" menu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ReportKind {
+    Large,
+    Dupes,
+}
+
+/// Files with the same contents (same size and SHA-256).
+#[derive(Clone, Debug, PartialEq)]
+struct DupGroup {
+    size: u64,
+    items: Vec<Entry>,
+}
+
+/// A report's counters, copied to the UI each frame.
+#[derive(Clone, Copy, Default, Debug)]
+struct ReportCounts {
+    dirs: usize,
+    files: usize,
+    /// Folders not on this device (not listed), files online only (not compared).
+    skipped: usize,
+    cloud: usize,
+    /// Duplicates: comparing contents, files compared so far and to compare.
+    hashing: bool,
+    hashed: usize,
+    to_hash: usize,
+    capped: bool,
+    done: bool,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct ReportState {
+    c: ReportCounts,
+    large: Vec<Entry>,
+    groups: Vec<DupGroup>,
+}
+
+/// A report running (or done) for folder `root` and everything under it.
+struct Report {
+    kind: ReportKind,
+    root: PathBuf,
+    cancel: Arc<AtomicBool>,
+    shared: Arc<Mutex<ReportState>>,
+    /// The results, taken from `shared` once done.
+    result: Option<(Vec<Entry>, Vec<DupGroup>)>,
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What a folder walk reports: a file, or a folder read (with the subfolders left out because
+/// their contents are not on this device). The callback returns false to stop.
+enum Walk {
+    File(Entry),
+    Dir { skipped: usize },
+}
 
 #[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 enum View {
@@ -85,6 +226,15 @@ struct Reqs {
     /// Several files opened at once (the selection bar).
     open_many: Vec<Entry>,
     clear_sel: bool,
+    /// A folder from the sidebar, a file from "Mở gần đây".
+    goto: Option<PathBuf>,
+    open_path: Option<PathBuf>,
+    /// Pin / unpin a folder in "Truy cập nhanh"; forget one recent file (or all of them: None).
+    fav: Option<PathBuf>,
+    forget_recent: Option<Option<PathBuf>>,
+    /// Copy (false) or cut (true) these; paste into this folder.
+    clip: Option<(Vec<PathBuf>, bool)>,
+    paste_into: Option<PathBuf>,
 }
 
 /// A thumbnail: the file as it was (a changed file gets a new one) at a size in pixels.
@@ -292,6 +442,17 @@ pub struct OneDrive {
     naming_sel: Option<usize>,
     /// Free / total bytes of the drive of the current OneDrive folder, read at most every 10 s.
     disk_cache: Option<(PathBuf, std::time::Instant, Option<(u64, u64)>)>,
+    /// The list's optional columns, the sidebar, its pinned folders and recent files (saved).
+    columns: Cols,
+    sidebar: bool,
+    favs: Vec<PathBuf>,
+    recent: Vec<PathBuf>,
+    /// Ctrl+C / Ctrl+X, the paste waiting for its overwrite question, the paste running.
+    clip: Option<Clip>,
+    paste_confirm: Option<PastePending>,
+    pasting: Option<PasteJob>,
+    /// The large files / duplicates report shown.
+    report: Option<Report>,
 }
 
 impl OneDrive {
@@ -340,6 +501,14 @@ impl OneDrive {
             rename_ext_ok: None,
             naming_sel: None,
             disk_cache: None,
+            columns: saved.columns,
+            sidebar: saved.sidebar,
+            favs: saved.favs,
+            recent: saved.recent,
+            clip: None,
+            paste_confirm: None,
+            pasting: None,
+            report: None,
         };
         if let Some(c) = cwd {
             me.go(c);
@@ -469,6 +638,8 @@ impl OneDrive {
             self.go(e.path.clone());
             return;
         }
+        push_recent(&mut self.recent, e.path.clone(), RECENT_MAX);
+        self.save();
         let ext = e.path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         if matches!(ext.as_str(), "mmd" | "mermaid") {
             actions.push(Action::OpenInMermaid(e.path.clone()));
@@ -541,9 +712,10 @@ impl OneDrive {
         }
         let ctx = ui.ctx().clone();
         // Keys pressed while a dialog was open belong to the dialog, even in the frame it closes.
-        let modal_before = self.naming.is_some() || self.confirm_delete.is_some();
+        let modal_before = self.modal_open();
         let cwd_before = self.cwd.clone();
         self.poll_delete(&ctx);
+        self.poll_paste(&ctx);
         self.poll_search(&ctx);
         self.poll_thumbs(&ctx);
         self.poll_sizes(&ctx);
@@ -558,6 +730,7 @@ impl OneDrive {
         }
         let mut search_req = false;
         let mut to_list = false;
+        let mut report_req: Option<ReportKind> = None;
         let width = ui.available_width();
         let (icons_only, two_rows) = toolbar_mode(width);
         let roomy = width >= 1000.0;
@@ -566,6 +739,14 @@ impl OneDrive {
             // One height (30 px) for the root picker, the buttons and the filter box.
             ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
+                let r = crate::kit::btn(ui, p, "menu", "").on_hover_text(crate::i18n::t("Thanh bên: Truy cập nhanh, Mở gần đây"));
+                if self.sidebar {
+                    ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                }
+                if r.clicked() {
+                    self.sidebar = !self.sidebar;
+                    self.save();
+                }
                 crate::icons::show(ui, "onedrive", 18.0, brand_blue(p));
                 if roomy {
                     ui.label(RichText::new("OneDrive").family(crate::theme::semibold()).size(15.0));
@@ -639,6 +820,20 @@ impl OneDrive {
                     self.details = !self.details;
                     self.save();
                 }
+                let more = crate::kit::btn(ui, p, "more", "").on_hover_text(crate::i18n::t("Thêm: file lớn nhất, file trùng nhau, cột hiển thị"));
+                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    let t = crate::i18n::t;
+                    if ui.button(t("File lớn nhất ở đây…")).on_hover_text(t("100 file lớn nhất trong thư mục này và mọi thư mục con. Chỉ đọc tên và kích thước, không tải gì về.")).clicked() {
+                        report_req = Some(ReportKind::Large);
+                        ui.close();
+                    }
+                    if ui.button(t("Tìm file trùng nhau…")).on_hover_text(t("So kích thước rồi nội dung (SHA-256) các file có trên máy này. Chỉ đọc, không xoá gì; file chỉ trên mạng không được so.")).clicked() {
+                        report_req = Some(ReportKind::Dupes);
+                        ui.close();
+                    }
+                    ui.separator();
+                    self.cols_menu(ui);
+                });
                 if !two_rows {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.links(ui, p, actions, icons_only, true));
                 }
@@ -673,6 +868,15 @@ impl OneDrive {
                 .size_range(240.0..=520.0)
                 .frame(egui::Frame::new().fill(card_bg).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(14))
                 .show(ui, |ui| self.details_ui(ui, p, &shown, &sizes, &mut rq));
+        }
+        // Quick access sidebar (hidden while the tab is too narrow for it).
+        if self.sidebar && width >= 760.0 {
+            egui::Panel::left("od-side")
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(170.0..=380.0)
+                .frame(egui::Frame::new().fill(card_bg).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(8, 10)))
+                .show(ui, |ui| self.sidebar_ui(ui, p, &mut rq));
         }
 
         // Breadcrumb + summary: the summary first (right), the breadcrumb clipped to what is left.
@@ -739,6 +943,7 @@ impl OneDrive {
             });
         }
         ui.add_space(4.0);
+        self.paste_bar(ui, p);
         self.selection_bar(ui, p, &shown, &sizes, &mut rq);
 
         // Card with the list or the grid
@@ -786,9 +991,17 @@ impl OneDrive {
                             }
                         });
                     } else {
+                        let can_paste = self.clip.is_some();
+                        let here = self.cwd.clone();
                         crate::kit::empty_state(ui, p, "folder", title(crate::i18n::t("Thư mục trống.").into()), crate::i18n::t("Chưa có file hay thư mục nào ở đây."), |ui| {
                             if ui.add(crate::kit::primary(crate::i18n::t("Thư mục mới…"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                                 rq.new_folder = true;
+                            }
+                            if can_paste {
+                                ui.add_space(6.0);
+                                if crate::kit::btn(ui, p, "copy", crate::i18n::t("Dán vào đây")).on_hover_text("Ctrl+V").clicked() {
+                                    rq.paste_into = here.clone();
+                                }
                             }
                         });
                     }
@@ -803,8 +1016,48 @@ impl OneDrive {
                 pill(ui, txt, fg, bg);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
-                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+Shift+C copy đường dẫn · Ctrl+F lọc · gõ tên để nhảy tới"));
+                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V copy, cắt, dán · Ctrl+Shift+C copy đường dẫn · Ctrl+F lọc · gõ tên để nhảy tới"));
         });
+        if let Some(path) = rq.goto.take() {
+            let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
+            if ok {
+                self.go(path);
+            } else {
+                crate::kit::toast(&ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không còn tìm thấy thư mục {}", path.display())));
+            }
+        }
+        if let Some(path) = rq.fav.take() {
+            let on = toggle_fav(&mut self.favs, path.clone(), FAVS_MAX);
+            self.save();
+            let msg = if on { crate::i18n::tf(format!("Đã ghim {} vào Truy cập nhanh", name_of(&path))) } else { crate::i18n::tf(format!("Đã bỏ ghim {}", name_of(&path))) };
+            crate::kit::toast(&ctx, crate::kit::Kind::Info, msg);
+        }
+        if let Some(which) = rq.forget_recent.take() {
+            match which {
+                Some(path) => self.recent.retain(|x| !eq_ci(x, &path)),
+                None => self.recent.clear(),
+            }
+            self.save();
+        }
+        if let Some(path) = rq.open_path.take() {
+            match entry_at(&path) {
+                Some(e) => self.open(&e, actions),
+                None => {
+                    self.recent.retain(|x| !eq_ci(x, &path));
+                    self.save();
+                    crate::kit::toast(&ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không còn tìm thấy {}", path.display())));
+                }
+            }
+        }
+        if let Some((paths, cut)) = rq.clip.take() {
+            self.set_clip(&ctx, paths, cut);
+        }
+        if let Some(dest) = rq.paste_into.take() {
+            self.paste(&ctx, dest, None);
+        }
+        if let (Some(kind), Some(root)) = (report_req, self.cwd.clone()) {
+            self.start_report(&ctx, kind, root);
+        }
 
         if let Some(e) = rq.open.take() {
             self.open(&e, actions);
@@ -823,7 +1076,7 @@ impl OneDrive {
             }
         }
         // F2 renames the selected item.
-        if self.naming.is_none() && self.confirm_delete.is_none() && self.selected.len() == 1 && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
+        if !self.modal_open() && self.selected.len() == 1 && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
             let path = self.selected.iter().next().cloned().unwrap();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.start_rename(path, name);
@@ -833,6 +1086,14 @@ impl OneDrive {
         }
         self.naming_ui(ui.ctx(), p);
         self.delete_ui(ui.ctx(), p);
+        self.paste_confirm_ui(ui.ctx(), p);
+        if let Some(item) = self.report_ui(ui.ctx(), p) {
+            self.report = None;
+            if let Some(dir) = item.parent() {
+                self.go(dir.to_path_buf());
+                self.select_child(&item);
+            }
+        }
         if let Some((paths, keep)) = rq.pin.take() {
             self.pin(paths, keep);
         }
@@ -852,7 +1113,7 @@ impl OneDrive {
         if ui.input(|i| i.key_pressed(egui::Key::F5)) {
             self.reload();
         }
-        let free = !modal_before && self.naming.is_none() && self.confirm_delete.is_none() && self.cwd == cwd_before && !ctx.egui_wants_keyboard_input() && !ctx.any_popup_open();
+        let free = !modal_before && !self.modal_open() && self.cwd == cwd_before && !ctx.egui_wants_keyboard_input() && !ctx.any_popup_open();
         if free {
             self.keys(ui, &shown, actions);
         }
@@ -1104,16 +1365,21 @@ impl OneDrive {
     fn list_ui(&mut self, ui: &mut egui::Ui, p: &Palette, shown: &[Entry], sizes: &HashMap<PathBuf, SizeSum>, avail: f32, actions: &mut Vec<Action>, rq: &mut Reqs) {
         self.page = ((avail.max(120.0) - 32.0) / ROW_H).floor().max(1.0) as usize;
         self.cols = 1;
-        let (state_full, show_mod) = table_cols(ui.available_width());
+        let sc = shown_cols(ui.available_width(), self.columns);
+        let state_full = sc.state_full;
         let searching = self.search.is_some();
         let base = self.cwd.clone().unwrap_or_default();
         let focus_idx = self.focus.as_ref().and_then(|f| shown.iter().position(|e| &e.path == f));
+        let cut: HashSet<PathBuf> = self.clip.as_ref().filter(|c| c.cut).map(|c| c.paths.iter().cloned().collect()).unwrap_or_default();
         let header = |ui: &mut egui::Ui, me: &mut Self, label: &str, key: SortKey| {
             let arrow = if me.sort.0 == key { if me.sort.1 { " ▲" } else { " ▼" } } else { "" };
-            if ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).family(crate::theme::semibold()).color(p.fg2)).sense(Sense::click())).clicked() {
+            let r = ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).family(crate::theme::semibold()).color(p.fg2)).sense(Sense::click()));
+            let r = r.on_hover_text(crate::i18n::t("Bấm: sắp xếp · Chuột phải: chọn cột"));
+            if r.clicked() {
                 me.sort = (key, if me.sort.0 == key { !me.sort.1 } else { true });
                 me.save();
             }
+            r.context_menu(|ui| me.cols_menu(ui));
         };
         let mut table = TableBuilder::new(ui)
             .striped(false)
@@ -1126,31 +1392,48 @@ impl OneDrive {
                 table = table.scroll_to_row(i, None);
             }
         }
-        table = table.column(Column::exact(30.0)).column(Column::remainder().at_least(120.0).clip(true)).column(Column::exact(if state_full { 190.0 } else { 36.0 }));
-        if show_mod {
+        table = table.column(Column::exact(30.0)).column(Column::remainder().at_least(120.0).clip(true));
+        if sc.state {
+            table = table.column(Column::exact(if state_full { 190.0 } else { 36.0 }));
+        }
+        if sc.kind {
+            table = table.column(Column::exact(90.0));
+        }
+        if sc.modified {
             table = table.column(Column::exact(140.0));
         }
+        if sc.size {
+            table = table.column(Column::exact(100.0));
+        }
         table
-            .column(Column::exact(100.0))
             .header(32.0, |mut h| {
                 // The icon column sorts by type (extension).
                 h.col(|ui| {
                     let on = self.sort.0 == SortKey::Type;
                     let txt = if on { if self.sort.1 { "▲" } else { "▼" } } else { "◇" };
                     let r = ui.add(egui::Label::new(RichText::new(txt).family(crate::theme::semibold()).color(if on { p.fg2 } else { p.fg3 })).sense(Sense::click()));
-                    if r.on_hover_text(crate::i18n::t("Sắp xếp theo loại")).clicked() {
+                    let r = r.on_hover_text(crate::i18n::t("Sắp xếp theo loại · Chuột phải: chọn cột"));
+                    if r.clicked() {
                         self.sort = (SortKey::Type, if on { !self.sort.1 } else { true });
                         self.save();
                     }
+                    r.context_menu(|ui| self.cols_menu(ui));
                 });
                 h.col(|ui| header(ui, self, crate::i18n::t("Tên"), SortKey::Name));
-                h.col(|ui| header(ui, self, if state_full { crate::i18n::t("Trạng thái") } else { "☁" }, SortKey::State));
-                if show_mod {
+                if sc.state {
+                    h.col(|ui| header(ui, self, if state_full { crate::i18n::t("Trạng thái") } else { "☁" }, SortKey::State));
+                }
+                if sc.kind {
+                    h.col(|ui| header(ui, self, crate::i18n::t("Loại"), SortKey::Type));
+                }
+                if sc.modified {
                     h.col(|ui| header(ui, self, crate::i18n::t("Sửa đổi"), SortKey::Modified));
                 }
-                h.col(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| header(ui, self, crate::i18n::t("Kích thước"), SortKey::Size));
-                });
+                if sc.size {
+                    h.col(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| header(ui, self, crate::i18n::t("Kích thước"), SortKey::Size));
+                    });
+                }
             })
             .body(|body| {
                 body.rows(ROW_H, shown.len(), |mut row| {
@@ -1167,7 +1450,9 @@ impl OneDrive {
                         ui.label(RichText::new(g).size(16.0).color(c));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&e.name).family(crate::theme::semibold()));
+                        // Cut items are dimmed until pasted, as in Explorer.
+                        let name_fg = if cut.contains(&e.path) { p.fg3 } else { p.fg };
+                        ui.label(RichText::new(&e.name).family(crate::theme::semibold()).color(name_fg));
                         if searching {
                             let rel = rel_parent(&e.path, &base);
                             if !rel.is_empty() {
@@ -1175,31 +1460,40 @@ impl OneDrive {
                             }
                         }
                     });
-                    row.col(|ui| {
-                        let (txt, fg, bg) = badge(e.state, p.dark);
-                        if state_full {
-                            pill(ui, txt, fg, bg);
-                        } else {
-                            pill(ui, state_glyph(e.state), fg, bg).on_hover_text(txt);
-                        }
-                    });
-                    if show_mod {
+                    if sc.state {
+                        row.col(|ui| {
+                            let (txt, fg, bg) = badge(e.state, p.dark);
+                            if state_full {
+                                pill(ui, txt, fg, bg);
+                            } else {
+                                pill(ui, state_glyph(e.state), fg, bg).on_hover_text(txt);
+                            }
+                        });
+                    }
+                    if sc.kind {
+                        row.col(|ui| {
+                            ui.label(RichText::new(type_label(e)).color(p.fg2));
+                        });
+                    }
+                    if sc.modified {
                         row.col(|ui| {
                             ui.label(RichText::new(fmt_time(e.mtime)).color(p.fg2));
                         });
                     }
-                    row.col(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !e.dir {
-                                ui.label(RichText::new(fmt_size(e.size)).color(p.fg2));
-                            } else if let Some(s) = sizes.get(&e.path) {
-                                ui.label(RichText::new(size_label(s)).color(p.fg2)).on_hover_text(size_tip(s));
-                                if !s.done {
-                                    ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                    if sc.size {
+                        row.col(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !e.dir {
+                                    ui.label(RichText::new(fmt_size(e.size)).color(p.fg2));
+                                } else if let Some(s) = sizes.get(&e.path) {
+                                    ui.label(RichText::new(size_label(s)).color(p.fg2)).on_hover_text(size_tip(s));
+                                    if !s.done {
+                                        ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
+                    }
                     let resp = row.response();
                     if resp.clicked() {
                         let m = resp.ctx.input(|i| i.modifiers);
@@ -1416,6 +1710,31 @@ impl OneDrive {
             ui.ctx().copy_text(sel.iter().map(|x| name_of(x)).collect::<Vec<_>>().join("\r\n"));
             ui.close();
         }
+        ui.separator();
+        if ui.button(crate::i18n::tf(format!("Copy{n}    Ctrl+C"))).on_hover_text(crate::i18n::t("Copy để dán vào thư mục OneDrive khác (Ctrl+V)")).clicked() {
+            rq.clip = Some((sel.clone(), false));
+            ui.close();
+        }
+        if ui.button(crate::i18n::tf(format!("Cắt{n}    Ctrl+X"))).on_hover_text(crate::i18n::t("Cắt để chuyển sang thư mục OneDrive khác (Ctrl+V)")).clicked() {
+            rq.clip = Some((sel.clone(), true));
+            ui.close();
+        }
+        if let Some(c) = &self.clip {
+            let into_dir = e.dir && sel.len() == 1;
+            let label = if into_dir { crate::i18n::t("Dán vào thư mục này") } else { crate::i18n::t("Dán vào đây    Ctrl+V") };
+            let tip = if c.cut { crate::i18n::tf(format!("Chuyển {} mục đã cắt", c.paths.len())) } else { crate::i18n::tf(format!("Dán {} mục đã copy", c.paths.len())) };
+            if ui.button(label).on_hover_text(tip).clicked() {
+                rq.paste_into = if into_dir { Some(e.path.clone()) } else { self.cwd.clone() };
+                ui.close();
+            }
+        }
+        if e.dir {
+            let pinned = self.favs.iter().any(|f| eq_ci(f, &e.path));
+            if ui.button(if pinned { crate::i18n::t("Bỏ ghim khỏi Truy cập nhanh") } else { crate::i18n::t("Ghim vào Truy cập nhanh") }).clicked() {
+                rq.fav = Some(e.path.clone());
+                ui.close();
+            }
+        }
         if ui.button(crate::i18n::t("Đổi tên…    F2")).clicked() {
             self.start_rename(e.path.clone(), e.name.clone());
             ui.close();
@@ -1583,6 +1902,32 @@ impl OneDrive {
                 self.history(true);
             } else if key(Key::ArrowUp) {
                 self.up();
+            }
+            return;
+        }
+        // Copy / cut / paste: egui turns Ctrl+C / Ctrl+X / Ctrl+V into these events (Ctrl+V only
+        // when the system clipboard holds something; Ctrl+C / X put the paths there).
+        let (copy, cut, paste) = ui.input(|i| {
+            let mut r = (false, false, None::<String>);
+            for e in &i.events {
+                match e {
+                    egui::Event::Copy => r.0 = true,
+                    egui::Event::Cut => r.1 = true,
+                    egui::Event::Paste(t) => r.2 = Some(t.clone()),
+                    egui::Event::PasteImage(_) => r.2 = Some(String::new()),
+                    _ => {}
+                }
+            }
+            r
+        });
+        if copy || cut {
+            let paths: Vec<PathBuf> = shown.iter().filter(|e| self.selected.contains(&e.path)).map(|e| e.path.clone()).collect();
+            self.set_clip(&ctx, paths, cut);
+            return;
+        }
+        if let Some(text) = paste {
+            if let Some(dest) = self.cwd.clone() {
+                self.paste(&ctx, dest, Some(&text));
             }
             return;
         }
@@ -1905,14 +2250,6 @@ fn toolbar_mode(w: f32) -> (bool, bool) {
     } else {
         (false, true)
     }
-}
-
-/// The list's optional columns for a table `w` wide: (the state as a pill rather than a glyph,
-/// the Modified column).
-fn table_cols(w: f32) -> (bool, bool) {
-    // Icon, size and the narrowest name.
-    let fixed = 30.0 + 100.0 + 160.0;
-    (w >= fixed + 190.0, w >= fixed + 190.0 + 140.0)
 }
 
 /// The first of `n` breadcrumb folders shown in `width` (about 110 px each); the ones
@@ -2381,7 +2718,8 @@ fn recycle(_paths: &[PathBuf]) -> Result<(), String> {
 }
 
 /// What the tab keeps between runs (native-onedrive.json): the sort column and direction, list
-/// or grid, and the details panel.
+/// or grid, the details panel, the list columns, the sidebar with its pinned folders and the
+/// files opened lately.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     sort: SortKey,
@@ -2390,11 +2728,19 @@ struct Saved {
     view: View,
     #[serde(default)]
     details: bool,
+    #[serde(default)]
+    columns: Cols,
+    #[serde(default)]
+    sidebar: bool,
+    #[serde(default)]
+    favs: Vec<PathBuf>,
+    #[serde(default)]
+    recent: Vec<PathBuf>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Self { sort: SortKey::Name, asc: true, view: View::List, details: false }
+        Self { sort: SortKey::Name, asc: true, view: View::List, details: false, columns: Cols::default(), sidebar: false, favs: vec![], recent: vec![] }
     }
 }
 
@@ -2418,7 +2764,7 @@ fn save_saved(s: &Saved) {
 
 impl OneDrive {
     fn save(&self) {
-        save_saved(&Saved { sort: self.sort.0, asc: self.sort.1, view: self.view, details: self.details });
+        save_saved(&Saved { sort: self.sort.0, asc: self.sort.1, view: self.view, details: self.details, columns: self.columns, sidebar: self.sidebar, favs: self.favs.clone(), recent: self.recent.clone() });
     }
 
     /// The thumbnail of picture `e` at `px`, decoding it on a worker thread the first time
@@ -2639,6 +2985,1010 @@ impl OneDrive {
             }
             Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, e),
         }
+    }
+}
+
+impl OneDrive {
+    /// A dialog has the keyboard: rename, Recycle Bin, overwrite question or a report.
+    fn modal_open(&self) -> bool {
+        self.naming.is_some() || self.confirm_delete.is_some() || self.paste_confirm.is_some() || self.report.is_some()
+    }
+
+    fn in_onedrive(&self, p: &Path) -> bool {
+        self.roots.iter().any(|(_, r)| inside(p, r))
+    }
+
+    /// The column chooser (header right-click, the "more" menu).
+    fn cols_menu(&mut self, ui: &mut egui::Ui) {
+        let t = crate::i18n::t;
+        ui.label(RichText::new(t("Cột trong danh sách")).size(12.0).weak());
+        let mut c = self.columns;
+        ui.checkbox(&mut c.state, t("Trạng thái"));
+        ui.checkbox(&mut c.kind, t("Loại"));
+        ui.checkbox(&mut c.modified, t("Sửa đổi"));
+        ui.checkbox(&mut c.size, t("Kích thước"));
+        if c != Cols::default() && ui.button(t("Về mặc định")).clicked() {
+            c = Cols::default();
+        }
+        if c != self.columns {
+            self.columns = c;
+            self.save();
+        }
+    }
+
+    /// The sidebar: the OneDrive folders, the pinned folders and the files opened lately.
+    fn sidebar_ui(&mut self, ui: &mut egui::Ui, p: &Palette, rq: &mut Reqs) {
+        let t = crate::i18n::t;
+        let cwd = self.cwd.clone();
+        let is_cwd = |x: &Path| cwd.as_deref().is_some_and(|c| eq_ci(c, x));
+        let hint = |ui: &mut egui::Ui, s: &str| {
+            ui.add(egui::Label::new(RichText::new(s).size(11.5).color(p.fg3)).wrap());
+        };
+        egui::ScrollArea::vertical().id_salt("od-side-scroll").auto_shrink(false).show(ui, |ui| {
+            let w = (ui.available_width() - 44.0).max(40.0);
+            let (open, _) = crate::kit::section(ui, p, "od-side-roots", "OneDrive", self.roots.len(), true, None);
+            if open {
+                for (name, path) in &self.roots {
+                    let label = crate::kit::elide(ui, name, w, 13.0);
+                    if crate::kit::tree_row(ui, p, "cloud", &label, "", false, is_cwd(path)).on_hover_text(path.display().to_string()).clicked() {
+                        rq.goto = Some(path.clone());
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            let can_pin = cwd.as_ref().is_some_and(|c| !self.favs.iter().any(|f| eq_ci(f, c)));
+            let (open, add) = crate::kit::section(ui, p, "od-side-favs", t("Truy cập nhanh"), self.favs.len(), true, can_pin.then_some(t("Ghim thư mục đang xem vào Truy cập nhanh")));
+            if add {
+                rq.fav = cwd.clone();
+            }
+            if open {
+                if self.favs.is_empty() {
+                    hint(ui, t("Bấm + hoặc chuột phải một thư mục để ghim vào đây."));
+                }
+                for f in &self.favs {
+                    let there = f.is_dir();
+                    let label = crate::kit::elide(ui, &name_of(f), w, 13.0);
+                    let extra = if there { "" } else { t("(không còn)") };
+                    let r = crate::kit::tree_row(ui, p, "star", &label, extra, false, is_cwd(f)).on_hover_text(f.display().to_string());
+                    if r.clicked() {
+                        rq.goto = Some(f.clone());
+                    }
+                    r.context_menu(|ui| {
+                        if there && ui.button(t("Mở thư mục")).clicked() {
+                            rq.goto = Some(f.clone());
+                            ui.close();
+                        }
+                        if ui.button(t("Bỏ ghim khỏi Truy cập nhanh")).clicked() {
+                            rq.fav = Some(f.clone());
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            let (open, _) = crate::kit::section(ui, p, "od-side-recent", t("Mở gần đây"), self.recent.len(), true, None);
+            if open {
+                if self.recent.is_empty() {
+                    hint(ui, t("Các file mở từ tab này sẽ hiện ở đây."));
+                }
+                for f in &self.recent {
+                    let label = crate::kit::elide(ui, &name_of(f), w, 13.0);
+                    let r = crate::kit::tree_row(ui, p, "history", &label, "", false, false).on_hover_text(f.display().to_string());
+                    if r.clicked() {
+                        rq.open_path = Some(f.clone());
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button(t("Mở")).clicked() {
+                            rq.open_path = Some(f.clone());
+                            ui.close();
+                        }
+                        if ui.button(t("Mở thư mục chứa")).clicked() {
+                            rq.locate = Some(f.clone());
+                            ui.close();
+                        }
+                        if ui.button(t("Copy đường dẫn")).clicked() {
+                            ui.ctx().copy_text(f.display().to_string());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(t("Bỏ khỏi danh sách")).clicked() {
+                            rq.forget_recent = Some(Some(f.clone()));
+                            ui.close();
+                        }
+                        if ui.button(t("Xoá cả danh sách gần đây")).on_hover_text(t("Chỉ xoá danh sách, không xoá file")).clicked() {
+                            rq.forget_recent = Some(None);
+                            ui.close();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// Ctrl+C / Ctrl+X: keeps the items (inside a OneDrive folder) for Ctrl+V, and puts their
+    /// paths on the system clipboard (so Ctrl+V arrives, and other apps get the paths).
+    fn set_clip(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| self.in_onedrive(p)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        ctx.copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
+        let n = paths.len();
+        self.clip = Some(Clip { paths, cut });
+        let msg = if cut { crate::i18n::tf(format!("Đã cắt {n} mục: mở thư mục đích rồi Ctrl+V")) } else { crate::i18n::tf(format!("Đã copy {n} mục: mở thư mục đích rồi Ctrl+V")) };
+        crate::kit::toast(ctx, crate::kit::Kind::Info, msg);
+    }
+
+    /// Ctrl+V into `dest`: what was copied or cut (or full paths on the clipboard), inside the
+    /// OneDrive folders only. Asks first when something of the same name is there.
+    fn paste(&mut self, ctx: &egui::Context, dest: PathBuf, text: Option<&str>) {
+        let err = |s: String| crate::kit::toast(ctx, crate::kit::Kind::Error, s);
+        if self.pasting.is_some() {
+            crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Đang dán: chờ xong lần trước đã."));
+            return;
+        }
+        let Some((srcs, cut)) = paste_sources(text, self.clip.as_ref()) else {
+            crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Chưa có gì để dán: chọn mục rồi Ctrl+C hoặc Ctrl+X."));
+            return;
+        };
+        let dest_ok = dest.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &dest) || inside(&dest, r));
+        if !dest_ok {
+            return err(crate::i18n::t("Chỉ dán được vào một thư mục OneDrive.").into());
+        }
+        let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| self.in_onedrive(s) && s.symlink_metadata().is_ok()).collect();
+        if srcs.is_empty() {
+            return err(crate::i18n::t("Các mục đã copy không còn, hoặc không nằm trong OneDrive.").into());
+        }
+        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+        match plan_paste(&srcs, &dest, cut, &probe) {
+            Err(e) => err(e),
+            Ok(items) if items.is_empty() => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Không có gì để chuyển: các mục đã ở thư mục này.")),
+            Ok(items) if items.iter().any(|i| i.conflict) => self.paste_confirm = Some(PastePending { items, cut }),
+            Ok(items) => self.start_paste(ctx, items, cut, false),
+        }
+    }
+
+    /// Runs a paste on its own thread (`overwrite`: replace files and merge folders of the same
+    /// name; otherwise those are skipped).
+    fn start_paste(&mut self, ctx: &egui::Context, items: Vec<PasteItem>, cut: bool, overwrite: bool) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(PasteProg::default()));
+        let (c, s, cx) = (cancel.clone(), shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            run_paste(&items, cut, overwrite, &s, &c);
+            cx.request_repaint();
+        });
+        self.pasting = Some(PasteJob { cancel, shared, cut });
+    }
+
+    /// Picks up a finished paste: a toast, the folder read again, a cut forgotten once moved.
+    fn poll_paste(&mut self, ctx: &egui::Context) {
+        let Some(j) = &self.pasting else { return };
+        let g = j.shared.lock().map(|g| g.clone()).unwrap_or_default();
+        if !g.finished {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            return;
+        }
+        let cut = j.cut;
+        self.pasting = None;
+        let mut msg = if cut { crate::i18n::tf(format!("Đã chuyển {} mục", g.items_done)) } else { crate::i18n::tf(format!("Đã copy {} mục", g.items_done)) };
+        if g.skipped > 0 {
+            msg += &crate::i18n::tf(format!(" · bỏ qua {} mục trùng tên", g.skipped));
+        }
+        if g.stopped {
+            msg += crate::i18n::t(" · đã dừng");
+        }
+        if let Some(first) = g.errors.first() {
+            msg += &crate::i18n::tf(format!(" · {} lỗi: {}", g.errors.len(), first));
+            crate::kit::toast(ctx, crate::kit::Kind::Error, msg);
+        } else {
+            crate::kit::toast(ctx, if g.stopped { crate::kit::Kind::Info } else { crate::kit::Kind::Ok }, msg);
+        }
+        if cut && g.errors.is_empty() && !g.stopped {
+            self.clip = None;
+        }
+        self.reload();
+    }
+
+    /// The bar shown while a paste runs: items and bytes so far, the item being copied, Stop.
+    fn paste_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(j) = &self.pasting else { return };
+        let g = j.shared.lock().map(|g| g.clone()).unwrap_or_default();
+        let cut = j.cut;
+        let mut stop = false;
+        egui::Frame::new()
+            .fill(crate::kit::accent_bg(p))
+            .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.45)))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .outer_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 6 })
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    let n = (g.items_done + 1).min(g.items.max(1));
+                    let label = if cut { crate::i18n::tf(format!("Đang chuyển {}/{} mục", n, g.items)) } else { crate::i18n::tf(format!("Đang copy {}/{} mục", n, g.items)) };
+                    ui.label(RichText::new(label).family(crate::theme::semibold()).color(p.fg));
+                    ui.add(egui::ProgressBar::new(share(g.done, g.total)).desired_width(180.0).desired_height(8.0).fill(p.accent));
+                    ui.label(RichText::new(format!("{} / {}", fmt_size(g.done), fmt_size(g.total))).size(12.0).color(p.fg2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::kit::btn(ui, p, "stop", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau phần đang chép; file chép dở được bỏ đi")).clicked() {
+                            stop = true;
+                        }
+                        let w = ui.available_width() - 8.0;
+                        if w > 40.0 {
+                            ui.label(RichText::new(crate::kit::elide(ui, &g.current, w, 12.0)).size(12.0).color(p.fg3));
+                        }
+                    });
+                });
+            });
+        if stop {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// "Something of the same name is there": overwrite, skip those, or cancel.
+    fn paste_confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(pend) = self.paste_confirm.as_ref() else { return };
+        let conflicts: Vec<&PasteItem> = pend.items.iter().filter(|i| i.conflict).collect();
+        let fresh = pend.items.len() - conflicts.len();
+        // None: undecided; Some(None): cancel; Some(Some(overwrite)).
+        let mut choice: Option<Option<bool>> = None;
+        egui::Modal::new(egui::Id::NULL.with("od-paste-confirm"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    crate::icons::show(ui, "alert", 18.0, warn_amber(p));
+                    let title = match conflicts.as_slice() {
+                        [one] => crate::i18n::tf(format!("“{}” đã có ở thư mục đích", name_of(&one.dst))),
+                        many => crate::i18n::tf(format!("{} mục đã có ở thư mục đích", many.len())),
+                    };
+                    ui.add(egui::Label::new(RichText::new(title).family(crate::theme::semibold()).size(15.0)).wrap());
+                });
+                if conflicts.len() > 1 {
+                    ui.add_space(6.0);
+                    for c in conflicts.iter().take(6) {
+                        ui.label(RichText::new(format!("•  {}", name_of(&c.dst))).color(p.fg2));
+                    }
+                    if conflicts.len() > 6 {
+                        ui.label(RichText::new(crate::i18n::tf(format!("… và {} mục khác", conflicts.len() - 6))).color(p.fg3));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Ghi đè: file cùng tên được thay bằng bản dán, thư mục cùng tên được gộp. Bỏ qua: chỉ dán những mục chưa có.")).size(12.5).color(p.fg2)).wrap());
+                if pend.cut {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khi không đổi chỗ thẳng được (gộp thư mục, khác ổ đĩa), bản gốc được chuyển vào Thùng rác sau khi chép xong.")).size(12.0).color(p.fg3)).wrap());
+                }
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = egui::Button::new(RichText::new(crate::i18n::t("Ghi đè")).color(Color32::WHITE)).fill(crate::kit::RED).stroke(egui::Stroke::new(1.0, crate::kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
+                    if ui.add(b).clicked() {
+                        choice = Some(Some(true));
+                    }
+                    let skip = crate::i18n::tf(format!("Bỏ qua mục trùng ({} mục còn lại)", fresh));
+                    if ui.add_enabled_ui(fresh > 0, |ui| crate::kit::btn(ui, p, "", &skip)).inner.clicked() {
+                        choice = Some(Some(false));
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                        choice = Some(None);
+                    }
+                });
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    choice = Some(None);
+                }
+            });
+        match choice {
+            None => {}
+            Some(None) => self.paste_confirm = None,
+            Some(Some(overwrite)) => {
+                if let Some(pend) = self.paste_confirm.take() {
+                    self.start_paste(ctx, pend.items, pend.cut, overwrite);
+                }
+            }
+        }
+    }
+
+    /// Starts a report on the current folder and everything under it, on its own thread.
+    fn start_report(&mut self, ctx: &egui::Context, kind: ReportKind, root: PathBuf) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(ReportState::default()));
+        let (c, s, cx, r) = (cancel.clone(), shared.clone(), ctx.clone(), root.clone());
+        std::thread::spawn(move || {
+            let mut list = |d: &Path| od::list_dir(d);
+            let unpop = |e: &Entry| unpopulated(&e.path);
+            match kind {
+                ReportKind::Large => large_report(&r, &mut list, &unpop, &c, &s),
+                ReportKind::Dupes => dupes_report(&r, &mut list, &unpop, &|p: &Path| on_device(p), &c, &s),
+            }
+            if let Ok(mut g) = s.lock() {
+                g.c.done = true;
+            }
+            cx.request_repaint();
+        });
+        self.report = Some(Report { kind, root, cancel, shared, result: None });
+    }
+
+    /// The report window: progress while it runs, then the files (largest first) or the groups
+    /// of duplicates (most space wasted first). Read only. Returns the file to show in the list.
+    fn report_ui(&mut self, ctx: &egui::Context, p: &Palette) -> Option<PathBuf> {
+        let t = crate::i18n::t;
+        let rep = self.report.as_mut()?;
+        let (c, partial) = match rep.shared.lock() {
+            Ok(mut g) => {
+                if g.c.done && rep.result.is_none() {
+                    rep.result = Some((std::mem::take(&mut g.large), std::mem::take(&mut g.groups)));
+                }
+                (g.c, if rep.result.is_none() { g.large.clone() } else { vec![] })
+            }
+            Err(_) => (ReportCounts { done: true, ..Default::default() }, vec![]),
+        };
+        if !c.done {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let (large, groups): (&[Entry], &[DupGroup]) = match &rep.result {
+            Some((l, g)) => (l, g),
+            None => (&partial, &[]),
+        };
+        let kind = rep.kind;
+        let base = rep.root.clone();
+        let mut close = false;
+        let mut stop = false;
+        let mut locate: Option<PathBuf> = None;
+        egui::Modal::new(egui::Id::NULL.with("od-report"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(720.0);
+                ui.horizontal(|ui| {
+                    crate::icons::show(ui, if kind == ReportKind::Large { "database" } else { "copy" }, 18.0, p.accent);
+                    let title = if kind == ReportKind::Large { t("File lớn nhất") } else { t("File trùng nhau") };
+                    ui.label(RichText::new(title).family(crate::theme::semibold()).size(15.0));
+                    ui.label(RichText::new(format!("· {}", name_of(&base))).color(p.fg2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::kit::icon_btn(ui, p, "x", t("Đóng (Esc)")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                // Progress, then the summary.
+                ui.horizontal_wrapped(|ui| {
+                    let small = |s: String, col: Color32| RichText::new(s).size(12.0).color(col);
+                    if !c.done {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                        let s = if c.hashing { crate::i18n::tf(format!("Đang so nội dung… {}/{} file", c.hashed, c.to_hash)) } else { crate::i18n::tf(format!("Đang đọc… {} thư mục · {} file", c.dirs, c.files)) };
+                        ui.label(small(s, p.fg2));
+                        if ui.link(small(t("Dừng").into(), p.accent)).clicked() {
+                            stop = true;
+                        }
+                    } else {
+                        let s = match kind {
+                            ReportKind::Large => crate::i18n::tf(format!("{} file lớn nhất trong {} file · {} thư mục", large.len(), c.files, c.dirs)),
+                            ReportKind::Dupes => {
+                                let wasted: u64 = groups.iter().map(dup_wasted).sum();
+                                crate::i18n::tf(format!("{} nhóm trùng · thừa {} · đã xem {} file", groups.len(), fmt_size(wasted), c.files))
+                            }
+                        };
+                        ui.label(small(s, p.fg2));
+                    }
+                    let mut notes = String::new();
+                    if c.stopped {
+                        notes += t(" · đã dừng");
+                    }
+                    if c.capped {
+                        notes += &crate::i18n::tf(format!(" · chỉ xem {} file đầu", DUP_MAX_FILES));
+                    }
+                    if c.skipped > 0 {
+                        notes += &crate::i18n::tf(format!(" · bỏ qua {} thư mục chưa có trên máy", c.skipped));
+                    }
+                    if c.cloud > 0 {
+                        notes += &crate::i18n::tf(format!(" · {} file chỉ trên mạng không được so", c.cloud));
+                    }
+                    if !notes.is_empty() {
+                        ui.label(small(notes, p.fg3));
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(t("Chỉ đọc: không xoá hay đổi gì. Bấm một dòng để tới file đó trong danh sách.")).size(11.5).color(p.fg3)).wrap());
+                ui.add_space(8.0);
+                egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(4).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().id_salt("od-report-scroll").max_height(420.0).min_scrolled_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                        let empty = match kind {
+                            ReportKind::Large => large.is_empty(),
+                            ReportKind::Dupes => groups.is_empty(),
+                        };
+                        if empty {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                if c.done {
+                                    let s = if kind == ReportKind::Large { t("Không có file nào ở đây.") } else { t("Không có file trùng nhau.") };
+                                    ui.label(RichText::new(s).color(p.fg2));
+                                } else {
+                                    ui.add(egui::Spinner::new().size(18.0).color(p.accent));
+                                }
+                                ui.add_space(40.0);
+                            });
+                            return;
+                        }
+                        let mut row = |ui: &mut egui::Ui, e: &Entry, right: String| {
+                            let r = report_row(ui, p, e, &base, &right).on_hover_text(e.path.display().to_string());
+                            if r.clicked() {
+                                locate = Some(e.path.clone());
+                            }
+                            r.context_menu(|ui| {
+                                if ui.button(t("Tới file này")).clicked() {
+                                    locate = Some(e.path.clone());
+                                    ui.close();
+                                }
+                                if ui.button(t("Copy đường dẫn")).clicked() {
+                                    ui.ctx().copy_text(e.path.display().to_string());
+                                    ui.close();
+                                }
+                            });
+                        };
+                        match kind {
+                            ReportKind::Large => {
+                                for e in large {
+                                    let right = format!("{}  {}", fmt_size(e.size), state_glyph(e.state));
+                                    row(ui, e, right);
+                                }
+                            }
+                            ReportKind::Dupes => {
+                                for (gi, g) in groups.iter().enumerate() {
+                                    if gi > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    let head = crate::i18n::tf(format!("{} bản · mỗi bản {} · thừa {}", g.items.len(), fmt_size(g.size), fmt_size(dup_wasted(g))));
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new(head).size(12.0).family(crate::theme::semibold()).color(p.fg2));
+                                    });
+                                    for e in &g.items {
+                                        row(ui, e, fmt_time(e.mtime));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::btn(ui, p, "", t("Đóng")).clicked() {
+                        close = true;
+                    }
+                    let has = !large.is_empty() || !groups.is_empty();
+                    if c.done && has && crate::kit::btn(ui, p, "copy", t("Copy báo cáo")).on_hover_text(t("Copy danh sách dạng văn bản")).clicked() {
+                        ui.ctx().copy_text(report_text(kind, large, groups));
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, t("Đã copy báo cáo"));
+                    }
+                    if c.done && crate::kit::btn(ui, p, "refresh", t("Chạy lại")).clicked() {
+                        stop = true;
+                    }
+                });
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        let done = c.done;
+        if close {
+            self.report = None;
+        } else if stop {
+            if done {
+                // "Chạy lại": the same report again, on the same folder.
+                self.start_report(ctx, kind, base);
+            } else if let Some(r) = &self.report {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        locate
+    }
+}
+
+/// A row of a report: the icon, the name (and where it is under `base`), `right` at the end.
+fn report_row(ui: &mut egui::Ui, p: &Palette, e: &Entry, base: &Path, right: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.fg.gamma_multiply(0.06));
+    }
+    let cy = rect.center().y;
+    let right_g = ui.painter().layout_no_wrap(right.to_string(), egui::FontId::proportional(12.5), p.fg2);
+    let right_w = right_g.size().x;
+    let avail = (rect.width() - 30.0 - right_w - 24.0).max(40.0);
+    let name = crate::kit::elide(ui, &e.name, (avail * 0.6).max(60.0), 13.0);
+    let rel = rel_parent(&e.path, base);
+    let painter = ui.painter();
+    let (g, c) = icon(e);
+    painter.text(egui::pos2(rect.left() + 14.0, cy), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(15.0), c);
+    painter.galley(egui::pos2(rect.right() - 8.0 - right_w, cy - right_g.size().y / 2.0), right_g, p.fg2);
+    let name_g = painter.layout_no_wrap(name, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+    let name_w = name_g.size().x;
+    painter.galley(egui::pos2(rect.left() + 30.0, cy - name_g.size().y / 2.0), name_g, p.fg);
+    let rest = avail - name_w - 10.0;
+    if !rel.is_empty() && rest > 30.0 {
+        let rel = crate::kit::elide(ui, &rel, rest, 11.5);
+        ui.painter().text(egui::pos2(rect.left() + 30.0 + name_w + 10.0, cy), egui::Align2::LEFT_CENTER, rel, egui::FontId::proportional(11.5), p.fg3);
+    }
+    resp
+}
+
+/// The columns drawn for a list `w` wide with `c` chosen.
+fn shown_cols(w: f32, c: Cols) -> ShownCols {
+    // Icon and the narrowest name always.
+    let mut left = w - 30.0 - 160.0;
+    if c.size {
+        left -= 100.0;
+    }
+    let state_full = c.state && left >= 190.0;
+    if c.state {
+        left -= if state_full { 190.0 } else { 36.0 };
+    }
+    let modified = c.modified && left >= 140.0;
+    if modified {
+        left -= 140.0;
+    }
+    let kind = c.kind && left >= 90.0;
+    ShownCols { state: c.state, state_full, kind, modified, size: c.size }
+}
+
+/// The Type column: "Thư mục", the extension in capitals, or "File".
+fn type_label(e: &Entry) -> String {
+    if e.dir {
+        return crate::i18n::t("Thư mục").into();
+    }
+    let x = ext_of(&e.path);
+    if x.is_empty() { crate::i18n::t("File").into() } else { x.to_uppercase() }
+}
+
+/// Puts `p` first in the recent files (once, case ignored), keeping at most `max`.
+fn push_recent(list: &mut Vec<PathBuf>, p: PathBuf, max: usize) {
+    list.retain(|x| !eq_ci(x, &p));
+    list.insert(0, p);
+    list.truncate(max);
+}
+
+/// Pins `p` (at the end) or unpins it when already there; true when it is pinned now. At most
+/// `max`: pinning past that drops the oldest.
+fn toggle_fav(list: &mut Vec<PathBuf>, p: PathBuf, max: usize) -> bool {
+    let before = list.len();
+    list.retain(|x| !eq_ci(x, &p));
+    if list.len() != before {
+        return false;
+    }
+    list.push(p);
+    while list.len() > max {
+        list.remove(0);
+    }
+    true
+}
+
+/// An item as listed, from its attributes (nothing is read or downloaded).
+fn entry_at(path: &Path) -> Option<Entry> {
+    let m = path.metadata().ok()?;
+    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    Some(Entry { name: name_of(path), path: path.to_path_buf(), dir: m.is_dir(), size: m.len(), mtime, state: "local" })
+}
+
+/// What Ctrl+V pastes: the copied / cut items when the clipboard still holds their paths (or
+/// nothing usable as text); otherwise full paths on the clipboard, one per line, as a copy.
+fn paste_sources(text: Option<&str>, clip: Option<&Clip>) -> Option<(Vec<PathBuf>, bool)> {
+    let lines: Vec<&str> = text.unwrap_or("").lines().map(|l| l.trim().trim_matches('"')).filter(|l| !l.is_empty()).collect();
+    if let Some(c) = clip {
+        let same = lines.is_empty() || (lines.len() == c.paths.len() && lines.iter().zip(&c.paths).all(|(l, p)| eq_ci(Path::new(l), p)));
+        if same {
+            return Some((c.paths.clone(), c.cut));
+        }
+    }
+    if !lines.is_empty() && lines.iter().all(|l| full_path(l)) {
+        return Some((lines.iter().map(PathBuf::from).collect(), false));
+    }
+    clip.map(|c| (c.paths.clone(), c.cut))
+}
+
+/// The name of a copy pasted into its own folder: "a - Copy.txt", then "a - Copy (2).txt"…
+fn copy_name(name: &str, dir: bool, n: usize) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !dir => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    if n <= 1 { format!("{stem} - Copy{ext}") } else { format!("{stem} - Copy ({n}){ext}") }
+}
+
+/// Where each of `srcs` goes when pasted into `dest`. `probe` says whether a path exists (and is
+/// a folder). Into its own folder a copy gets a new name and a cut stays (left out); a folder
+/// never goes into itself. `conflict`: something of that name is there already.
+fn plan_paste(srcs: &[PathBuf], dest: &Path, cut: bool, probe: &dyn Fn(&Path) -> Option<bool>) -> Result<Vec<PasteItem>, String> {
+    let mut out: Vec<PasteItem> = Vec::new();
+    for s in srcs {
+        if eq_ci(s, dest) || inside(dest, s) {
+            return Err(crate::i18n::tf(format!("Không dán được “{}” vào chính nó.", name_of(s))));
+        }
+        let same = s.parent().is_some_and(|d| eq_ci(d, dest));
+        if same && cut {
+            continue;
+        }
+        let taken = |p: &Path, out: &[PasteItem]| probe(p).is_some() || out.iter().any(|i| eq_ci(&i.dst, p));
+        let name = name_of(s);
+        let dst = if same {
+            let dir = probe(s).unwrap_or(false);
+            (1..10_000).map(|n| dest.join(copy_name(&name, dir, n))).find(|p| !taken(p, &out)).ok_or_else(|| crate::i18n::tf(format!("{name} đã tồn tại")))?
+        } else {
+            dest.join(&name)
+        };
+        let conflict = !same && taken(&dst, &out);
+        out.push(PasteItem { src: s.clone(), dst, conflict });
+    }
+    Ok(out)
+}
+
+/// Bytes under `p` (a file's own size; links are not followed).
+fn tree_bytes(p: &Path) -> u64 {
+    let Ok(m) = p.symlink_metadata() else { return 0 };
+    if m.file_type().is_symlink() {
+        return 0;
+    }
+    if m.is_dir() {
+        std::fs::read_dir(p).map(|rd| rd.flatten().map(|c| tree_bytes(&c.path())).sum()).unwrap_or(0)
+    } else {
+        m.len()
+    }
+}
+
+/// Where a file is written while it is copied.
+fn part_path(dst: &Path) -> PathBuf {
+    let mut s = dst.as_os_str().to_os_string();
+    s.push(PART_SUFFIX);
+    PathBuf::from(s)
+}
+
+fn stopped_err() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, crate::i18n::t("đã dừng"))
+}
+
+/// Copies file `src` to `dst` through `<dst>.devsuite-part` (renamed over `dst` once whole, so
+/// a stopped copy never leaves half a file in place of the old one), keeping its modified time.
+fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let part = part_path(dst);
+    let res = (|| {
+        let mut r = std::fs::File::open(src)?;
+        let mtime = r.metadata().ok().and_then(|m| m.modified().ok());
+        let mut w = std::fs::File::create(&part)?;
+        let mut buf = vec![0u8; COPY_CHUNK];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(stopped_err());
+            }
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])?;
+            if let Ok(mut g) = prog.lock() {
+                g.done += n as u64;
+            }
+        }
+        w.flush()?;
+        if let Some(t) = mtime {
+            let _ = w.set_modified(t);
+        }
+        drop(w);
+        std::fs::rename(&part, dst)
+    })();
+    if res.is_err() {
+        // Only the part file this copy wrote.
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+/// Copies `src` (a file, or a folder and everything in it) to `dst`, merging into a folder that
+/// is there and replacing files. Links are not copied.
+fn copy_tree(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(stopped_err());
+    }
+    let m = src.symlink_metadata()?;
+    if m.file_type().is_symlink() {
+        return Err(std::io::Error::other(crate::i18n::tf(format!("bỏ qua liên kết {}", name_of(src)))));
+    }
+    if m.is_dir() {
+        if dst.is_file() {
+            return Err(std::io::Error::other(crate::i18n::tf(format!("đã có file tên {}", name_of(dst)))));
+        }
+        std::fs::create_dir_all(dst)?;
+        for c in std::fs::read_dir(src)? {
+            let c = c?;
+            copy_tree(&c.path(), &dst.join(c.file_name()), prog, cancel)?;
+        }
+        Ok(())
+    } else {
+        if dst.is_dir() {
+            return Err(std::io::Error::other(crate::i18n::tf(format!("đã có thư mục tên {}", name_of(dst)))));
+        }
+        copy_file(src, dst, prog, cancel)
+    }
+}
+
+/// Moves `it`: a rename when nothing is in the way (or a file replaces a file); otherwise (a
+/// folder merged, another drive) a copy, then the original goes to the Recycle Bin (never
+/// deleted for good).
+fn move_item(it: &PasteItem, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+    let bytes = tree_bytes(&it.src);
+    let src_dir = it.src.is_dir();
+    let dst_meta = it.dst.symlink_metadata().ok();
+    if dst_meta.as_ref().is_none_or(|m| !src_dir && m.is_file()) && std::fs::rename(&it.src, &it.dst).is_ok() {
+        if let Ok(mut g) = prog.lock() {
+            g.done += bytes;
+        }
+        return Ok(());
+    }
+    copy_tree(&it.src, &it.dst, prog, cancel)?;
+    recycle(std::slice::from_ref(&it.src)).map_err(std::io::Error::other)
+}
+
+/// The paste thread: copies or moves `items` (conflicting ones only with `overwrite`), item by
+/// item, reporting into `prog`; stops between pieces when `cancel` is set.
+fn run_paste(items: &[PasteItem], cut: bool, overwrite: bool, prog: &Mutex<PasteProg>, cancel: &AtomicBool) {
+    let todo: Vec<&PasteItem> = items.iter().filter(|i| overwrite || !i.conflict).collect();
+    let total: u64 = todo.iter().map(|i| tree_bytes(&i.src)).sum();
+    if let Ok(mut g) = prog.lock() {
+        g.items = todo.len();
+        g.skipped = items.len() - todo.len();
+        g.total = total;
+    }
+    for it in todo {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(mut g) = prog.lock() {
+            g.current = name_of(&it.src);
+        }
+        let r = if cut { move_item(it, prog, cancel) } else { copy_tree(&it.src, &it.dst, prog, cancel) };
+        if let Ok(mut g) = prog.lock() {
+            match r {
+                Ok(()) => g.items_done += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => g.errors.push(format!("{}: {e}", name_of(&it.src))),
+            }
+        }
+    }
+    if let Ok(mut g) = prog.lock() {
+        g.stopped = cancel.load(Ordering::Relaxed);
+        g.finished = true;
+    }
+}
+
+/// Walks the files under `root` (depth first), never into folders whose contents are not on
+/// this device (`unpop`), nor `node_modules` / `.git` with `skip_heavy`. `on` gets each file
+/// and each folder read, and returns false to stop. Returns true when cancelled.
+fn walk_files(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Entry>>, unpop: &dyn Fn(&Entry) -> bool, skip_heavy: bool, cancel: &AtomicBool, on: &mut dyn FnMut(Walk) -> bool) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let mut skipped = 0;
+        for e in list(&d).unwrap_or_default() {
+            if e.dir {
+                if skip_heavy && is_heavy(&e.name) {
+                    continue;
+                }
+                if unpop(&e) {
+                    skipped += 1;
+                } else {
+                    stack.push(e.path);
+                }
+            } else if !on(Walk::File(e)) {
+                return false;
+            }
+        }
+        if !on(Walk::Dir { skipped }) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Keeps the `n` largest files of `v` (largest first, ties by path).
+fn finish_top(v: &mut Vec<Entry>, n: usize) {
+    v.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    v.truncate(n);
+}
+
+/// Adds `e` to the running top `n`, trimming it now and then.
+fn push_top(v: &mut Vec<Entry>, e: Entry, n: usize) {
+    v.push(e);
+    if v.len() >= n.max(1) * 2 {
+        finish_top(v, n);
+    }
+}
+
+/// The large files report: the LARGE_TOP largest files (by their reported size: online-only
+/// files count, nothing is downloaded).
+fn large_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Entry>>, unpop: &dyn Fn(&Entry) -> bool, cancel: &AtomicBool, st: &Mutex<ReportState>) {
+    let mut top = Vec::new();
+    let mut last = std::time::Instant::now();
+    let stopped = walk_files(root, list, unpop, false, cancel, &mut |w| {
+        match w {
+            Walk::File(e) => {
+                push_top(&mut top, e, LARGE_TOP);
+                if let Ok(mut g) = st.lock() {
+                    g.c.files += 1;
+                }
+            }
+            Walk::Dir { skipped } => {
+                let show = last.elapsed() > std::time::Duration::from_millis(150);
+                if let Ok(mut g) = st.lock() {
+                    g.c.dirs += 1;
+                    g.c.skipped += skipped;
+                    if show {
+                        let mut s = top.clone();
+                        finish_top(&mut s, LARGE_TOP);
+                        g.large = s;
+                    }
+                }
+                if show {
+                    last = std::time::Instant::now();
+                }
+            }
+        }
+        true
+    });
+    finish_top(&mut top, LARGE_TOP);
+    if let Ok(mut g) = st.lock() {
+        g.large = top;
+        g.c.stopped = stopped;
+    }
+}
+
+/// Files that may be duplicates: those on this device in groups of the same size (2 or more,
+/// not empty), largest first; and how many were left out for being online only.
+fn size_groups(files: Vec<Entry>) -> (Vec<Vec<Entry>>, usize) {
+    let mut by: HashMap<u64, Vec<Entry>> = HashMap::new();
+    let mut cloud = 0;
+    for e in files {
+        if e.dir || e.size == 0 {
+            continue;
+        }
+        if e.state == "cloud" {
+            cloud += 1;
+            continue;
+        }
+        by.entry(e.size).or_default().push(e);
+    }
+    let mut v: Vec<Vec<Entry>> = by.into_values().filter(|g| g.len() > 1).collect();
+    v.sort_by(|a, b| b[0].size.cmp(&a[0].size).then_with(|| a[0].path.cmp(&b[0].path)));
+    (v, cloud)
+}
+
+/// Files with the same hash, in groups of 2 or more (paths sorted).
+fn group_by_hash(items: Vec<(Entry, [u8; 32])>) -> Vec<DupGroup> {
+    let mut by: HashMap<[u8; 32], Vec<Entry>> = HashMap::new();
+    for (e, h) in items {
+        by.entry(h).or_default().push(e);
+    }
+    by.into_values()
+        .filter(|g| g.len() > 1)
+        .map(|mut g| {
+            g.sort_by(|a, b| a.path.cmp(&b.path));
+            DupGroup { size: g[0].size, items: g }
+        })
+        .collect()
+}
+
+/// Space the extra copies take.
+fn dup_wasted(g: &DupGroup) -> u64 {
+    g.size.saturating_mul(g.items.len().saturating_sub(1) as u64)
+}
+
+/// The SHA-256 of a file (`None`: unreadable, or stopped).
+fn hash_file(path: &Path, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; COPY_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finalize().into())
+}
+
+/// The duplicates report: files of the same size, then the same SHA-256. Only files on this
+/// device are read (`local`, checked again just before); online-only ones are counted, not read.
+fn dupes_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Entry>>, unpop: &dyn Fn(&Entry) -> bool, local: &dyn Fn(&Path) -> bool, cancel: &AtomicBool, st: &Mutex<ReportState>) {
+    let mut files = Vec::new();
+    let mut capped = false;
+    let stopped = walk_files(root, list, unpop, true, cancel, &mut |w| {
+        match w {
+            Walk::File(e) => {
+                files.push(e);
+                if let Ok(mut g) = st.lock() {
+                    g.c.files += 1;
+                }
+                if files.len() >= DUP_MAX_FILES {
+                    capped = true;
+                    return false;
+                }
+            }
+            Walk::Dir { skipped } => {
+                if let Ok(mut g) = st.lock() {
+                    g.c.dirs += 1;
+                    g.c.skipped += skipped;
+                }
+            }
+        }
+        true
+    });
+    if stopped {
+        if let Ok(mut g) = st.lock() {
+            g.c.stopped = true;
+        }
+        return;
+    }
+    let (groups, mut cloud) = size_groups(files);
+    if let Ok(mut g) = st.lock() {
+        g.c.capped = capped;
+        g.c.hashing = true;
+        g.c.to_hash = groups.iter().map(Vec::len).sum();
+        g.c.cloud = cloud;
+    }
+    let mut out = Vec::new();
+    for group in groups {
+        let mut hashed = Vec::new();
+        for e in group {
+            if cancel.load(Ordering::Relaxed) {
+                if let Ok(mut g) = st.lock() {
+                    g.c.stopped = true;
+                }
+                return;
+            }
+            if !local(&e.path) {
+                cloud += 1;
+            } else if let Some(h) = hash_file(&e.path, cancel) {
+                hashed.push((e, h));
+            }
+            if let Ok(mut g) = st.lock() {
+                g.c.hashed += 1;
+                g.c.cloud = cloud;
+            }
+        }
+        out.extend(group_by_hash(hashed));
+    }
+    out.sort_by(|a, b| dup_wasted(b).cmp(&dup_wasted(a)).then_with(|| a.items[0].path.cmp(&b.items[0].path)));
+    if let Ok(mut g) = st.lock() {
+        g.groups = out;
+        g.c.stopped = cancel.load(Ordering::Relaxed);
+    }
+}
+
+/// A report as text (Copy báo cáo): "size<TAB>path" lines, or the groups of duplicates.
+fn report_text(kind: ReportKind, large: &[Entry], groups: &[DupGroup]) -> String {
+    match kind {
+        ReportKind::Large => large.iter().map(|e| format!("{}\t{}", fmt_size(e.size), e.path.display())).collect::<Vec<_>>().join("\r\n"),
+        ReportKind::Dupes => groups
+            .iter()
+            .map(|g| {
+                let mut s = format!("# {} × {}", g.items.len(), fmt_size(g.size));
+                for e in &g.items {
+                    s += "\r\n";
+                    s += &e.path.display().to_string();
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n\r\n"),
     }
 }
 
@@ -2955,7 +4305,7 @@ mod tests {
 
     #[test]
     fn saved_settings_round_trip() {
-        let t = serde_json::to_string(&Saved { sort: SortKey::Modified, asc: false, view: View::Grid, details: true }).unwrap();
+        let t = serde_json::to_string(&Saved { sort: SortKey::Modified, asc: false, view: View::Grid, details: true, ..Default::default() }).unwrap();
         let s: Saved = serde_json::from_str(&t).unwrap();
         assert_eq!((s.sort, s.asc, s.view, s.details), (SortKey::Modified, false, View::Grid, true));
         assert!(serde_json::from_str::<Saved>(r#"{"sort":"Nope","asc":true}"#).is_err());
@@ -3121,9 +4471,11 @@ mod tests {
         assert_eq!(reveal_offset(1, 140.0, 132.0, 0.0, 300.0), None);
         assert_eq!(reveal_offset(0, 140.0, 132.0, 200.0, 300.0), Some(0.0));
         assert_eq!(reveal_offset(5, 140.0, 132.0, 0.0, 0.0), None);
-        assert_eq!(table_cols(1000.0), (true, true));
-        assert_eq!(table_cols(500.0), (true, false));
-        assert_eq!(table_cols(400.0), (false, false));
+        let d = Cols::default();
+        let c = |w: f32| { let s = shown_cols(w, d); (s.state_full, s.modified) };
+        assert_eq!(c(1000.0), (true, true));
+        assert_eq!(c(500.0), (true, false));
+        assert_eq!(c(400.0), (false, false));
         assert_eq!(crumb_start(10, 2000.0), 2);
         assert_eq!(crumb_start(3, 2000.0), 0);
         assert_eq!(crumb_start(5, 100.0), 4);
@@ -3204,7 +4556,7 @@ mod tests {
         // The other keys are unchanged: by size, folders still first.
         v.sort_by(|a, b| cmp_entries(a, b, SortKey::Name, true, &none));
         assert_eq!(v[0].name, "alpha");
-        let t = serde_json::to_string(&Saved { sort: SortKey::Type, asc: true, view: View::List, details: false }).unwrap();
+        let t = serde_json::to_string(&Saved { sort: SortKey::Type, asc: true, view: View::List, details: false, ..Default::default() }).unwrap();
         assert_eq!(serde_json::from_str::<Saved>(&t).unwrap().sort, SortKey::Type);
     }
 
@@ -3257,6 +4609,257 @@ mod tests {
         }
         assert!(name_problem(&"a".repeat(256)).is_some());
         assert!(name_problem(&"a".repeat(255)).is_none());
+    }
+
+    #[test]
+    fn columns_chosen_and_fitted() {
+        let all = Cols { state: true, kind: true, modified: true, size: true };
+        let s = shown_cols(2000.0, all);
+        assert_eq!(s, ShownCols { state: true, state_full: true, kind: true, modified: true, size: true });
+        // Narrower: Type goes first, then Modified, then the state becomes a glyph.
+        assert!(!shown_cols(30.0 + 160.0 + 100.0 + 190.0 + 140.0 + 50.0, all).kind);
+        assert!(shown_cols(30.0 + 160.0 + 100.0 + 190.0 + 140.0 + 50.0, all).modified);
+        let off = Cols { state: false, kind: false, modified: false, size: false };
+        assert_eq!(shown_cols(2000.0, off), ShownCols { state: false, state_full: false, kind: false, modified: false, size: false });
+        // Without the size column there is room for the rest sooner.
+        let no_size = Cols { size: false, ..Cols::default() };
+        assert!(shown_cols(30.0 + 160.0 + 190.0 + 140.0, no_size).modified);
+        assert_eq!(type_label(&ent("a.tar.GZ", false, 1, 0, "local")), "GZ");
+        assert_eq!(type_label(&ent("Makefile", false, 1, 0, "local")), crate::i18n::t("File"));
+        assert_eq!(type_label(&ent("d", true, 0, 0, "local")), crate::i18n::t("Thư mục"));
+    }
+
+    #[test]
+    fn recent_and_favourites_lists() {
+        let mut r = vec![];
+        for n in ["a", "b", "c", "B"] {
+            push_recent(&mut r, PathBuf::from(n), 3);
+        }
+        // "B" replaces "b" (case ignored), newest first, at most 3.
+        assert_eq!(r, vec![PathBuf::from("B"), PathBuf::from("c"), PathBuf::from("a")]);
+        push_recent(&mut r, PathBuf::from("d"), 3);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0], PathBuf::from("d"));
+        let mut f = vec![];
+        assert!(toggle_fav(&mut f, PathBuf::from(r"C:\od\A"), 2));
+        assert!(toggle_fav(&mut f, PathBuf::from(r"C:\od\B"), 2));
+        assert!(!toggle_fav(&mut f, PathBuf::from(r"c:\OD\a"), 2));
+        assert_eq!(f, vec![PathBuf::from(r"C:\od\B")]);
+        assert!(toggle_fav(&mut f, PathBuf::from(r"C:\od\C"), 2));
+        assert!(toggle_fav(&mut f, PathBuf::from(r"C:\od\D"), 2));
+        assert_eq!(f, vec![PathBuf::from(r"C:\od\C"), PathBuf::from(r"C:\od\D")]);
+    }
+
+    #[test]
+    fn saved_keeps_columns_sidebar_favourites_and_recent() {
+        let s = Saved { columns: Cols { kind: true, size: false, ..Cols::default() }, sidebar: true, favs: vec![PathBuf::from(r"C:\od\x")], recent: vec![PathBuf::from(r"C:\od\y.txt")], ..Default::default() };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((back.columns, back.sidebar, back.favs, back.recent), (s.columns, true, s.favs.clone(), s.recent.clone()));
+        // An older file: default columns, no sidebar, empty lists; a partial columns object too.
+        let old: Saved = serde_json::from_str(r#"{"sort":"Name","asc":true,"columns":{"kind":true}}"#).unwrap();
+        assert_eq!(old.columns, Cols { kind: true, ..Cols::default() });
+        assert!(!old.sidebar && old.favs.is_empty() && old.recent.is_empty());
+    }
+
+    #[test]
+    fn paste_takes_the_clip_or_full_paths() {
+        let clip = Clip { paths: vec![PathBuf::from(r"C:\od\a.txt"), PathBuf::from(r"C:\od\b")], cut: true };
+        // The clipboard still holds our paths (egui sends "\n"), or nothing usable: the clip.
+        assert_eq!(paste_sources(Some("C:\\od\\a.txt\nc:\\OD\\b\n"), Some(&clip)), Some((clip.paths.clone(), true)));
+        assert_eq!(paste_sources(Some(""), Some(&clip)), Some((clip.paths.clone(), true)));
+        assert_eq!(paste_sources(None, Some(&clip)), Some((clip.paths.clone(), true)));
+        // Other full paths: copied (never moved).
+        assert_eq!(paste_sources(Some("\"C:\\od\\z.png\"\r\n"), Some(&clip)), Some((vec![PathBuf::from(r"C:\od\z.png")], false)));
+        // Text that is not paths: back to the clip, or nothing.
+        assert_eq!(paste_sources(Some("hello"), Some(&clip)), Some((clip.paths.clone(), true)));
+        assert_eq!(paste_sources(Some("hello"), None), None);
+        assert_eq!(paste_sources(Some("rel\\x.txt"), None), None);
+        assert_eq!(paste_sources(None, None), None);
+    }
+
+    #[test]
+    fn copy_names_and_paste_plans() {
+        assert_eq!(copy_name("a.txt", false, 1), "a - Copy.txt");
+        assert_eq!(copy_name("a.tar.gz", false, 3), "a.tar - Copy (3).gz");
+        assert_eq!(copy_name(".env", false, 1), ".env - Copy");
+        assert_eq!(copy_name("v1.0", true, 2), "v1.0 - Copy (2)");
+        let od = PathBuf::from(r"C:\od");
+        let there: HashSet<PathBuf> = [r"C:\od\a.txt", r"C:\od\a - Copy.txt", r"C:\od\Docs", r"C:\od\Docs\a.txt", r"C:\od\Docs\b.txt", r"C:\od\b.txt"].iter().map(PathBuf::from).collect();
+        let probe = |p: &Path| there.iter().find(|x| eq_ci(x, p)).map(|x| !x.to_string_lossy().ends_with(".txt"));
+        // Copy into its own folder: a new name, no conflict.
+        let v = plan_paste(&[od.join("a.txt")], &od, false, &probe).unwrap();
+        assert_eq!(v, vec![PasteItem { src: od.join("a.txt"), dst: od.join("a - Copy (2).txt"), conflict: false }]);
+        // A cut into its own folder does nothing.
+        assert!(plan_paste(&[od.join("a.txt")], &od, true, &probe).unwrap().is_empty());
+        // Into Docs: a.txt is there (conflict), b.txt too, a folder is free.
+        let v = plan_paste(&[od.join("a.txt"), od.join("new")], &od.join("Docs"), false, &probe).unwrap();
+        assert_eq!(v.iter().map(|i| i.conflict).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(v[1].dst, od.join("Docs").join("new"));
+        // Two items of the same name from different folders: the second conflicts with the first.
+        let v = plan_paste(&[od.join("x").join("n.md"), od.join("y").join("n.md")], &od.join("Docs"), false, &probe).unwrap();
+        assert_eq!(v.iter().map(|i| i.conflict).collect::<Vec<_>>(), [false, true]);
+        // Never a folder into itself or under itself.
+        assert!(plan_paste(&[od.join("Docs")], &od.join("Docs"), false, &probe).is_err());
+        assert!(plan_paste(&[od.join("Docs")], &od.join("docs").join("Sub"), true, &probe).is_err());
+    }
+
+    /// A fresh folder under the system temp folder, for the tests that write files.
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("devsuite-od-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn paste_copies_overwrites_skips_and_moves_in_a_temp_folder() {
+        let d = temp_dir("paste");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), "new a").unwrap();
+        std::fs::write(src.join("sub").join("b.txt"), "bbb").unwrap();
+        std::fs::write(dst.join("a.txt"), "old").unwrap();
+        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+        let items = plan_paste(&[src.join("a.txt"), src.join("sub")], &dst, false, &probe).unwrap();
+        assert!(items[0].conflict && !items[1].conflict);
+        // Skip: the old a.txt stays, the folder is copied.
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, false, false, &prog, &AtomicBool::new(false));
+        let g = prog.lock().unwrap().clone();
+        assert!(g.finished && !g.stopped && g.errors.is_empty());
+        assert_eq!((g.items, g.items_done, g.skipped, g.total, g.done), (1, 1, 1, 3, 3));
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("b.txt")).unwrap(), "bbb");
+        // Overwrite: a.txt replaced, sub merged; no part file left.
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, false, true, &prog, &AtomicBool::new(false));
+        assert_eq!(prog.lock().unwrap().items_done, 2);
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
+        assert!(!part_path(&dst.join("a.txt")).exists());
+        assert!(src.join("a.txt").exists());
+        // Move (a rename on the same drive): gone from src.
+        let items = plan_paste(&[src.join("a.txt")], &dst.join("sub"), true, &probe).unwrap();
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, true, false, &prog, &AtomicBool::new(false));
+        assert!(prog.lock().unwrap().errors.is_empty());
+        assert!(!src.join("a.txt").exists());
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("a.txt")).unwrap(), "new a");
+        // Stopped before it starts: nothing copied.
+        let items = plan_paste(&[src.join("sub")], &d, false, &probe).unwrap();
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, false, false, &prog, &AtomicBool::new(true));
+        let g = prog.lock().unwrap().clone();
+        assert!(g.stopped && g.finished && g.items_done == 0);
+        assert!(!d.join("sub").exists());
+        // A stopped file copy leaves the old file whole and no part file.
+        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("a.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
+        assert!(!part_path(&dst.join("a.txt")).exists());
+        // A file never replaces a folder.
+        assert!(copy_tree(&dst.join("a.txt"), &dst.join("sub"), &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A fake folder tree for the reports: folder -> (name, dir, size, state).
+    fn fake_tree() -> HashMap<PathBuf, Vec<(&'static str, bool, u64, &'static str)>> {
+        let r = PathBuf::from(r"C:\od");
+        HashMap::from([
+            (r.clone(), vec![("big.mp4", false, 900, "cloud"), ("a.txt", false, 10, "local"), ("sub", true, 0, "local"), ("online", true, 0, "cloud"), ("node_modules", true, 0, "local")]),
+            (r.join("sub"), vec![("b.bin", false, 500, "local"), ("c.png", false, 10, "local")]),
+            (r.join("node_modules"), vec![("dep.js", false, 10, "local")]),
+        ])
+    }
+
+    fn fake_list(t: &HashMap<PathBuf, Vec<(&'static str, bool, u64, &'static str)>>, d: &Path) -> std::io::Result<Vec<Entry>> {
+        let items = t.get(d).ok_or_else(|| std::io::Error::other("unreadable"))?;
+        Ok(items.iter().map(|&(n, dir, size, state)| Entry { name: n.into(), path: d.join(n), dir, size, mtime: 0, state }).collect())
+    }
+
+    #[test]
+    fn large_files_report_keeps_the_top_without_entering_online_folders() {
+        let t = fake_tree();
+        let st = Mutex::new(ReportState::default());
+        let unpop = |e: &Entry| e.state == "cloud";
+        large_report(Path::new(r"C:\od"), &mut |d| fake_list(&t, d), &unpop, &AtomicBool::new(false), &st);
+        let g = st.lock().unwrap();
+        let names: Vec<&str> = g.large.iter().map(|e| e.name.as_str()).collect();
+        // node_modules counts here; the online-only folder is never listed.
+        assert_eq!(names, ["big.mp4", "b.bin", "a.txt", "dep.js", "c.png"]);
+        assert_eq!((g.c.files, g.c.dirs, g.c.skipped, g.c.stopped), (5, 3, 1, false));
+        let mut v: Vec<Entry> = (0..10).map(|i| ent(&format!("f{i}"), false, i, 0, "local")).collect();
+        let mut top = Vec::new();
+        for e in v.drain(..) {
+            push_top(&mut top, e, 3);
+        }
+        finish_top(&mut top, 3);
+        assert_eq!(top.iter().map(|e| e.size).collect::<Vec<_>>(), [9, 8, 7]);
+        // Cancelled: stops at once.
+        let st = Mutex::new(ReportState::default());
+        large_report(Path::new(r"C:\od"), &mut |d| fake_list(&t, d), &unpop, &AtomicBool::new(true), &st);
+        assert!(st.lock().unwrap().c.stopped);
+    }
+
+    #[test]
+    fn duplicates_by_size_then_contents_in_a_temp_folder() {
+        let d = temp_dir("dupes");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        for (n, body) in [("a.txt", "same body"), ("sub/b.txt", "same body"), ("c.txt", "diff body"), ("d.txt", "x"), ("e.txt", ""), ("f.txt", ""), (".git/g.txt", "same body")] {
+            std::fs::write(d.join(n), body).unwrap();
+        }
+        // The real files, listed with their sizes; one more "online only" of the same size.
+        let list = |dir: &Path| -> std::io::Result<Vec<Entry>> {
+            let mut v: Vec<Entry> = std::fs::read_dir(dir)?
+                .flatten()
+                .map(|c| {
+                    let m = c.metadata().unwrap();
+                    Entry { name: c.file_name().to_string_lossy().into_owned(), path: c.path(), dir: m.is_dir(), size: m.len(), mtime: 0, state: "local" }
+                })
+                .collect();
+            if dir == d.as_path() {
+                v.push(Entry { name: "cloud.txt".into(), path: dir.join("cloud.txt"), dir: false, size: 9, mtime: 0, state: "cloud" });
+            }
+            Ok(v)
+        };
+        let mut list = list;
+        let st = Mutex::new(ReportState::default());
+        dupes_report(&d, &mut list, &|_| false, &|p: &Path| p.exists(), &AtomicBool::new(false), &st);
+        let g = st.lock().unwrap();
+        assert_eq!(g.groups.len(), 1);
+        let grp = &g.groups[0];
+        assert_eq!(grp.size, 9);
+        let mut names: Vec<String> = grp.items.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+        assert_eq!(dup_wasted(grp), 9);
+        // c.txt has the same size, other contents (hashed, not grouped); .git is not walked;
+        // empty files never count; the online-only file is counted, never read.
+        assert_eq!(g.c.to_hash, 3);
+        assert_eq!(g.c.cloud, 1);
+        assert!(!g.c.done && !g.c.stopped);
+        let txt = report_text(ReportKind::Dupes, &[], &g.groups);
+        assert!(txt.starts_with("# 2 × 9 B\r\n"));
+        drop(g);
+        assert_eq!(hash_file(&d.join("a.txt"), &AtomicBool::new(false)), hash_file(&d.join("sub").join("b.txt"), &AtomicBool::new(false)));
+        assert_ne!(hash_file(&d.join("a.txt"), &AtomicBool::new(false)), hash_file(&d.join("c.txt"), &AtomicBool::new(false)));
+        assert_eq!(hash_file(&d.join("a.txt"), &AtomicBool::new(true)), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn size_groups_and_hash_groups() {
+        let files = vec![ent("a", false, 5, 0, "local"), ent("b", false, 5, 0, "pinned"), ent("c", false, 5, 0, "cloud"), ent("d", false, 7, 0, "local"), ent("e", false, 0, 0, "local"), ent("f", false, 0, 0, "local"), ent("g", false, 9, 0, "local"), ent("h", false, 9, 0, "local")];
+        let (g, cloud) = size_groups(files);
+        assert_eq!(cloud, 1);
+        assert_eq!(g.iter().map(|x| (x[0].size, x.len())).collect::<Vec<_>>(), [(9, 2), (5, 2)]);
+        let h = |b: u8| [b; 32];
+        let groups = group_by_hash(vec![(ent("b", false, 5, 0, "local"), h(1)), (ent("a", false, 5, 0, "local"), h(1)), (ent("c", false, 5, 0, "local"), h(2))]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let large = vec![ent("x.iso", false, 2048, 0, "local")];
+        assert_eq!(report_text(ReportKind::Large, &large, &[]), format!("2.0 KB\t{}", PathBuf::from(r"C:\od\x.iso").display()));
     }
 
     /// The pure helpers never touch the disk; this one only reads a temp folder's drive.
