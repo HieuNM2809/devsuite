@@ -1,13 +1,14 @@
-//! Toolbox page "Đoạn mã": a library of code snippets (title, language, tags, description, code)
-//! with accent-insensitive search, language / tag filters, a highlighted editor, one-click copy,
-//! `${name}` / `${name:default}` placeholders filled in a small form before copying, JSON import /
-//! export, and atomic persistence in native-tb-snippets.json.
+//! Toolbox page "Đoạn mã": a library of code snippets (title, folder, language, tags, description,
+//! code) with accent-insensitive search, folder / language / tag filters, language colours, a
+//! highlighted editor, one-click copy, `${name}` / `${name:default}` and VS Code style `${1:text}`
+//! placeholders filled in a small form before copying, JSON import / export, and atomic persistence
+//! in native-tb-snippets.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::syntax::{self, Lang};
 use crate::theme::Palette;
-use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,11 +30,13 @@ pub struct Snippet {
     pub code: String,
     /// Unix time, seconds.
     pub updated: i64,
+    /// "" for none; "a/b" for a folder inside another.
+    pub folder: String,
 }
 
 impl Default for Snippet {
     fn default() -> Self {
-        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0 }
+        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0, folder: String::new() }
     }
 }
 
@@ -69,6 +72,88 @@ pub fn lang_of(name: &str) -> Lang {
     }
 }
 
+/// A colour for a language (close to the ones code hosts use), for its dot in chips and lists.
+pub fn lang_color(l: Lang) -> Color32 {
+    let rgb = |r, g, b| Color32::from_rgb(r, g, b);
+    match l {
+        Lang::Rust => rgb(0xde, 0xa5, 0x84),
+        Lang::JavaScript => rgb(0xf1, 0xe0, 0x5a),
+        Lang::TypeScript => rgb(0x31, 0x78, 0xc6),
+        Lang::Python => rgb(0x35, 0x72, 0xa5),
+        Lang::Go => rgb(0x00, 0xad, 0xd8),
+        Lang::Java => rgb(0xb0, 0x72, 0x19),
+        Lang::Kotlin => rgb(0xa9, 0x7b, 0xff),
+        Lang::C => rgb(0x55, 0x55, 0x55),
+        Lang::Cpp => rgb(0xf3, 0x4b, 0x7d),
+        Lang::CSharp => rgb(0x17, 0x86, 0x00),
+        Lang::Php => rgb(0x4f, 0x5d, 0x95),
+        Lang::Ruby => rgb(0x70, 0x15, 0x16),
+        Lang::Lua => rgb(0x00, 0x00, 0x80),
+        Lang::Swift => rgb(0xf0, 0x51, 0x38),
+        Lang::Dart => rgb(0x00, 0xb4, 0xab),
+        Lang::Scala => rgb(0xc2, 0x2d, 0x40),
+        Lang::R => rgb(0x19, 0x8c, 0xe7),
+        Lang::Shell => rgb(0x89, 0xe0, 0x51),
+        Lang::PowerShell => rgb(0x01, 0x24, 0x56),
+        Lang::Batch => rgb(0xc1, 0xf1, 0x2e),
+        Lang::Sql => rgb(0xe3, 0x8c, 0x00),
+        Lang::GraphQl => rgb(0xe1, 0x00, 0x98),
+        Lang::Proto => rgb(0x6a, 0x8a, 0xc2),
+        Lang::Json => rgb(0x29, 0x29, 0x29),
+        Lang::Yaml => rgb(0xcb, 0x17, 0x1e),
+        Lang::Toml => rgb(0x9c, 0x42, 0x21),
+        Lang::Ini => rgb(0xd1, 0xdb, 0xe0),
+        Lang::Hcl => rgb(0x84, 0x4f, 0xba),
+        Lang::Nginx => rgb(0x00, 0x96, 0x39),
+        Lang::Css => rgb(0x66, 0x33, 0x99),
+        Lang::Html => rgb(0xe3, 0x4c, 0x26),
+        Lang::Vue => rgb(0x41, 0xb8, 0x83),
+        Lang::Svelte => rgb(0xff, 0x3e, 0x00),
+        Lang::Xml => rgb(0x00, 0x60, 0xac),
+        Lang::Markdown => rgb(0x08, 0x3f, 0xa1),
+        Lang::Dockerfile => rgb(0x38, 0x4d, 0x54),
+        Lang::Makefile => rgb(0x42, 0x78, 0x19),
+        Lang::Diff => rgb(0x88, 0xdd, 0xdd),
+        Lang::Csv | Lang::Tsv => rgb(0x23, 0x7d, 0x4b),
+        Lang::Mermaid => rgb(0xff, 0x36, 0x70),
+        Lang::Ignore | Lang::Plain => rgb(0x8b, 0x94, 0x9e),
+    }
+}
+
+/// A language's dot colour made visible on `bg` (very dark or very light ones are lifted).
+fn dot_color(p: &Palette, l: Lang) -> Color32 {
+    crate::theme::readable(lang_color(l), p.bg, p.fg, 1.6)
+}
+
+/// A folder as stored: "/"-separated parts, each trimmed, empty parts dropped.
+pub fn clean_folder(s: &str) -> String {
+    s.split(['/', '\\']).map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// Whether a snippet is in `folder` or a folder inside it (case-insensitive).
+pub fn in_folder(s: &Snippet, folder: &str) -> bool {
+    let (a, b) = (s.folder.to_lowercase(), folder.to_lowercase());
+    a == b || a.starts_with(&format!("{b}/"))
+}
+
+/// Every folder in use (parents of nested folders too), sorted, with how many snippets are in it
+/// or below it.
+pub fn folder_counts(list: &[Snippet]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for s in list.iter().filter(|s| !s.folder.is_empty()) {
+        let parts: Vec<&str> = s.folder.split('/').collect();
+        for k in 1..=parts.len() {
+            let f = parts[..k].join("/");
+            match out.iter_mut().find(|x| x.0.eq_ignore_ascii_case(&f)) {
+                Some(x) => x.1 += 1,
+                None => out.push((f, 1)),
+            }
+        }
+    }
+    out.sort_by_key(|a| a.0.to_lowercase());
+    out
+}
+
 /// A tag as stored: trimmed, without a leading '#', inner whitespace collapsed to '-'.
 pub fn clean_tag(s: &str) -> String {
     s.trim().trim_start_matches('#').split_whitespace().collect::<Vec<_>>().join("-")
@@ -90,6 +175,7 @@ fn normalize(s: &mut Snippet) {
             true
         })
         .collect();
+    s.folder = clean_folder(&s.folder);
     if s.lang.trim().is_empty() {
         s.lang = Lang::Plain.name().to_string();
     } else if lang_of(&s.lang) != Lang::Plain || s.lang.eq_ignore_ascii_case("plain text") {
@@ -104,6 +190,22 @@ fn normalize(s: &mut Snippet) {
 pub struct Placeholder {
     pub name: String,
     pub default: String,
+}
+
+impl Placeholder {
+    /// The tab-stop number of a VS Code style `${1:text}`.
+    pub fn number(&self) -> Option<u32> {
+        if self.name.bytes().all(|b| b.is_ascii_digit()) { self.name.parse().ok() } else { None }
+    }
+
+    /// What the fill form calls it: the text of `${1:text}`, else the name.
+    pub fn label(&self) -> String {
+        match self.number() {
+            Some(n) if self.default.trim().is_empty() => format!("${n}"),
+            Some(_) => self.default.trim().to_string(),
+            None => self.name.clone(),
+        }
+    }
 }
 
 enum Piece<'a> {
@@ -155,9 +257,21 @@ fn pieces(code: &str) -> Vec<Piece<'_>> {
     out
 }
 
-/// The placeholders of a snippet, each name once, in order of first use. A default given on any
-/// use counts.
+/// The placeholders of a snippet, each name once: numbered tab stops (`${1:text}`) first in number
+/// order with `${0}` last among them, then named ones in order of first use. A default given on
+/// any use counts.
 pub fn placeholders(code: &str) -> Vec<Placeholder> {
+    let mut v = placeholders_in_order(code);
+    // Stable: named ones keep their order.
+    v.sort_by_key(|p| match p.number() {
+        Some(0) => (0u8, u32::MAX),
+        Some(n) => (0u8, n),
+        None => (1u8, 0),
+    });
+    v
+}
+
+fn placeholders_in_order(code: &str) -> Vec<Placeholder> {
     let mut out: Vec<Placeholder> = Vec::new();
     for p in pieces(code) {
         if let Piece::Var(name, default) = p {
@@ -200,22 +314,28 @@ fn words(q: &str) -> Vec<String> {
     fold(q).split_whitespace().map(|w| w.trim_start_matches('#').to_string()).filter(|w| !w.is_empty()).collect()
 }
 
-/// Every word appears in the title, a tag, the description or the code.
+/// Every word appears in the title, a tag, the folder, the description or the code.
 fn matches(s: &Snippet, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
-    let hay = fold(&format!("{}\n{}\n{}\n{}", s.title, s.tags.join(" "), s.description, s.code));
+    let hay = fold(&format!("{}\n{}\n{}\n{}\n{}", s.title, s.tags.join(" "), s.folder, s.description, s.code));
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 
 /// The indexes of the snippets to list: matching the query, the language and every chosen tag.
 /// With a query, title matches come first; then the most recently changed.
 pub fn filter(list: &[Snippet], query: &str, lang: Option<&str>, tags: &[String]) -> Vec<usize> {
+    filter_in(list, query, None, lang, tags)
+}
+
+/// Like `filter`, also keeping only the snippets in `folder` (or folders inside it).
+pub fn filter_in(list: &[Snippet], query: &str, folder: Option<&str>, lang: Option<&str>, tags: &[String]) -> Vec<usize> {
     let ws = words(query);
     let mut out: Vec<(bool, i64, usize)> = list
         .iter()
         .enumerate()
+        .filter(|(_, s)| folder.is_none_or(|f| in_folder(s, f)))
         .filter(|(_, s)| lang.is_none_or(|l| s.lang.eq_ignore_ascii_case(l)))
         .filter(|(_, s)| tags.iter().all(|t| s.tags.iter().any(|x| x.eq_ignore_ascii_case(t))))
         .filter(|(_, s)| matches(s, &ws))
@@ -285,15 +405,8 @@ fn shot() -> bool {
 }
 
 /// Writes next to the target and renames over it, so a crash never leaves half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    crate::theme::write_atomic(path, text)
 }
 
 enum Loaded {
@@ -333,7 +446,7 @@ fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>
         }
         *last = seq;
         if let Err(e) = write_atomic(&path, &text) {
-            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
         }
     });
 }
@@ -349,6 +462,12 @@ fn starters() -> Vec<Snippet> {
         description: description.to_string(),
         code: code.to_string(),
         updated: 0,
+        folder: match tags.first().copied() {
+            Some("git") => "Git".into(),
+            Some("docker") => "Docker".into(),
+            Some("sql") => "SQL".into(),
+            _ => "PowerShell".into(),
+        },
     };
     let mut v = vec![
         mk(t("Hoàn tác commit cuối, giữ thay đổi"), Lang::Shell, &["git"], t("Bỏ commit gần nhất nhưng giữ nguyên các tệp đã sửa."), "git reset --soft HEAD~1"),
@@ -394,6 +513,7 @@ struct ViewKey {
     query: String,
     lang: Option<String>,
     tags: Vec<String>,
+    folder: Option<String>,
 }
 
 pub struct State {
@@ -403,6 +523,9 @@ pub struct State {
     query: String,
     lang_filter: Option<String>,
     tag_filter: Vec<String>,
+    folder_filter: Option<String>,
+    /// The "new folder" field in the editor's folder menu.
+    folder_input: String,
     /// Bumped on every change of the library: the filtered view is rebuilt when it moves.
     rev: u64,
     view_key: Option<ViewKey>,
@@ -434,6 +557,8 @@ impl Default for State {
             query: String::new(),
             lang_filter: None,
             tag_filter: Vec::new(),
+            folder_filter: None,
+            folder_input: String::new(),
             rev: 0,
             view_key: None,
             view: Vec::new(),
@@ -517,9 +642,9 @@ impl State {
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone() };
+        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone() };
         if self.view_key.as_ref() != Some(&key) {
-            self.view = filter(&self.snippets, &self.query, self.lang_filter.as_deref(), &self.tag_filter);
+            self.view = filter_in(&self.snippets, &self.query, self.folder_filter.as_deref(), self.lang_filter.as_deref(), &self.tag_filter);
             self.view_key = Some(key);
         }
     }
@@ -530,6 +655,7 @@ impl State {
             title: t("Đoạn mã mới").to_string(),
             lang: self.lang_filter.clone().unwrap_or_else(|| Lang::Plain.name().to_string()),
             tags: self.tag_filter.clone(),
+            folder: self.folder_filter.clone().unwrap_or_default(),
             updated: now_ts(),
             ..Default::default()
         };
@@ -834,14 +960,31 @@ impl State {
         let by_count = |a: &(String, usize), b: &(String, usize)| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase()));
         langs.sort_by(by_count);
         tags.sort_by(by_count);
+        let folders = folder_counts(&self.snippets);
+        if self.folder_filter.as_ref().is_some_and(|f| !folders.iter().any(|x| x.0.eq_ignore_ascii_case(f))) {
+            self.folder_filter = None;
+        }
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                if !folders.is_empty() {
+                    ui.label(RichText::new(t("Thư mục")).size(11.5).color(p.fg3));
+                    for (fd, n) in &folders {
+                        let on = self.folder_filter.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(fd));
+                        // Nested folders show their last part, indented by a "›" per level.
+                        let depth = fd.matches('/').count();
+                        let name = format!("{}{}", "› ".repeat(depth), fd.rsplit('/').next().unwrap_or(fd));
+                        if chip(ui, p, &name, *n, on, None).on_hover_text(fd).clicked() {
+                            self.folder_filter = if on { None } else { Some(fd.clone()) };
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
                 ui.label(RichText::new(t("Ngôn ngữ")).size(11.5).color(p.fg3));
                 for (l, n) in &langs {
                     let on = self.lang_filter.as_deref() == Some(l.as_str());
-                    if chip(ui, p, l, *n, on).clicked() {
+                    if chip(ui, p, l, *n, on, Some(dot_color(p, lang_of(l)))).clicked() {
                         self.lang_filter = if on { None } else { Some(l.clone()) };
                     }
                 }
@@ -850,7 +993,7 @@ impl State {
                     ui.label(RichText::new(t("Thẻ")).size(11.5).color(p.fg3));
                     for (tg, n) in &tags {
                         let on = self.tag_filter.iter().any(|x| x.eq_ignore_ascii_case(tg));
-                        if chip(ui, p, &format!("#{tg}"), *n, on).clicked() {
+                        if chip(ui, p, &format!("#{tg}"), *n, on, None).clicked() {
                             if on {
                                 self.tag_filter.retain(|x| !x.eq_ignore_ascii_case(tg));
                             } else {
@@ -859,11 +1002,12 @@ impl State {
                         }
                     }
                 }
-                if self.lang_filter.is_some() || !self.tag_filter.is_empty() {
+                if self.lang_filter.is_some() || !self.tag_filter.is_empty() || self.folder_filter.is_some() {
                     ui.add_space(4.0);
                     if ui.add(egui::Label::new(RichText::new(t("Bỏ lọc")).size(12.0).color(p.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.lang_filter = None;
                         self.tag_filter.clear();
+                        self.folder_filter = None;
                     }
                 }
             });
@@ -886,6 +1030,7 @@ impl State {
                     self.query.clear();
                     self.lang_filter = None;
                     self.tag_filter.clear();
+                    self.folder_filter = None;
                 }
             });
             return;
@@ -961,12 +1106,43 @@ impl State {
                 });
             });
             ui.add_space(6.0);
-            // Language and tags.
+            // Folder, language and tags.
+            let folders = folder_counts(&self.snippets);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 ui.spacing_mut().interact_size.y = 30.0;
                 let s = &mut self.snippets[i];
+                let folder_label = if s.folder.is_empty() { t("Không thư mục").to_string() } else { s.folder.clone() };
+                let folder_input = &mut self.folder_input;
+                egui::ComboBox::from_id_salt(("tb-snip-folder", id)).selected_text(folder_label).width(140.0).height(320.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(s.folder.is_empty(), t("Không thư mục")).clicked() && !s.folder.is_empty() {
+                        s.folder.clear();
+                        changed = true;
+                    }
+                    for (fd, _) in &folders {
+                        if ui.selectable_label(s.folder.eq_ignore_ascii_case(fd), fd).clicked() && !s.folder.eq_ignore_ascii_case(fd) {
+                            s.folder = fd.clone();
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
+                    let r = ui.add(egui::TextEdit::singleline(folder_input).hint_text(t("Thư mục mới… (Enter)")).desired_width(180.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let fd = clean_folder(folder_input);
+                        if !fd.is_empty() && fd != s.folder {
+                            s.folder = fd;
+                            changed = true;
+                        }
+                        folder_input.clear();
+                        ui.close();
+                    }
+                    r.on_hover_text(t("Dùng / để đặt thư mục trong thư mục khác, ví dụ Git/Nhánh"));
+                })
+                .response
+                .on_hover_text(t("Thư mục"));
                 let cur = lang_of(&s.lang);
+                let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 30.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 4.5, dot_color(p, cur));
                 let label = if cur == Lang::Plain && !s.lang.eq_ignore_ascii_case(Lang::Plain.name()) { s.lang.clone() } else { cur.name().to_string() };
                 egui::ComboBox::from_id_salt(("tb-snip-lang", id)).selected_text(label).width(140.0).height(320.0).show_ui(ui, |ui| {
                     for l in Lang::ALL {
@@ -1053,11 +1229,11 @@ impl State {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let ph = placeholders(&s.code);
                 if ph.is_empty() {
-                    ui.label(RichText::new(format!("{} ${{name}} · ${{name:default}}", t("Tạo biến bằng"))).size(11.5).color(p.fg3));
+                    ui.label(RichText::new(format!("{} ${{name}} · ${{name:default}} · ${{1:text}}", t("Tạo biến bằng"))).size(11.5).color(p.fg3));
                 } else {
                     ui.label(RichText::new(t("Biến:")).size(11.5).color(p.fg3));
                     for v in &ph {
-                        kit::badge(ui, p, &v.name).on_hover_text(if v.default.is_empty() { String::new() } else { tf(format!("Mặc định: {}", v.default)) });
+                        kit::badge(ui, p, &v.label()).on_hover_text(if v.default.is_empty() { String::new() } else { tf(format!("Mặc định: {}", v.default)) });
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1098,7 +1274,7 @@ impl State {
                 let n = form.fields.len();
                 egui::Grid::new("tb-snip-fill-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     for (k, (ph, v)) in form.fields.iter_mut().enumerate() {
-                        ui.label(RichText::new(&ph.name).color(p.fg2));
+                        ui.label(RichText::new(ph.label()).color(p.fg2)).on_hover_text(if ph.number().is_some() { tf(format!("Vị trí ${}", ph.name)) } else { format!("${{{}}}", ph.name) });
                         let r = ui.add_sized([w - 130.0, 30.0], egui::TextEdit::singleline(v).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
                         if k == 0 && form.focus {
                             r.request_focus();
@@ -1191,19 +1367,23 @@ fn display_title(s: &str) -> String {
 }
 
 /// A filter chip: a rounded pill, accent when on.
-fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool) -> egui::Response {
+fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool, dot: Option<Color32>) -> egui::Response {
     let font = egui::FontId::proportional(12.0);
     let small = egui::FontId::proportional(10.5);
     let n = count.to_string();
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.fg).size().x);
     let nw = ui.fonts_mut(|f| f.layout_no_wrap(n.clone(), small.clone(), p.fg).size().x);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + nw + 26.0, 24.0), Sense::click());
+    let dw = if dot.is_some() { 12.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + nw + 26.0 + dw, 24.0), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg, p.bg3, h) };
     let stroke = if on { p.accent.gamma_multiply(0.7) } else { kit::mix(p.border, p.accent, h * 0.6) };
     ui.painter().rect(rect, 12.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
     let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, h) };
-    ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
+    if let Some(c) = dot {
+        ui.painter().circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 4.0, c);
+    }
+    ui.painter().text(egui::pos2(rect.left() + 10.0 + dw, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
     ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, n, small, if on { p.accent } else { p.fg3 });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1243,7 +1423,7 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool) -> (egui::Respons
     // Language (or the copy button while hovered) on the right of the title line.
     let lang = s.lang.clone();
     let lw = ui.fonts_mut(|f| f.layout_no_wrap(lang.clone(), egui::FontId::proportional(11.0), p.fg).size().x);
-    let side = if hovered { 28.0 } else { lw + 8.0 };
+    let side = if hovered { 28.0 } else { lw + 20.0 };
     let title = kit::elide(ui, &display_title(&s.title), (right - left - side).max(10.0), 13.0);
     ui.painter().text(egui::pos2(left, rect.top() + 15.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
     let mut copy = false;
@@ -1251,6 +1431,7 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool) -> (egui::Respons
         let br = egui::Rect::from_center_size(egui::pos2(right - 10.0, rect.top() + 15.0), Vec2::splat(24.0));
         copy = ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", t("Sao chép"))).clicked();
     } else {
+        ui.painter().circle_filled(egui::pos2(right - lw - 7.0, rect.top() + 15.0), 3.5, dot_color(p, lang_of(&lang)));
         ui.painter().text(egui::pos2(right, rect.top() + 15.0), egui::Align2::RIGHT_CENTER, lang, egui::FontId::proportional(11.0), p.fg3);
     }
     // The first non-empty line of code.
@@ -1264,7 +1445,13 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool) -> (egui::Respons
         ui.painter().text(egui::pos2(left, rect.top() + 50.0), egui::Align2::LEFT_CENTER, tags, egui::FontId::proportional(11.0), p.accent);
     }
     let desc = s.description.trim();
-    let resp = if desc.is_empty() { resp } else { resp.on_hover_text(desc) };
+    let tip = match (s.folder.is_empty(), desc.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => desc.to_string(),
+        (false, true) => tf(format!("Thư mục: {}", s.folder)),
+        (false, false) => format!("{}\n{}", tf(format!("Thư mục: {}", s.folder)), desc),
+    };
+    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     (resp, copy)
 }
 
@@ -1363,7 +1550,7 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let list = vec![
-            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000 },
+            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000, folder: "Git/Nhánh".into() },
             snip(2, "", "SQL", &[], ""),
         ];
         let back = from_json(&to_json(&list)).unwrap();
@@ -1423,6 +1610,54 @@ mod tests {
         assert_eq!(ids.len(), s.len());
         // Every starter survives a JSON round trip unchanged (names already normal).
         assert_eq!(from_json(&to_json(&s)).unwrap(), s);
+    }
+
+    #[test]
+    fn numbered_tab_stops_sort_first_and_read_their_text() {
+        let code = "${name} ${2:port} ${1:host} ${0} ${2}";
+        let ph = placeholders(code);
+        let names: Vec<&str> = ph.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["1", "2", "0", "name"]);
+        assert_eq!(ph.iter().map(|p| p.label()).collect::<Vec<_>>(), vec!["host", "port", "$0", "name"]);
+        assert_eq!(ph[0].number(), Some(1));
+        assert_eq!(ph[3].number(), None);
+        // The same stop shares one value; unfilled stops use their text.
+        let mut v = HashMap::new();
+        v.insert("2".to_string(), "8080".to_string());
+        assert_eq!(fill(code, &v), " 8080 host  8080");
+        // "$1" without braces is left alone (shell arguments).
+        assert!(placeholders("echo $1 $2").is_empty());
+    }
+
+    #[test]
+    fn folders_clean_nest_count_and_filter() {
+        assert_eq!(clean_folder(" Git / / Nhánh\\cũ "), "Git/Nhánh/cũ");
+        assert_eq!(clean_folder(" / "), "");
+        let mut a = snip(1, "a", "Shell", &[], "");
+        a.folder = "Git".into();
+        let mut b = snip(2, "b", "Shell", &[], "");
+        b.folder = "Git/Nhánh".into();
+        let mut c = snip(3, "c", "SQL", &[], "");
+        c.folder = "Gitlab".into();
+        let d = snip(4, "d", "SQL", &[], "");
+        let list = vec![a, b, c, d];
+        assert_eq!(folder_counts(&list), vec![("Git".to_string(), 2), ("Git/Nhánh".to_string(), 1), ("Gitlab".to_string(), 1)]);
+        assert_eq!(filter_in(&list, "", Some("git"), None, &[]), vec![1, 0], "a folder includes those inside it, not 'Gitlab'");
+        assert_eq!(filter_in(&list, "", Some("Git/Nhánh"), None, &[]), vec![1]);
+        assert_eq!(filter_in(&list, "", Some("Gitlab"), Some("SQL"), &[]), vec![2]);
+        assert_eq!(filter_in(&list, "nhanh", None, None, &[]), vec![1], "the folder is searched too");
+        // Imports clean the folder.
+        let back = from_json(r#"[{"title":"x","folder":" a\\b/ "}]"#).unwrap();
+        assert_eq!(back[0].folder, "a/b");
+    }
+
+    #[test]
+    fn every_language_has_a_colour() {
+        for l in Lang::ALL {
+            assert_ne!(lang_color(l), Color32::TRANSPARENT);
+        }
+        assert_ne!(lang_color(Lang::Rust), lang_color(Lang::Python));
+        assert_eq!(lang_color(lang_of("bash")), lang_color(Lang::Shell));
     }
 
     #[test]
