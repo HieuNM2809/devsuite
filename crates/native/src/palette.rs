@@ -5,7 +5,9 @@
 //! and results are grouped with the group of the best match on top.
 //! With no query, recently run entries come first, then every group.
 //! Keys: ↑↓ PgUp PgDn move, Tab / Shift+Tab jump between groups, Enter runs, Esc clears the query
-//! (closes when it is empty). The mouse selects the entry it moves over.
+//! (closes when it is empty), Ctrl+Shift+C copies the entry's path (or its name), Delete on an
+//! empty query drops a recent entry. A query starting with ">" looks only at commands and
+//! settings, as in VS Code. The mouse selects the entry it moves over.
 
 use crate::icons;
 use crate::theme::{self, Palette};
@@ -15,6 +17,33 @@ use std::path::PathBuf;
 const ROW_H: f32 = 32.0;
 const HEAD_H: f32 = 24.0;
 const RECENT_MAX: usize = 10;
+
+/// The palette's keys (also listed in the F1 sheet): (keys, what), translated when drawn.
+pub const KEYS: &[(&str, &str)] = &[
+    ("↑ ↓ / PgUp PgDn", "Chọn"),
+    ("Tab / Shift+Tab", "Đổi nhóm"),
+    ("Enter", "Mở mục đang chọn"),
+    ("Ctrl+Shift+C", "Copy đường dẫn hoặc tên"),
+    ("Delete", "Bỏ khỏi Gần đây (khi ô tìm trống)"),
+    ("Esc", "Xoá ô tìm, rồi đóng"),
+    (">", "Chỉ tìm lệnh và cài đặt"),
+];
+
+/// The groups a ">" query keeps (commands and settings).
+const CMD_GROUPS: &[&str] = &["Lệnh", "Cài đặt", "Giao diện"];
+
+/// The query without its scope prefix, and whether it asks for commands only (">").
+fn scope(q: &str) -> (bool, &str) {
+    match q.trim_start().strip_prefix('>') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, q.trim()),
+    }
+}
+
+/// What Ctrl+Shift+C copies: the path of a folder, file or repository, else the title.
+fn copy_text(it: &Item) -> String {
+    ["dir:", "file:", "repo:"].iter().find_map(|p| it.id.strip_prefix(p)).map_or_else(|| it.title.clone(), str::to_string)
+}
 
 #[derive(Default)]
 pub struct PaletteUi {
@@ -350,7 +379,8 @@ pub fn is_keyboard_event(e: &egui::Event) -> bool {
 
 enum Row<'a> {
     Head(String),
-    Item(&'a Item, Vec<usize>),
+    /// An entry, its matched title positions and whether it is in the "Recent" section.
+    Item(&'a Item, Vec<usize>, bool),
 }
 
 impl PaletteUi {
@@ -364,34 +394,43 @@ impl PaletteUi {
         self.recent.truncate(RECENT_MAX);
     }
 
+    /// Drops an entry from the recently run list.
+    fn forget(&mut self, id: &str) {
+        self.recent.retain(|r| r != id);
+    }
+
     /// The list: group titles and entries with their matched title positions.
     fn rows<'a>(&self, items: &'a [Item]) -> Vec<Row<'a>> {
-        let q = self.q.trim();
+        let (cmds, q) = scope(&self.q);
+        let keep = |it: &Item| !cmds || CMD_GROUPS.contains(&it.group);
         let mut rows = vec![];
         if q.is_empty() {
-            let recent: Vec<&Item> = self.recent.iter().filter_map(|id| items.iter().find(|it| &it.id == id)).take(5).collect();
-            if !recent.is_empty() {
-                rows.push(Row::Head(crate::i18n::t("Gần đây").to_string()));
-                rows.extend(recent.into_iter().map(|it| Row::Item(it, vec![])));
+            if !cmds {
+                let recent: Vec<&Item> = self.recent.iter().filter_map(|id| items.iter().find(|it| &it.id == id)).take(5).collect();
+                if !recent.is_empty() {
+                    rows.push(Row::Head(crate::i18n::t("Gần đây").to_string()));
+                    rows.extend(recent.into_iter().map(|it| Row::Item(it, vec![], true)));
+                }
             }
-            for g in groups(items.iter()) {
+            for g in groups(items.iter().filter(|it| keep(it))) {
                 let list: Vec<&Item> = items.iter().filter(|it| it.group == g).collect();
-                // Short groups whole (every tool), long ones by their first entries.
-                let show = if list.len() <= 12 { list.len() } else { 8 };
+                // Short groups whole (every tool), long ones by their first entries; ">" shows
+                // every command.
+                let show = if cmds || list.len() <= 12 { list.len() } else { 8 };
                 if !g.is_empty() {
                     let extra = if show < list.len() { format!("  ·  {show} / {}", list.len()) } else { String::new() };
                     rows.push(Row::Head(format!("{}{extra}", crate::i18n::t(g))));
                 }
-                rows.extend(list.into_iter().take(show).map(|it| Row::Item(it, vec![])));
+                rows.extend(list.into_iter().take(show).map(|it| Row::Item(it, vec![], false)));
             }
         } else {
             // Grouped, the group holding the best match first: Enter still runs the best match.
-            let ranked = rank(q, items, &self.recent);
+            let ranked: Vec<_> = rank(q, items, &self.recent).into_iter().filter(|(i, _, _)| keep(&items[*i])).collect();
             for g in groups(ranked.iter().map(|(i, _, _)| &items[*i])) {
                 if !g.is_empty() {
                     rows.push(Row::Head(crate::i18n::t(g).to_string()));
                 }
-                rows.extend(ranked.iter().filter(|(i, _, _)| items[*i].group == g).take(50).map(|(i, _, h)| Row::Item(&items[*i], h.clone())));
+                rows.extend(ranked.iter().filter(|(i, _, _)| items[*i].group == g).take(50).map(|(i, _, h)| Row::Item(&items[*i], h.clone(), false)));
             }
         }
         rows
@@ -419,6 +458,10 @@ impl PaletteUi {
             use egui::Modifiers as M;
             (i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::PageUp), i.consume_key(M::NONE, Key::PageDown), i.consume_key(M::SHIFT, Key::Tab), i.consume_key(M::NONE, Key::Tab), i.consume_key(M::NONE, Key::Enter), i.consume_key(M::NONE, Key::Escape))
         });
+        // Ctrl+Shift+C copies; Delete drops a recent entry, only while the query is empty (there
+        // it has nothing to delete).
+        let q_empty = self.q.is_empty();
+        let (copy, forget) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::C), q_empty && i.consume_key(egui::Modifiers::NONE, Key::Delete)));
         // Esc clears the query first, then closes.
         if esc {
             if self.q.trim().is_empty() {
@@ -446,7 +489,7 @@ impl PaletteUi {
         }
         let screen = ctx.content_rect();
         let top = screen.top() + (screen.height() * 0.12).clamp(24.0, 110.0);
-        let w = 640.0f32.min(screen.width() - 40.0);
+        let w = 640.0f32.min(screen.width() - 40.0).max(240.0);
         let list_h = ((screen.bottom() - top) * 0.8 - 100.0).clamp(140.0, 480.0);
         let page = ((list_h / ROW_H) as usize).saturating_sub(1).max(1);
         let follow = std::mem::take(&mut self.follow) || !self.shown || up || down || pgup || pgdn || tab || back;
@@ -473,8 +516,16 @@ impl PaletteUi {
                 self.sel = starts[to];
             }
         }
-        let item_at = |k: usize| rows.iter().filter_map(|r| if let Row::Item(it, _) = r { Some(*it) } else { None }).nth(k);
-        let mut chosen = if enter { item_at(self.sel).map(|it| it.id.clone()) } else { None };
+        let item_at = |k: usize| rows.iter().filter_map(|r| if let Row::Item(it, _, rec) = r { Some((*it, *rec)) } else { None }).nth(k);
+        let mut chosen = if enter { item_at(self.sel).map(|(it, _)| it.id.clone()) } else { None };
+        let mut forget_id = if forget { item_at(self.sel).filter(|(_, rec)| *rec).map(|(it, _)| it.id.clone()) } else { None };
+        if copy {
+            if let Some((it, _)) = item_at(self.sel) {
+                let text = copy_text(it);
+                ctx.copy_text(text.clone());
+                crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã copy: {text}")));
+            }
+        }
         // Dim the app behind.
         let bg = egui::Area::new(egui::Id::NULL.with("pal-dim")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -501,7 +552,8 @@ impl PaletteUi {
                         ui.set_width(w);
                         egui::Frame::new().fill(p.bg).corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                icons::show(ui, "search", 16.0, p.fg3);
+                                // ">" (commands only) shows as a command icon.
+                                icons::show(ui, if scope(&self.q).0 { "command" } else { "search" }, 16.0, p.fg3);
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.q)
                                         .id(egui::Id::NULL.with("devsuite-palette-query"))
@@ -545,7 +597,7 @@ impl PaletteUi {
                                         let (r, _) = ui.allocate_exact_size(egui::vec2(w, HEAD_H - 4.0), Sense::hover());
                                         ui.painter().text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, h.to_uppercase(), egui::FontId::new(10.5, theme::semibold()), p.fg3);
                                     }
-                                    Row::Item(it, hits) => {
+                                    Row::Item(it, hits, recent) => {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
                                         let on = k == self.sel;
                                         if on && follow {
@@ -556,7 +608,20 @@ impl PaletteUi {
                                         if resp.hovered() && moved && !on {
                                             hovered = Some(k);
                                         }
-                                        paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, on, resp.hovered());
+                                        // A recent entry under the pointer shows an × that drops it.
+                                        let closable = *recent && ui.rect_contains_pointer(r);
+                                        paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, on, resp.hovered() || closable, closable);
+                                        if closable {
+                                            let xr = egui::Rect::from_center_size(egui::pos2(r.right() - 24.0, r.center().y), egui::vec2(22.0, 22.0));
+                                            let x = ui.interact(xr, egui::Id::NULL.with(("pal-forget", &it.id)), Sense::click()).on_hover_text(crate::i18n::t("Bỏ khỏi Gần đây"));
+                                            if x.hovered() {
+                                                ui.painter().rect_filled(xr, 5.0, theme::bg4(p));
+                                            }
+                                            icons::paint(ui, xr.shrink(4.0), "close", 14.0, if x.hovered() { p.fg } else { p.fg2 });
+                                            if x.clicked() {
+                                                forget_id = Some(it.id.clone());
+                                            }
+                                        }
                                         if resp.clicked() {
                                             chosen = Some(it.id.clone());
                                         }
@@ -570,7 +635,8 @@ impl PaletteUi {
                         ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(crate::i18n::t("↑↓ chọn   Tab đổi nhóm   Enter mở   Esc đóng")).size(11.5).color(p.fg3));
+                                // Every key in the tooltip.
+                                ui.label(RichText::new(crate::i18n::t("↑↓ chọn   Tab đổi nhóm   Enter mở   Esc đóng")).size(11.5).color(p.fg3)).on_hover_ui(|ui| keys_tip(ui, p));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let count = if self.q.trim().is_empty() { crate::i18n::tf(format!("{} mục", items.len())) } else { crate::i18n::tf(format!("{n} kết quả")) };
                                     ui.label(RichText::new(count).size(11.5).color(p.fg3));
@@ -579,6 +645,10 @@ impl PaletteUi {
                         });
                     });
             });
+        if let Some(id) = forget_id {
+            self.forget(&id);
+            ctx.request_repaint();
+        }
         if let Some(k) = hovered {
             self.sel = k;
             ctx.request_repaint();
@@ -601,7 +671,8 @@ impl PaletteUi {
 
 /// One entry: icon, title with the matched letters in the accent colour and description; on the
 /// right its state and shortcut.
-fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool) {
+/// `bare`: the right side is left empty (an × is drawn there).
+fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool, bare: bool) {
     let painter = ui.painter();
     let c = row_colors(p, on, hovered);
     if let Some(fill) = c.fill {
@@ -611,14 +682,16 @@ fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize
     icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 16.0, cy), egui::vec2(16.0, 16.0)), it.icon, 16.0, c.icon);
     // From the right edge inwards: shortcut, then state.
     let mut right = r.right() - 10.0;
-    if !it.key.is_empty() {
+    if bare {
+        right -= 26.0;
+    } else if !it.key.is_empty() {
         let g = painter.layout_no_wrap(it.key.clone(), egui::FontId::proportional(11.5), c.key);
         let kr = egui::Rect::from_min_size(egui::pos2(right - g.size().x, cy - g.size().y / 2.0), g.size());
         painter.rect_stroke(kr.expand2(egui::vec2(5.0, 2.0)), 4.0, Stroke::new(1.0, c.key_border), egui::StrokeKind::Outside);
         painter.galley(kr.min, g, c.key);
         right = kr.left() - 14.0;
     }
-    match it.mark {
+    match if bare { Mark::None } else { it.mark } {
         Mark::Current => {
             icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 7.0, cy), egui::vec2(14.0, 14.0)), "check", 14.0, c.accent);
             right -= 22.0;
@@ -644,6 +717,17 @@ fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize
         let dg = ui.fonts_mut(|f| f.layout_job(dj));
         painter.galley(egui::pos2(left + tw + 10.0, cy - dg.size().y / 2.0), dg, c.desc);
     }
+}
+
+/// The palette's keys as a two-column list (the footer's tooltip).
+fn keys_tip(ui: &mut egui::Ui, p: &Palette) {
+    egui::Grid::new("pal-keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+        for (k, what) in KEYS {
+            ui.label(RichText::new(*k).monospace().size(11.5).color(p.fg2));
+            ui.label(crate::i18n::t(what));
+            ui.end_row();
+        }
+    });
 }
 
 /// The colours of one entry: on the selection or the hover fill, the accent, the secondary text
@@ -817,11 +901,56 @@ mod tests {
     fn rows_show_recent_first_and_group_results_by_best_match() {
         let items = [entry("Mermaid: flowchart").group("A"), entry("Mở Data").group("A"), entry("Database").group("B")];
         let mut pal = PaletteUi { recent: vec!["Database".into()], ..Default::default() };
-        let ids = |pal: &PaletteUi| pal.rows(&items).iter().map(|r| match r { Row::Head(_) => "#".to_string(), Row::Item(it, _) => it.id.clone() }).collect::<Vec<_>>();
+        let ids = |pal: &PaletteUi| pal.rows(&items).iter().map(|r| match r { Row::Head(_) => "#".to_string(), Row::Item(it, _, _) => it.id.clone() }).collect::<Vec<_>>();
         assert_eq!(ids(&pal), ["#", "Database", "#", "Mermaid: flowchart", "Mở Data", "#", "Database"]);
         pal.q = "da".into();
         assert_eq!(ids(&pal), ["#", "Database", "#", "Mở Data"]);
         pal.q = "zzz".into();
         assert!(ids(&pal).is_empty());
+    }
+
+    #[test]
+    fn a_leading_angle_bracket_keeps_commands_only() {
+        assert_eq!(scope("> git"), (true, "git"));
+        assert_eq!(scope("  >"), (true, ""));
+        assert_eq!(scope(" git "), (false, "git"));
+        assert_eq!(scope("a>b"), (false, "a>b"));
+        let items = [entry("Mở Git").group("Công cụ"), entry("Git: Mở repository…").group("Lệnh"), entry("Giao diện: Dark").group("Giao diện")];
+        let mut pal = PaletteUi { recent: vec!["Mở Git".into()], ..Default::default() };
+        let ids = |pal: &PaletteUi| pal.rows(&items).iter().filter_map(|r| if let Row::Item(it, _, _) = r { Some(it.id.clone()) } else { None }).collect::<Vec<_>>();
+        pal.q = ">git".into();
+        assert_eq!(ids(&pal), ["Git: Mở repository…"]);
+        // ">" alone: every command and setting, no recent section.
+        pal.q = ">".into();
+        assert_eq!(ids(&pal), ["Git: Mở repository…", "Giao diện: Dark"]);
+        pal.q = "git".into();
+        assert_eq!(ids(&pal).len(), 2);
+    }
+
+    #[test]
+    fn recent_rows_are_marked_and_can_be_forgotten() {
+        let items = [entry("A").group("G"), entry("B").group("G")];
+        let mut pal = PaletteUi::default();
+        pal.remember("B");
+        pal.remember("A");
+        pal.remember("B");
+        assert_eq!(pal.recent, ["B", "A"]);
+        let marks = |pal: &PaletteUi| pal.rows(&items).iter().filter_map(|r| if let Row::Item(it, _, rec) = r { Some((it.id.clone(), *rec)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(marks(&pal), [("B".into(), true), ("A".into(), true), ("A".into(), false), ("B".into(), false)]);
+        pal.forget("B");
+        assert_eq!(pal.recent, ["A"]);
+        assert_eq!(marks(&pal)[0], ("A".into(), true));
+        for i in 0..RECENT_MAX + 3 {
+            pal.remember(&i.to_string());
+        }
+        assert_eq!(pal.recent.len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn copies_the_path_or_else_the_title() {
+        assert_eq!(copy_text(&Item::new("x", "src", "D:/w", "", "dir:D:/w/src")), "D:/w/src");
+        assert_eq!(copy_text(&Item::new("x", "a.rs", "D:/w", "", "file:D:/w/a.rs")), "D:/w/a.rs");
+        assert_eq!(copy_text(&Item::new("x", "repo", "", "", "repo:C:/r")), "C:/r");
+        assert_eq!(copy_text(&Item::new("x", "prod", "postgres", "", "db:42")), "prod");
     }
 }

@@ -19,6 +19,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Alt+L", "Khoá DevSuite (Windows Hello)"),
         ],
     ),
+    ("Bảng lệnh", crate::palette::KEYS),
     (
         "Code",
         &[
@@ -63,7 +64,19 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("F5", "Tải lại dữ liệu"),
         ],
     ),
-    ("API", &[("Ctrl+Enter", "Gửi request"), ("Ctrl+S", "Lưu vào Relay"), ("Ctrl+T", "Request mới"), ("Ctrl+W", "Đóng tab")]),
+    ("Database: Elasticsearch", &[("Ctrl+Enter", "Gửi request (Console)"), ("Ctrl+B", "Bật/tắt bộ dựng truy vấn (Discover)"), ("F5", "Tải lại")]),
+    (
+        "API",
+        &[
+            ("Ctrl+Enter", "Gửi request"),
+            ("Ctrl+S", "Lưu vào Relay"),
+            ("Ctrl+T", "Request mới"),
+            ("Ctrl+W", "Đóng tab"),
+            ("Ctrl+L", "Tới ô URL"),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "Tab sau / tab trước"),
+            ("Ctrl+D", "Nhân bản tab"),
+        ],
+    ),
     ("Git", &[("Ctrl+Enter", "Commit (trong ô message)"), ("F5", "Làm mới")]),
     ("Terminal", &[("Ctrl+Shift+T", "Tab mới"), ("Ctrl+Shift+W", "Đóng tab"), ("Ctrl+= / Ctrl+-", "Cỡ chữ"), ("Ctrl+Shift+F", "Tìm trong output")]),
     (
@@ -82,7 +95,17 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Esc", "Bỏ chọn"),
         ],
     ),
-    ("Lịch", &[("R / F5", "Tải lại")]),
+    ("Linux", &[("F5", "Làm mới"), ("Ctrl+F", "Tìm / lọc"), ("F8", "Tạm dừng / tiếp tục log"), ("Ctrl+S", "Lưu log đang xem")]),
+    (
+        "Lịch",
+        &[
+            ("R / F5", "Tải lại"),
+            ("D / W / M / A", "Xem ngày / tuần / tháng / lịch trình"),
+            ("T", "Hôm nay"),
+            ("N / C", "Sự kiện mới"),
+            ("L", "Mở / đóng lịch âm"),
+        ],
+    ),
     (
         "Mermaid",
         &[
@@ -113,8 +136,12 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
     if !*open {
         return;
     }
+    // Esc clears the filter first, then closes (the modal sees it only then).
+    if !q.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        q.clear();
+    }
     let m = egui::Modal::new(egui::Id::NULL.with("shortcuts")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(20)).show(ctx, |ui| {
-        ui.set_width(760.0f32.min(ctx.content_rect().width() - 80.0));
+        ui.set_width(760.0f32.min(ctx.content_rect().width() - 80.0).max(280.0));
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Phím tắt")).size(18.0).family(theme::semibold()));
             ui.add_space(12.0);
@@ -183,24 +210,74 @@ fn keycap(ui: &mut egui::Ui, p: &Palette, k: &'static str) {
     });
 }
 
-fn ago(at: i64) -> String {
-    let d = (chrono::Local::now().timestamp() - at).max(0);
+/// When a note was logged, as shown: "just now", minutes ago, the time today, else the date too
+/// (a session can run past midnight).
+fn ago_at(at: i64, now: i64) -> String {
+    use chrono::TimeZone;
+    let d = (now - at).max(0);
     match d {
         0..=59 => t("vừa xong").to_string(),
         60..=3599 => crate::i18n::tf(format!("{} phút trước", d / 60)),
-        _ => chrono::DateTime::from_timestamp(at, 0).map(|x| x.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default(),
+        _ => {
+            let (Some(a), Some(n)) = (chrono::Local.timestamp_opt(at, 0).single(), chrono::Local.timestamp_opt(now, 0).single()) else {
+                return String::new();
+            };
+            if a.date_naive() == n.date_naive() { a.format("%H:%M").to_string() } else { a.format("%d/%m %H:%M").to_string() }
+        }
     }
 }
 
-/// The notification centre: a panel next to the sidebar listing every message of this session.
+/// The notification centre's filter: kind (0 all, 1 errors, 2 done, 3 info), text, and when
+/// "clear all" was armed (it asks for a second click).
+#[derive(Clone, Default)]
+struct NotesView {
+    kind: u8,
+    q: String,
+    armed: Option<f64>,
+}
+
+/// Whether a note passes the filter (`q` folded by `fold_text`).
+fn note_matches(n: &kit::Note, kind: u8, q: &str) -> bool {
+    let k = match n.kind {
+        kit::Kind::Error => 1,
+        kit::Kind::Ok => 2,
+        kit::Kind::Info => 3,
+    };
+    (kind == 0 || kind == k) && (q.is_empty() || fold_text(&n.text).contains(q) || fold_text(&n.tool).contains(q))
+}
+
+/// The notes as plain text, one per line, oldest first (for the clipboard).
+fn notes_text(list: &[&kit::Note]) -> String {
+    list.iter()
+        .map(|n| {
+            let at = chrono::DateTime::from_timestamp(n.at, 0).map(|x| x.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()).unwrap_or_default();
+            format!("[{at}] {}: {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, n.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The notification centre: a panel next to the sidebar listing every message of this session,
+/// filterable by kind and text.
 pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
+    let vid = egui::Id::NULL.with("notes-view");
     if !*open {
+        ctx.data_mut(|d| d.remove::<NotesView>(vid));
         return;
+    }
+    let mut view = ctx.data(|d| d.get_temp::<NotesView>(vid)).unwrap_or_default();
+    let now_t = ctx.input(|i| i.time);
+    if view.armed.is_some_and(|a| now_t - a > 4.0) {
+        view.armed = None;
     }
     kit::notes_read(ctx);
     let (list, _) = kit::notes(ctx);
+    let ql = fold_text(view.q.trim());
+    let shown: Vec<&kit::Note> = list.iter().filter(|n| note_matches(n, view.kind, &ql)).collect();
+    let filtered = view.kind != 0 || !ql.is_empty();
+    let now = chrono::Local::now().timestamp();
     let screen = ctx.content_rect();
-    let h = (screen.height() - 40.0).min(560.0);
+    let h = (screen.height() - 40.0).clamp(200.0, 560.0);
     let area = egui::Area::new(egui::Id::NULL.with("notes-panel")).order(egui::Order::Foreground).fixed_pos(egui::pos2(left + 8.0, screen.bottom() - h - 12.0)).show(ctx, |ui| {
         egui::Frame::new()
             .fill(p.bg)
@@ -213,35 +290,70 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                 ui.set_height(h - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t("Thông báo")).size(15.0).family(theme::semibold()));
-                    ui.label(RichText::new(list.len().to_string()).color(p.fg3));
+                    let count = if filtered { format!("{} / {}", shown.len(), list.len()) } else { list.len().to_string() };
+                    ui.label(RichText::new(count).color(p.fg3));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::icon_btn(ui, p, "close", t("Đóng")).clicked() {
+                        if kit::icon_btn(ui, p, "close", t("Đóng (Esc)")).clicked() {
                             *open = false;
                         }
-                        if !list.is_empty() && kit::btn(ui, p, "trash", t("Xoá hết")).clicked() {
-                            kit::notes_clear(ctx);
+                        if !list.is_empty() {
+                            // Clearing asks for a second click (within four seconds).
+                            if view.armed.is_some() {
+                                if kit::danger_btn(ui, p, "trash", t("Xoá hết?")).on_hover_text(t("Bấm lần nữa để xoá hết")).clicked() {
+                                    kit::notes_clear(ctx);
+                                    view.armed = None;
+                                }
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                            } else if kit::btn(ui, p, "trash", t("Xoá hết")).clicked() {
+                                view.armed = Some(now_t);
+                            }
+                        }
+                        if !shown.is_empty() && kit::icon_btn(ui, p, "copy", t("Copy tất cả")).clicked() {
+                            ui.ctx().copy_text(notes_text(&shown));
+                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã copy {} mục", shown.len())));
                         }
                     });
                 });
+                if !list.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        kit::seg(ui, p, &mut view.kind, &[(0, t("Tất cả")), (1, t("Lỗi")), (2, t("Thành công")), (3, t("Thông tin"))]);
+                        ui.add(egui::TextEdit::singleline(&mut view.q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 28.0)));
+                    });
+                }
                 ui.separator();
                 if list.is_empty() {
                     kit::empty_state(ui, p, "info", t("Chưa có thông báo"), t("Kết quả lưu, gửi, lỗi… của các công cụ sẽ nằm ở đây."), |_| {});
                     return;
                 }
+                if shown.is_empty() {
+                    kit::empty_state(ui, p, "filter", t("Không có thông báo khớp"), t("Thử từ khác hoặc ngắn hơn. Gõ không dấu cũng được."), |_| {});
+                    return;
+                }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for n in list.iter().rev() {
-                        let color = match n.kind {
+                    for n in shown.iter().rev() {
+                        let base = match n.kind {
                             kit::Kind::Info => p.accent,
                             kit::Kind::Ok => kit::GREEN,
                             kit::Kind::Error => kit::RED,
                         };
-                        let fr = egui::Frame::new().fill(p.bg2).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 10, top: 7, bottom: 7 }).show(ui, |ui| {
+                        // The side bar reads at 3:1 on the card in every theme.
+                        let color = theme::readable(base, p.bg2, p.fg, 3.0);
+                        // Room on the right for the copy button.
+                        let fr = egui::Frame::new().fill(p.bg2).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 32, top: 7, bottom: 7 }).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add(egui::Label::new(RichText::new(&n.text).color(p.fg)).wrap());
-                            ui.label(RichText::new(format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago(n.at))).size(11.0).color(p.fg3));
+                            ui.label(RichText::new(format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago_at(n.at, now))).size(11.0).color(p.fg3));
                         });
                         let r = fr.response.rect;
                         ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, color);
+                        if ui.rect_contains_pointer(r) {
+                            let br = egui::Rect::from_min_size(egui::pos2(r.right() - 28.0, r.top() + 4.0), egui::vec2(24.0, 24.0));
+                            if ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", t("Copy nội dung"))).clicked() {
+                                ui.ctx().copy_text(n.text.clone());
+                                kit::toast(ctx, kit::Kind::Ok, t("Đã copy"));
+                            }
+                        }
                         fr.response.context_menu(|ui| {
                             if ui.button(t("Copy nội dung")).clicked() {
                                 ui.ctx().copy_text(n.text.clone());
@@ -253,12 +365,24 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                 });
             });
     });
+    // Not while a dialog (the shortcut sheet) is over it.
+    let free = ctx.memory(|m| m.top_modal_layer().is_none());
     // Click outside closes.
-    if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x > left) {
+    if free && ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x > left) {
         *open = false;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        *open = false;
+    // Esc clears the filter text first, then closes.
+    if free && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if view.q.is_empty() {
+            *open = false;
+        } else {
+            view.q.clear();
+        }
+    }
+    if *open {
+        ctx.data_mut(|d| d.insert_temp(vid, view));
+    } else {
+        ctx.data_mut(|d| d.remove::<NotesView>(vid));
     }
 }
 
@@ -268,16 +392,25 @@ pub fn windows_accent() -> Option<[u8; 3]> {
     {
         use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "AccentColor"]).creation_flags(0x0800_0000).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let hex = text.split_whitespace().find(|w| w.starts_with("0x"))?;
-        let v = u32::from_str_radix(hex.trim_start_matches("0x"), 16).ok()?;
-        // ABGR
-        Some([(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8])
+        parse_accent(&String::from_utf8_lossy(&out.stdout))
     }
     #[cfg(not(windows))]
     {
         None
     }
+}
+
+/// The colour in `reg query … /v AccentColor` output: the REG_DWORD on the AccentColor line,
+/// stored as ABGR.
+fn parse_accent(text: &str) -> Option<[u8; 3]> {
+    let line = text.lines().find(|l| l.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("AccentColor")))?;
+    let mut words = line.split_whitespace();
+    if !words.any(|w| w.eq_ignore_ascii_case("REG_DWORD")) {
+        return None;
+    }
+    let hex = words.next()?;
+    let v = u32::from_str_radix(hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?, 16).ok()?;
+    Some([(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8])
 }
 
 // ---------- One DevSuite at a time ----------
@@ -416,6 +549,52 @@ mod tests {
         assert!(row_matches(&fold_text("CTRL+J"), "Code: dòng", "Ctrl+J", "Nối dòng"));
         assert!(row_matches(&fold_text("lich"), "Lịch", "R / F5", "Tải lại"));
         assert!(!row_matches(&fold_text("zzz"), "Lịch", "R / F5", "Tải lại"));
+    }
+
+    #[test]
+    fn reads_the_accent_from_reg_output() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\DWM\r\n    AccentColor    REG_DWORD    0xffd77800\r\n\r\n";
+        assert_eq!(parse_accent(out), Some([0x00, 0x78, 0xd7]));
+        // A key path holding "0x" or another value does not count.
+        assert_eq!(parse_accent("HKEY_CURRENT_USER\\0x12\r\n    ColorizationColor    REG_DWORD    0xc40078d7"), None);
+        assert_eq!(parse_accent("    AccentColor    REG_SZ    0xzz"), None);
+        assert_eq!(parse_accent("    AccentColor    REG_DWORD    zz"), None);
+        assert_eq!(parse_accent(""), None);
+    }
+
+    #[test]
+    fn note_times_show_the_date_once_it_is_another_day() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 13, 15, 0, 0).single().unwrap().timestamp();
+        assert_eq!(ago_at(now - 5, now), t("vừa xong"));
+        assert_eq!(ago_at(now + 30, now), t("vừa xong"));
+        assert_eq!(ago_at(now - 125, now), crate::i18n::tf(format!("{} phút trước", 2)));
+        assert_eq!(ago_at(now - 2 * 3600, now), "13:00");
+        assert_eq!(ago_at(now - 26 * 3600, now), "12/12 13:00");
+    }
+
+    #[test]
+    fn notes_filter_by_kind_and_text() {
+        let note = |kind, text: &str, tool: &str| kit::Note { kind, text: text.into(), at: 0, tool: tool.into() };
+        let err = note(kit::Kind::Error, "Không kết nối được máy chủ", "Database");
+        let ok = note(kit::Kind::Ok, "Đã lưu", "");
+        assert!(note_matches(&err, 0, ""));
+        assert!(note_matches(&err, 1, &fold_text("ket noi")));
+        assert!(note_matches(&err, 1, "database"));
+        assert!(!note_matches(&err, 2, ""));
+        assert!(!note_matches(&ok, 1, ""));
+        assert!(note_matches(&ok, 2, "da luu"));
+        assert!(!note_matches(&ok, 0, "zzz"));
+        let text = notes_text(&[&err, &ok]);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().next().unwrap().ends_with("Database: Không kết nối được máy chủ"));
+        assert!(text.lines().nth(1).unwrap().ends_with("DevSuite: Đã lưu"));
+    }
+
+    #[test]
+    fn the_palette_keys_are_in_the_sheet() {
+        assert!(SHORTCUTS.iter().any(|(g, l)| *g == "Bảng lệnh" && l.iter().any(|(k, _)| *k == "Ctrl+Shift+C")));
+        assert!(row_matches(&fold_text("lenh"), "Bảng lệnh", ">", "Chỉ tìm lệnh và cài đặt"));
     }
 
     #[test]
