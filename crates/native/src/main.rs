@@ -170,6 +170,9 @@ struct Settings {
     /// Popped-out windows kept above other windows.
     #[serde(default)]
     popout_top: Vec<Tool>,
+    /// Where each popped-out window was last: tool label -> [x, y, width, height] in points.
+    #[serde(default)]
+    popout_rects: std::collections::BTreeMap<String, [f32; 4]>,
     /// "compact", "normal" or "comfy".
     #[serde(default = "default_normal")]
     density: String,
@@ -521,6 +524,9 @@ struct App {
     in_popout: Option<Tool>,
     /// A popped-out window to bring to the front.
     focus_popout: Option<Tool>,
+    /// Where popped-out windows are now; written into the settings when they are saved
+    /// (the window builder keeps reading the saved place, so a move is never fought).
+    popout_live: std::collections::BTreeMap<String, [f32; 4]>,
     /// A sidebar entry being dragged to a new place.
     drag: Option<Tool>,
     shortcuts: bool,
@@ -594,6 +600,7 @@ impl App {
             right_active: false,
             in_popout: None,
             focus_popout: None,
+            popout_live: Default::default(),
             drag: None,
             shortcuts: panel == "shortcuts",
             shortcuts_q: String::new(),
@@ -632,6 +639,9 @@ impl App {
     fn save_settings(&mut self) {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
+        }
+        for (k, v) in &self.popout_live {
+            self.settings.popout_rects.insert(k.clone(), *v);
         }
         self.settings.palette_recent = self.palette_ui.recent.clone();
         if let Ok(s) = serde_json::to_string_pretty(&self.settings) {
@@ -1265,6 +1275,34 @@ impl App {
         }
     }
 
+    /// The window of a popped-out tool: last place and size, or a default size.
+    fn popout_builder(&self, t: Tool, top: bool) -> egui::ViewportBuilder {
+        let mut b = egui::ViewportBuilder::default()
+            .with_title(format!("{} · DevSuite", t.display()))
+            .with_inner_size([1100.0, 760.0])
+            .with_min_inner_size([520.0, 360.0])
+            .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+        if let Some([x, y, w, h]) = self.settings.popout_rects.get(t.label()).copied() {
+            if w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite() {
+                b = b.with_position([x, y]).with_inner_size([w.max(520.0), h.max(360.0)]);
+            }
+        }
+        b
+    }
+
+    /// While DevSuite is locked, popped-out windows stay alive but hidden (and keep their place).
+    fn popouts_hidden(&mut self, ctx: &egui::Context) {
+        for t in self.settings.popouts.clone() {
+            if !splittable(t) {
+                continue;
+            }
+            let id = egui::ViewportId::from_hash_of(("devsuite-popout", t.label()));
+            let top = self.settings.popout_top.contains(&t);
+            let builder = self.popout_builder(t, top).with_visible(false);
+            ctx.clone().show_viewport_immediate(id, builder, |_ui, _class| {});
+        }
+    }
+
     /// Shows every popped-out tool in its own OS window.
     fn popouts_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         for t in self.settings.popouts.clone() {
@@ -1278,14 +1316,16 @@ impl App {
                 ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
             }
             let top = self.settings.popout_top.contains(&t);
-            let builder = egui::ViewportBuilder::default()
-                .with_title(format!("{} · DevSuite", t.display()))
-                .with_inner_size([1100.0, 760.0])
-                .with_min_inner_size([520.0, 360.0])
-                .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+            let builder = self.popout_builder(t, top);
             let (closed, act) = ctx.clone().show_viewport_immediate(id, builder, |ui, _class| {
                 let p = self.palette;
-                let closed = ui.ctx().input(|i| i.viewport().close_requested());
+                let (closed, outer, inner) = ui.ctx().input(|i| (i.viewport().close_requested(), i.viewport().outer_rect, i.viewport().inner_rect));
+                // Remember where the window is, so it comes back there (saved with the settings).
+                if let (Some(o), Some(n)) = (outer, inner) {
+                    if n.width() > 100.0 && n.height() > 100.0 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)) {
+                        self.popout_live.insert(t.label().to_string(), [o.min.x, o.min.y, n.width(), n.height()]);
+                    }
+                }
                 let area = ui.max_rect();
                 ui.painter().rect_filled(area, 0.0, if t == Tool::OneDrive { p.bg2 } else { p.bg });
                 // A thin bar: which tool, keep on top, back to the main window.
@@ -1691,6 +1731,7 @@ impl eframe::App for App {
                 c.hide();
             }
             self.arke.hide();
+            self.popouts_hidden(&ctx);
             return;
         }
         if let Some(c) = self.calendar.as_mut() {
