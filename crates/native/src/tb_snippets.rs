@@ -448,7 +448,7 @@ pub fn mark_job(job: &mut egui::text::LayoutJob, ranges: &[std::ops::Range<usize
     }
     let mut out = Vec::with_capacity(job.sections.len() + ranges.len() * 2);
     for sec in job.sections.drain(..) {
-        let (start, end) = (sec.byte_range.start, sec.byte_range.end);
+        let (start, end) = (sec.byte_range.start.0, sec.byte_range.end.0);
         let mut pos = start;
         let mut lead = sec.leading_space;
         let mut push = |r: std::ops::Range<usize>, marked: bool, lead: &mut f32| {
@@ -456,7 +456,7 @@ pub fn mark_job(job: &mut egui::text::LayoutJob, ranges: &[std::ops::Range<usize
             if marked {
                 format.background = bg;
             }
-            out.push(egui::text::LayoutSection { leading_space: std::mem::take(lead), byte_range: r, format });
+            out.push(egui::text::LayoutSection { leading_space: std::mem::take(lead), wrap_indent: sec.wrap_indent, byte_range: egui::text::ByteIndex(r.start)..egui::text::ByteIndex(r.end), format });
         };
         for r in ranges.iter().filter(|r| r.end > start && r.start < end) {
             let (a, b) = (r.start.max(pos), r.end.min(end));
@@ -1927,9 +1927,10 @@ mod tests {
         let fmt = egui::TextFormat::default();
         let mut job = egui::text::LayoutJob::default();
         job.append("hello ", 0.0, fmt.clone());
-        job.append("world", 0.0, fmt);
+        // A different colour keeps egui from merging the two sections.
+        job.append("world", 0.0, egui::TextFormat { color: Color32::BLUE, ..fmt });
         mark_job(&mut job, &[3..8], Color32::RED);
-        let parts: Vec<(std::ops::Range<usize>, bool)> = job.sections.iter().map(|s| (s.byte_range.clone(), s.format.background == Color32::RED)).collect();
+        let parts: Vec<(std::ops::Range<usize>, bool)> = job.sections.iter().map(|s| (s.byte_range.start.0..s.byte_range.end.0, s.format.background == Color32::RED)).collect();
         assert_eq!(parts, vec![(0..3, false), (3..6, true), (6..8, true), (8..11, false)]);
     }
 

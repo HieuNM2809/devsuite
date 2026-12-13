@@ -1995,7 +1995,7 @@ mod tests {
         assert!(!d(a, b).blocks.is_empty());
         let x = diff_texts(a, b, Opts { blank: true, ..Default::default() });
         assert!(x.blocks.is_empty(), "{:?}", x.rows);
-        assert_eq!(kinds(&x), "=*=**=");
+        assert_eq!(kinds(&x), "=~=~~=");
         assert_eq!((x.added, x.removed), (0, 0));
         // A real change next to blank lines is still found, and blanks never pair with it.
         let x = diff_texts("a\n\nb\n", "a\nB\n\n", Opts { blank: true, ..Default::default() });
