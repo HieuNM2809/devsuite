@@ -658,6 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Đã copy: {text}", "Copied: {text}"),
             ("Chọn", "Select"),
             ("Đổi nhóm", "Next group"),
             ("Mở mục đang chọn", "Open the selected entry"),
