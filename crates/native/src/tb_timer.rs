@@ -1285,9 +1285,9 @@ impl State {
     }
 }
 
-/// Minutes as "45 phút" or "2 giờ 05 phút".
+/// Minutes as "45 phút" or "2 giờ 5 phút".
 fn fmt_mins(m: u32) -> String {
-    if m < 60 { tf(format!("{} phút", m)) } else { tf(format!("{} giờ {:02} phút", m / 60, m % 60)) }
+    if m < 60 { tf(format!("{} phút", m)) } else { tf(format!("{} giờ {} phút", m / 60, m % 60)) }
 }
 
 /// Asks where to save the laps and writes them as CSV (with a BOM so Excel reads UTF-8).
