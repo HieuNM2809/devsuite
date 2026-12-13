@@ -164,6 +164,12 @@ struct Settings {
     split: Option<Tool>,
     #[serde(default = "half")]
     split_frac: f32,
+    /// Tools shown in their own window instead of the main one.
+    #[serde(default)]
+    popouts: Vec<Tool>,
+    /// Popped-out windows kept above other windows.
+    #[serde(default)]
+    popout_top: Vec<Tool>,
     /// "compact", "normal" or "comfy".
     #[serde(default = "default_normal")]
     density: String,
@@ -511,6 +517,10 @@ struct App {
     palette_ui: palette::PaletteUi,
     /// The right pane has the keyboard in split view.
     right_active: bool,
+    /// The popped-out tool being drawn right now, if any.
+    in_popout: Option<Tool>,
+    /// A popped-out window to bring to the front.
+    focus_popout: Option<Tool>,
     /// A sidebar entry being dragged to a new place.
     drag: Option<Tool>,
     shortcuts: bool,
@@ -578,6 +588,8 @@ impl App {
             arke: ArkeDock::new(),
             palette_ui,
             right_active: false,
+            in_popout: None,
+            focus_popout: None,
             drag: None,
             shortcuts: panel == "shortcuts",
             shortcuts_q: String::new(),
@@ -631,6 +643,10 @@ impl App {
 
     /// Shows a tool in the pane that has the keyboard (the left one without split view).
     fn select(&mut self, t: Tool) {
+        if self.popped(t) {
+            self.focus_popout = Some(t);
+            return;
+        }
         if let Some(s) = self.split_tool() {
             if t == s {
                 self.right_active = true;
@@ -684,6 +700,47 @@ impl App {
         }
         self.settings.split = None;
         self.right_active = false;
+        self.save_settings();
+    }
+
+    fn popped(&self, t: Tool) -> bool {
+        self.settings.popouts.contains(&t)
+    }
+
+    /// Moves a tool into its own window. The main window shows the next tool.
+    fn pop_out(&mut self, t: Tool) {
+        if !splittable(t) {
+            return;
+        }
+        if !self.popped(t) {
+            self.settings.popouts.push(t);
+        }
+        if self.settings.split == Some(t) {
+            self.settings.split = None;
+            self.right_active = false;
+        }
+        if self.settings.tool == t {
+            let next = self.settings.split.filter(|s| !self.popped(*s)).or_else(|| self.settings.visible().into_iter().find(|x| *x != t && !self.popped(*x)));
+            if let Some(n) = next {
+                if self.settings.split == Some(n) {
+                    self.settings.split = None;
+                    self.right_active = false;
+                }
+                self.settings.tool = n;
+                self.fade = true;
+            }
+        }
+        self.focus_popout = Some(t);
+        self.save_settings();
+    }
+
+    /// Closes a tool's own window and shows the tool in the main window again.
+    fn pop_in(&mut self, t: Tool, show: bool) {
+        self.settings.popouts.retain(|x| *x != t);
+        self.settings.popout_top.retain(|x| *x != t);
+        if show {
+            self.select(t);
+        }
         self.save_settings();
     }
 
@@ -788,12 +845,17 @@ impl App {
                         ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), fg);
                     }
                 }
+                // A tool in its own window gets a small window mark.
+                if self.popped(t) {
+                    let c = rect.right_bottom() + egui::vec2(-9.0, -9.0);
+                    icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)), "external", 11.0, p.accent);
+                }
                 // In split view, a dot marks the tool of the other pane.
                 if mode != "wide" && split.is_some() && (split == Some(t) || t == self.settings.tool) && !on {
                     ui.painter().circle_filled(rect.right_top() + egui::vec2(-7.0, 7.0), 3.0, p.accent);
                 }
                 let key = if i < 10 { format!(" (Ctrl+{})", (i + 1) % 10) } else { String::new() };
-                let resp = resp.on_hover_text(format!("{}{key}\n{}", t.display(), crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, ẩn")));
+                let resp = resp.on_hover_text(format!("{}{key}\n{}", t.display(), crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, cửa sổ riêng, ẩn")));
                 if resp.drag_started() {
                     self.drag = Some(t);
                 }
@@ -808,6 +870,14 @@ impl App {
                     }
                     if split.is_some() && (split == Some(t) || t == self.settings.tool) && ui.button(crate::i18n::t("Đóng chia đôi")).clicked() {
                         menu_act = Some((t, "unsplit"));
+                        ui.close();
+                    }
+                    if splittable(t) && !self.popped(t) && ui.button(crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                        menu_act = Some((t, "popout"));
+                        ui.close();
+                    }
+                    if self.popped(t) && ui.button(crate::i18n::t("Đưa về cửa sổ chính")).clicked() {
+                        menu_act = Some((t, "popin"));
                         ui.close();
                     }
                     if ui.button(crate::i18n::t("Ẩn khỏi thanh bên")).on_hover_text(crate::i18n::t("Vẫn mở được bằng Ctrl+K; hiện lại trong Cài đặt")).clicked() {
@@ -843,6 +913,8 @@ impl App {
             }
             match menu_act {
                 Some((t, "split")) => self.open_split(t),
+                Some((t, "popout")) => self.pop_out(t),
+                Some((t, "popin")) => self.pop_in(t, true),
                 Some((_, "unsplit")) => self.close_split(),
                 Some((t, "hide")) => {
                     self.settings.hidden.push(t);
@@ -1120,6 +1192,10 @@ impl App {
         let p = self.palette;
         let ctx = ui.ctx().clone();
         kit::set_note_source(&ctx, t.label());
+        if self.popped(t) && self.in_popout != Some(t) {
+            self.popped_placeholder(t, ui);
+            return;
+        }
         match t {
             Tool::OneDrive => {
                 let od = self.onedrive.get_or_insert_with(|| onedrive::OneDrive::new(self.settings.onedrive_cwd.clone()));
@@ -1141,6 +1217,109 @@ impl App {
             Tool::Toolbox => self.toolbox.get_or_insert_with(toolbox::Toolbox::new).ui(ui, &p),
             Tool::Git => self.git.get_or_insert_with(|| git::Git::new(&ctx)).ui(ui, &p, actions),
             Tool::Linux => self.linux.get_or_insert_with(|| linux::Linux::new(&ctx)).ui(ui, &p, actions),
+        }
+    }
+
+    /// What the main window shows for a tool that lives in its own window.
+    fn popped_placeholder(&mut self, t: Tool, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut act = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.32).max(24.0));
+            icons::show(ui, "external", 40.0, p.fg3);
+            ui.add_space(10.0);
+            ui.label(RichText::new(crate::i18n::tf(format!("{} đang mở trong cửa sổ riêng", t.display()))).size(16.0).family(theme::semibold()).color(p.fg));
+            ui.add_space(4.0);
+            ui.label(RichText::new(crate::i18n::t("Đóng cửa sổ đó hoặc bấm “Đưa về” để dùng lại ở đây.")).size(12.5).color(p.fg2));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let w = 300.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                if kit::btn(ui, &p, "external", crate::i18n::t("Đến cửa sổ đó")).clicked() {
+                    act = Some(false);
+                }
+                if kit::flat_btn(ui, &p, "arrow-left", crate::i18n::t("Đưa về cửa sổ chính")).clicked() {
+                    act = Some(true);
+                }
+            });
+        });
+        match act {
+            Some(false) => self.focus_popout = Some(t),
+            Some(true) => self.pop_in(t, true),
+            None => {}
+        }
+    }
+
+    /// Shows every popped-out tool in its own OS window.
+    fn popouts_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
+        for t in self.settings.popouts.clone() {
+            if !splittable(t) {
+                continue;
+            }
+            let id = egui::ViewportId::from_hash_of(("devsuite-popout", t.label()));
+            if self.focus_popout == Some(t) {
+                self.focus_popout = None;
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
+            let top = self.settings.popout_top.contains(&t);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("{} · DevSuite", t.display()))
+                .with_inner_size([1100.0, 760.0])
+                .with_min_inner_size([520.0, 360.0])
+                .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+            let (closed, act) = ctx.clone().show_viewport_immediate(id, builder, |ui, _class| {
+                let p = self.palette;
+                let closed = ui.ctx().input(|i| i.viewport().close_requested());
+                let area = ui.max_rect();
+                ui.painter().rect_filled(area, 0.0, if t == Tool::OneDrive { p.bg2 } else { p.bg });
+                // A thin bar: which tool, keep on top, back to the main window.
+                let head = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 30.0));
+                ui.painter().rect_filled(head, 0.0, p.panel);
+                ui.painter().hline(head.x_range(), head.bottom() - 0.5, egui::Stroke::new(1.0, p.border));
+                let mut act = None;
+                let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).id_salt(("popout-head", t.label())).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                icons::show(&mut hu, t.icon(), 15.0, p.accent);
+                hu.label(RichText::new(t.display()).size(12.5).family(theme::semibold()).color(p.fg));
+                hu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |hu| {
+                    hu.spacing_mut().item_spacing.x = 2.0;
+                    if kit::icon_btn(hu, &p, "external", crate::i18n::t("Đưa về cửa sổ chính (Ctrl+Alt+P)")).clicked() {
+                        act = Some("in");
+                    }
+                    let pin_tip = if top { crate::i18n::t("Thôi giữ trên cùng") } else { crate::i18n::t("Luôn ở trên cùng") };
+                    let pin = kit::icon_btn(hu, &p, "pin", pin_tip);
+                    if top {
+                        hu.painter().circle_filled(pin.rect.right_top() + egui::vec2(-5.0, 5.0), 2.5, p.accent);
+                    }
+                    if pin.clicked() {
+                        act = Some("top");
+                    }
+                });
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
+                    act = Some("in");
+                }
+                let body = egui::Rect::from_min_max(egui::pos2(area.min.x, head.bottom()), area.max);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("popout", t.label())).layout(egui::Layout::top_down(egui::Align::Min)));
+                child.set_clip_rect(body);
+                self.in_popout = Some(t);
+                self.tool_ui(t, &mut child, frame, actions);
+                self.in_popout = None;
+                kit::toasts_ui(ui.ctx(), &p);
+                (closed, act)
+            });
+            match act {
+                Some("in") => self.pop_in(t, true),
+                Some("top") => {
+                    if top {
+                        self.settings.popout_top.retain(|x| *x != t);
+                    } else {
+                        self.settings.popout_top.push(t);
+                    }
+                    self.save_settings();
+                }
+                _ if closed => self.pop_in(t, false),
+                _ => {}
+            }
         }
     }
 
@@ -1281,6 +1460,13 @@ impl App {
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
             items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.display())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
         }
+        for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
+            if self.popped(tl) {
+                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: đưa {} về cửa sổ chính", tl.display())), "", "", format!("popin:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
+            } else {
+                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: mở {}", tl.display())), if tl == self.settings.tool { "Ctrl+Alt+P" } else { "" }, "", format!("popout:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
+            }
+        }
         if self.split_tool().is_some() {
             items.push(cmd("swap", t("Chia đôi: đổi chỗ hai bên"), "", "split:swap"));
             items.push(cmd("x", t("Chia đôi: đóng"), "Ctrl+\\", "split:close"));
@@ -1352,6 +1538,10 @@ impl App {
             self.select(t);
         } else if let Some(t) = id.strip_prefix("split:").and_then(find) {
             self.open_split(t);
+        } else if let Some(t) = id.strip_prefix("popout:").and_then(find) {
+            self.pop_out(t);
+        } else if let Some(t) = id.strip_prefix("popin:").and_then(find) {
+            self.pop_in(t, true);
         } else if id == "split:swap" {
             self.swap_split();
         } else if id == "split:close" {
@@ -1542,6 +1732,12 @@ impl eframe::App for App {
         let p = self.palette;
         let mut actions = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
+        // Ctrl+Alt+P: the current tool in its own window.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
+            let t = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
+            self.pop_out(t);
+        }
+        self.popouts_ui(&ctx, frame, &mut actions);
         if std::mem::take(&mut self.fade) {
             ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
         }
