@@ -23,6 +23,8 @@ enum Pane {
     Explorer,
     Search,
     Scm,
+    /// The symbols of the active editor.
+    Outline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -84,6 +86,12 @@ struct Saved {
     drafts: Vec<Draft>,
     #[serde(default)]
     trim_ws: bool,
+    /// End the file with a line break when saving.
+    #[serde(default)]
+    final_nl: bool,
+    /// Pin the headers of the enclosing scopes at the top of the editor.
+    #[serde(default = "yes")]
+    sticky: bool,
 }
 
 fn yes() -> bool {
@@ -319,6 +327,16 @@ enum Cmd {
     ReopenClosed,
     GotoBracket,
     CloseSaved,
+    FinalNewline,
+    StickyScroll,
+    OutlinePane,
+    Zen,
+    IndentSpaces(u8),
+    IndentTabs,
+    IndentDetect,
+    IndentToSpaces,
+    IndentToTabs,
+    Encoding(&'static str),
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -330,6 +348,11 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("File: Đóng thư mục", "", Cmd::CloseFolder),
     ("File: Bật/tắt tự lưu", "", Cmd::AutoSave),
     ("File: Bật/tắt xoá khoảng trắng cuối dòng khi lưu", "", Cmd::TrimOnSave),
+    ("File: Bật/tắt thêm dòng trống cuối file khi lưu", "", Cmd::FinalNewline),
+    ("File: Lưu với encoding UTF-8", "", Cmd::Encoding("utf-8")),
+    ("File: Lưu với encoding UTF-8 with BOM", "", Cmd::Encoding("utf-8-bom")),
+    ("File: Lưu với encoding UTF-16 LE", "", Cmd::Encoding("utf-16le")),
+    ("File: Lưu với encoding Windows 1252", "", Cmd::Encoding("windows-1252")),
     ("View: Đóng editor", "Ctrl+W", Cmd::CloseEditor),
     ("View: Đóng tất cả editor", "", Cmd::CloseAll),
     ("View: Đóng các editor đã lưu", "", Cmd::CloseSaved),
@@ -342,6 +365,9 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("View: Source Control", "Ctrl+Shift+G", Cmd::Scm),
     ("View: Bật/tắt Word Wrap", "Alt+Z", Cmd::Wrap),
     ("View: Bật/tắt Minimap", "", Cmd::Minimap),
+    ("View: Bật/tắt Sticky Scroll", "", Cmd::StickyScroll),
+    ("View: Outline", "Ctrl+Alt+O", Cmd::OutlinePane),
+    ("View: Bật/tắt Zen mode", "Ctrl+Alt+Z", Cmd::Zen),
     ("View: Tách editor sang phải", "Ctrl+\\", Cmd::Split),
     ("View: Chuyển editor sang nhóm bên kia", "Ctrl+Alt+→", Cmd::MoveToOtherGroup),
     ("View: Focus nhóm editor bên trái", "", Cmd::FocusLeft),
@@ -366,6 +392,12 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Đi tới dấu ngoặc khớp", "Ctrl+Shift+\\", Cmd::GotoBracket),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
     ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
+    ("Editor: Thụt lề bằng 2 dấu cách", "", Cmd::IndentSpaces(2)),
+    ("Editor: Thụt lề bằng 4 dấu cách", "", Cmd::IndentSpaces(4)),
+    ("Editor: Thụt lề bằng Tab", "", Cmd::IndentTabs),
+    ("Editor: Nhận diện thụt lề từ nội dung", "", Cmd::IndentDetect),
+    ("Editor: Chuyển thụt lề sang dấu cách", "", Cmd::IndentToSpaces),
+    ("Editor: Chuyển thụt lề sang Tab", "", Cmd::IndentToTabs),
     ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
     ("Git: Mở thay đổi của file (so với HEAD)", "", Cmd::OpenChanges),
     ("Git: Mở repository trong Git", "", Cmd::OpenInGit),
@@ -404,6 +436,14 @@ pub struct Code {
     auto_save: AutoSave,
     /// Take trailing spaces and tabs off the lines when saving.
     trim_ws: bool,
+    /// End files with a line break when saving.
+    final_nl: bool,
+    /// Sticky scroll: the enclosing scopes' header lines stay pinned at the editor's top.
+    sticky: bool,
+    /// Zen mode: only the editor (no sidebar, panel, status bar or minimap). Not saved.
+    zen: bool,
+    /// Outline pane filter.
+    outline_q: String,
     /// Ctrl+K took the keyboard from this editor (for the app's palette): give it back once the
     /// palette is gone. `bool`: something else has had the focus since.
     refocus: Option<(u64, bool)>,
@@ -823,6 +863,10 @@ impl Code {
             demo_multi: None,
             auto_save: s.auto_save,
             trim_ws: s.trim_ws,
+            final_nl: s.final_nl,
+            sticky: s.sticky,
+            zen: false,
+            outline_q: String::new(),
             refocus: None,
             recent: s.recent.clone(),
             closed: vec![],
@@ -933,6 +977,8 @@ impl Code {
             panel: self.panel,
             drafts: self.docs.iter().filter(|d| d.dirty && d.is_text()).map(|d| Draft { path: d.path.clone(), name: d.name.clone(), text: d.text.clone() }).collect(),
             trim_ws: self.trim_ws,
+            final_nl: self.final_nl,
+            sticky: self.sticky,
         };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
@@ -1137,10 +1183,19 @@ impl Code {
 
     /// `auto`: an auto save, which leaves the trailing whitespace of the caret's line alone.
     fn save_ex(&mut self, ctx: &egui::Context, id: u64, auto: bool) {
-        let (trim, fg) = (self.trim_ws, self.fg);
+        let (trim, final_nl, fg) = (self.trim_ws, self.final_nl, self.fg);
         let Some(d) = self.doc_mut(id) else { return };
         if !d.is_text() || d.saving {
             return;
+        }
+        if final_nl {
+            if let Some(text) = with_final_newline(&d.text) {
+                let ed = ed_key(id, fg);
+                let sel = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
+                let follow = d.follow;
+                commit_edit(ctx, ed, d, sel, text, sel);
+                d.follow = follow;
+            }
         }
         // Two spaces end a line break in Markdown: its whitespace is kept.
         if trim && d.path.as_deref().is_some_and(|p| trims_on_save(d.lang, p)) {
@@ -1945,6 +2000,85 @@ impl Code {
                 self.toast(l, true);
                 self.persist();
             }
+            Cmd::FinalNewline => {
+                self.final_nl = !self.final_nl;
+                let l = if self.final_nl { crate::i18n::t("Thêm dòng trống cuối file khi lưu: Bật") } else { crate::i18n::t("Thêm dòng trống cuối file khi lưu: Tắt") };
+                self.toast(l, true);
+                self.persist();
+            }
+            Cmd::StickyScroll => {
+                self.sticky = !self.sticky;
+                let l = if self.sticky { crate::i18n::t("Sticky Scroll: Bật") } else { crate::i18n::t("Sticky Scroll: Tắt") };
+                self.toast(l, true);
+                self.persist();
+            }
+            Cmd::OutlinePane => {
+                if self.side && self.pane == Pane::Outline {
+                    self.side = false;
+                    self.persist();
+                } else {
+                    self.show_pane(ctx, Pane::Outline);
+                }
+            }
+            Cmd::Zen => {
+                self.zen = !self.zen;
+                if self.zen {
+                    self.toast(crate::i18n::t("Zen mode: nhấn Esc hoặc Ctrl+Alt+Z để thoát"), true);
+                }
+                if let Some(a) = self.active.filter(|_| self.active_doc().is_some_and(|d| d.is_text())) {
+                    ctx.memory_mut(|m| m.request_focus(ed_key(a, self.fg)));
+                }
+            }
+            Cmd::IndentSpaces(_) | Cmd::IndentTabs | Cmd::IndentDetect => {
+                if let Some(d) = self.active.and_then(|a| self.docs.iter_mut().find(|d| d.id == a)).filter(|d| d.is_text()) {
+                    d.indent = match c {
+                        Cmd::IndentSpaces(n) => " ".repeat(n.clamp(1, 8) as usize),
+                        Cmd::IndentTabs => "\t".into(),
+                        _ => detect_indent(&d.text),
+                    };
+                    let l = indent_label(&d.indent);
+                    self.toast(crate::i18n::tf(format!("Thụt lề: {l}")), true);
+                }
+            }
+            Cmd::IndentToSpaces | Cmd::IndentToTabs => {
+                let fg = self.fg;
+                if let Some(d) = self.active.and_then(|a| self.docs.iter_mut().find(|d| d.id == a)).filter(|d| d.is_text()) {
+                    let size = if d.indent == "\t" { 4 } else { d.indent.len().max(1) };
+                    let tabs = matches!(c, Cmd::IndentToTabs);
+                    let ed = ed_key(d.id, fg);
+                    let sel = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
+                    match convert_indent(&d.text, tabs, size, sel) {
+                        Some((text, new_sel)) => {
+                            commit_edit(ctx, ed, d, sel, text, new_sel);
+                            d.indent = if tabs { "\t".into() } else { " ".repeat(size) };
+                            ctx.memory_mut(|m| m.request_focus(ed));
+                        }
+                        None => self.toast(crate::i18n::t("Thụt lề đã đúng kiểu, không có gì để đổi"), true),
+                    }
+                }
+            }
+            Cmd::Encoding(e) => {
+                let Some(d) = self.active.and_then(|a| self.docs.iter_mut().find(|d| d.id == a)).filter(|d| d.is_text()) else { return };
+                if d.encoding == e {
+                    return;
+                }
+                if e == "windows-1252" {
+                    if let Some(ch) = d.text.chars().find(|c| !cp1252_has(*c)) {
+                        self.toast(crate::i18n::tf(format!("Windows 1252 không chứa được ký tự “{ch}”: giữ encoding cũ")), false);
+                        return;
+                    }
+                }
+                d.encoding = e.to_string();
+                // Save with Encoding: written now (untitled files on their first save).
+                let (id, on_disk) = (d.id, d.path.is_some());
+                let name = encoding_label(e);
+                if on_disk {
+                    self.save(ctx, id);
+                    self.toast(crate::i18n::tf(format!("Đang lưu với encoding {name}…")), true);
+                } else {
+                    self.toast(crate::i18n::tf(format!("Sẽ lưu với encoding {name}")), true);
+                }
+            }
             Cmd::AutoSave => {
                 self.auto_save = self.auto_save.next();
                 let l = self.auto_save.label();
@@ -2025,6 +2159,8 @@ impl Code {
         let mut cmds = vec![];
         let mut quick_open = false;
         let mut cycle = 0;
+        // Esc leaves zen mode when nothing else wants it (find bar, pickers, extra cursors).
+        let zen_esc = self.zen && self.find.is_none() && self.quick.is_none() && !self.active_doc().is_some_and(|d| !d.extra.is_empty());
         ctx.input_mut(|i| {
             let ctrl = Modifiers::COMMAND;
             let cs = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -2054,6 +2190,12 @@ impl Code {
             }
             if i.consume_key(cs, Key::T) {
                 cmds.push(Some(Cmd::ReopenClosed));
+            }
+            if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::O) {
+                cmds.push(Some(Cmd::OutlinePane));
+            }
+            if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Z) || (zen_esc && i.consume_key(Modifiers::NONE, Key::Escape)) {
+                cmds.push(Some(Cmd::Zen));
             }
             // With Shift the layout may report "|" instead of "\".
             if i.consume_key(cs, Key::Backslash) || i.consume_key(cs, Key::Pipe) {
@@ -2150,11 +2292,13 @@ impl Code {
         self.shortcuts(&ctx, actions);
         self.timers(&ctx);
 
-        egui::Panel::bottom("code-status").exact_size(ui.spacing().interact_size.y + 6.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
-        if self.side {
+        if !self.zen {
+            egui::Panel::bottom("code-status").exact_size(ui.spacing().interact_size.y + 6.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
+        }
+        if self.side && !self.zen {
             egui::Panel::left("code-side").resizable(true).default_size(270.0).size_range(160.0..=700.0).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
         }
-        if self.panel {
+        if self.panel && !self.zen {
             egui::Panel::bottom("code-term").resizable(true).default_size(260.0).size_range(90.0..=900.0).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
                 let dir = self.root.clone().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
                 let term = self.term.get_or_insert_with(|| Terminal::embedded(dir));
@@ -2179,7 +2323,21 @@ impl Code {
                 }
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.center_ui(ui, p, &ctx, actions));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            if self.zen {
+                // Text in a centred column, with a way out in the corner.
+                let full = ui.available_rect_before_wrap();
+                let w = zen_width(full.width(), self.font);
+                let col = egui::Rect::from_center_size(full.center(), egui::vec2(w, full.height()));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(col).layout(egui::Layout::top_down(egui::Align::Min)), |ui| self.center_ui(ui, p, &ctx, actions));
+                let r = egui::Rect::from_min_size(egui::pos2(full.right() - 34.0, full.top() + 2.0), egui::vec2(30.0, 30.0));
+                if ui.put(r, egui::Button::new(RichText::new("✕").size(13.0).color(p.fg3)).frame(false)).on_hover_text(crate::i18n::t("Thoát Zen mode (Esc, Ctrl+Alt+Z)")).clicked() {
+                    self.zen = false;
+                }
+            } else {
+                self.center_ui(ui, p, &ctx, actions);
+            }
+        });
 
         self.quick_ui(&ctx, p, actions);
         self.modal_ui(&ctx, p);
@@ -2253,7 +2411,7 @@ impl Code {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
             let scm = if self.scm_items.is_empty() { "Changes".to_string() } else { format!("Changes ({})", self.scm_items.len()) };
             let mut pane = self.pane;
-            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, &scm)]) {
+            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, &scm), (Pane::Outline, "Outline")]) {
                 self.show_pane(ctx, pane);
             }
         });
@@ -2263,6 +2421,89 @@ impl Code {
             Pane::Explorer => self.explorer_ui(ui, p, ctx, actions),
             Pane::Search => self.search_ui(ui, p, ctx),
             Pane::Scm => self.scm_ui(ui, p, ctx, actions),
+            Pane::Outline => self.outline_ui(ui, p),
+        }
+    }
+
+    /// The symbols of the active editor as a tree; the one around the caret is highlighted.
+    fn outline_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let doc = self.active_doc().filter(|d| d.is_text()).map(|d| (d.id, d.lang, d.pos.0, d.text.len()));
+        let Some((id, lang, line, len)) = doc else {
+            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Chưa có editor nào"), crate::i18n::t("Mở một file văn bản để xem các symbol của nó."), |_| {});
+            return;
+        };
+        if len > 1 << 20 || (lang != Lang::Markdown && sym_rules(lang).is_none()) {
+            let msg = if len > 1 << 20 { crate::i18n::t("File quá lớn để lập outline (trên 1 MB).") } else { crate::i18n::t("Ngôn ngữ này chưa có outline (Rust, JS/TS, Python, Go, C#, Java, Markdown).") };
+            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Không có outline"), msg, |_| {});
+            return;
+        }
+        // Same cache as the breadcrumbs.
+        if let Some(d) = self.active_doc() {
+            let key = text_hash(&[&d.text, d.lang.name()]);
+            if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
+                let syms = symbols(&d.text, d.lang);
+                self.crumb_syms.retain(|c| c.0 != id);
+                self.crumb_syms.push((id, key, syms));
+                if self.crumb_syms.len() > 3 {
+                    self.crumb_syms.remove(0);
+                }
+            }
+        }
+        let syms: Vec<Sym> = self.crumb_syms.iter().find(|c| c.0 == id).map(|c| c.2.clone()).unwrap_or_default();
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                ui.add_sized(egui::vec2(w, 26.0), egui::TextEdit::singleline(&mut self.outline_q).hint_text(crate::i18n::t("Lọc symbol…")));
+            });
+        });
+        if syms.is_empty() {
+            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Không tìm thấy symbol"), crate::i18n::t("File này chưa có hàm, kiểu hay tiêu đề nào."), |_| {});
+            return;
+        }
+        let cur = sym_trail(&syms, line).last().map(|s| s.line);
+        let q = self.outline_q.trim().to_string();
+        let shown = outline_filter(&syms, &q);
+        let mut jump: Option<usize> = None;
+        egui::ScrollArea::vertical().id_salt("code-outline").auto_shrink(false).show(ui, |ui| {
+            if shown.is_empty() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(crate::i18n::tf(format!("Không có symbol nào khớp “{q}”"))).size(12.0).color(p.fg3));
+                });
+            }
+            for &i in &shown {
+                let s = &syms[i];
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                let is_cur = cur == Some(s.line);
+                if is_cur {
+                    ui.painter().rect_filled(rect, 0.0, p.accent.gamma_multiply(0.16));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
+                }
+                let indent = if q.is_empty() { s.depth.min(8) as f32 * 12.0 } else { 0.0 };
+                let cy = rect.center().y;
+                let (badge, color) = s.kind.badge();
+                let bx = rect.left() + 18.0 + indent;
+                ui.painter().text(egui::pos2(bx, cy), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(11.5), color);
+                let ln = s.line.to_string();
+                let lw = ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, &ln, egui::FontId::monospace(11.0), p.fg3).width();
+                let room = (rect.right() - 10.0 - lw - 8.0 - (bx + 12.0)).max(10.0);
+                let name = crate::kit::elide(ui, &s.name, room, 13.0);
+                ui.painter().text(egui::pos2(bx + 12.0, cy), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), if is_cur { p.fg } else { p.fg2 });
+                if resp.on_hover_text(format!("{} {} · {}", s.kind.label(), s.name, crate::i18n::tf(format!("dòng {line}", line = s.line)))).clicked() {
+                    jump = Some(s.line);
+                }
+            }
+        });
+        if let Some(l) = jump {
+            if let Some(d) = self.doc_mut(id) {
+                let lt = d.text.split('\n').nth(l.saturating_sub(1)).unwrap_or("");
+                let col = lt.chars().take_while(|c| c.is_whitespace()).count() + 1;
+                let a = char_at_line(&d.text, l, col);
+                d.reveal = Some((a, a, true));
+                d.extra.clear();
+            }
         }
     }
 
@@ -3526,7 +3767,7 @@ impl Code {
         let follow = if is_fg || has_focus { std::mem::take(&mut doc.follow) } else { false };
         let alt_down = ctx.input(|i| i.modifiers.alt);
         let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
-        let mm_w = if self.minimap { 96.0 } else { 0.0 };
+        let mm_w = if self.minimap && !self.zen { 96.0 } else { 0.0 };
         let full = ui.available_rect_before_wrap();
         let ed_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - mm_w, full.bottom()));
         let mm_jump = match self.mm_scroll {
@@ -3549,6 +3790,10 @@ impl Code {
         }
         let find_ranges: Vec<(usize, usize)> = self.find.as_ref().filter(|_| is_fg).map(|f| f.matches.clone()).unwrap_or_default();
         let find_cur = self.find.as_ref().map(|f| f.cur);
+        // Sticky scroll uses the symbols the breadcrumbs found (same text, same cache).
+        let doc_id = doc.id;
+        let sticky_syms: &[Sym] = if self.sticky { self.crumb_syms.iter().find(|c| c.0 == doc_id).map(|c| c.2.as_slice()).unwrap_or(&[]) } else { &[] };
+        let mut sticky_jump: Option<usize> = None;
         let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
         let lang = *lang;
         let (dark, fg) = (p.dark, p.fg);
@@ -3736,6 +3981,35 @@ impl Code {
                 }
             }
             painter.vline(g_rect.right() - 0.5, g_rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.5)));
+            // Sticky scroll: the headers of the scopes the top line is in, pinned over the text.
+            let first = line_rows.partition_point(|r| r.1 <= clip.top() + 1.0) + 1;
+            if !sticky_syms.is_empty() && first > 1 {
+                let spans = line_spans(text);
+                let t: &str = text;
+                let line_text = |l: usize| spans.get(l.wrapping_sub(1)).map(|&(s, e, _)| &t[s..e]).unwrap_or("");
+                let heads = sticky_headers(sticky_syms, line_text, first, 4, lang == Lang::Markdown);
+                if !heads.is_empty() {
+                    let band = egui::Rect::from_min_size(clip.left_top(), egui::vec2(clip.width(), row_h * heads.len() as f32));
+                    painter.rect_filled(band, 0.0, p.bg);
+                    let tab = " ".repeat(4);
+                    for (k, s) in heads.iter().enumerate() {
+                        let r = egui::Rect::from_min_size(egui::pos2(clip.left(), clip.top() + k as f32 * row_h), egui::vec2(clip.width(), row_h));
+                        let resp = ui.interact(r, ed_id.with(("sticky", k)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            painter.rect_filled(r, 0.0, p.bg3.gamma_multiply(0.7));
+                        }
+                        if resp.clicked() {
+                            sticky_jump = Some(s.line);
+                        }
+                        painter.text(egui::pos2(g_rect.right() - 14.0, r.center().y), egui::Align2::RIGHT_CENTER, s.line.to_string(), num_font.clone(), p.fg3);
+                        let body = line_text(s.line).replace('\t', &tab);
+                        let tp = painter.with_clip_rect(egui::Rect::from_min_max(egui::pos2(g_rect.right() + 1.0, r.top()), r.max));
+                        tp.text(egui::pos2(gp.x, r.center().y), egui::Align2::LEFT_CENTER, body, font.clone(), p.fg);
+                    }
+                    painter.hline(band.x_range(), band.bottom() - 0.5, egui::Stroke::new(1.0, p.border));
+                    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(band.left(), band.bottom()), egui::vec2(band.width(), 3.0)), 0.0, if dark { Color32::from_black_alpha(60) } else { Color32::from_black_alpha(18) });
+                }
+            }
             if let Some((a, b, _)) = reveal {
                 let ra = galley.pos_from_cursor(CCursor::new(a)).translate(gp.to_vec2());
                 let rb = galley.pos_from_cursor(CCursor::new(b)).translate(gp.to_vec2());
@@ -3829,6 +4103,17 @@ impl Code {
         }
         if changed || keyed {
             self.persist_at = Some(Instant::now());
+        }
+        if let Some(l) = sticky_jump {
+            let d = &mut self.docs[idx];
+            let lt = d.text.split('\n').nth(l.saturating_sub(1)).unwrap_or("");
+            let col = lt.chars().take_while(|c| c.is_whitespace()).count() + 1;
+            let a = char_at_line(&d.text, l, col);
+            d.reveal = Some((a, a, true));
+            d.extra.clear();
+            if g != self.fg {
+                self.focus_group(g);
+            }
         }
     }
 
@@ -4026,16 +4311,39 @@ impl Code {
                     if item(ui, if crlf { "CRLF".into() } else { "LF".into() }, crate::i18n::t("Đổi kiểu xuống dòng")) {
                         self.run(ctx, Cmd::Eol, actions);
                     }
-                    let enc = match encoding.as_str() {
-                        "utf-8" => "UTF-8",
-                        "utf-8-bom" => "UTF-8 with BOM",
-                        "utf-16le" => "UTF-16 LE",
-                        "utf-16be" => "UTF-16 BE",
-                        "windows-1252" => "Windows 1252",
-                        x => x,
-                    };
-                    item(ui, enc.to_string(), "Encoding");
-                    item(ui, if indent == "\t" { "Tab Size: 4".into() } else { format!("Spaces: {}", indent.len()) }, "Indentation");
+                    let menu_item = |ui: &mut egui::Ui, text: String, tip: &str| ui.add(egui::Button::new(RichText::new(text).size(12.0).color(p.fg2)).frame(false)).on_hover_text(tip);
+                    let mut pick: Option<Cmd> = None;
+                    let er = menu_item(ui, encoding_label(&encoding).to_string(), crate::i18n::t("Encoding: bấm để chọn encoding khi lưu"));
+                    egui::Popup::menu(&er).show(|ui| {
+                        ui.label(RichText::new(crate::i18n::t("Lưu với encoding")).size(11.5).color(p.fg3));
+                        for e in ENCODINGS {
+                            if ui.add(egui::Button::selectable(encoding == *e, encoding_label(e)).min_size(egui::vec2(170.0, 26.0))).clicked() {
+                                pick = Some(Cmd::Encoding(e));
+                            }
+                        }
+                    });
+                    let ir = menu_item(ui, indent_label(&indent), crate::i18n::t("Thụt lề: bấm để đổi"));
+                    egui::Popup::menu(&ir).show(|ui| {
+                        ui.set_min_width(230.0);
+                        ui.label(RichText::new(crate::i18n::t("Thụt lề bằng")).size(11.5).color(p.fg3));
+                        for n in [2u8, 4, 8] {
+                            if ui.add(egui::Button::selectable(indent == " ".repeat(n as usize), crate::i18n::tf(format!("{n} dấu cách"))).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                pick = Some(Cmd::IndentSpaces(n));
+                            }
+                        }
+                        if ui.add(egui::Button::selectable(indent == "\t", "Tab").min_size(egui::vec2(0.0, 26.0))).clicked() {
+                            pick = Some(Cmd::IndentTabs);
+                        }
+                        ui.separator();
+                        for (label, c) in [(crate::i18n::t("Nhận diện từ nội dung"), Cmd::IndentDetect), (crate::i18n::t("Chuyển thụt lề sang dấu cách"), Cmd::IndentToSpaces), (crate::i18n::t("Chuyển thụt lề sang Tab"), Cmd::IndentToTabs)] {
+                            if ui.add(egui::Button::new(label).frame(false).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                pick = Some(c);
+                            }
+                        }
+                    });
+                    if let Some(c) = pick {
+                        self.run(ctx, c, actions);
+                    }
                     let pos = if n > 0 { crate::i18n::tf(format!("Dòng {l}, Cột {c} (đã chọn {n})")) } else { crate::i18n::tf(format!("Dòng {l}, Cột {c}")) };
                     if item(ui, pos, crate::i18n::t("Đi tới dòng (Ctrl+G)")) {
                         self.run(ctx, Cmd::GotoLine, actions);
@@ -5173,6 +5481,143 @@ fn sym_trail(syms: &[Sym], line: usize) -> Vec<&Sym> {
         stack.push(s);
     }
     stack
+}
+
+/// Sticky scroll: the headers of the scopes that enclose the first line shown under them, outermost
+/// first, at most `max`. `first` is the 1-based top line of the view; the pinned rows cover lines,
+/// so the line under them decides. A scope is left once a line is back at (or left of) its
+/// header's indentation, except the closing bracket line; Markdown sections only end at the
+/// next heading.
+fn sticky_headers<'a>(syms: &'a [Sym], line_text: impl Fn(usize) -> &'a str, first: usize, max: usize, md: bool) -> Vec<&'a Sym> {
+    let indent = |s: &str| s.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+    let encloses = |s: &Sym, l: usize| {
+        if s.line >= l {
+            return false;
+        }
+        if md {
+            return true;
+        }
+        let head = indent(line_text(s.line));
+        // The nearest non-blank line at or above `l`, past the header.
+        let mut k = l;
+        while k > s.line {
+            let t = line_text(k);
+            if !t.trim().is_empty() {
+                let tt = t.trim_start();
+                return indent(t) > head || (indent(t) == head && k == l && tt.starts_with(['}', ')', ']']));
+            }
+            k -= 1;
+        }
+        true
+    };
+    let mut n = 0;
+    let mut out: Vec<&Sym> = vec![];
+    // Each pinned row hides one more line: settle on a count that is stable.
+    for _ in 0..=max {
+        let l = first + n;
+        let mut t: Vec<&Sym> = sym_trail(syms, l).into_iter().filter(|s| encloses(s, l)).collect();
+        if t.len() > max {
+            t.drain(..t.len() - max);
+        }
+        let len = t.len();
+        out = t;
+        if len == n {
+            break;
+        }
+        n = len;
+    }
+    out
+}
+
+/// Indexes of the symbols whose name matches the outline filter (all of them, in order, when
+/// it is empty); best match first otherwise.
+fn outline_filter(syms: &[Sym], q: &str) -> Vec<usize> {
+    if q.is_empty() {
+        return (0..syms.len()).collect();
+    }
+    let mut v: Vec<(i32, usize)> = syms.iter().enumerate().filter_map(|(i, s)| fuzzy(q, &s.name).map(|k| (k, i))).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// The text with a line break at its end, or None when it has one (or is empty).
+fn with_final_newline(text: &str) -> Option<String> {
+    (!text.is_empty() && !text.ends_with('\n')).then(|| format!("{text}\n"))
+}
+
+/// Rewrites each line's leading whitespace as tabs (`to_tabs`, `size` columns per tab, the
+/// remainder as spaces) or as spaces. Keeps the selection on the same line and text. None: no
+/// change.
+fn convert_indent(text: &str, to_tabs: bool, size: usize, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    let size = size.max(1);
+    let spans = line_spans(text);
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    // Per line: (old leading chars, new leading chars).
+    let mut lead: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for &(s, e, n) in &spans {
+        let line = &text[s..e];
+        let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let ws = &line[..ws_len];
+        let mut cols = 0;
+        for c in ws.chars() {
+            cols = if c == '\t' { (cols / size + 1) * size } else { cols + 1 };
+        }
+        let new_ws = if to_tabs { format!("{}{}", "\t".repeat(cols / size), " ".repeat(cols % size)) } else { " ".repeat(cols) };
+        changed |= new_ws != ws;
+        lead.push((ws.chars().count(), new_ws.chars().count()));
+        out.push_str(&new_ws);
+        out.push_str(&line[ws_len..]);
+        out.push_str(&text[e..n]);
+    }
+    if !changed {
+        return None;
+    }
+    let new_spans = line_spans(&out);
+    let map = |c: usize| {
+        let (l, col) = line_col(text, c);
+        let (old, new) = lead.get(l).copied().unwrap_or((0, 0));
+        let col = if col >= old { col - old + new } else { col.min(new) };
+        char_at(&out, &new_spans, l, col)
+    };
+    let sel = (map(sel.0), map(sel.1));
+    Some((out, sel))
+}
+
+/// Status bar text of an indent unit.
+fn indent_label(indent: &str) -> String {
+    if indent == "\t" {
+        "Tab Size: 4".into()
+    } else {
+        format!("Spaces: {}", indent.len())
+    }
+}
+
+/// Encodings the backend writes.
+const ENCODINGS: &[&str] = &["utf-8", "utf-8-bom", "utf-16le", "utf-16be", "windows-1252"];
+
+fn encoding_label(e: &str) -> &str {
+    match e {
+        "utf-8" => "UTF-8",
+        "utf-8-bom" => "UTF-8 with BOM",
+        "utf-16le" => "UTF-16 LE",
+        "utf-16be" => "UTF-16 BE",
+        "windows-1252" => "Windows 1252",
+        x => x,
+    }
+}
+
+/// Whether Windows-1252 has the char (the backend would write an HTML entity instead).
+fn cp1252_has(c: char) -> bool {
+    const HIGH: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+    let u = c as u32;
+    u < 0x80 || (0xA0..=0xFF).contains(&u) || matches!(u, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D) || HIGH.contains(c)
+}
+
+/// Width of the zen mode text column: about 120 columns, kept clear of the exit button.
+fn zen_width(avail: f32, font: f32) -> f32 {
+    let want = font * 0.6 * 120.0 + 100.0;
+    want.min(avail - 80.0).max(avail.min(360.0))
 }
 
 /// The tabs after `id` in `list` (Close to the Right).
@@ -6681,5 +7126,107 @@ mod polish_tests {
         let v = "(chào)";
         assert_eq!(bracket_jump(v, 1), Some(6));
         assert_eq!(bracket_jump(v, 6), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod pass3_tests {
+    use super::*;
+
+    fn sym(name: &str, line: usize, depth: usize) -> Sym {
+        Sym { name: name.into(), kind: SymKind::Function, line, depth }
+    }
+
+    fn heads(src: &str, syms: &[Sym], first: usize, md: bool) -> Vec<String> {
+        let lines: Vec<&str> = src.split('\n').collect();
+        sticky_headers(syms, |l| lines.get(l.wrapping_sub(1)).copied().unwrap_or(""), first, 4, md).iter().map(|s| s.name.clone()).collect()
+    }
+
+    #[test]
+    fn sticky_headers_follow_the_scopes() {
+        let src = "impl A {\n    fn a() {\n        x();\n        y();\n    }\n\n    fn b() {\n        z();\n    }\n}\nfn c() {}\n";
+        let syms = vec![sym("A", 1, 0), sym("a", 2, 1), sym("b", 7, 1), sym("c", 11, 0)];
+        // At the top nothing is pinned.
+        assert!(heads(src, &syms, 1, false).is_empty());
+        // Line 3 is under two pinned rows, so line 5 ("    }") decides: still in `a`.
+        assert_eq!(heads(src, &syms, 3, false), ["A", "a"]);
+        // Line 6 is blank, line 7 is b's header (shown itself): only A.
+        assert_eq!(heads(src, &syms, 6, false), ["A"]);
+        // Past the impl's closing brace nothing is pinned.
+        assert!(heads(src, &syms, 11, false).is_empty());
+    }
+
+    #[test]
+    fn sticky_markdown_sections() {
+        let src = "# Top\ntext\n## Sub\nmore\nmore\nmore\n";
+        let syms = vec![sym("Top", 1, 0), sym("Sub", 3, 1)];
+        assert_eq!(heads(src, &syms, 2, true), ["Top"]);
+        assert_eq!(heads(src, &syms, 4, true), ["Top", "Sub"]);
+    }
+
+    #[test]
+    fn outline_filter_keeps_order_or_ranks() {
+        let syms = vec![sym("parse_header", 1, 0), sym("render", 5, 0), sym("parse", 9, 0)];
+        assert_eq!(outline_filter(&syms, ""), [0, 1, 2]);
+        let v = outline_filter(&syms, "parse");
+        assert_eq!(v.len(), 2);
+        assert!(v.contains(&0) && v.contains(&2));
+        assert!(outline_filter(&syms, "zzz").is_empty());
+    }
+
+    #[test]
+    fn final_newline() {
+        assert_eq!(with_final_newline("a\nb").as_deref(), Some("a\nb\n"));
+        assert_eq!(with_final_newline("a\n"), None);
+        assert_eq!(with_final_newline(""), None);
+    }
+
+    #[test]
+    fn indent_to_tabs_and_back() {
+        let src = "fn a() {\n    x();\n        y();\n      z();\n}";
+        let (t, _) = convert_indent(src, true, 4, (0, 0)).unwrap();
+        assert_eq!(t, "fn a() {\n\tx();\n\t\ty();\n\t  z();\n}");
+        let (s, _) = convert_indent(&t, false, 4, (0, 0)).unwrap();
+        assert_eq!(s, src);
+        assert!(convert_indent(src, false, 4, (0, 0)).is_none());
+        // A tab before spaces stops at the next tab stop.
+        assert_eq!(convert_indent("\t  x", false, 2, (0, 0)).unwrap().0, "    x");
+        // CRLF line ends stay.
+        assert_eq!(convert_indent("a\r\n    b\r\n", true, 4, (0, 0)).unwrap().0, "a\r\n\tb\r\n");
+    }
+
+    #[test]
+    fn indent_keeps_the_caret_on_its_text() {
+        let src = "a\n        bc";
+        // Caret before "c": line 1, column 9.
+        let caret = src.chars().count() - 1;
+        let (t, (x, y)) = convert_indent(src, true, 4, (caret, caret)).unwrap();
+        assert_eq!(t, "a\n\t\tbc");
+        assert_eq!((x, y), (t.chars().count() - 1, t.chars().count() - 1));
+        // A caret inside the old indent stays inside the new one.
+        let (_, (x, _)) = convert_indent(src, true, 4, (6, 6)).unwrap();
+        assert!(x <= 4);
+    }
+
+    #[test]
+    fn labels_and_cp1252() {
+        assert_eq!(indent_label("\t"), "Tab Size: 4");
+        assert_eq!(indent_label("  "), "Spaces: 2");
+        assert_eq!(encoding_label("utf-16le"), "UTF-16 LE");
+        assert_eq!(encoding_label("x-unknown"), "x-unknown");
+        for c in ['a', 'é', 'ÿ', '€', '™', 'Ÿ'] {
+            assert!(cp1252_has(c), "{c}");
+        }
+        for c in ['ệ', 'Đ', '中', '😀', '\u{80}'] {
+            assert!(!cp1252_has(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn zen_column() {
+        assert!((zen_width(3000.0, 14.0) - (14.0 * 0.6 * 120.0 + 100.0)).abs() < 0.01);
+        // Narrow windows keep clear of the exit button, but never below 360 px when there is room.
+        assert_eq!(zen_width(900.0, 14.0), 820.0);
+        assert_eq!(zen_width(300.0, 14.0), 300.0);
     }
 }
