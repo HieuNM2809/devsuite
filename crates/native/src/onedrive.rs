@@ -151,7 +151,7 @@ enum ReportKind {
 }
 
 /// Files with the same contents (same size and SHA-256).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct DupGroup {
     size: u64,
     items: Vec<Entry>,
