@@ -2,8 +2,10 @@
 //!
 //! Tools: case conversion (UPPER … CONSTANT_CASE), Vietnamese tools (remove accents, slugify,
 //! NFC / NFD for Vietnamese letters, TCVN3 (ABC) and VNI-Windows → Unicode), line tools (sort,
-//! reverse, dedupe, trim, prefix / suffix, numbering, shuffle), counts, find & replace (plain or
-//! regex) and a lorem ipsum generator (Latin and Vietnamese).
+//! reverse, dedupe / unique / count duplicates with an ignore-case option, trim, prefix / suffix,
+//! numbering, shuffle, word wrap at N columns), counts (with word frequencies and the longest
+//! line), find & replace (plain or regex, or keep / drop the matching lines, with match counts)
+//! and a lorem ipsum generator (Latin and Vietnamese).
 //!
 //! All transformations live in `ops` as pure functions with unit tests; the page only wires them
 //! to the panes. Inputs over `BIG` bytes are transformed on a worker thread.
@@ -565,6 +567,12 @@ pub mod ops {
         Affix,
         Number,
         Shuffle,
+        /// Only the lines that occur exactly once.
+        Unique,
+        /// Each distinct line once, with how many times it occurs, most frequent first.
+        CountDup,
+        /// Word wrap at `LineOpts::width` columns.
+        Wrap,
     }
 
     /// The lines of a text, without their line breaks; whether it ended with a line break.
@@ -586,12 +594,90 @@ pub mod ops {
         pub suffix: &'a str,
         pub start: i64,
         pub seed: u64,
+        /// Dedupe, Unique and CountDup compare lines ignoring case and the spaces around them.
+        pub loose: bool,
+        /// The wrap width in characters (at least 1).
+        pub width: usize,
+    }
+
+    /// The key two lines are compared by when looking for duplicates.
+    fn dup_key(l: &str, loose: bool) -> String {
+        if loose { l.trim().to_lowercase() } else { l.to_string() }
+    }
+
+    /// Word-wraps one line at `width` characters: breaks at spaces, cuts words longer than the
+    /// width, keeps the line's leading indentation on every piece.
+    pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+        let width = width.max(1);
+        let body = line.trim_start();
+        let indent: String = line[..line.len() - body.len()].to_string();
+        let room = width.saturating_sub(indent.chars().count()).max(1);
+        if body.chars().count() <= room {
+            return vec![line.trim_end().to_string()];
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_n = 0;
+        for word in body.split_whitespace() {
+            let mut w: Vec<char> = word.chars().collect();
+            // A word longer than the room is cut into pieces.
+            while w.len() > room {
+                if cur_n > 0 {
+                    out.push(std::mem::take(&mut cur));
+                    cur_n = 0;
+                }
+                out.push(w.drain(..room).collect());
+            }
+            if w.is_empty() {
+                continue;
+            }
+            let need = if cur_n == 0 { w.len() } else { cur_n + 1 + w.len() };
+            if need > room {
+                out.push(std::mem::take(&mut cur));
+                cur_n = 0;
+            }
+            if cur_n > 0 {
+                cur.push(' ');
+                cur_n += 1;
+            }
+            cur.extend(w.iter());
+            cur_n += w.len();
+        }
+        if cur_n > 0 {
+            out.push(cur);
+        }
+        out.into_iter().map(|l| format!("{indent}{l}")).collect()
     }
 
     pub fn line_tool(s: &str, op: Lines, o: &LineOpts) -> String {
         let (lines, end) = lines_of(s);
         let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         match op {
+            Lines::Unique => {
+                let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                for l in &v {
+                    *n.entry(dup_key(l, o.loose)).or_default() += 1;
+                }
+                v.retain(|l| n.get(&dup_key(l, o.loose)) == Some(&1));
+            }
+            Lines::CountDup => {
+                // First spelling of each line, its count, and where it first appeared.
+                let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                let mut rows: Vec<(String, usize)> = Vec::new();
+                for l in &v {
+                    match seen.get(&dup_key(l, o.loose)) {
+                        Some(&i) => rows[i].1 += 1,
+                        None => {
+                            seen.insert(dup_key(l, o.loose), rows.len());
+                            rows.push((l.clone(), 1));
+                        }
+                    }
+                }
+                rows.sort_by(|a, b| b.1.cmp(&a.1));
+                let width = rows.first().map_or(1, |r| r.1.to_string().len());
+                v = rows.into_iter().map(|(l, n)| format!("{n:>width$}\t{l}")).collect();
+            }
+            Lines::Wrap => v = v.iter().flat_map(|l| wrap_line(l, o.width)).collect(),
             Lines::SortAz => v.sort_by(|a, b| coll_cmp(a, b)),
             Lines::SortZa => v.sort_by(|a, b| coll_cmp(b, a)),
             Lines::Natural => v.sort_by(|a, b| natural_cmp(a, b)),
@@ -599,7 +685,7 @@ pub mod ops {
             Lines::Reverse => v.reverse(),
             Lines::Dedupe => {
                 let mut seen = std::collections::HashSet::new();
-                v.retain(|l| seen.insert(l.clone()));
+                v.retain(|l| seen.insert(dup_key(l, o.loose)));
             }
             Lines::RemoveEmpty => v.retain(|l| !l.trim().is_empty()),
             Lines::Trim => v = v.iter().map(|l| l.trim().to_string()).collect(),
@@ -726,14 +812,88 @@ pub mod ops {
         if f.find.is_empty() {
             return Ok((s.to_string(), 0));
         }
+        let re = find_regex(f)?;
+        let n = re.find_iter(s).count();
+        let out = if f.regex { re.replace_all(s, f.replace) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
+        Ok((out.into_owned(), n))
+    }
+
+    fn find_regex(f: &Find) -> Result<regex::Regex, String> {
         let mut pat = if f.regex { f.find.to_string() } else { regex::escape(f.find) };
         if f.whole_word {
             pat = format!(r"\b(?:{pat})\b");
         }
-        let re = regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).size_limit(1 << 23).build().map_err(|e| e.to_string())?;
-        let n = re.find_iter(s).count();
-        let out = if f.regex { re.replace_all(s, f.replace) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
-        Ok((out.into_owned(), n))
+        regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).size_limit(1 << 23).build().map_err(|e| e.to_string())
+    }
+
+    /// What the find tool does with the matches.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum FindMode {
+        #[default]
+        Replace,
+        /// Keep only the lines with a match (like grep).
+        KeepLines,
+        /// Drop the lines with a match (like grep -v).
+        DropLines,
+    }
+
+    /// How many matches there are and on how many lines.
+    pub fn match_counts(s: &str, f: &Find) -> Result<(usize, usize), String> {
+        if f.find.is_empty() {
+            return Ok((0, 0));
+        }
+        let re = find_regex(f)?;
+        let mut n = 0;
+        let mut lines = 0;
+        for l in s.lines() {
+            let k = re.find_iter(l).count();
+            n += k;
+            lines += usize::from(k > 0);
+        }
+        Ok((n, lines))
+    }
+
+    /// The lines with a match (`keep`) or without one; and how many lines are left.
+    pub fn filter_lines(s: &str, f: &Find, keep: bool) -> Result<(String, usize), String> {
+        if f.find.is_empty() {
+            return Ok((s.to_string(), s.lines().count()));
+        }
+        let re = find_regex(f)?;
+        let (lines, end) = lines_of(s);
+        let v: Vec<String> = lines.into_iter().filter(|l| re.is_match(l) == keep).map(str::to_string).collect();
+        let n = v.len();
+        Ok((join(v, end), n))
+    }
+
+    // ---------- more counts ----------
+
+    /// The most frequent words (lower-cased, at least two letters), most frequent first; ties in
+    /// alphabetical order.
+    pub fn top_words(s: &str, n: usize) -> Vec<(String, usize)> {
+        let mut m: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for w in s.split(|c: char| !(c.is_alphanumeric() || is_mark(c) || c == '\'' || c == '’')) {
+            let w = w.trim_matches(|c| c == '\'' || c == '’');
+            if w.chars().count() >= 2 && w.chars().any(char::is_alphabetic) {
+                *m.entry(w.to_lowercase()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<(String, usize)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| coll_cmp(&a.0, &b.0)));
+        v.truncate(n);
+        v
+    }
+
+    /// The longest line: its 1-based number and its length in characters (0, 0 for no text).
+    pub fn longest_line(s: &str) -> (usize, usize) {
+        s.lines().enumerate().map(|(i, l)| (i + 1, l.chars().count())).fold((0, 0), |best, x| if x.1 > best.1 { x } else { best })
+    }
+
+    /// Distinct words (case ignored) and the average word length in characters.
+    pub fn word_shape(s: &str) -> (usize, f64) {
+        let words: Vec<&str> = s.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+        let distinct: std::collections::HashSet<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let avg = if words.is_empty() { 0.0 } else { words.iter().map(|w| w.chars().count()).sum::<usize>() as f64 / words.len() as f64 };
+        (distinct.len(), avg)
     }
 
     // ---------- lorem ipsum ----------
@@ -965,7 +1125,66 @@ pub mod ops {
         }
 
         fn lo() -> LineOpts<'static> {
-            LineOpts { prefix: "- ", suffix: ";", start: 1, seed: 7 }
+            LineOpts { prefix: "- ", suffix: ";", start: 1, seed: 7, loose: false, width: 10 }
+        }
+
+        #[test]
+        fn unique_count_and_loose_dedupe() {
+            let s = "Táo\ncam\n táo \nCam\ncam\nnho\n";
+            assert_eq!(line_tool(s, Lines::Unique, &lo()), "Táo\n táo \nCam\nnho\n");
+            let loose = LineOpts { loose: true, ..lo() };
+            assert_eq!(line_tool(s, Lines::Unique, &loose), "nho\n");
+            assert_eq!(line_tool(s, Lines::Dedupe, &loose), "Táo\ncam\nnho\n");
+            assert_eq!(line_tool(s, Lines::Dedupe, &lo()), "Táo\ncam\n táo \nCam\nnho\n");
+            assert_eq!(line_tool(s, Lines::CountDup, &loose), "3\tcam\n2\tTáo\n1\tnho\n");
+            assert_eq!(line_tool(s, Lines::CountDup, &lo()), "2\tcam\n1\tTáo\n1\t táo \n1\tCam\n1\tnho\n");
+            let many: String = (0..12).map(|_| "x\n").collect::<String>() + "y\n";
+            assert_eq!(line_tool(&many, Lines::CountDup, &lo()), "12\tx\n 1\ty\n");
+            assert_eq!(line_tool("", Lines::CountDup, &lo()), "");
+        }
+
+        #[test]
+        fn wrapping() {
+            assert_eq!(wrap_line("xin chào thế giới đẹp", 10), vec!["xin chào", "thế giới", "đẹp"]);
+            assert_eq!(wrap_line("ngắn", 10), vec!["ngắn"]);
+            assert_eq!(wrap_line("", 10), vec![""]);
+            // Long words are cut; the indentation is kept on every piece.
+            assert_eq!(wrap_line("abcdefghijkl mn", 5), vec!["abcde", "fghij", "kl mn"]);
+            assert_eq!(wrap_line("    một hai ba bốn", 12), vec!["    một hai", "    ba bốn"]);
+            assert_eq!(wrap_line("a b", 0), vec!["a", "b"]);
+            let o = LineOpts { width: 8, ..lo() };
+            assert_eq!(line_tool("one two three\n\nfour\n", Lines::Wrap, &o), "one two\nthree\n\nfour\n");
+            assert!(line_tool(&"từ ".repeat(200), Lines::Wrap, &LineOpts { width: 40, ..lo() }).lines().all(|l| l.chars().count() <= 40));
+        }
+
+        #[test]
+        fn line_filters_and_match_counts() {
+            let s = "error: a\nok\nERROR b error\n";
+            let f = Find { ignore_case: true, ..fr("error", "") };
+            assert_eq!(match_counts(s, &f).unwrap(), (3, 2));
+            assert_eq!(filter_lines(s, &f, true).unwrap(), ("error: a\nERROR b error\n".into(), 2));
+            assert_eq!(filter_lines(s, &f, false).unwrap(), ("ok\n".into(), 1));
+            let re = Find { regex: true, ..fr(r"^\w+$", "") };
+            assert_eq!(filter_lines(s, &re, true).unwrap().0, "ok\n");
+            assert_eq!(match_counts(s, &fr("", "")).unwrap(), (0, 0));
+            assert!(filter_lines(s, &Find { regex: true, ..fr("(", "") }, true).is_err());
+        }
+
+        #[test]
+        fn word_frequencies_and_shapes() {
+            let s = "Hà Nội, hà nội và Huế. Huế đẹp; a a a! It's it's";
+            let top = top_words(s, 3);
+            assert_eq!(top[0], ("hà".to_string(), 2));
+            assert!(top.iter().all(|w| w.0 != "a"));
+            assert!(top_words(s, 10).contains(&("it's".to_string(), 2)));
+            assert_eq!(top_words("", 5), vec![]);
+            assert_eq!(longest_line("ab\nabcd\nabc"), (2, 4));
+            assert_eq!(longest_line(""), (0, 0));
+            assert_eq!(longest_line("ệệệ\nabc"), (1, 3));
+            let (distinct, avg) = word_shape("Mèo mèo chó!");
+            assert_eq!(distinct, 2);
+            assert!((avg - 3.0).abs() < 1e-9);
+            assert_eq!(word_shape("  "), (0, 0.0));
         }
 
         #[test]
@@ -1113,6 +1332,10 @@ struct Opts {
     lorem_count: u32,
     lorem_classic: bool,
     lorem_seed: u64,
+    /// Duplicate line tools ignore case and surrounding spaces.
+    line_loose: bool,
+    wrap_width: u32,
+    find_mode: ops::FindMode,
 }
 
 impl Default for Opts {
@@ -1136,6 +1359,9 @@ impl Default for Opts {
             lorem_count: 3,
             lorem_classic: true,
             lorem_seed: 1,
+            line_loose: false,
+            wrap_width: 80,
+            find_mode: ops::FindMode::Replace,
         }
     }
 }
@@ -1159,11 +1385,29 @@ fn run(o: &Opts, input: &str) -> Outcome {
             Viet::Tcvn3 => ops::tcvn3_to_unicode(input),
             Viet::Vni => ops::vni_to_unicode(input),
         },
-        Cat::Lines => ops::line_tool(input, o.lines, &ops::LineOpts { prefix: &o.prefix, suffix: &o.suffix, start: o.start, seed: o.shuffle_seed }),
+        Cat::Lines => {
+            let lo = ops::LineOpts { prefix: &o.prefix, suffix: &o.suffix, start: o.start, seed: o.shuffle_seed, loose: o.line_loose, width: o.wrap_width.clamp(1, 10_000) as usize };
+            ops::line_tool(input, o.lines, &lo)
+        }
         Cat::Find => {
             let f = ops::Find { find: &o.find, replace: &o.replace, regex: o.regex, ignore_case: o.ignore_case, whole_word: o.whole_word };
-            return match ops::find_replace(input, &f) {
-                Ok((text, n)) => Outcome { text, note: (!o.find.is_empty()).then(|| tf(format!("{n} chỗ khớp"))), error: None },
+            let counts = match ops::match_counts(input, &f) {
+                Ok(c) => c,
+                Err(e) => return Outcome { text: String::new(), note: None, error: Some(first_line(&e)) },
+            };
+            let note = |extra: Option<usize>| {
+                (!o.find.is_empty()).then(|| match extra {
+                    None => tf(format!("{} chỗ khớp trên {} dòng", counts.0, counts.1)),
+                    Some(k) => tf(format!("{} chỗ khớp trên {} dòng · còn {} dòng", counts.0, counts.1, k)),
+                })
+            };
+            let r = match o.find_mode {
+                ops::FindMode::Replace => ops::find_replace(input, &f).map(|(text, _)| (text, None)),
+                ops::FindMode::KeepLines => ops::filter_lines(input, &f, true).map(|(text, k)| (text, Some(k))),
+                ops::FindMode::DropLines => ops::filter_lines(input, &f, false).map(|(text, k)| (text, Some(k))),
+            };
+            return match r {
+                Ok((text, k)) => Outcome { text, note: note(k), error: None },
                 Err(e) => Outcome { text: String::new(), note: None, error: Some(first_line(&e)) },
             };
         }
@@ -1195,7 +1439,7 @@ fn save_opts(o: &Opts) {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
-        let _ = std::fs::write(saved_path(), t);
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 
@@ -1215,14 +1459,31 @@ pub struct State {
     saved: Opts,
     /// The counts of the input, for the input generation they were taken at.
     in_stats: (u64, ops::Stats),
+    /// The Stats tab's word frequencies and shapes, for the input generation they were taken at.
+    in_extra: Option<(u64, Extra)>,
     /// The output pane's count line, taken whenever the output changes.
     out_info: String,
+}
+
+/// The counts the Stats tab adds to `ops::Stats`.
+#[derive(Clone, Default)]
+struct Extra {
+    top: Vec<(String, usize)>,
+    /// (line number, characters).
+    longest: (usize, usize),
+    distinct: usize,
+    avg_word: f64,
+}
+
+fn extra_of(s: &str) -> Extra {
+    let (distinct, avg_word) = ops::word_shape(s);
+    Extra { top: ops::top_words(s, 10), longest: ops::longest_line(s), distinct, avg_word }
 }
 
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), out_info: String::new() }
+        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new() }
     }
 }
 
@@ -1242,6 +1503,9 @@ impl State {
     fn refresh(&mut self, ctx: &egui::Context) {
         if self.in_stats.0 != self.gen {
             self.in_stats = (self.gen, ops::stats(&self.input));
+        }
+        if self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen) {
+            self.in_extra = Some((self.gen, extra_of(&self.input)));
         }
         if let Some((key, rx)) = &self.job {
             match rx.try_recv() {
@@ -1320,7 +1584,7 @@ impl State {
 
     fn output_text(&self) -> String {
         if self.opts.cat == Cat::Stats {
-            stats_report(&self.in_stats.1)
+            stats_report(&self.in_stats.1, self.in_extra.as_ref().filter(|e| e.0 == self.gen).map(|e| &e.1))
         } else {
             self.out.text.clone()
         }
@@ -1428,12 +1692,38 @@ impl State {
             (L::Affix, t("Tiền tố/hậu tố")),
             (L::Number, t("Đánh số")),
             (L::Shuffle, t("Xáo trộn")),
+            (L::Unique, t("Chỉ dòng không trùng")),
+            (L::CountDup, t("Đếm lần xuất hiện")),
+            (L::Wrap, t("Ngắt dòng")),
         ] {
-            if chip(ui, p, l, self.opts.lines == v).clicked() {
+            let tip = match v {
+                L::Unique => t("Chỉ giữ những dòng xuất hiện đúng một lần"),
+                L::CountDup => t("Mỗi dòng một lần kèm số lần xuất hiện, nhiều nhất trước"),
+                L::Wrap => t("Ngắt dòng dài ở N ký tự, giữ thụt đầu dòng"),
+                _ => "",
+            };
+            let r = chip(ui, p, l, self.opts.lines == v);
+            let r = if tip.is_empty() { r } else { r.on_hover_text(tip) };
+            if r.clicked() {
                 self.opts.lines = v;
             }
         }
+        if matches!(self.opts.lines, L::Dedupe | L::Unique | L::CountDup) {
+            ui.end_row();
+            ui.checkbox(&mut self.opts.line_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối"));
+        }
         match self.opts.lines {
+            L::Wrap => {
+                ui.end_row();
+                ui.label(RichText::new(t("Độ rộng")).color(p.fg2));
+                ui.add_sized([70.0, 30.0], egui::DragValue::new(&mut self.opts.wrap_width).range(1..=10_000).speed(0.3));
+                ui.label(RichText::new(t("ký tự")).color(p.fg2));
+                for w in [40u32, 72, 80, 100, 120] {
+                    if chip(ui, p, &w.to_string(), self.opts.wrap_width == w).clicked() {
+                        self.opts.wrap_width = w;
+                    }
+                }
+            }
             L::Affix => {
                 ui.end_row();
                 ui.label(RichText::new(t("Tiền tố")).color(p.fg2));
@@ -1460,9 +1750,18 @@ impl State {
         let w = ((ui.available_width() - 60.0) / 2.0).clamp(140.0, 280.0);
         ui.label(RichText::new(t("Tìm")).color(p.fg2));
         field(ui, &mut self.opts.find, w, if self.opts.regex { r"(\d+)-(\w+)" } else { t("Chuỗi cần tìm") });
-        ui.label(RichText::new(t("Thay bằng")).color(p.fg2));
-        field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
+        let replacing = self.opts.find_mode == ops::FindMode::Replace;
+        ui.add_enabled_ui(replacing, |ui| {
+            ui.label(RichText::new(t("Thay bằng")).color(p.fg2));
+            field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
+        });
         ui.end_row();
+        kit::seg(
+            ui,
+            p,
+            &mut self.opts.find_mode,
+            &[(ops::FindMode::Replace, t("Thay thế")), (ops::FindMode::KeepLines, t("Giữ dòng khớp")), (ops::FindMode::DropLines, t("Bỏ dòng khớp"))],
+        );
         ui.checkbox(&mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
         ui.checkbox(&mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
         ui.checkbox(&mut self.opts.whole_word, t("Nguyên từ"));
@@ -1533,6 +1832,7 @@ impl State {
             let mut swap = false;
             let can_swap = !stats && self.job.is_none() && !self.out.text.is_empty();
             pane_head(ui, p, title, &info, |ui| {
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
                 copy = kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked();
                 if !stats {
                     swap = ui.add_enabled_ui(can_swap, |ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).inner.clicked();
@@ -1545,7 +1845,8 @@ impl State {
                 self.swap();
             }
             if stats {
-                stats_grid(ui, p, &self.in_stats.1);
+                let extra = self.in_extra.as_ref().map(|e| e.1.clone()).unwrap_or_default();
+                stats_grid(ui, p, &self.in_stats.1, &extra);
             } else if self.job.is_some() && self.done.as_ref().is_none_or(|d| d.0 != self.gen) && self.out.text.is_empty() {
                 kit::loading(ui, p, t("Đang xử lý…"));
             } else if let Some(e) = &self.out.error {
@@ -1598,8 +1899,8 @@ fn count_line(st: &ops::Stats) -> String {
     tf(format!("{} ký tự · {} dòng", st.chars, st.lines))
 }
 
-fn stats_report(st: &ops::Stats) -> String {
-    [
+fn stats_report(st: &ops::Stats, extra: Option<&Extra>) -> String {
+    let mut out = vec![
         tf(format!("Ký tự: {}", st.chars)),
         tf(format!("Ký tự (không khoảng trắng): {}", st.chars_no_space)),
         tf(format!("Từ: {}", st.words)),
@@ -1609,22 +1910,35 @@ fn stats_report(st: &ops::Stats) -> String {
         tf(format!("Byte (UTF-8): {}", st.bytes)),
         tf(format!("Thời gian đọc: {}", tf(ops::duration_vi(st.reading_secs)))),
         tf(format!("Thời gian nói: {}", tf(ops::duration_vi(st.speaking_secs)))),
-    ]
-    .join("\n")
+    ];
+    if let Some(x) = extra {
+        out.push(tf(format!("Từ khác nhau: {}", x.distinct)));
+        out.push(tf(format!("Độ dài từ trung bình: {:.1}", x.avg_word)));
+        out.push(tf(format!("Dòng dài nhất: dòng {} ({} ký tự)", x.longest.0, x.longest.1)));
+        if !x.top.is_empty() {
+            out.push(tf(format!("Từ dùng nhiều nhất: {}", x.top.iter().map(|(w, n)| format!("{w} ({n})")).collect::<Vec<_>>().join(", "))));
+        }
+    }
+    out.join("\n")
 }
 
 /// The counts as cards that flow into as many columns as fit.
-fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats) {
+fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
+    let longest_label = if x.longest.0 > 0 { tf(format!("Dòng dài nhất (dòng {})", x.longest.0)) } else { t("Dòng dài nhất").to_string() };
+    let avg = if x.distinct == 0 { "0".to_string() } else { format!("{:.1}", x.avg_word) };
     let cards = [
         (st.chars.to_string(), t("Ký tự")),
         (st.chars_no_space.to_string(), t("Không khoảng trắng")),
         (st.words.to_string(), t("Từ")),
+        (x.distinct.to_string(), t("Từ khác nhau")),
         (st.sentences.to_string(), t("Câu")),
         (st.lines.to_string(), t("Dòng")),
         (st.paragraphs.to_string(), t("Đoạn")),
         (st.bytes.to_string(), t("Byte UTF-8")),
         (tf(ops::duration_vi(st.reading_secs)), t("Thời gian đọc")),
         (tf(ops::duration_vi(st.speaking_secs)), t("Thời gian nói")),
+        (avg, t("Độ dài từ trung bình")),
+        (tf(format!("{} ký tự", x.longest.1)), longest_label.as_str()),
     ];
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.available_width();
@@ -1642,7 +1956,30 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats) {
             });
             ui.add_space(8.0);
         }
+        if !x.top.is_empty() {
+            ui.label(RichText::new(t("Từ dùng nhiều nhất")).size(13.0).family(crate::theme::semibold()).color(p.fg));
+            ui.add_space(4.0);
+            let max = x.top.first().map_or(1, |t| t.1).max(1) as f32;
+            for (word, n) in &x.top {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(24.0);
+                    let lw = (w * 0.3).clamp(80.0, 200.0);
+                    ui.allocate_ui_with_layout(egui::vec2(lw, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(lw);
+                        ui.add(egui::Label::new(RichText::new(word).monospace().color(p.fg)).truncate());
+                    });
+                    let bw = (ui.available_width() - 60.0).max(20.0);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(bw, 10.0), Sense::hover());
+                    ui.painter().rect_filled(r, 4.0, p.bg3);
+                    let fill = egui::Rect::from_min_size(r.min, egui::vec2((r.width() * *n as f32 / max).max(4.0), r.height()));
+                    ui.painter().rect_filled(fill, 4.0, p.accent);
+                    ui.label(RichText::new(n.to_string()).size(12.0).color(p.fg2));
+                });
+            }
+            ui.add_space(8.0);
+        }
         ui.label(RichText::new(t("Thời gian đọc tính 200 từ/phút, thời gian nói 130 từ/phút.")).size(11.5).color(p.fg3));
+        ui.label(RichText::new(t("Từ dùng nhiều nhất: từ có từ 2 chữ cái, không phân biệt hoa/thường.")).size(11.5).color(p.fg3));
     });
 }
 
@@ -1737,9 +2074,24 @@ mod tests {
         let r = run(&o, "aAa");
         assert_eq!(r.text, "bbb");
         assert!(r.note.is_some());
+        o.find_mode = ops::FindMode::KeepLines;
+        let r = run(&o, "a1\nb2\nA3\n");
+        assert_eq!(r.text, "a1\nA3\n");
+        assert!(r.note.as_deref().is_some_and(|n| n.contains('2')));
+        o.find_mode = ops::FindMode::DropLines;
+        assert_eq!(run(&o, "a1\nb2\nA3\n").text, "b2\n");
         o.regex = true;
         o.find = "[".into();
         assert!(run(&o, "x").error.is_some());
+        o.cat = Cat::Lines;
+        o.lines = ops::Lines::Wrap;
+        o.wrap_width = 5;
+        assert_eq!(run(&o, "aaa bbb").text, "aaa\nbbb");
+        o.wrap_width = 0;
+        assert_eq!(run(&o, "ab").text, "a\nb");
+        o.lines = ops::Lines::Unique;
+        o.line_loose = true;
+        assert_eq!(run(&o, "X\nx \ny").text, "y");
         o.cat = Cat::Lorem;
         assert!(!run(&o, "").text.is_empty());
     }

@@ -1,8 +1,11 @@
 //! Toolbox page "Thời gian & mã": a timestamp converter with a live clock (Unix seconds / ms / µs /
-//! ns detected by size, ISO 8601, RFC 2822, local and UTC time, relative time), the difference
-//! between two times and adding a duration, a cron explainer (5 or 6 fields, described in words,
-//! the next 10 runs) and generators: UUID v4 / v7, passwords with their entropy, random strings
-//! and numbers. Random bytes come from the OS CSPRNG. Settings go to native-tb-time.json.
+//! ns detected by size, ISO 8601, RFC 2822, written-out dates, relative inputs like "3 days ago",
+//! local and UTC time, relative time, ISO week), a world clock of chosen cities (with US / EU /
+//! AU / NZ daylight saving), the difference between two times (working days, optionally without
+//! Vietnamese public holidays from the lunar calendar) and adding a duration, a cron explainer
+//! (5 or 6 fields, described in words, the next 5–50 runs) and generators: UUID v4 / v7,
+//! passwords with their entropy, random strings and numbers. Random bytes come from the OS
+//! CSPRNG. Settings go to native-tb-time.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -69,6 +72,12 @@ struct Saved {
     rand_charset: String,
     rand_min: i64,
     rand_max: i64,
+    /// The world clock's cities (ids from `CITIES`), in the order shown.
+    clocks: Vec<String>,
+    /// Working days also skip Vietnamese public holidays.
+    vn_holidays: bool,
+    /// How many cron runs to list.
+    cron_n: usize,
 }
 
 impl Default for Saved {
@@ -92,6 +101,9 @@ impl Default for Saved {
             rand_charset: "abc123".into(),
             rand_min: 1,
             rand_max: 100,
+            clocks: ["hanoi", "tokyo", "london", "newyork"].map(String::from).to_vec(),
+            vn_holidays: true,
+            cron_n: 10,
         }
     }
 }
@@ -110,7 +122,7 @@ fn store_saved(s: &Saved) {
         return;
     }
     if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(saved_path(), t);
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 
@@ -126,7 +138,7 @@ pub struct State {
     add_base: String,
     add_dur: String,
     add_sub: bool,
-    cron_cache: Option<(String, Zone, Result<Cron, CronError>, Vec<DateTime<FixedOffset>>)>,
+    cron_cache: Option<(String, Zone, usize, Result<Cron, CronError>, Vec<DateTime<FixedOffset>>)>,
     uuids: Vec<[u8; 16]>,
     uuid_key: Option<(bool, usize)>,
     uuid_text: Vec<String>,
@@ -135,6 +147,8 @@ pub struct State {
     pw_key: Option<(PwOpts, usize)>,
     rands: Vec<String>,
     rand_key: String,
+    /// The world clock shows the converter's moment instead of now.
+    clock_at_input: bool,
 }
 
 impl Default for State {
@@ -160,6 +174,7 @@ impl Default for State {
             pw_key: None,
             rands: Vec::new(),
             rand_key: String::new(),
+            clock_at_input: false,
         }
     }
 }
@@ -374,7 +389,12 @@ impl State {
             kv(ui, p, t("Unix (giây)"), &now.timestamp().to_string());
             kv(ui, p, t("Unix (mili giây)"), &now.timestamp_millis().to_string());
             kv(ui, p, "ISO 8601 (UTC)", &now.to_rfc3339_opts(SecondsFormat::Secs, true));
+            let iw = z.iso_week();
+            kv(ui, p, t("Tuần ISO · ngày trong năm"), &format!("{}-W{:02}-{} · {}", iw.year(), iw.week(), z.weekday().number_from_monday(), z.ordinal()));
         });
+
+        let typed = parse_instant(&self.input, now, zone).ok().map(|x| x.0);
+        self.world_clock(ui, p, en, now, typed);
 
         card(ui, p, |ui| {
             head(ui, p, t("Chuyển đổi"), |_| {});
@@ -385,7 +405,7 @@ impl State {
             if self.input.trim().is_empty() {
                 ui.label(RichText::new(t("Ví dụ (bấm để thử):")).size(12.0).color(p.fg3));
                 ui.horizontal_wrapped(|ui| {
-                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00"] {
+                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", "hôm qua", "+2h 30m", "14:30"] {
                         if kit::btn(ui, p, "", ex).clicked() {
                             self.input = ex.into();
                         }
@@ -410,6 +430,93 @@ impl State {
             for (k, v) in stamp_rows(dt, now, zone, en) {
                 kv(ui, p, &k, &v);
             }
+        });
+    }
+
+    /// The world clock: the chosen cities at this moment, or at the converter's moment.
+    fn world_clock(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool, now: DateTime<Utc>, typed: Option<DateTime<Utc>>) {
+        let at_input = self.clock_at_input && typed.is_some();
+        let when = if at_input { typed.unwrap_or(now) } else { now };
+        let base_date = in_zone(when, self.s.zone).date_naive();
+        card(ui, p, |ui| {
+            head(ui, p, t("Giờ thế giới"), |ui| {
+                let mut add = None;
+                egui::ComboBox::from_id_salt("tb-time-add-city").width(190.0).selected_text(t("Thêm thành phố…")).show_ui(ui, |ui| {
+                    for c in CITIES.iter().filter(|c| !self.s.clocks.iter().any(|x| x == c.id)) {
+                        let (off, _) = city_offset(c, when);
+                        if ui.selectable_label(false, format!("{}  ·  {}", if en { c.en } else { c.vi }, offset_label(off))).clicked() {
+                            add = Some(c.id.to_string());
+                        }
+                    }
+                });
+                if let Some(id) = add {
+                    self.s.clocks.push(id);
+                }
+                ui.add_enabled_ui(typed.is_some(), |ui| {
+                    kit::seg(ui, p, &mut self.clock_at_input, &[(false, t("Bây giờ")), (true, t("Thời điểm đã nhập"))]);
+                })
+                .response
+                .on_disabled_hover_text(t("Nhập một thời điểm ở ô Chuyển đổi để xem nó ở các thành phố"));
+            });
+            if self.s.clocks.is_empty() {
+                status(ui, "info", p.fg3, t("Chưa chọn thành phố nào. Dùng \"Thêm thành phố…\" ở trên."));
+                return;
+            }
+            let mut remove = None;
+            let mut up = None;
+            let n = self.s.clocks.len();
+            for (i, id) in self.s.clocks.iter().enumerate() {
+                let Some(c) = city_by_id(id) else { continue };
+                let (off, dst) = city_offset(c, when);
+                let local = when.with_timezone(&FixedOffset::east_opt(off * 60).unwrap_or(FixedOffset::east_opt(0).unwrap()));
+                let shift = day_shift(base_date, local.date_naive());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    let w = ui.available_width();
+                    let name_w = (w * 0.32).clamp(110.0, 240.0);
+                    cell(ui, name_w, RichText::new(if en { c.en } else { c.vi }).color(p.fg));
+                    cell(ui, 96.0, RichText::new(local.format("%H:%M:%S").to_string()).monospace().size(16.0).color(p.fg));
+                    let date = if en { local.format("%a %Y-%m-%d").to_string() } else { format!("{} {}", weekday_name(local.weekday(), false), local.format("%d/%m")) };
+                    let day = match shift {
+                        0 => String::new(),
+                        -1 => format!(" · {}", t("Hôm qua")),
+                        1 => format!(" · {}", t("Ngày mai")),
+                        n => format!(" · {}", tf(format!("{n:+} ngày"))),
+                    };
+                    let rest = (ui.available_width() - 72.0).max(60.0);
+                    let wide = rest > 260.0;
+                    let date_w = if wide { rest - 130.0 } else { rest };
+                    cell(ui, date_w, RichText::new(format!("{date}{day}")).size(12.5).color(if shift == 0 { p.fg2 } else { p.accent }));
+                    if wide {
+                        let lab = if dst { format!("{} · DST", offset_label(off)) } else { offset_label(off) };
+                        ui.allocate_ui_with_layout(egui::vec2(126.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(126.0);
+                            let r = ui.add(egui::Label::new(RichText::new(lab).size(11.5).color(p.fg3)).truncate());
+                            if dst {
+                                r.on_hover_text(t("Đang theo giờ mùa hè"));
+                            }
+                        });
+                    }
+                    if i > 0 {
+                        if kit::icon_btn(ui, p, "chevron-up", t("Đưa lên")).clicked() {
+                            up = Some(i);
+                        }
+                    } else if n > 1 {
+                        ui.add_space(30.0);
+                    }
+                    if kit::icon_btn(ui, p, "close", t("Bỏ thành phố")).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.s.clocks.remove(i);
+            }
+            if let Some(i) = up {
+                self.s.clocks.swap(i, i - 1);
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new(t("Giờ mùa hè (DST) theo quy tắc hiện hành của Mỹ, EU, Úc và New Zealand; ngày lệch so với múi giờ đã chọn.")).size(11.5).color(p.fg3));
         });
     }
 
@@ -443,13 +550,19 @@ impl State {
                         }
                     }
                     ui.add_space(4.0);
-                    if kit::btn(ui, p, "swap", t("Đổi chỗ")).clicked() {
-                        std::mem::swap(&mut self.diff_a, &mut self.diff_b);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if kit::btn(ui, p, "swap", t("Đổi chỗ")).clicked() {
+                            std::mem::swap(&mut self.diff_a, &mut self.diff_b);
+                        }
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.s.vn_holidays, t("Trừ ngày lễ Việt Nam"))
+                            .on_hover_text(t("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 1–2/9. Không tính ngày nghỉ bù và lịch hoán đổi hằng năm."));
+                    });
                 });
                 let [Some(a), Some(b)] = parsed else { return };
+                let vn = self.s.vn_holidays;
                 card(ui, p, |ui| {
-                    let rows = diff_rows(a, b, zone, en);
+                    let rows = diff_rows(a, b, zone, en, vn);
                     head(ui, p, t("Chênh lệch"), |ui| {
                         if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
                             copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
@@ -459,6 +572,9 @@ impl State {
                         kv(ui, p, k, v);
                     }
                 });
+                if vn {
+                    holiday_card(ui, p, en, in_zone(a, zone).date_naive(), in_zone(b, zone).date_naive());
+                }
             }
             DiffMode::Add => {
                 let mut base = None;
@@ -538,16 +654,18 @@ impl State {
         });
 
         // Parse when the text or zone changes; find the runs again once the first one has passed.
+        let count = cron_count(self.s.cron_n);
         let stale = match &self.cron_cache {
-            Some((e, z, _, runs)) => *e != self.s.cron || *z != zone || runs.first().is_some_and(|r| r.with_timezone(&Utc) <= now),
+            Some((e, z, n, _, runs)) => *e != self.s.cron || *z != zone || *n != count || runs.first().is_some_and(|r| r.with_timezone(&Utc) <= now),
             None => true,
         };
         if stale {
             let parsed = parse_cron(&self.s.cron);
-            let runs = parsed.as_ref().map(|c| runs_in(c, now, zone)).unwrap_or_default();
-            self.cron_cache = Some((self.s.cron.clone(), zone, parsed, runs));
+            let runs = parsed.as_ref().map(|c| runs_in(c, now, zone, count)).unwrap_or_default();
+            self.cron_cache = Some((self.s.cron.clone(), zone, count, parsed, runs));
         }
-        let Some((_, _, parsed, runs)) = &self.cron_cache else { return };
+        let mut new_count = count;
+        let Some((_, _, _, parsed, runs)) = &self.cron_cache else { return };
         let c = match parsed {
             Ok(c) => c,
             Err(e) => {
@@ -594,6 +712,8 @@ impl State {
                 if !lines.is_empty() && kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
                     copy(ui.ctx(), &lines.join("\n"));
                 }
+                kit::seg(ui, p, &mut new_count, &[(5, "5"), (10, "10"), (20, "20"), (50, "50")]);
+                ui.label(RichText::new(t("Số lần:")).size(12.0).color(p.fg3));
             });
             ui.label(RichText::new(tf(format!("Theo {}", zone_label(zone)))).size(11.5).color(p.fg3));
             ui.add_space(4.0);
@@ -615,6 +735,7 @@ impl State {
                 });
             }
         });
+        self.s.cron_n = new_count;
         card(ui, p, |ui| {
             let (open, _) = kit::section(ui, p, "tb-time-cron-help", t("Cú pháp"), 0, false, None);
             if open {
@@ -902,12 +1023,12 @@ fn parse_line(ui: &mut egui::Ui, p: &Palette, text: &str, now: DateTime<Utc>, zo
     }
 }
 
-fn runs_in(c: &Cron, now: DateTime<Utc>, zone: Zone) -> Vec<DateTime<FixedOffset>> {
+fn runs_in(c: &Cron, now: DateTime<Utc>, zone: Zone, n: usize) -> Vec<DateTime<FixedOffset>> {
     match zone {
-        Zone::Local => c.next_runs(&now.with_timezone(&Local), &Local, 10).into_iter().map(|d| d.fixed_offset()).collect(),
-        Zone::Utc => c.next_runs(&now, &Utc, 10).into_iter().map(|d| d.fixed_offset()).collect(),
+        Zone::Local => c.next_runs(&now.with_timezone(&Local), &Local, n).into_iter().map(|d| d.fixed_offset()).collect(),
+        Zone::Utc => c.next_runs(&now, &Utc, n).into_iter().map(|d| d.fixed_offset()).collect(),
         Zone::Fixed(m) => match FixedOffset::east_opt(m * 60) {
-            Some(tz) => c.next_runs(&now.with_timezone(&tz), &tz, 10),
+            Some(tz) => c.next_runs(&now.with_timezone(&tz), &tz, n),
             None => Vec::new(),
         },
     }
@@ -947,15 +1068,43 @@ fn result_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> V
     ]
 }
 
+/// The Vietnamese public holidays between two dates (all of the later date's year when the span
+/// is shorter), in a collapsible list.
+fn holiday_card(ui: &mut egui::Ui, p: &Palette, en: bool, a: NaiveDate, b: NaiveDate) {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let (from, to) = if b.year() - a.year() > 3 { (b.year(), b.year()) } else { (a.year(), b.year()) };
+    let days: Vec<(NaiveDate, &str, &str)> = (from..=to).flat_map(vn_holidays).collect();
+    card(ui, p, |ui| {
+        let title = if from == to { tf(format!("Ngày lễ Việt Nam năm {from}")) } else { tf(format!("Ngày lễ Việt Nam {from}–{to}")) };
+        let (open, _) = kit::section(ui, p, "tb-time-vn-holidays", &title, days.len(), false, None);
+        if !open {
+            return;
+        }
+        for (d, vi, en_name) in &days {
+            let inside = *d >= a && *d < b;
+            let weekend = d.weekday().num_days_from_monday() >= 5;
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                let date = if en { d.format("%Y-%m-%d").to_string() } else { d.format("%d/%m/%Y").to_string() };
+                cell(ui, 96.0, RichText::new(date).monospace().color(if inside { p.fg } else { p.fg3 }));
+                cell(ui, 90.0, RichText::new(weekday_name(d.weekday(), en)).size(12.5).color(if weekend { p.fg3 } else { p.fg2 }));
+                let note = if weekend { format!("{} · {}", if en { *en_name } else { *vi }, t("cuối tuần")) } else { (if en { *en_name } else { *vi }).to_string() };
+                ui.label(RichText::new(note).color(if inside { p.fg } else { p.fg3 }));
+            });
+        }
+        ui.label(RichText::new(t("Ngày màu nhạt nằm ngoài khoảng đang tính. Tết và Giỗ Tổ tính theo âm lịch Việt Nam (UTC+7).")).size(11.5).color(p.fg3));
+    });
+}
+
 /// The rows for the difference between two moments.
-fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool) -> Vec<(String, String)> {
+fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool) -> Vec<(String, String)> {
     let (za, zb) = (in_zone(a, zone).naive_local(), in_zone(b, zone).naive_local());
     let d = b - a;
     let ms = d.num_milliseconds();
     let secs = ms as f64 / 1000.0;
     let sign = if ms < 0 { "−" } else { "" };
     let (y, m, rest) = calendar_diff(za, zb);
-    vec![
+    let mut rows = vec![
         (t("Theo lịch").to_string(), format!("{sign}{}", calendar_words(za, zb, en))),
         (t("Thời lượng").to_string(), span_words(d.num_seconds(), en)),
         ("ISO 8601".to_string(), format!("{}{}", if ms < 0 { "-" } else { "" }, iso_duration(y, m, rest))),
@@ -966,7 +1115,13 @@ fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool) -> Vec<(S
         (t("Tổng số giây").to_string(), trim_float(secs, 3)),
         (t("Tổng số mili giây").to_string(), ms.to_string()),
         (t("Ngày làm việc (thứ Hai–Sáu)").to_string(), business_days(za.date(), zb.date()).to_string()),
-    ]
+    ];
+    if vn {
+        if let Some((n, skipped)) = vn_business_days(za.date(), zb.date()) {
+            rows.push((t("Ngày làm việc (trừ lễ Việt Nam)").to_string(), tf(format!("{n} (bỏ {skipped} ngày lễ rơi vào thứ Hai–Sáu)"))));
+        }
+    }
+    rows
 }
 
 // ======================================================================================
@@ -1047,6 +1202,8 @@ pub enum Source {
     /// A date / time without an offset, read in the chosen zone.
     Naive,
     Now,
+    /// "3 days ago", "in 2h", "yesterday", "14:30"…
+    Relative,
 }
 
 impl Source {
@@ -1066,6 +1223,8 @@ impl Source {
             (Source::Naive, true) => "Date and time (in the chosen zone)",
             (Source::Now, false) => "Bây giờ",
             (Source::Now, true) => "Now",
+            (Source::Relative, false) => "Thời gian tương đối (tính từ bây giờ)",
+            (Source::Relative, true) => "Relative time (from now)",
         }
     }
 }
@@ -1128,7 +1287,7 @@ fn parse_unix(s: &str) -> Option<(i128, Unit)> {
 
 const NAIVE_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S%.f", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M"];
 const DATE_FORMATS: [&str; 4] = ["%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y%m%d"];
-const OFFSET_FORMATS: [&str; 6] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f %z"];
+const OFFSET_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z", "%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f %z", "%d/%b/%Y:%H:%M:%S %z"];
 
 /// Reads a timestamp in any of the supported forms. Naive date / times are read in `zone`.
 pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
@@ -1146,8 +1305,14 @@ pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(Dat
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
         return Ok((d.with_timezone(&Utc), Source::Iso));
     }
-    // "…Z" without seconds, "…+0700", "… +07:00".
-    let zfix = if s.ends_with('Z') || s.ends_with('z') { format!("{}+00:00", &s[..s.len() - 1]) } else { s.to_string() };
+    // "…Z" without seconds, "…+0700", "… +07:00", "… UTC" / "… GMT".
+    let zfix = if s.ends_with('Z') || s.ends_with('z') {
+        format!("{}+00:00", &s[..s.len() - 1])
+    } else if let Some(b) = s.strip_suffix(" UTC").or_else(|| s.strip_suffix(" GMT")) {
+        format!("{}+00:00", b.trim_end())
+    } else {
+        s.to_string()
+    };
     for f in OFFSET_FORMATS {
         if let Ok(d) = DateTime::parse_from_str(&zfix, f) {
             return Ok((d.with_timezone(&Utc), Source::Iso));
@@ -1166,6 +1331,19 @@ pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(Dat
             return from_naive(d.and_time(NaiveTime::MIN), zone).map(|d| (d, Source::Naive)).ok_or("gap");
         }
     }
+    for f in WORD_FORMATS {
+        if let Ok(n) = NaiveDateTime::parse_from_str(s, f) {
+            return from_naive(n, zone).map(|d| (d, Source::Naive)).ok_or("gap");
+        }
+    }
+    for f in WORD_DATES {
+        if let Ok(d) = NaiveDate::parse_from_str(s, f) {
+            return from_naive(d.and_time(NaiveTime::MIN), zone).map(|d| (d, Source::Naive)).ok_or("gap");
+        }
+    }
+    if let Some(d) = parse_relative(s, now, zone) {
+        return Ok((d, Source::Relative));
+    }
     Err("format")
 }
 
@@ -1176,8 +1354,8 @@ pub fn parse_error_text(e: &str, en: bool) -> &'static str {
         ("range", true) => "Number too large: out of the valid date range.",
         ("gap", false) => "Giờ này không tồn tại trong múi giờ đã chọn (đổi giờ mùa hè).",
         ("gap", true) => "This time does not exist in the chosen zone (daylight saving change).",
-        (_, false) => "Không nhận dạng được. Dùng số Unix, ISO 8601 (2024-05-01T10:00:00Z), RFC 2822 hoặc 2024-05-01 10:00.",
-        (_, true) => "Not recognised. Use a Unix number, ISO 8601 (2024-05-01T10:00:00Z), RFC 2822 or 2024-05-01 10:00.",
+        (_, false) => "Không nhận dạng được. Dùng số Unix, ISO 8601 (2024-05-01T10:00:00Z), RFC 2822, 2024-05-01 10:00, 1 May 2024 hoặc tương đối (3 ngày trước, hôm qua, +2h).",
+        (_, true) => "Not recognised. Use a Unix number, ISO 8601 (2024-05-01T10:00:00Z), RFC 2822, 2024-05-01 10:00, 1 May 2024 or relative (3 days ago, yesterday, +2h).",
     }
 }
 
@@ -1416,7 +1594,312 @@ pub fn add_duration(t: DateTime<Utc>, terms: &[(i64, DurUnit)], zone: Zone, nega
     t.checked_add_signed(TimeDelta::try_milliseconds(ms)?)
 }
 
+// ---------- relative inputs ----------
+
+/// Midnight of the day `days` from today, on the wall clock of `zone`.
+fn day_start(now: DateTime<Utc>, zone: Zone, days: i64) -> Option<DateTime<Utc>> {
+    let d = in_zone(now, zone).date_naive().checked_add_signed(TimeDelta::try_days(days)?)?;
+    from_naive(d.and_time(NaiveTime::MIN), zone).or_else(|| from_naive(d.and_hms_opt(1, 0, 0)?, zone))
+}
+
+/// "today", "yesterday", "tomorrow" (and the Vietnamese words), "3 days ago", "2 giờ trước",
+/// "in 2h", "1 tuần nữa", "sau 3 ngày", "+1d", "-90m", "now + 2h", "now-1w"; also a bare time
+/// "14:30" or "14:30:15" (today, in `zone`).
+pub fn parse_relative(s: &str, now: DateTime<Utc>, zone: Zone) -> Option<DateTime<Utc>> {
+    let low = s.trim().to_lowercase();
+    let low = low.as_str();
+    match low {
+        "today" | "hôm nay" | "hom nay" => return day_start(now, zone, 0),
+        "yesterday" | "hôm qua" | "hom qua" => return day_start(now, zone, -1),
+        "tomorrow" | "ngày mai" | "ngay mai" => return day_start(now, zone, 1),
+        "ngày kia" | "ngay kia" => return day_start(now, zone, 2),
+        "hôm kia" | "hom kia" => return day_start(now, zone, -2),
+        _ => {}
+    }
+    for f in ["%H:%M:%S", "%H:%M"] {
+        if let Ok(tm) = NaiveTime::parse_from_str(low, f) {
+            return from_naive(in_zone(now, zone).date_naive().and_time(tm), zone);
+        }
+    }
+    let (body, back) = if let Some(b) = low.strip_suffix(" ago") {
+        (b, true)
+    } else if let Some(b) = low.strip_suffix(" trước").or_else(|| low.strip_suffix(" truoc")) {
+        (b, true)
+    } else if let Some(b) = low.strip_prefix("in ").or_else(|| low.strip_prefix("sau ")) {
+        (b, false)
+    } else if let Some(b) = low.strip_suffix(" nữa").or_else(|| low.strip_suffix(" nua")).or_else(|| low.strip_suffix(" later")) {
+        (b, false)
+    } else if let Some(b) = low.strip_prefix("now").or_else(|| low.strip_prefix("bây giờ")) {
+        let b = b.trim_start();
+        if !(b.starts_with('+') || b.starts_with('-')) {
+            return None;
+        }
+        (b, false)
+    } else if low.starts_with('+') || low.starts_with('-') {
+        (low, false)
+    } else {
+        return None;
+    };
+    let terms = parse_duration(body)?;
+    add_duration(now, &terms, zone, back)
+}
+
+/// More written-out date forms, tried after the ISO ones: "1 May 2024", "May 1, 2024 10:00",
+/// "01.05.2024", "01-05-2024 10:00:00".
+const WORD_FORMATS: [&str; 11] = ["%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%b %d, %Y %H:%M:%S", "%b %d, %Y %H:%M", "%b %d %Y %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d %B %Y %H:%M", "%B %d, %Y %H:%M"];
+const WORD_DATES: [&str; 7] = ["%d %b %Y", "%b %d, %Y", "%b %d %Y", "%d %B %Y", "%B %d, %Y", "%d.%m.%Y", "%d-%m-%Y"];
+
+// ---------- world clock ----------
+
+/// The daylight saving rule of a city (no tz database: the rules in use since 2007).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dst {
+    None,
+    /// European Union and UK: last Sunday of March 01:00 UTC to last Sunday of October 01:00 UTC.
+    Eu,
+    /// USA and Canada: second Sunday of March 02:00 to first Sunday of November 02:00.
+    Us,
+    /// South-east Australia: first Sunday of October to first Sunday of April, 02:00 standard.
+    AuSouth,
+    /// New Zealand: last Sunday of September to first Sunday of April, 02:00 standard.
+    Nz,
+}
+
+pub struct City {
+    pub id: &'static str,
+    pub vi: &'static str,
+    pub en: &'static str,
+    /// Standard offset, minutes east of UTC.
+    pub std: i32,
+    pub dst: Dst,
+}
+
+const fn city(id: &'static str, vi: &'static str, en: &'static str, std: i32, dst: Dst) -> City {
+    City { id, vi, en, std, dst }
+}
+
+pub const CITIES: [City; 30] = [
+    city("hanoi", "Hà Nội / TP.HCM", "Hanoi / Ho Chi Minh City", 420, Dst::None),
+    city("bangkok", "Bangkok", "Bangkok", 420, Dst::None),
+    city("jakarta", "Jakarta", "Jakarta", 420, Dst::None),
+    city("singapore", "Singapore", "Singapore", 480, Dst::None),
+    city("kualalumpur", "Kuala Lumpur", "Kuala Lumpur", 480, Dst::None),
+    city("manila", "Manila", "Manila", 480, Dst::None),
+    city("beijing", "Bắc Kinh / Thượng Hải", "Beijing / Shanghai", 480, Dst::None),
+    city("hongkong", "Hồng Kông", "Hong Kong", 480, Dst::None),
+    city("taipei", "Đài Bắc", "Taipei", 480, Dst::None),
+    city("seoul", "Seoul", "Seoul", 540, Dst::None),
+    city("tokyo", "Tokyo", "Tokyo", 540, Dst::None),
+    city("sydney", "Sydney", "Sydney", 600, Dst::AuSouth),
+    city("melbourne", "Melbourne", "Melbourne", 600, Dst::AuSouth),
+    city("auckland", "Auckland", "Auckland", 720, Dst::Nz),
+    city("delhi", "New Delhi / Mumbai", "New Delhi / Mumbai", 330, Dst::None),
+    city("dubai", "Dubai", "Dubai", 240, Dst::None),
+    city("moscow", "Moskva", "Moscow", 180, Dst::None),
+    city("istanbul", "Istanbul", "Istanbul", 180, Dst::None),
+    city("utc", "UTC", "UTC", 0, Dst::None),
+    city("london", "London", "London", 0, Dst::Eu),
+    city("paris", "Paris", "Paris", 60, Dst::Eu),
+    city("berlin", "Berlin", "Berlin", 60, Dst::Eu),
+    city("amsterdam", "Amsterdam", "Amsterdam", 60, Dst::Eu),
+    city("helsinki", "Helsinki", "Helsinki", 120, Dst::Eu),
+    city("saopaulo", "São Paulo", "São Paulo", -180, Dst::None),
+    city("newyork", "New York", "New York", -300, Dst::Us),
+    city("toronto", "Toronto", "Toronto", -300, Dst::Us),
+    city("chicago", "Chicago", "Chicago", -360, Dst::Us),
+    city("denver", "Denver", "Denver", -420, Dst::Us),
+    city("losangeles", "Los Angeles / San Francisco", "Los Angeles / San Francisco", -480, Dst::Us),
+];
+
+pub fn city_by_id(id: &str) -> Option<&'static City> {
+    CITIES.iter().find(|c| c.id == id)
+}
+
+/// The n-th (1-based) Sunday of a month.
+fn nth_sunday(y: i32, m: u32, n: u8) -> Option<NaiveDate> {
+    NaiveDate::from_weekday_of_month_opt(y, m, Weekday::Sun, n)
+}
+
+fn last_sunday(y: i32, m: u32) -> Option<NaiveDate> {
+    nth_sunday(y, m, 5).or_else(|| nth_sunday(y, m, 4))
+}
+
+/// Whether daylight saving time is on at `t` for a city with standard offset `std` minutes.
+pub fn dst_on(rule: Dst, std: i32, t: DateTime<Utc>) -> bool {
+    // Every transition is compared on the standard-time wall clock.
+    let wall = t.naive_utc() + TimeDelta::minutes(std as i64);
+    let y = wall.year();
+    let at = |d: Option<NaiveDate>, h: u32| d.and_then(|d| d.and_hms_opt(h, 0, 0));
+    let (start, end) = match rule {
+        Dst::None => return false,
+        Dst::Eu => {
+            let shift = TimeDelta::minutes(std as i64);
+            (at(last_sunday(y, 3), 1).map(|x| x + shift), at(last_sunday(y, 10), 1).map(|x| x + shift))
+        }
+        // The autumn change is at 02:00 daylight time, which is 01:00 standard.
+        Dst::Us => (at(nth_sunday(y, 3, 2), 2), at(nth_sunday(y, 11, 1), 1)),
+        Dst::AuSouth => (at(nth_sunday(y, 10, 1), 2), at(nth_sunday(y, 4, 1), 2)),
+        Dst::Nz => (at(last_sunday(y, 9), 2), at(nth_sunday(y, 4, 1), 2)),
+    };
+    let (Some(start), Some(end)) = (start, end) else { return false };
+    if start < end { wall >= start && wall < end } else { wall >= start || wall < end }
+}
+
+/// A city's offset at `t`, in minutes east of UTC, and whether that is daylight time.
+pub fn city_offset(c: &City, t: DateTime<Utc>) -> (i32, bool) {
+    let on = dst_on(c.dst, c.std, t);
+    (c.std + if on { 60 } else { 0 }, on)
+}
+
+/// Whole days between the calendar date of `a` and that of `b` (−1 for "yesterday").
+pub fn day_shift(a: NaiveDate, b: NaiveDate) -> i64 {
+    (b - a).num_days()
+}
+
+// ---------- Vietnamese lunar calendar and public holidays ----------
+
+/// Julian day number of a Gregorian date.
+fn jd(d: NaiveDate) -> i64 {
+    d.num_days_from_ce() as i64 + 1_721_425
+}
+
+fn from_jd(j: i64) -> Option<NaiveDate> {
+    NaiveDate::from_num_days_from_ce_opt(i32::try_from(j - 1_721_425).ok()?)
+}
+
+/// The day (Julian day number, local to `tz` hours) of the k-th new moon after 1900-01-01
+/// (the astronomical algorithm used by Hồ Ngọc Đức's Vietnamese calendar).
+fn new_moon_day(k: i64, tz: f64) -> i64 {
+    use std::f64::consts::PI;
+    let k = k as f64;
+    let t = k / 1236.85;
+    let (t2, t3) = (t * t, t * t * t);
+    let dr = PI / 180.0;
+    let mut jd1 = 2_415_020.759_33 + 29.530_588_68 * k + 0.000_117_8 * t2 - 0.000_000_155 * t3;
+    jd1 += 0.000_33 * ((166.56 + 132.87 * t - 0.009_173 * t2) * dr).sin();
+    let m = 359.2242 + 29.105_356_08 * k - 0.000_033_3 * t2 - 0.000_003_47 * t3;
+    let mpr = 306.0253 + 385.816_918_06 * k + 0.010_730_6 * t2 + 0.000_012_36 * t3;
+    let f = 21.2964 + 390.670_506_46 * k - 0.001_652_8 * t2 - 0.000_002_39 * t3;
+    let mut c1 = (0.1734 - 0.000_393 * t) * (m * dr).sin() + 0.0021 * (2.0 * dr * m).sin();
+    c1 = c1 - 0.4068 * (mpr * dr).sin() + 0.0161 * (dr * 2.0 * mpr).sin();
+    c1 -= 0.0004 * (dr * 3.0 * mpr).sin();
+    c1 = c1 + 0.0104 * (dr * 2.0 * f).sin() - 0.0051 * (dr * (m + mpr)).sin();
+    c1 = c1 - 0.0074 * (dr * (m - mpr)).sin() + 0.0004 * (dr * (2.0 * f + m)).sin();
+    c1 = c1 - 0.0004 * (dr * (2.0 * f - m)).sin() - 0.0006 * (dr * (2.0 * f + mpr)).sin();
+    c1 = c1 + 0.0010 * (dr * (2.0 * f - mpr)).sin() + 0.0005 * (dr * (2.0 * mpr + m)).sin();
+    let delta_t = if t < -11.0 { 0.001 + 0.000_839 * t + 0.000_226_1 * t2 - 0.000_008_45 * t3 - 0.000_000_081 * t * t3 } else { -0.000_278 + 0.000_265 * t + 0.000_262 * t2 };
+    (jd1 + c1 - delta_t + 0.5 + tz / 24.0).floor() as i64
+}
+
+/// The sun's longitude at the start of a day, as one of 12 sectors of 30°.
+fn sun_sector(day: i64, tz: f64) -> i64 {
+    use std::f64::consts::PI;
+    let t = (day as f64 - 0.5 - tz / 24.0 - 2_451_545.0) / 36_525.0;
+    let t2 = t * t;
+    let dr = PI / 180.0;
+    let m = 357.529_10 + 35_999.050_30 * t - 0.000_155_9 * t2 - 0.000_000_48 * t * t2;
+    let l0 = 280.466_45 + 36_000.769_83 * t + 0.000_303_2 * t2;
+    let mut dl = (1.914_600 - 0.004_817 * t - 0.000_014 * t2) * (dr * m).sin();
+    dl += (0.019_993 - 0.000_101 * t) * (dr * 2.0 * m).sin() + 0.000_290 * (dr * 3.0 * m).sin();
+    let mut l = (l0 + dl) * dr;
+    l -= PI * 2.0 * (l / (PI * 2.0)).floor();
+    (l / PI * 6.0).floor() as i64
+}
+
+const SYNODIC: f64 = 29.530_588_853;
+const NM_EPOCH: f64 = 2_415_021.076_998_695;
+
+/// The first day of the 11th lunar month (the one with the winter solstice) of year `y`.
+fn lunar_month_11(y: i32, tz: f64) -> Option<i64> {
+    let off = jd(NaiveDate::from_ymd_opt(y, 12, 31)?) - 2_415_021;
+    let k = (off as f64 / SYNODIC).floor() as i64;
+    let nm = new_moon_day(k, tz);
+    Some(if sun_sector(nm, tz) >= 9 { new_moon_day(k - 1, tz) } else { nm })
+}
+
+fn leap_month_offset(a11: i64, tz: f64) -> i64 {
+    let k = ((a11 as f64 - NM_EPOCH) / SYNODIC + 0.5).floor() as i64;
+    let mut i = 1;
+    let mut arc = sun_sector(new_moon_day(k + i, tz), tz);
+    loop {
+        let last = arc;
+        i += 1;
+        arc = sun_sector(new_moon_day(k + i, tz), tz);
+        if arc == last || i >= 14 {
+            break;
+        }
+    }
+    i - 1
+}
+
+/// The solar date of a (non-leap) lunar date in Vietnam (UTC+7).
+pub fn lunar_to_solar(day: u32, month: u32, year: i32) -> Option<NaiveDate> {
+    let tz = 7.0;
+    let (a11, b11) = if month < 11 { (lunar_month_11(year - 1, tz)?, lunar_month_11(year, tz)?) } else { (lunar_month_11(year, tz)?, lunar_month_11(year + 1, tz)?) };
+    let k = (0.5 + (a11 as f64 - NM_EPOCH) / SYNODIC).floor() as i64;
+    let mut off = month as i64 - 11;
+    if off < 0 {
+        off += 12;
+    }
+    if b11 - a11 > 365 && off >= leap_month_offset(a11, tz) {
+        off += 1;
+    }
+    from_jd(new_moon_day(k + off, tz) + day as i64 - 1)
+}
+
+/// Vietnam's public holidays of a year (Labour Code 2019): New Year, Tết (the last day of the
+/// lunar year and the first four of the new one), Hùng Kings (10/3 lunar), 30/4, 1/5, and 2/9 with
+/// 1/9. Substitute days and the government's yearly swaps are not included.
+pub fn vn_holidays(year: i32) -> Vec<(NaiveDate, &'static str, &'static str)> {
+    let mut v = Vec::new();
+    let mut fixed = |m: u32, d: u32, vi: &'static str, en: &'static str| {
+        if let Some(x) = NaiveDate::from_ymd_opt(year, m, d) {
+            v.push((x, vi, en));
+        }
+    };
+    fixed(1, 1, "Tết Dương lịch", "New Year's Day");
+    fixed(4, 30, "Ngày Giải phóng miền Nam", "Reunification Day");
+    fixed(5, 1, "Quốc tế Lao động", "Labour Day");
+    fixed(9, 1, "Quốc khánh (ngày liền kề)", "National Day (adjacent day)");
+    fixed(9, 2, "Quốc khánh", "National Day");
+    if let Some(tet) = lunar_to_solar(1, 1, year) {
+        for i in -1..=3 {
+            v.push((tet + TimeDelta::days(i), "Tết Nguyên đán", "Lunar New Year (Tết)"));
+        }
+    }
+    if let Some(h) = lunar_to_solar(10, 3, year) {
+        v.push((h, "Giỗ Tổ Hùng Vương", "Hung Kings' Day"));
+    }
+    v.sort_by_key(|x| x.0);
+    v
+}
+
+/// Working days (Monday to Friday, not a Vietnamese public holiday) from date a up to but not
+/// including date b, and how many weekday holidays were skipped. None for spans over 200 years.
+pub fn vn_business_days(a: NaiveDate, b: NaiveDate) -> Option<(i64, i64)> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    if (b - a).num_days() > 200 * 366 {
+        return None;
+    }
+    let mut off: std::collections::HashSet<NaiveDate> = std::collections::HashSet::new();
+    for y in a.year()..=b.year() {
+        off.extend(vn_holidays(y).into_iter().map(|h| h.0));
+    }
+    let skipped = off.iter().filter(|d| **d >= a && **d < b && d.weekday().num_days_from_monday() < 5).count() as i64;
+    Some((business_days(a, b) - skipped, skipped))
+}
+
 // ---------- cron ----------
+
+/// The number of cron runs to list: one of the offered counts (5, 10, 20, 50).
+pub fn cron_count(n: usize) -> usize {
+    match n {
+        0..=5 => 5,
+        6..=10 => 10,
+        11..=20 => 20,
+        _ => 50,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -2347,6 +2830,111 @@ mod tests {
         // Months on the wall clock of UTC+7: 31 Jan 23:00 there is still January.
         let late = utc(2024, 1, 31, 16, 0, 0);
         assert_eq!(add_duration(late, &[(1, DurUnit::Month)], Zone::Fixed(420), false), Some(utc(2024, 2, 29, 16, 0, 0)));
+    }
+
+    #[test]
+    fn relative_inputs() {
+        let n = now();
+        assert_eq!(parse_instant("3 days ago", n, Zone::Utc), Ok((n - TimeDelta::days(3), Source::Relative)));
+        assert_eq!(parse_instant("2 giờ trước", n, Zone::Utc).unwrap().0, n - TimeDelta::hours(2));
+        assert_eq!(parse_instant("in 2h 30m", n, Zone::Utc).unwrap().0, n + TimeDelta::minutes(150));
+        assert_eq!(parse_instant("1 tuần nữa", n, Zone::Utc).unwrap().0, n + TimeDelta::weeks(1));
+        assert_eq!(parse_instant("sau 3 ngày", n, Zone::Utc).unwrap().0, n + TimeDelta::days(3));
+        assert_eq!(parse_instant("+1d", n, Zone::Utc).unwrap().0, n + TimeDelta::days(1));
+        assert_eq!(parse_instant("-90m", n, Zone::Utc).unwrap().0, n - TimeDelta::minutes(90));
+        assert_eq!(parse_instant("now - 1w", n, Zone::Utc).unwrap().0, n - TimeDelta::weeks(1));
+        assert_eq!(parse_instant("1 month ago", n, Zone::Utc).unwrap().0, utc(2026, 11, 12, 7, 0, 0));
+        // Day words are midnight in the chosen zone: 07:00 UTC is 14:00 on the 12th at UTC+7.
+        assert_eq!(parse_instant("hôm qua", n, Zone::Utc).unwrap().0, utc(2026, 12, 11, 0, 0, 0));
+        assert_eq!(parse_instant("Today", n, Zone::Utc).unwrap().0, utc(2026, 12, 12, 0, 0, 0));
+        assert_eq!(parse_instant("tomorrow", n, Zone::Fixed(420)).unwrap().0, utc(2026, 12, 12, 17, 0, 0));
+        assert_eq!(parse_instant("14:30", n, Zone::Utc).unwrap().0, utc(2026, 12, 12, 14, 30, 0));
+        assert_eq!(parse_instant("14:30:15", n, Zone::Fixed(420)).unwrap().0, utc(2026, 12, 12, 7, 30, 15));
+        // A bare negative number is still a Unix time.
+        assert_eq!(parse_instant("-86400", n, Zone::Utc).unwrap().1, Source::Unix(Unit::Seconds));
+        assert_eq!(parse_instant("3 bananas ago", n, Zone::Utc), Err("format"));
+        assert_eq!(parse_instant("now 5", n, Zone::Utc), Err("format"));
+    }
+
+    #[test]
+    fn written_out_dates() {
+        let t = utc(2024, 5, 1, 10, 0, 0);
+        for s in ["1 May 2024 10:00", "01 May 2024 10:00:00", "May 1, 2024 10:00", "01.05.2024 10:00", "01-05-2024 10:00:00", "1 may 2024 10:00"] {
+            assert_eq!(parse_instant(s, now(), Zone::Utc), Ok((t, Source::Naive)), "{s}");
+        }
+        for s in ["1 May 2024", "May 1, 2024", "01.05.2024", "01-05-2024", "1 May 2024"] {
+            assert_eq!(parse_instant(s, now(), Zone::Utc).unwrap().0, utc(2024, 5, 1, 0, 0, 0), "{s}");
+        }
+        assert_eq!(parse_instant("2024-05-01 10:00:00 UTC", now(), Zone::Fixed(420)), Ok((t, Source::Iso)));
+        assert_eq!(parse_instant("2024-05-01 10:00 GMT", now(), Zone::Fixed(420)).unwrap().0, t);
+        // Apache / nginx access log time.
+        assert_eq!(parse_instant("01/May/2024:17:00:00 +0700", now(), Zone::Utc).unwrap().0, t);
+    }
+
+    #[test]
+    fn daylight_saving_rules() {
+        let city = |id| city_by_id(id).unwrap();
+        assert_eq!(city_offset(city("london"), utc(2026, 7, 1, 12, 0, 0)), (60, true));
+        assert_eq!(city_offset(city("london"), utc(2026, 1, 15, 12, 0, 0)), (0, false));
+        // EU 2026: 29 March 01:00 UTC to 25 October 01:00 UTC.
+        assert!(!dst_on(Dst::Eu, 60, utc(2026, 3, 29, 0, 59, 59)));
+        assert!(dst_on(Dst::Eu, 60, utc(2026, 3, 29, 1, 0, 0)));
+        assert!(dst_on(Dst::Eu, 60, utc(2026, 10, 25, 0, 59, 59)));
+        assert!(!dst_on(Dst::Eu, 60, utc(2026, 10, 25, 1, 0, 0)));
+        // USA 2026: 8 March 02:00 EST (07:00 UTC) to 1 November 02:00 EDT (06:00 UTC).
+        assert!(!dst_on(Dst::Us, -300, utc(2026, 3, 8, 6, 59, 59)));
+        assert!(dst_on(Dst::Us, -300, utc(2026, 3, 8, 7, 0, 0)));
+        assert!(dst_on(Dst::Us, -300, utc(2026, 11, 1, 5, 59, 59)));
+        assert!(!dst_on(Dst::Us, -300, utc(2026, 11, 1, 6, 0, 0)));
+        assert_eq!(city_offset(city("losangeles"), utc(2026, 7, 1, 0, 0, 0)), (-420, true));
+        // Southern hemisphere: summer in January.
+        assert_eq!(city_offset(city("sydney"), utc(2026, 1, 15, 0, 0, 0)), (660, true));
+        assert_eq!(city_offset(city("sydney"), utc(2026, 7, 15, 0, 0, 0)), (600, false));
+        assert_eq!(city_offset(city("auckland"), utc(2026, 1, 15, 0, 0, 0)), (780, true));
+        assert_eq!(city_offset(city("hanoi"), utc(2026, 7, 1, 0, 0, 0)), (420, false));
+        // Ids are unique and the default list exists.
+        let mut ids: Vec<&str> = CITIES.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), CITIES.len());
+        assert!(Saved::default().clocks.iter().all(|id| city_by_id(id).is_some()));
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        assert_eq!(day_shift(d(2026, 12, 12), d(2026, 12, 11)), -1);
+        assert_eq!(day_shift(d(2026, 12, 31), d(2027, 1, 1)), 1);
+    }
+
+    #[test]
+    fn lunar_new_year_and_hung_kings_day() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        for (y, tet) in [(2020, d(2020, 1, 25)), (2023, d(2023, 1, 22)), (2024, d(2024, 2, 10)), (2025, d(2025, 1, 29)), (2026, d(2026, 2, 17)), (2027, d(2027, 2, 6))] {
+            assert_eq!(lunar_to_solar(1, 1, y), Some(tet), "Tết {y}");
+        }
+        // 2020 and 2023 have a leap month (4 and 2).
+        assert_eq!(lunar_to_solar(10, 3, 2020), Some(d(2020, 4, 2)));
+        assert_eq!(lunar_to_solar(10, 3, 2023), Some(d(2023, 4, 29)));
+        assert_eq!(lunar_to_solar(10, 3, 2024), Some(d(2024, 4, 18)));
+        assert_eq!(lunar_to_solar(10, 3, 2025), Some(d(2025, 4, 7)));
+    }
+
+    #[test]
+    fn vietnamese_holidays_and_working_days() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        let h = vn_holidays(2026);
+        assert_eq!(h.len(), 11);
+        for x in [d(2026, 1, 1), d(2026, 2, 16), d(2026, 2, 20), d(2026, 4, 30), d(2026, 5, 1), d(2026, 9, 1), d(2026, 9, 2)] {
+            assert!(h.iter().any(|y| y.0 == x), "{x}");
+        }
+        assert!(h.windows(2).all(|w| w[0].0 <= w[1].0));
+        // January 2026: 22 weekdays, New Year's Day is a Thursday.
+        assert_eq!(vn_business_days(d(2026, 1, 1), d(2026, 2, 1)), Some((21, 1)));
+        // The Tết week of 2026 (16–20 February, Monday to Friday) has no working day.
+        assert_eq!(vn_business_days(d(2026, 2, 16), d(2026, 2, 21)), Some((0, 5)));
+        assert_eq!(vn_business_days(d(2026, 2, 21), d(2026, 2, 16)), Some((0, 5)));
+        assert_eq!(vn_business_days(d(2026, 3, 2), d(2026, 3, 9)), Some((5, 0)));
+        assert_eq!(cron_count(0), 5);
+        assert_eq!(cron_count(10), 10);
+        assert_eq!(cron_count(17), 20);
+        assert_eq!(cron_count(999), 50);
     }
 
     // ---- cron ----
