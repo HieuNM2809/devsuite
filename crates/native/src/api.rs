@@ -120,6 +120,8 @@ struct Tab {
     applied: (String, String),
     pending: Option<((String, String), std::time::Instant)>,
     apply_now: bool,
+    /// Filter over the response headers (name or value).
+    res_hfilter: String,
 }
 
 impl Tab {
@@ -160,6 +162,7 @@ impl Tab {
             applied: (String::new(), String::new()),
             pending: None,
             apply_now: false,
+            res_hfilter: String::new(),
         }
     }
 }
@@ -249,6 +252,8 @@ pub struct Api {
     modal: Option<Modal>,
     /// Width of the Collections / Environments / History switch (the search boxes match it).
     nav_w: f32,
+    /// History filter by result: 0 all, 1 2xx, 2 4xx, 3 5xx, 4 errors.
+    hist_status: u8,
 }
 
 
@@ -304,6 +309,7 @@ impl Api {
             runner: None,
             modal: None,
             nav_w: f32::INFINITY,
+            hist_status: 0,
         }
     }
 
@@ -959,6 +965,13 @@ impl Api {
             if ui.input(|x| x.modifiers.command && x.key_pressed(egui::Key::S)) {
                 out.save = true;
             }
+            if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::L)) && self.tabs[i].req["type"] != "ws" {
+                ctx.memory_mut(|m| m.request_focus(url_box_id(self.tabs[i].uid)));
+            }
+            if out.copy_filled {
+                ctx.copy_text(gen_code(&spec, "cURL"));
+                kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+            }
             if out.send {
                 self.send(&ctx, i);
             }
@@ -1166,6 +1179,20 @@ impl Api {
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) && !self.tabs.is_empty() && self.modal.is_none() {
             act = Some(A::Close(self.active.min(self.tabs.len() - 1)));
         }
+        if self.modal.is_none() && !self.tabs.is_empty() {
+            // Ctrl+Tab / Ctrl+PageDown: next tab; with Shift / Ctrl+PageUp: previous. Ctrl+D: duplicate.
+            let (next, prev, dup) = ui.input(|i| {
+                let c = i.modifiers.command && !i.modifiers.alt;
+                let tab = c && i.key_pressed(egui::Key::Tab);
+                (c && ((tab && !i.modifiers.shift) || i.key_pressed(egui::Key::PageDown)), c && ((tab && i.modifiers.shift) || i.key_pressed(egui::Key::PageUp)), c && !i.modifiers.shift && i.key_pressed(egui::Key::D))
+            });
+            if next || prev {
+                self.active = cycle_tab(self.tabs.len(), self.active, prev);
+            }
+            if dup {
+                act = Some(A::Dup(self.active.min(self.tabs.len() - 1)));
+            }
+        }
         match act {
             Some(A::Close(i)) => self.request_close(vec![self.tabs[i].uid]),
             Some(A::Others(i)) => {
@@ -1349,17 +1376,32 @@ impl Api {
             ui.label(RichText::new("Requests you send will show up here, grouped by day.").color(p.fg3));
             return;
         }
+        {
+            use crate::i18n::t;
+            ui.scope(|ui| {
+                ui.set_max_width(self.nav_w);
+                kit::seg_fill(ui, p, &mut self.hist_status, &[(0u8, t("Tất cả")), (1, "2xx"), (2, "4xx"), (3, "5xx"), (4, t("Lỗi"))]);
+            });
+        }
+        ui.add_space(6.0);
         let mut reopen = None;
+        let mut resend = None;
         let mut remove = None;
         let f = self.filter.to_lowercase();
         let now = crate::apix::now_ms();
+        let class = self.hist_status;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let mut day = String::new();
+            let mut shown = 0;
             for (k, h) in self.history.iter().enumerate().rev() {
                 let url = h.req["url"].as_str().unwrap_or("");
                 if !f.is_empty() && !url.to_lowercase().contains(&f) && !h.req["name"].as_str().unwrap_or("").to_lowercase().contains(&f) && !h.req["method"].as_str().unwrap_or("").eq_ignore_ascii_case(&f) && !h.status.starts_with(&f) {
                     continue;
                 }
+                if !hist_status_match(&h.status, class) {
+                    continue;
+                }
+                shown += 1;
                 let d = crate::apix::day_label(h.at, now);
                 if d != day {
                     ui.add_space(if day.is_empty() { 0.0 } else { 6.0 });
@@ -1391,6 +1433,10 @@ impl Api {
                         reopen = Some(k);
                         ui.close();
                     }
+                    if !live && ui.button(crate::i18n::t("Gửi lại")).clicked() {
+                        resend = Some(k);
+                        ui.close();
+                    }
                     if ui.button("Copy URL").clicked() {
                         ui.ctx().copy_text(h.req["url"].as_str().unwrap_or("").to_string());
                         ui.close();
@@ -1401,6 +1447,9 @@ impl Api {
                     }
                 });
             }
+            if shown == 0 {
+                ui.label(RichText::new(crate::i18n::t("Không có request nào khớp bộ lọc")).color(p.fg3));
+            }
         });
         if let Some(k) = remove {
             self.history.remove(k);
@@ -1410,6 +1459,18 @@ impl Api {
         }
         if let Some(k) = reopen {
             self.reopen_history(k);
+        }
+        if let Some(k) = resend {
+            // The same request in a new tab, sent again with the current variables.
+            self.reopen_history(k);
+            if let Some(t) = self.tabs.last_mut() {
+                t.response = None;
+            }
+            let n = self.tabs.len().saturating_sub(1);
+            if !self.tabs.is_empty() && self.state.is_some() {
+                let ctx = ui.ctx().clone();
+                self.send(&ctx, n);
+            }
         }
     }
 
@@ -1966,6 +2027,15 @@ fn danger_btn(text: &str) -> egui::Button<'static> {
 
 /// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
 /// stays, else its nearest neighbour to the right, else to the left.
+/// The tab after (or before) the active one, wrapping round.
+fn cycle_tab(len: usize, active: usize, back: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let a = active.min(len - 1);
+    if back { (a + len - 1) % len } else { (a + 1) % len }
+}
+
 fn active_after(len: usize, active: usize, gone: &[usize]) -> usize {
     let left = len - gone.len().min(len);
     if left == 0 {
@@ -2316,6 +2386,13 @@ struct Out {
     code: bool,
     /// "Copy as" picked: the `gen_code` language.
     copy_as: Option<&'static str>,
+    /// "Copy as cURL" with the variables filled in from the active environment.
+    copy_filled: bool,
+}
+
+/// The URL box's id, so Ctrl+L can focus it.
+fn url_box_id(uid: u64) -> egui::Id {
+    egui::Id::NULL.with(("api-url-box", uid))
 }
 
 /// `{{name}}` in a text: defined ones take the accent, unknown ones red.
@@ -2409,6 +2486,123 @@ fn used_vars(s: &str) -> Vec<String> {
     out
 }
 
+/// Fills the `{{variables}}` that are defined (nested ones too); generated (`{{$guid}}`) and
+/// unknown ones stay as written, so a preview does not change on every frame.
+fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(cur.len());
+        let mut changed = false;
+        let mut rest = cur.as_str();
+        while let Some(i) = rest.find("{{") {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 2..];
+            let Some(j) = after.find("}}") else {
+                out.push_str(&rest[i..]);
+                rest = "";
+                break;
+            };
+            let name = after[..j].trim();
+            match vars.get(name).filter(|_| !name.starts_with('$')) {
+                Some(v) => {
+                    out.push_str(v);
+                    changed = true;
+                }
+                None => out.push_str(&rest[i..i + j + 4]),
+            }
+            rest = &after[j + 2..];
+        }
+        out.push_str(rest);
+        cur = out;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+/// The URL with its variables and :path variables filled in, when that differs from what is typed.
+fn url_preview(req: &Value, vars: &HashMap<String, String>) -> Option<String> {
+    let raw = req["url"].as_str().unwrap_or("");
+    if !raw.contains("{{") && !raw.contains("/:") {
+        return None;
+    }
+    let mut url = fill_known(raw, vars);
+    for pv in req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if let (Some(k), Some(v)) = (pv["key"].as_str().filter(|k| !k.is_empty()), pv["value"].as_str().filter(|v| !v.is_empty())) {
+            url = url.replace(&format!(":{k}"), &fill_known(v, vars));
+        }
+    }
+    (url != raw).then_some(url)
+}
+
+/// Keyboard shortcuts of the API client (label, keys).
+fn shortcuts() -> [(&'static str, &'static str); 9] {
+    use crate::i18n::t;
+    [
+        (t("Gửi request"), "Ctrl+Enter"),
+        (t("Lưu vào Relay"), "Ctrl+S"),
+        (t("Tab request mới"), "Ctrl+T"),
+        (t("Đóng tab"), "Ctrl+W"),
+        (t("Nhân bản tab"), "Ctrl+D"),
+        (t("Tab kế / tab trước"), "Ctrl+Tab / Ctrl+Shift+Tab"),
+        (t("Tab kế / tab trước"), "Ctrl+PageDown / Ctrl+PageUp"),
+        (t("Đến ô URL"), "Ctrl+L"),
+        (t("Tìm trong response: kết quả kế / trước"), "F3 / Shift+F3"),
+    ]
+}
+
+fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(crate::i18n::t("Phím tắt")).family(crate::theme::semibold()).size(13.0));
+    ui.add_space(4.0);
+    egui::Grid::new("api-shortcuts").num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
+        for (label, keys) in shortcuts() {
+            ui.label(RichText::new(label).size(12.5).color(p.fg2));
+            ui.label(RichText::new(keys).monospace().size(12.0).color(p.fg));
+            ui.end_row();
+        }
+    });
+}
+
+/// History filter by result: 0 all, 1 2xx, 2 4xx, 3 5xx, 4 errors (no HTTP status).
+fn hist_status_match(status: &str, class: u8) -> bool {
+    let code = status.trim().parse::<u64>().ok().filter(|c| (100..600).contains(c));
+    match class {
+        1 => code.is_some_and(|c| (200..300).contains(&c)),
+        2 => code.is_some_and(|c| (400..500).contains(&c)),
+        3 => code.is_some_and(|c| c >= 500),
+        4 => code.is_none(),
+        _ => true,
+    }
+}
+
+/// Response headers whose name or value contains `filter` (any case).
+fn filter_headers(r: &Value, filter: &str) -> Vec<(String, String)> {
+    let f = filter.trim().to_lowercase();
+    r["headers"]
+        .as_array()
+        .map(|a| a.iter().map(|h| (h[0].as_str().unwrap_or("").to_string(), h[1].as_str().unwrap_or("").to_string())).filter(|(k, v)| f.is_empty() || k.to_lowercase().contains(&f) || v.to_lowercase().contains(&f)).collect())
+        .unwrap_or_default()
+}
+
+/// A Rust string literal (UTF-8 kept readable).
+fn rust_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if c.is_control() => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
 fn section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).size(11.5).family(crate::theme::semibold()).color(p.fg3));
 }
@@ -2449,7 +2643,14 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 }
                 ui.separator();
                 ui.label(RichText::new("With the folder's or collection's auth; {{variables}} stay as written").size(11.0).color(p.fg3));
+                ui.separator();
+                if ui.button(crate::i18n::t("cURL (đã điền biến)")).on_hover_text(crate::i18n::t("Giá trị lấy từ môi trường đang dùng, collection và globals")).clicked() {
+                    out.copy_filled = true;
+                    ui.close();
+                }
             });
+            let keys = kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt"));
+            egui::Popup::menu(&keys).show(|ui| shortcuts_ui(ui, p));
             if kit::icon_btn(ui, p, "import", "Import a curl command (you can also paste one into the URL box)").clicked() {
                 t.curl_paste = Some(String::new());
             }
@@ -2478,7 +2679,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                     let job = var_job(buf.as_str(), vars, p, egui::FontId::monospace(13.0));
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let r = ui.add(egui::TextEdit::singleline(&mut url).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 28.0)).hint_text("Enter URL or paste cURL").desired_width(ui.available_width()).layouter(&mut lay));
+                let r = ui.add(egui::TextEdit::singleline(&mut url).id(url_box_id(t.uid)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 28.0)).hint_text("Enter URL or paste cURL").desired_width(ui.available_width()).layouter(&mut lay));
                 let r = vars_hover(r, &url, vars, p);
                 if r.changed() {
                     if url.trim_start().starts_with("curl ") || url.trim_start().starts_with("curl.exe ") {
@@ -2503,6 +2704,13 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         }
     });
     curl_modal(ui, p, t);
+    if let Some(filled) = url_preview(&t.req, vars) {
+        let r = ui.add(egui::Label::new(RichText::new(format!("→ {filled}")).monospace().size(11.5).color(p.fg3)).truncate().sense(egui::Sense::click()));
+        if r.on_hover_text(crate::i18n::t("URL sau khi điền biến · bấm để sao chép")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().copy_text(filled);
+            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép URL đã điền biến"));
+        }
+    }
     let unknown = crate::apix::unresolved_vars(spec);
     if !unknown.is_empty() {
         ui.horizontal_wrapped(|ui| {
@@ -2971,17 +3179,41 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             });
         }
         ResTab::Headers => {
+            use crate::i18n::t as tr;
+            let rows = filter_headers(r, &t.res_hfilter);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "filter", 13.0, p.fg3);
+                ui.add(egui::TextEdit::singleline(&mut t.res_hfilter).hint_text(tr("Lọc header")).desired_width(220.0));
+                if !t.res_hfilter.is_empty() && kit::icon_btn(ui, p, "x", "").clicked() {
+                    t.res_hfilter.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "copy", tr("Sao chép tất cả")).clicked() {
+                        ui.ctx().copy_text(rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
+                        kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép các header"));
+                    }
+                });
+            });
+            ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("res-headers").auto_shrink(false).show(ui, |ui| {
-                egui::Grid::new("res-h").striped(true).num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                egui::Grid::new("res-h").striped(true).num_columns(3).spacing([24.0, 6.0]).show(ui, |ui| {
                     ui.label(RichText::new("Key").color(p.fg3));
                     ui.label(RichText::new("Value").color(p.fg3));
+                    ui.label("");
                     ui.end_row();
-                    for h in r["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                        ui.label(RichText::new(h[0].as_str().unwrap_or("")).family(crate::theme::semibold()));
-                        ui.add(egui::Label::new(RichText::new(h[1].as_str().unwrap_or("")).monospace()).wrap());
+                    for (k, v) in &rows {
+                        ui.label(RichText::new(k).family(crate::theme::semibold()));
+                        ui.add(egui::Label::new(RichText::new(v).monospace()).wrap());
+                        if kit::icon_btn(ui, p, "copy", tr("Sao chép giá trị")).clicked() {
+                            ui.ctx().copy_text(v.clone());
+                            kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép giá trị"));
+                        }
                         ui.end_row();
                     }
                 });
+                if rows.is_empty() && !t.res_hfilter.is_empty() {
+                    ui.label(RichText::new(tr("Không có header nào khớp")).color(p.fg3));
+                }
             });
         }
         ResTab::Cookies => {
@@ -4014,7 +4246,7 @@ fn apply_captures(state: &mut Value, req: &Value, resp: &Value) -> Vec<String> {
     set
 }
 
-const LANGS: [&str; 8] = ["cURL", "JavaScript – fetch", "Node.js – axios", "Python – requests", "Go – net/http", "PowerShell", "HTTPie", "C# – HttpClient"];
+const LANGS: [&str; 9] = ["cURL", "JavaScript – fetch", "Node.js – axios", "Python – requests", "Go – net/http", "PowerShell", "HTTPie", "C# – HttpClient", "Rust – reqwest"];
 
 /// A code snippet that sends the built request.
 fn gen_code(spec: &Value, lang: &str) -> String {
@@ -4206,6 +4438,40 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             }
             o
         }
+        "Rust – reqwest" => {
+            let mut o = String::from("// Cargo.toml: reqwest = { version = \"0.12\", features = [\"multipart\"] }, tokio = { version = \"1\", features = [\"full\"] }\n\n#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n    let client = reqwest::Client::new();\n");
+            if !multipart.is_empty() {
+                o.push_str("    let form = reqwest::multipart::Form::new()");
+                for m in &multipart {
+                    let k = rust_str(m["key"].as_str().unwrap_or(""));
+                    match m["file"].as_str() {
+                        Some(f) => {
+                            let name = std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            o.push_str(&format!("\n        .part({k}, reqwest::multipart::Part::bytes(std::fs::read({})?).file_name({}))", rust_str(f), rust_str(&name)));
+                        }
+                        None => o.push_str(&format!("\n        .text({k}, {})", rust_str(m["value"].as_str().unwrap_or("")))),
+                    }
+                }
+                o.push_str(";\n");
+            }
+            let m = if METHODS.contains(&method) { format!("reqwest::Method::{method}") } else { format!("reqwest::Method::from_bytes({}.as_bytes())?", rust_str(method)) };
+            o.push_str(&format!("    let response = client\n        .request({m}, {})\n", rust_str(url)));
+            for (k, v) in &headers_nomp {
+                o.push_str(&format!("        .header({}, {})\n", rust_str(k), rust_str(v)));
+            }
+            if let Some((u, pw)) = basic.as_deref().and_then(|b| b.split_once(':')) {
+                o.push_str(&format!("        .basic_auth({}, Some({}))\n", rust_str(u), rust_str(pw)));
+            }
+            if !multipart.is_empty() {
+                o.push_str("        .multipart(form)\n");
+            } else if !file.is_empty() {
+                o.push_str(&format!("        .body(std::fs::read({})?)\n", rust_str(file)));
+            } else if !body.is_empty() {
+                o.push_str(&format!("        .body({})\n", rust_str(body)));
+            }
+            o.push_str("        .send()\n        .await?;\n    println!(\"{}\", response.status());\n    println!(\"{}\", response.text().await?);\n    Ok(())\n}");
+            o
+        }
         _ => {
             let mut o = String::from("using var client = new HttpClient();\n");
             o.push_str(&format!("var request = new HttpRequestMessage(new HttpMethod({}), {});\n", dq(method), dq(url)));
@@ -4374,7 +4640,7 @@ fn enc_keep_vars(s: &str) -> String {
 }
 
 /// Languages offered by "Copy as" (labels and `gen_code` names).
-const COPY_AS: [(&str, &str); 4] = [("cURL", "cURL"), ("fetch (JavaScript)", "JavaScript – fetch"), ("Python requests", "Python – requests"), ("PowerShell Invoke-RestMethod", "PowerShell")];
+const COPY_AS: [(&str, &str); 5] = [("cURL", "cURL"), ("fetch (JavaScript)", "JavaScript – fetch"), ("Python requests", "Python – requests"), ("PowerShell Invoke-RestMethod", "PowerShell"), ("Rust reqwest", "Rust – reqwest")];
 
 /// The request as code to paste elsewhere, with the auth that applies to it (its own or the
 /// folder's / collection's); {{variables}} stay as written.
@@ -4800,6 +5066,68 @@ mod curl_tests {
             assert!(LANGS.contains(&lang));
         }
         assert_eq!(enc_keep_vars("a b{{x y}}&"), "a%20b{{x y}}%26");
+    }
+
+    #[test]
+    fn rust_reqwest_snippet() {
+        let st = workspace();
+        let r2 = node(&st, "r2");
+        let auth = effective_auth(&st, Some("r2"), &r2["auth"]);
+        let rs = copy_as(&r2, &auth, "Rust – reqwest");
+        assert!(rs.contains("#[tokio::main]"), "{rs}");
+        assert!(rs.contains(".request(reqwest::Method::POST, \"https://shop.test/items\")"), "{rs}");
+        assert!(rs.contains(".header(\"Authorization\", \"Bearer {{tok}}\")"), "{rs}");
+        assert!(rs.contains(".header(\"X-Trace\", \"it's {{$guid}}\")"), "{rs}");
+        assert!(rs.contains(".body(\"{\\\"name\\\":\\\"{{item}}\\\"}\")"), "{rs}");
+        assert!(rs.trim_end().ends_with("Ok(())\n}"));
+        // Basic auth, a custom method, multipart parts and a file body.
+        let basic = json!({ "type": "basic", "basic": { "username": "bob", "password": "p:w" } });
+        assert!(copy_as(&r2, &basic, "Rust – reqwest").contains(".basic_auth(\"bob\", Some(\"p:w\"))"));
+        let mp = gen_code(&json!({ "method": "PURGE", "url": "https://x.test/u", "headers": [["Content-Type", "multipart/form-data; boundary=b"]],
+                                   "multipart": [{ "key": "a", "value": "1" }, { "key": "f", "file": "C:\\tmp\\pic.png" }] }), "Rust – reqwest");
+        assert!(mp.contains("reqwest::Method::from_bytes(\"PURGE\".as_bytes())?"), "{mp}");
+        assert!(mp.contains(".text(\"a\", \"1\")"), "{mp}");
+        assert!(mp.contains(".part(\"f\", reqwest::multipart::Part::bytes(std::fs::read(\"C:\\\\tmp\\\\pic.png\")?)"), "{mp}");
+        assert!(mp.contains(".multipart(form)") && !mp.contains("Content-Type"), "{mp}");
+        let bin = gen_code(&json!({ "method": "PUT", "url": "u", "headers": [], "file": "/d/a.bin" }), "Rust – reqwest");
+        assert!(bin.contains(".body(std::fs::read(\"/d/a.bin\")?)"), "{bin}");
+        assert_eq!(rust_str("a\"b\\c\nđ\u{1}"), "\"a\\\"b\\\\c\\nđ\\u{1}\"");
+    }
+
+    #[test]
+    fn filled_variables_preview() {
+        let vars = HashMap::from([("base".to_string(), "https://{{host}}/v1".to_string()), ("host".to_string(), "api.test".to_string()), ("id".to_string(), "42".to_string())]);
+        // Nested variables are filled; generated and unknown ones stay as written.
+        assert_eq!(fill_known("{{base}}/items/{{ id }}?t={{$timestamp}}&x={{nope}}", &vars), "https://api.test/v1/items/42?t={{$timestamp}}&x={{nope}}");
+        assert_eq!(fill_known("no vars {{open", &vars), "no vars {{open");
+        // A variable that refers to itself stops.
+        let loopy = HashMap::from([("a".to_string(), "{{a}}".to_string())]);
+        assert_eq!(fill_known("{{a}}", &loopy), "{{a}}");
+        let req = json!({ "url": "{{base}}/users/:user", "pathVars": [{ "key": "user", "value": "{{id}}" }] });
+        assert_eq!(url_preview(&req, &vars).as_deref(), Some("https://api.test/v1/users/42"));
+        assert_eq!(url_preview(&json!({ "url": "https://plain.test/a" }), &vars), None);
+        assert_eq!(url_preview(&json!({ "url": "{{missing}}/a" }), &vars), None);
+        // The filled cURL resolves values (what "cURL (đã điền biến)" copies).
+        let r = json!({ "method": "GET", "url": "{{base}}/x", "headers": [{ "key": "X-Id", "value": "{{id}}" }], "auth": { "type": "none" }, "body": { "mode": "none" } });
+        let c = gen_code(&build(&r, &vars, &r["auth"]), "cURL");
+        assert!(c.contains("'https://api.test/v1/x'") && c.contains("'X-Id: 42'"), "{c}");
+    }
+
+    #[test]
+    fn history_filter_and_tab_cycle() {
+        assert!(hist_status_match("200", 1) && !hist_status_match("200", 2));
+        assert!(hist_status_match("404", 2) && hist_status_match("503", 3));
+        assert!(hist_status_match("Error", 4) && !hist_status_match("500", 4));
+        assert!(hist_status_match("Error", 0) && hist_status_match("301", 0) && !hist_status_match("301", 1));
+        assert_eq!(cycle_tab(3, 2, false), 0);
+        assert_eq!(cycle_tab(3, 0, true), 2);
+        assert_eq!(cycle_tab(3, 9, false), 0);
+        assert_eq!(cycle_tab(0, 0, true), 0);
+        let r = json!({ "headers": [["Content-Type", "application/json"], ["X-Request-Id", "abc"], ["Cache-Control", "no-cache"]] });
+        assert_eq!(filter_headers(&r, "").len(), 3);
+        assert_eq!(filter_headers(&r, " JSON "), vec![("Content-Type".to_string(), "application/json".to_string())]);
+        assert_eq!(filter_headers(&r, "request").len(), 1);
+        assert!(shortcuts().iter().any(|(_, k)| *k == "Ctrl+Enter"));
     }
 
     #[test]
