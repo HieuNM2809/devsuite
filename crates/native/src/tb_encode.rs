@@ -1,6 +1,6 @@
 //! Toolbox page "Mã hoá": encode / decode text (Base64, URL, HTML entities, Unicode escapes, Hex),
 //! read a JWT (and check an HS256/384/512 signature with a secret typed in, never sent anywhere),
-//! hash text or a file (MD5, SHA-1, SHA-256, SHA-512) and HMAC. Base64 that decodes to an image is
+//! hash text or a file (MD5, SHA-1, SHA-256/384/512, CRC-32, plus the SRI value) and HMAC. Base64 that decodes to an image is
 //! previewed, and a URL is split into its parts. Everything converts live as you type; file reads
 //! and file hashes run on a worker thread with progress.
 //! Also: Base32 / Base58 / Ascii85, a JWT builder that signs HS256/384/512 locally, and decoded
@@ -854,15 +854,34 @@ pub fn inflate(data: &[u8], max: usize) -> Result<(Vec<u8>, usize), String> {
     }
 }
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 {
+/// The CRC-32 (IEEE) lookup table.
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
             c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            k += 1;
         }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// Feeds `data` into a running CRC-32 (start from 0; the result after each call is the CRC so far).
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in data {
+        c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     !c
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0, data)
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -947,15 +966,20 @@ pub fn decompress_auto(d: &[u8], max: usize) -> Option<(&'static str, Result<Vec
 
 // ---------- hashes ----------
 
-pub const ALGOS: [&str; 4] = ["MD5", "SHA-1", "SHA-256", "SHA-512"];
+pub const ALGOS: [&str; 6] = ["MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512", "CRC-32"];
 
-/// MD5, SHA-1, SHA-256 and SHA-512 fed in one pass.
+/// The hashes of one input, lower-case hex, in `ALGOS` order.
+pub type Hashes = [String; 6];
+
+/// Every hash of `ALGOS` fed in one pass.
 #[derive(Default)]
 struct Hashers {
     md5: md5::Md5,
     sha1: sha1::Sha1,
     sha256: sha2::Sha256,
+    sha384: sha2::Sha384,
     sha512: sha2::Sha512,
+    crc: u32,
 }
 
 impl Hashers {
@@ -963,27 +987,43 @@ impl Hashers {
         self.md5.update(b);
         self.sha1.update(b);
         self.sha256.update(b);
+        self.sha384.update(b);
         self.sha512.update(b);
+        self.crc = crc32_update(self.crc, b);
     }
-    fn finish(self) -> [String; 4] {
+    fn finish(self) -> Hashes {
         [
             hex_encode(&self.md5.finalize(), false, false),
             hex_encode(&self.sha1.finalize(), false, false),
             hex_encode(&self.sha256.finalize(), false, false),
+            hex_encode(&self.sha384.finalize(), false, false),
             hex_encode(&self.sha512.finalize(), false, false),
+            format!("{:08x}", self.crc),
         ]
     }
 }
 
-/// The four hashes (lower-case hex) of `data`, in `ALGOS` order.
-pub fn hash_all(data: &[u8]) -> [String; 4] {
+/// The Subresource Integrity value (`integrity="sha384-…"`) of a SHA-2 hash in hex: None for
+/// the other algorithms.
+pub fn sri(algo: usize, hex: &str) -> Option<String> {
+    let name = match ALGOS.get(algo)? {
+        &"SHA-256" => "sha256",
+        &"SHA-384" => "sha384",
+        &"SHA-512" => "sha512",
+        _ => return None,
+    };
+    Some(format!("{name}-{}", b64_encode(&hex_decode(hex).ok()?, false, true)))
+}
+
+/// Every hash (lower-case hex) of `data`, in `ALGOS` order.
+pub fn hash_all(data: &[u8]) -> Hashes {
     let mut h = Hashers::default();
     h.update(data);
     h.finish()
 }
 
 /// The four hashes of a stream read in 1 MB chunks; counts bytes in `done`, stops on `cancel`.
-pub fn hash_reader(mut r: impl Read, done: &AtomicU64, cancel: &AtomicBool) -> Result<[String; 4], String> {
+pub fn hash_reader(mut r: impl Read, done: &AtomicU64, cancel: &AtomicBool) -> Result<Hashes, String> {
     let mut h = Hashers::default();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -1098,7 +1138,19 @@ pub fn normalize_hash(s: &str) -> String {
     w.to_ascii_lowercase()
 }
 
-pub fn compare(expected: &str, hashes: &[String; 4]) -> Cmp {
+pub fn compare(expected: &str, hashes: &Hashes) -> Cmp {
+    // An SRI value ("sha384-<Base64>") is compared with the hash it names.
+    if let Some((name, b64)) = expected.trim().split_once('-') {
+        let at = match name.to_ascii_lowercase().as_str() {
+            "sha256" => Some(2),
+            "sha384" => Some(3),
+            "sha512" => Some(4),
+            _ => None,
+        };
+        if let (Some(i), Ok(raw)) = (at, b64_decode(b64)) {
+            return if hex_encode(&raw, false, false) == hashes[i] { Cmp::Match(i) } else { Cmp::Mismatch(Some(i)) };
+        }
+    }
     let e = normalize_hash(expected);
     if e.is_empty() {
         return Cmp::Empty;
@@ -1505,13 +1557,13 @@ pub struct State {
     expected: String,
     file: Option<FileSrc>,
     load_job: Option<Job<Vec<u8>>>,
-    hash_job: Option<Job<[String; 4]>>,
+    hash_job: Option<Job<Hashes>>,
     dirty: bool,
     out: Out,
     /// The decoded bytes behind `out` (Base64 / Hex decode), for "Save file".
     decoded: Option<Vec<u8>>,
     jwt: Option<Result<JwtView, String>>,
-    hashes: Option<Result<[String; 4], String>>,
+    hashes: Option<Result<Hashes, String>>,
     hmac: Option<Result<Vec<u8>, String>>,
     /// A MAC pasted to compare with the computed one.
     mac_expected: String,
@@ -1639,8 +1691,9 @@ impl State {
         if self.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
-        // A file dropped on the window feeds the modes that take one.
-        if self.file_mode() {
+        // A file dropped on the window feeds the modes that take one; in Hash mode it switches
+        // from text to the file.
+        if self.file_mode() || self.o.mode == Mode::Hash {
             let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()));
             if let Some(path) = dropped {
                 self.open_file(ctx, path);
@@ -1766,6 +1819,11 @@ impl State {
         if !matches!(m, Mode::Base64 | Mode::Hex | Mode::BaseN | Mode::Hash) {
             self.cancel_jobs();
             self.file = None;
+            // The file's hashes go with it: back in Hash mode they would describe a file no
+            // longer shown.
+            if self.o.hash_file {
+                self.hashes = None;
+            }
         }
         self.dirty = true;
     }
@@ -1837,6 +1895,8 @@ impl State {
             }
             if self.file_mode() {
                 self.pick_file(&ctx);
+            } else {
+                kit::toast(&ctx, kit::Kind::Info, t("Chế độ này không nhận tệp: dùng Base64 / Hex / Base32 khi mã hoá, hoặc Hash"));
             }
         }
 
@@ -2631,6 +2691,10 @@ impl State {
                         let v = if self.o.hash_upper { h.to_uppercase() } else { h.clone() };
                         result_row(ui, p, ALGOS[i], &v, cmp == Cmp::Match(i), ctx);
                     }
+                    // The value for a <script integrity="…"> attribute.
+                    if let Some(v) = sri(3, &hs[3]) {
+                        result_row(ui, p, "SRI (sha384)", &v, false, ctx);
+                    }
                 }
                 Some(Err(e)) => notice(ui, p, "alert", e, kit::RED),
                 None if self.hash_job.is_some() => {
@@ -2715,6 +2779,7 @@ fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
         for (k, d) in [
             ("Ctrl+Shift+C", t("Sao chép kết quả chính")),
             ("Ctrl+O", t("Mở tệp (Base64 / Hex mã hoá, Hash)")),
+            ("sha384-…", t("Dán giá trị SRI vào ô so sánh để kiểm tra")),
             (t("Kéo thả"), t("Thả một tệp vào cửa sổ để dùng làm đầu vào")),
         ] {
             ui.label(RichText::new(k).monospace().size(12.0).color(p.accent));
@@ -2962,12 +3027,30 @@ mod tests {
         assert_eq!(e[0], "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(e[1], "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(e[2], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(e[3], "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+        assert_eq!(e[3], "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        assert_eq!(e[4], "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+        assert_eq!(e[5], "00000000");
         let a = hash_all(b"abc");
         assert_eq!(a[0], "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(a[1], "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(a[2], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(a[3], "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        assert_eq!(a[3], "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+        assert_eq!(a[4], "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        assert_eq!(a[5], "352441c2");
+        // CRC-32 fed in pieces equals CRC-32 of the whole.
+        assert_eq!(crc32_update(crc32_update(0, b"1234"), b"56789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn sri_values() {
+        let a = hash_all(b"abc");
+        // openssl dgst -sha384 -binary | openssl base64 -A
+        assert_eq!(sri(3, &a[3]).unwrap(), "sha384-ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn");
+        assert_eq!(sri(2, &a[2]).unwrap(), "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+        assert!(sri(0, &a[0]).is_none() && sri(5, &a[5]).is_none());
+        assert_eq!(compare("sha384-ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn", &a), Cmp::Match(3));
+        assert_eq!(compare("sha256-AAAAP0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2A", &a), Cmp::Mismatch(Some(2)));
+        assert_eq!(compare("352441C2", &a), Cmp::Match(5));
     }
 
     #[test]

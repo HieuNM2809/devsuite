@@ -111,26 +111,45 @@ pub mod engine {
         Err(CalcError { pos, kind })
     }
 
-    pub const FUNCS: &[&str] = &["sqrt", "abs", "min", "max", "round", "floor", "ceil", "log", "ln", "exp", "sin", "cos", "tan", "hypot", "gcd", "lcm", "pct", "pctof", "pctchg"];
+    pub const FUNCS: &[&str] = &[
+        "sqrt", "cbrt", "abs", "sign", "min", "max", "round", "floor", "ceil", "trunc", "log", "log2", "ln", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "deg", "rad",
+        "hypot", "gcd", "lcm", "fact", "ncr", "npr", "popcnt", "rol", "ror", "pct", "pctof", "pctchg",
+    ];
 
     /// The functions with their call form and a short description (Vietnamese, shown via `t`).
     pub const FUNC_INFO: &[(&str, &str, &str)] = &[
         ("sqrt", "sqrt(x)", "Căn bậc hai (số chính phương cho kết quả nguyên)"),
+        ("cbrt", "cbrt(x)", "Căn bậc ba"),
         ("abs", "abs(x)", "Giá trị tuyệt đối"),
+        ("sign", "sign(x)", "Dấu của x: -1, 0 hoặc 1"),
         ("min", "min(a, b, …)", "Số nhỏ nhất"),
         ("max", "max(a, b, …)", "Số lớn nhất"),
         ("round", "round(x)", "Làm tròn tới số nguyên gần nhất"),
         ("floor", "floor(x)", "Làm tròn xuống"),
         ("ceil", "ceil(x)", "Làm tròn lên"),
+        ("trunc", "trunc(x)", "Bỏ phần thập phân (làm tròn về 0)"),
         ("log", "log(x) · log(x, b)", "Logarit cơ số 10, hoặc cơ số b"),
+        ("log2", "log2(x)", "Logarit cơ số 2"),
         ("ln", "ln(x)", "Logarit tự nhiên"),
         ("exp", "exp(x)", "e mũ x"),
         ("sin", "sin(x)", "Sin (radian)"),
         ("cos", "cos(x)", "Cos (radian)"),
         ("tan", "tan(x)", "Tan (radian)"),
+        ("asin", "asin(x)", "Arcsin, kết quả bằng radian"),
+        ("acos", "acos(x)", "Arccos, kết quả bằng radian"),
+        ("atan", "atan(x)", "Arctan, kết quả bằng radian"),
+        ("atan2", "atan2(y, x)", "Góc của điểm (x, y) so với trục x, radian"),
+        ("deg", "deg(x)", "Đổi radian sang độ"),
+        ("rad", "rad(x)", "Đổi độ sang radian, vd. sin(rad(30))"),
         ("hypot", "hypot(a, b)", "Cạnh huyền: căn của a² + b²"),
         ("gcd", "gcd(a, b, …)", "Ước chung lớn nhất (số nguyên)"),
         ("lcm", "lcm(a, b, …)", "Bội chung nhỏ nhất (số nguyên)"),
+        ("fact", "fact(n) · n!", "Giai thừa (số thực khi vượt i128)"),
+        ("ncr", "ncr(n, k)", "Tổ hợp: số cách chọn k trong n"),
+        ("npr", "npr(n, k)", "Chỉnh hợp: số cách xếp k trong n"),
+        ("popcnt", "popcnt(x)", "Số bit 1 của số nguyên không âm"),
+        ("rol", "rol(x, n, bits)", "Xoay trái n bit trong word bits (mặc định 64)"),
+        ("ror", "ror(x, n, bits)", "Xoay phải n bit trong word bits (mặc định 64)"),
         ("pct", "pct(a, b)", "a là bao nhiêu phần trăm của b"),
         ("pctof", "pctof(p, x)", "p phần trăm của x"),
         ("pctchg", "pctchg(a, b)", "Thay đổi bao nhiêu phần trăm từ a đến b"),
@@ -356,6 +375,7 @@ pub mod engine {
                 ('|', _) => (Tok::Op("|"), 1),
                 ('^', _) => (Tok::Op("^"), 1),
                 ('~', _) => (Tok::Op("~"), 1),
+                ('!', _) => (Tok::Op("!"), 1),
                 ('(', _) => (Tok::LParen, 1),
                 (')', _) => (Tok::RParen, 1),
                 (',', _) => (Tok::Comma, 1),
@@ -433,7 +453,12 @@ pub mod engine {
         }
 
         fn power(&mut self) -> Result<Val, CalcError> {
-            let base = self.atom()?;
+            let mut base = self.atom()?;
+            // Postfix factorial binds tighter than `**`: 3!**2 is 36.
+            while self.peek_op(&["!"]).is_some() {
+                let pos = self.bump().pos;
+                base = factorial(base, pos)?;
+            }
             if self.peek_op(&["**"]).is_some() {
                 let pos = self.bump().pos;
                 let exp = self.unary()?;
@@ -676,6 +701,112 @@ pub mod engine {
                 }
                 fin(x().sqrt(), pos)
             }
+            "cbrt" => {
+                want(1, 1)?;
+                if let Val::Int(i) = args[0] {
+                    let r = (i as f64).cbrt().round() as i128;
+                    if let Some(k) = (r - 1..=r + 1).find(|k| k.checked_mul(*k).and_then(|k2| k2.checked_mul(*k)) == Some(i)) {
+                        return Ok(Val::Int(k));
+                    }
+                }
+                fin(x().cbrt(), pos)
+            }
+            "sign" => {
+                want(1, 1)?;
+                Ok(match args[0] {
+                    Val::Int(i) => Val::Int(i.signum()),
+                    Val::Float(f) => Val::Int(if f > 0.0 { 1 } else if f < 0.0 { -1 } else { 0 }),
+                })
+            }
+            "trunc" => {
+                want(1, 1)?;
+                match args[0] {
+                    Val::Int(i) => Ok(Val::Int(i)),
+                    Val::Float(f) => Ok(if f.abs() < I128_SAFE { Val::Int(f.trunc() as i128) } else { Val::Float(f.trunc()) }),
+                }
+            }
+            "log2" => {
+                want(1, 1)?;
+                if x() <= 0.0 {
+                    return err(pos, ErrKind::Domain("log2"));
+                }
+                if let Val::Int(i) = args[0] {
+                    if i.count_ones() == 1 {
+                        return Ok(Val::Int(i.trailing_zeros() as i128));
+                    }
+                }
+                fin(x().log2(), pos)
+            }
+            "asin" | "acos" => {
+                want(1, 1)?;
+                if !(-1.0..=1.0).contains(&x()) {
+                    return err(pos, ErrKind::Domain(if name == "asin" { "asin" } else { "acos" }));
+                }
+                fin(if name == "asin" { x().asin() } else { x().acos() }, pos)
+            }
+            "atan" => {
+                want(1, 1)?;
+                fin(x().atan(), pos)
+            }
+            "atan2" => {
+                want(2, 2)?;
+                fin(args[0].as_f64().atan2(args[1].as_f64()), pos)
+            }
+            "deg" | "rad" => {
+                want(1, 1)?;
+                fin(if name == "deg" { x().to_degrees() } else { x().to_radians() }, pos)
+            }
+            "fact" => {
+                want(1, 1)?;
+                factorial(args[0], pos)
+            }
+            "ncr" | "npr" => {
+                want(2, 2)?;
+                let op: &'static str = if name == "ncr" { "ncr" } else { "npr" };
+                let (n, k) = (to_int(args[0], op, pos)?, to_int(args[1], op, pos)?);
+                if n < 0 || k < 0 {
+                    return err(pos, ErrKind::Domain(op));
+                }
+                if k > n {
+                    return Ok(Val::Int(0));
+                }
+                let overflow = CalcError { pos, kind: ErrKind::Overflow };
+                let mut r: i128 = 1;
+                if name == "ncr" {
+                    // C(n, k) = C(n, n − k). Each step r · (n − i) / (i + 1) is a whole number; the
+                    // gcd split keeps the product small enough not to overflow early.
+                    let k = k.min(n - k);
+                    for i in 0..k {
+                        let g = gcd(r as u128, (i + 1) as u128) as i128;
+                        let (r1, d) = (r / g, (i + 1) / g);
+                        r = r1.checked_mul((n - i) / d).ok_or(overflow.clone())?;
+                    }
+                } else {
+                    for i in 0..k {
+                        r = r.checked_mul(n - i).ok_or(overflow.clone())?;
+                    }
+                }
+                Ok(Val::Int(r))
+            }
+            "popcnt" => {
+                want(1, 1)?;
+                let v = to_int(args[0], "popcnt", pos)?;
+                if v < 0 {
+                    return err(pos, ErrKind::Domain("popcnt"));
+                }
+                Ok(Val::Int(v.count_ones() as i128))
+            }
+            "rol" | "ror" => {
+                want(2, 3)?;
+                let op: &'static str = if name == "rol" { "rol" } else { "ror" };
+                let v = to_int(args[0], op, pos)?;
+                let n = to_int(args[1], op, pos)?;
+                let bits = if args.len() == 3 { to_int(args[2], op, pos)? } else { 64 };
+                if !(1..=64).contains(&bits) {
+                    return err(pos, ErrKind::Domain(op));
+                }
+                Ok(Val::Int(rotate(v, n, bits as u32, name == "rol") as i128))
+            }
             "abs" => {
                 want(1, 1)?;
                 match args[0] {
@@ -776,6 +907,42 @@ pub mod engine {
             }
             _ => err(pos, ErrKind::UnknownName(name.to_string())),
         }
+    }
+
+    /// `n!` for an integer n ≥ 0: exact while it fits i128 (n ≤ 33), a float up to 170!.
+    fn factorial(v: Val, pos: usize) -> Result<Val, CalcError> {
+        let n = to_int(v, "!", pos)?;
+        if n < 0 {
+            return err(pos, ErrKind::Domain("!"));
+        }
+        if n > 170 {
+            return err(pos, ErrKind::FloatOverflow);
+        }
+        let mut acc: i128 = 1;
+        for k in 2..=n {
+            match acc.checked_mul(k) {
+                Some(a) => acc = a,
+                None => {
+                    let f = (k..=n).fold(acc as f64, |a, j| a * j as f64);
+                    return fin(f, pos);
+                }
+            }
+        }
+        Ok(Val::Int(acc))
+    }
+
+    /// The low `bits` bits (1..=64) of `v` rotated by `n` (left when `left`; a negative n turns
+    /// the other way), read back unsigned.
+    pub fn rotate(v: i128, n: i128, bits: u32, left: bool) -> u128 {
+        let m = mask(bits);
+        let u = (v as u128) & m;
+        let b = bits as i128;
+        let r = n.rem_euclid(b);
+        let n = (if left { r } else { (b - r) % b }) as u32;
+        if n == 0 {
+            return u;
+        }
+        ((u << n) | (u >> (bits - n))) & m
     }
 
     fn gcd(mut a: u128, mut b: u128) -> u128 {
@@ -1509,6 +1676,12 @@ pub mod engine {
         if let Some(f) = special {
             return Ok(float_to_bits(f, single));
         }
+        // "-0" is the integer 0 to the calculator; here it means the float −0.
+        if let Some(rest) = s.trim().strip_prefix(['-', '−']).map(str::trim) {
+            if rest.starts_with(['0', '.']) && rest.chars().all(|c| matches!(c, '0' | '.' | '_')) && eval(rest, None).is_ok_and(|v| v.as_f64() == 0.0) {
+                return Ok(float_to_bits(-0.0, single));
+            }
+        }
         eval(s, None).map(|v| float_to_bits(v.as_f64(), single)).map_err(|e| tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message())))
     }
 
@@ -1735,6 +1908,60 @@ pub mod engine {
             assert!(close(flt("exp(1)"), std::f64::consts::E));
             assert!(close(flt("hypot(3, 4)"), 5.0));
             assert!(FUNC_INFO.iter().all(|f| FUNCS.contains(&f.0)) && FUNC_INFO.len() == FUNCS.len());
+        }
+
+        #[test]
+        fn scientific_and_combinatorics() {
+            assert_eq!(int("5!"), 120);
+            assert_eq!(int("0!"), 1);
+            assert_eq!(int("3!**2"), 36);
+            assert_eq!(int("-3!"), -6);
+            assert_eq!(int("fact(20)"), 2_432_902_008_176_640_000);
+            assert!(matches!(ev("40!"), Val::Float(f) if (f / 8.159152832478977e47 - 1.0).abs() < 1e-12));
+            assert_eq!(e("171!").1, ErrKind::FloatOverflow);
+            assert_eq!(e("(-1)!").1, ErrKind::Domain("!"));
+            assert_eq!(e("2.5!").1, ErrKind::NeedInteger("!"));
+            assert_eq!(int("ncr(5, 2)"), 10);
+            assert_eq!(int("ncr(52, 5)"), 2_598_960);
+            assert_eq!(int("ncr(100, 50)"), 100_891_344_545_564_193_334_812_497_256);
+            assert_eq!(int("ncr(3, 5)"), 0);
+            assert_eq!(int("npr(5, 2)"), 20);
+            assert_eq!(e("ncr(-1, 2)").1, ErrKind::Domain("ncr"));
+            assert_eq!(int("cbrt(27)"), 3);
+            assert_eq!(int("cbrt(-8)"), -2);
+            assert!(close(flt("cbrt(2)"), 2f64.cbrt()));
+            assert_eq!(int("log2(1024)"), 10);
+            assert!(close(flt("log2(10)"), 10f64.log2()));
+            assert_eq!(int("sign(-4.5)"), -1);
+            assert_eq!(int("sign(0)"), 0);
+            assert_eq!(int("trunc(-2.7)"), -2);
+            assert!(close(flt("deg(pi)"), 180.0));
+            assert!(close(flt("sin(rad(30))"), 0.5));
+            assert!(close(flt("asin(1)"), std::f64::consts::FRAC_PI_2));
+            assert_eq!(e("acos(2)").1, ErrKind::Domain("acos"));
+            assert!(close(flt("atan2(1, 1)"), std::f64::consts::FRAC_PI_4));
+            assert_eq!(int("popcnt(0xFF)"), 8);
+            assert_eq!(e("popcnt(-1)").1, ErrKind::Domain("popcnt"));
+            assert_eq!(int("rol(0x81, 1, 8)"), 0x03);
+            assert_eq!(int("ror(0x81, 1, 8)"), 0xC0);
+            assert_eq!(int("rol(1, 63)"), 1i128 << 63);
+            assert_eq!(int("rol(1, -1, 8)"), 0x80);
+            assert_eq!(int("ror(0x1234, 16, 16)"), 0x1234);
+            assert_eq!(e("rol(1, 1, 65)").1, ErrKind::Domain("rol"));
+            assert_eq!(rotate(-1, 3, 8, true), 0xFF);
+            assert_eq!(rotate(0x81, i128::MIN, 8, false), 0x81);
+            assert_eq!(rotate(0x81, i128::MAX, 8, true), rotate(0x81, 7, 8, true));
+            // "!" is not a prefix operator.
+            assert!(eval("!3", None).is_err());
+        }
+
+        #[test]
+        fn negative_zero_in_ieee_input() {
+            assert_eq!(parse_float_input("-0", false).unwrap(), 0x8000_0000_0000_0000);
+            assert_eq!(parse_float_input(" -0.0 ", true).unwrap(), 0x8000_0000);
+            assert_eq!(parse_float_input("0", false).unwrap(), 0);
+            assert_eq!(parse_float_input("-0 + 1", false).unwrap(), 1f64.to_bits());
+            assert_eq!(parse_float_input("-1", false).unwrap(), (-1f64).to_bits());
         }
 
         #[test]
@@ -2291,7 +2518,7 @@ impl State {
                 self.set_float_bits(engine::float_to_bits(0.1, true));
             }
         }
-        // Alt+1…5 switch the tabs (Ctrl+digits belong to the app's tool switcher).
+        // Alt+1…6 switch the tabs (Ctrl+digits belong to the app's tool switcher).
         let alt_tab = ui.input_mut(|i| {
             [(egui::Key::Num1, Tab::Calc), (egui::Key::Num2, Tab::Float), (egui::Key::Num3, Tab::Data), (egui::Key::Num4, Tab::Time), (egui::Key::Num5, Tab::Base), (egui::Key::Num6, Tab::Pct)]
                 .into_iter()
@@ -2350,9 +2577,17 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
+        // Saves run off the UI thread; a numbered ticket and one lock make sure an older save that
+        // finishes late never overwrites a newer one.
+        static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         if let Ok(text) = serde_json::to_string(&self.s) {
+            let mine = TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             std::thread::spawn(move || {
-                let _ = crate::theme::write_atomic(&saved_path(), &text);
+                let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                if TICKET.load(std::sync::atomic::Ordering::SeqCst) == mine {
+                    let _ = crate::theme::write_atomic(&saved_path(), &text);
+                }
             });
         }
     }
@@ -2561,7 +2796,7 @@ impl State {
                     caption(ui, p, t("Thử một ví dụ:"));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "pct(45, 60)"] {
+                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "pct(45, 60)", "ncr(52, 5)", "rol(0x81, 1, 8)"] {
                             if kit::btn(ui, p, "", ex).clicked() {
                                 self.input = ex.to_string();
                                 self.focus_input = true;
@@ -2735,6 +2970,8 @@ impl State {
                 op(ui, "NOT", t("Đảo mọi bit trong word"), &|u| !u);
                 op(ui, "<< 1", t("Dịch trái 1 bit"), &|u| u << 1);
                 op(ui, ">> 1", t("Dịch phải 1 bit (logic)"), &|u| u >> 1);
+                op(ui, "RoL", t("Xoay trái 1 bit: bit cao nhất quay về bit 0"), &|u| engine::rotate(u as i128, 1, bits, true));
+                op(ui, "RoR", t("Xoay phải 1 bit: bit 0 quay lên bit cao nhất"), &|u| engine::rotate(u as i128, 1, bits, false));
                 op(ui, t("Đảo byte"), t("Đảo thứ tự byte (endian)"), &|u| {
                     let n = (bits / 8) as usize;
                     let b = u.to_le_bytes();
@@ -2995,6 +3232,7 @@ impl State {
             });
             ui.add_space(6.0);
             caption(ui, p, t("Phép toán: + − × ÷ · // chia lấy phần nguyên · % dư · ** luỹ thừa · & | ^ ~ << >> theo bit · số 0x / 0b / 0o, dấu _ để nhóm"));
+            caption(ui, p, t("Hậu tố ! là giai thừa: 5! = 120. Hàm lượng giác dùng radian; đổi bằng rad(độ) và deg(radian)."));
         });
         if let Some(s) = pick {
             self.input = s;
