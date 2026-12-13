@@ -677,24 +677,55 @@ pub fn themes_json(themes: &[CustomTheme]) -> String {
 
 /// Writes `data` to `path` through a temp file in the same folder and a rename, so a crash or a
 /// full disk leaves either the old file or the new one, never half of one.
+///
+/// The temp file's name is unique per call (process id and a counter), so two threads saving the
+/// same file at once never write into one temp file; the last rename wins with a whole file. The
+/// data is flushed to disk before the rename, and the rename is retried for a moment when Windows
+/// reports the target busy (an antivirus scan, OneDrive or an editor holding it open).
 pub fn write_atomic(path: &std::path::Path, data: &str) -> Result<(), String> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if path.file_name().is_none() {
+        return Err(format!("{}: not a file path", path.display()));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
     let res = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(data.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        replace_file(&tmp, path)
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res.map_err(|e| e.to_string())
+}
+
+/// An error Windows gives while another program briefly holds a file: access denied (5), sharing
+/// (32) or lock (33) violation.
+fn busy_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Renames `from` over `to` (replacing it), retrying for up to ~half a second while the target is
+/// busy. For the atomic saves here and in `secure`.
+pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut wait = 10;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if busy_error(&e) && wait <= 160 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Copies a broken theme file to `<name>.bad-<ms>` next to it; returns the copy's path.
@@ -1846,6 +1877,39 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
         assert_eq!(files.len(), 1, "{files:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_writes_from_many_threads_never_mix() {
+        let dir = temp_dir("atomic-threads");
+        let path = dir.join("native-x.json");
+        // Each thread writes its own letter, long enough that two writers in one temp file would mix.
+        let handles: Vec<_> = (0..4u8)
+            .map(|k| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let body = String::from((b'a' + k) as char).repeat(64 * 1024);
+                    for _ in 0..10 {
+                        // A rename can lose to another for longer than the retries under this
+                        // contention; what matters is that the file is always whole.
+                        let _ = write_atomic(&path, &body);
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(s.len(), 64 * 1024);
+        let first = s.chars().next().unwrap();
+        assert!(s.chars().all(|c| c == first), "mixed contents");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(files.len(), 1, "temp files left: {files:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_a_folder_path() {
+        assert!(write_atomic(std::path::Path::new(".."), "x").is_err());
     }
 
     #[test]

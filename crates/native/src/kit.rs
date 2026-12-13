@@ -383,21 +383,101 @@ pub fn notes_clear(ctx: &egui::Context) {
 
 // ---------- loading ----------
 
+/// How often the loading animations (skeleton shimmer, `spinner`) draw a new frame: 10 a second,
+/// not egui's every-frame repaint, so a view left loading costs next to no CPU.
+const ANIM_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// While the window is in the background the animations hold still, but the view is still looked
+/// at once a second: a page that polls its worker only when it repaints must not stay "loading"
+/// forever behind another window.
+const ANIM_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When a loading animation wants its next frame: every `ANIM_TICK` with the focus, every
+/// `ANIM_IDLE` without (and no movement then), never while minimised (restoring repaints anyway).
+fn anim_wait(focused: bool, minimized: bool) -> Option<std::time::Duration> {
+    if minimized {
+        None
+    } else if focused {
+        Some(ANIM_TICK)
+    } else {
+        Some(ANIM_IDLE)
+    }
+}
+
+/// Whether loading animations move: the window has the focus and is not minimised.
+fn may_animate(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
+}
+
+/// Asks for the next frame of a loading animation drawn in `rect`, only while `rect` is on screen
+/// (a placeholder scrolled out of view or clipped away does not keep the app awake).
+fn anim_tick(ui: &egui::Ui, rect: egui::Rect) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let (focused, minimized) = ui.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+    if let Some(d) = anim_wait(focused, minimized) {
+        ui.ctx().request_repaint_after(d);
+    }
+}
+
+/// The shimmer's brightness (0 highlight, 1 base) of row `row` at `t` seconds: a soft band that
+/// runs down the rows, once every ~1.4 s.
+fn shimmer_phase(t: f32, row: usize) -> f32 {
+    ((t * 0.7 - row as f32 * 0.08).rem_euclid(1.0) - 0.5).abs() * 2.0
+}
+
 /// Grey placeholder bars that shimmer while data loads, instead of a bare spinner.
 pub fn skeleton(ui: &mut egui::Ui, p: &Palette, rows: usize) {
     let t = ui.input(|i| i.time) as f32;
     let w = ui.available_width();
     let base = if p.dark { p.bg3 } else { p.bg2 };
     let hi = mix(base, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05);
+    let moving = may_animate(ui.ctx());
+    let mut all = egui::Rect::NOTHING;
     for i in 0..rows {
         // Varied widths, like lines of real content.
         let f = [0.92, 0.7, 0.84, 0.55, 0.78, 0.63][i % 6];
         let (r, _) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::hover());
+        all = all.union(r);
         let bar = egui::Rect::from_min_size(r.min + egui::vec2(0.0, 5.0), egui::vec2(w * f, 12.0));
-        let phase = ((t * 0.9 - i as f32 * 0.08).rem_euclid(1.0) - 0.5).abs() * 2.0;
+        // Still (the base grey) while the window is in the background.
+        let phase = if moving { shimmer_phase(t, i) } else { 1.0 };
         ui.painter().rect_filled(bar, 4.0, mix(hi, base, phase));
     }
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    if rows > 0 {
+        anim_tick(ui, all);
+    }
+}
+
+/// How many dots `spinner` draws in its ring.
+const SPIN_DOTS: usize = 8;
+
+/// The opacity of dot `i` of the spinner when dot `head` is the bright one: full at the head,
+/// fading over the dots behind it (clockwise), faint for the rest.
+fn spin_alpha(i: usize, head: usize) -> f32 {
+    let behind = (head + SPIN_DOTS - i % SPIN_DOTS) % SPIN_DOTS;
+    (1.0 - behind as f32 * 0.22).max(0.18)
+}
+
+/// A small busy indicator, `size` px square: a ring of dots whose bright one steps round 10 times
+/// a second. Use it instead of `egui::Spinner`, which repaints the whole app every frame for as
+/// long as it shows; this one holds still while the window is in the background.
+pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let step = if may_animate(ui.ctx()) { (ui.input(|i| i.time) / ANIM_TICK.as_secs_f64()) as usize } else { 0 };
+        let head = step % SPIN_DOTS;
+        let c = rect.center();
+        let dot = (size * 0.11).max(1.2);
+        let ring = size / 2.0 - dot;
+        for i in 0..SPIN_DOTS {
+            let a = std::f32::consts::TAU * i as f32 / SPIN_DOTS as f32 - std::f32::consts::FRAC_PI_2;
+            ui.painter().circle_filled(c + ring * Vec2::angled(a), dot, color.gamma_multiply(spin_alpha(i, head)));
+        }
+        anim_tick(ui, rect);
+    }
+    resp
 }
 
 /// A centred loading card: skeleton lines and a line of text.
@@ -407,7 +487,7 @@ pub fn loading(ui: &mut egui::Ui, p: &Palette, text: &str) {
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18).show(ui, |ui| {
             ui.set_width(ui.available_width().min(420.0));
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                spinner(ui, 14.0, p.accent);
                 ui.label(RichText::new(text).color(p.fg2));
             });
             ui.add_space(8.0);
@@ -449,8 +529,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         .show(ctx, |ui| {
             ui.set_max_width(TOAST_MAX_W);
             for (i, t) in list.iter().enumerate() {
-                let age = (now - t.born) as f32;
-                let fade = (age / 0.18).min(1.0);
+                let fade = toast_opacity(now - t.born, toast_life(t.kind));
                 let color = kind_color(p, t.kind);
                 let r = egui::Frame::new()
                     .fill(p.bg3)
@@ -481,8 +560,10 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
             }
         });
     // A toast under the pointer does not run out while it is being read.
+    // The real time since the last frame: `stable_dt` is a 1/60 s guess after an idle wait, which
+    // let a hovered toast run out while it was being read.
     if let Some(i) = hovered {
-        let dt = ctx.input(|i| i.stable_dt) as f64;
+        let dt = ctx.input(|i| i.unstable_dt) as f64;
         list[i].born = hold_born(list[i].born, now, dt, toast_life(list[i].kind));
     }
     if let Some(i) = closed {
@@ -492,9 +573,41 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     let covered = area.response.rect.expand2(egui::vec2(12.0, 6.0)).translate(egui::vec2(0.0, 6.0));
     ctx.data_mut(|d| {
         d.insert_temp(toasts_rect_id(), (shown, covered));
-        d.insert_temp(toasts_id(), list);
+        d.insert_temp(toasts_id(), list.clone());
     });
-    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    let ages: Vec<(f64, f64)> = list.iter().map(|t| (now - t.born, toast_life(t.kind))).collect();
+    if let Some(wait) = toast_wait(&ages) {
+        ctx.request_repaint_after(wait);
+    }
+}
+
+/// How long a toast takes to fade in, and to fade out at the end of its life (seconds).
+const TOAST_FADE_IN: f64 = 0.18;
+const TOAST_FADE_OUT: f64 = 0.3;
+
+/// A toast's opacity at `age` seconds of a `life`: fades in, holds, fades out.
+fn toast_opacity(age: f64, life: f64) -> f32 {
+    let a = (age / TOAST_FADE_IN).clamp(0.0, 1.0);
+    let b = ((life - age) / TOAST_FADE_OUT).clamp(0.0, 1.0);
+    a.min(b) as f32
+}
+
+/// When the toasts (`(age, life)` each) need their next frame: right away while one fades in or
+/// out, else when the first one starts fading out. No frames in between: a toast standing still
+/// costs nothing.
+fn toast_wait(toasts: &[(f64, f64)]) -> Option<std::time::Duration> {
+    let frame = 1.0 / 60.0;
+    toasts
+        .iter()
+        .map(|&(age, life)| {
+            if age < TOAST_FADE_IN || age >= life - TOAST_FADE_OUT {
+                frame
+            } else {
+                (life - TOAST_FADE_OUT - age).max(frame)
+            }
+        })
+        .min_by(f64::total_cmp)
+        .map(std::time::Duration::from_secs_f64)
 }
 
 /// A collapsible list section like the WebView app's Git sidebar ("▾ BRANCHES  2  +"): a small
@@ -1063,6 +1176,67 @@ mod tests {
                 assert_eq!(row_colors(&p, strong, false), (if strong { p.accent } else { p.fg3 }, p.fg3));
             }
         }
+    }
+
+    #[test]
+    fn loading_animations_tick_slowly_and_rest_when_hidden() {
+        use std::time::Duration;
+        // Focused: 10 frames a second at most, never egui's every frame.
+        assert_eq!(anim_wait(true, false), Some(ANIM_TICK));
+        assert!(ANIM_TICK >= Duration::from_millis(90));
+        // In the background: a slow look only, so a polling page still finishes loading.
+        assert_eq!(anim_wait(false, false), Some(ANIM_IDLE));
+        assert!(ANIM_IDLE >= Duration::from_secs(1));
+        // Minimised: nothing at all.
+        assert_eq!(anim_wait(true, true), None);
+        assert_eq!(anim_wait(false, true), None);
+    }
+
+    #[test]
+    fn shimmer_and_spinner_stay_in_range() {
+        for row in 0..12 {
+            for k in 0..200 {
+                let ph = shimmer_phase(k as f32 * 0.037, row);
+                assert!((0.0..=1.0).contains(&ph), "{ph}");
+            }
+        }
+        for head in 0..SPIN_DOTS {
+            assert_eq!(spin_alpha(head, head), 1.0);
+            for i in 0..SPIN_DOTS {
+                let a = spin_alpha(i, head);
+                assert!((0.18..=1.0).contains(&a));
+                // The dot just behind the head is brighter than the one two behind.
+                if i == (head + SPIN_DOTS - 1) % SPIN_DOTS {
+                    assert!(a > spin_alpha((head + SPIN_DOTS - 2) % SPIN_DOTS, head));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toasts_fade_in_and_out() {
+        let life = 4.0;
+        assert_eq!(toast_opacity(0.0, life), 0.0);
+        assert!(toast_opacity(0.09, life) > 0.4 && toast_opacity(0.09, life) < 0.6);
+        assert_eq!(toast_opacity(1.0, life), 1.0);
+        assert!(toast_opacity(life - 0.15, life) < 0.6);
+        assert_eq!(toast_opacity(life, life), 0.0);
+        assert_eq!(toast_opacity(life + 3.0, life), 0.0);
+    }
+
+    #[test]
+    fn toasts_repaint_only_while_they_change() {
+        let frame = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        assert_eq!(toast_wait(&[]), None);
+        // Fading in or out: every frame.
+        assert_eq!(toast_wait(&[(0.05, 4.0)]), Some(frame));
+        assert_eq!(toast_wait(&[(3.9, 4.0)]), Some(frame));
+        // Standing still: one wake-up when the fade-out starts.
+        let w = toast_wait(&[(1.0, 4.0)]).unwrap().as_secs_f64();
+        assert!((w - (4.0 - TOAST_FADE_OUT - 1.0)).abs() < 1e-9);
+        // The soonest of several.
+        let w = toast_wait(&[(1.0, 8.0), (2.0, 4.0)]).unwrap().as_secs_f64();
+        assert!((w - (4.0 - TOAST_FADE_OUT - 2.0)).abs() < 1e-9);
     }
 
     #[test]
