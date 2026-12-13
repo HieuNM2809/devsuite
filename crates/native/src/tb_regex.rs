@@ -1072,6 +1072,9 @@ pub mod engine {
         pub pattern: String,
         pub flags: String,
         pub tpl: String,
+        /// The unit tests kept with the pattern, and whether they match the whole input.
+        pub tests: Vec<Case>,
+        pub tests_whole: bool,
     }
 
     #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -1114,7 +1117,111 @@ pub mod engine {
         let mut s: SavedFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
         s.patterns.retain(|p| !p.pattern.is_empty());
         s.patterns.truncate(MAX_SAVED);
+        for p in &mut s.patterns {
+            p.tests.truncate(MAX_CASES);
+        }
         s
+    }
+
+    // ---------- unit tests (input → should match or not) ----------
+
+    /// One unit test of a pattern: an input and whether the pattern should match it.
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct Case {
+        pub input: String,
+        pub expect: bool,
+    }
+
+    /// The most tests kept with one pattern.
+    pub const MAX_CASES: usize = 500;
+
+    /// Whether each input matches: anywhere in it, or (with `whole`) the input as a whole.
+    pub fn run_cases(pat: &str, f: Flags, whole: bool, cases: &[Case]) -> Result<Vec<bool>, String> {
+        let re = if whole { build_whole(pat, f) } else { build(pat, f) }.map_err(|e| e.msg)?;
+        Ok(cases.iter().map(|c| re.is_match(&c.input)).collect())
+    }
+
+    /// Tests made from the lines of a text (no empty lines, no repeats, at most `MAX_CASES` in
+    /// all), each expecting what the pattern does now: a snapshot that keeps later edits honest.
+    pub fn cases_from_lines(pat: &str, f: Flags, whole: bool, text: &str, have: &[Case]) -> Result<Vec<Case>, String> {
+        let re = if whole { build_whole(pat, f) } else { build(pat, f) }.map_err(|e| e.msg)?;
+        let mut seen: std::collections::HashSet<&str> = have.iter().map(|c| c.input.as_str()).collect();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() || !seen.insert(line) {
+                continue;
+            }
+            if have.len() + out.len() >= MAX_CASES {
+                break;
+            }
+            out.push(Case { input: line.to_string(), expect: re.is_match(line) });
+        }
+        Ok(out)
+    }
+
+    // ---------- group tree ----------
+
+    /// A group of the pattern as a tree node: its capture number (None for a non-capturing or
+    /// look-around group), name, byte span (both parentheses included; to the pattern's end
+    /// when unclosed), depth and the number of "|" directly inside it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct GroupNode {
+        pub index: Option<usize>,
+        pub name: Option<String>,
+        pub start: usize,
+        pub end: usize,
+        pub depth: usize,
+        pub alts: usize,
+    }
+
+    /// The groups of a pattern in the order of their opening parenthesis (pre-order), from the
+    /// explainer's tokens. The first node, depth 0, stands for the whole pattern ($0).
+    pub fn group_tree(pat: &str, toks: &[Tok]) -> Vec<GroupNode> {
+        let mut out = vec![GroupNode { index: Some(0), name: None, start: 0, end: pat.len(), depth: 0, alts: 0 }];
+        let mut stack: Vec<usize> = vec![0];
+        let mut n = 0usize;
+        for tk in toks {
+            let src = pat.get(tk.start..tk.end).unwrap_or("");
+            let look = tk.kind == Tk::Bad && src.starts_with("(?") && (src.ends_with('=') || src.ends_with('!'));
+            if tk.kind == Tk::Open || look {
+                let (index, name) = if !src.starts_with("(?") {
+                    n += 1;
+                    (Some(n), None)
+                } else if let Some(rest) = src.strip_prefix("(?<").or_else(|| src.strip_prefix("(?P<")).filter(|r| r.ends_with('>')) {
+                    n += 1;
+                    (Some(n), Some(rest.trim_end_matches('>').to_string()))
+                } else {
+                    (None, None)
+                };
+                out.push(GroupNode { index, name, start: tk.start, end: pat.len(), depth: stack.len(), alts: 0 });
+                stack.push(out.len() - 1);
+            } else if tk.kind == Tk::Close {
+                if stack.len() > 1 {
+                    let k = stack.pop().unwrap_or(0);
+                    out[k].end = tk.end;
+                }
+            } else if tk.kind == Tk::Alt {
+                if let Some(&k) = stack.last() {
+                    out[k].alts += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The template references of the groups, for inserting into a replacement: "$0", then
+    /// "${name}" or "${n}" (braced, so a letter or digit after it is not read as part of it).
+    pub fn group_refs(names: &[Option<String>]) -> Vec<String> {
+        let mut v = vec!["$0".to_string()];
+        for (k, n) in names.iter().enumerate() {
+            v.push(match n {
+                Some(n) => format!("${{{}}}", n),
+                None => format!("${{{}}}", k + 1),
+            });
+        }
+        v
     }
 }
 
@@ -1133,6 +1240,7 @@ enum Side {
     #[default]
     Matches,
     Lines,
+    Tests,
     Explain,
 }
 
@@ -1232,6 +1340,14 @@ pub struct State {
     saved: SavedFile,
     save_name: String,
     line_show: LineShow,
+    // unit tests of the pattern (kept with a saved pattern)
+    cases: Vec<Case>,
+    cases_whole: bool,
+    /// Bumped when the tests change; results are cached by (gen, cases_ver).
+    cases_ver: u64,
+    case_res: Option<((u64, u64), Result<Vec<bool>, String>)>,
+    /// The Explain tab shows the group tree instead of the token list.
+    explain_tree: bool,
 }
 
 fn saved_path() -> std::path::PathBuf {
@@ -1276,6 +1392,11 @@ impl Default for State {
             saved: load_saved(),
             save_name: String::new(),
             line_show: LineShow::All,
+            cases: Vec::new(),
+            cases_whole: false,
+            cases_ver: 0,
+            case_res: None,
+            explain_tree: false,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -1668,7 +1789,7 @@ impl State {
                     }
                 });
             });
-            ui.label(RichText::new(t("Lưu cả cờ và chuỗi thay thế; trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
+            ui.label(RichText::new(t("Lưu cả cờ, chuỗi thay thế và các ca kiểm thử; trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
             ui.add_space(6.0);
             if self.saved.patterns.is_empty() {
                 ui.label(RichText::new(t("Chưa có mẫu nào được lưu.")).color(p.fg3));
@@ -1690,7 +1811,7 @@ impl State {
             });
         });
         if save {
-            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone() };
+            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole };
             let replaced = upsert(&mut self.saved.patterns, sp);
             self.save_name.clear();
             store_saved(&self.saved);
@@ -1702,6 +1823,10 @@ impl State {
             if !sp.tpl.is_empty() {
                 self.tpl = sp.tpl;
             }
+            // The tests belong to the pattern: they replace the current ones.
+            self.cases = sp.tests;
+            self.cases_whole = sp.tests_whole;
+            self.cases_ver += 1;
             egui::Popup::close_all(ui.ctx());
         }
         if let Some(k) = del {
@@ -1816,6 +1941,68 @@ impl State {
                     ui.label(RichText::new(w).size(12.0).color(hue(p, 0x9a6700, 0xe3b341)));
                 });
             }
+        }
+        self.template_chips(ui, p);
+    }
+
+    /// Chips under the template: click one to insert $0 or a group's reference at the cursor;
+    /// hovering shows what it gives for the selected (or first) match.
+    fn template_chips(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(f) = self.found() else { return };
+        let refs = group_refs(&f.names);
+        let hit = self.sel.and_then(|k| f.hits.get(k)).or(f.hits.first()).cloned();
+        let names = f.names.clone();
+        let mut ins = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.label(RichText::new(t("Chèn:")).size(12.0).color(p.fg3));
+            for (g, r) in refs.iter().enumerate() {
+                let col = if g == 0 { p.accent } else { group_color(p, g - 1) };
+                let label = match names.get(g.wrapping_sub(1)).cloned().flatten() {
+                    Some(n) if g > 0 => format!("{} {}", g, n),
+                    _ => r.clone(),
+                };
+                let resp = egui::Frame::new()
+                    .fill(col.gamma_multiply(if p.dark { 0.18 } else { 0.10 }))
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| ui.label(RichText::new(&label).font(egui::FontId::monospace(12.0)).color(col)))
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let val = hit.as_ref().and_then(|h| {
+                    let (a, b) = if g == 0 { (h.start, h.end) } else { (*h.groups.get(g - 1)?)? };
+                    self.text.get(a..b).map(str::to_string)
+                });
+                let tip = match val {
+                    Some(v) => tf(format!("Chèn {} — ở kết quả đang chọn: “{}”", r, v.chars().take(80).collect::<String>())),
+                    None => tf(format!("Chèn {}", r)),
+                };
+                if resp.on_hover_text(tip).clicked() {
+                    ins = Some(r.clone());
+                }
+            }
+            let resp = ui.add(egui::Label::new(RichText::new("$").font(egui::FontId::monospace(12.0)).color(p.fg2)).sense(Sense::click())).on_hover_text(t("Chèn dấu $ thật"));
+            if resp.clicked() {
+                ins = Some("$".to_string());
+            }
+        });
+        if let Some(s) = ins {
+            let ctx = ui.ctx().clone();
+            let id = wid("tbre-tpl");
+            let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            let n = self.tpl.chars().count();
+            let (a, b) = st.cursor.char_range().map_or((n, n), |r| {
+                let (x, y) = (r.primary.index.0.min(n), r.secondary.index.0.min(n));
+                (x.min(y), x.max(y))
+            });
+            let ba = self.tpl.char_indices().nth(a).map_or(self.tpl.len(), |x| x.0);
+            let bb = self.tpl.char_indices().nth(b).map_or(self.tpl.len(), |x| x.0);
+            self.tpl.replace_range(ba..bb, &s);
+            st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + s.chars().count()))));
+            egui::TextEdit::store_state(&ctx, id, st);
+            ctx.memory_mut(|m| m.request_focus(id));
+            self.mark();
         }
     }
 
@@ -2115,7 +2302,8 @@ impl State {
             let label = tf(format!("Kết quả ({})", n));
             let mut side = self.side;
             ui.horizontal(|ui| {
-                kit::tabs(ui, p, &mut side, &[(Side::Matches, label.as_str()), (Side::Lines, t("Từng dòng")), (Side::Explain, t("Giải thích"))]);
+                let tests = if self.cases.is_empty() { t("Kiểm thử").to_string() } else { tf(format!("Kiểm thử ({})", self.cases.len())) };
+                kit::tabs(ui, p, &mut side, &[(Side::Matches, label.as_str()), (Side::Lines, t("Từng dòng")), (Side::Tests, tests.as_str()), (Side::Explain, t("Giải thích"))]);
             });
             if side != self.side {
                 let need = side == Side::Lines && self.found().is_some_and(|f| f.lines.is_none());
@@ -2128,7 +2316,20 @@ impl State {
             match self.side {
                 Side::Matches => self.match_list(ui, p),
                 Side::Lines => self.line_list(ui, p),
-                Side::Explain => self.explain_list(ui, p),
+                Side::Tests => self.tests_panel(ui, p),
+                Side::Explain => {
+                    if !self.toks.is_empty() {
+                        let mut tree = self.explain_tree;
+                        kit::seg(ui, p, &mut tree, &[(false, t("Từng phần")), (true, t("Cây nhóm"))]);
+                        self.explain_tree = tree;
+                        ui.add_space(4.0);
+                    }
+                    if self.explain_tree && !self.toks.is_empty() {
+                        self.group_tree_view(ui, p)
+                    } else {
+                        self.explain_list(ui, p)
+                    }
+                }
             }
         });
     }
@@ -2368,6 +2569,233 @@ impl State {
                 painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, shown, mono(), if ok { p.fg } else { p.fg2 });
             }
         });
+    }
+
+    /// Unit tests: rows of input → should match (yes / no), each marked pass or fail against the
+    /// current pattern; kept with the pattern when it is saved.
+    fn tests_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.pattern.is_empty() {
+            ui.label(RichText::new(t("Chưa có mẫu.")).color(p.fg3));
+            return;
+        }
+        let key = (self.gen, self.cases_ver);
+        if self.case_res.as_ref().is_none_or(|r| r.0 != key) {
+            self.case_res = Some((key, run_cases(&self.pattern, self.flags, self.cases_whole, &self.cases)));
+        }
+        let res = self.case_res.as_ref().map(|r| r.1.clone()).unwrap_or(Ok(Vec::new()));
+        let mut whole = self.cases_whole;
+        let (mut add, mut from_text, mut clear) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if kit::btn(ui, p, "plus", t("Thêm ca")).on_hover_text(t("Thêm một ca kiểm thử (Alt+N)")).clicked() {
+                add = true;
+            }
+            let can_lines = !self.text.trim().is_empty() && self.cases.len() < MAX_CASES;
+            ui.add_enabled_ui(can_lines, |ui| {
+                if kit::btn(ui, p, "import", t("Từ văn bản thử")).on_hover_text(t("Mỗi dòng của văn bản thử thành một ca, kỳ vọng theo kết quả hiện tại")).clicked() {
+                    from_text = true;
+                }
+            });
+            kit::seg(ui, p, &mut whole, &[(false, t("Chứa mẫu")), (true, t("Khớp toàn bộ"))]);
+            if !self.cases.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá mọi ca")).clicked() {
+                clear = true;
+            }
+        });
+        if whole != self.cases_whole {
+            self.cases_whole = whole;
+            self.cases_ver += 1;
+        }
+        let ctx = ui.ctx().clone();
+        if add || ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N)) {
+            if self.cases.len() < MAX_CASES {
+                self.cases.push(Case { input: String::new(), expect: true });
+                self.cases_ver += 1;
+                ctx.memory_mut(|m| m.request_focus(wid("tbre-case").with(self.cases.len() - 1)));
+            }
+        }
+        if from_text {
+            match cases_from_lines(&self.pattern, self.flags, self.cases_whole, &self.text, &self.cases) {
+                Ok(v) => {
+                    let n = v.len();
+                    self.cases.extend(v);
+                    self.cases_ver += 1;
+                    kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã thêm {} ca", n)));
+                }
+                Err(e) => kit::toast(&ctx, kit::Kind::Error, e),
+            }
+        }
+        if clear {
+            // Confirm first: the tests are lost unless the pattern was saved with them.
+            ctx.data_mut(|d| d.insert_temp(wid("tbre-cases-confirm"), true));
+        }
+        if ctx.data(|d| d.get_temp::<bool>(wid("tbre-cases-confirm"))).unwrap_or(false) {
+            let mut close = false;
+            egui::Frame::new().fill(kit::RED.gamma_multiply(0.10)).stroke(Stroke::new(1.0, kit::RED.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tf(format!("Xoá {} ca kiểm thử?", self.cases.len()))).size(12.5));
+                    if kit::btn(ui, p, "trash", t("Xoá")).clicked() {
+                        self.cases.clear();
+                        self.cases_ver += 1;
+                        close = true;
+                    }
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                ctx.data_mut(|d| d.remove::<bool>(wid("tbre-cases-confirm")));
+            }
+        }
+        let results = match res {
+            Ok(v) => v,
+            Err(msg) => {
+                ui.label(RichText::new(tf(format!("Không dựng được mẫu: {}", msg))).color(kit::RED));
+                return;
+            }
+        };
+        if self.cases.is_empty() {
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                crate::icons::show(ui, "check", 22.0, p.fg3);
+                ui.label(RichText::new(t("Chưa có ca kiểm thử.")).color(p.fg2));
+                ui.label(RichText::new(t("Mỗi ca là một chuỗi và kỳ vọng khớp / không khớp; ca được lưu cùng mẫu (nút Đã lưu).")).size(12.0).color(p.fg3));
+            });
+            return;
+        }
+        let pass = self.cases.iter().zip(&results).filter(|(c, m)| c.expect == **m).count();
+        let total = self.cases.len();
+        ui.horizontal(|ui| {
+            let ok = pass == total;
+            crate::icons::show(ui, if ok { "ok" } else { "alert" }, 14.0, if ok { kit::GREEN } else { kit::RED });
+            ui.label(RichText::new(tf(format!("{} / {} ca đạt", pass, total))).size(12.5).color(if ok { kit::GREEN } else { kit::RED }));
+        });
+        ui.add_space(2.0);
+        let mut del = None;
+        let mut changed = false;
+        egui::ScrollArea::vertical().id_salt("tbre-cases").auto_shrink(false).show(ui, |ui| {
+            for (k, c) in self.cases.iter_mut().enumerate() {
+                let got = results.get(k).copied();
+                let ok = got == Some(c.expect);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon, col) = if ok { ("✓", kit::GREEN) } else { ("✗", kit::RED) };
+                    let tip = match got {
+                        Some(true) => t("Hiện tại: khớp"),
+                        Some(false) => t("Hiện tại: không khớp"),
+                        None => "",
+                    };
+                    ui.add_sized([16.0, 30.0], egui::Label::new(RichText::new(icon).size(14.0).color(col))).on_hover_text(tip);
+                    let w = (ui.available_width() - 150.0).max(60.0);
+                    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, if ok { crate::theme::border2(p) } else { kit::RED.gamma_multiply(0.6) })).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
+                        ui.set_height(28.0);
+                        let r = ui.add(egui::TextEdit::singleline(&mut c.input).id(wid("tbre-case").with(k)).font(mono()).frame(egui::Frame::NONE).hint_text(t("chuỗi thử")).desired_width(w));
+                        if r.changed() {
+                            changed = true;
+                        }
+                    });
+                    let mut e = c.expect;
+                    if kit::seg(ui, p, &mut e, &[(true, t("Khớp")), (false, t("Không"))]) {
+                        c.expect = e;
+                        changed = true;
+                    }
+                    if kit::icon_btn(ui, p, "x", t("Xoá ca này")).clicked() {
+                        del = Some(k);
+                    }
+                });
+            }
+        });
+        if let Some(k) = del {
+            self.cases.remove(k);
+            changed = true;
+        }
+        if changed {
+            self.cases_ver += 1;
+        }
+    }
+
+    /// The groups of the pattern as an indented tree, each with its value in the selected (or
+    /// first) match; a click selects the group in the pattern.
+    fn group_tree_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let nodes = group_tree(&self.pattern, &self.toks);
+        let hit = self.found().and_then(|f| self.sel.and_then(|k| f.hits.get(k)).or(f.hits.first())).cloned();
+        let which = match (self.sel, &hit) {
+            (Some(k), Some(_)) => tf(format!("Giá trị ở kết quả #{}", k + 1)),
+            (None, Some(_)) => t("Giá trị ở kết quả #1").to_string(),
+            _ => t("Chưa có kết quả để hiện giá trị").to_string(),
+        };
+        ui.label(RichText::new(which).size(11.5).color(p.fg3));
+        let mut pick = None;
+        egui::ScrollArea::vertical().id_salt("tbre-gtree").auto_shrink(false).show(ui, |ui| {
+            for (i, nd) in nodes.iter().enumerate() {
+                let resp = ui
+                    .horizontal(|ui| {
+                        ui.set_min_height(26.0);
+                        ui.add_space(nd.depth as f32 * 16.0);
+                        if nd.depth > 0 {
+                            let r = ui.cursor();
+                            ui.painter().hline(egui::Rangef::new(r.left() - 10.0, r.left() - 3.0), r.top() + 13.0, Stroke::new(1.0, p.border));
+                            ui.painter().vline(r.left() - 10.0, egui::Rangef::new(r.top() - 4.0, r.top() + 13.0), Stroke::new(1.0, p.border));
+                        }
+                        let (label, col) = match (nd.index, &nd.name) {
+                            (Some(0), _) => (t("Toàn bộ ($0)").to_string(), p.accent),
+                            (Some(g), Some(n)) => (format!("#{} {}", g, n), group_color(p, g - 1)),
+                            (Some(g), None) => (format!("#{}", g), group_color(p, g - 1)),
+                            (None, _) => {
+                                let src = self.pattern.get(nd.start..).unwrap_or("");
+                                let look = src.starts_with("(?=") || src.starts_with("(?!") || src.starts_with("(?<=") || src.starts_with("(?<!");
+                                (if look { t("nhìn quanh") } else { t("không bắt") }.to_string(), p.fg3)
+                            }
+                        };
+                        egui::Frame::new().fill(col.gamma_multiply(if p.dark { 0.18 } else { 0.10 })).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
+                            ui.label(RichText::new(label).size(12.0).color(col));
+                        });
+                        if nd.alts > 0 {
+                            ui.label(RichText::new(tf(format!("{} nhánh", nd.alts + 1))).size(11.5).color(p.fg3));
+                        }
+                        let src: String = self.pattern.get(nd.start..nd.end).unwrap_or("").chars().take(200).map(|c| if c == '\n' { '↵' } else { c }).collect();
+                        let val = match (nd.index, &hit) {
+                            (Some(0), Some(h)) => Some(Some((h.start, h.end))),
+                            (Some(g), Some(h)) => h.groups.get(g - 1).copied(),
+                            _ => None,
+                        };
+                        let room = ui.available_width();
+                        let (vtext, vcol) = match val {
+                            Some(Some((a, b))) => (format!("= “{}”", self.text.get(a..b).unwrap_or("").chars().take(120).collect::<String>().replace('\n', "↵")), p.fg),
+                            Some(None) => (t("(không tham gia)").to_string(), p.fg3),
+                            None => (String::new(), p.fg3),
+                        };
+                        let src_w = if vtext.is_empty() { room } else { room * 0.55 };
+                        let shown = kit::elide_with(&src, src_w - 8.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
+                        ui.label(RichText::new(shown).font(mono()).color(p.fg2)).on_hover_text(src.clone());
+                        if !vtext.is_empty() {
+                            let w = ui.available_width();
+                            ui.label(RichText::new(kit::elide(ui, &vtext, w, MONO)).font(mono()).color(vcol));
+                        }
+                    })
+                    .response;
+                let resp = ui.interact(resp.rect, ui.scope_id().with(("tbre-gnode", i)), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    pick = Some((nd.start, nd.end));
+                }
+            }
+            if nodes.len() == 1 {
+                ui.add_space(6.0);
+                ui.label(RichText::new(t("Mẫu không có nhóm nào. Dùng (…) để bắt, (?<tên>…) để đặt tên.")).size(12.0).color(p.fg3));
+            }
+        });
+        if let Some((s, e)) = pick {
+            let (a, b) = (self.pattern[..s.min(self.pattern.len())].chars().count(), self.pattern[..e.min(self.pattern.len())].chars().count());
+            let id = wid("tbre-pat");
+            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            egui::TextEdit::store_state(ui.ctx(), id, st);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
     }
 
     fn explain_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2960,7 +3388,7 @@ mod tests {
         assert!(!upsert(&mut list, SavedPat { name: "  ".into(), pattern: "a   b\nc".into(), ..Default::default() }));
         assert_eq!(list[0].name, "a b c");
         assert!(!upsert(&mut list, SavedPat { name: "Email".into(), pattern: "x".into(), ..Default::default() }));
-        assert!(upsert(&mut list, SavedPat { name: "email".into(), pattern: "y".into(), flags: "i".into(), tpl: "$1".into() }));
+        assert!(upsert(&mut list, SavedPat { name: "email".into(), pattern: "y".into(), flags: "i".into(), tpl: "$1".into(), tests: vec![Case { input: "a".into(), expect: true }], tests_whole: true }));
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].name.as_str(), list[0].pattern.as_str()), ("email", "y"));
         assert!(default_name(&"x".repeat(50)).ends_with('…'));
@@ -2969,6 +3397,67 @@ mod tests {
         assert_eq!(back, f);
         assert_eq!(saved_from_json("\u{feff}{\"patterns\":[{\"name\":\"e\",\"pattern\":\"\"}]}"), SavedFile::default());
         assert_eq!(saved_from_json("not json"), SavedFile::default());
+    }
+
+    #[test]
+    fn unit_test_cases() {
+        let cases = vec![Case { input: "ab12".into(), expect: true }, Case { input: "12".into(), expect: true }, Case { input: "xy".into(), expect: false }];
+        assert_eq!(run_cases(r"\d+", Flags::default(), false, &cases).unwrap(), vec![true, true, false]);
+        assert_eq!(run_cases(r"\d+", Flags::default(), true, &cases).unwrap(), vec![false, true, false]);
+        assert_eq!(run_cases("AB", Flags { i: true, ..Default::default() }, false, &cases).unwrap(), vec![true, false, false]);
+        assert!(run_cases("(", Flags::default(), false, &cases).is_err());
+        assert!(run_cases("a", Flags::default(), false, &[]).unwrap().is_empty());
+        let made = cases_from_lines(r"^\d+$", Flags::default(), false, "12\r\nab\n\n12\nxy", &cases[2..]).unwrap();
+        assert_eq!(made, vec![Case { input: "12".into(), expect: true }, Case { input: "ab".into(), expect: false }]);
+        let many: String = (0..MAX_CASES + 10).map(|i| format!("{}\n", i)).collect();
+        assert_eq!(cases_from_lines("1", Flags::default(), false, &many, &cases).unwrap().len(), MAX_CASES - cases.len());
+        // Saved with the pattern.
+        let f = SavedFile { patterns: vec![SavedPat { name: "n".into(), pattern: "a".into(), tests: cases.clone(), tests_whole: true, ..Default::default() }], whole_line: false };
+        assert_eq!(saved_from_json(&serde_json::to_string(&f).unwrap()), f);
+        // Older files without tests still load.
+        let old = saved_from_json(r#"{"patterns":[{"name":"e","pattern":"x","flags":"i","tpl":""}]}"#);
+        assert!(old.patterns[0].tests.is_empty() && !old.patterns[0].tests_whole);
+    }
+
+    fn tree(p: &str) -> Vec<(Option<usize>, Option<String>, String, usize, usize)> {
+        let toks = explain(p, Flags::default());
+        group_tree(p, &toks).into_iter().map(|g| (g.index, g.name, p[g.start..g.end].to_string(), g.depth, g.alts)).collect()
+    }
+
+    #[test]
+    fn group_tree_nodes() {
+        let pat = r"(?<y>\d{4})-((\d\d)|x)(?:z(?i:q))";
+        assert_eq!(
+            tree(pat),
+            vec![
+                (Some(0), None, pat.to_string(), 0, 0),
+                (Some(1), Some("y".to_string()), r"(?<y>\d{4})".to_string(), 1, 0),
+                (Some(2), None, r"((\d\d)|x)".to_string(), 1, 1),
+                (Some(3), None, r"(\d\d)".to_string(), 2, 0),
+                (None, None, "(?:z(?i:q))".to_string(), 1, 0),
+                (None, None, "(?i:q)".to_string(), 2, 0),
+            ]
+        );
+        // The numbers agree with the regex crate's.
+        assert_eq!(re(pat).captures_len(), 4);
+        assert_eq!(tree("a|b")[0].4, 1);
+        assert_eq!(tree(r"(?P<n>a)")[1].1.as_deref(), Some("n"));
+        // Unclosed groups run to the end; look-around (rejected by the crate) still nests.
+        assert_eq!(tree("(a")[1].2, "(a");
+        let la = tree("(?=a)(b)");
+        assert_eq!((la[1].0, la[1].2.as_str(), la[2].0), (None, "(?=a)", Some(1)));
+        // Escaped and class parentheses are not groups.
+        assert_eq!(tree(r"\(a\)[()]").len(), 1);
+    }
+
+    #[test]
+    fn template_group_refs() {
+        let refs = group_refs(&[None, Some("w".into())]);
+        assert_eq!(refs, vec!["$0", "${1}", "${w}"]);
+        assert_eq!(group_refs(&[]), vec!["$0"]);
+        // Braced, so a digit right after the reference stays literal.
+        let tpl = format!("{}0{}", refs[1], refs[2]);
+        assert_eq!(re(r"(\d)(?<w>[a-z])").replace_all("1a", tpl.as_str()), "10a");
     }
 
     #[test]
