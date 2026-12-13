@@ -122,6 +122,11 @@ struct Tab {
     apply_now: bool,
     /// Filter over the response headers (name or value).
     res_hfilter: String,
+    /// Cookies tab: false this response's cookies, true the jar built from the history.
+    cookie_jar: bool,
+    /// The jar: text filter, and whether to list only the cookies sent to this response's host.
+    jar_find: String,
+    jar_all_hosts: bool,
 }
 
 impl Tab {
@@ -163,6 +168,9 @@ impl Tab {
             pending: None,
             apply_now: false,
             res_hfilter: String::new(),
+            cookie_jar: false,
+            jar_find: String::new(),
+            jar_all_hosts: false,
         }
     }
 }
@@ -254,6 +262,14 @@ pub struct Api {
     nav_w: f32,
     /// History filter by result: 0 all, 1 2xx, 2 4xx, 3 5xx, 4 errors.
     hist_status: u8,
+    /// Secret-looking values in the environment editor show as dots.
+    env_mask: bool,
+    /// A history entry (its time) picked as the first side of a comparison.
+    hist_mark: Option<i64>,
+    /// Runner: show only the requests that failed.
+    run_failed_only: bool,
+    /// Why the workspace could not be loaded (shown with Retry instead of a spinner).
+    load_err: Option<String>,
 }
 
 
@@ -310,7 +326,18 @@ impl Api {
             modal: None,
             nav_w: f32::INFINITY,
             hist_status: 0,
+            env_mask: true,
+            hist_mark: None,
+            run_failed_only: false,
+            load_err: None,
         }
+    }
+
+    /// Asks Relay for the workspace again after a failed load.
+    fn retry_load(&mut self, ctx: &egui::Context) {
+        self.load_err = None;
+        self.status = None;
+        self.load = Some(backend::spawn(ctx, relay_call(reqwest::Method::GET, "/api/state", None)));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -318,7 +345,10 @@ impl Api {
             self.load = None;
             match r {
                 Ok(v) => self.state = Some(v["state"].clone()).filter(|s| s.is_object()).or(Some(json!({ "collections": [], "environments": [], "globals": [] }))),
-                Err(e) => self.status = Some((format!("Could not load the Relay workspace: {e}"), true)),
+                Err(e) => {
+                    self.status = Some((format!("Could not load the Relay workspace: {e}"), true));
+                    self.load_err = Some(e);
+                }
             }
         }
         if let Some(r) = self.save.as_ref().and_then(Pending::poll) {
@@ -373,15 +403,16 @@ impl Api {
             if let Some(r) = t.token_req.as_ref().and_then(Pending::poll) {
                 t.token_req = None;
                 match r.map(|v| serde_json::from_str::<Value>(v["body"].as_str().unwrap_or("")).unwrap_or(Value::Null)) {
-                    Ok(v) if v["access_token"].is_string() => {
+                    Ok(v) if token_of(&v).is_some() => {
                         if !t.req["auth"]["oauth2"].is_object() {
                             t.req["auth"]["oauth2"] = json!({});
                         }
-                        t.req["auth"]["oauth2"]["accessToken"] = v["access_token"].clone();
+                        t.req["auth"]["oauth2"]["accessToken"] = json!(token_of(&v).unwrap_or_default());
                         t.dirty = true;
                         kit::toast(ctx, kit::Kind::Ok, "Got a new access token");
                     }
-                    Ok(v) => kit::toast(ctx, kit::Kind::Error, format!("No access_token in the answer: {}", v.to_string().chars().take(200).collect::<String>())),
+                    // Only the answer's keys: its values may be secrets.
+                    Ok(v) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không có access_token trong phản hồi (các khóa: {})", token_answer_keys(&v)))),
                     Err(e) => kit::toast(ctx, kit::Kind::Error, format!("Token request failed: {e}")),
                 }
             }
@@ -683,7 +714,8 @@ impl Api {
             run.elapsed = run.started.elapsed().as_millis().max(1);
         }
         if run.pending.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            // Only the elapsed time label moves while waiting; polls wake the UI themselves.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -740,7 +772,7 @@ impl Api {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         if self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some()) || self.load.is_some() || self.save.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.state.is_some() {
             if let Some(url) = self.demo.take() {
@@ -970,7 +1002,11 @@ impl Api {
             }
             if out.copy_filled {
                 ctx.copy_text(gen_code(&spec, "cURL"));
-                kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+                if uses_secret_vars(&self.tabs[i].req, &auth, &vars) {
+                    kit::toast(&ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép cURL với giá trị biến; lệnh có chứa giá trị của biến bí mật"));
+                } else {
+                    kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+                }
             }
             if out.send {
                 self.send(&ctx, i);
@@ -1075,9 +1111,15 @@ impl Api {
         }
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search").desired_width(self.nav_w));
         ui.add_space(6.0);
+        let mut retry = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.load.is_some() {
                 ui.spinner();
+            } else if self.state.is_none() {
+                load_error_ui(ui, p, self.load_err.as_deref());
+                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    retry = true;
+                }
             }
             let f = self.filter.to_lowercase();
             let open_id = self.tabs.get(self.active).and_then(|t| t.id.clone());
@@ -1090,6 +1132,9 @@ impl Api {
                 }
             }
         });
+        if retry {
+            self.retry_load(ctx);
+        }
     }
 
     fn tabs_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1221,10 +1266,20 @@ impl Api {
             });
         });
         ui.add_space(6.0);
-        let Some(state) = self.state.as_mut() else {
-            ui.spinner();
+        if self.state.is_none() {
+            // A spinner only while loading: it repaints every frame.
+            if self.load.is_some() {
+                ui.spinner();
+            } else {
+                load_error_ui(ui, p, self.load_err.as_deref());
+                if ui.add(egui::Button::new(crate::i18n::t("Thử lại")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.retry_load(&ctx);
+                }
+            }
             return;
-        };
+        }
+        let Some(state) = self.state.as_mut() else { return };
         if add {
             if !state["environments"].is_array() {
                 state["environments"] = json!([]);
@@ -1331,9 +1386,10 @@ impl Api {
             ui.label(RichText::new(if id.is_empty() { "Variables available in every request, whatever the environment." } else { "Variables used as {{name}} in URLs, headers, bodies and auth while this environment is active." }).size(12.0).color(p.fg3));
             ui.add_space(10.0);
             let rows = if id.is_empty() { target } else { &mut target["values"] };
+            env_toolbar(ui, p, rows, &mut self.env_mask);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut bulk = None;
-                if kv_table(ui, p, rows, "env-vars", false, &mut bulk, ("Variable", "Value"), None) {
+                if kv_table_ex(ui, p, rows, "env-vars", false, &mut bulk, ("Variable", "Value"), None, self.env_mask) {
                     changed = true;
                 }
             });
@@ -1387,6 +1443,26 @@ impl Api {
         let mut reopen = None;
         let mut resend = None;
         let mut remove = None;
+        let mut mark: Option<Option<i64>> = None;
+        let mut compare: Option<(i64, i64)> = None;
+        let marked = self.hist_mark.filter(|m| self.history.iter().any(|h| h.at == *m && h.resp.is_some()));
+        if let Some(m) = marked {
+            use crate::i18n::t;
+            egui::Frame::new().fill(p.accent.gamma_multiply(0.12)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.set_width(self.nav_w.min(ui.available_width()));
+                ui.horizontal(|ui| {
+                    crate::icons::show(ui, "compare", 13.0, p.accent);
+                    ui.label(RichText::new(crate::i18n::tf(format!("Đã đánh dấu {} để so sánh", crate::apix::time_label(m)))).size(11.5).color(p.fg));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::icon_btn(ui, p, "x", t("Bỏ đánh dấu")).clicked() {
+                            mark = Some(None);
+                        }
+                    });
+                });
+                ui.label(RichText::new(t("Chuột phải một mục khác → So sánh với mục đã đánh dấu")).size(11.0).color(p.fg3));
+            });
+            ui.add_space(4.0);
+        }
         let f = self.filter.to_lowercase();
         let now = crate::apix::now_ms();
         let class = self.hist_status;
@@ -1415,6 +1491,9 @@ impl Api {
                 let live = h.req["type"] == "ws";
                 let m = if live { live_kind(url) } else { h.req["method"].as_str().unwrap_or("GET") };
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+                if marked == Some(h.at) {
+                    ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                }
                 if resp.hovered() {
                     ui.painter().rect_filled(r, 5.0, p.bg3);
                 }
@@ -1441,6 +1520,28 @@ impl Api {
                         ui.ctx().copy_text(h.req["url"].as_str().unwrap_or("").to_string());
                         ui.close();
                     }
+                    if !live && h.resp.is_some() {
+                        ui.separator();
+                        match marked {
+                            Some(m) if m != h.at => {
+                                if ui.button(crate::i18n::t("So sánh với mục đã đánh dấu")).clicked() {
+                                    compare = Some((m, h.at));
+                                    ui.close();
+                                }
+                            }
+                            Some(_) => {
+                                if ui.button(crate::i18n::t("Bỏ đánh dấu")).clicked() {
+                                    mark = Some(None);
+                                    ui.close();
+                                }
+                            }
+                            None => {}
+                        }
+                        if marked != Some(h.at) && ui.button(crate::i18n::t("Đánh dấu để so sánh")).clicked() {
+                            mark = Some(Some(h.at));
+                            ui.close();
+                        }
+                    }
                     if ui.button(RichText::new("Remove from history").color(RED)).clicked() {
                         remove = Some(k);
                         ui.close();
@@ -1451,6 +1552,12 @@ impl Api {
                 ui.label(RichText::new(crate::i18n::t("Không có request nào khớp bộ lọc")).color(p.fg3));
             }
         });
+        if let Some(m) = mark {
+            self.hist_mark = m;
+        }
+        if let Some((a, b)) = compare {
+            self.compare_history(a, b);
+        }
         if let Some(k) = remove {
             self.history.remove(k);
             if !self.no_save {
@@ -1472,6 +1579,23 @@ impl Api {
                 self.send(&ctx, n);
             }
         }
+    }
+
+    /// Two history entries side by side: the newer one opens in a tab, its Diff set against the
+    /// older one's response.
+    fn compare_history(&mut self, a: i64, b: i64) {
+        let Some((newer, older)) = compare_pair(&self.history, a, b) else {
+            return;
+        };
+        let old = self.history[older].resp.clone();
+        self.reopen_history(newer);
+        if let Some(t) = self.tabs.last_mut() {
+            t.prev = old;
+            t.diff_with = 0;
+            t.diff_cache = None;
+            t.res_tab = ResTab::Diff;
+        }
+        self.hist_mark = None;
     }
 
     /// A sent request in a new tab (not linked to the saved one), with the response it got.
@@ -1597,11 +1721,46 @@ impl Api {
                 }
             });
             ui.add_space(6.0);
+            {
+                use crate::i18n::t;
+                let ms: Vec<u64> = run.rows.iter().filter(|r| !r.error).map(|r| r.ms).collect();
+                let failed_n = run.rows.iter().filter(|r| row_failed(r)).count();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    if let Some(st) = crate::apix::time_stats(&ms) {
+                        for (k, v) in [("min", st.min), ("avg", st.avg), ("p95", st.p95), ("max", st.max)] {
+                            ui.label(RichText::new(k).size(11.5).color(p.fg3));
+                            ui.label(RichText::new(format!("{v} ms")).size(12.5).family(crate::theme::semibold()));
+                            ui.add_space(6.0);
+                        }
+                        if let Some(slow) = run.rows.iter().filter(|r| !r.error).max_by_key(|r| r.ms) {
+                            ui.label(RichText::new(t("chậm nhất")).size(11.5).color(p.fg3));
+                            ui.add(egui::Label::new(RichText::new(short(&slow.name, 32)).size(12.5).family(crate::theme::semibold())).truncate());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = run.pending.is_some();
+                        if ui.add_enabled(!busy && !run.rows.is_empty(), egui::Button::new(t("Sao chép báo cáo")).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
+                            ui.ctx().copy_text(run_report(&run.title, &run.rows, run.elapsed));
+                            kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép báo cáo chạy"));
+                        }
+                        let label = crate::i18n::tf(format!("Chỉ lỗi ({failed_n})"));
+                        kit::seg(ui, p, &mut self.run_failed_only, &[(false, t("Tất cả")), (true, label.as_str())]);
+                    });
+                });
+            }
             let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
             ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(if fail + errors > 0 { RED } else { GREEN }));
             ui.add_space(8.0);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let only_failed = self.run_failed_only;
+                if only_failed && !run.rows.is_empty() && !run.rows.iter().any(row_failed) {
+                    ui.label(RichText::new(crate::i18n::t("Không có request nào lỗi.")).color(GREEN));
+                }
                 for (i, r) in run.rows.iter().enumerate() {
+                    if only_failed && !row_failed(r) {
+                        continue;
+                    }
                     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -2012,6 +2171,191 @@ impl Api {
 }
 
 /// At most `n` characters, with "…" when cut.
+/// Sets a request header (the first row with that name, case ignored), or adds it.
+fn set_header(headers: &mut Value, key: &str, value: &str) {
+    if !headers.is_array() {
+        *headers = json!([]);
+    }
+    let arr = headers.as_array_mut().unwrap();
+    match arr.iter_mut().find(|h| h["key"].as_str().is_some_and(|k| k.trim().eq_ignore_ascii_case(key))) {
+        Some(h) => {
+            h["value"] = json!(value);
+            h["enabled"] = json!(true);
+        }
+        None => arr.push(json!({ "key": key, "value": value, "description": "", "enabled": true })),
+    }
+}
+
+/// The cookie jar: what every response in the history set, the latest value per domain, path
+/// and name. Copy or add the Cookie header for this response's host.
+fn jar_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate::apix::Hist]) {
+    use crate::i18n::{t as tr, tf};
+    let url = r["url"].as_str().filter(|u| !u.is_empty()).or(t.req["url"].as_str()).unwrap_or("").to_string();
+    let host = crate::apix::host_of(&url);
+    let jar = crate::apix::cookie_jar(hist);
+    let header = crate::apix::jar_header(&jar, &url);
+    let f = t.jar_find.trim().to_lowercase();
+    let rows: Vec<&crate::apix::JarCookie> = jar
+        .iter()
+        .filter(|c| t.jar_all_hosts || crate::apix::sent_to(c, &host))
+        .filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f) || c.domain.contains(&f) || c.value.to_lowercase().contains(&f))
+        .collect();
+    let mut add = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        crate::icons::show(ui, "filter", 13.0, p.fg3);
+        ui.add(egui::TextEdit::singleline(&mut t.jar_find).hint_text(tr("Lọc tên, domain hoặc giá trị")).desired_width(200.0));
+        ui.checkbox(&mut t.jar_all_hosts, tr("Mọi host"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_enabled_ui(!header.is_empty(), |ui| {
+                if kit::btn(ui, p, "plus", tr("Thêm vào request")).on_hover_text(tr("Đặt header Cookie của tab này bằng các cookie cho host này")).clicked() {
+                    add = true;
+                }
+                if kit::btn(ui, p, "copy", tr("Sao chép header Cookie")).on_hover_text(&header).clicked() {
+                    ui.ctx().copy_text(format!("Cookie: {header}"));
+                    kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép header Cookie"));
+                }
+            });
+        });
+    });
+    if add {
+        set_header(&mut t.req["headers"], "Cookie", &header);
+        t.dirty = true;
+        kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã đặt header Cookie cho {host}")));
+    }
+    ui.label(RichText::new(tr("Chỉ đọc: DevSuite không tự gửi các cookie này; dùng nút trên để thêm chúng vào request.")).size(11.5).color(p.fg3));
+    ui.add_space(4.0);
+    if jar.is_empty() {
+        kit::empty_state(ui, p, "lock", tr("Kho cookie trống"), tr("Cookie mà các phản hồi trong Lịch sử đặt (Set-Cookie) sẽ hiện ở đây."), |_| {});
+        return;
+    }
+    if rows.is_empty() {
+        ui.label(RichText::new(if t.jar_all_hosts || !f.is_empty() { tr("Không có cookie nào khớp bộ lọc").to_string() } else { tf(format!("Chưa có cookie nào cho {host}")) }).color(p.fg3));
+        return;
+    }
+    let now = crate::apix::now_ms();
+    egui::ScrollArea::both().id_salt("res-jar").auto_shrink(false).show(ui, |ui| {
+        egui::Grid::new("res-jar-g").striped(true).num_columns(8).spacing([18.0, 6.0]).show(ui, |ui| {
+            for h in ["Domain", "Name", "Value", "Path", "Expires", "HttpOnly", "Secure", tr("Đặt lúc")] {
+                ui.label(RichText::new(h).color(p.fg3));
+            }
+            ui.end_row();
+            for c in rows {
+                ui.label(RichText::new(&c.domain).color(p.fg2));
+                ui.label(RichText::new(&c.name).family(crate::theme::semibold()));
+                let v = ui.add(egui::Label::new(RichText::new(short(&c.value, 48)).monospace()).sense(egui::Sense::click())).on_hover_text(tr("Bấm để sao chép giá trị"));
+                if v.clicked() {
+                    ui.ctx().copy_text(c.value.clone());
+                    kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã sao chép giá trị"));
+                }
+                ui.label(RichText::new(&c.path).monospace());
+                ui.label(RichText::new(&c.expires).monospace());
+                ui.label(if c.http_only { "✓" } else { "" });
+                ui.label(if c.secure { "✓" } else { "" });
+                ui.label(RichText::new(format!("{} {}", crate::apix::day_label(c.at, now), crate::apix::time_label(c.at))).size(12.0).color(p.fg3));
+                ui.end_row();
+            }
+        });
+    });
+}
+
+/// The history indexes of two entries (by time), newer first; both need a kept response.
+fn compare_pair(hist: &[crate::apix::Hist], a: i64, b: i64) -> Option<(usize, usize)> {
+    let find = |at: i64| hist.iter().position(|h| h.at == at && h.resp.is_some());
+    let (x, y) = (find(a)?, find(b)?);
+    if x == y {
+        return None;
+    }
+    Some(if hist[x].at >= hist[y].at { (x, y) } else { (y, x) })
+}
+
+/// The workspace did not load: what went wrong, in a line (Retry is added by the caller).
+fn load_error_ui(ui: &mut egui::Ui, p: &Palette, err: Option<&str>) {
+    ui.label(RichText::new(crate::i18n::t("Không tải được workspace Relay.")).color(RED));
+    if let Some(e) = err {
+        ui.add(egui::Label::new(RichText::new(short(e, 160)).size(11.5).color(p.fg3)).wrap());
+    }
+    ui.add_space(4.0);
+}
+
+/// The access token of an OAuth token answer: access_token, accessToken or token.
+fn token_of(v: &Value) -> Option<String> {
+    ["access_token", "accessToken", "token"].iter().find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// The top-level keys of a token answer (never its values), for the error message.
+fn token_answer_keys(v: &Value) -> String {
+    match v.as_object() {
+        Some(o) if !o.is_empty() => o.keys().take(12).cloned().collect::<Vec<_>>().join(", "),
+        Some(_) => "{}".into(),
+        None => crate::i18n::t("không phải JSON").into(),
+    }
+}
+
+/// A runner row that failed: an HTTP / network error or a failing test.
+fn row_failed(r: &RunRow) -> bool {
+    r.error || r.tests.iter().any(|t| !t.1)
+}
+
+/// The run as a Markdown report: totals, then one table row per request.
+fn run_report(title: &str, rows: &[RunRow], elapsed: u128) -> String {
+    let (pass, fail) = rows.iter().flat_map(|r| r.tests.iter()).fold((0, 0), |(a, b), t| if t.1 { (a + 1, b) } else { (a, b + 1) });
+    let errors = rows.iter().filter(|r| r.error).count();
+    let mut s = format!("## Runner: {title}\n\n{} requests · {pass} passed · {fail} failed · {errors} HTTP errors · {elapsed} ms\n", rows.len());
+    let ms: Vec<u64> = rows.iter().filter(|r| !r.error).map(|r| r.ms).collect();
+    if let Some(st) = crate::apix::time_stats(&ms) {
+        s.push_str(&format!("min {} ms · avg {} ms · p95 {} ms · max {} ms\n", st.min, st.avg, st.p95, st.max));
+    }
+    s.push_str("\n| # | Method | Name | Status | Time | Tests |\n|---|---|---|---|---|---|\n");
+    let cell = |x: &str| x.replace('|', "\\|").replace('\n', " ");
+    for (i, r) in rows.iter().enumerate() {
+        let failed: Vec<String> = r.tests.iter().filter(|t| !t.1).map(|t| format!("FAIL {} (got {})", cell(&t.0), cell(&t.2))).collect();
+        let tests = if r.tests.is_empty() {
+            "—".to_string()
+        } else if failed.is_empty() {
+            format!("{}/{} pass", r.tests.len(), r.tests.len())
+        } else {
+            failed.join("; ")
+        };
+        s.push_str(&format!("| {} | {} | {} | {} | {} ms | {} |\n", i + 1, r.method, cell(&r.name), cell(&r.status), r.ms, tests));
+    }
+    s
+}
+
+/// Above the environment table: how many variables, the secret mask switch, Copy as .env, and a
+/// warning when a name is used twice (the later row wins when the request is sent).
+fn env_toolbar(ui: &mut egui::Ui, p: &Palette, rows: &Value, mask: &mut bool) {
+    use crate::i18n::{t, tf};
+    let list = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let n = list.iter().filter(|r| r["key"].as_str().is_some_and(|k| !k.trim().is_empty())).count();
+    let secrets = list.iter().filter(|r| r["key"].as_str().is_some_and(crate::apix::is_secret_key)).count();
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.label(RichText::new(tf(format!("{n} biến · {secrets} bí mật"))).size(12.0).color(p.fg2));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if kit::btn(ui, p, "copy", t("Sao chép dạng .env")).on_hover_text(t("Các biến đang bật, mỗi dòng TÊN=giá trị")).clicked() {
+                ui.ctx().copy_text(crate::apix::dotenv_text(rows));
+                kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép các biến dạng .env"));
+            }
+            let (icon, tip) = if *mask { ("eye", t("Hiện giá trị bí mật")) } else { ("eye-off", t("Ẩn giá trị bí mật")) };
+            if kit::icon_btn_on(ui, p, icon, tip, !*mask).clicked() {
+                *mask = !*mask;
+            }
+        });
+    });
+    let dup = crate::apix::duplicate_keys(rows);
+    if !dup.is_empty() {
+        egui::Frame::new().fill(AMBER.gamma_multiply(0.14)).stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::show(ui, "alert", 13.0, AMBER);
+                ui.label(RichText::new(tf(format!("Tên biến bị trùng: {}. Khi gửi, dòng bật cuối cùng được dùng.", dup.join(", ")))).size(12.0).color(p.fg));
+            });
+        });
+    }
+    ui.add_space(6.0);
+}
+
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {
         s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
@@ -2280,14 +2624,33 @@ fn path_to<'a>(items: &'a [Value], id: &str, acc: &mut Vec<&'a Value>) -> bool {
     false
 }
 
+/// Marks a variable as secret inside the variables map (Postman's `type: "secret"`). The mark
+/// is a key no `{{name}}` can spell, so sending ignores it.
+const SECRET_MARK: &str = "\u{1}secret:";
+
 fn add_kv(map: &mut HashMap<String, String>, rows: &Value) {
     for r in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if r["enabled"].as_bool() != Some(false) {
             if let Some(k) = r["key"].as_str().filter(|k| !k.is_empty()) {
-                map.entry(k.to_string()).or_insert_with(|| r["value"].as_str().unwrap_or("").to_string());
+                if !map.contains_key(k) {
+                    map.insert(k.to_string(), r["value"].as_str().unwrap_or("").to_string());
+                    if r["type"].as_str() == Some("secret") {
+                        map.insert(format!("{SECRET_MARK}{k}"), String::new());
+                    }
+                }
             }
         }
     }
+}
+
+/// Whether `{{name}}` is a secret variable (shown as •••• on screen).
+fn is_secret_var(vars: &HashMap<String, String>, name: &str) -> bool {
+    vars.contains_key(&format!("{SECRET_MARK}{name}"))
+}
+
+/// Whether a request (or its auth) uses a secret variable.
+fn uses_secret_vars(req: &Value, auth: &Value, vars: &HashMap<String, String>) -> bool {
+    used_vars(&req.to_string()).iter().chain(used_vars(&auth.to_string()).iter()).any(|n| is_secret_var(vars, n))
 }
 
 /// Variables in Relay's order: environment, collection, globals.
@@ -2434,7 +2797,11 @@ fn vars_hover(resp: egui::Response, s: &str, vars: &HashMap<String, String>, p: 
 
 /// `{{name}}` and its value, or that nothing defines it.
 fn var_line(ui: &mut egui::Ui, p: &Palette, n: &str, vars: &HashMap<String, String>) {
-    let v = if n.starts_with('$') { Some("(generated when sent)".to_string()) } else { vars.get(n).map(|v| if v.chars().count() > 200 { format!("{}…", v.chars().take(200).collect::<String>()) } else { v.clone() }) };
+    let v = if n.starts_with('$') {
+        Some("(generated when sent)".to_string())
+    } else if is_secret_var(vars, n) && vars.contains_key(n) {
+        Some(crate::i18n::t("•••• (biến bí mật)").to_string())
+    } else { vars.get(n).map(|v| if v.chars().count() > 200 { format!("{}…", v.chars().take(200).collect::<String>()) } else { v.clone() }) };
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{{{{{n}}}}}")).monospace().color(if v.is_some() { p.accent } else { RED }));
         ui.label(RichText::new(v.unwrap_or_else(|| "not defined in the active environment, collection or globals".into())).monospace().color(p.fg2));
@@ -2489,6 +2856,11 @@ fn used_vars(s: &str) -> Vec<String> {
 /// Fills the `{{variables}}` that are defined (nested ones too); generated (`{{$guid}}`) and
 /// unknown ones stay as written, so a preview does not change on every frame.
 fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
+    fill_known_with(s, vars, false)
+}
+
+/// `fill_known`; with `mask`, secret variables show as •••• instead of their value.
+fn fill_known_with(s: &str, vars: &HashMap<String, String>, mask: bool) -> String {
     let mut cur = s.to_string();
     for _ in 0..4 {
         let mut out = String::with_capacity(cur.len());
@@ -2504,6 +2876,10 @@ fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
             };
             let name = after[..j].trim();
             match vars.get(name).filter(|_| !name.starts_with('$')) {
+                Some(_) if mask && is_secret_var(vars, name) => {
+                    out.push_str(crate::apix::MASK);
+                    changed = true;
+                }
                 Some(v) => {
                     out.push_str(v);
                     changed = true;
@@ -2523,14 +2899,19 @@ fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
 
 /// The URL with its variables and :path variables filled in, when that differs from what is typed.
 fn url_preview(req: &Value, vars: &HashMap<String, String>) -> Option<String> {
+    url_preview_with(req, vars, false)
+}
+
+/// The filled URL; with `mask`, secret variables show as ••••.
+fn url_preview_with(req: &Value, vars: &HashMap<String, String>, mask: bool) -> Option<String> {
     let raw = req["url"].as_str().unwrap_or("");
     if !raw.contains("{{") && !raw.contains("/:") {
         return None;
     }
-    let mut url = fill_known(raw, vars);
+    let mut url = fill_known_with(raw, vars, mask);
     for pv in req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if let (Some(k), Some(v)) = (pv["key"].as_str().filter(|k| !k.is_empty()), pv["value"].as_str().filter(|v| !v.is_empty())) {
-            url = url.replace(&format!(":{k}"), &fill_known(v, vars));
+            url = url.replace(&format!(":{k}"), &fill_known_with(v, vars, mask));
         }
     }
     (url != raw).then_some(url)
@@ -2704,11 +3085,13 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         }
     });
     curl_modal(ui, p, t);
-    if let Some(filled) = url_preview(&t.req, vars) {
-        let r = ui.add(egui::Label::new(RichText::new(format!("→ {filled}")).monospace().size(11.5).color(p.fg3)).truncate().sense(egui::Sense::click()));
+    if let (Some(filled), Some(shown)) = (url_preview(&t.req, vars), url_preview_with(&t.req, vars, true)) {
+        let secret = filled != shown;
+        let r = ui.add(egui::Label::new(RichText::new(format!("→ {shown}")).monospace().size(11.5).color(p.fg3)).truncate().sense(egui::Sense::click()));
         if r.on_hover_text(crate::i18n::t("URL sau khi điền biến · bấm để sao chép")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             ui.ctx().copy_text(filled);
-            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép URL đã điền biến"));
+            let msg = if secret { crate::i18n::t("Đã sao chép URL đã điền biến (gồm giá trị bí mật)") } else { crate::i18n::t("Đã sao chép URL đã điền biến") };
+            kit::toast(ui.ctx(), kit::Kind::Ok, msg);
         }
     }
     let unknown = crate::apix::unresolved_vars(spec);
@@ -2868,6 +3251,24 @@ fn curl_modal(ui: &mut egui::Ui, p: &Palette, t: &mut Tab) {
                 let r = ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).hint_text("curl -X POST 'https://api.example.com/items' -H 'Content-Type: application/json' --data-raw '{\"a\":1}'"));
                 if text.is_empty() {
                     r.request_focus();
+                }
+                // What Import would fill in, read as you type.
+                if !text.trim().is_empty() {
+                    let mut probe = t.req.clone();
+                    ui.add_space(4.0);
+                    match apply_curl(&mut probe, text) {
+                        Ok(()) => {
+                            ui.horizontal_wrapped(|ui| {
+                                let m = probe["method"].as_str().unwrap_or("GET").to_string();
+                                ui.label(RichText::new(&m).family(crate::theme::bold()).size(12.0).color(method_color(&m)));
+                                ui.add(egui::Label::new(RichText::new(short(probe["url"].as_str().unwrap_or(""), 90)).monospace().size(12.0)).truncate());
+                            });
+                            ui.label(RichText::new(curl_summary(&probe)).size(11.5).color(p.fg3));
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(crate::i18n::tf(format!("Chưa đọc được: {e}"))).size(11.5).color(AMBER));
+                        }
+                    }
                 }
             }
             ui.add_space(8.0);
@@ -3217,6 +3618,17 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             });
         }
         ResTab::Cookies => {
+            {
+                let label = crate::i18n::tf(format!("Phản hồi này ({})", cookies.len()));
+                ui.horizontal(|ui| {
+                    kit::seg(ui, p, &mut t.cookie_jar, &[(false, label.as_str()), (true, crate::i18n::t("Kho cookie (lịch sử)"))]);
+                });
+                ui.add_space(4.0);
+            }
+            if t.cookie_jar {
+                jar_ui(ui, p, t, r, hist);
+                return;
+            }
             if cookies.is_empty() {
                 ui.label(RichText::new("No cookies were set by this response.").color(p.fg3));
             }
@@ -3550,6 +3962,12 @@ fn image_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, key: &str, b64: &str, c
 /// and values are colored and show their value on hover. Returns true if changed.
 #[allow(clippy::too_many_arguments)]
 fn kv_table(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Option<(String, String)>, heads: (&str, &str), vars: Option<&HashMap<String, String>>) -> bool {
+    kv_table_ex(ui, p, rows, id, files, bulk, heads, vars, false)
+}
+
+/// The key/value table; with `mask`, values whose key looks secret (token, password…) show as dots.
+#[allow(clippy::too_many_arguments)]
+fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Option<(String, String)>, heads: (&str, &str), vars: Option<&HashMap<String, String>>, mask: bool) -> bool {
     if !rows.is_array() {
         *rows = json!([]);
     }
@@ -3668,12 +4086,16 @@ fn kv_table(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: b
                 }
                 let mut s = r[key].as_str().unwrap_or("").to_string();
                 let font = if k == 3 { egui::TextStyle::Body } else { egui::TextStyle::Monospace };
-                let has_var = k != 3 && vars.is_some() && s.contains("{{");
+                let hide = mask && k == 2 && (r["type"].as_str() == Some("secret") || crate::apix::is_secret_key(r["key"].as_str().unwrap_or("")));
+                let has_var = k != 3 && !hide && vars.is_some() && s.contains("{{");
                 let font_id = font.resolve(ui.style());
                 let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(var_job(buf.as_str(), vm, p, font_id.clone())));
                 let mut te = egui::TextEdit::singleline(&mut s).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).font(font).hint_text(RichText::new(hint).color(p.fg3.gamma_multiply(0.7)));
                 if has_var {
                     te = te.layouter(&mut lay);
+                }
+                if hide {
+                    te = te.password(true);
                 }
                 let resp = ui.put(rect, te);
                 if resp.changed() {
@@ -4820,6 +5242,24 @@ fn shell_words(s: &str) -> Vec<String> {
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         match c {
+            // Bash's $'…' quoting, with backslash escapes.
+            '$' if it.peek() == Some(&'\'') => {
+                it.next();
+                has = true;
+                while let Some(c) = it.next() {
+                    match c {
+                        '\'' => break,
+                        '\\' => match it.next() {
+                            Some('n') => cur.push('\n'),
+                            Some('t') => cur.push('\t'),
+                            Some('r') => cur.push('\r'),
+                            Some(o) => cur.push(o),
+                            None => {}
+                        },
+                        _ => cur.push(c),
+                    }
+                }
+            }
             '\'' => {
                 has = true;
                 for c in it.by_ref() {
@@ -4863,14 +5303,57 @@ fn shell_words(s: &str) -> Vec<String> {
     out
 }
 
+/// One line about an imported request: headers, body, auth and settings.
+fn curl_summary(req: &Value) -> String {
+    let mut parts = vec![format!("{} header", req["headers"].as_array().map_or(0, Vec::len))];
+    let body = &req["body"];
+    match body["mode"].as_str().unwrap_or("none") {
+        "raw" => parts.push(format!("body raw ({})", body["rawLang"].as_str().unwrap_or("text"))),
+        "urlencoded" => parts.push(format!("body urlencoded ({})", body["urlencoded"].as_array().map_or(0, Vec::len))),
+        "formdata" => parts.push(format!("body form-data ({})", body["formdata"].as_array().map_or(0, Vec::len))),
+        _ => {}
+    }
+    match req["auth"]["type"].as_str() {
+        Some("basic") => parts.push("auth Basic".into()),
+        Some("bearer") => parts.push("auth Bearer".into()),
+        _ => {}
+    }
+    let st = &req["settings"];
+    if st["verifySsl"].as_bool() == Some(false) {
+        parts.push(crate::i18n::t("bỏ kiểm tra SSL").into());
+    }
+    if let Some(ms) = st["timeout"].as_u64().filter(|x| *x > 0) {
+        parts.push(format!("timeout {ms} ms"));
+    }
+    parts.join(" · ")
+}
+
 /// Fills a request from a `curl …` command (method, URL, headers, body, basic auth).
 fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let w = shell_words(cmd.trim());
     if w.first().map(|x| x.trim_end_matches(".exe")) != Some("curl") {
         return Err("not a curl command".into());
     }
+    // Short options written together with their value (-XPOST, -H'Accept: x', -uuser:pw).
+    let mut w2: Vec<String> = vec![];
+    for (k, a) in w.iter().enumerate() {
+        let glued = k > 0 && !a.starts_with("--") && a.len() > 2 && a.starts_with(['-']) && matches!(a.as_bytes()[1], b'X' | b'H' | b'd' | b'u' | b'F' | b'A' | b'e' | b'b' | b'm' | b'o');
+        if glued {
+            w2.push(a[..2].to_string());
+            w2.push(a[2..].to_string());
+        } else {
+            w2.push(a.clone());
+        }
+    }
+    let w = w2;
     let (mut method, mut url, mut headers, mut data, mut user, mut form) = (None::<String>, None::<String>, vec![], vec![], None::<String>, vec![]);
     let mut get = false;
+    let mut head = false;
+    // --data-urlencode pairs, kept unencoded; --url-query parts.
+    let mut durl: Vec<(String, String)> = vec![];
+    let mut uquery: Vec<String> = vec![];
+    let mut bearer: Option<String> = None;
+    let (mut insecure, mut follow, mut timeout) = (false, false, None::<u64>);
     let mut i = 1;
     while i < w.len() {
         let a = w[i].clone();
@@ -4881,12 +5364,27 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
         match a.as_str() {
             "-X" | "--request" => method = Some(val().to_uppercase()),
             "-H" | "--header" => headers.push(val()),
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--json" | "--data-urlencode" => {
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--json" => {
                 if a == "--json" {
                     headers.push("Content-Type: application/json".into());
                 }
                 data.push(val())
             }
+            "--data-urlencode" => {
+                let v = val();
+                // name=content encodes the content; =content and content encode it all.
+                match v.split_once('=') {
+                    Some((k, c)) if !k.is_empty() => durl.push((k.to_string(), c.to_string())),
+                    Some((_, c)) => durl.push((String::new(), c.to_string())),
+                    None => durl.push((String::new(), v)),
+                }
+            }
+            "--url-query" => uquery.push(val()),
+            "--oauth2-bearer" => bearer = Some(val()),
+            "-I" | "--head" => head = true,
+            "-k" | "--insecure" => insecure = true,
+            "-L" | "--location" => follow = true,
+            "-m" | "--max-time" => timeout = val().trim().parse::<f64>().ok().map(|s| (s * 1000.0).round() as u64),
             "-F" | "--form" | "--form-string" => form.push(val()),
             "-u" | "--user" => user = Some(val()),
             "-G" | "--get" => get = true,
@@ -4894,7 +5392,7 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
             "-A" | "--user-agent" => headers.push(format!("User-Agent: {}", val())),
             "-e" | "--referer" => headers.push(format!("Referer: {}", val())),
             "-b" | "--cookie" => headers.push(format!("Cookie: {}", val())),
-            "-o" | "--output" | "-m" | "--max-time" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" => {
+            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" => {
                 val();
             }
             s if s.starts_with('-') => {}
@@ -4907,11 +5405,24 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
         i += 1;
     }
     let mut url = url.ok_or("no URL in the command")?;
-    if get && !data.is_empty() {
-        url = format!("{url}{}{}", if url.contains('?') { "&" } else { "?" }, data.join("&"));
-        data.clear();
+    let enc_pair = |(k, v): &(String, String)| if k.is_empty() { enc(v) } else { format!("{k}={}", enc(v)) };
+    if !uquery.is_empty() {
+        let q: Vec<String> = uquery.iter().map(|x| x.split_once('=').map_or_else(|| enc(x), |(k, v)| format!("{k}={}", enc(v)))).collect();
+        url = format!("{url}{}{}", if url.contains('?') { "&" } else { "?" }, q.join("&"));
     }
-    let method = method.unwrap_or_else(|| if !data.is_empty() || !form.is_empty() { "POST".into() } else { "GET".into() });
+    if get && (!data.is_empty() || !durl.is_empty()) {
+        let q: Vec<String> = data.drain(..).chain(durl.drain(..).map(|p| enc_pair(&p))).collect();
+        url = format!("{url}{}{}", if url.contains('?') { "&" } else { "?" }, q.join("&"));
+    }
+    let method = method.unwrap_or_else(|| {
+        if head {
+            "HEAD".into()
+        } else if !data.is_empty() || !form.is_empty() || !durl.is_empty() {
+            "POST".into()
+        } else {
+            "GET".into()
+        }
+    });
     req["method"] = json!(method);
     req["url"] = json!(url);
     let mut ctype = String::new();
@@ -4929,13 +5440,22 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let mut body = json!({ "mode": "none", "raw": "", "rawLang": "json", "urlencoded": [], "formdata": [], "graphql": { "query": "", "variables": "" } });
     if !form.is_empty() {
         body["mode"] = json!("formdata");
-        body["formdata"] = json!(form.iter().filter_map(|f| f.split_once('=')).map(|(k, v)| json!({ "key": k, "value": v, "enabled": true })).collect::<Vec<_>>());
-    } else if !data.is_empty() {
+        body["formdata"] = json!(form
+            .iter()
+            .filter_map(|f| f.split_once('='))
+            .map(|(k, v)| match v.strip_prefix('@') {
+                // -F file=@path;type=image/png: a file part.
+                Some(path) => json!({ "key": k, "type": "file", "src": path.split(";type=").next().unwrap_or(path).trim_matches('"'), "value": "", "enabled": true }),
+                None => json!({ "key": k, "value": v.strip_prefix('<').map_or(v, |_| v), "enabled": true }),
+            })
+            .collect::<Vec<_>>());
+    } else if !data.is_empty() || !durl.is_empty() {
         let joined = data.join("&");
-        let looks_form = ctype.is_empty() && !joined.trim_start().starts_with(['{', '[', '<']) && joined.contains('=');
-        if ctype.contains("x-www-form-urlencoded") || looks_form {
+        let looks_form = ctype.is_empty() && !joined.trim_start().starts_with(['{', '[', '<']) && (joined.contains('=') || joined.is_empty());
+        let named = durl.iter().all(|p| !p.0.is_empty());
+        if ctype.contains("x-www-form-urlencoded") || (looks_form && named) {
             body["mode"] = json!("urlencoded");
-            let rows: Vec<Value> = joined
+            let mut rows: Vec<Value> = joined
                 .split('&')
                 .filter(|x| !x.is_empty())
                 .map(|kv| {
@@ -4943,8 +5463,11 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
                     json!({ "key": k, "value": v, "enabled": true })
                 })
                 .collect();
+            // --data-urlencode values stay as typed: sending encodes them.
+            rows.extend(durl.iter().map(|(k, v)| json!({ "key": k, "value": v, "enabled": true })));
             body["urlencoded"] = json!(rows);
         } else {
+            let joined = data.iter().cloned().chain(durl.iter().map(enc_pair)).collect::<Vec<_>>().join("&");
             body["mode"] = json!("raw");
             body["raw"] = json!(joined);
             let lang = if ctype.contains("xml") {
@@ -4961,6 +5484,22 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     if let Some(u) = user {
         let (name, pass) = u.split_once(':').unwrap_or((&u, ""));
         req["auth"] = json!({ "type": "basic", "basic": { "username": name, "password": pass } });
+    } else if let Some(tok) = bearer {
+        req["auth"] = json!({ "type": "bearer", "bearer": { "token": tok } });
+    }
+    if insecure || follow || timeout.is_some() {
+        if !req["settings"].is_object() {
+            req["settings"] = json!({});
+        }
+        if insecure {
+            req["settings"]["verifySsl"] = json!(false);
+        }
+        if follow {
+            req["settings"]["followRedirects"] = json!(true);
+        }
+        if let Some(ms) = timeout {
+            req["settings"]["timeout"] = json!(ms);
+        }
     }
     req["params"] = json!([]);
     sync_params_from_url(req);
@@ -5142,6 +5681,97 @@ mod curl_tests {
         let r = json!({ "body": "", "bodyB64": base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]) });
         assert_eq!(response_file(&r, "image/jpeg"), (vec![1, 2, 3], "jpg"));
         assert_eq!(response_file(&r, "image/x-unknown").1, "bin");
+    }
+
+    #[test]
+    fn curl_import_more_options() {
+        // Glued short options, HEAD, insecure, follow, timeout, bearer.
+        let mut r = json!({});
+        apply_curl(&mut r, "curl -XPUT -H'Accept: text/plain' -k -L -m 2.5 --oauth2-bearer T0K https://x.test/a").unwrap();
+        assert_eq!(r["method"], "PUT");
+        assert_eq!(r["headers"][0]["key"], "Accept");
+        assert_eq!(r["settings"]["verifySsl"], false);
+        assert_eq!(r["settings"]["followRedirects"], true);
+        assert_eq!(r["settings"]["timeout"], 2500);
+        assert_eq!(r["auth"]["bearer"]["token"], "T0K");
+        let s = curl_summary(&r);
+        assert!(s.contains("auth Bearer") && s.contains("timeout 2500 ms"), "{s}");
+        let mut h = json!({});
+        apply_curl(&mut h, "curl -I https://x.test").unwrap();
+        assert_eq!(h["method"], "HEAD");
+        // --data-urlencode: rows keep the typed value; with -G it is encoded into the URL.
+        let mut u = json!({});
+        apply_curl(&mut u, "curl https://x.test/f --data-urlencode 'q=a b&c' -d x=1").unwrap();
+        assert_eq!(u["method"], "POST");
+        assert_eq!(u["body"]["mode"], "urlencoded");
+        let rows = u["body"]["urlencoded"].as_array().unwrap();
+        assert_eq!((&rows[0]["key"], &rows[1]["key"], &rows[1]["value"]), (&json!("x"), &json!("q"), &json!("a b&c")));
+        let mut g = json!({});
+        apply_curl(&mut g, "curl -G https://x.test/s --data-urlencode 'q=a b' --url-query 'p=1 2'").unwrap();
+        assert_eq!(g["method"], "GET");
+        assert_eq!(g["url"], "https://x.test/s?p=1%202&q=a%20b");
+        // $'…' quoting, and a file part.
+        let mut f = json!({});
+        apply_curl(&mut f, "curl https://x.test/up -F 'pic=@C:/tmp/a.png;type=image/png' -F name=x -H $'X-A: it\\'s\\tok'").unwrap();
+        assert_eq!(f["body"]["mode"], "formdata");
+        let parts = f["body"]["formdata"].as_array().unwrap();
+        assert_eq!((&parts[0]["type"], &parts[0]["src"]), (&json!("file"), &json!("C:/tmp/a.png")));
+        assert_eq!(parts[1]["value"], "x");
+        assert_eq!(f["headers"][0]["value"], "it's\tok");
+    }
+
+    #[test]
+    fn env_runner_cookie_helpers() {
+        let mut hs = json!([{ "key": "cookie", "value": "old", "enabled": false }]);
+        set_header(&mut hs, "Cookie", "a=1");
+        assert_eq!(hs, json!([{ "key": "cookie", "value": "a=1", "enabled": true }]));
+        set_header(&mut hs, "X-New", "v");
+        assert_eq!(hs.as_array().unwrap().len(), 2);
+        let mut none = Value::Null;
+        set_header(&mut none, "A", "b");
+        assert_eq!(none[0]["key"], "A");
+        let row = |name: &str, ms: u64, error: bool, tests: Vec<TestResult>| RunRow { name: name.into(), method: "GET".into(), url: "u".into(), status: if error { "Error".into() } else { "200".into() }, ms, tests, error };
+        let rows = vec![row("List | all", 30, false, vec![("status 200".into(), true, "200".into())]), row("Bad", 0, true, vec![]), row("Slow", 90, false, vec![("time < 50".into(), false, "90".into())])];
+        assert!(!row_failed(&rows[0]) && row_failed(&rows[1]) && row_failed(&rows[2]));
+        let rep = run_report("Shop", &rows, 140);
+        assert!(rep.starts_with("## Runner: Shop\n\n3 requests · 1 passed · 1 failed · 1 HTTP errors · 140 ms\n"), "{rep}");
+        assert!(rep.contains("min 30 ms · avg 60 ms · p95 90 ms · max 90 ms"), "{rep}");
+        assert!(rep.contains("| 1 | GET | List \\| all | 200 | 30 ms | 1/1 pass |"), "{rep}");
+        assert!(rep.contains("| 3 | GET | Slow | 200 | 90 ms | FAIL time < 50 (got 90) |"), "{rep}");
+        // Comparing two history entries: newer first, both need a response.
+        let h = |at: i64, resp: bool| crate::apix::Hist { at, req: json!({}), status: "200".into(), ms: 1, resp: resp.then(|| json!({})) };
+        let hist = vec![h(10, true), h(20, false), h(30, true)];
+        assert_eq!(compare_pair(&hist, 10, 30), Some((2, 0)));
+        assert_eq!(compare_pair(&hist, 30, 10), Some((2, 0)));
+        assert_eq!(compare_pair(&hist, 10, 20), None);
+        assert_eq!(compare_pair(&hist, 10, 10), None);
+    }
+
+    #[test]
+    fn secret_variables_and_token_answers() {
+        let st = json!({ "activeEnv": "e", "environments": [{ "id": "e", "values": [
+            { "key": "tok", "value": "s3cr3t", "type": "secret", "enabled": true },
+            { "key": "host", "value": "api.test", "enabled": true }] }],
+            "globals": [{ "key": "tok", "value": "global", "enabled": true }, { "key": "g", "value": "x", "type": "secret" }] });
+        let vars = variables(&st, None);
+        assert_eq!(vars.get("tok").map(String::as_str), Some("s3cr3t"));
+        assert!(is_secret_var(&vars, "tok") && is_secret_var(&vars, "g") && !is_secret_var(&vars, "host"));
+        let req = json!({ "url": "https://{{host}}/a?k={{tok}}" });
+        assert_eq!(url_preview(&req, &vars).as_deref(), Some("https://api.test/a?k=s3cr3t"));
+        assert_eq!(url_preview_with(&req, &vars, true).as_deref(), Some("https://api.test/a?k=••••"));
+        assert!(uses_secret_vars(&req, &json!({}), &vars));
+        assert!(!uses_secret_vars(&json!({ "url": "{{host}}" }), &json!({}), &vars));
+        assert!(uses_secret_vars(&json!({ "url": "{{host}}" }), &json!({ "bearer": { "token": "{{g}}" } }), &vars));
+        // The mark never resolves as a variable when sending.
+        assert_eq!(resolve("{{host}}", &vars), "api.test");
+        assert_eq!(token_of(&json!({ "access_token": "a" })).as_deref(), Some("a"));
+        assert_eq!(token_of(&json!({ "accessToken": "b" })).as_deref(), Some("b"));
+        assert_eq!(token_of(&json!({ "token": "c", "access_token": "" })).as_deref(), Some("c"));
+        assert_eq!(token_of(&json!({ "error": "invalid_client" })), None);
+        let keys = token_answer_keys(&json!({ "error": "invalid_client", "error_description": "secret stuff" }));
+        assert_eq!(keys, "error, error_description");
+        assert!(!keys.contains("secret stuff"));
+        assert_eq!(token_answer_keys(&Value::Null), "không phải JSON");
     }
 
     #[test]
