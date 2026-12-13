@@ -5,13 +5,19 @@
 //! A worker thread samples every 2 s (Win32: GetSystemTimes, GlobalMemoryStatusEx, ToolHelp32,
 //! GetProcessTimes, K32GetProcessMemoryInfo, GetExtendedTcpTable / GetExtendedUdpTable,
 //! GetDiskFreeSpaceExW) while the page is drawn, and idles once it has not been for a few seconds.
+//! Per-core CPU comes from NtQuerySystemInformation (looked up in ntdll at run time), network
+//! throughput from GetIfTable, disk throughput from IOCTL_DISK_PERFORMANCE on each physical drive
+//! (opened with no access rights: it only reads counters).
+//!
+//! The sort columns, the list / tree choice and the open tab are kept in native-sysmon.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,6 +91,11 @@ pub struct Snap {
     pub cpu: f32,
     pub cores: usize,
     pub cpu_hist: Vec<f32>,
+    /// Per logical processor, 0–100 (empty until two readings exist, or when unavailable).
+    pub core_cpu: Vec<f32>,
+    /// Bytes per second, newest last; None when the counters cannot be read.
+    pub net: Option<Rates>,
+    pub disk_io: Option<Rates>,
     pub mem_total: u64,
     pub mem_avail: u64,
     pub mem_hist: Vec<f32>,
@@ -98,7 +109,66 @@ pub struct Snap {
     pub err: Option<String>,
 }
 
+/// Two throughput series (received / sent, or read / written), bytes per second.
+#[derive(Clone, Debug, Default)]
+pub struct Rates {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+impl Rates {
+    fn push(&mut self, a: f32, b: f32) {
+        push_hist(&mut self.a, a);
+        push_hist(&mut self.b, b);
+    }
+    fn last(&self) -> (f32, f32) {
+        (self.a.last().copied().unwrap_or(0.0), self.b.last().copied().unwrap_or(0.0))
+    }
+}
+
 // ---------- pure helpers (tested) ----------
+
+/// One network interface row: its index, its hardware address and its 32-bit octet counters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IfSample {
+    pub index: u32,
+    pub mac: Vec<u8>,
+    pub rx: u32,
+    pub tx: u32,
+}
+
+/// Bytes received and sent since `prev`, over all adapters. Windows lists one physical adapter
+/// several times (its filter layers share the hardware address), so per address only the largest
+/// growth counts; rows without an address (loopback, tunnels) are left out. The 32-bit counters
+/// wrap, which `wrapping_sub` absorbs. An interface new since `prev` counts from the next sample.
+pub fn if_delta(prev: &HashMap<u32, (u32, u32)>, cur: &[IfSample]) -> (u64, u64) {
+    let mut by_mac: HashMap<&[u8], (u64, u64)> = HashMap::new();
+    for r in cur.iter().filter(|r| r.mac.iter().any(|b| *b != 0)) {
+        let Some(&(prx, ptx)) = prev.get(&r.index) else { continue };
+        let (d_rx, d_tx) = (r.rx.wrapping_sub(prx) as u64, r.tx.wrapping_sub(ptx) as u64);
+        let e = by_mac.entry(r.mac.as_slice()).or_default();
+        e.0 = e.0.max(d_rx);
+        e.1 = e.1.max(d_tx);
+    }
+    by_mac.values().fold((0, 0), |acc, v| (acc.0 + v.0, acc.1 + v.1))
+}
+
+/// Bytes per second from a counter growth over `secs`.
+pub fn per_sec(delta: u64, secs: f64) -> f32 {
+    if secs <= 0.0 { 0.0 } else { (delta as f64 / secs) as f32 }
+}
+
+/// A throughput: "0 B/s", "12.3 KB/s", "4.5 MB/s".
+pub fn fmt_rate(v: f32) -> String {
+    const U: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let mut v = v.max(0.0) as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < U.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{v:.0} {}", U[0]) } else { format!("{v:.1} {}", U[u]) }
+}
 
 /// Machine CPU % from two GetSystemTimes readings `(idle, kernel, user)`; kernel time includes idle.
 pub fn sys_cpu_pct(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> f32 {
@@ -179,7 +249,7 @@ pub fn proto_name(p: Proto, v6: bool) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PSort {
     Name,
     Pid,
@@ -193,21 +263,95 @@ pub fn proc_matches(x: &Proc, q: &str) -> bool {
     q.is_empty() || x.pid.to_string() == q || x.name.to_lowercase().contains(q) || x.path.to_lowercase().contains(q)
 }
 
-/// Sorts by a column; ties keep PID order so rows do not jump between refreshes.
-pub fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
-    v.sort_by(|a, b| {
-        let o = match by {
-            PSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            PSort::Pid => a.pid.cmp(&b.pid),
-            PSort::Cpu => a.cpu.total_cmp(&b.cpu),
-            PSort::Mem => a.mem.cmp(&b.mem),
-            PSort::Threads => a.threads.cmp(&b.threads),
-        };
-        (if desc { o.reverse() } else { o }).then(a.pid.cmp(&b.pid))
-    });
+/// The order of two processes by a column; ties keep PID order so rows do not jump between
+/// refreshes.
+pub fn proc_cmp(a: &Proc, b: &Proc, by: PSort, desc: bool) -> std::cmp::Ordering {
+    let o = match by {
+        PSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        PSort::Pid => a.pid.cmp(&b.pid),
+        PSort::Cpu => a.cpu.total_cmp(&b.cpu),
+        PSort::Mem => a.mem.cmp(&b.mem),
+        PSort::Threads => a.threads.cmp(&b.threads),
+    };
+    (if desc { o.reverse() } else { o }).then(a.pid.cmp(&b.pid))
 }
 
+pub fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
+    v.sort_by(|a, b| proc_cmp(a, b, by, desc));
+}
+
+/// A row of the process tree: the index into the process list, its depth, and how many children
+/// it shows (0: a leaf).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeRow {
+    pub idx: usize,
+    pub depth: usize,
+    pub kids: usize,
+}
+
+/// The processes as a tree (parents before their children, siblings in the sort order). A
+/// process whose parent is gone, or whose "parent" was created after it (the PID was reused), is
+/// a root. With a filter `q` (lower-cased, trimmed) a process shows when it or one of its
+/// descendants matches, and collapsed branches open so the matches can be seen.
+pub fn tree_rows(procs: &[Proc], by: PSort, desc: bool, collapsed: &HashSet<u32>, q: &str) -> Vec<TreeRow> {
+    let at: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+    let parent_of = |i: usize| -> Option<usize> {
+        let c = &procs[i];
+        if c.ppid == c.pid || c.pid == 0 {
+            return None;
+        }
+        let j = *at.get(&c.ppid)?;
+        let p = &procs[j];
+        (p.created == 0 || c.created == 0 || p.created <= c.created).then_some(j)
+    };
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); procs.len()];
+    let mut roots = Vec::new();
+    for i in 0..procs.len() {
+        match parent_of(i) {
+            Some(j) => kids[j].push(i),
+            None => roots.push(i),
+        }
+    }
+    let order = |v: &mut Vec<usize>| v.sort_by(|&a, &b| proc_cmp(&procs[a], &procs[b], by, desc));
+    order(&mut roots);
+    for k in kids.iter_mut() {
+        order(k);
+    }
+    // Under a filter: the matches and their ancestors.
+    let filtering = !q.is_empty();
+    let mut keep = vec![!filtering; procs.len()];
+    if filtering {
+        for i in 0..procs.len() {
+            if proc_matches(&procs[i], q) {
+                let (mut cur, mut steps) = (Some(i), 0);
+                while let Some(c) = cur {
+                    if keep[c] || steps > procs.len() {
+                        break;
+                    }
+                    keep[c] = true;
+                    cur = parent_of(c);
+                    steps += 1;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = vec![false; procs.len()];
+    let mut stack: Vec<(usize, usize)> = roots.iter().rev().filter(|&&r| keep[r]).map(|&r| (r, 0)).collect();
+    while let Some((i, d)) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let shown: Vec<usize> = kids[i].iter().copied().filter(|&k| keep[k] && !seen[k]).collect();
+        out.push(TreeRow { idx: i, depth: d, kids: shown.len() });
+        if filtering || !collapsed.contains(&procs[i].pid) {
+            stack.extend(shown.into_iter().rev().map(|k| (k, d + 1)));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortSort {
     Proto,
     Addr,
@@ -332,8 +476,9 @@ mod sys {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable, MIB_IFROW, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
     use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX};
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
@@ -381,6 +526,113 @@ mod sys {
         String::from_utf16_lossy(&w[..end])
     }
 
+    /// NtQuerySystemInformation.
+    type NtQsi = unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+    /// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION (kernel time includes idle time).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CoreTimes {
+        idle: i64,
+        kernel: i64,
+        user: i64,
+        dpc: i64,
+        interrupt: i64,
+        count: u32,
+    }
+
+    /// DISK_PERFORMANCE.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DiskPerf {
+        bytes_read: i64,
+        bytes_written: i64,
+        read_time: i64,
+        write_time: i64,
+        idle_time: i64,
+        read_count: u32,
+        write_count: u32,
+        queue_depth: u32,
+        split_count: u32,
+        query_time: i64,
+        device_number: u32,
+        manager: [u16; 8],
+    }
+    const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    const OPEN_EXISTING: u32 = 3;
+
+    mod k32 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const core::ffi::c_void, disposition: u32, flags: u32, template: isize) -> isize;
+            pub fn DeviceIoControl(h: isize, code: u32, inb: *const core::ffi::c_void, insz: u32, outb: *mut core::ffi::c_void, outsz: u32, ret: *mut u32, ov: *mut core::ffi::c_void) -> i32;
+        }
+    }
+
+    fn ntqsi() -> Option<NtQsi> {
+        unsafe {
+            let m = GetModuleHandleW(windows::core::w!("ntdll.dll")).ok()?;
+            let f = GetProcAddress(m, windows::core::s!("NtQuerySystemInformation"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQsi>(f))
+        }
+    }
+
+    /// Idle / kernel / user times of each logical processor (of the current processor group).
+    fn core_times(f: NtQsi, cores: usize) -> Option<Vec<(u64, u64, u64)>> {
+        let mut buf = vec![CoreTimes::default(); cores.clamp(1, 256)];
+        let mut ret = 0u32;
+        let size = (buf.len() * std::mem::size_of::<CoreTimes>()) as u32;
+        let st = unsafe { f(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, buf.as_mut_ptr() as _, size, &mut ret) };
+        if st < 0 {
+            return None;
+        }
+        let n = (ret as usize / std::mem::size_of::<CoreTimes>()).min(buf.len());
+        Some(buf[..n].iter().map(|c| (c.idle as u64, c.kernel as u64, c.user as u64)).collect())
+    }
+
+    /// (bytes read, bytes written) summed over the physical drives that answer, or None.
+    fn disk_bytes() -> Option<(u64, u64)> {
+        let (mut r, mut w, mut any) = (0u64, 0u64, false);
+        let mut misses = 0;
+        for i in 0..32 {
+            let name: Vec<u16> = format!("\\\\.\\PhysicalDrive{i}").encode_utf16().chain(Some(0)).collect();
+            // No access rights asked: enough for this query, and it cannot read or write data.
+            let h = unsafe { k32::CreateFileW(name.as_ptr(), 0, FILE_SHARE_READ_WRITE, std::ptr::null(), OPEN_EXISTING, 0, 0) };
+            if h == -1 || h == 0 {
+                misses += 1;
+                if misses >= 4 {
+                    break;
+                }
+                continue;
+            }
+            misses = 0;
+            let mut dp: DiskPerf = unsafe { std::mem::zeroed() };
+            let mut ret = 0u32;
+            let ok = unsafe { k32::DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, std::ptr::null(), 0, &mut dp as *mut _ as _, std::mem::size_of::<DiskPerf>() as u32, &mut ret, std::ptr::null_mut()) };
+            unsafe {
+                let _ = CloseHandle(HANDLE(h as *mut core::ffi::c_void));
+            }
+            if ok != 0 {
+                r += dp.bytes_read.max(0) as u64;
+                w += dp.bytes_written.max(0) as u64;
+                any = true;
+            }
+        }
+        any.then_some((r, w))
+    }
+
+    fn if_samples() -> Option<Vec<IfSample>> {
+        let b = table(|p, s| unsafe { GetIfTable(Some(p as _), s, false) })?;
+        Some(
+            rows::<MIB_IFROW>(&b)
+                .into_iter()
+                .filter(|r| r.dwType != 24)
+                .map(|r| IfSample { index: r.dwIndex, mac: r.bPhysAddr[..(r.dwPhysAddrLen as usize).min(8)].to_vec(), rx: r.dwInOctets, tx: r.dwOutOctets })
+                .collect(),
+        )
+    }
+
     pub struct Sampler {
         cores: usize,
         prev_sys: Option<(u64, u64, u64)>,
@@ -391,6 +643,13 @@ mod sys {
         disks: Vec<Disk>,
         cpu_hist: Vec<f32>,
         mem_hist: Vec<f32>,
+        qsi: Option<NtQsi>,
+        prev_cores: Vec<(u64, u64, u64)>,
+        io_at: Option<Instant>,
+        prev_if: Option<HashMap<u32, (u32, u32)>>,
+        prev_disk: Option<(u64, u64)>,
+        net: Option<Rates>,
+        disk_io: Option<Rates>,
     }
 
     impl Sampler {
@@ -409,7 +668,49 @@ mod sys {
                 disks: Vec::new(),
                 cpu_hist: Vec::new(),
                 mem_hist: Vec::new(),
+                qsi: ntqsi(),
+                prev_cores: Vec::new(),
+                io_at: None,
+                prev_if: None,
+                prev_disk: None,
+                net: None,
+                disk_io: None,
             }
+        }
+
+        /// Per-core CPU, network and disk throughput since the previous sample.
+        fn rates(&mut self, s: &mut Snap) {
+            if let Some(cur) = self.qsi.and_then(|f| core_times(f, self.cores)) {
+                if self.prev_cores.len() == cur.len() {
+                    s.core_cpu = self.prev_cores.iter().zip(&cur).map(|(a, b)| sys_cpu_pct(*a, *b)).collect();
+                }
+                self.prev_cores = cur;
+            }
+            let now = Instant::now();
+            let secs = self.io_at.map_or(0.0, |t| (now - t).as_secs_f64());
+            self.io_at = Some(now);
+            match if_samples() {
+                Some(rows) => {
+                    if let Some(prev) = &self.prev_if {
+                        let (rx, tx) = if_delta(prev, &rows);
+                        self.net.get_or_insert_with(Rates::default).push(per_sec(rx, secs), per_sec(tx, secs));
+                    }
+                    self.prev_if = Some(rows.iter().map(|r| (r.index, (r.rx, r.tx))).collect());
+                }
+                None => self.prev_if = None,
+            }
+            match disk_bytes() {
+                Some(cur) => {
+                    if let Some(prev) = self.prev_disk {
+                        let (r, w) = (cur.0.saturating_sub(prev.0), cur.1.saturating_sub(prev.1));
+                        self.disk_io.get_or_insert_with(Rates::default).push(per_sec(r, secs), per_sec(w, secs));
+                    }
+                    self.prev_disk = Some(cur);
+                }
+                None => self.prev_disk = None,
+            }
+            s.net = self.net.clone();
+            s.disk_io = self.disk_io.clone();
         }
 
         pub fn sample(&mut self) -> Snap {
@@ -437,6 +738,7 @@ mod sys {
                 push_hist(&mut self.mem_hist, pct(m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys));
             }
             s.uptime_ms = unsafe { GetTickCount64() };
+            self.rates(&mut s);
 
             match self.processes(wall) {
                 Ok(p) => s.procs = p,
@@ -676,11 +978,41 @@ fn worker(sh: Arc<Shared>, ctx: egui::Context) {
 
 // ---------- page ----------
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 enum Tab {
     Overview,
     Procs,
     Ports,
+}
+
+/// What native-sysmon.json keeps: how the lists are sorted and shown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    tab: Tab,
+    psort: PSort,
+    pdesc: bool,
+    tree: bool,
+    port_sort: PortSort,
+    port_desc: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved { tab: Tab::Overview, psort: PSort::Cpu, pdesc: true, tree: false, port_sort: PortSort::Port, port_desc: false }
+    }
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-sysmon.json")
+}
+
+fn parse_saved(text: &str) -> Saved {
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
+}
+
+fn load_saved() -> Saved {
+    std::fs::read_to_string(saved_path()).map(|t| parse_saved(&t)).unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -725,26 +1057,36 @@ pub struct State {
     proto: ProtoFilter,
     confirm: Option<Confirm>,
     focus_search: bool,
+    /// Processes as a parent / child tree instead of a flat list.
+    tree: bool,
+    /// Tree nodes (PIDs) whose children are hidden.
+    collapsed: HashSet<u32>,
+    /// What was last written to (or read from) native-sysmon.json.
+    saved: Saved,
 }
 
 impl Default for State {
     fn default() -> Self {
+        let sv = load_saved();
         State {
-            tab: Tab::Overview,
+            tab: sv.tab,
             shared: None,
             paused: false,
             pfilter: String::new(),
-            psort: PSort::Cpu,
-            pdesc: true,
+            psort: sv.psort,
+            pdesc: sv.pdesc,
             sel: None,
             scroll_sel: false,
             qport: String::new(),
-            port_sort: PortSort::Port,
-            port_desc: false,
+            port_sort: sv.port_sort,
+            port_desc: sv.port_desc,
             port_view: PortView::Listen,
             proto: ProtoFilter::Any,
             confirm: None,
             focus_search: false,
+            tree: sv.tree,
+            collapsed: HashSet::new(),
+            saved: sv,
         }
     }
 }
@@ -801,6 +1143,59 @@ fn sparkline(ui: &mut egui::Ui, p: &Palette, vals: &[f32], color: Color32) {
         let avg = vals.iter().sum::<f32>() / vals.len() as f32;
         let max = vals.iter().copied().fold(0.0f32, f32::max);
         resp.on_hover_text(tf(format!("{} lần đo gần nhất: trung bình {avg:.0}%, cao nhất {max:.0}%", vals.len())));
+    }
+}
+
+/// Two throughput lines scaled to the larger of their maxima (at least 1 KB/s), the scale written
+/// in the corner.
+fn rate_chart(ui: &mut egui::Ui, p: &Palette, r: &Rates, ca: Color32, cb: Color32, la: &str, lb: &str) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, p.bg2);
+    let inner = rect.shrink(1.0);
+    let max = r.a.iter().chain(&r.b).copied().fold(1024.0f32, f32::max);
+    let step = inner.width() / (HIST - 1) as f32;
+    let line = |vals: &[f32]| -> Vec<egui::Pos2> {
+        let n = vals.len().min(HIST);
+        vals[vals.len() - n..].iter().enumerate().map(|(i, v)| egui::pos2(inner.right() - (n - 1 - i) as f32 * step, inner.bottom() - (v / max).clamp(0.0, 1.0) * inner.height())).collect()
+    };
+    let (pa, pb) = (line(&r.a), line(&r.b));
+    if pa.len() >= 2 {
+        ui.painter().line(pa, egui::Stroke::new(1.5, ca));
+    }
+    if pb.len() >= 2 {
+        ui.painter().line(pb, egui::Stroke::new(1.2, cb));
+    }
+    ui.painter().text(inner.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, fmt_rate(max), egui::FontId::proportional(10.0), p.fg3);
+    if !r.a.is_empty() {
+        let peak = |v: &[f32]| v.iter().copied().fold(0.0f32, f32::max);
+        resp.on_hover_text(tf(format!("{} lần đo gần nhất · cao nhất: {la} {}, {lb} {}", r.a.len(), fmt_rate(peak(&r.a)), fmt_rate(peak(&r.b)))));
+    }
+}
+
+/// One small vertical bar per logical processor, wrapped into rows.
+fn core_bars(ui: &mut egui::Ui, p: &Palette, cores: &[f32]) {
+    if cores.is_empty() {
+        return;
+    }
+    let w = ui.available_width();
+    let gap = 2.0;
+    let per_row = cores.len().min(((w + gap) / (8.0 + gap)).floor().max(1.0) as usize);
+    let bw = ((w + gap) / per_row as f32 - gap).min(22.0);
+    let h = if cores.len() > per_row { 16.0 } else { 22.0 };
+    for (ci, chunk) in cores.chunks(per_row).enumerate() {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+        for (k, v) in chunk.iter().enumerate() {
+            let i = ci * per_row + k;
+            let x = rect.left() + k as f32 * (bw + gap);
+            let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(bw, h));
+            ui.painter().rect_filled(r, 2.0, p.bg3);
+            let fh = h * (v / 100.0).clamp(0.0, 1.0);
+            if fh > 0.5 {
+                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - fh), r.right_bottom()), 2.0, load_color(p, *v));
+            }
+            ui.interact(r, egui::Id::NULL.with(("sysmon-core", i)), egui::Sense::hover()).on_hover_text(tf(format!("Lõi {}: {v:.0}%", i)));
+        }
+        ui.add_space(2.0);
     }
 }
 
@@ -868,6 +1263,22 @@ impl State {
         if let Some(s) = snap.as_deref() {
             self.confirm_ui(&ctx, p, &sh, s);
         }
+        self.persist();
+    }
+
+    /// Writes native-sysmon.json when the sort or view changed (never during a screenshot run).
+    fn persist(&mut self) {
+        let now = Saved { tab: self.tab, psort: self.psort, pdesc: self.pdesc, tree: self.tree, port_sort: self.port_sort, port_desc: self.port_desc };
+        if now == self.saved {
+            return;
+        }
+        self.saved = now;
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.saved) {
+            let _ = crate::theme::write_atomic(&saved_path(), &text);
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, sh: &Shared, s: Option<&Snap>) {
@@ -913,6 +1324,10 @@ impl State {
                     ui.label(RichText::new("CPU").size(11.5).color(p.fg3));
                     ui.label(RichText::new(format!("{:.0}%", s.cpu)).size(24.0).family(crate::theme::semibold()).color(load_color(p, s.cpu)));
                     sparkline(ui, p, &s.cpu_hist, p.accent);
+                    if !s.core_cpu.is_empty() {
+                        ui.add_space(4.0);
+                        core_bars(ui, p, &s.core_cpu);
+                    }
                     ui.label(RichText::new(tf(format!("{} bộ xử lý logic", s.cores))).size(12.0).color(p.fg3));
                 });
                 let used = s.mem_total.saturating_sub(s.mem_avail);
@@ -947,6 +1362,38 @@ impl State {
                         }
                     });
                 });
+                let (rx_l, tx_l, rd_l, wr_l) = (t("Nhận"), t("Gửi"), t("Đọc"), t("Ghi"));
+                for (title, rates, la, lb, empty) in [
+                    (t("MẠNG"), s.net.as_ref(), rx_l, tx_l, t("Không đọc được bộ đếm mạng.")),
+                    (t("Ổ ĐĨA ĐỌC / GHI"), s.disk_io.as_ref(), rd_l, wr_l, t("Không đọc được bộ đếm ổ đĩa.")),
+                ] {
+                    card(ui, p, w, |ui| {
+                        ui.label(RichText::new(title).size(11.5).color(p.fg3));
+                        match rates {
+                            Some(r) => {
+                                let (a, b) = r.last();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("↓").color(p.accent));
+                                    ui.label(RichText::new(fmt_rate(a)).size(17.0).family(crate::theme::semibold()));
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new("↑").color(PURPLE));
+                                    ui.label(RichText::new(fmt_rate(b)).size(17.0).family(crate::theme::semibold()));
+                                });
+                                rate_chart(ui, p, r, p.accent, PURPLE, la, lb);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("━ {la}")).size(12.0).color(p.accent));
+                                    ui.label(RichText::new(format!("━ {lb}")).size(12.0).color(PURPLE));
+                                });
+                            }
+                            None if s.cpu_hist.len() < 2 => {
+                                ui.label(RichText::new(t("Đang đo…")).color(p.fg3));
+                            }
+                            None => {
+                                ui.label(RichText::new(empty).size(12.0).color(p.fg3));
+                            }
+                        }
+                    });
+                }
             });
 
             ui.add_space(16.0);
@@ -1012,6 +1459,7 @@ impl State {
             if let Some(pid) = go {
                 self.tab = Tab::Procs;
                 self.pfilter.clear();
+                self.collapsed.clear();
                 self.sel = Some(pid);
                 self.scroll_sel = true;
             }
@@ -1022,12 +1470,21 @@ impl State {
 
     fn procs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Snap) {
         let q = self.pfilter.trim().to_lowercase();
-        let mut rows: Vec<&Proc> = s.procs.iter().filter(|x| proc_matches(x, &q)).collect();
-        sort_procs(&mut rows, self.psort, self.pdesc);
+        // In the tree: (depth, shown children) of each row.
+        let mut shape: Vec<(usize, usize)> = Vec::new();
+        let rows: Vec<&Proc> = if self.tree {
+            let tr = tree_rows(&s.procs, self.psort, self.pdesc, &self.collapsed, &q);
+            shape = tr.iter().map(|r| (r.depth, r.kids)).collect();
+            tr.iter().map(|r| &s.procs[r.idx]).collect()
+        } else {
+            let mut v: Vec<&Proc> = s.procs.iter().filter(|x| proc_matches(x, &q)).collect();
+            sort_procs(&mut v, self.psort, self.pdesc);
+            v
+        };
         let search_id = egui::Id::NULL.with("sysmon-proc-search");
         let mut end: Option<u32> = None;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 230.0).clamp(140.0, 340.0);
+            let w = (ui.available_width() - 330.0).clamp(140.0, 340.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
@@ -1038,7 +1495,13 @@ impl State {
             if !self.pfilter.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá bộ lọc")).clicked() {
                 self.pfilter.clear();
             }
+            if kit::seg(ui, p, &mut self.tree, &[(false, t("Danh sách")), (true, t("Cây"))]) {
+                self.scroll_sel = true;
+            }
             ui.label(RichText::new(tf(format!("{} / {} tiến trình", rows.len(), s.procs.len()))).size(12.0).color(p.fg3));
+            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
+                "Phím tắt:\nCtrl+F  tìm tiến trình\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has = self.sel.is_some_and(|pid| s.procs.iter().any(|x| x.pid == pid));
                 ui.add_enabled_ui(has, |ui| {
@@ -1067,6 +1530,24 @@ impl State {
             if del && focus.is_none() {
                 end = self.sel;
             }
+            // ← / → fold and unfold the selected branch of the tree.
+            if self.tree && focus.is_none_or(|f| f == search_id) && self.pfilter.is_empty() {
+                let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+                if let Some(k) = self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid)) {
+                    let pid = rows[k].pid;
+                    if left && shape[k].1 > 0 && !self.collapsed.contains(&pid) {
+                        self.collapsed.insert(pid);
+                    } else if left && shape[k].0 > 0 {
+                        // Already folded or a leaf: go to the parent.
+                        if let Some(par) = (0..k).rev().find(|&j| shape[j].0 < shape[k].0) {
+                            self.sel = Some(rows[par].pid);
+                            self.scroll_sel = true;
+                        }
+                    } else if right {
+                        self.collapsed.remove(&pid);
+                    }
+                }
+            }
         }
 
         if rows.is_empty() {
@@ -1081,8 +1562,10 @@ impl State {
             let mut sort_click = None;
             let mut click: Option<u32> = None;
             let mut menu: Option<(u32, MenuAct)> = None;
+            let mut fold: Option<u32> = None;
             let sel_idx = if std::mem::take(&mut self.scroll_sel) { self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid)) } else { None };
             let max_cpu_col = p.fg;
+            let collapsed = &self.collapsed;
             let mut tb = TableBuilder::new(ui)
                 .id_salt("sysmon-procs")
                 .striped(true)
@@ -1123,7 +1606,19 @@ impl State {
                 body.rows(28.0, rows.len(), |mut row| {
                     let x = rows[row.index()];
                     row.set_selected(self.sel == Some(x.pid));
+                    let tree_at = shape.get(row.index()).copied();
                     row.col(|ui| {
+                        if let Some((depth, kids)) = tree_at {
+                            ui.add_space(depth.min(24) as f32 * 14.0);
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), if kids > 0 { egui::Sense::click() } else { egui::Sense::hover() });
+                            if kids > 0 {
+                                let open = !collapsed.contains(&x.pid) || !q.is_empty();
+                                crate::icons::paint(ui, r, if open { "chevron-down" } else { "chevron-right" }, 12.0, if resp.hovered() { p.fg } else { p.fg3 });
+                                if resp.on_hover_text(tf(format!("{kids} tiến trình con"))).clicked() {
+                                    fold = Some(x.pid);
+                                }
+                            }
+                        }
                         ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
                     });
                     row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
@@ -1152,7 +1647,11 @@ impl State {
                     });
                 });
             });
-            if let Some(pid) = click {
+            if let Some(pid) = fold {
+                if !self.collapsed.remove(&pid) {
+                    self.collapsed.insert(pid);
+                }
+            } else if let Some(pid) = click {
                 self.sel = Some(pid);
             }
             if let Some(k) = sort_click {
@@ -1376,6 +1875,7 @@ impl State {
                     // From a port to its process.
                     self.tab = Tab::Procs;
                     self.pfilter.clear();
+                    self.collapsed.clear();
                     self.sel = Some(pid);
                     self.scroll_sel = true;
                 }
@@ -1680,5 +2180,92 @@ mod tests {
         assert_eq!(fmt_uptime((2 * 86_400 + 4 * 3600 + 12 * 60) * 1000), "2d 04:12");
         assert_eq!(pct(1, 4), 25.0);
         assert_eq!(pct(1, 0), 0.0);
+    }
+
+    fn ifs(index: u32, mac: &[u8], rx: u32, tx: u32) -> IfSample {
+        IfSample { index, mac: mac.to_vec(), rx, tx }
+    }
+
+    #[test]
+    fn network_delta_counts_each_adapter_once_and_survives_wrap() {
+        let mac = [1, 2, 3, 4, 5, 6];
+        let prev: HashMap<u32, (u32, u32)> = [(1, (1000, 500)), (2, (1000, 500)), (3, (u32::MAX - 99, 0)), (9, (0, 0))].into_iter().collect();
+        let cur = vec![
+            // Two filter-layer rows of one adapter: counted once (the larger growth).
+            ifs(1, &mac, 3000, 700),
+            ifs(2, &mac, 2500, 900),
+            // A second adapter whose rx counter wrapped: 100 + 50 bytes.
+            ifs(3, &[9, 9, 9, 9, 9, 9], 50, 10),
+            // No hardware address (loopback, tunnel): left out.
+            ifs(9, &[], 9999, 9999),
+            // New since the last sample: counts next time.
+            ifs(4, &[7, 7, 7, 7, 7, 7], 5000, 5000),
+        ];
+        assert_eq!(if_delta(&prev, &cur), (2000 + 150, 400 + 10));
+        assert_eq!(if_delta(&HashMap::new(), &cur), (0, 0));
+    }
+
+    #[test]
+    fn rates_and_formatting() {
+        assert_eq!(per_sec(2048, 2.0), 1024.0);
+        assert_eq!(per_sec(100, 0.0), 0.0);
+        assert_eq!(fmt_rate(0.0), "0 B/s");
+        assert_eq!(fmt_rate(512.0), "512 B/s");
+        assert_eq!(fmt_rate(1536.0), "1.5 KB/s");
+        assert_eq!(fmt_rate(5.0 * 1024.0 * 1024.0), "5.0 MB/s");
+        assert_eq!(fmt_rate(-3.0), "0 B/s");
+        let mut r = Rates::default();
+        assert_eq!(r.last(), (0.0, 0.0));
+        r.push(1.0, 2.0);
+        r.push(3.0, 4.0);
+        assert_eq!(r.last(), (3.0, 4.0));
+    }
+
+    fn tp(pid: u32, ppid: u32, name: &str, cpu: f32, created: u64) -> Proc {
+        Proc { pid, ppid, name: name.into(), cpu, created, ..Default::default() }
+    }
+
+    #[test]
+    fn process_tree() {
+        let procs = vec![
+            tp(4, 0, "System", 0.0, 1),
+            tp(100, 4, "smss.exe", 0.0, 2),
+            tp(200, 999, "explorer.exe", 1.0, 10), // parent gone: a root
+            tp(300, 200, "code.exe", 9.0, 20),
+            tp(301, 200, "cmd.exe", 2.0, 21),
+            tp(400, 300, "node.exe", 5.0, 30),
+            // Its "parent" 301 started later: the PID was reused, so it is a root.
+            tp(500, 301, "old.exe", 0.5, 5),
+        ];
+        let names = |rows: &[TreeRow]| rows.iter().map(|r| (procs[r.idx].name.as_str(), r.depth)).collect::<Vec<_>>();
+        let all = tree_rows(&procs, PSort::Cpu, true, &HashSet::new(), "");
+        assert_eq!(
+            names(&all),
+            vec![("explorer.exe", 0), ("code.exe", 1), ("node.exe", 2), ("cmd.exe", 1), ("old.exe", 0), ("System", 0), ("smss.exe", 1)]
+        );
+        assert_eq!(all[0].kids, 2);
+        assert_eq!(all[2].kids, 0);
+        // Folding code.exe hides node.exe.
+        let folded = tree_rows(&procs, PSort::Cpu, true, &[300].into_iter().collect(), "");
+        assert_eq!(folded.len(), all.len() - 1);
+        assert!(!names(&folded).iter().any(|n| n.0 == "node.exe"));
+        // A filter keeps the match and its ancestors, even through a folded branch.
+        let f = tree_rows(&procs, PSort::Name, false, &[300].into_iter().collect(), "node");
+        assert_eq!(names(&f), vec![("explorer.exe", 0), ("code.exe", 1), ("node.exe", 2)]);
+        assert_eq!(f[0].kids, 1);
+        // A self-parented process (PID 0 style) does not loop.
+        let odd = vec![tp(7, 7, "loop.exe", 0.0, 1)];
+        assert_eq!(tree_rows(&odd, PSort::Pid, false, &HashSet::new(), "").len(), 1);
+    }
+
+    #[test]
+    fn saved_settings_parse() {
+        let s = Saved { tab: Tab::Procs, psort: PSort::Mem, pdesc: false, tree: true, port_sort: PortSort::Pid, port_desc: true };
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(parse_saved(&text), s);
+        // Missing fields take the defaults; junk is the default.
+        assert_eq!(parse_saved(r#"{"tree":true}"#), Saved { tree: true, ..Saved::default() });
+        assert_eq!(parse_saved("not json"), Saved::default());
+        assert_eq!(parse_saved("\u{feff}{}"), Saved::default());
     }
 }
