@@ -572,11 +572,138 @@ pub fn harmony(c: Rgba, kind: Harmony) -> Vec<Rgba> {
     kind.offsets().iter().map(|d| if *d == 0.0 { c } else { rotate_hue(c, *d) }).collect()
 }
 
+/// The steps of a Tailwind-style scale and how far each is mixed toward white (negative) or
+/// black (positive); 500 is the colour itself.
+pub const SCALE: [(u16, f64); 11] = [(50, -0.92), (100, -0.84), (200, -0.68), (300, -0.5), (400, -0.26), (500, 0.0), (600, 0.14), (700, 0.3), (800, 0.45), (900, 0.6), (950, 0.75)];
+
+/// A 50…950 scale around `c` (alpha kept).
+pub fn scale(c: Rgba) -> Vec<(u16, Rgba)> {
+    SCALE
+        .iter()
+        .map(|&(k, t)| {
+            let v = if t < 0.0 { mix(c, WHITE.with_alpha(c.a), -t) } else if t > 0.0 { mix(c, BLACK.with_alpha(c.a), t) } else { c };
+            (k, v.quantized())
+        })
+        .collect()
+}
+
+/// A name usable in CSS custom properties and Tailwind keys ("Brand Blue!" → "brand-blue").
+pub fn css_ident(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    match out.chars().next() {
+        None => "color".into(),
+        Some(c) if c.is_ascii_digit() => format!("c-{out}"),
+        _ => out,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ExportFmt {
+    #[default]
+    Css,
+    Scss,
+    TailwindJs,
+    TailwindV4,
+    Json,
+}
+
+impl ExportFmt {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportFmt::Css | ExportFmt::TailwindV4 => "css",
+            ExportFmt::Scss => "scss",
+            ExportFmt::TailwindJs => "js",
+            ExportFmt::Json => "json",
+        }
+    }
+}
+
+/// A palette key with only safe characters.
+fn css_ident_key(k: &str) -> String {
+    k.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
+}
+
+fn hex_any(c: Rgba) -> String {
+    if c.to_u8()[3] == 255 {
+        fmt_hex(c)
+    } else {
+        fmt_hex8(c)
+    }
+}
+
+/// A palette as code: CSS variables, SCSS variables, a Tailwind config, a Tailwind v4 @theme
+/// block, or JSON. `entries` are (key, colour), e.g. ("500", …) or ("1", …).
+pub fn export_text(fmt: ExportFmt, name: &str, entries: &[(String, Rgba)]) -> String {
+    let n = css_ident(name);
+    let mut s = String::new();
+    match fmt {
+        ExportFmt::Css => {
+            s.push_str(":root {\n");
+            for (k, c) in entries {
+                s.push_str(&format!("  --{n}-{k}: {};\n", hex_any(*c)));
+            }
+            s.push_str("}\n");
+        }
+        ExportFmt::Scss => {
+            for (k, c) in entries {
+                s.push_str(&format!("${n}-{k}: {};\n", hex_any(*c)));
+            }
+            s.push_str(&format!("\n${n}: (\n"));
+            for (k, c) in entries {
+                s.push_str(&format!("  \"{k}\": {},\n", hex_any(*c)));
+            }
+            s.push_str(");\n");
+        }
+        ExportFmt::TailwindJs => {
+            s.push_str("/** @type {import('tailwindcss').Config} */\nmodule.exports = {\n  theme: {\n    extend: {\n      colors: {\n");
+            s.push_str(&format!("        '{n}': {{\n"));
+            for (k, c) in entries {
+                let key = if k.chars().all(|c| c.is_ascii_digit()) { k.clone() } else { format!("'{k}'") };
+                s.push_str(&format!("          {key}: '{}',\n", hex_any(*c)));
+            }
+            s.push_str("        },\n      },\n    },\n  },\n};\n");
+        }
+        ExportFmt::TailwindV4 => {
+            s.push_str("@theme {\n");
+            for (k, c) in entries {
+                s.push_str(&format!("  --color-{n}-{k}: {};\n", hex_any(*c)));
+            }
+            s.push_str("}\n");
+        }
+        ExportFmt::Json => {
+            // Written by hand to keep the steps in order (keys are identifiers or numbers).
+            s.push_str(&format!("{{\n  \"{n}\": {{\n"));
+            for (i, (k, c)) in entries.iter().enumerate() {
+                let comma = if i + 1 < entries.len() { "," } else { "" };
+                s.push_str(&format!("    \"{}\": \"{}\"{comma}\n", css_ident_key(k), hex_any(*c)));
+            }
+            s.push_str("  }\n}\n");
+        }
+    }
+    s
+}
+
 // ==== model end ====
 
 // ---- persistence (native-tb-color.json) ----
 
 const MAX_SWATCHES: usize = 64;
+const MAX_PALETTES: usize = 32;
+
+/// A named set of colours kept between runs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct NamedPalette {
+    name: String,
+    colors: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
@@ -586,6 +713,12 @@ struct Saved {
     color: Option<String>,
     #[serde(default)]
     background: Option<String>,
+    #[serde(default)]
+    palettes: Vec<NamedPalette>,
+    #[serde(default)]
+    export_name: Option<String>,
+    #[serde(default)]
+    export_fmt: Option<ExportFmt>,
 }
 
 fn saved_path() -> PathBuf {
@@ -603,7 +736,7 @@ fn store_saved(s: &Saved) {
     }
     if let Ok(text) = serde_json::to_string_pretty(s) {
         std::thread::spawn(move || {
-            let _ = std::fs::write(saved_path(), text);
+            let _ = crate::theme::write_atomic(&saved_path(), &text);
         });
     }
 }
@@ -727,6 +860,29 @@ pub struct State {
     dirty: Option<Instant>,
     /// (fg, bg) → nearest colours passing 4.5:1 and 7:1.
     suggest_cache: Option<([u8; 4], [u8; 4], Option<Rgba>, Option<Rgba>)>,
+    palettes: Vec<NamedPalette>,
+    export_src: ExportSrc,
+    export_fmt: ExportFmt,
+    export_name: String,
+    /// The name typed for "save as palette".
+    pal_name: String,
+    confirm: Option<Confirm>,
+}
+
+/// What the export card turns into code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExportSrc {
+    Scale,
+    Harmony(Harmony),
+    Swatches,
+    Saved(usize),
+}
+
+/// A destructive action waiting for a yes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Confirm {
+    ClearSwatches,
+    DeletePalette(usize),
 }
 
 impl Default for State {
@@ -735,6 +891,8 @@ impl Default for State {
         let color = saved.color.as_deref().and_then(parse).unwrap_or(Rgba::from_u8(0x3b, 0x82, 0xf6, 255));
         let bg = saved.background.as_deref().and_then(parse).unwrap_or(WHITE);
         let swatches = saved.swatches.iter().filter_map(|s| parse(s)).take(MAX_SWATCHES).collect();
+        let mut palettes = saved.palettes;
+        palettes.truncate(MAX_PALETTES);
         State {
             hsva: Hsva::from_rgba(color, None),
             input: fmt_hex(color),
@@ -750,6 +908,12 @@ impl Default for State {
             dropper: None,
             dirty: None,
             suggest_cache: None,
+            palettes,
+            export_src: ExportSrc::Scale,
+            export_fmt: saved.export_fmt.unwrap_or_default(),
+            export_name: saved.export_name.unwrap_or_else(|| "primary".into()),
+            pal_name: String::new(),
+            confirm: None,
         }
     }
 }
@@ -984,6 +1148,9 @@ impl State {
             swatches: self.swatches.iter().map(|c| fmt_hex8(*c)).collect(),
             color: Some(fmt_hex8(self.color())),
             background: Some(fmt_hex8(self.bg)),
+            palettes: self.palettes.clone(),
+            export_name: Some(self.export_name.clone()),
+            export_fmt: Some(self.export_fmt),
         });
     }
 
@@ -1018,6 +1185,7 @@ impl State {
             }
         }
 
+        self.confirm_modal(&ctx, p);
         self.toolbar(ui, p);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(12).show(ui, |ui| {
@@ -1029,6 +1197,7 @@ impl State {
                             ui.set_width(left);
                             card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
                             card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
+                            card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
                         });
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
@@ -1036,6 +1205,7 @@ impl State {
                             card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
                             card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
                             card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                            card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
                         });
                     });
                 } else {
@@ -1043,7 +1213,9 @@ impl State {
                     card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
                     card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
                     card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                    card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
                     card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
+                    card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
                 }
             });
         });
@@ -1347,16 +1519,13 @@ impl State {
 
     fn palette_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let c = self.color();
-        let mut rows: Vec<(&str, Vec<Rgba>)> = vec![(t("Sáng dần (tint)"), tints(c)), (t("Tối dần (shade)"), shades(c))];
+        let mut rows: Vec<(&str, Vec<Rgba>)> = vec![
+            (t("Thang 50–950"), scale(c).into_iter().map(|x| x.1).collect()),
+            (t("Sáng dần (tint)"), tints(c)),
+            (t("Tối dần (shade)"), shades(c)),
+        ];
         for h in Harmony::ALL {
-            let label = match h {
-                Harmony::Complementary => t("Bổ túc"),
-                Harmony::Split => t("Bổ túc chia đôi"),
-                Harmony::Triadic => t("Bộ ba"),
-                Harmony::Analogous => t("Tương đồng"),
-                Harmony::Tetradic => t("Bộ bốn"),
-            };
-            rows.push((label, harmony(c, h)));
+            rows.push((harmony_label(h), harmony(c, h)));
         }
         let mut pick = None;
         for (label, colors) in rows {
@@ -1431,9 +1600,232 @@ impl State {
             ui.label(small(&tf(format!("{} màu · Delete để xoá màu đang chọn bằng bàn phím", self.swatches.len())), p));
         }
         ui.add_space(6.0);
-        if kit::btn(ui, p, "plus", t("Lưu màu đang chọn")).clicked() {
-            self.save_swatch(self.color());
+        ui.horizontal_wrapped(|ui| {
+            if kit::btn(ui, p, "plus", t("Lưu màu đang chọn")).clicked() {
+                self.save_swatch(self.color());
+            }
+            if !self.swatches.is_empty() && kit::btn(ui, p, "trash", t("Xoá tất cả")).on_hover_text(t("Xoá mọi màu đã lưu (có hỏi lại)")).clicked() {
+                self.confirm = Some(Confirm::ClearSwatches);
+            }
+        });
+    }
+
+    // ---- export and saved palettes ----
+
+    /// The (key, colour) pairs of the export source, and its label.
+    fn export_entries(&self) -> Vec<(String, Rgba)> {
+        let numbered = |cs: Vec<Rgba>| cs.into_iter().enumerate().map(|(i, c)| ((i + 1).to_string(), c)).collect();
+        match self.export_src {
+            ExportSrc::Scale => scale(self.color()).into_iter().map(|(k, c)| (k.to_string(), c)).collect(),
+            ExportSrc::Harmony(h) => numbered(harmony(self.color(), h)),
+            ExportSrc::Swatches => numbered(self.swatches.clone()),
+            ExportSrc::Saved(i) => numbered(self.palettes.get(i).map(|p| p.colors.iter().filter_map(|s| parse(s)).collect()).unwrap_or_default()),
         }
+    }
+
+    fn export_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if let ExportSrc::Saved(i) = self.export_src {
+            if i >= self.palettes.len() {
+                self.export_src = ExportSrc::Scale;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(small(t("Nguồn"), p));
+            let label = match self.export_src {
+                ExportSrc::Scale => t("Thang 50–950").to_string(),
+                ExportSrc::Harmony(h) => harmony_label(h).to_string(),
+                ExportSrc::Swatches => t("Màu đã lưu").to_string(),
+                ExportSrc::Saved(i) => self.palettes.get(i).map(|p| p.name.clone()).unwrap_or_default(),
+            };
+            egui::ComboBox::from_id_salt("tb-color-export-src").selected_text(label).width(170.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.export_src, ExportSrc::Scale, t("Thang 50–950"));
+                for h in Harmony::ALL {
+                    ui.selectable_value(&mut self.export_src, ExportSrc::Harmony(h), harmony_label(h));
+                }
+                ui.selectable_value(&mut self.export_src, ExportSrc::Swatches, t("Màu đã lưu"));
+                for (i, pal) in self.palettes.iter().enumerate() {
+                    ui.selectable_value(&mut self.export_src, ExportSrc::Saved(i), format!("▦ {}", pal.name));
+                }
+            });
+            ui.label(small(t("Tên"), p));
+            let r = field(ui, &mut self.export_name, 120.0, "primary", false);
+            if r.changed() {
+                self.touch();
+            }
+        });
+        ui.add_space(4.0);
+        let before = self.export_fmt;
+        kit::seg(ui, p, &mut self.export_fmt, &[(ExportFmt::Css, "CSS"), (ExportFmt::Scss, "SCSS"), (ExportFmt::TailwindJs, "Tailwind"), (ExportFmt::TailwindV4, "Tailwind v4"), (ExportFmt::Json, "JSON")]);
+        if self.export_fmt != before {
+            self.touch();
+        }
+        let entries = self.export_entries();
+        if entries.is_empty() {
+            ui.add_space(6.0);
+            ui.label(small(t("Nguồn này chưa có màu nào."), p));
+            return;
+        }
+        ui.add_space(6.0);
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (k, c) in &entries {
+                if swatch(ui, p, *c, 26.0).on_hover_text(format!("{k}: {}", hex_any(*c))).clicked() {
+                    pick = Some(*c);
+                }
+            }
+        });
+        if let Some(c) = pick {
+            self.set_color(c);
+        }
+        ui.add_space(6.0);
+        let code = export_text(self.export_fmt, &self.export_name, &entries);
+        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("tb-color-export-code").max_height(220.0).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(&code).monospace().size(12.0).color(p.fg)).selectable(true));
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                ctx.copy_text(code.clone());
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {} màu", entries.len())));
+            }
+            if kit::btn(ui, p, "save", t("Lưu file…")).clicked() {
+                let name = format!("{}.{}", css_ident(&self.export_name), self.export_fmt.ext());
+                if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu bảng màu")).set_file_name(name).save_file() {
+                    match std::fs::write(&path, &code) {
+                        Ok(()) => kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
+                        Err(e) => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
+                    }
+                }
+            }
+            kit::tb_sep(ui, p);
+            let w = 140.0;
+            field(ui, &mut self.pal_name, w, t("Tên bảng màu"), false);
+            let full = self.palettes.len() >= MAX_PALETTES;
+            let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
+            let r = r.on_hover_text(if full { t("Đã đủ 32 bảng màu; hãy xoá bớt") } else { t("Giữ các màu này trong Bảng màu đã lưu") });
+            if r.clicked() {
+                let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
+                self.palettes.insert(0, NamedPalette { name: name.clone(), colors: entries.iter().map(|(_, c)| fmt_hex8(*c)).collect() });
+                if let ExportSrc::Saved(i) = self.export_src {
+                    self.export_src = ExportSrc::Saved(i + 1);
+                }
+                self.pal_name.clear();
+                self.touch();
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu bảng màu {name}")));
+            }
+        });
+    }
+
+    fn palettes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.palettes.is_empty() {
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "palette", 16.0, p.fg3);
+                ui.add(egui::Label::new(small(t("Chưa có bảng màu nào. Dùng “Lưu bảng màu” ở thẻ Xuất CSS / Tailwind."), p)).wrap());
+            });
+            return;
+        }
+        let mut pick = None;
+        let mut export = None;
+        for (i, pal) in self.palettes.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                let w = ui.available_width() - 70.0;
+                ui.label(RichText::new(kit::elide(ui, &pal.name, w.max(40.0), 12.5)).size(12.5).color(p.fg)).on_hover_text(&pal.name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "trash", t("Xoá bảng màu")).clicked() {
+                        self.confirm = Some(Confirm::DeletePalette(i));
+                    }
+                    if kit::icon_btn(ui, p, "code", t("Xuất bảng màu này")).clicked() {
+                        export = Some(i);
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for s in &pal.colors {
+                    let Some(c) = parse(s) else { continue };
+                    if swatch(ui, p, c, 20.0).on_hover_text(fmt_hex(c)).clicked() {
+                        pick = Some(c);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(c) = pick {
+            self.set_color(c);
+        }
+        if let Some(i) = export {
+            self.export_src = ExportSrc::Saved(i);
+            self.export_name = css_ident(&self.palettes[i].name);
+            self.touch();
+        }
+    }
+
+    /// Asks before clearing the swatches or deleting a palette.
+    fn confirm_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(what) = self.confirm else { return };
+        let (title, body) = match what {
+            Confirm::ClearSwatches => (t("Xoá mọi màu đã lưu?"), tf(format!("{} màu sẽ bị xoá. Không thể hoàn tác.", self.swatches.len()))),
+            Confirm::DeletePalette(i) => match self.palettes.get(i) {
+                Some(pal) => (t("Xoá bảng màu?"), tf(format!("Bảng màu “{}” ({} màu) sẽ bị xoá. Không thể hoàn tác.", pal.name, pal.colors.len()))),
+                None => {
+                    self.confirm = None;
+                    return;
+                }
+            },
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::NULL.with("tb-color-confirm"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_max_width(400.0);
+                ui.label(RichText::new(title).size(15.0).strong().color(p.fg));
+                ui.add_space(6.0);
+                ui.label(RichText::new(body).color(p.fg2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).min_size(vec2(0.0, 30.0))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(egui::Button::new(t("Huỷ")).min_size(vec2(0.0, 30.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                match what {
+                    Confirm::ClearSwatches => self.swatches.clear(),
+                    Confirm::DeletePalette(i) => {
+                        self.palettes.remove(i);
+                        self.export_src = match self.export_src {
+                            ExportSrc::Saved(j) if j == i => ExportSrc::Scale,
+                            ExportSrc::Saved(j) if j > i => ExportSrc::Saved(j - 1),
+                            other => other,
+                        };
+                    }
+                }
+                self.confirm = None;
+                self.touch();
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+}
+
+fn harmony_label(h: Harmony) -> &'static str {
+    match h {
+        Harmony::Complementary => t("Bổ túc"),
+        Harmony::Split => t("Bổ túc chia đôi"),
+        Harmony::Triadic => t("Bộ ba"),
+        Harmony::Analogous => t("Tương đồng"),
+        Harmony::Tetradic => t("Bộ bốn"),
     }
 }
 
@@ -1635,11 +2027,63 @@ mod tests {
 
     #[test]
     fn saved_file_round_trips() {
-        let s = Saved { swatches: vec!["#1e90ffff".into()], color: Some("#ff000080".into()), background: None };
+        let s = Saved { swatches: vec!["#1e90ffff".into()], color: Some("#ff000080".into()), background: None, ..Default::default() };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.swatches, s.swatches);
         assert_eq!(parse(back.color.as_deref().unwrap()).unwrap().to_u8(), [255, 0, 0, 128]);
         let empty: Saved = serde_json::from_str("{}").unwrap();
         assert!(empty.swatches.is_empty() && empty.color.is_none());
+    }
+
+    #[test]
+    fn scale_runs_light_to_dark() {
+        let c = rgb(0x3b, 0x82, 0xf6);
+        let s = scale(c);
+        assert_eq!(s.iter().map(|x| x.0).collect::<Vec<_>>(), vec![50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950]);
+        assert_eq!(s[5].1.to_u8(), c.to_u8());
+        assert!(s.windows(2).all(|w| luminance(w[0].1) > luminance(w[1].1)));
+        assert_eq!(scale(c.with_alpha(0.5))[0].1.to_u8()[3], 128);
+    }
+
+    #[test]
+    fn css_names() {
+        assert_eq!(css_ident("Brand Blue!"), "brand-blue");
+        assert_eq!(css_ident("  --a__b  "), "a-b");
+        assert_eq!(css_ident("Màu chính"), "mu-chnh");
+        assert_eq!(css_ident("9lives"), "c-9lives");
+        assert_eq!(css_ident("!!!"), "color");
+    }
+
+    #[test]
+    fn export_formats() {
+        let e = vec![("50".to_string(), rgb(255, 255, 255)), ("500".to_string(), rgb(0x3b, 0x82, 0xf6).with_alpha(0.5))];
+        assert_eq!(export_text(ExportFmt::Css, "Brand", &e), ":root {\n  --brand-50: #ffffff;\n  --brand-500: #3b82f680;\n}\n");
+        assert_eq!(export_text(ExportFmt::TailwindV4, "brand", &e), "@theme {\n  --color-brand-50: #ffffff;\n  --color-brand-500: #3b82f680;\n}\n");
+        let scss = export_text(ExportFmt::Scss, "brand", &e);
+        assert!(scss.starts_with("$brand-50: #ffffff;\n$brand-500: #3b82f680;\n") && scss.contains("$brand: (\n  \"50\": #ffffff,"));
+        let js = export_text(ExportFmt::TailwindJs, "brand", &e);
+        assert!(js.contains("'brand': {\n          50: '#ffffff',\n          500: '#3b82f680',\n        },"));
+        assert!(js.starts_with("/** @type"));
+        let json = export_text(ExportFmt::Json, "brand", &e);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["brand"]["500"], "#3b82f680");
+        // Steps stay in order.
+        assert!(json.find("\"50\"").unwrap() < json.find("\"500\"").unwrap());
+        assert_eq!(ExportFmt::TailwindJs.ext(), "js");
+    }
+
+    #[test]
+    fn saved_palettes_round_trip_and_old_files_load() {
+        let s = Saved {
+            palettes: vec![NamedPalette { name: "Brand".into(), colors: vec!["#ff0000ff".into()] }],
+            export_fmt: Some(ExportFmt::TailwindV4),
+            export_name: Some("brand".into()),
+            ..Default::default()
+        };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.palettes, s.palettes);
+        assert_eq!(back.export_fmt, Some(ExportFmt::TailwindV4));
+        let old: Saved = serde_json::from_str("{\"swatches\":[\"#000000ff\"]}").unwrap();
+        assert!(old.palettes.is_empty() && old.export_fmt.is_none());
     }
 }
