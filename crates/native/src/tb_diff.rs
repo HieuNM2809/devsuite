@@ -1,6 +1,8 @@
 //! Toolbox page "So sánh văn bản": two texts side by side or as one unified list, with word,
 //! character or automatic (characters for a lone changed line) highlights inside changed lines, clipboard paste into the empty side, options to ignore whitespace / case / blank lines,
-//! next / previous change, a minimap and a patch (unified diff) to copy or save.
+//! next / previous change, copying the current change to the left or right (Alt+← / Alt+→) and
+//! saving an edited file back, UTF-8 and UTF-16 files, a minimap and a patch (unified diff) to
+//! copy or save.
 //!
 //! The diff runs on a worker thread (Myers, linear space, after dropping lines found on one side
 //! only) and the views draw only the rows on screen, so 20 000-line files stay smooth.
@@ -589,6 +591,35 @@ pub mod engine {
         out
     }
 
+    /// The lines of one side after copying change `block` (rows, as in `Diff::blocks`) over
+    /// from the other side, like WinMerge's "copy to left / right": `into_left` rebuilds the
+    /// left text with that change taken from the right, else the other way round. Every other
+    /// line of the target side stays as it is.
+    pub fn take_block(d: &Diff, block: Range<u32>, into_left: bool) -> Vec<String> {
+        let mut out = Vec::with_capacity(if into_left { d.left.len() } else { d.right.len() } + 8);
+        for (k, row) in d.rows.iter().enumerate() {
+            let from_other = block.contains(&(k as u32));
+            let (line, lines) = match (into_left, from_other) {
+                (true, false) | (false, true) => (row.l, &d.left),
+                (true, true) | (false, false) => (row.r, &d.right),
+            };
+            if let Some(i) = line {
+                out.push(lines[i as usize].clone());
+            }
+        }
+        out
+    }
+
+    /// Lines joined back into a text with `\r\n` or `\n`, and a final newline when `nl`.
+    pub fn join_lines(lines: &[String], nl: bool, crlf: bool) -> String {
+        let eol = if crlf { "\r\n" } else { "\n" };
+        let mut s = lines.join(eol);
+        if nl && !lines.is_empty() {
+            s.push_str(eol);
+        }
+        s
+    }
+
     /// Whether side-by-side row `row` is a changed line on its own: a `Mod` row whose change
     /// is just that one row (the "auto" highlight then goes down to characters).
     pub fn single_line_change(d: &Diff, row: u32) -> bool {
@@ -651,6 +682,8 @@ struct Side {
     force_edit: bool,
     /// Typed into since it was opened / set (reloading would lose that).
     edited: bool,
+    /// How the opened file was stored.
+    enc: Enc,
 }
 
 impl Side {
@@ -667,6 +700,7 @@ impl Side {
         self.path = path;
         self.force_edit = false;
         self.edited = false;
+        self.enc = Enc::Utf8;
         self.reindex();
     }
     fn lines(&self) -> usize {
@@ -803,18 +837,60 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
-/// Reads a text file for comparing (UTF-8, invalid bytes replaced; binary files refused).
-fn read_text(path: &Path) -> Result<String, String> {
+/// How a file's text was stored, so saving it back can say what changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Enc {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16,
+    /// Not valid UTF-8: some bytes were replaced by U+FFFD (saving would damage the file).
+    Lossy,
+}
+
+/// Decodes a file's bytes: UTF-8 (with or without a BOM) and UTF-16 (with a BOM, or little
+/// endian text without one, as Windows PowerShell 5 writes it); other text has invalid bytes
+/// replaced. `None` for a binary file.
+fn decode_text(bytes: &[u8]) -> Option<(String, Enc)> {
+    let utf16 = |b: &[u8], le: bool| -> String {
+        let units = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+        char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    };
+    if let Some(b) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        let s = String::from_utf8_lossy(b);
+        let enc = if matches!(s, std::borrow::Cow::Borrowed(_)) { Enc::Utf8Bom } else { Enc::Lossy };
+        return Some((s.into_owned(), enc));
+    }
+    if let Some(b) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        return Some((utf16(b, true), Enc::Utf16));
+    }
+    if let Some(b) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        return Some((utf16(b, false), Enc::Utf16));
+    }
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        // UTF-16 LE without a BOM: mostly ASCII, so nearly every odd byte is 0 and even ones are not.
+        let pairs = head.len() / 2;
+        let odd_zero = head.chunks_exact(2).filter(|c| c[1] == 0 && c[0] != 0).count();
+        if bytes.len() % 2 == 0 && pairs >= 2 && odd_zero * 10 >= pairs * 9 {
+            return Some((utf16(bytes, true), Enc::Utf16));
+        }
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some((s.to_string(), Enc::Utf8)),
+        Err(_) => Some((String::from_utf8_lossy(bytes).into_owned(), Enc::Lossy)),
+    }
+}
+
+/// Reads a text file for comparing (binary files refused).
+fn read_text(path: &Path) -> Result<(String, Enc), String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE {
         return Err(t("Tệp quá lớn (tối đa 64 MB)").to_string());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return Err(t("Đây là tệp nhị phân, không so sánh được").to_string());
-    }
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s))
+    decode_text(&bytes).ok_or_else(|| t("Đây là tệp nhị phân, không so sánh được").to_string())
 }
 
 /// Builds a view's shown rows: every item, or with unchanged runs folded beyond `CTX` lines.
@@ -989,9 +1065,10 @@ impl State {
 
     fn open_into(&mut self, ctx: &egui::Context, right: bool, path: PathBuf) {
         match read_text(&path) {
-            Ok(text) => {
+            Ok((text, enc)) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.side_mut(right).set(text, name, Some(path));
+                self.side_mut(right).enc = enc;
                 self.touch();
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
@@ -1205,6 +1282,12 @@ impl State {
         if self.diff.is_some() && sc(Modifiers::ALT, Key::ArrowUp) {
             self.go(-1);
         }
+        if self.view != View::Input && self.ready() && sc(Modifiers::ALT, Key::ArrowLeft) {
+            self.apply_change(ctx, true);
+        }
+        if self.view != View::Input && self.ready() && sc(Modifiers::ALT, Key::ArrowRight) {
+            self.apply_change(ctx, false);
+        }
         if self.ready() && sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
             ctx.copy_text(self.patch());
             kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép patch"));
@@ -1218,6 +1301,62 @@ impl State {
         if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
             let now = ctx.input(|i| i.time);
             self.paste_clipboard(ctx, now);
+        }
+    }
+
+    /// Copies the current change over to the other side (WinMerge's "copy to left / right"):
+    /// `into_left` makes the left text match the right one at that change.
+    fn apply_change(&mut self, ctx: &egui::Context, into_left: bool) {
+        if !self.ready() {
+            return;
+        }
+        let Some(d) = self.diff.clone() else { return };
+        let Some(block) = self.cur.and_then(|c| d.blocks.get(c).cloned()) else {
+            kit::toast(ctx, kit::Kind::Info, t("Chọn một thay đổi (F7) trước"));
+            return;
+        };
+        let lines = engine::take_block(&d, block.clone(), into_left);
+        // The newline after the last line belongs to that line: it comes along when the
+        // change reaches the end.
+        let at_end = block.end as usize == d.rows.len();
+        let (own_nl, other_nl) = if into_left { (d.left_nl, d.right_nl) } else { (d.right_nl, d.left_nl) };
+        let nl = if at_end { other_nl } else { own_nl };
+        let source_crlf = if into_left { self.right.text.contains("\r\n") } else { self.left.text.contains("\r\n") };
+        let target = self.side_mut(!into_left);
+        let crlf = if target.text.is_empty() { source_crlf } else { target.text.contains("\r\n") };
+        let text = engine::join_lines(&lines, nl, crlf);
+        let (name, path, enc) = (target.name.clone(), target.path.clone(), target.enc);
+        target.set(text, name, path);
+        target.enc = enc;
+        target.edited = true;
+        self.touch();
+        let msg = if into_left { t("Đã chép thay đổi sang bên trái") } else { t("Đã chép thay đổi sang bên phải") };
+        kit::toast(ctx, kit::Kind::Ok, msg);
+    }
+
+    /// Writes an opened file's edited text back over it (same encoding; UTF-16 becomes UTF-8
+    /// with a BOM). A file that was not valid UTF-8 is not written, so it cannot be damaged.
+    fn save_side(&mut self, ctx: &egui::Context, right: bool) {
+        let side = if right { &self.right } else { &self.left };
+        let Some(path) = side.path.clone() else { return };
+        if side.enc == Enc::Lossy {
+            kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không phải UTF-8 nên không lưu đè, để khỏi làm hỏng tệp"));
+            return;
+        }
+        let text = if matches!(side.enc, Enc::Utf8Bom | Enc::Utf16) { format!("\u{feff}{}", side.text) } else { side.text.clone() };
+        match crate::theme::write_atomic(&path, &text) {
+            Ok(()) => {
+                let s = self.side_mut(right);
+                s.edited = false;
+                let name = s.name.clone();
+                if s.enc == Enc::Utf16 {
+                    s.enc = Enc::Utf8Bom;
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {} (dạng UTF-8)", name)));
+                } else {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
+                }
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
         }
     }
 
@@ -1245,9 +1384,10 @@ impl State {
         for right in [false, true] {
             let Some(path) = self.side_mut(right).path.clone() else { continue };
             match read_text(&path) {
-                Ok(text) => {
+                Ok((text, enc)) => {
                     let name = self.side_mut(right).name.clone();
                     self.side_mut(right).set(text, name, Some(path));
+                    self.side_mut(right).enc = enc;
                     n += 1;
                 }
                 Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
@@ -1341,6 +1481,17 @@ impl State {
                 if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
                     self.go(1);
                 }
+                if self.view != View::Input {
+                    let can = self.ready() && self.cur.is_some();
+                    let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-left", "")).inner;
+                    if r.on_hover_text(t("Chép thay đổi đang chọn sang bên trái (Alt+←)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
+                        self.apply_change(&ctx, true);
+                    }
+                    let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-right", "")).inner;
+                    if r.on_hover_text(t("Chép thay đổi đang chọn sang bên phải (Alt+→)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
+                        self.apply_change(&ctx, false);
+                    }
+                }
                 kit::tb_sep(ui, p);
                 if kit::btn(ui, p, "swap", t("Đổi bên")).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
                     self.swap();
@@ -1374,7 +1525,7 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                     }
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
             });
         });
     }
@@ -1460,6 +1611,7 @@ impl State {
         let mut paste = false;
         let mut clear = false;
         let mut edit_big = false;
+        let mut save = false;
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1468,6 +1620,9 @@ impl State {
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clear = kit::icon_btn(ui, p, "x", t("Xoá")).clicked();
+                if side.path.is_some() && side.edited {
+                    save = kit::btn(ui, p, "save", t("Lưu")).on_hover_text(t("Ghi đè nội dung đã sửa lên tệp trên đĩa")).clicked();
+                }
                 paste = kit::btn(ui, p, "", t("Dán")).on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
                 open = kit::btn(ui, p, "folder", t("Mở tệp…")).clicked();
                 let info = if side.text.is_empty() { String::new() } else { tf(format!("{} dòng", side.lines())) };
@@ -1526,6 +1681,9 @@ impl State {
         }
         if edit_big {
             self.side_mut(right).force_edit = true;
+        }
+        if save {
+            self.save_side(&ctx, right);
         }
         if open {
             self.pick(&ctx, right);
@@ -1602,20 +1760,34 @@ impl State {
         ui.advance_cursor_after_rect(full);
     }
 
-    fn side_header(&self, ui: &mut egui::Ui, p: &Palette, w: f32) {
+    fn side_header(&mut self, ui: &mut egui::Ui, p: &Palette, w: f32) {
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
         ui.painter().rect_filled(r, 0.0, p.bg2);
         ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
         let half = r.width() / 2.0;
         let font = FontId::proportional(12.0);
+        let mut save = None;
         for (k, s) in [&self.left, &self.right].into_iter().enumerate() {
             let x = r.left() + half * k as f32 + 10.0;
             let fallback = if k == 0 { t("Văn bản gốc (trái)") } else { t("Văn bản mới (phải)") };
-            let name = if s.name.is_empty() { fallback.to_string() } else { s.name.clone() };
-            let name = kit::elide(ui, &name, half - 20.0, 12.0);
+            let mut name = if s.name.is_empty() { fallback.to_string() } else { s.name.clone() };
+            // An opened file changed here (typed or a copied change) can be saved from here.
+            let dirty = s.path.is_some() && s.edited;
+            if dirty {
+                name.push_str(" •");
+                let br = Rect::from_center_size(egui::pos2(r.left() + half * (k as f32 + 1.0) - 16.0, r.center().y), Vec2::splat(24.0));
+                if ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", t("Lưu vào tệp (ghi đè tệp trên đĩa)"))).clicked() {
+                    save = Some(k == 1);
+                }
+            }
+            let name = kit::elide(ui, &name, half - if dirty { 48.0 } else { 20.0 }, 12.0);
             ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, name, font.clone(), p.fg2);
         }
         ui.painter().vline(r.left() + half, r.y_range(), Stroke::new(1.0, p.border));
+        if let Some(right) = save {
+            let ctx = ui.ctx().clone();
+            self.save_side(&ctx, right);
+        }
     }
 
     fn rows(&mut self, ui: &mut egui::Ui, p: &Palette, d: &Arc<Diff>, uni: bool) {
@@ -2170,6 +2342,51 @@ mod tests {
         let new: Saved = serde_json::from_str(r#"{"gran":"auto"}"#).unwrap();
         assert_eq!(new.gran, Some(Gran::Auto));
         assert_eq!(Gran::default(), Gran::Auto);
+    }
+
+    #[test]
+    fn copying_one_change_to_either_side() {
+        let a = "a\nb\nc\nd\ne\n";
+        let b = "A\nb\nc\nd\nE\nf\n";
+        let x = d(a, b);
+        assert_eq!(x.blocks.len(), 2);
+        // The second change (e → E, + f) copied into the left; the first stays.
+        let left = take_block(&x, x.blocks[1].clone(), true);
+        assert_eq!(join_lines(&left, true, false), "a\nb\nc\nd\nE\nf\n");
+        // The first change copied into the right; the right keeps its second change.
+        let right = take_block(&x, x.blocks[0].clone(), false);
+        assert_eq!(join_lines(&right, true, false), "a\nb\nc\nd\nE\nf\n");
+        // Copying every change makes the two sides equal.
+        let mut l = a.to_string();
+        loop {
+            let y = d(&l, b);
+            let Some(blk) = y.blocks.first().cloned() else { break };
+            l = join_lines(&take_block(&y, blk, true), true, false);
+        }
+        assert_eq!(l, b);
+        // A pure deletion copied into the right removes nothing there and adds the line.
+        let x = d("k\ngone\nk2\n", "k\nk2\n");
+        assert_eq!(take_block(&x, x.blocks[0].clone(), false), vec!["k", "gone", "k2"]);
+        assert_eq!(take_block(&x, x.blocks[0].clone(), true), vec!["k", "k2"]);
+        // Line endings and the final newline.
+        assert_eq!(join_lines(&["x".into(), "y".into()], false, true), "x\r\ny");
+        assert_eq!(join_lines(&[], true, false), "");
+    }
+
+    #[test]
+    fn file_bytes_decode_utf8_utf16_and_refuse_binary() {
+        use super::{decode_text, Enc};
+        assert_eq!(decode_text(b"plain\n"), Some(("plain\n".to_string(), Enc::Utf8)));
+        assert_eq!(decode_text("\u{feff}Việt".as_bytes()), Some(("Việt".to_string(), Enc::Utf8Bom)));
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("Tiếng\r\n".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        assert_eq!(decode_text(&le), Some(("Tiếng\r\n".to_string(), Enc::Utf16)));
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("ab".encode_utf16().flat_map(|u| u.to_be_bytes())).collect();
+        assert_eq!(decode_text(&be), Some(("ab".to_string(), Enc::Utf16)));
+        // PowerShell 5 "> file" without a BOM: UTF-16 LE, mostly ASCII.
+        let nobom: Vec<u8> = "Name  Value\r\n----  -----\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(decode_text(&nobom).map(|x| x.1), Some(Enc::Utf16));
+        assert_eq!(decode_text(&[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00]), None, "binary");
+        assert_eq!(decode_text(&[b'a', 0xff, b'b']).map(|x| x.1), Some(Enc::Lossy));
     }
 
     #[test]
