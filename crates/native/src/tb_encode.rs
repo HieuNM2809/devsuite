@@ -1,7 +1,8 @@
 //! Toolbox page "Mã hoá": encode / decode text (Base64, URL, HTML entities, Unicode escapes, Hex),
-//! read a JWT (never verified, never sent anywhere), hash text or a file (MD5, SHA-1, SHA-256,
-//! SHA-512) and HMAC-SHA256. Everything converts live as you type; file reads and file hashes run
-//! on a worker thread with progress.
+//! read a JWT (and check an HS256/384/512 signature with a secret typed in, never sent anywhere),
+//! hash text or a file (MD5, SHA-1, SHA-256, SHA-512) and HMAC. Base64 that decodes to an image is
+//! previewed, and a URL is split into its parts. Everything converts live as you type; file reads
+//! and file hashes run on a worker thread with progress.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -36,6 +37,29 @@ enum Mode {
     Hmac,
 }
 
+/// The hash behind HMAC.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
+pub enum HmacAlgo {
+    Md5,
+    Sha1,
+    #[default]
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HmacAlgo {
+    pub fn name(self) -> &'static str {
+        match self {
+            HmacAlgo::Md5 => "MD5",
+            HmacAlgo::Sha1 => "SHA-1",
+            HmacAlgo::Sha256 => "SHA-256",
+            HmacAlgo::Sha384 => "SHA-384",
+            HmacAlgo::Sha512 => "SHA-512",
+        }
+    }
+}
+
 impl Mode {
     fn is_codec(self) -> bool {
         matches!(self, Mode::Base64 | Mode::Url | Mode::Html | Mode::Unicode | Mode::Hex)
@@ -66,6 +90,9 @@ struct Opts {
     hash_upper: bool,
     hash_file: bool,
     hmac_key_hex: bool,
+    hmac_algo: HmacAlgo,
+    /// The JWT secret is typed as Base64 (else as text).
+    jwt_key_b64: bool,
 }
 
 impl Default for Opts {
@@ -84,6 +111,8 @@ impl Default for Opts {
             hash_upper: false,
             hash_file: false,
             hmac_key_hex: false,
+            hmac_algo: HmacAlgo::Sha256,
+            jwt_key_b64: false,
         }
     }
 }
@@ -102,7 +131,7 @@ fn save_opts(o: &Opts) {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
-        let _ = std::fs::write(saved_path(), t);
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 
@@ -490,22 +519,62 @@ pub fn read_all(mut r: impl Read, done: &AtomicU64, cancel: &AtomicBool) -> Resu
     }
 }
 
-/// HMAC-SHA256 (RFC 2104) of `msg` under `key`.
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        k[..32].copy_from_slice(&sha2::Sha256::digest(key));
+/// HMAC (RFC 2104) over the hash `D` with a `block`-byte block.
+fn hmac_with<D: sha2::Digest>(block: usize, key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut k = vec![0u8; block];
+    if key.len() > block {
+        let d = D::digest(key);
+        k[..d.len()].copy_from_slice(&d);
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let mut inner = sha2::Sha256::new();
-    inner.update(k.map(|b| b ^ 0x36));
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = D::new();
+    inner.update(&ipad);
     inner.update(msg);
-    let mut outer = sha2::Sha256::new();
-    outer.update(k.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    let ih = inner.finalize();
+    let mut outer = D::new();
+    outer.update(&opad);
+    outer.update(&ih);
+    outer.finalize().to_vec()
+}
+
+/// HMAC of `msg` under `key` with the chosen hash.
+pub fn hmac(algo: HmacAlgo, key: &[u8], msg: &[u8]) -> Vec<u8> {
+    match algo {
+        HmacAlgo::Md5 => hmac_with::<md5::Md5>(64, key, msg),
+        HmacAlgo::Sha1 => hmac_with::<sha1::Sha1>(64, key, msg),
+        HmacAlgo::Sha256 => hmac_with::<sha2::Sha256>(64, key, msg),
+        HmacAlgo::Sha384 => hmac_with::<sha2::Sha384>(128, key, msg),
+        HmacAlgo::Sha512 => hmac_with::<sha2::Sha512>(128, key, msg),
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104) of `msg` under `key`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hmac(HmacAlgo::Sha256, key, msg));
+    out
+}
+
+/// Compares two byte strings in time that depends only on their lengths.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether a pasted MAC (hex or Base64 in either alphabet) equals `mac`; None when empty.
+pub fn mac_matches(expected: &str, mac: &[u8]) -> Option<bool> {
+    let e = expected.trim();
+    if e.is_empty() {
+        return None;
+    }
+    if let Ok(b) = hex_decode(e) {
+        if b.len() == mac.len() {
+            return Some(ct_eq(&b, mac));
+        }
+    }
+    Some(b64_decode(e).is_ok_and(|b| ct_eq(&b, mac)))
 }
 
 /// How an expected hash compares with the computed ones.
@@ -558,10 +627,52 @@ pub enum JwtTime {
     NoExp,
 }
 
-/// Splits and decodes a JWT (a leading "Bearer " is dropped). Only reads it: nothing is verified.
-pub fn jwt_decode(token: &str) -> Result<JwtView, String> {
+/// The token without spaces around it and without a leading "Bearer ".
+fn jwt_body(token: &str) -> &str {
     let tok = token.trim();
-    let tok = tok.strip_prefix("Bearer ").or_else(|| tok.strip_prefix("bearer ")).unwrap_or(tok).trim();
+    tok.strip_prefix("Bearer ").or_else(|| tok.strip_prefix("bearer ")).unwrap_or(tok).trim()
+}
+
+/// The result of checking a JWT signature with a shared secret.
+#[derive(Debug, PartialEq)]
+pub enum SigCheck {
+    Valid,
+    Invalid,
+    NoSecret,
+    /// Not an HMAC algorithm (RS256, ES256, none…): the name.
+    Unsupported(String),
+    Malformed(String),
+}
+
+/// Checks the HS256 / HS384 / HS512 signature of a JWT against `secret`, on this machine only.
+pub fn jwt_verify(token: &str, secret: &[u8]) -> SigCheck {
+    let parts: Vec<&str> = jwt_body(token).split('.').collect();
+    if parts.len() != 3 {
+        return SigCheck::Malformed(tf(format!("JWT cần 3 phần cách nhau bởi dấu chấm (header.payload.signature), ở đây có {}", parts.len())));
+    }
+    let header: Option<serde_json::Value> = b64_decode(parts[0]).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let alg = header.as_ref().and_then(|h| h.get("alg")).and_then(|a| a.as_str()).unwrap_or("").to_string();
+    let algo = match alg.as_str() {
+        "HS256" => HmacAlgo::Sha256,
+        "HS384" => HmacAlgo::Sha384,
+        "HS512" => HmacAlgo::Sha512,
+        _ => return SigCheck::Unsupported(alg),
+    };
+    if secret.is_empty() {
+        return SigCheck::NoSecret;
+    }
+    let sig = match b64_decode(parts[2]) {
+        Ok(s) => s,
+        Err(e) => return SigCheck::Malformed(tf(format!("Signature: {e}"))),
+    };
+    let mac = hmac(algo, secret, format!("{}.{}", parts[0], parts[1]).as_bytes());
+    if ct_eq(&mac, &sig) { SigCheck::Valid } else { SigCheck::Invalid }
+}
+
+/// Splits and decodes a JWT (a leading "Bearer " is dropped). Only reads it: see `jwt_verify`
+/// for the signature.
+pub fn jwt_decode(token: &str) -> Result<JwtView, String> {
+    let tok = jwt_body(token);
     let parts: Vec<&str> = tok.split('.').collect();
     if parts.len() == 5 {
         return Err(t("Đây là JWE (5 phần, đã mã hoá): không đọc được nội dung khi không có khoá").to_string());
@@ -640,6 +751,131 @@ fn human_size(n: u64) -> String {
     }
 }
 
+// ---------- images and URLs ----------
+
+/// The kind of image in `bytes` (one the preview can decode) and its usual file extension.
+pub fn image_kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    use image::ImageFormat as F;
+    match image::guess_format(bytes).ok()? {
+        F::Png => Some(("PNG", "png")),
+        F::Jpeg => Some(("JPEG", "jpg")),
+        F::Gif => Some(("GIF", "gif")),
+        F::WebP => Some(("WebP", "webp")),
+        F::Bmp => Some(("BMP", "bmp")),
+        F::Ico => Some(("ICO", "ico")),
+        _ => None,
+    }
+}
+
+/// The parts of an absolute URL (`scheme://…`), percent-decoded for reading.
+#[derive(Debug, PartialEq, Default, Clone)]
+pub struct UrlParts {
+    pub scheme: String,
+    pub user: String,
+    /// Whether the URL carries a password (never shown).
+    pub password: bool,
+    pub host: String,
+    pub port: String,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub fragment: String,
+}
+
+/// Splits `scheme://user:pass@host:port/path?query#fragment`; None when it is not such a URL.
+pub fn url_parts(s: &str) -> Option<UrlParts> {
+    let s = s.trim();
+    if s.contains(['\n', '\r']) {
+        return None;
+    }
+    let (scheme, rest) = s.split_once("://")?;
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return None;
+    }
+    let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (auth, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (userinfo, hostport) = match auth.rsplit_once('@') {
+        Some((u, h)) => (u, h),
+        None => ("", auth),
+    };
+    let (user, password) = match userinfo.split_once(':') {
+        Some((u, _)) => (u, true),
+        None => (userinfo, false),
+    };
+    let (host, port) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(i) => (&hostport[..=i], hostport[i + 1..].strip_prefix(':').unwrap_or("")),
+            None => (hostport, ""),
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p),
+            _ => (hostport, ""),
+        }
+    };
+    if host.is_empty() && scheme != "file" {
+        return None;
+    }
+    let dec = |x: &str| url_decode(x, true).unwrap_or_else(|_| x.to_string());
+    let query = query
+        .map(|q| {
+            q.split('&')
+                .filter(|kv| !kv.is_empty())
+                .map(|kv| match kv.split_once('=') {
+                    Some((k, v)) => (dec(k), dec(v)),
+                    None => (dec(kv), String::new()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(UrlParts {
+        scheme: scheme.to_ascii_lowercase(),
+        user: dec(user),
+        password,
+        host: host.to_lowercase(),
+        port: port.to_string(),
+        path: url_decode(path, false).unwrap_or_else(|_| path.to_string()),
+        query,
+        fragment: dec(fragment),
+    })
+}
+
+/// The port a scheme uses when the URL names none.
+pub fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        "ssh" | "sftp" => Some(22),
+        "postgres" | "postgresql" => Some(5432),
+        "mysql" => Some(3306),
+        "redis" => Some(6379),
+        "mongodb" => Some(27017),
+        _ => None,
+    }
+}
+
+/// Query parameters as a JSON object; a key given more than once becomes an array.
+pub fn query_json(q: &[(String, String)]) -> String {
+    let mut map = serde_json::Map::new();
+    for (k, v) in q {
+        match map.get_mut(k) {
+            Some(serde_json::Value::Array(a)) => a.push(v.clone().into()),
+            Some(old) => *old = serde_json::Value::Array(vec![old.clone(), v.clone().into()]),
+            None => {
+                map.insert(k.clone(), v.clone().into());
+            }
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+}
+
 // ---------- background jobs ----------
 
 struct Job<T> {
@@ -704,7 +940,16 @@ pub struct State {
     decoded: Option<Vec<u8>>,
     jwt: Option<Result<JwtView, String>>,
     hashes: Option<Result<[String; 4], String>>,
-    hmac: Option<Result<[u8; 32], String>>,
+    hmac: Option<Result<Vec<u8>, String>>,
+    /// A MAC pasted to compare with the computed one.
+    mac_expected: String,
+    /// The JWT secret: kept in memory only, never saved.
+    jwt_secret: String,
+    show_jwt_secret: bool,
+    /// The preview of decoded bytes that are an image: texture, size in pixels, kind.
+    img: Option<Result<(egui::TextureHandle, [usize; 2], &'static str), String>>,
+    /// The parts of the URL in the input (URL mode).
+    url: Option<UrlParts>,
 }
 
 impl Default for State {
@@ -727,6 +972,11 @@ impl Default for State {
             jwt: None,
             hashes: None,
             hmac: None,
+            mac_expected: String::new(),
+            jwt_secret: String::new(),
+            show_jwt_secret: false,
+            img: None,
+            url: None,
         }
     }
 }
@@ -824,6 +1074,8 @@ impl State {
         self.dirty = false;
         let o = self.o.clone();
         self.decoded = None;
+        self.img = None;
+        self.url = None;
         match o.mode {
             m if m.is_codec() => {
                 let file_bytes = if self.file_mode() { self.file.as_ref().and_then(|f| f.bytes.clone()) } else { None };
@@ -845,6 +1097,9 @@ impl State {
                     (Mode::Hex, Dir::Decode) => self.bytes_out(hex_decode(&self.input)),
                     _ => Out::Empty,
                 };
+                if m == Mode::Url {
+                    self.url = url_parts(&self.input).or_else(|| if let Out::Text(t) = &self.out { url_parts(t) } else { None });
+                }
             }
             Mode::Jwt => self.jwt = if self.input.trim().is_empty() { None } else { Some(jwt_decode(&self.input)) },
             Mode::Hash => {
@@ -854,7 +1109,7 @@ impl State {
             }
             Mode::Hmac => {
                 let key = if o.hmac_key_hex { hex_decode(&self.key).map_err(|e| tf(format!("Khoá hex không hợp lệ: {e}"))) } else { Ok(self.key.as_bytes().to_vec()) };
-                self.hmac = Some(key.map(|k| hmac_sha256(&k, self.input.as_bytes())));
+                self.hmac = Some(key.map(|k| hmac(o.hmac_algo, &k, self.input.as_bytes())));
             }
             _ => {}
         }
@@ -864,6 +1119,11 @@ impl State {
     fn bytes_out(&mut self, r: Result<Vec<u8>, String>) -> Out {
         match r {
             Ok(b) => {
+                if let Some((kind, _)) = image_kind(&b) {
+                    let out = Out::Bytes(tf(format!("Dữ liệu giải mã là ảnh {kind} ({}). Lưu thành tệp bằng nút Lưu tệp.", human_size(b.len() as u64))));
+                    self.decoded = Some(b);
+                    return out;
+                }
                 let out = match std::str::from_utf8(&b) {
                     Ok(s) => Out::Text(s.to_string()),
                     Err(e) => Out::Bytes(tf(format!(
@@ -921,9 +1181,42 @@ impl State {
         }
     }
 
+    /// The main result of the current mode as text, for Ctrl+Shift+C.
+    fn primary_result(&self) -> Option<String> {
+        match self.o.mode {
+            Mode::Jwt => self.jwt.as_ref().and_then(|j| j.as_ref().ok()).map(|v| v.payload.clone()),
+            Mode::Hmac => self.hmac.as_ref().and_then(|m| m.as_ref().ok()).map(|m| hex_encode(m, false, false)),
+            Mode::Hash => None,
+            _ => if let Out::Text(s) = &self.out { Some(s.clone()) } else { None },
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        let (copy_key, open_key) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O)),
+            )
+        });
+        if copy_key {
+            match self.primary_result() {
+                Some(s) => {
+                    ctx.copy_text(s);
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
+                }
+                None => kit::toast(&ctx, kit::Kind::Info, t("Chưa có kết quả để sao chép")),
+            }
+        }
+        if open_key {
+            if self.o.mode == Mode::Hash {
+                self.o.hash_file = true;
+            }
+            if self.file_mode() {
+                self.pick_file(&ctx);
+            }
+        }
 
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -944,6 +1237,8 @@ impl State {
                     if kit::seg(ui, p, &mut m, &items) {
                         self.set_mode(m);
                     }
+                    ui.add_space(6.0);
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt")).on_hover_ui(|ui| shortcuts_card(ui, p));
                 });
             });
             ui.add_space(4.0);
@@ -1022,6 +1317,7 @@ impl State {
                 }
             }
             Mode::Hmac => {
+                kit::seg(ui, p, &mut o.hmac_algo, &[(HmacAlgo::Md5, "MD5"), (HmacAlgo::Sha1, "SHA-1"), (HmacAlgo::Sha256, "SHA-256"), (HmacAlgo::Sha384, "SHA-384"), (HmacAlgo::Sha512, "SHA-512")]);
                 ui.label(RichText::new(t("Khoá:")).color(p.fg2));
                 kit::seg(ui, p, &mut o.hmac_key_hex, &[(false, t("Văn bản")), (true, "Hex")]);
             }
@@ -1052,8 +1348,32 @@ impl State {
 
     fn codec_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let w = ui.available_width();
-        let h = ui.available_height();
+        let full_h = ui.available_height();
+        // A URL in the input gets its parts below the panes.
+        let parts = if self.o.mode == Mode::Url { self.url.clone() } else { None };
+        let h = if parts.is_some() { (full_h * 0.5).max(200.0) } else { full_h };
         let wide = w >= 720.0;
+        if let Some(u) = parts {
+            if wide {
+                let col = (w - 10.0) / 2.0;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.allocate_ui(egui::vec2(col, h), |ui| self.input_pane(ui, p, ctx, h));
+                    ui.allocate_ui(egui::vec2(col, h), |ui| self.output_pane(ui, p, ctx, h));
+                });
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical().id_salt("tb-enc-url").show(ui, |ui| url_parts_ui(ui, p, &u));
+            } else {
+                egui::ScrollArea::vertical().id_salt("tb-enc-narrow").show(ui, |ui| {
+                    self.input_pane(ui, p, ctx, 200.0);
+                    ui.add_space(10.0);
+                    self.output_pane(ui, p, ctx, 200.0);
+                    ui.add_space(10.0);
+                    url_parts_ui(ui, p, &u);
+                });
+            }
+            return;
+        }
         if wide {
             let col = (w - 10.0) / 2.0;
             ui.horizontal_top(|ui| {
@@ -1167,7 +1487,24 @@ impl State {
         }
     }
 
+    /// Decodes the image preview of the decoded bytes once.
+    fn ensure_preview(&mut self, ctx: &egui::Context) {
+        if self.img.is_some() || !matches!(self.out, Out::Bytes(_)) {
+            return;
+        }
+        let Some(bytes) = &self.decoded else { return };
+        let Some((kind, _)) = image_kind(bytes) else { return };
+        self.img = Some(image::load_from_memory(bytes).map_err(|e| e.to_string()).map(|img| {
+            let size = [img.width() as usize, img.height() as usize];
+            let img = if img.width() > 4096 || img.height() > 4096 { img.thumbnail(4096, 4096) } else { img };
+            let rgba = img.to_rgba8();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            (ctx.load_texture("tb-enc-img", ci, egui::TextureOptions::LINEAR), size, kind)
+        }));
+    }
+
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, h: f32) {
+        self.ensure_preview(ctx);
         let info = match &self.out {
             Out::Text(s) => Self::count_info(s),
             Out::Bytes(_) => self.decoded.as_ref().map(|b| human_size(b.len() as u64)).unwrap_or_default(),
@@ -1223,8 +1560,29 @@ impl State {
                         ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
                     });
                 }
+                Out::Bytes(msg) if matches!(self.img, Some(Ok(_))) => {
+                    if let Some(Ok((tex, size, kind))) = &self.img {
+                        ui.horizontal(|ui| {
+                            crate::icons::show(ui, "image", 16.0, p.accent);
+                            ui.label(RichText::new(tf(format!("Ảnh {kind} · {} × {} px", size[0], size[1]))).family(crate::theme::semibold()).size(12.5));
+                        });
+                        ui.label(RichText::new(msg).size(11.5).color(p.fg3));
+                        ui.add_space(6.0);
+                        let avail = egui::vec2(ui.available_width(), (bh - 50.0).max(80.0));
+                        let ts = tex.resolution_vec2();
+                        let scale = (avail.x / ts.x).min(avail.y / ts.y).min(1.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(avail.x, ts.y * scale + 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 6.0, p.bg2);
+                        let img_rect = egui::Rect::from_center_size(rect.center(), ts * scale);
+                        ui.painter().image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                }
                 Out::Bytes(msg) => {
                     notice(ui, p, "info", msg, AMBER);
+                    if let Some(Err(e)) = &self.img {
+                        ui.add_space(6.0);
+                        notice(ui, p, "alert", &tf(format!("Không xem trước được ảnh: {e}")), kit::RED);
+                    }
                     ui.add_space(6.0);
                     let dump = self.decoded.as_deref().map(|b| hex_dump(b, 512)).unwrap_or_default();
                     egui::ScrollArea::both().id_salt("tb-enc-dump").max_height((bh - 60.0).max(60.0)).show(ui, |ui| {
@@ -1249,7 +1607,11 @@ impl State {
 
     fn save_decoded(&mut self, ctx: &egui::Context) {
         let Some(bytes) = &self.decoded else { return };
-        let ext = if std::str::from_utf8(bytes).is_ok() { "txt" } else { "bin" };
+        let ext = match image_kind(bytes) {
+            Some((_, ext)) => ext,
+            None if std::str::from_utf8(bytes).is_ok() => "txt",
+            None => "bin",
+        };
         if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu dữ liệu đã giải mã")).set_file_name(format!("decoded.{ext}")).save_file() {
             match std::fs::write(&path, bytes) {
                 Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
@@ -1259,7 +1621,7 @@ impl State {
     }
 
     fn jwt_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        notice(ui, p, "lock", t("Chỉ giải mã ngay trên máy này: không kiểm tra chữ ký, không gửi đi đâu. Dù vậy, hạn chế dán token thật còn hiệu lực."), p.fg2);
+        notice(ui, p, "lock", t("Chỉ giải mã ngay trên máy này, không gửi đi đâu. Chữ ký HS256 / HS384 / HS512 được kiểm tra khi bạn nhập khoá bí mật. Dù vậy, hạn chế dán token thật còn hiệu lực."), p.fg2);
         ui.add_space(8.0);
         let h = ui.available_height();
         egui::ScrollArea::vertical().id_salt("tb-enc-jwt").show(ui, |ui| {
@@ -1341,14 +1703,59 @@ impl State {
                         });
                     }
                     ui.add_space(10.0);
+                    self.jwt_verify_ui(ui, p, &v.alg);
+                    ui.add_space(10.0);
                     json_box(ui, p, "Header", &v.header, "tb-enc-jwt-h");
                     ui.add_space(10.0);
                     json_box(ui, p, "Payload", &v.payload, "tb-enc-jwt-p");
                     ui.add_space(8.0);
-                    let sig = if v.sig_len == 0 { t("Không có chữ ký").to_string() } else { tf(format!("Chữ ký: {} byte (không được kiểm tra)", v.sig_len)) };
+                    let sig = if v.sig_len == 0 { t("Không có chữ ký").to_string() } else { tf(format!("Chữ ký: {} byte", v.sig_len)) };
                     ui.label(RichText::new(sig).size(12.0).color(p.fg3));
                 }
             }
+        });
+    }
+
+    /// The signature check of a decoded JWT: a secret field and the verdict.
+    fn jwt_verify_ui(&mut self, ui: &mut egui::Ui, p: &Palette, alg: &str) {
+        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.label(RichText::new(t("Kiểm tra chữ ký")).family(crate::theme::semibold()).size(13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    kit::seg(ui, p, &mut self.o.jwt_key_b64, &[(true, "Base64"), (false, t("Văn bản"))]);
+                });
+            });
+            let hmac_alg = matches!(alg, "HS256" | "HS384" | "HS512");
+            if alg.eq_ignore_ascii_case("none") {
+                ui.label(RichText::new(t("Token không ký (alg none): không có chữ ký để kiểm tra.")).size(12.0).color(p.fg3));
+                return;
+            }
+            if !hmac_alg {
+                ui.label(RichText::new(tf(format!("{alg} dùng cặp khoá công khai / bí mật: ở đây chỉ kiểm tra được HS256, HS384, HS512."))).size(12.0).color(p.fg3));
+                return;
+            }
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 40.0).max(80.0);
+                let hint = if self.o.jwt_key_b64 { t("Khoá bí mật dạng Base64…") } else { t("Khoá bí mật dùng để ký token…") };
+                ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
+                if kit::icon_btn_on(ui, p, "eye", if self.show_jwt_secret { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_jwt_secret).clicked() {
+                    self.show_jwt_secret = !self.show_jwt_secret;
+                }
+            });
+            ui.add_space(4.0);
+            let key = if self.o.jwt_key_b64 && !self.jwt_secret.trim().is_empty() { b64_decode(&self.jwt_secret).map_err(|e| tf(format!("Khoá Base64 không hợp lệ: {e}"))) } else { Ok(self.jwt_secret.as_bytes().to_vec()) };
+            match key.map(|k| jwt_verify(&self.input, &k)) {
+                Err(e) => notice(ui, p, "alert", &e, kit::RED),
+                Ok(SigCheck::Valid) => notice(ui, p, "ok", &tf(format!("Chữ ký {alg} hợp lệ với khoá này")), kit::GREEN),
+                Ok(SigCheck::Invalid) => notice(ui, p, "alert", t("Chữ ký không khớp: sai khoá, hoặc token đã bị sửa"), kit::RED),
+                Ok(SigCheck::Malformed(e)) => notice(ui, p, "alert", &e, kit::RED),
+                Ok(SigCheck::NoSecret | SigCheck::Unsupported(_)) => {
+                    ui.label(RichText::new(t("Nhập khoá bí mật để kiểm tra chữ ký.")).size(12.0).color(p.fg3));
+                }
+            }
+            ui.label(RichText::new(t("Khoá chỉ nằm trong bộ nhớ của trang này, không được lưu hay gửi đi.")).size(11.5).color(p.fg3));
         });
     }
 
@@ -1476,15 +1883,111 @@ impl State {
             ui.add_space(10.0);
             match &self.hmac {
                 Some(Ok(mac)) => {
-                    let mac = *mac;
-                    result_row(ui, p, "HMAC-SHA256 (hex)", &hex_encode(&mac, false, false), false, &ctx);
-                    result_row(ui, p, "HMAC-SHA256 (Base64)", &b64_encode(&mac, false, true), false, &ctx);
+                    let mac = mac.clone();
+                    let name = self.o.hmac_algo.name();
+                    let ok = mac_matches(&self.mac_expected, &mac);
+                    result_row(ui, p, &format!("HMAC-{name} (hex)"), &hex_encode(&mac, false, false), ok == Some(true), &ctx);
+                    result_row(ui, p, &format!("HMAC-{name} (Base64)"), &b64_encode(&mac, false, true), false, &ctx);
+                    result_row(ui, p, &format!("HMAC-{name} (Base64URL)"), &b64_encode(&mac, true, false), false, &ctx);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("So với MAC mong đợi")).color(p.fg2));
+                        ui.add(egui::TextEdit::singleline(&mut self.mac_expected).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
+                    });
+                    match ok {
+                        Some(true) => notice(ui, p, "ok", t("Khớp với MAC đã tính"), kit::GREEN),
+                        Some(false) => notice(ui, p, "alert", t("Không khớp: sai khoá, sai thông điệp hoặc sai thuật toán"), kit::RED),
+                        None => {}
+                    }
                 }
                 Some(Err(e)) => notice(ui, p, "alert", e, kit::RED),
                 None => {}
             }
         });
     }
+}
+
+fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
+    ui.add_space(4.0);
+    egui::Grid::new("tb-enc-keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+        for (k, d) in [
+            ("Ctrl+Shift+C", t("Sao chép kết quả chính")),
+            ("Ctrl+O", t("Mở tệp (Base64 / Hex mã hoá, Hash)")),
+            (t("Kéo thả"), t("Thả một tệp vào cửa sổ để dùng làm đầu vào")),
+        ] {
+            ui.label(RichText::new(k).monospace().size(12.0).color(p.accent));
+            ui.label(RichText::new(d).color(p.fg2));
+            ui.end_row();
+        }
+    });
+}
+
+/// The parts of a URL: a table of scheme, host, port… and the query parameters.
+fn url_parts_ui(ui: &mut egui::Ui, p: &Palette, u: &UrlParts) {
+    let ctx = ui.ctx().clone();
+    let copy = |label: &str, v: &str| {
+        ctx.copy_text(v.to_string());
+        kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
+    };
+    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            crate::icons::show(ui, "link", 16.0, p.accent);
+            ui.label(RichText::new(t("Các phần của URL")).family(crate::theme::semibold()).size(13.0));
+        });
+        ui.add_space(4.0);
+        let port = if u.port.is_empty() { default_port(&u.scheme).map(|d| tf(format!("{d} (mặc định)"))).unwrap_or_default() } else { u.port.clone() };
+        let mut rows: Vec<(&str, String)> = vec![("Scheme", u.scheme.clone())];
+        if !u.user.is_empty() || u.password {
+            rows.push((t("Người dùng"), if u.password { tf(format!("{} · có mật khẩu (ẩn)", u.user)) } else { u.user.clone() }));
+        }
+        rows.push(("Host", u.host.clone()));
+        if !port.is_empty() {
+            rows.push((t("Cổng"), port));
+        }
+        rows.push((t("Đường dẫn"), if u.path.is_empty() { "/".into() } else { u.path.clone() }));
+        if !u.fragment.is_empty() {
+            rows.push(("Fragment", u.fragment.clone()));
+        }
+        egui::Grid::new("tb-enc-url-parts").num_columns(3).spacing([14.0, 4.0]).min_row_height(28.0).show(ui, |ui| {
+            for (label, value) in &rows {
+                ui.label(RichText::new(*label).color(p.fg2));
+                ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
+                if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                    copy(label, value);
+                }
+                ui.end_row();
+            }
+        });
+        if u.query.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            ui.label(RichText::new(tf(format!("Tham số truy vấn ({})", u.query.len()))).family(crate::theme::semibold()).size(13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::btn(ui, p, "json", t("Sao chép JSON")).on_hover_text(t("Các tham số dưới dạng đối tượng JSON")).clicked() {
+                    copy("JSON", &query_json(&u.query));
+                }
+            });
+        });
+        egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("tb-enc-url-query").num_columns(3).striped(true).spacing([14.0, 4.0]).min_row_height(26.0).show(ui, |ui| {
+                for (k, v) in &u.query {
+                    ui.label(RichText::new(k).monospace().size(12.5).color(p.accent));
+                    ui.add(egui::Label::new(RichText::new(if v.is_empty() { "—" } else { v.as_str() }).monospace().size(12.5)).wrap().selectable(true));
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        copy(k, v);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    });
 }
 
 /// A tinted box with an icon and wrapped text.
@@ -1737,10 +2240,94 @@ mod tests {
     }
 
     #[test]
+    fn hmac_all_algorithms() {
+        let h = |a: HmacAlgo| hex_encode(&hmac(a, b"Jefe", b"what do ya want for nothing?"), false, false);
+        assert_eq!(h(HmacAlgo::Md5), "750c783e6ab0b503eaa86e310a5db738");
+        assert_eq!(h(HmacAlgo::Sha1), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+        assert_eq!(h(HmacAlgo::Sha256), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert_eq!(h(HmacAlgo::Sha384), "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649");
+        assert_eq!(h(HmacAlgo::Sha512), "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737");
+        // A key longer than the 128-byte block of SHA-512 is hashed first.
+        assert_eq!(hmac(HmacAlgo::Sha512, &[0xaa; 131], b"x").len(), 64);
+        let mac = hmac(HmacAlgo::Sha256, b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(mac_matches("", &mac), None);
+        assert_eq!(mac_matches(" 5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843 ", &mac), Some(true));
+        assert_eq!(mac_matches(&b64_encode(&mac, false, true), &mac), Some(true));
+        assert_eq!(mac_matches(&b64_encode(&mac, true, false), &mac), Some(true));
+        assert_eq!(mac_matches("00dcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", &mac), Some(false));
+        assert_eq!(mac_matches("nope!", &mac), Some(false));
+    }
+
+    #[test]
+    fn jwt_signature_check() {
+        assert_eq!(jwt_verify(SAMPLE, b"your-256-bit-secret"), SigCheck::Valid);
+        assert_eq!(jwt_verify(&format!("Bearer {SAMPLE}"), b"your-256-bit-secret"), SigCheck::Valid);
+        assert_eq!(jwt_verify(SAMPLE, b"wrong"), SigCheck::Invalid);
+        assert_eq!(jwt_verify(SAMPLE, b""), SigCheck::NoSecret);
+        // A changed payload no longer matches.
+        let parts: Vec<&str> = SAMPLE.split('.').collect();
+        let forged = format!("{}.{}.{}", parts[0], b64_encode(br#"{"sub":"admin"}"#, true, false), parts[2]);
+        assert_eq!(jwt_verify(&forged, b"your-256-bit-secret"), SigCheck::Invalid);
+        // HS512 signed here and checked back.
+        let h = b64_encode(br#"{"alg":"HS512"}"#, true, false);
+        let pl = b64_encode(br#"{"a":1}"#, true, false);
+        let sig = b64_encode(&hmac(HmacAlgo::Sha512, b"k", format!("{h}.{pl}").as_bytes()), true, false);
+        assert_eq!(jwt_verify(&format!("{h}.{pl}.{sig}"), b"k"), SigCheck::Valid);
+        let rs = format!("{}.{pl}.abc", b64_encode(br#"{"alg":"RS256"}"#, true, false));
+        assert_eq!(jwt_verify(&rs, b"k"), SigCheck::Unsupported("RS256".into()));
+        assert!(matches!(jwt_verify("a.b", b"k"), SigCheck::Malformed(_)));
+        assert!(matches!(jwt_verify(&format!("{h}.{pl}.!!"), b"k"), SigCheck::Malformed(_)));
+    }
+
+    #[test]
+    fn image_detection() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d];
+        assert_eq!(image_kind(&png), Some(("PNG", "png")));
+        assert_eq!(image_kind(&[0xff, 0xd8, 0xff, 0xe0, 0, 0x10]).map(|k| k.0), Some("JPEG"));
+        assert_eq!(image_kind(b"GIF89a.....").map(|k| k.1), Some("gif"));
+        assert_eq!(image_kind(b"hello world"), None);
+        assert_eq!(image_kind(b""), None);
+        // A real 1x1 PNG, from Base64, is detected and decodes.
+        let one = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap();
+        assert_eq!(image_kind(&one).map(|k| k.0), Some("PNG"));
+        let img = image::load_from_memory(&one).unwrap();
+        assert_eq!((img.width(), img.height()), (1, 1));
+    }
+
+    #[test]
+    fn url_breakdown() {
+        let u = url_parts("https://bob:secret@Example.COM:8443/a%20b/c?q=x%20y&tag=1&tag=2&flag#sec%201").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.user, "bob");
+        assert!(u.password);
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, "8443");
+        assert_eq!(u.path, "/a b/c");
+        assert_eq!(u.query, vec![("q".into(), "x y".into()), ("tag".into(), "1".into()), ("tag".into(), "2".into()), ("flag".into(), String::new())]);
+        assert_eq!(u.fragment, "sec 1");
+        let v = url_parts("  http://[::1]:3000  ").unwrap();
+        assert_eq!((v.host.as_str(), v.port.as_str(), v.path.as_str()), ("[::1]", "3000", ""));
+        let w = url_parts("postgres://db.local/app?sslmode=require").unwrap();
+        assert_eq!((w.port.as_str(), w.user.as_str(), w.password), ("", "", false));
+        assert_eq!(default_port(&w.scheme), Some(5432));
+        assert_eq!(url_parts("x://h/?a=%ZZ").unwrap().query, vec![("a".into(), "%ZZ".into())]);
+        assert_eq!(url_parts("not a url"), None);
+        assert_eq!(url_parts("a b://x"), None);
+        assert_eq!(url_parts("https://"), None);
+        assert_eq!(url_parts("https://x\ny"), None);
+        let j: serde_json::Value = serde_json::from_str(&query_json(&u.query)).unwrap();
+        assert_eq!(j["q"], "x y");
+        assert_eq!(j["tag"], serde_json::json!(["1", "2"]));
+        assert_eq!(j["flag"], "");
+    }
+
+    #[test]
     fn opts_round_trip_and_defaults() {
         let o: Opts = serde_json::from_str(r#"{"mode":"Hash"}"#).unwrap();
         assert_eq!(o.mode, Mode::Hash);
         assert!(o.b64_pad);
+        assert_eq!(o.hmac_algo, HmacAlgo::Sha256);
+        assert!(!o.jwt_key_b64);
         let back: Opts = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
         assert_eq!(back, o);
     }
