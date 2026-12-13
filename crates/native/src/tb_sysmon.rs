@@ -1,10 +1,13 @@
 //! Tiện ích → System monitor: CPU and memory with sparklines, disks, a sortable / filterable
 //! process list, the listening ports with their owning process ("what is using port 3000?"),
 //! and End process behind a confirmation that refuses system-critical processes and DevSuite.
+//! A Startup tab lists, read-only, what Windows starts at sign-in (the Run / RunOnce keys and the
+//! Startup folders, with their on / off state from StartupApproved and the running process).
 //!
 //! A worker thread samples every 2 s (Win32: GetSystemTimes, GlobalMemoryStatusEx, ToolHelp32,
 //! GetProcessTimes, K32GetProcessMemoryInfo, GetExtendedTcpTable / GetExtendedUdpTable,
-//! GetDiskFreeSpaceExW) while the page is drawn, and idles once it has not been for a few seconds.
+//! GetDiskFreeSpaceExW) while the page is drawn. Once it has not been drawn for a few seconds the
+//! thread parks (woken when the page shows again) and after 30 s it ends; it restarts on view.
 //! Per-core CPU comes from NtQuerySystemInformation (looked up in ntdll at run time), network
 //! throughput from GetIfTable, disk throughput from IOCTL_DISK_PERFORMANCE on each physical drive
 //! (opened with no access rights: it only reads counters).
@@ -466,6 +469,269 @@ fn pct(used: u64, total: u64) -> f32 {
 
 fn size(n: u64) -> String {
     crate::onedrive::fmt_size(n)
+}
+
+// ---------- startup apps (read-only) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartScope {
+    User,
+    Machine,
+}
+
+/// A program Windows starts at sign-in: a Run / RunOnce registry value or a file in a Startup
+/// folder. Only read; nothing here changes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupItem {
+    pub name: String,
+    /// The command line as stored, or the file's path for a Startup folder entry.
+    pub command: String,
+    /// Where it is registered (a registry key or a folder).
+    pub location: String,
+    pub scope: StartScope,
+    /// RunOnce: started at the next sign-in only, then removed by Windows.
+    pub once: bool,
+    /// Turned off in Task Manager / Settings (StartupApproved); enabled when Windows has no entry.
+    pub enabled: bool,
+    /// The program file, `%NAME%` expanded (empty when it cannot be told from the command).
+    pub exe: String,
+    pub exe_exists: bool,
+}
+
+/// Whether a StartupApproved value says "enabled": its first byte is even (02, 06); odd (03,
+/// 07) is disabled. No data counts as enabled, as in Task Manager.
+pub fn approved_enabled(data: &[u8]) -> bool {
+    data.first().is_none_or(|b| b & 1 == 0)
+}
+
+/// `%NAME%` references expanded with `lookup`; unknown names and lone `%` stay as they are.
+pub fn expand_pct(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) if b > 0 => match lookup(&after[..b]) {
+                Some(v) => {
+                    out.push_str(&v);
+                    rest = &after[b + 1..];
+                }
+                None => {
+                    out.push('%');
+                    out.push_str(&after[..b]);
+                    rest = &after[b..];
+                }
+            },
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A command line split into (program, arguments): a quoted program, else the text up to the
+/// first `.exe` / `.cmd` / `.bat` / `.com` that ends a word (unquoted paths with spaces are
+/// common in Run keys), else up to the first blank.
+pub fn split_command(cmd: &str) -> (String, String) {
+    let c = cmd.trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(e) => (rest[..e].to_string(), rest[e + 1..].trim().to_string()),
+            None => (rest.to_string(), String::new()),
+        };
+    }
+    let lower = c.to_ascii_lowercase();
+    let b = c.as_bytes();
+    let mut best: Option<usize> = None;
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(ext) {
+            let end = from + i + ext.len();
+            if end == c.len() || b[end].is_ascii_whitespace() {
+                best = Some(best.map_or(end, |x: usize| x.min(end)));
+                break;
+            }
+            from = end;
+        }
+    }
+    if let Some(end) = best {
+        return (c[..end].to_string(), c[end..].trim().to_string());
+    }
+    match c.find(char::is_whitespace) {
+        Some(i) => (c[..i].to_string(), c[i..].trim().to_string()),
+        None => (c.to_string(), String::new()),
+    }
+}
+
+/// `q` lower-cased and trimmed: a part of the name, the command or the location.
+pub fn startup_matches(x: &StartupItem, q: &str) -> bool {
+    q.is_empty() || x.name.to_lowercase().contains(q) || x.command.to_lowercase().contains(q) || x.location.to_lowercase().contains(q)
+}
+
+/// The running process started from the item's program, if any.
+pub fn startup_running<'a>(x: &StartupItem, procs: &'a [Proc]) -> Option<&'a Proc> {
+    if x.exe.is_empty() {
+        return None;
+    }
+    procs.iter().find(|p| !p.path.is_empty() && p.path.eq_ignore_ascii_case(&x.exe))
+}
+
+/// Builds an item from what was read.
+fn startup_item(name: String, command: String, location: String, scope: StartScope, once: bool, enabled: bool, folder_file: bool) -> StartupItem {
+    let expanded = expand_pct(&command, |n| std::env::var(n).ok());
+    let exe = if folder_file { expanded.clone() } else { split_command(&expanded).0 };
+    let exe_exists = !exe.is_empty() && std::path::Path::new(&exe).exists();
+    StartupItem { name, command, location, scope, once, enabled, exe, exe_exists }
+}
+
+/// Everything the Startup tab shows, read once off the UI thread.
+pub struct StartupSnap {
+    pub items: Vec<StartupItem>,
+    pub errors: Vec<String>,
+    pub at: String,
+}
+
+#[cfg(windows)]
+mod startreg {
+    type Hkey = isize;
+    pub const HKCU: Hkey = 0x8000_0001u32 as i32 as isize;
+    pub const HKLM: Hkey = 0x8000_0002u32 as i32 as isize;
+    /// KEY_READ | KEY_WOW64_64KEY: read-only, the 64-bit view.
+    const KEY_READ64: u32 = 0x2_0019 | 0x0100;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_ITEMS: i32 = 259;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(key: Hkey, sub: *const u16, options: u32, sam: u32, out: *mut Hkey) -> i32;
+        fn RegEnumValueW(key: Hkey, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, ty: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+        fn RegCloseKey(key: Hkey) -> i32;
+    }
+
+    /// Every value of `root\sub` as (name, type, data); a missing key is empty.
+    pub fn values(root: Hkey, sub: &str) -> Result<Vec<(String, u32, Vec<u8>)>, String> {
+        let wide: Vec<u16> = sub.encode_utf16().chain(Some(0)).collect();
+        let mut key: Hkey = 0;
+        // SAFETY: `wide` is NUL-terminated and `key` is a valid out pointer.
+        let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ64, &mut key) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        let mut out = Vec::new();
+        let mut name = vec![0u16; 16_384];
+        let mut data = vec![0u8; 16 * 1024];
+        let mut index = 0u32;
+        let result = loop {
+            let mut name_len = name.len() as u32;
+            let mut data_len = data.len() as u32;
+            let mut ty = 0u32;
+            // SAFETY: the buffers are as long as the lengths passed; the key is open.
+            let rc = unsafe { RegEnumValueW(key, index, name.as_mut_ptr(), &mut name_len, std::ptr::null_mut(), &mut ty, data.as_mut_ptr(), &mut data_len) };
+            match rc {
+                ERROR_SUCCESS => {}
+                ERROR_NO_MORE_ITEMS => break Ok(out),
+                ERROR_MORE_DATA if data.len() < 4 * 1024 * 1024 => {
+                    data.resize(data.len() * 4, 0);
+                    continue;
+                }
+                rc => break Err(std::io::Error::from_raw_os_error(rc).to_string()),
+            }
+            index += 1;
+            out.push((String::from_utf16_lossy(&name[..name_len as usize]), ty, data[..data_len as usize].to_vec()));
+        };
+        // SAFETY: `key` was opened above.
+        unsafe { RegCloseKey(key) };
+        result
+    }
+
+    /// A REG_SZ / REG_EXPAND_SZ value's text.
+    pub fn text(data: &[u8]) -> String {
+        let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..end])
+    }
+}
+
+/// Reads the Run / RunOnce keys, the two Startup folders and their StartupApproved state.
+fn read_startup() -> StartupSnap {
+    let at = chrono::Local::now().format("%H:%M:%S").to_string();
+    #[cfg(windows)]
+    {
+        use startreg::{text, values, HKCU, HKLM};
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const CV: &str = r"Software\Microsoft\Windows\CurrentVersion";
+        const CV32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion";
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        // StartupApproved: value name (lower case) → enabled.
+        let approved = |root: isize, sub: &str, errors: &mut Vec<String>| -> HashMap<String, bool> {
+            match values(root, &format!(r"{CV}\Explorer\StartupApproved\{sub}")) {
+                Ok(v) => v.into_iter().map(|(n, _, d)| (n.to_lowercase(), approved_enabled(&d))).collect(),
+                Err(e) => {
+                    errors.push(format!("StartupApproved\\{sub}: {e}"));
+                    HashMap::new()
+                }
+            }
+        };
+        let keys: [(isize, &str, &str, StartScope, bool, Option<&str>); 5] = [
+            (HKCU, CV, r"HKCU\…\CurrentVersion\Run", StartScope::User, false, Some("Run")),
+            (HKLM, CV, r"HKLM\…\CurrentVersion\Run", StartScope::Machine, false, Some("Run")),
+            (HKLM, CV32, r"HKLM\…\WOW6432Node\…\Run", StartScope::Machine, false, Some("Run32")),
+            (HKCU, CV, r"HKCU\…\CurrentVersion\RunOnce", StartScope::User, true, None),
+            (HKLM, CV, r"HKLM\…\CurrentVersion\RunOnce", StartScope::Machine, true, None),
+        ];
+        for (root, base, label, scope, once, appr) in keys {
+            let sub = format!(r"{base}\{}", if once { "RunOnce" } else { "Run" });
+            let state = appr.map(|a| approved(root, a, &mut errors)).unwrap_or_default();
+            match values(root, &sub) {
+                Ok(vals) => {
+                    for (name, ty, data) in vals {
+                        if ty != REG_SZ && ty != REG_EXPAND_SZ {
+                            continue;
+                        }
+                        let enabled = state.get(&name.to_lowercase()).copied().unwrap_or(true);
+                        items.push(startup_item(name, text(&data), label.to_string(), scope, once, enabled, false));
+                    }
+                }
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
+        }
+        let folders = [
+            (std::env::var("APPDATA").ok(), StartScope::User, HKCU),
+            (std::env::var("ProgramData").ok(), StartScope::Machine, HKLM),
+        ];
+        for (base, scope, root) in folders {
+            let Some(base) = base else { continue };
+            let dir = std::path::Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let state = approved(root, "StartupFolder", &mut errors);
+            for e in rd.flatten() {
+                let file = e.file_name().to_string_lossy().into_owned();
+                if file.eq_ignore_ascii_case("desktop.ini") || e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = std::path::Path::new(&file).file_stem().map_or_else(|| file.clone(), |s| s.to_string_lossy().into_owned());
+                let enabled = state.get(&file.to_lowercase()).copied().unwrap_or(true);
+                items.push(startup_item(name, e.path().display().to_string(), dir.display().to_string(), scope, false, enabled, true));
+            }
+        }
+        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.location.cmp(&b.location)));
+        StartupSnap { items, errors, at }
+    }
+    #[cfg(not(windows))]
+    {
+        StartupSnap { items: Vec::new(), errors: vec![t("Trình giám sát hệ thống chỉ hỗ trợ Windows.").to_string()], at }
+    }
 }
 
 // ---------- Win32 sampling ----------
@@ -941,12 +1207,37 @@ struct Shared {
     force: AtomicBool,
     paused: AtomicBool,
     stop: AtomicBool,
+    /// Cleared when the worker thread has ended (page hidden for IDLE_EXIT, or dropped).
+    alive: AtomicBool,
+    /// The worker, to wake it from its idle sleep when the page shows again.
+    thread: Mutex<Option<std::thread::Thread>>,
 }
 
-fn start(ctx: &egui::Context) -> Arc<Shared> {
-    let sh = Arc::new(Shared { snap: Mutex::new(None), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), stop: AtomicBool::new(false) });
+impl Shared {
+    fn wake(&self) {
+        if let Ok(g) = self.thread.lock() {
+            if let Some(t) = g.as_ref() {
+                t.unpark();
+            }
+        }
+    }
+}
+
+/// The worker thread ends once the page has not been drawn for this long; it is started again
+/// (keeping the last numbers on screen) when the page shows.
+const IDLE_EXIT: Duration = Duration::from_secs(30);
+
+fn start(ctx: &egui::Context, last: Option<Arc<Snap>>) -> Arc<Shared> {
+    let sh = Arc::new(Shared { snap: Mutex::new(last), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), stop: AtomicBool::new(false), alive: AtomicBool::new(true), thread: Mutex::new(None) });
     let (s2, ctx) = (sh.clone(), ctx.clone());
-    let _ = std::thread::Builder::new().name("tb-sysmon".into()).spawn(move || worker(s2, ctx));
+    match std::thread::Builder::new().name("tb-sysmon".into()).spawn(move || worker(s2, ctx)) {
+        Ok(h) => {
+            if let Ok(mut g) = sh.thread.lock() {
+                *g = Some(h.thread().clone());
+            }
+        }
+        Err(_) => sh.alive.store(false, Ordering::Relaxed),
+    }
     sh
 }
 
@@ -957,7 +1248,11 @@ fn worker(sh: Arc<Shared>, ctx: egui::Context) {
     let mut last: Option<Instant> = None;
     let mut n = 0u32;
     while !sh.stop.load(Ordering::Relaxed) {
-        let visible = sh.seen.lock().map(|s| s.elapsed() < SEEN).unwrap_or(false);
+        let hidden_for = sh.seen.lock().map(|s| s.elapsed()).unwrap_or(IDLE_EXIT);
+        if hidden_for >= IDLE_EXIT {
+            break;
+        }
+        let visible = hidden_for < SEEN;
         let every = if n < 2 { Duration::from_millis(500) } else { TICK };
         let due = last.is_none_or(|l| l.elapsed() >= every);
         let force = sh.force.swap(false, Ordering::Relaxed);
@@ -972,8 +1267,15 @@ fn worker(sh: Arc<Shared>, ctx: egui::Context) {
             n += 1;
             ctx.request_repaint();
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if visible {
+            std::thread::sleep(Duration::from_millis(100));
+        } else {
+            // Hidden: nothing is sampled. Sleep until the page is drawn again (the UI unparks
+            // this thread), or until it is time to end.
+            std::thread::park_timeout(IDLE_EXIT.saturating_sub(hidden_for).max(Duration::from_millis(50)));
+        }
     }
+    sh.alive.store(false, Ordering::Relaxed);
 }
 
 // ---------- page ----------
@@ -983,6 +1285,7 @@ enum Tab {
     Overview,
     Procs,
     Ports,
+    Startup,
 }
 
 /// What native-sysmon.json keeps: how the lists are sorted and shown.
@@ -1019,6 +1322,13 @@ fn load_saved() -> Saved {
 enum PortView {
     Listen,
     All,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ScopeFilter {
+    All,
+    User,
+    Machine,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1063,6 +1373,12 @@ pub struct State {
     collapsed: HashSet<u32>,
     /// What was last written to (or read from) native-sysmon.json.
     saved: Saved,
+    /// The Startup tab: read when first shown and on refresh.
+    startup: Option<Arc<StartupSnap>>,
+    startup_rx: Option<std::sync::mpsc::Receiver<StartupSnap>>,
+    qstart: String,
+    start_scope: ScopeFilter,
+    start_sel: Option<usize>,
 }
 
 impl Default for State {
@@ -1087,6 +1403,11 @@ impl Default for State {
             tree: sv.tree,
             collapsed: HashSet::new(),
             saved: sv,
+            startup: None,
+            startup_rx: None,
+            qstart: String::new(),
+            start_scope: ScopeFilter::All,
+            start_sel: None,
         }
     }
 }
@@ -1095,6 +1416,7 @@ impl Drop for State {
     fn drop(&mut self) {
         if let Some(s) = &self.shared {
             s.stop.store(true, Ordering::Relaxed);
+            s.wake();
         }
     }
 }
@@ -1226,9 +1548,16 @@ fn right_label(ui: &mut egui::Ui, text: RichText) {
 impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
-        let sh = self.shared.get_or_insert_with(|| start(&ctx)).clone();
-        if let Ok(mut s) = sh.seen.lock() {
-            *s = Instant::now();
+        // The worker ends after the page was hidden a while: start it again, keeping the numbers.
+        if self.shared.as_ref().is_some_and(|s| !s.alive.load(Ordering::Relaxed)) {
+            let last = self.shared.take().and_then(|s| s.snap.lock().ok().and_then(|g| g.clone()));
+            self.shared = Some(start(&ctx, last));
+        }
+        let sh = self.shared.get_or_insert_with(|| start(&ctx, None)).clone();
+        let was_hidden = sh.seen.lock().map(|mut s| std::mem::replace(&mut *s, Instant::now()).elapsed() >= SEEN).unwrap_or(false);
+        if was_hidden {
+            // The worker sleeps while the page is hidden: wake it now.
+            sh.wake();
         }
         sh.paused.store(self.paused, Ordering::Relaxed);
         let snap = sh.snap.lock().ok().and_then(|g| g.clone());
@@ -1243,6 +1572,10 @@ impl State {
         self.toolbar(ui, p, &sh, snap.as_deref());
         let body = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10));
         body.show(ui, |ui| {
+            if self.tab == Tab::Startup {
+                self.startup_ui(ui, p, snap.as_deref());
+                return;
+            }
             let Some(s) = snap.as_deref() else {
                 kit::loading(ui, p, t("Đang đọc số liệu hệ thống…"));
                 return;
@@ -1258,6 +1591,7 @@ impl State {
                 Tab::Overview => self.overview_ui(ui, p, s),
                 Tab::Procs => self.procs_ui(ui, p, s),
                 Tab::Ports => self.ports_ui(ui, p, s),
+                Tab::Startup => {}
             }
         });
         if let Some(s) = snap.as_deref() {
@@ -1285,11 +1619,15 @@ impl State {
         let np = s.map_or(0, |s| s.procs.len());
         let nl = s.map_or(0, |s| s.ports.iter().filter(|x| x.listening()).count());
         let (l0, l1, l2) = (t("Tổng quan").to_string(), tf(format!("Tiến trình ({np})")), tf(format!("Cổng ({nl})")));
+        let l3 = match &self.startup {
+            Some(s) => tf(format!("Khởi động ({})", s.items.len())),
+            None => t("Khởi động").to_string(),
+        };
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
-                kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str())]);
+                kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str()), (Tab::Startup, l3.as_str())]);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới ngay")).clicked() {
                         sh.force.store(true, Ordering::Relaxed);
@@ -1887,6 +2225,247 @@ impl State {
         }
     }
 
+    // ----- startup apps -----
+
+    fn reload_startup(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("tb-sysmon-startup".into()).spawn(move || {
+            let _ = tx.send(read_startup());
+            ctx.request_repaint();
+        });
+        self.startup_rx = Some(rx);
+    }
+
+    /// The programs Windows starts at sign-in. Read-only: turning one on or off is left to
+    /// Windows' own Settings page.
+    fn startup_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: Option<&Snap>) {
+        let ctx = ui.ctx().clone();
+        if let Some(rx) = &self.startup_rx {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.startup = Some(Arc::new(v));
+                    self.startup_rx = None;
+                    self.start_sel = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.startup_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.startup.is_none() && self.startup_rx.is_none() {
+            self.reload_startup(&ctx);
+        }
+        if self.confirm.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5)) && self.startup_rx.is_none() {
+            self.reload_startup(&ctx);
+        }
+        let busy = self.startup_rx.is_some();
+        let search_id = egui::Id::NULL.with("sysmon-startup-search");
+        let q = self.qstart.trim().to_lowercase();
+        let snap = self.startup.clone();
+        let rows: Vec<&StartupItem> = snap
+            .as_ref()
+            .map(|sn| {
+                sn.items
+                    .iter()
+                    .filter(|x| match self.start_scope {
+                        ScopeFilter::All => true,
+                        ScopeFilter::User => x.scope == StartScope::User,
+                        ScopeFilter::Machine => x.scope == StartScope::Machine,
+                    })
+                    .filter(|x| startup_matches(x, &q))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            let w = (ui.available_width() - 460.0).clamp(160.0, 300.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.qstart.clear();
+            }
+            if !self.qstart.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
+                self.qstart.clear();
+            }
+            kit::seg(ui, p, &mut self.start_scope, &[(ScopeFilter::All, t("Tất cả")), (ScopeFilter::User, t("Người dùng")), (ScopeFilter::Machine, t("Máy"))]);
+            if let Some(sn) = &snap {
+                let off = sn.items.iter().filter(|x| !x.enabled).count();
+                ui.label(RichText::new(tf(format!("{} / {} mục · {off} đang tắt · đọc lúc {}", rows.len(), sn.items.len(), sn.at))).size(12.0).color(p.fg3));
+            }
+            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+F  tìm\n↑ / ↓  chọn dòng\nCtrl+C  sao chép lệnh của dòng đang chọn\nF5  đọc lại\nChuột phải một dòng để sao chép hoặc mở thư mục"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đọc lại (F5)")).clicked() {
+                        self.reload_startup(&ctx);
+                    }
+                });
+                if kit::btn(ui, p, "external", t("Cài đặt khởi động"))
+                    .on_hover_text(t("Trang này chỉ xem. Bật / tắt ứng dụng khởi động trong Cài đặt Windows › Ứng dụng › Khởi động."))
+                    .clicked()
+                {
+                    if let Err(e) = std::process::Command::new("explorer.exe").arg("ms-settings:startupapps").spawn() {
+                        kit::toast(&ctx, kit::Kind::Error, tf(format!("Không mở được Cài đặt: {e}")));
+                    }
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let Some(sn) = snap.as_ref() else {
+            kit::loading(ui, p, t("Đang đọc danh sách khởi động…"));
+            return;
+        };
+        for e in &sn.errors {
+            ui.label(RichText::new(tf(format!("Không đọc được: {e}"))).size(12.0).color(kit::RED));
+        }
+        if rows.is_empty() {
+            if sn.items.is_empty() {
+                kit::empty_state(ui, p, "ok", t("Không có ứng dụng khởi động nào"), t("Không có mục nào trong Run, RunOnce hay thư mục Startup."), |_| {});
+            } else {
+                kit::empty_state(ui, p, "search", t("Không có mục nào khớp"), t("Thử từ khoá khác hoặc chọn \"Tất cả\"."), |ui| {
+                    if kit::btn(ui, p, "x", t("Xoá bộ lọc")).clicked() {
+                        self.qstart.clear();
+                        self.start_scope = ScopeFilter::All;
+                    }
+                });
+            }
+            return;
+        }
+        // Keyboard: ↑/↓ move the selection, Ctrl+C copies its command.
+        let focus = ui.ctx().memory(|m| m.focused());
+        let mut scroll_to = None;
+        if focus.is_none_or(|f| f == search_id) {
+            let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+            if up || down {
+                let i = match (self.start_sel.filter(|&i| i < rows.len()), down) {
+                    (None, _) => 0,
+                    (Some(i), true) => (i + 1).min(rows.len() - 1),
+                    (Some(i), false) => i.saturating_sub(1),
+                };
+                self.start_sel = Some(i);
+                scroll_to = Some(i);
+            }
+        }
+        if focus.is_none() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            if let Some(x) = self.start_sel.and_then(|i| rows.get(i)) {
+                ctx.copy_text(x.command.clone());
+                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép lệnh"));
+            }
+        }
+        let procs: &[Proc] = s.map_or(&[], |s| s.procs.as_slice());
+        let wide = ui.available_width() >= 760.0;
+        let mut click = None;
+        let mut copy: Option<(String, &'static str)> = None;
+        let mut reveal: Option<String> = None;
+        let mut tb = TableBuilder::new(ui)
+            .id_salt("sysmon-startup")
+            .striped(true)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(if wide { 200.0 } else { 150.0 }).at_least(100.0).resizable(true).clip(true))
+            .column(Column::exact(64.0))
+            .column(Column::exact(96.0));
+        if wide {
+            tb = tb.column(Column::initial(190.0).at_least(90.0).resizable(true).clip(true));
+        }
+        tb = tb.column(Column::remainder().at_least(80.0).clip(true));
+        if let Some(i) = scroll_to {
+            tb = tb.scroll_to_row(i, Some(egui::Align::Center));
+        }
+        tb.header(28.0, |mut h| {
+            let mut cols = vec![t("Tên"), t("Trạng thái"), t("Đang chạy")];
+            if wide {
+                cols.push(t("Nơi đăng ký"));
+            }
+            cols.push(t("Lệnh"));
+            for c in cols {
+                h.col(|ui| {
+                    ui.label(RichText::new(c).size(12.5).family(crate::theme::semibold()).color(p.fg2));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(28.0, rows.len(), |mut row| {
+                let i = row.index();
+                let x = rows[i];
+                row.set_selected(self.start_sel == Some(i));
+                row.col(|ui| {
+                    ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                    if x.once {
+                        ui.label(RichText::new(t("một lần")).size(11.0).color(AMBER)).on_hover_text(t("RunOnce: chạy ở lần đăng nhập tới rồi Windows tự xoá."));
+                    }
+                });
+                row.col(|ui| {
+                    let (txt, c) = if x.enabled { (t("Bật"), kit::GREEN) } else { (t("Tắt"), p.fg3) };
+                    ui.label(RichText::new(txt).size(12.0).color(c));
+                });
+                row.col(|ui| match startup_running(x, procs) {
+                    Some(pr) => {
+                        ui.label(RichText::new(format!("PID {}", pr.pid)).monospace().size(12.0).color(p.accent)).on_hover_text(tf(format!("Đang chạy · CPU {:.1}% · {}", pr.cpu, size(pr.mem))));
+                    }
+                    None => {
+                        ui.label(RichText::new("—").color(p.fg3));
+                    }
+                });
+                if wide {
+                    row.col(|ui| {
+                        let sc = match x.scope {
+                            StartScope::User => t("Người dùng"),
+                            StartScope::Machine => t("Máy"),
+                        };
+                        ui.add(egui::Label::new(RichText::new(format!("{sc} · {}", x.location)).size(12.0).color(p.fg2)).truncate().selectable(false));
+                    });
+                }
+                row.col(|ui| {
+                    ui.add_space(4.0);
+                    let col = if x.exe_exists || x.exe.is_empty() { p.fg3 } else { kit::RED };
+                    let r = ui.add(egui::Label::new(RichText::new(&x.command).monospace().size(11.5).color(col)).truncate().selectable(false));
+                    if !x.exe_exists && !x.exe.is_empty() {
+                        r.on_hover_text(tf(format!("Không tìm thấy tệp: {}", x.exe)));
+                    }
+                });
+                let r = row.response();
+                if r.clicked() {
+                    click = Some(i);
+                }
+                r.context_menu(|ui| {
+                    if ui.button(t("Sao chép tên")).clicked() {
+                        copy = Some((x.name.clone(), t("Đã sao chép tên")));
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép lệnh")).clicked() {
+                        copy = Some((x.command.clone(), t("Đã sao chép lệnh")));
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép nơi đăng ký")).clicked() {
+                        copy = Some((x.location.clone(), t("Đã sao chép")));
+                        ui.close();
+                    }
+                    if x.exe_exists {
+                        ui.separator();
+                        if ui.button(t("Mở thư mục chứa")).clicked() {
+                            reveal = Some(x.exe.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(i) = click {
+            self.start_sel = Some(i);
+        }
+        if let Some((text, msg)) = copy {
+            ctx.copy_text(text);
+            kit::toast(&ctx, kit::Kind::Ok, msg);
+        }
+        if let Some(path) = reveal {
+            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn();
+        }
+    }
+
     // ----- End process -----
 
     fn ask_end(&mut self, s: &Snap, pid: u32) {
@@ -2034,6 +2613,58 @@ mod tests {
 
     fn po(proto: Proto, port: u16, pid: u32, name: &str, state: u32) -> Port {
         Port { proto, v6: false, addr: "0.0.0.0".into(), port, remote: None, state, pid, name: name.into() }
+    }
+
+    #[test]
+    fn startup_command_split() {
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(split_command(r#""C:\Program Files\App\app.exe" --min"#), s(r"C:\Program Files\App\app.exe", "--min"));
+        assert_eq!(split_command(r"C:\Program Files\App\app.exe --tray"), s(r"C:\Program Files\App\app.exe", "--tray"));
+        assert_eq!(split_command(r"C:\Tools\run.CMD"), s(r"C:\Tools\run.CMD", ""));
+        assert_eq!(split_command("rundll32 shell32.dll,Control_RunDLL"), s("rundll32", "shell32.dll,Control_RunDLL"));
+        assert_eq!(split_command(r#""C:\unterminated"#), s(r"C:\unterminated", ""));
+        // ".exe" inside a folder name does not end the program.
+        assert_eq!(split_command(r"C:\a.exed\b.exe -x"), s(r"C:\a.exed\b.exe", "-x"));
+        // The earliest extension wins.
+        assert_eq!(split_command(r"C:\x\go.bat C:\y\other.exe"), s(r"C:\x\go.bat", r"C:\y\other.exe"));
+        assert_eq!(split_command("   "), s("", ""));
+    }
+
+    #[test]
+    fn startup_approved_and_expand() {
+        assert!(approved_enabled(&[]));
+        assert!(approved_enabled(&[2, 0, 0, 0]));
+        assert!(approved_enabled(&[6]));
+        assert!(!approved_enabled(&[3, 0, 0, 0, 1, 2]));
+        assert!(!approved_enabled(&[7]));
+        let look = |n: &str| n.eq_ignore_ascii_case("LOCALAPPDATA").then(|| r"C:\Users\me\AppData\Local".to_string());
+        assert_eq!(expand_pct(r"%LocalAppData%\x.exe", look), r"C:\Users\me\AppData\Local\x.exe");
+        assert_eq!(expand_pct("%NOPE%\\a 100%", look), "%NOPE%\\a 100%");
+    }
+
+    #[test]
+    fn startup_search_and_running() {
+        let it = StartupItem {
+            name: "OneDrive".into(),
+            command: r#""C:\Apps\OneDrive.exe" /background"#.into(),
+            location: r"HKCU\…\Run".into(),
+            scope: StartScope::User,
+            once: false,
+            enabled: true,
+            exe: r"C:\Apps\OneDrive.exe".into(),
+            exe_exists: true,
+        };
+        assert!(startup_matches(&it, ""));
+        assert!(startup_matches(&it, "onedrive"));
+        assert!(startup_matches(&it, "/background"));
+        assert!(startup_matches(&it, "hkcu"));
+        assert!(!startup_matches(&it, "slack"));
+        let mut a = pr(10, "OneDrive.exe", 0.0, 1);
+        a.path = r"c:\apps\onedrive.exe".into();
+        let procs = vec![pr(9, "x.exe", 0.0, 1), a];
+        assert_eq!(startup_running(&it, &procs).map(|p| p.pid), Some(10));
+        let none = StartupItem { exe: String::new(), ..it };
+        assert!(startup_running(&none, &procs).is_none());
     }
 
     #[test]

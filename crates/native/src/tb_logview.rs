@@ -10,6 +10,10 @@
 //! highlight rules colour every match of a regex in a chosen colour (kept in the settings).
 //! The log itself is never opened for writing; "Xuất" writes the shown lines to a new file the
 //! user picks (never the log itself).
+//! Lines with a timestamp (ISO 8601, Apache, syslog, time of day) can be filtered to a time range,
+//! and a third worker draws a histogram of the lines by level over time.
+//! The workers poll a file only while the page shows it (or follows the current file); hidden,
+//! they park and are woken when the page is drawn again.
 
 use crate::kit;
 use crate::theme::Palette;
@@ -220,6 +224,67 @@ impl Index {
 struct Shared {
     index: RwLock<Index>,
     stop: AtomicBool,
+    /// When the page last drew this file (None: always counts as shown, for the tests).
+    seen: Mutex<Option<Instant>>,
+    /// The page follows this file (tail -f): it keeps polling even while hidden.
+    follow: AtomicBool,
+    /// The worker threads, woken when the page shows the file again or closes it.
+    threads: Mutex<Vec<std::thread::Thread>>,
+}
+
+/// The page counts as hidden when it has not drawn the file for this long.
+const HIDDEN_AFTER: Duration = Duration::from_secs(2);
+/// How long a worker sleeps while the page is hidden (unless woken earlier).
+const HIDDEN_POLL: Duration = Duration::from_secs(5);
+/// Polling a file that cannot be opened.
+const MISSING_POLL: Duration = Duration::from_secs(2);
+
+impl Shared {
+    fn new(track: bool) -> Shared {
+        Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false), seen: Mutex::new(track.then(Instant::now)), follow: AtomicBool::new(false), threads: Mutex::new(Vec::new()) }
+    }
+
+    fn hidden(&self) -> bool {
+        self.seen.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed() >= HIDDEN_AFTER)
+    }
+
+    /// The calling worker can be woken by `wake`.
+    fn register(&self) {
+        if let Ok(mut g) = self.threads.lock() {
+            // The index worker comes first; old (ended) filter workers drop off the front.
+            if g.len() >= 16 {
+                g.remove(1);
+            }
+            g.push(std::thread::current());
+        }
+    }
+
+    fn wake(&self) {
+        if let Ok(g) = self.threads.lock() {
+            g.iter().for_each(|t| t.unpark());
+        }
+    }
+
+    /// Notes that the page drew the file now; wakes the workers when it had been hidden.
+    fn mark_seen(&self) {
+        let was_hidden = self.hidden();
+        if let Ok(mut g) = self.seen.lock() {
+            *g = Some(Instant::now());
+        }
+        if was_hidden {
+            self.wake();
+        }
+    }
+
+    /// Waits before the next look at the file: `base` while the page shows it (or follows it),
+    /// else a long sleep the page cuts short when it shows the file again.
+    fn idle(&self, base: Duration) {
+        if self.hidden() && !self.follow.load(Ordering::Relaxed) {
+            std::thread::park_timeout(HIDDEN_POLL);
+        } else {
+            std::thread::sleep(base);
+        }
+    }
 }
 
 /// Reads `len` bytes at `start` (fewer at the end of the file).
@@ -248,6 +313,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
     let mut ix: Option<LineIndexer> = None;
     let mut buf = vec![0u8; CHUNK];
     let mut last_paint = Instant::now();
+    sh.register();
     while !sh.stop.load(Ordering::Relaxed) {
         // A fresh handle on every round: a rotated log is a new file under the same name.
         let mut f = match File::open(&path) {
@@ -260,7 +326,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                     ctx.request_repaint();
                 }
                 drop(w);
-                std::thread::sleep(POLL);
+                sh.idle(MISSING_POLL);
                 continue;
             }
         };
@@ -320,7 +386,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 ctx.request_repaint();
             }
         }
-        std::thread::sleep(POLL);
+        sh.idle(POLL);
     }
 }
 
@@ -487,6 +553,309 @@ pub fn detect_level(line: &str) -> Option<Level> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Timestamps
+
+const DAY_MS: u32 = 86_400_000;
+
+/// A time read from a log line: the day (days since 1 Jan of year 1, None for a time-only stamp
+/// such as `12:04:05`) and the milliseconds into that day. Compared as written (no time zone).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct Ts {
+    pub day: Option<i32>,
+    pub ms: u32,
+}
+
+impl Ts {
+    /// A number that orders stamps of one file (time-only stamps count from day 0).
+    pub fn key(self) -> i64 {
+        self.day.unwrap_or(0) as i64 * DAY_MS as i64 + self.ms as i64
+    }
+
+    pub fn from_key(k: i64, dated: bool) -> Ts {
+        Ts { day: dated.then(|| k.div_euclid(DAY_MS as i64) as i32), ms: k.rem_euclid(DAY_MS as i64) as u32 }
+    }
+}
+
+/// Orders two stamps: by date and time when both have a date, else by the time of day.
+pub fn ts_cmp(a: Ts, b: Ts) -> std::cmp::Ordering {
+    match (a.day, b.day) {
+        (Some(x), Some(y)) => (x, a.ms).cmp(&(y, b.ms)),
+        _ => a.ms.cmp(&b.ms),
+    }
+}
+
+/// `t` lies within `from ..= to` (a missing end is open).
+pub fn ts_in(t: Ts, from: Option<Ts>, to: Option<Ts>) -> bool {
+    from.is_none_or(|f| ts_cmp(t, f) != std::cmp::Ordering::Less) && to.is_none_or(|e| ts_cmp(t, e) != std::cmp::Ordering::Greater)
+}
+
+/// `n` digits at `i`, exactly.
+fn digits(b: &[u8], i: usize, n: usize) -> Option<u32> {
+    let s = b.get(i..i + n)?;
+    if !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(s.iter().fold(0u32, |a, &c| a * 10 + (c - b'0') as u32))
+}
+
+fn day_number(y: u32, m: u32, d: u32) -> Option<i32> {
+    use chrono::Datelike;
+    chrono::NaiveDate::from_ymd_opt(y as i32, m, d).map(|x| x.num_days_from_ce())
+}
+
+/// `HH:MM:SS` (with `.fff` / `,fff`), or `HH:MM` when `short` is allowed: (ms of day, end, had seconds).
+fn time_at(b: &[u8], i: usize, short: bool) -> Option<(u32, usize, bool)> {
+    let h = digits(b, i, 2)?;
+    if b.get(i + 2) != Some(&b':') {
+        return None;
+    }
+    let m = digits(b, i + 3, 2)?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let mut ms = (h * 3600 + m * 60) * 1000;
+    let mut end = i + 5;
+    let secs = b.get(end) == Some(&b':') && digits(b, end + 1, 2).is_some();
+    if secs {
+        let s = digits(b, end + 1, 2)?;
+        if s > 60 {
+            return None;
+        }
+        ms += s.min(59) * 1000;
+        end += 3;
+        if matches!(b.get(end), Some(b'.' | b',')) && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            let mut k = end + 1;
+            let mut frac = 0u32;
+            let mut n = 0;
+            while k < b.len() && b[k].is_ascii_digit() {
+                if n < 3 {
+                    frac = frac * 10 + (b[k] - b'0') as u32;
+                    n += 1;
+                }
+                k += 1;
+            }
+            while n < 3 {
+                frac *= 10;
+                n += 1;
+            }
+            ms += frac;
+            end = k;
+        }
+    } else if !short {
+        return None;
+    }
+    // Not part of a longer number.
+    if b.get(end).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some((ms, end, secs))
+}
+
+/// `YYYY-MM-DD` (also `/` or `.`): (day, end).
+fn date_at(b: &[u8], i: usize) -> Option<(i32, usize)> {
+    let y = digits(b, i, 4)?;
+    let sep = *b.get(i + 4)?;
+    if !matches!(sep, b'-' | b'/' | b'.') || b.get(i + 7) != Some(&sep) {
+        return None;
+    }
+    let (m, d) = (digits(b, i + 5, 2)?, digits(b, i + 8, 2)?);
+    if b.get(i + 10).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some((day_number(y, m, d)?, i + 10))
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+fn month_at(b: &[u8], i: usize) -> Option<u32> {
+    let s = b.get(i..i + 3)?;
+    let low: Vec<u8> = s.iter().map(|c| c.to_ascii_lowercase()).collect();
+    MONTHS.iter().position(|m| m.as_bytes() == low.as_slice()).map(|k| k as u32 + 1)
+}
+
+/// The first timestamp in the first 160 bytes of a line, in one of the common forms:
+/// ISO 8601 / RFC 3339 (`2024-05-01T10:00:00.123Z`, `2024-05-01 10:00:00,123`, `2024/05/01 …`),
+/// Apache / nginx (`[01/May/2024:10:00:00 +0700]`), syslog (`May  1 10:00:00`, this year), or a
+/// time of day (`10:00:00.123`, or `10:00` at the start of the line).
+pub fn parse_ts(line: &str) -> Option<Ts> {
+    let lead = line.len() - line.trim_start().len();
+    let b = &line.as_bytes()[..line.len().min(160)];
+    let word = |c: u8| c.is_ascii_alphanumeric();
+    for i in 0..b.len() {
+        if i > 0 && word(b[i - 1]) {
+            continue;
+        }
+        let c = b[i];
+        if c.is_ascii_digit() {
+            if let Some((day, e)) = date_at(b, i) {
+                let t = match b.get(e) {
+                    Some(b'T' | b' ' | b'_') => time_at(b, e + 1, true).map(|x| x.0),
+                    _ => None,
+                };
+                return Some(Ts { day: Some(day), ms: t.unwrap_or(0) });
+            }
+            // Apache: 01/May/2024:10:00:00
+            if b.get(i + 2) == Some(&b'/') && b.get(i + 6) == Some(&b'/') && b.get(i + 11) == Some(&b':') {
+                if let (Some(d), Some(m), Some(y)) = (digits(b, i, 2), month_at(b, i + 3), digits(b, i + 7, 4)) {
+                    if let (Some(day), Some((ms, _, _))) = (day_number(y, m, d), time_at(b, i + 12, false)) {
+                        return Some(Ts { day: Some(day), ms });
+                    }
+                }
+            }
+            if let Some((ms, _, _)) = time_at(b, i, i == lead) {
+                return Some(Ts { day: None, ms });
+            }
+        } else if c.is_ascii_alphabetic() {
+            // syslog: May  1 10:00:00
+            if let Some(m) = month_at(b, i).filter(|_| !b.get(i + 3).is_some_and(|c| word(*c))) {
+                let mut j = i + 3;
+                while b.get(j) == Some(&b' ') {
+                    j += 1;
+                }
+                let dlen = if b.get(j + 1).is_some_and(u8::is_ascii_digit) { 2 } else { 1 };
+                if j > i + 3 && b.get(j + dlen) == Some(&b' ') {
+                    if let (Some(d), Some((ms, _, _))) = (digits(b, j, dlen), time_at(b, j + dlen + 1, false)) {
+                        use chrono::Datelike;
+                        let y = chrono::Local::now().year() as u32;
+                        if let Some(day) = day_number(y, m, d) {
+                            return Some(Ts { day: Some(day), ms });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A typed bound of the time range: `2024-05-01`, `2024-05-01 10:00`, `2024-05-01T10:00:00.5`,
+/// `10:00`, `10:00:30`. Parts left out are the start of the period for `from` and its end for
+/// `to` (`to` = `10:00` means up to 10:00:59.999). Empty: no bound. Err: not a time.
+pub fn parse_bound(s: &str, end: bool) -> Result<Option<Ts>, ()> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let b = s.as_bytes();
+    let (day, rest) = match date_at(b, 0) {
+        Some((d, e)) => (Some(d), e),
+        None => (None, 0),
+    };
+    let mut i = rest;
+    if day.is_some() && i < b.len() {
+        if !matches!(b[i], b'T' | b' ') {
+            return Err(());
+        }
+        i += 1;
+    }
+    if i >= b.len() {
+        return match day {
+            Some(d) => Ok(Some(Ts { day: Some(d), ms: if end { DAY_MS - 1 } else { 0 } })),
+            None => Err(()),
+        };
+    }
+    let (ms, e, secs) = time_at(b, i, true).ok_or(())?;
+    if e != b.len() {
+        return Err(());
+    }
+    let frac = s[i..].contains(['.', ',']);
+    let pad = if !end || frac { 0 } else if secs { 999 } else { 59_999 };
+    Ok(Some(Ts { day, ms: ms + pad }))
+}
+
+/// A stamp as text: `2024-05-01 10:00:00` (with `.123` when it has milliseconds), or the time alone.
+pub fn fmt_ts(t: Ts) -> String {
+    let (h, m, s, f) = (t.ms / 3_600_000, t.ms / 60_000 % 60, t.ms / 1000 % 60, t.ms % 1000);
+    let time = if f > 0 { format!("{h:02}:{m:02}:{s:02}.{f:03}") } else { format!("{h:02}:{m:02}:{s:02}") };
+    match t.day.and_then(chrono::NaiveDate::from_num_days_from_ce_opt) {
+        Some(d) => format!("{} {time}", d.format("%Y-%m-%d")),
+        None => time,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Level histogram over time
+
+/// Line counts by level (indexed like `LEVELS`, then "no level") in time buckets of `res` ms.
+/// The buckets grow (×10) when there would be too many, so memory stays small for any file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hist {
+    pub res: i64,
+    pub buckets: std::collections::BTreeMap<i64, [u32; 6]>,
+    /// Lines before the first timestamp.
+    pub no_ts: u64,
+    /// The stamps have dates (else they are times of day).
+    pub dated: bool,
+}
+
+const HIST_MAX_BUCKETS: usize = 4000;
+
+impl Default for Hist {
+    fn default() -> Self {
+        Hist { res: 1000, buckets: Default::default(), no_ts: 0, dated: false }
+    }
+}
+
+impl Hist {
+    pub fn add(&mut self, t: Ts, level: Option<Level>) {
+        self.add_n(t, level.map_or(5, |l| l as usize), 1);
+    }
+
+    /// Adds `other` (counted over other lines) to this one.
+    pub fn merge(&mut self, other: Hist) {
+        self.no_ts += other.no_ts;
+        for (k, c) in other.buckets {
+            let t = Ts::from_key(k * other.res, other.dated);
+            for (j, n) in c.into_iter().enumerate() {
+                if n > 0 {
+                    self.add_n(t, j, n);
+                }
+            }
+        }
+    }
+
+    fn add_n(&mut self, t: Ts, slot: usize, n: u32) {
+        if t.day.is_some() {
+            self.dated = true;
+        }
+        let k = t.key().div_euclid(self.res);
+        self.buckets.entry(k).or_default()[slot.min(5)] += n;
+        while self.buckets.len() > HIST_MAX_BUCKETS {
+            let mut merged: std::collections::BTreeMap<i64, [u32; 6]> = Default::default();
+            for (k, c) in std::mem::take(&mut self.buckets) {
+                let e = merged.entry(k.div_euclid(10)).or_default();
+                for j in 0..6 {
+                    e[j] += c[j];
+                }
+            }
+            self.buckets = merged;
+            self.res *= 10;
+        }
+    }
+
+    /// The first and last stamp seen (to bucket precision).
+    pub fn span(&self) -> Option<(i64, i64)> {
+        Some((*self.buckets.keys().next()? * self.res, (*self.buckets.keys().next_back()? + 1) * self.res))
+    }
+
+    /// The counts in `n` equal columns from the first to the last stamp: (start key, column
+    /// width in ms, columns).
+    pub fn columns(&self, n: usize) -> Option<(i64, i64, Vec<[u32; 6]>)> {
+        let (a, b) = self.span()?;
+        let n = n.max(1);
+        let w = ((b - a) as f64 / n as f64).ceil().max(1.0) as i64;
+        let mut cols = vec![[0u32; 6]; n];
+        for (k, c) in &self.buckets {
+            let i = (((k * self.res) - a) / w).clamp(0, n as i64 - 1) as usize;
+            for j in 0..6 {
+                cols[i][j] += c[j];
+            }
+        }
+        Some((a, w, cols))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Filter
 
 #[derive(Clone, PartialEq, Debug)]
@@ -496,17 +865,21 @@ pub struct FilterSpec {
     pub case: bool,
     /// Indexed like `LEVELS`.
     pub levels: [bool; 5],
+    /// The time range: lines stamped outside it are left out (a line without a stamp goes with
+    /// the last stamped line before it).
+    pub from: Option<Ts>,
+    pub to: Option<Ts>,
 }
 
 impl Default for FilterSpec {
     fn default() -> Self {
-        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5] }
+        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5], from: None, to: None }
     }
 }
 
 impl FilterSpec {
     pub fn active(&self) -> bool {
-        !self.query.is_empty() || self.levels.iter().any(|l| !l)
+        !self.query.is_empty() || self.levels.iter().any(|l| !l) || self.from.is_some() || self.to.is_some()
     }
 }
 
@@ -517,6 +890,9 @@ pub struct Matcher {
     re: Option<Regex>,
     levels: [bool; 5],
     last: Option<Level>,
+    from: Option<Ts>,
+    to: Option<Ts>,
+    last_ts: Option<Ts>,
 }
 
 impl Matcher {
@@ -527,7 +903,7 @@ impl Matcher {
             let pat = if spec.regex { spec.query.clone() } else { regex::escape(&spec.query) };
             Some(RegexBuilder::new(&pat).case_insensitive(!spec.case).size_limit(8 << 20).build().map_err(|e| e.to_string())?)
         };
-        Ok(Matcher { re, levels: spec.levels, last: None })
+        Ok(Matcher { re, levels: spec.levels, last: None, from: spec.from, to: spec.to, last_ts: None })
     }
 
     pub fn test(&mut self, line: &str) -> bool {
@@ -536,14 +912,23 @@ impl Matcher {
             self.last = own;
         }
         let level_ok = own.or(self.last).is_none_or(|l| self.levels[l as usize]);
-        level_ok && self.re.as_ref().is_none_or(|r| r.is_match(line))
+        let mut time_ok = true;
+        if self.from.is_some() || self.to.is_some() {
+            if let Some(t) = parse_ts(line) {
+                self.last_ts = Some(t);
+            }
+            // Lines before the first stamp are left out once a range is set.
+            time_ok = self.last_ts.is_some_and(|t| ts_in(t, self.from, self.to));
+        }
+        level_ok && time_ok && self.re.as_ref().is_none_or(|r| r.is_match(line))
     }
 
     /// Like `test`, but leaves the carried level alone (for a line that may still grow).
     pub fn peek(&mut self, line: &str) -> bool {
-        let saved = self.last;
+        let (saved, saved_ts) = (self.last, self.last_ts);
         let ok = self.test(line);
         self.last = saved;
+        self.last_ts = saved_ts;
         ok
     }
 }
@@ -611,6 +996,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
     let mut file: Option<File> = None;
     let mut last_paint = Instant::now();
     let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
+    sh.register();
     while !stopped() {
         // Take the offsets of a batch of complete lines under the lock, read them without it.
         let (enc, offs, tail, indexing) = {
@@ -635,7 +1021,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             (ix.enc, offs, tail, ix.indexing)
         };
         let Some(f) = file.as_mut() else {
-            std::thread::sleep(POLL);
+            sh.idle(MISSING_POLL);
             file = File::open(&path).ok();
             continue;
         };
@@ -681,7 +1067,114 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         if changed {
             ctx.request_repaint();
         }
-        std::thread::sleep(POLL);
+        sh.idle(POLL);
+    }
+}
+
+#[derive(Default)]
+struct HistOut {
+    hist: Hist,
+    /// Lines counted so far.
+    done: u64,
+    generation: u64,
+    caught_up: bool,
+}
+
+struct HistJob {
+    cancel: Arc<AtomicBool>,
+    out: Arc<Mutex<HistOut>>,
+}
+
+impl Drop for HistJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Counts every complete line by level and time (a line without a stamp or a level takes the
+/// last one seen, as the filter does), following the file as it grows.
+fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc<Mutex<HistOut>>, ctx: egui::Context) {
+    let mut generation = u64::MAX;
+    let mut next = 0u64;
+    let mut file: Option<File> = None;
+    let (mut last_lv, mut last_ts): (Option<Level>, Option<Ts>) = (None, None);
+    let mut last_paint = Instant::now();
+    let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
+    sh.register();
+    while !stopped() {
+        let (enc, offs, indexing) = {
+            let ix = sh.index.read().unwrap();
+            if ix.generation != generation {
+                generation = ix.generation;
+                next = 0;
+                (last_lv, last_ts) = (None, None);
+                file = File::open(&path).ok();
+                *out.lock().unwrap() = HistOut { generation, ..Default::default() };
+            }
+            let complete = ix.complete();
+            let mut end = (next + 50_000).min(complete);
+            if end > next {
+                let base = ix.starts[next as usize];
+                let lim = ix.starts[next as usize + 1..=end as usize].partition_point(|&s| s - base <= FILTER_SPAN) as u64;
+                end = next + lim.max(1);
+            }
+            let offs = if end > next { ix.starts[next as usize..=end as usize].to_vec() } else { Vec::new() };
+            (ix.enc, offs, ix.indexing)
+        };
+        let Some(f) = file.as_mut() else {
+            sh.idle(MISSING_POLL);
+            file = File::open(&path).ok();
+            continue;
+        };
+        if offs.len() >= 2 {
+            let (s, e) = (offs[0], *offs.last().unwrap());
+            // The lines' text (at most 4 KB of each: stamps and levels are at the start).
+            let texts: Vec<String> = if e - s <= FILTER_SPAN {
+                let bytes = read_at(f, s, e - s).unwrap_or_default();
+                offs.windows(2)
+                    .map(|w| {
+                        let a = ((w[0] - s) as usize).min(bytes.len());
+                        let b = ((w[1] - s) as usize).min(bytes.len()).min(a + 4096);
+                        let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
+                        decode(&bytes[a..b], enc)
+                    })
+                    .collect()
+            } else {
+                vec![read_range(f, enc, (s, s + 4096)).0]
+            };
+            let mut part = Hist::default();
+            for text in &texts {
+                let lv = detect_level(text);
+                if lv.is_some() {
+                    last_lv = lv;
+                }
+                if let Some(t) = parse_ts(text) {
+                    last_ts = Some(t);
+                }
+                match last_ts {
+                    Some(t) => part.add(t, lv.or(last_lv)),
+                    None => part.no_ts += 1,
+                }
+            }
+            next += offs.len() as u64 - 1;
+            let mut o = out.lock().unwrap();
+            o.hist.merge(part);
+            o.done = next;
+            drop(o);
+            if last_paint.elapsed() > Duration::from_millis(250) {
+                last_paint = Instant::now();
+                ctx.request_repaint();
+            }
+            continue;
+        }
+        let mut o = out.lock().unwrap();
+        let changed = o.caught_up == indexing;
+        o.caught_up = !indexing;
+        drop(o);
+        if changed {
+            ctx.request_repaint();
+        }
+        sh.idle(POLL);
     }
 }
 
@@ -698,6 +1191,9 @@ struct Saved {
     highlight: bool,
     #[serde(default)]
     rules: Vec<HlRule>,
+    /// The level histogram is shown.
+    #[serde(default)]
+    hist: bool,
     /// Bookmarked lines (0-based) per file path, most recently used file first.
     #[serde(default)]
     marks: Vec<(String, Vec<u64>)>,
@@ -900,17 +1396,20 @@ struct Doc {
     /// The index generation the bookmarks belong to (0: not seen yet). A later one means the file
     /// was truncated or replaced, and the bookmarks no longer point at the same lines.
     marks_gen: u64,
+    /// The level histogram worker, while the histogram is shown.
+    hist: Option<HistJob>,
 }
 
 impl Drop for Doc {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.wake();
     }
 }
 
 impl Doc {
     fn open(path: PathBuf, ctx: &egui::Context, marks: BTreeSet<u64>) -> Doc {
-        let shared = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let shared = Arc::new(Shared::new(true));
         let (p2, s2, c2) = (path.clone(), shared.clone(), ctx.clone());
         let _ = std::thread::Builder::new().name("logview-index".into()).spawn(move || index_worker(p2, s2, c2));
         Doc {
@@ -932,6 +1431,7 @@ impl Doc {
             reveal: false,
             marks,
             marks_gen: 0,
+            hist: None,
         }
     }
 
@@ -1077,6 +1577,11 @@ pub struct State {
     marks: Vec<(String, Vec<u64>)>,
     /// An export running in the background.
     exporting: Option<Arc<AtomicBool>>,
+    /// The time range as typed, and whether each part is not a time.
+    time_from: String,
+    time_to: String,
+    time_bad: (bool, bool),
+    hist_open: bool,
 }
 
 impl Default for State {
@@ -1100,6 +1605,10 @@ impl Default for State {
             rules_dirty: false,
             marks: s.marks,
             exporting: None,
+            time_from: String::new(),
+            time_to: String::new(),
+            time_bad: (false, false),
+            hist_open: s.hist,
         }
     }
 }
@@ -1198,6 +1707,16 @@ impl State {
                 self.export(&ctx);
             }
         }
+        // The workers poll the files only while the page shows them (or follows the current one).
+        for (i, d) in self.docs.iter().enumerate() {
+            d.shared.mark_seen();
+            d.shared.follow.store(self.follow && i == self.cur, Ordering::Relaxed);
+        }
+        // The time range, parsed as typed.
+        let (from, to) = (parse_bound(&self.time_from, false), parse_bound(&self.time_to, true));
+        self.time_bad = (from.is_err(), to.is_err());
+        self.spec.from = from.unwrap_or(None);
+        self.spec.to = to.unwrap_or(None);
         if self.docs.get_mut(self.cur).is_some_and(|d| d.check_marks()) {
             kit::toast(&ctx, kit::Kind::Info, t("File đã bị thay thế: các dấu trang đã được xoá"));
             self.save_marks();
@@ -1209,6 +1728,14 @@ impl State {
         }
         if !self.docs.is_empty() {
             self.filter_bar(ui, p);
+            if self.hist_open {
+                self.hist_panel(ui, p);
+            }
+        }
+        if !self.hist_open {
+            for d in &mut self.docs {
+                d.hist = None;
+            }
         }
         ui.painter().hline(full.x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
         if let Some(doc) = self.docs.get_mut(self.cur) {
@@ -1242,7 +1769,7 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone() };
+        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open };
         if let Ok(t) = serde_json::to_string_pretty(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -1587,6 +2114,10 @@ impl State {
                 if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất")).clicked() {
                     self.follow = !self.follow;
                 }
+                if chip(ui, p, t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
+                    self.hist_open = !self.hist_open;
+                    self.save();
+                }
                 kit::tb_sep(ui, p);
                 self.marks_menu(ui, p, &ctx);
                 let nr = self.rules.iter().filter(|r| r.on && !r.pattern.is_empty()).count();
@@ -1710,6 +2241,28 @@ impl State {
                     }
                 }
                 kit::tb_sep(ui, p);
+                let tip = t("Khoảng thời gian (theo dấu thời gian đầu dòng; dòng không có dấu thời gian đi theo dòng trước nó).\nVí dụ: 2024-05-01 · 2024-05-01 10:00 · 2024-05-01T10:00:30 · 10:00 · 10:00:30.5\nNhận ISO 8601, 2024/05/01 …, [01/May/2024:10:00:00] (Apache), May  1 10:00:00 (syslog), 10:00:00.\nĐể trống một đầu: không giới hạn.");
+                for (k, txt) in [(0, &mut self.time_from), (1, &mut self.time_to)] {
+                    let bad = if k == 0 { self.time_bad.0 } else { self.time_bad.1 };
+                    let hint = if k == 0 { t("Từ thời điểm…") } else { t("Đến…") };
+                    let mut te = egui::TextEdit::singleline(txt).hint_text(hint).desired_width(132.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.0));
+                    if bad {
+                        te = te.text_color(kit::RED);
+                    }
+                    let r = ui.add(te);
+                    if bad {
+                        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                    }
+                    if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        txt.clear();
+                    }
+                    r.on_hover_text(if bad { tf(format!("Không hiểu thời điểm này.\n{tip}")) } else { tip.to_string() });
+                }
+                if (!self.time_from.is_empty() || !self.time_to.is_empty()) && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
+                    self.time_from.clear();
+                    self.time_to.clear();
+                }
+                kit::tb_sep(ui, p);
                 let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
                 if kit::seg(ui, p, &mut mode, &[(Mode::Only, t("Chỉ dòng khớp")), (Mode::Highlight, t("Tô sáng"))]) {
                     self.highlight = mode == Mode::Highlight;
@@ -1750,6 +2303,125 @@ impl State {
         }
         if let Some(fwd) = nav {
             self.next_match(fwd, &ctx);
+        }
+    }
+
+    /// The level histogram over time of the current file: stacked columns (error at the bottom),
+    /// a click sets the time range to that column, Shift+click extends it.
+    fn hist_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let Some(doc) = self.docs.get_mut(self.cur) else { return };
+        if doc.hist.is_none() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let out = Arc::new(Mutex::new(HistOut { generation: u64::MAX, ..Default::default() }));
+            let (p2, s2, c2, o2, x2) = (doc.path.clone(), doc.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
+            let _ = std::thread::Builder::new().name("logview-hist".into()).spawn(move || hist_worker(p2, s2, c2, o2, x2));
+            doc.hist = Some(HistJob { cancel, out });
+        }
+        let total = doc.shared.index.read().unwrap().lines();
+        let out = doc.hist.as_ref().map(|h| h.out.clone()).unwrap();
+        let (from, to) = (self.spec.from, self.spec.to);
+        let mut set: Option<(Ts, Ts, bool)> = None;
+        kit::toolbar_frame(p).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let o = out.lock().unwrap();
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::click());
+            ui.painter().rect_filled(rect, 6.0, p.bg2);
+            let n = ((w / 7.0) as usize).clamp(10, 160);
+            let cols = o.hist.columns(n);
+            let mut foot_l = String::new();
+            let mut foot_r = String::new();
+            match &cols {
+                None => {
+                    let msg = if o.caught_up { t("Không tìm thấy dấu thời gian trong file này (ISO 8601, Apache, syslog, HH:MM:SS…).") } else { t("Đang đếm…") };
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(12.5), p.fg3);
+                }
+                Some((start, cw, cols)) => {
+                    let dated = o.hist.dated;
+                    let max = cols.iter().map(|c| c.iter().sum::<u32>()).max().unwrap_or(1).max(1) as f32;
+                    let inner = rect.shrink2(Vec2::new(4.0, 4.0));
+                    let bw = inner.width() / cols.len() as f32;
+                    let colors: [Color32; 6] = [Level::Error.color(p), Level::Warn.color(p), Level::Info.color(p), Level::Debug.color(p), Level::Trace.color(p), p.fg3.gamma_multiply(0.45)];
+                    let hover = resp.hover_pos().map(|pos| (((pos.x - inner.left()) / bw).floor().max(0.0) as usize).min(cols.len() - 1));
+                    for (i, c) in cols.iter().enumerate() {
+                        let x0 = inner.left() + i as f32 * bw;
+                        let col_rect = egui::Rect::from_min_size(egui::pos2(x0, inner.top()), Vec2::new(bw, inner.height()));
+                        let (cs, ce) = (Ts::from_key(start + i as i64 * cw, dated), Ts::from_key(start + (i as i64 + 1) * cw - 1, dated));
+                        let in_range = (from.is_some() || to.is_some()) && ts_in(cs, from, to.or(Some(ce))) && ts_in(ce, from.or(Some(cs)), to);
+                        if in_range {
+                            ui.painter().rect_filled(col_rect, 0.0, kit::accent_bg(p));
+                        }
+                        if hover == Some(i) {
+                            ui.painter().rect_filled(col_rect, 0.0, p.bg3);
+                        }
+                        let mut y = inner.bottom();
+                        for (j, &k) in c.iter().enumerate() {
+                            if k == 0 {
+                                continue;
+                            }
+                            let h = (k as f32 / max * inner.height()).max(1.0);
+                            let r = egui::Rect::from_min_max(egui::pos2(x0 + 0.5, y - h), egui::pos2(x0 + bw - 0.5, y));
+                            ui.painter().rect_filled(r, 0.0, colors[j]);
+                            y -= h;
+                        }
+                    }
+                    let end = Ts::from_key(start + cols.len() as i64 * cw - 1, dated);
+                    foot_l = fmt_ts(Ts::from_key(*start, dated));
+                    foot_r = fmt_ts(end);
+                    if let Some(i) = hover {
+                        let c = cols[i];
+                        let (cs, ce) = (Ts::from_key(start + i as i64 * cw, dated), Ts::from_key(start + (i as i64 + 1) * cw - 1, dated));
+                        let mut tip = format!("{} → {}\n", fmt_ts(cs), fmt_ts(ce));
+                        for (j, lv) in LEVELS.iter().enumerate() {
+                            if c[j] > 0 {
+                                tip += &format!("{}: {}\n", lv.name(), fmt_count(c[j] as u64));
+                            }
+                        }
+                        if c[5] > 0 {
+                            tip += &tf(format!("Không rõ mức: {}\n", fmt_count(c[5] as u64)));
+                        }
+                        tip += t("Bấm: lọc khoảng này · Shift+bấm: nới khoảng đang lọc");
+                        let r = resp.clone().on_hover_text(tip);
+                        if r.clicked() {
+                            set = Some((cs, ce, ui.input(|i| i.modifiers.shift)));
+                        }
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(foot_l).monospace().size(11.0).color(p.fg3));
+                let mut mid = Vec::new();
+                if !o.caught_up && total > 0 {
+                    mid.push(tf(format!("đang đếm {:.0}%", o.done as f64 * 100.0 / total as f64)));
+                }
+                if o.hist.no_ts > 0 {
+                    mid.push(tf(format!("{} dòng đầu không có dấu thời gian", fmt_count(o.hist.no_ts))));
+                }
+                if !mid.is_empty() {
+                    ui.label(RichText::new(mid.join(" · ")).size(11.0).color(p.fg3));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(foot_r).monospace().size(11.0).color(p.fg3));
+                });
+            });
+        });
+        if let Some((a, b, extend)) = set {
+            let (a, b) = if extend {
+                let a = match from {
+                    Some(f) if ts_cmp(f, a).is_lt() => f,
+                    _ => a,
+                };
+                let b = match to {
+                    Some(e) if ts_cmp(e, b).is_gt() => e,
+                    _ => b,
+                };
+                (a, b)
+            } else {
+                (a, b)
+            };
+            self.time_from = fmt_ts(a);
+            self.time_to = fmt_ts(b);
         }
     }
 
@@ -1864,7 +2536,8 @@ impl State {
         let Some(doc) = self.docs.get_mut(self.cur) else { return };
         let shared = doc.shared.clone();
         let ix = shared.index.read().unwrap();
-        if ix.indexing || *follow {
+        // New data repaints from the worker; only the indexing progress needs a tick.
+        if ix.indexing {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         let rect = ui.available_rect_before_wrap();
@@ -2480,6 +3153,142 @@ mod tests {
         assert!(m.test("  continuation of the error"));
     }
 
+    fn day(y: u32, m: u32, d: u32) -> Option<i32> {
+        day_number(y, m, d)
+    }
+
+    #[test]
+    fn timestamps_in_common_formats() {
+        let at = |h: u32, m: u32, s: u32, f: u32| ((h * 60 + m) * 60 + s) * 1000 + f;
+        let d = day(2024, 5, 1);
+        assert_eq!(parse_ts("2024-05-01T10:00:00.123Z INFO x"), Some(Ts { day: d, ms: at(10, 0, 0, 123) }));
+        assert_eq!(parse_ts("2024-05-01 10:00:00,5 WARN y"), Some(Ts { day: d, ms: at(10, 0, 0, 500) }));
+        assert_eq!(parse_ts("[2024/05/01 23:59:59] boot"), Some(Ts { day: d, ms: at(23, 59, 59, 0) }));
+        assert_eq!(parse_ts(r#"{"time":"2024-05-01T10:00:01+07:00","level":"info"}"#), Some(Ts { day: d, ms: at(10, 0, 1, 0) }));
+        assert_eq!(parse_ts(r#"127.0.0.1 - - [01/May/2024:10:00:02 +0700] "GET / HTTP/1.1" 200"#), Some(Ts { day: d, ms: at(10, 0, 2, 0) }));
+        let sys = parse_ts("May  1 10:00:03 host sshd[42]: ok").unwrap();
+        assert_eq!(sys.ms, at(10, 0, 3, 0));
+        assert!(sys.day.is_some());
+        assert_eq!(parse_ts("10:00 INFO start"), Some(Ts { day: None, ms: at(10, 0, 0, 0) }));
+        assert_eq!(parse_ts("[I] 12:30:45.250 ready"), Some(Ts { day: None, ms: at(12, 30, 45, 250) }));
+        assert_eq!(parse_ts("2024-05-01 only a date"), Some(Ts { day: d, ms: 0 }));
+        // Not stamps.
+        assert_eq!(parse_ts("    at com.example.Main.run(Main.java:10)"), None);
+        assert_eq!(parse_ts("version 1.22.0 build 42"), None);
+        assert_eq!(parse_ts("listening on 10.0.0.1:8080"), None);
+        assert_eq!(parse_ts("took 12:30 minutes"), None, "HH:MM alone only at the start");
+        assert_eq!(parse_ts("2024-13-45 bad date"), None);
+        assert_eq!(parse_ts("25:00:00 no such hour"), None);
+    }
+
+    #[test]
+    fn time_bounds_and_formatting() {
+        let d = day(2024, 5, 1);
+        assert_eq!(parse_bound("", false), Ok(None));
+        assert_eq!(parse_bound("2024-05-01", false), Ok(Some(Ts { day: d, ms: 0 })));
+        assert_eq!(parse_bound("2024-05-01", true), Ok(Some(Ts { day: d, ms: DAY_MS - 1 })));
+        assert_eq!(parse_bound(" 2024-05-01 10:00 ", true), Ok(Some(Ts { day: d, ms: 36_000_000 + 59_999 })));
+        assert_eq!(parse_bound("2024-05-01T10:00:30", true), Ok(Some(Ts { day: d, ms: 36_030_999 })));
+        assert_eq!(parse_bound("10:00:30.5", true), Ok(Some(Ts { day: None, ms: 36_030_500 })));
+        assert_eq!(parse_bound("10:00", false), Ok(Some(Ts { day: None, ms: 36_000_000 })));
+        for bad in ["yesterday", "2024-05-01 x", "10", "10:00 am", "2024-02-30"] {
+            assert_eq!(parse_bound(bad, false), Err(()), "{bad}");
+        }
+        for s in ["2024-05-01 10:00:30", "2024-05-01 10:00:30.250", "23:59:59.999"] {
+            let t = parse_bound(s, false).unwrap().unwrap();
+            assert_eq!(fmt_ts(t), s);
+            assert_eq!(parse_bound(&fmt_ts(t), true).unwrap().unwrap().ms, t.ms + if s.contains('.') { 0 } else { 999 });
+        }
+        // Mixed: a time-only bound compares the time of day.
+        let line = Ts { day: d, ms: 36_000_000 };
+        assert!(ts_in(line, parse_bound("09:00", false).unwrap(), parse_bound("10:00", true).unwrap()));
+        assert!(!ts_in(line, parse_bound("2024-05-02", false).unwrap(), None));
+        assert_eq!(Ts::from_key(Ts { day: d, ms: 5 }.key(), true), Ts { day: d, ms: 5 });
+    }
+
+    #[test]
+    fn time_range_filter_keeps_continuation_lines() {
+        let log = [
+            "starting (no stamp yet)",
+            "2024-05-01 09:59:59 INFO a",
+            "2024-05-01 10:00:00 ERROR b",
+            "    at stack.frame",
+            "2024-05-01 10:05:00 WARN c",
+            "2024-05-01 10:10:00 INFO d",
+        ];
+        let s = FilterSpec { from: parse_bound("2024-05-01 10:00", false).unwrap(), to: parse_bound("2024-05-01 10:05", true).unwrap(), ..Default::default() };
+        assert!(s.active());
+        assert_eq!(filter_lines(&log, &s).unwrap(), vec![2, 3, 4]);
+        // Together with a level filter and text.
+        let s2 = FilterSpec { levels: [true, false, false, false, false], ..s.clone() };
+        assert_eq!(filter_lines(&log, &s2).unwrap(), vec![2, 3]);
+        let open = FilterSpec { to: parse_bound("10:00", true).unwrap(), ..Default::default() };
+        assert_eq!(filter_lines(&log, &open).unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn histogram_counts_coarsens_and_columns() {
+        let d = day(2024, 5, 1);
+        let mut h = Hist::default();
+        h.add(Ts { day: d, ms: 0 }, Some(Level::Error));
+        h.add(Ts { day: d, ms: 500 }, Some(Level::Info));
+        h.add(Ts { day: d, ms: 2_000 }, None);
+        assert!(h.dated);
+        assert_eq!(h.buckets.len(), 2);
+        let (start, w, cols) = h.columns(3).unwrap();
+        assert_eq!(start, Ts { day: d, ms: 0 }.key());
+        assert_eq!(w, 1000);
+        assert_eq!(cols[0], [1, 0, 1, 0, 0, 0]);
+        assert_eq!(cols[2], [0, 0, 0, 0, 0, 1]);
+        // Many seconds: the buckets grow so their number stays bounded; nothing is lost.
+        let mut big = Hist::default();
+        for s in 0..20_000u32 {
+            big.add(Ts { day: None, ms: s * 1000 }, Some(Level::Warn));
+        }
+        assert!(big.buckets.len() <= HIST_MAX_BUCKETS);
+        assert!(big.res > 1000);
+        assert_eq!(big.buckets.values().map(|c| c[1] as u64).sum::<u64>(), 20_000);
+        // Merging two halves gives the same counts as one pass.
+        let (mut a, mut b) = (Hist::default(), Hist::default());
+        a.add(Ts { day: d, ms: 0 }, Some(Level::Error));
+        b.add(Ts { day: d, ms: 0 }, Some(Level::Error));
+        b.no_ts = 2;
+        a.merge(b);
+        assert_eq!(a.buckets.values().next().unwrap()[0], 2);
+        assert_eq!(a.no_ts, 2);
+        assert!(Hist::default().columns(10).is_none());
+    }
+
+    #[test]
+    fn workers_idle_while_the_page_is_hidden() {
+        let sh = Shared::new(false);
+        assert!(!sh.hidden(), "untracked (tests): never hidden");
+        let sh = Shared::new(true);
+        assert!(!sh.hidden());
+        *sh.seen.lock().unwrap() = Some(Instant::now() - Duration::from_secs(10));
+        assert!(sh.hidden());
+        // A parked worker is woken when the page shows the file again.
+        let sh = Arc::new(sh);
+        let s2 = sh.clone();
+        let th = std::thread::spawn(move || {
+            s2.register();
+            let t0 = Instant::now();
+            s2.idle(POLL);
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        sh.mark_seen();
+        assert!(!sh.hidden());
+        let slept = th.join().unwrap();
+        assert!(slept < HIDDEN_POLL, "woken early: {slept:?}");
+        // Following keeps the short poll even when hidden.
+        *sh.seen.lock().unwrap() = Some(Instant::now() - Duration::from_secs(10));
+        sh.follow.store(true, Ordering::Relaxed);
+        let t0 = Instant::now();
+        sh.idle(Duration::from_millis(10));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
     #[test]
     fn filter_out_rows() {
         let o = FilterOut { matches: vec![2, 5, 9], tail: Some(12), ..Default::default() };
@@ -2512,7 +3321,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.log");
         std::fs::write(&path, "a\nbb\n").unwrap();
-        let sh = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let sh = Arc::new(Shared::new(false));
         let (p2, s2) = (path.clone(), sh.clone());
         let th = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
         let wait = |f: &dyn Fn(&Index) -> bool| {
@@ -2541,7 +3350,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app16.log");
         std::fs::write(&path, utf16("INFO a\r\nERROR b\r\n  at x\r\nINFO c\r\nERROR tail", true, true)).unwrap();
-        let sh = Arc::new(Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false) });
+        let sh = Arc::new(Shared::new(false));
         let (p2, s2) = (path.clone(), sh.clone());
         let ti = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
         let s = FilterSpec { levels: [true, false, false, false, false], ..Default::default() };
