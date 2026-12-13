@@ -2672,7 +2672,7 @@ impl Code {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
             let scm = if self.scm_items.is_empty() { crate::i18n::t("Thay đổi").to_string() } else { crate::i18n::tf(format!("Thay đổi ({})", self.scm_items.len())) };
             let mut pane = self.pane;
-            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, crate::i18n::t("Thư mục")), (Pane::Search, crate::i18n::t("Tìm kiếm")), (Pane::Scm, &scm), (Pane::Outline, crate::i18n::t("Dàn ý"))]) {
+            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, crate::i18n::t("Cây thư mục")), (Pane::Search, crate::i18n::t("Tìm kiếm")), (Pane::Scm, &scm), (Pane::Outline, crate::i18n::t("Dàn ý"))]) {
                 self.show_pane(ctx, pane);
             }
         });
