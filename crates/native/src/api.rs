@@ -403,15 +403,16 @@ impl Api {
             if let Some(r) = t.token_req.as_ref().and_then(Pending::poll) {
                 t.token_req = None;
                 match r.map(|v| serde_json::from_str::<Value>(v["body"].as_str().unwrap_or("")).unwrap_or(Value::Null)) {
-                    Ok(v) if v["access_token"].is_string() => {
+                    Ok(v) if token_of(&v).is_some() => {
                         if !t.req["auth"]["oauth2"].is_object() {
                             t.req["auth"]["oauth2"] = json!({});
                         }
-                        t.req["auth"]["oauth2"]["accessToken"] = v["access_token"].clone();
+                        t.req["auth"]["oauth2"]["accessToken"] = json!(token_of(&v).unwrap_or_default());
                         t.dirty = true;
                         kit::toast(ctx, kit::Kind::Ok, "Got a new access token");
                     }
-                    Ok(v) => kit::toast(ctx, kit::Kind::Error, format!("No access_token in the answer: {}", v.to_string().chars().take(200).collect::<String>())),
+                    // Only the answer's keys: its values may be secrets.
+                    Ok(v) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không có access_token trong phản hồi (các khóa: {})", token_answer_keys(&v)))),
                     Err(e) => kit::toast(ctx, kit::Kind::Error, format!("Token request failed: {e}")),
                 }
             }
@@ -1001,7 +1002,11 @@ impl Api {
             }
             if out.copy_filled {
                 ctx.copy_text(gen_code(&spec, "cURL"));
-                kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+                if uses_secret_vars(&self.tabs[i].req, &auth, &vars) {
+                    kit::toast(&ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép cURL với giá trị biến; lệnh có chứa giá trị của biến bí mật"));
+                } else {
+                    kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép cURL với giá trị biến của môi trường đang dùng"));
+                }
             }
             if out.send {
                 self.send(&ctx, i);
@@ -2273,6 +2278,20 @@ fn load_error_ui(ui: &mut egui::Ui, p: &Palette, err: Option<&str>) {
     ui.add_space(4.0);
 }
 
+/// The access token of an OAuth token answer: access_token, accessToken or token.
+fn token_of(v: &Value) -> Option<String> {
+    ["access_token", "accessToken", "token"].iter().find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// The top-level keys of a token answer (never its values), for the error message.
+fn token_answer_keys(v: &Value) -> String {
+    match v.as_object() {
+        Some(o) if !o.is_empty() => o.keys().take(12).cloned().collect::<Vec<_>>().join(", "),
+        Some(_) => "{}".into(),
+        None => crate::i18n::t("không phải JSON").into(),
+    }
+}
+
 /// A runner row that failed: an HTTP / network error or a failing test.
 fn row_failed(r: &RunRow) -> bool {
     r.error || r.tests.iter().any(|t| !t.1)
@@ -2605,14 +2624,33 @@ fn path_to<'a>(items: &'a [Value], id: &str, acc: &mut Vec<&'a Value>) -> bool {
     false
 }
 
+/// Marks a variable as secret inside the variables map (Postman's `type: "secret"`). The mark
+/// is a key no `{{name}}` can spell, so sending ignores it.
+const SECRET_MARK: &str = "\u{1}secret:";
+
 fn add_kv(map: &mut HashMap<String, String>, rows: &Value) {
     for r in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if r["enabled"].as_bool() != Some(false) {
             if let Some(k) = r["key"].as_str().filter(|k| !k.is_empty()) {
-                map.entry(k.to_string()).or_insert_with(|| r["value"].as_str().unwrap_or("").to_string());
+                if !map.contains_key(k) {
+                    map.insert(k.to_string(), r["value"].as_str().unwrap_or("").to_string());
+                    if r["type"].as_str() == Some("secret") {
+                        map.insert(format!("{SECRET_MARK}{k}"), String::new());
+                    }
+                }
             }
         }
     }
+}
+
+/// Whether `{{name}}` is a secret variable (shown as •••• on screen).
+fn is_secret_var(vars: &HashMap<String, String>, name: &str) -> bool {
+    vars.contains_key(&format!("{SECRET_MARK}{name}"))
+}
+
+/// Whether a request (or its auth) uses a secret variable.
+fn uses_secret_vars(req: &Value, auth: &Value, vars: &HashMap<String, String>) -> bool {
+    used_vars(&req.to_string()).iter().chain(used_vars(&auth.to_string()).iter()).any(|n| is_secret_var(vars, n))
 }
 
 /// Variables in Relay's order: environment, collection, globals.
@@ -2759,7 +2797,11 @@ fn vars_hover(resp: egui::Response, s: &str, vars: &HashMap<String, String>, p: 
 
 /// `{{name}}` and its value, or that nothing defines it.
 fn var_line(ui: &mut egui::Ui, p: &Palette, n: &str, vars: &HashMap<String, String>) {
-    let v = if n.starts_with('$') { Some("(generated when sent)".to_string()) } else { vars.get(n).map(|v| if v.chars().count() > 200 { format!("{}…", v.chars().take(200).collect::<String>()) } else { v.clone() }) };
+    let v = if n.starts_with('$') {
+        Some("(generated when sent)".to_string())
+    } else if is_secret_var(vars, n) && vars.contains_key(n) {
+        Some(crate::i18n::t("•••• (biến bí mật)").to_string())
+    } else { vars.get(n).map(|v| if v.chars().count() > 200 { format!("{}…", v.chars().take(200).collect::<String>()) } else { v.clone() }) };
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{{{{{n}}}}}")).monospace().color(if v.is_some() { p.accent } else { RED }));
         ui.label(RichText::new(v.unwrap_or_else(|| "not defined in the active environment, collection or globals".into())).monospace().color(p.fg2));
@@ -2814,6 +2856,11 @@ fn used_vars(s: &str) -> Vec<String> {
 /// Fills the `{{variables}}` that are defined (nested ones too); generated (`{{$guid}}`) and
 /// unknown ones stay as written, so a preview does not change on every frame.
 fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
+    fill_known_with(s, vars, false)
+}
+
+/// `fill_known`; with `mask`, secret variables show as •••• instead of their value.
+fn fill_known_with(s: &str, vars: &HashMap<String, String>, mask: bool) -> String {
     let mut cur = s.to_string();
     for _ in 0..4 {
         let mut out = String::with_capacity(cur.len());
@@ -2829,6 +2876,10 @@ fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
             };
             let name = after[..j].trim();
             match vars.get(name).filter(|_| !name.starts_with('$')) {
+                Some(_) if mask && is_secret_var(vars, name) => {
+                    out.push_str(crate::apix::MASK);
+                    changed = true;
+                }
                 Some(v) => {
                     out.push_str(v);
                     changed = true;
@@ -2848,14 +2899,19 @@ fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
 
 /// The URL with its variables and :path variables filled in, when that differs from what is typed.
 fn url_preview(req: &Value, vars: &HashMap<String, String>) -> Option<String> {
+    url_preview_with(req, vars, false)
+}
+
+/// The filled URL; with `mask`, secret variables show as ••••.
+fn url_preview_with(req: &Value, vars: &HashMap<String, String>, mask: bool) -> Option<String> {
     let raw = req["url"].as_str().unwrap_or("");
     if !raw.contains("{{") && !raw.contains("/:") {
         return None;
     }
-    let mut url = fill_known(raw, vars);
+    let mut url = fill_known_with(raw, vars, mask);
     for pv in req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         if let (Some(k), Some(v)) = (pv["key"].as_str().filter(|k| !k.is_empty()), pv["value"].as_str().filter(|v| !v.is_empty())) {
-            url = url.replace(&format!(":{k}"), &fill_known(v, vars));
+            url = url.replace(&format!(":{k}"), &fill_known_with(v, vars, mask));
         }
     }
     (url != raw).then_some(url)
@@ -3029,11 +3085,13 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         }
     });
     curl_modal(ui, p, t);
-    if let Some(filled) = url_preview(&t.req, vars) {
-        let r = ui.add(egui::Label::new(RichText::new(format!("→ {filled}")).monospace().size(11.5).color(p.fg3)).truncate().sense(egui::Sense::click()));
+    if let (Some(filled), Some(shown)) = (url_preview(&t.req, vars), url_preview_with(&t.req, vars, true)) {
+        let secret = filled != shown;
+        let r = ui.add(egui::Label::new(RichText::new(format!("→ {shown}")).monospace().size(11.5).color(p.fg3)).truncate().sense(egui::Sense::click()));
         if r.on_hover_text(crate::i18n::t("URL sau khi điền biến · bấm để sao chép")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             ui.ctx().copy_text(filled);
-            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép URL đã điền biến"));
+            let msg = if secret { crate::i18n::t("Đã sao chép URL đã điền biến (gồm giá trị bí mật)") } else { crate::i18n::t("Đã sao chép URL đã điền biến") };
+            kit::toast(ui.ctx(), kit::Kind::Ok, msg);
         }
     }
     let unknown = crate::apix::unresolved_vars(spec);
@@ -4028,7 +4086,7 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
                 }
                 let mut s = r[key].as_str().unwrap_or("").to_string();
                 let font = if k == 3 { egui::TextStyle::Body } else { egui::TextStyle::Monospace };
-                let hide = mask && k == 2 && crate::apix::is_secret_key(r["key"].as_str().unwrap_or(""));
+                let hide = mask && k == 2 && (r["type"].as_str() == Some("secret") || crate::apix::is_secret_key(r["key"].as_str().unwrap_or("")));
                 let has_var = k != 3 && !hide && vars.is_some() && s.contains("{{");
                 let font_id = font.resolve(ui.style());
                 let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(var_job(buf.as_str(), vm, p, font_id.clone())));
@@ -5687,6 +5745,33 @@ mod curl_tests {
         assert_eq!(compare_pair(&hist, 30, 10), Some((2, 0)));
         assert_eq!(compare_pair(&hist, 10, 20), None);
         assert_eq!(compare_pair(&hist, 10, 10), None);
+    }
+
+    #[test]
+    fn secret_variables_and_token_answers() {
+        let st = json!({ "activeEnv": "e", "environments": [{ "id": "e", "values": [
+            { "key": "tok", "value": "s3cr3t", "type": "secret", "enabled": true },
+            { "key": "host", "value": "api.test", "enabled": true }] }],
+            "globals": [{ "key": "tok", "value": "global", "enabled": true }, { "key": "g", "value": "x", "type": "secret" }] });
+        let vars = variables(&st, None);
+        assert_eq!(vars.get("tok").map(String::as_str), Some("s3cr3t"));
+        assert!(is_secret_var(&vars, "tok") && is_secret_var(&vars, "g") && !is_secret_var(&vars, "host"));
+        let req = json!({ "url": "https://{{host}}/a?k={{tok}}" });
+        assert_eq!(url_preview(&req, &vars).as_deref(), Some("https://api.test/a?k=s3cr3t"));
+        assert_eq!(url_preview_with(&req, &vars, true).as_deref(), Some("https://api.test/a?k=••••"));
+        assert!(uses_secret_vars(&req, &json!({}), &vars));
+        assert!(!uses_secret_vars(&json!({ "url": "{{host}}" }), &json!({}), &vars));
+        assert!(uses_secret_vars(&json!({ "url": "{{host}}" }), &json!({ "bearer": { "token": "{{g}}" } }), &vars));
+        // The mark never resolves as a variable when sending.
+        assert_eq!(resolve("{{host}}", &vars), "api.test");
+        assert_eq!(token_of(&json!({ "access_token": "a" })).as_deref(), Some("a"));
+        assert_eq!(token_of(&json!({ "accessToken": "b" })).as_deref(), Some("b"));
+        assert_eq!(token_of(&json!({ "token": "c", "access_token": "" })).as_deref(), Some("c"));
+        assert_eq!(token_of(&json!({ "error": "invalid_client" })), None);
+        let keys = token_answer_keys(&json!({ "error": "invalid_client", "error_description": "secret stuff" }));
+        assert_eq!(keys, "error, error_description");
+        assert!(!keys.contains("secret stuff"));
+        assert_eq!(token_answer_keys(&Value::Null), "không phải JSON");
     }
 
     #[test]
