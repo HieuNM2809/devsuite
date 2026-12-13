@@ -5,7 +5,8 @@
 //! Reading, decoding and parsing run on a worker thread, and so do filtering + sorting, the column
 //! statistics and the conversions: one job of each kind at a time, the newest request winning. The
 //! grid paints only the rows and columns in view, so 100k rows scroll like 100. The table sits
-//! behind an `Arc`: a job reads a snapshot while edits go on (copy on write).
+//! behind an `Arc`: a job reads a snapshot while edits go on (copy on write). Block selection,
+//! undo / redo, find and replace and saving back to the file (on a worker) work the same at 100k rows.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -48,15 +49,20 @@ const SAMPLE: &str = "id,name,city,joined,score,active\n\
 
 const KEYS_HELP: &str = "Phím tắt\n\
 Ctrl+O   Mở file\n\
-Ctrl+V   Dán bảng mới (khi chưa có bảng) hoặc dán vào ô đang chọn\n\
+Ctrl+S / Ctrl+Shift+S   Lưu bảng vào file / Lưu thành file khác\n\
+Ctrl+V   Dán bảng mới (khi chưa có bảng) hoặc dán vào ô đang chọn (thêm dòng nếu cần)\n\
 Ctrl+F   Lọc dòng\n\
+Ctrl+H   Tìm và thay thế trong các dòng đang hiện\n\
 Mũi tên, Tab, PgUp/PgDn, Home/End   Di chuyển giữa các ô\n\
+Ctrl+mũi tên, Ctrl+Home/End   Tới mép bảng\n\
+Shift+di chuyển, Shift+nhấp, kéo chuột   Chọn vùng; Ctrl+A chọn tất cả\n\
+Nhấp số dòng   Chọn cả dòng\n\
 Enter, F2 hoặc gõ phím   Sửa ô (Enter lưu, Esc huỷ)\n\
-Delete   Xoá nội dung ô\n\
-Ctrl+C   Sao chép ô\n\
-Ctrl+Z   Hoàn tác\n\
+Delete   Xoá nội dung ô / vùng chọn\n\
+Ctrl+C / Ctrl+X   Sao chép / cắt ô hoặc vùng chọn (TSV, dán được vào Excel)\n\
+Ctrl+Z / Ctrl+Y   Hoàn tác / làm lại\n\
 Ctrl+Enter   Nạp văn bản nguồn vào bảng\n\
-Ctrl+S   Lưu kết quả chuyển đổi\n\
+Ctrl+S (tab Chuyển đổi)   Lưu kết quả chuyển đổi\n\
 Ctrl+Shift+C   Sao chép kết quả chuyển đổi\n\
 Nhấp tiêu đề cột để sắp xếp; kéo mép tiêu đề để đổi độ rộng, nhấp đúp để vừa khít";
 
@@ -153,6 +159,12 @@ pub fn detect_delimiter(text: &str) -> u8 {
 /// breaks and doubled quotes. Lines are LF or CRLF. Blank lines are skipped. A stray quote inside
 /// an unquoted field is kept as is.
 pub fn parse_records(text: &str, d: u8) -> Vec<Vec<String>> {
+    parse_records_opt(text, d, false)
+}
+
+/// `parse_records`, but with `keep_blank` a blank line is a record with one empty field (a paste
+/// from a spreadsheet column with empty cells must keep its rows in place).
+pub fn parse_records_opt(text: &str, d: u8, keep_blank: bool) -> Vec<Vec<String>> {
     fn take(f: &mut Vec<u8>) -> String {
         let s = String::from_utf8_lossy(f).into_owned();
         f.clear();
@@ -190,7 +202,7 @@ pub fn parse_records(text: &str, d: u8) -> Vec<Vec<String>> {
                 i += 1;
             }
             row.push(take(&mut field));
-            if row.len() == 1 && row[0].is_empty() && !quoted {
+            if row.len() == 1 && row[0].is_empty() && !quoted && !keep_blank {
                 row.clear();
             } else {
                 width = width.max(row.len());
@@ -320,6 +332,78 @@ pub fn contains_ci(hay: &str, needle_lower: &str) -> bool {
         n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
     } else {
         hay.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// How many bytes at the start of `h` match `needle` (lower-case chars), ignoring case; None when
+/// it does not start with it.
+fn match_ci_at(h: &str, needle: &[char]) -> Option<usize> {
+    let mut k = 0;
+    for (o, c) in h.char_indices() {
+        if k == needle.len() {
+            return Some(o);
+        }
+        for l in c.to_lowercase() {
+            if k >= needle.len() || needle[k] != l {
+                return None;
+            }
+            k += 1;
+        }
+    }
+    (k == needle.len()).then_some(h.len())
+}
+
+/// `hay` with every occurrence of `needle_lower` (already lower-case), in any case, replaced by
+/// `rep`; None when it holds none.
+pub fn replace_ci(hay: &str, needle_lower: &str, rep: &str) -> Option<String> {
+    if needle_lower.is_empty() || !contains_ci(hay, needle_lower) {
+        return None;
+    }
+    let needle: Vec<char> = needle_lower.chars().collect();
+    let mut out = String::with_capacity(hay.len() + rep.len());
+    let (mut i, mut last, mut any) = (0usize, 0usize, false);
+    while i < hay.len() {
+        match match_ci_at(&hay[i..], &needle) {
+            Some(n) if n > 0 => {
+                out.push_str(&hay[last..i]);
+                out.push_str(rep);
+                i += n;
+                last = i;
+                any = true;
+            }
+            _ => i += hay[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    if !any {
+        return None;
+    }
+    out.push_str(&hay[last..]);
+    Some(out)
+}
+
+/// What the status bar says about a block of cells: how many are filled, and the count, sum and
+/// mean of those that are numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub filled: usize,
+    pub nums: usize,
+    pub sum: f64,
+}
+
+impl Summary {
+    pub fn add(&mut self, s: &str) {
+        if s.trim().is_empty() {
+            return;
+        }
+        self.filled += 1;
+        if let Some(v) = parse_num(s) {
+            self.nums += 1;
+            self.sum += v;
+        }
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.nums > 0).then(|| self.sum / self.nums as f64)
     }
 }
 
@@ -1251,6 +1335,17 @@ fn auto_widths(t: &Table) -> Vec<f32> {
         .collect()
 }
 
+/// The delimiter to save with: Tab for a .tsv / .tab file, a comma for a .csv file that was
+/// tab-separated, otherwise the table's own.
+pub fn save_delim(path: &Path, cur: u8) -> u8 {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "tsv" | "tab" => b'\t',
+        "csv" if cur == b'\t' => b',',
+        _ => cur,
+    }
+}
+
 fn push_recent(list: &mut Vec<String>, path: &str) {
     list.retain(|p| !p.eq_ignore_ascii_case(path));
     list.insert(0, path.to_string());
@@ -1341,16 +1436,21 @@ enum Tab {
     Export,
 }
 
-/// A change that Ctrl+Z can take back.
+/// A change as kept on the undo (and redo) stack: applying it takes the change back, and
+/// `State::apply` returns the op that takes that back in turn.
 #[derive(Debug)]
 enum Op {
     Cell { r: usize, c: usize, old: String },
     Cells(Vec<(usize, usize, String)>),
     Header { c: usize, old: String },
-    InsRow { at: usize },
-    DelRow { at: usize, vpos: Option<usize>, data: Vec<String> },
+    /// Rows put in at these indices (ascending).
+    InsRows(Vec<usize>),
+    /// Rows taken out: index, view position and data (ascending by index).
+    DelRows(Vec<(usize, Option<usize>, Vec<String>)>),
     InsCol { at: usize },
     DelCol { at: usize, header: String, data: Vec<String>, width: f32 },
+    /// Several ops done in this order as one step.
+    Batch(Vec<Op>),
 }
 
 /// An action waiting for the confirmation dialog (or run at once when nothing would be lost).
@@ -1361,7 +1461,23 @@ enum Pending {
     Blank,
     Reparse,
     Clear,
-    DelCol(usize),
+    /// Column and how many of its cells hold data.
+    DelCol(usize, usize),
+}
+
+/// A table written to a file: where, the text, its delimiter, and the data revision and undo
+/// depth it was taken at.
+struct SaveDone {
+    path: PathBuf,
+    text: Arc<String>,
+    delim: u8,
+    rev: u64,
+    undo_len: usize,
+}
+
+struct SaveJob {
+    gen: u64,
+    rx: Receiver<Result<SaveDone, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1393,6 +1509,8 @@ enum Act {
     InsCol(usize),
     DelCol(usize),
     ClearCell,
+    CopySel,
+    Paste,
 }
 
 struct Loaded {
@@ -1402,6 +1520,9 @@ struct Loaded {
     name: String,
     path: Option<PathBuf>,
     ms: u128,
+    /// The file began with a UTF-8 BOM / used CRLF line breaks (kept when saving back).
+    bom: bool,
+    crlf: bool,
 }
 
 struct ViewJob {
@@ -1443,6 +1564,8 @@ pub struct State {
     rev: u64,
     srev: u64,
     vrev: u64,
+    /// Bumps each time a new table is put in (a save that ends after that leaves it alone).
+    gen: u64,
     /// The filter and sort asked for, the ones the view reflects, and when the ask last changed.
     spec: Spec,
     applied: Option<Spec>,
@@ -1463,19 +1586,34 @@ pub struct State {
     src_err: Option<String>,
     tab: Tab,
     widths: Vec<f32>,
-    /// Selected cell: data row and column.
+    /// Selected cell (the cursor): data row and column.
     sel: Option<(usize, usize)>,
+    /// The other corner of a block selection (Shift+arrows, Shift+click, drag, Ctrl+A).
+    anchor: Option<(usize, usize)>,
     edit: Option<Edit>,
     edit_buf: String,
     edit_focus: bool,
     menu: Option<Menu>,
     undo: Vec<Op>,
+    redo: Vec<Op>,
+    save_job: Option<SaveJob>,
+    /// The loaded file had a BOM / CRLF line breaks.
+    src_bom: bool,
+    src_crlf: bool,
+    /// Find and replace: shown, and the replacement text (the filter text is what is found).
+    show_replace: bool,
+    replace_with: String,
+    /// The block summary in the status bar, for (rev, vrev, sel, anchor).
+    sum_cache: Option<((u64, u64, Option<(usize, usize)>, Option<(usize, usize)>), Option<Summary>)>,
+    /// A mouse drag is selecting a block.
+    drag_sel: bool,
     dirty: bool,
     /// Undo depth at the last load or save (usize::MAX: unknown).
     clean_len: usize,
     reveal: bool,
     pending: Option<Pending>,
-    paste_wait: Option<f64>,
+    /// A paste asked for by a button (when, and whether into the cells rather than as a new table).
+    paste_wait: Option<(f64, bool)>,
     opts: OutOpts,
     recent: Vec<String>,
     saved: Saved,
@@ -1497,6 +1635,7 @@ impl State {
             rev: 0,
             srev: 0,
             vrev: 0,
+            gen: 0,
             spec: Spec::default(),
             applied: Some(Spec::default()),
             spec_at: 0.0,
@@ -1517,11 +1656,20 @@ impl State {
             tab: Tab::Grid,
             widths: Vec::new(),
             sel: None,
+            anchor: None,
             edit: None,
             edit_buf: String::new(),
             edit_focus: false,
             menu: None,
             undo: Vec::new(),
+            redo: Vec::new(),
+            save_job: None,
+            src_bom: false,
+            src_crlf: false,
+            show_replace: false,
+            replace_with: String::new(),
+            sum_cache: None,
+            drag_sel: false,
             dirty: false,
             clean_len: 0,
             reveal: false,
@@ -1538,16 +1686,49 @@ impl State {
     }
 
     fn busy(&self) -> bool {
-        self.load_job.is_some() || self.view_job.is_some() || self.stats_job.is_some() || self.out_job.is_some()
+        self.load_job.is_some() || self.view_job.is_some() || self.stats_job.is_some() || self.out_job.is_some() || self.save_job.is_some()
     }
 
     fn tbl(&mut self) -> &mut Table {
         Arc::make_mut(&mut self.table)
     }
 
+    /// Where data row `r` is shown. O(1) while the view is unsorted and unfiltered.
+    fn vpos_of(&self, r: usize) -> Option<usize> {
+        if self.view.get(r).is_some_and(|&x| x as usize == r) {
+            return Some(r);
+        }
+        self.view.iter().position(|&v| v as usize == r)
+    }
+
     fn sel_vpos(&self) -> Option<(usize, usize)> {
         let (r, c) = self.sel?;
-        self.view.iter().position(|&v| v as usize == r).map(|vp| (vp, c))
+        self.vpos_of(r).map(|vp| (vp, c))
+    }
+
+    /// The selected block as view rows and columns (first, last), inclusive; one cell without a
+    /// block selection.
+    fn sel_range(&self) -> Option<(usize, usize, usize, usize)> {
+        let (vp, c) = self.sel_vpos()?;
+        let cols = self.table.cols();
+        if c >= cols {
+            return None;
+        }
+        match self.anchor.and_then(|(ar, ac)| self.vpos_of(ar).map(|av| (av, ac.min(cols - 1)))) {
+            Some((av, ac)) => Some((vp.min(av), vp.max(av), c.min(ac), c.max(ac))),
+            None => Some((vp, vp, c, c)),
+        }
+    }
+
+    /// Whether more than one cell is selected.
+    fn has_block(&self) -> bool {
+        self.sel_range().is_some_and(|(v0, v1, c0, c1)| v0 != v1 || c0 != c1)
+    }
+
+    /// Selects one cell (dropping a block selection).
+    fn select(&mut self, r: usize, c: usize) {
+        self.sel = Some((r, c));
+        self.anchor = None;
     }
 
     fn persist(&mut self) {
@@ -1582,13 +1763,19 @@ impl State {
         self.rev += 1;
         self.srev += 1;
         self.vrev += 1;
+        self.gen += 1;
         self.widths = auto_widths(&self.table);
         self.sel = None;
+        self.anchor = None;
         self.edit = None;
         self.menu = None;
         self.undo.clear();
+        self.redo.clear();
+        self.sum_cache = None;
         self.dirty = false;
         self.clean_len = 0;
+        self.src_bom = false;
+        self.src_crlf = false;
         self.name = name;
         self.path = path;
         self.delim = delim;
@@ -1612,6 +1799,8 @@ impl State {
         }
         let (rows, cols) = (l.table.rows.len(), l.table.cols());
         self.set_table(l.table, l.name, l.path, Some(l.raw), l.delim, l.ms);
+        self.src_bom = l.bom;
+        self.src_crlf = l.crlf;
         if self.tab == Tab::Source {
             self.tab = Tab::Grid;
         }
@@ -1633,7 +1822,11 @@ impl State {
             }
             let bytes = std::fs::read(&path).map_err(|e| err(e.to_string()))?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Ok(build(Arc::new(decode_bytes(bytes)), forced, header, name, Some(path), t0))
+            // A UTF-16 file is written back as UTF-8, with a BOM so Excel still reads it right.
+            let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+            let mut l = build(Arc::new(decode_bytes(bytes)), forced, header, name, Some(path), t0);
+            l.bom = bom;
+            Ok(l)
         }));
     }
 
@@ -1656,7 +1849,7 @@ impl State {
     /// Runs `p`, after asking first when it would drop unsaved edits.
     fn guard(&mut self, ctx: &egui::Context, p: Pending) {
         let ask = match &p {
-            Pending::DelCol(_) => true,
+            Pending::DelCol(..) => true,
             _ => self.dirty,
         };
         if ask {
@@ -1688,7 +1881,7 @@ impl State {
                 self.set_table(Table::default(), String::new(), None, None, b',', 0);
                 self.src.clear();
             }
-            Pending::DelCol(c) => self.delete_col_now(ctx, c),
+            Pending::DelCol(c, _) => self.delete_col_now(ctx, c),
         }
     }
 
@@ -1770,6 +1963,82 @@ impl State {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(j) = &self.save_job {
+            match j.rx.try_recv() {
+                Ok(res) => {
+                    let gen = j.gen;
+                    self.save_job = None;
+                    match res {
+                        Ok(done) => self.saved_table(ctx, gen, done),
+                        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được file: {e}"))),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.save_job = None;
+                    kit::toast(ctx, kit::Kind::Error, t("Lỗi khi lưu file"));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// A save of the table finished: it now belongs to that file and, unless it changed while
+    /// being written, has nothing unsaved.
+    fn saved_table(&mut self, ctx: &egui::Context, gen: u64, d: SaveDone) {
+        let name = file_name(&d.path.to_string_lossy());
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name}")));
+        if gen != self.gen {
+            return;
+        }
+        push_recent(&mut self.recent, &d.path.to_string_lossy());
+        self.name = name;
+        self.path = Some(d.path);
+        self.delim = d.delim;
+        self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
+        self.raw = Some(d.text);
+        self.clean_len = d.undo_len;
+        self.dirty = d.rev != self.rev && self.undo.len() != self.clean_len;
+        if !self.dirty {
+            self.clean_len = self.undo.len();
+        }
+    }
+
+    /// Writes the whole table (every row, in its own order, whatever the filter) as CSV / TSV on a
+    /// worker thread: over the file it came from, or where the user picks (`save_as`, or no file
+    /// yet). The file's delimiter, line breaks and BOM are kept.
+    fn save_table(&mut self, ctx: &egui::Context, save_as: bool) {
+        if !self.has_data() {
+            return;
+        }
+        if self.save_job.is_some() {
+            kit::toast(ctx, kit::Kind::Info, t("Đang lưu…"));
+            return;
+        }
+        self.commit_edit();
+        let path = match (&self.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "table".into());
+                let ext = if self.delim == b'\t' { "tsv" } else { "csv" };
+                let mut d = rfd::FileDialog::new().set_title(t("Lưu bảng thành file")).set_file_name(format!("{stem}.{ext}")).add_filter("CSV", &["csv"]).add_filter("TSV", &["tsv", "tab"]).add_filter(t("Tất cả file"), &["*"]);
+                if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).or_else(|| self.recent.first().and_then(|r| Path::new(r).parent())) {
+                    d = d.set_directory(dir);
+                }
+                let Some(p) = d.save_file() else { return };
+                p
+            }
+        };
+        let delim = save_delim(&path, self.delim);
+        let (tbl, header, crlf, bom) = (self.table.clone(), self.header, self.src_crlf, self.src_bom);
+        let (rev, undo_len) = (self.rev, self.undo.len());
+        let rx = spawn(ctx, "csv-save", move || {
+            let rows: Vec<u32> = (0..tbl.rows.len() as u32).collect();
+            let text = to_csv(&tbl, &rows, delim, header, crlf);
+            let data: Cow<str> = if bom { Cow::Owned(format!("\u{feff}{text}")) } else { Cow::Borrowed(text.as_str()) };
+            crate::theme::write_atomic(&path, &data)?;
+            Ok(SaveDone { path, text: Arc::new(text), delim, rev, undo_len })
+        });
+        self.save_job = Some(SaveJob { gen: self.gen, rx });
     }
 
     fn out_key_now(&self) -> OutKey {
@@ -1816,13 +2085,23 @@ impl State {
 
     // ----- edits -----
 
+    /// Records a new change: it drops whatever could be redone.
     fn push(&mut self, op: Op) {
+        if self.clean_len != usize::MAX && self.undo.len() < self.clean_len {
+            // The saved state was on the redo branch, which is gone now.
+            self.clean_len = usize::MAX;
+        }
+        self.redo.clear();
+        self.push_undo(op);
+        self.dirty = true;
+    }
+
+    fn push_undo(&mut self, op: Op) {
         self.undo.push(op);
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
             self.clean_len = if self.clean_len > 0 && self.clean_len != usize::MAX { self.clean_len - 1 } else { usize::MAX };
         }
-        self.dirty = true;
     }
 
     fn set_cell_raw(&mut self, r: usize, c: usize, v: String) -> String {
@@ -1834,57 +2113,132 @@ impl State {
         std::mem::replace(&mut row[c], v)
     }
 
-    /// Puts `data` in as row `at`, and at view position `vpos` (None: not shown, e.g. filtered).
-    fn insert_row_raw(&mut self, at: usize, vpos: Option<usize>, mut data: Vec<String>) {
+    /// Puts rows in, in one pass: each `(at, vpos, data)` with `at` its index and `vpos` its view
+    /// position (None: not shown, e.g. filtered out) once all of them are in, ascending by `at`.
+    /// Returns the indices the rows got.
+    fn insert_rows_raw(&mut self, mut items: Vec<(usize, Option<usize>, Vec<String>)>) -> Vec<usize> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        items.sort_by_key(|x| x.0);
         let w = self.table.cols();
-        data.resize(w, String::new());
-        let at = at.min(self.table.rows.len());
-        self.tbl().rows.insert(at, data);
+        let t = self.tbl();
+        let old = std::mem::take(&mut t.rows);
+        let mut map: Vec<u32> = Vec::with_capacity(old.len());
+        let mut rows = Vec::with_capacity(old.len() + items.len());
+        let mut it = old.into_iter();
+        let mut shown: Vec<(usize, u32)> = Vec::new();
+        let mut ats = Vec::with_capacity(items.len());
+        for (at, vpos, mut data) in items {
+            while rows.len() < at {
+                let Some(r) = it.next() else { break };
+                map.push(rows.len() as u32);
+                rows.push(r);
+            }
+            data.resize(w, String::new());
+            ats.push(rows.len());
+            if let Some(vp) = vpos {
+                shown.push((vp, rows.len() as u32));
+            }
+            rows.push(data);
+        }
+        for r in it {
+            map.push(rows.len() as u32);
+            rows.push(r);
+        }
+        t.rows = rows;
         let v = Arc::make_mut(&mut self.view);
         for x in v.iter_mut() {
-            if *x as usize >= at {
-                *x += 1;
+            *x = map[*x as usize];
+        }
+        if !shown.is_empty() {
+            shown.sort_by_key(|x| x.0);
+            let old = std::mem::take(v);
+            let mut nv = Vec::with_capacity(old.len() + shown.len());
+            let mut it = old.into_iter();
+            for (vp, r) in shown {
+                while nv.len() < vp {
+                    let Some(x) = it.next() else { break };
+                    nv.push(x);
+                }
+                nv.push(r);
             }
+            nv.extend(it);
+            *v = nv;
         }
-        if let Some(vp) = vpos {
-            let vp = vp.min(v.len());
-            v.insert(vp, at as u32);
-        }
-        if let Some((r, _)) = &mut self.sel {
-            if *r >= at {
-                *r += 1;
+        let remap = |s: &mut Option<(usize, usize)>| {
+            if let Some((r, _)) = s {
+                match map.get(*r) {
+                    Some(&n) => *r = n as usize,
+                    None => *s = None,
+                }
             }
-        }
+        };
+        remap(&mut self.sel);
+        remap(&mut self.anchor);
         self.rev += 1;
         self.srev += 1;
         self.vrev += 1;
+        ats
     }
 
-    fn remove_row_raw(&mut self, at: usize) -> (Vec<String>, Option<usize>) {
-        let data = self.tbl().rows.remove(at);
+    /// Takes rows out in one pass; returns them as `(at, vpos, data)`, ascending by `at`, ready
+    /// for `insert_rows_raw` to put back. The selection moves to the row that takes its place on
+    /// screen.
+    fn remove_rows_raw(&mut self, ats: &[usize]) -> Vec<(usize, Option<usize>, Vec<String>)> {
+        let n = self.table.rows.len();
+        let mut gone = vec![false; n];
+        let mut any = false;
+        for &a in ats {
+            if a < n {
+                gone[a] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return Vec::new();
+        }
+        let sel_vp = self.sel_vpos();
+        let mut vpos: HashMap<usize, usize> = HashMap::new();
+        for (i, &x) in self.view.iter().enumerate() {
+            if gone[x as usize] {
+                vpos.insert(x as usize, i);
+            }
+        }
+        let mut map: Vec<Option<u32>> = Vec::with_capacity(n);
+        let mut out = Vec::new();
+        let t = self.tbl();
+        let old = std::mem::take(&mut t.rows);
+        let mut rows = Vec::with_capacity(n);
+        for (i, r) in old.into_iter().enumerate() {
+            if gone[i] {
+                map.push(None);
+                out.push((i, vpos.get(&i).copied(), r));
+            } else {
+                map.push(Some(rows.len() as u32));
+                rows.push(r);
+            }
+        }
+        t.rows = rows;
         let v = Arc::make_mut(&mut self.view);
-        let vpos = v.iter().position(|&x| x as usize == at);
-        if let Some(i) = vpos {
-            v.remove(i);
-        }
+        let before_sel = sel_vp.map(|(vp, _)| v[..vp].iter().filter(|&&x| !gone[x as usize]).count());
+        v.retain(|&x| !gone[x as usize]);
         for x in v.iter_mut() {
-            if *x as usize > at {
-                *x -= 1;
-            }
+            *x = map[*x as usize].unwrap_or(0);
         }
-        // The selection moves to the row that took its place on screen.
         if let Some((r, c)) = self.sel {
-            if r == at {
-                let next = vpos.and_then(|i| v.get(i).or_else(|| i.checked_sub(1).and_then(|j| v.get(j)))).map(|&x| x as usize);
-                self.sel = next.map(|r| (r, c));
-            } else if r > at {
-                self.sel = Some((r - 1, c));
-            }
+            self.sel = match map.get(r).copied().flatten() {
+                Some(nr) => Some((nr as usize, c)),
+                None => before_sel.and_then(|i| v.get(i).or_else(|| v.last())).map(|&x| (x as usize, c)),
+            };
+        }
+        if let Some((r, c)) = self.anchor {
+            self.anchor = map.get(r).copied().flatten().map(|nr| (nr as usize, c));
         }
         self.rev += 1;
         self.srev += 1;
         self.vrev += 1;
-        (data, vpos)
+        out
     }
 
     fn shift_cols(&mut self, at: usize, insert: bool) {
@@ -1921,6 +2275,7 @@ impl State {
                 *c = (*c).min(self.table.cols().saturating_sub(1));
             }
         }
+        self.anchor = None;
         if self.table.cols() == 0 {
             self.sel = None;
         }
@@ -1973,6 +2328,7 @@ impl State {
         self.commit_edit();
         self.edit_buf = initial.unwrap_or_else(|| self.table.cell(r, c).to_string());
         self.edit = Some(Edit::Cell(r, c));
+        self.anchor = None;
         self.edit_focus = true;
         self.reveal = true;
     }
@@ -2013,45 +2369,79 @@ impl State {
         self.edit_buf.clear();
     }
 
+    /// Applies an undo / redo op and returns the op that takes it back.
+    fn apply(&mut self, op: Op) -> Op {
+        match op {
+            Op::Cell { r, c, old } => {
+                let cur = self.set_cell_raw(r, c, old);
+                self.select(r, c);
+                Op::Cell { r, c, old: cur }
+            }
+            Op::Cells(v) => {
+                let first = v.first().map(|x| (x.0, x.1));
+                let mut inv = Vec::with_capacity(v.len());
+                for (r, c, old) in v.into_iter().rev() {
+                    let cur = self.set_cell_raw(r, c, old);
+                    inv.push((r, c, cur));
+                }
+                inv.reverse();
+                if let Some((r, c)) = first {
+                    self.select(r, c);
+                }
+                Op::Cells(inv)
+            }
+            Op::Header { c, old } => {
+                let cur = std::mem::replace(&mut self.tbl().headers[c], old);
+                self.rev += 1;
+                Op::Header { c, old: cur }
+            }
+            Op::InsRows(ats) => Op::DelRows(self.remove_rows_raw(&ats)),
+            Op::DelRows(items) => {
+                let c = self.sel.map_or(0, |s| s.1);
+                let ats = self.insert_rows_raw(items);
+                if let Some(&r) = ats.first() {
+                    self.select(r, c);
+                }
+                Op::InsRows(ats)
+            }
+            Op::InsCol { at } => {
+                let (header, data, width) = self.remove_col_raw(at);
+                Op::DelCol { at, header, data, width }
+            }
+            Op::DelCol { at, header, data, width } => {
+                self.insert_col_raw(at, header, Some(data), width);
+                let r = self.sel.map_or(0, |s| s.0);
+                self.select(r, at);
+                Op::InsCol { at }
+            }
+            Op::Batch(v) => {
+                // Done first to last, so taken back last to first; the inverse redoes them in order.
+                let inv: Vec<Op> = v.into_iter().rev().map(|op| self.apply(op)).collect();
+                Op::Batch(inv)
+            }
+        }
+    }
+
     fn undo_last(&mut self, ctx: &egui::Context) {
         self.commit_edit();
         let Some(op) = self.undo.pop() else {
             kit::toast(ctx, kit::Kind::Info, t("Không còn gì để hoàn tác"));
             return;
         };
-        match op {
-            Op::Cell { r, c, old } => {
-                self.set_cell_raw(r, c, old);
-                self.sel = Some((r, c));
-            }
-            Op::Cells(v) => {
-                let first = v.first().map(|x| (x.0, x.1));
-                for (r, c, old) in v.into_iter().rev() {
-                    self.set_cell_raw(r, c, old);
-                }
-                self.sel = first;
-            }
-            Op::Header { c, old } => {
-                self.tbl().headers[c] = old;
-                self.rev += 1;
-            }
-            Op::InsRow { at } => {
-                self.remove_row_raw(at);
-            }
-            Op::DelRow { at, vpos, data } => {
-                self.insert_row_raw(at, vpos, data);
-                let c = self.sel.map_or(0, |s| s.1);
-                self.sel = Some((at, c));
-            }
-            Op::InsCol { at } => {
-                self.remove_col_raw(at);
-            }
-            Op::DelCol { at, header, data, width } => {
-                self.insert_col_raw(at, header, Some(data), width);
-                let r = self.sel.map_or(0, |s| s.0);
-                self.sel = Some((r, at));
-            }
-        }
+        let inv = self.apply(op);
+        self.redo.push(inv);
+        self.dirty = self.undo.len() != self.clean_len;
+        self.reveal = true;
+    }
+
+    fn redo_last(&mut self, ctx: &egui::Context) {
+        self.commit_edit();
+        let Some(op) = self.redo.pop() else {
+            kit::toast(ctx, kit::Kind::Info, t("Không còn gì để làm lại"));
+            return;
+        };
+        let inv = self.apply(op);
+        self.push_undo(inv);
         self.dirty = self.undo.len() != self.clean_len;
         self.reveal = true;
     }
@@ -2073,7 +2463,9 @@ impl State {
         self.stats.clear();
         self.stats_key = None;
         self.sel = None;
+        self.anchor = None;
         self.undo.clear();
+        self.redo.clear();
         self.clean_len = if self.dirty { usize::MAX } else { 0 };
         self.rev += 1;
         self.srev += 1;
@@ -2092,23 +2484,27 @@ impl State {
             }
             None => (self.table.rows.len(), self.view.len(), 0),
         };
-        self.insert_row_raw(at, Some(vpos), Vec::new());
-        self.push(Op::InsRow { at });
-        self.rev += 1;
-        self.sel = Some((at, c));
+        let ats = self.insert_rows_raw(vec![(at, Some(vpos), Vec::new())]);
+        self.push(Op::InsRows(ats));
+        self.select(at, c);
         self.reveal = true;
     }
 
+    /// Deletes the selected row, or every row of the selected block.
     fn delete_row(&mut self, ctx: &egui::Context) {
         self.commit_edit();
-        let Some((r, _)) = self.sel else { return };
-        if r >= self.table.rows.len() {
+        let Some((v0, v1, _, _)) = self.sel_range() else { return };
+        let ats: Vec<usize> = self.view[v0..=v1].iter().map(|&x| x as usize).collect();
+        let first = ats.iter().min().copied().unwrap_or(0);
+        let items = self.remove_rows_raw(&ats);
+        if items.is_empty() {
             return;
         }
-        let (data, vpos) = self.remove_row_raw(r);
-        self.push(Op::DelRow { at: r, vpos, data });
+        let n = items.len();
+        self.push(Op::DelRows(items));
         self.reveal = true;
-        kit::toast(ctx, kit::Kind::Info, tf(format!("Đã xoá dòng {} (Ctrl+Z để hoàn tác)", r + 1)));
+        let msg = if n == 1 { tf(format!("Đã xoá dòng {} (Ctrl+Z để hoàn tác)", first + 1)) } else { tf(format!("Đã xoá {} dòng (Ctrl+Z để hoàn tác)", fmt_count(n))) };
+        kit::toast(ctx, kit::Kind::Info, msg);
     }
 
     fn insert_col(&mut self, at: usize) {
@@ -2134,7 +2530,7 @@ impl State {
         self.commit_edit();
         let filled = self.table.rows.iter().filter(|r| r.get(c).is_some_and(|s| !s.trim().is_empty())).count();
         if filled > 0 {
-            self.guard(ctx, Pending::DelCol(c));
+            self.guard(ctx, Pending::DelCol(c, filled));
         } else {
             self.delete_col_now(ctx, c);
         }
@@ -2149,26 +2545,41 @@ impl State {
         self.push(Op::DelCol { at: c, header, data, width });
     }
 
-    /// Pastes a block of text (TSV from a spreadsheet, CSV, or one value) from the selected cell,
-    /// overwriting cells down and right within the table.
+    /// Pastes a block of text (TSV from a spreadsheet, CSV, or one value) at the selected cell,
+    /// overwriting cells down and right; rows past the end are added. One value pasted over a
+    /// selected block fills the whole block.
     fn paste_cells(&mut self, ctx: &egui::Context, s: &str) {
-        let Some((vp, c0)) = self.sel_vpos() else { return };
+        let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
         self.commit_edit();
         let text = s.trim_end_matches(['\n', '\r']);
-        let recs = if text.contains('\t') {
-            parse_records(text, b'\t')
+        let mut recs = if text.contains('\t') {
+            parse_records_opt(text, b'\t', true)
         } else if text.contains('\n') {
-            parse_records(text, detect_delimiter(text))
+            parse_records_opt(text, detect_delimiter(text), true)
         } else {
             vec![vec![text.to_string()]]
         };
+        if recs.len() == 1 && recs[0].len() == 1 && (v0 != v1 || c0 != c1) {
+            let v = recs[0][0].clone();
+            recs = vec![vec![v; c1 - c0 + 1]; v1 - v0 + 1];
+        }
         let cols = self.table.cols();
+        let mut ops = Vec::new();
+        // Rows that run past the end of the view go in as new rows at the end of the table.
+        let extra = (v0 + recs.len()).saturating_sub(self.view.len());
+        if extra > 0 {
+            let (n, vn) = (self.table.rows.len(), self.view.len());
+            let ats = self.insert_rows_raw((0..extra).map(|i| (n + i, Some(vn + i), Vec::new())).collect());
+            ops.push(Op::InsRows(ats));
+        }
         let mut batch = Vec::new();
+        let mut cut_cols = false;
         for (i, rec) in recs.into_iter().enumerate() {
-            let Some(&r) = self.view.get(vp + i) else { break };
+            let Some(&r) = self.view.get(v0 + i) else { break };
             for (j, v) in rec.into_iter().enumerate() {
                 let c = c0 + j;
                 if c >= cols {
+                    cut_cols = true;
                     break;
                 }
                 if self.table.cell(r as usize, c) != v {
@@ -2177,15 +2588,79 @@ impl State {
                 }
             }
         }
-        if batch.is_empty() {
+        let n = batch.len();
+        if !batch.is_empty() {
+            ops.push(Op::Cells(batch));
+        }
+        if ops.is_empty() {
             return;
         }
-        let n = batch.len();
-        self.push(Op::Cells(batch));
-        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dán vào {n} ô")));
+        self.push(if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) });
+        let mut msg = if extra > 0 { tf(format!("Đã dán vào {} ô, thêm {} dòng", fmt_count(n), fmt_count(extra))) } else { tf(format!("Đã dán vào {} ô", fmt_count(n))) };
+        if cut_cols {
+            msg.push_str(t(" (bỏ phần thừa bên phải bảng)"));
+        }
+        kit::toast(ctx, kit::Kind::Ok, msg);
     }
 
-    fn move_sel(&mut self, dr: i32, dc: i32) {
+    /// Empties every cell of the selected block (one undo step).
+    fn clear_sel(&mut self) {
+        let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
+        self.commit_edit();
+        let mut batch = Vec::new();
+        for vi in v0..=v1 {
+            let r = self.view[vi] as usize;
+            for c in c0..=c1 {
+                if !self.table.cell(r, c).is_empty() {
+                    let old = self.set_cell_raw(r, c, String::new());
+                    batch.push((r, c, old));
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.push(Op::Cells(batch));
+        }
+    }
+
+    /// The selected block as TSV (one cell: its text as is).
+    fn sel_text(&self) -> Option<String> {
+        let (v0, v1, c0, c1) = self.sel_range()?;
+        let r0 = self.view[v0] as usize;
+        if v0 == v1 && c0 == c1 {
+            return Some(self.table.cell(r0, c0).to_string());
+        }
+        let mut out = String::with_capacity((v1 - v0 + 1) * (c1 - c0 + 1) * 8);
+        for vi in v0..=v1 {
+            let r = self.view[vi] as usize;
+            csv_line((c0..=c1).map(|c| self.table.cell(r, c)), c1 - c0 + 1, b'\t', "\n", &mut out);
+        }
+        Some(out)
+    }
+
+    fn copy_sel(&self, ctx: &egui::Context) {
+        let Some(text) = self.sel_text() else { return };
+        let msg = if self.has_block() { tf(format!("Đã sao chép {} ô (TSV)", fmt_count(self.sel_cells()))) } else { t("Đã sao chép ô").to_string() };
+        ctx.copy_text(text);
+        kit::toast(ctx, kit::Kind::Ok, msg);
+    }
+
+    fn sel_cells(&self) -> usize {
+        self.sel_range().map_or(0, |(v0, v1, c0, c1)| (v1 - v0 + 1) * (c1 - c0 + 1))
+    }
+
+    /// Selects every shown cell.
+    fn select_all(&mut self) {
+        let (n, cols) = (self.view.len(), self.table.cols());
+        if n == 0 || cols == 0 {
+            return;
+        }
+        self.commit_edit();
+        self.anchor = Some((self.view[0] as usize, 0));
+        self.sel = Some((self.view[n - 1] as usize, cols - 1));
+    }
+
+    /// Moves the cursor; `extend` grows the block selection instead of dropping it.
+    fn move_sel(&mut self, dr: i32, dc: i32, extend: bool) {
         let n = self.view.len();
         let cols = self.table.cols();
         if n == 0 || cols == 0 {
@@ -2203,8 +2678,56 @@ impl State {
             vp -= 1;
         }
         vp = (vp + dr as i64).clamp(0, n as i64 - 1);
-        self.sel = Some((self.view[vp as usize] as usize, c.clamp(0, cols as i64 - 1) as usize));
+        self.jump_sel(vp as usize, c.clamp(0, cols as i64 - 1) as usize, extend);
+    }
+
+    /// Puts the cursor on view row `vp`, column `c`; `extend` grows the block selection.
+    fn jump_sel(&mut self, vp: usize, c: usize, extend: bool) {
+        let (n, cols) = (self.view.len(), self.table.cols());
+        if n == 0 || cols == 0 {
+            return;
+        }
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = self.sel;
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.sel = Some((self.view[vp.min(n - 1)] as usize, c.min(cols - 1)));
         self.reveal = true;
+    }
+
+    /// Replaces the filter text (any case) with `replace_with` in the shown rows, in the filtered
+    /// column or all of them. One undo step; returns how many cells changed.
+    fn replace_all(&mut self) -> usize {
+        self.commit_edit();
+        let needle = self.spec.query.trim().to_lowercase();
+        if needle.is_empty() {
+            return 0;
+        }
+        let cols = self.table.cols();
+        let (c0, c1) = match self.spec.col {
+            Some(c) if c < cols => (c, c + 1),
+            _ => (0, cols),
+        };
+        let rep = self.replace_with.clone();
+        let view = self.view.clone();
+        let mut batch = Vec::new();
+        for &r in view.iter() {
+            let r = r as usize;
+            for c in c0..c1 {
+                if let Some(v) = replace_ci(self.table.cell(r, c), &needle, &rep) {
+                    let old = self.set_cell_raw(r, c, v);
+                    batch.push((r, c, old));
+                }
+            }
+        }
+        let n = batch.len();
+        if n > 0 {
+            self.push(Op::Cells(batch));
+        }
+        n
     }
 
     fn cycle_sort(&mut self, c: usize) {
@@ -2262,7 +2785,7 @@ impl State {
                 Act::Commit(dr, dc) => {
                     self.commit_edit();
                     if dr != 0 || dc != 0 {
-                        self.move_sel(dr, dc);
+                        self.move_sel(dr, dc, false);
                     }
                     ctx.memory_mut(|m| m.request_focus(grid_id()));
                 }
@@ -2290,13 +2813,12 @@ impl State {
                 Act::DelRow => self.delete_row(&ctx),
                 Act::InsCol(at) => self.insert_col(at),
                 Act::DelCol(c) => self.delete_col(&ctx, c),
-                Act::ClearCell => {
-                    if let Some((r, c)) = self.sel {
-                        if !self.table.cell(r, c).is_empty() {
-                            let old = self.set_cell_raw(r, c, String::new());
-                            self.push(Op::Cell { r, c, old });
-                        }
-                    }
+                Act::ClearCell => self.clear_sel(),
+                Act::CopySel => self.copy_sel(&ctx),
+                Act::Paste => {
+                    self.paste_wait = Some((ctx.input(|i| i.time), true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2323,25 +2845,47 @@ impl State {
             self.tab = Tab::Grid;
             ctx.memory_mut(|m| m.request_focus(filter_id()));
         }
-        if free && self.edit.is_none() && !self.undo.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
-            self.undo_last(ctx);
+        let (cmd, shift) = (egui::Modifiers::COMMAND, egui::Modifiers::SHIFT);
+        if free && self.edit.is_none() {
+            // Most specific first: Ctrl+Shift+Z would also match Ctrl+Z.
+            if ctx.input_mut(|i| i.consume_key(cmd | shift, Key::Z) || i.consume_key(cmd, Key::Y)) {
+                if !self.redo.is_empty() {
+                    self.redo_last(ctx);
+                }
+            } else if ctx.input_mut(|i| i.consume_key(cmd, Key::Z)) && !self.undo.is_empty() {
+                self.undo_last(ctx);
+            }
         }
-        if self.tab == Tab::Source && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter)) {
+        if self.tab == Tab::Source && ctx.input_mut(|i| i.consume_key(cmd, Key::Enter)) {
             self.load_src(ctx);
         }
         if self.tab == Tab::Export {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+            if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
                 self.save_output(ctx);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)) {
+            if ctx.input_mut(|i| i.consume_key(cmd | shift, Key::C)) {
                 self.copy_output(ctx);
             }
+        } else if self.has_data() && self.tab != Tab::Source {
+            if ctx.input_mut(|i| i.consume_key(cmd | shift, Key::S)) {
+                self.save_table(ctx, true);
+            } else if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
+                self.save_table(ctx, false);
+            }
+            if ctx.input_mut(|i| i.consume_key(cmd, Key::H)) {
+                self.commit_edit();
+                self.tab = Tab::Grid;
+                self.show_replace = !self.show_replace;
+                if self.show_replace {
+                    ctx.memory_mut(|m| m.request_focus(filter_id()));
+                }
+            }
         }
-        let waiting = self.paste_wait.is_some_and(|t0| now - t0 < 3.0);
-        if !waiting {
+        let waiting = self.paste_wait.filter(|(t0, _)| now - t0 < 3.0);
+        if waiting.is_none() {
             self.paste_wait = None;
         }
-        if waiting || (free && self.tab != Tab::Source && self.edit.is_none()) {
+        if waiting.is_some() || (free && self.tab != Tab::Source && self.edit.is_none()) {
             let pasted = ctx.input_mut(|i| {
                 let mut got = None;
                 i.events.retain(|e| match e {
@@ -2355,7 +2899,8 @@ impl State {
             });
             if let Some(s) = pasted {
                 self.paste_wait = None;
-                if waiting || !self.has_data() {
+                let into_cells = waiting.is_some_and(|w| w.1);
+                if !self.has_data() || (waiting.is_some() && !into_cells) {
                     self.guard(ctx, Pending::Text(Arc::new(s), t("Dán từ clipboard").to_string()));
                 } else if self.sel.is_some() {
                     self.paste_cells(ctx, &s);
@@ -2367,6 +2912,7 @@ impl State {
     }
 
     /// Arrow keys, Tab, paging, editing and copying while the grid has the keyboard focus.
+    /// Shift with a move key grows a block selection; Ctrl+arrow jumps to the edge.
     fn grid_keys(&mut self, ctx: &egui::Context) {
         let n = self.view.len();
         let cols = self.table.cols();
@@ -2374,48 +2920,82 @@ impl State {
             return;
         }
         if self.sel_vpos().is_none() {
-            self.sel = Some((self.view[0] as usize, 0));
+            self.select(self.view[0] as usize, 0);
         }
         let page = ((ctx.content_rect().height() / ROW_H) as i32 - 4).max(1);
-        let none = egui::Modifiers::NONE;
-        let cmd = egui::Modifiers::COMMAND;
-        let mut mv: Option<(i32, i32, bool)> = None;
-        let mut jump: Option<(Option<usize>, Option<usize>)> = None;
-        let (mut edit, mut clear, mut copy) = (false, false, false);
+        let (none, cmd, shift) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND, egui::Modifiers::SHIFT);
+        // (rows, cols, Tab-like wrap) moves and (view row, column) jumps, each with "extend".
+        let mut mv: Option<(i32, i32, bool, bool)> = None;
+        let mut jump: Option<(Option<usize>, Option<usize>, bool)> = None;
+        let (mut edit, mut clear, mut copy, mut cut, mut all) = (false, false, false, false, false);
         let mut typed: Option<String> = None;
         ctx.input_mut(|i| {
-            if i.consume_key(none, Key::ArrowUp) {
-                mv = Some((-1, 0, false));
-            } else if i.consume_key(none, Key::ArrowDown) {
-                mv = Some((1, 0, false));
-            } else if i.consume_key(none, Key::ArrowLeft) {
-                mv = Some((0, -1, false));
-            } else if i.consume_key(none, Key::ArrowRight) {
-                mv = Some((0, 1, false));
-            } else if i.consume_key(egui::Modifiers::SHIFT, Key::Tab) {
-                mv = Some((0, -1, true));
+            // Shifted and Ctrl variants first: a plain pattern also matches an extra Shift.
+            for (m, ext) in [(cmd | shift, true), (cmd, false)] {
+                if jump.is_some() {
+                    break;
+                }
+                jump = if i.consume_key(m, Key::ArrowUp) {
+                    Some((Some(0), None, ext))
+                } else if i.consume_key(m, Key::ArrowDown) {
+                    Some((Some(n - 1), None, ext))
+                } else if i.consume_key(m, Key::ArrowLeft) {
+                    Some((None, Some(0), ext))
+                } else if i.consume_key(m, Key::ArrowRight) {
+                    Some((None, Some(cols - 1), ext))
+                } else if i.consume_key(m, Key::Home) {
+                    Some((Some(0), Some(0), ext))
+                } else if i.consume_key(m, Key::End) {
+                    Some((Some(n - 1), Some(cols - 1), ext))
+                } else {
+                    None
+                };
+            }
+            if jump.is_some() {
+            } else if i.consume_key(cmd, Key::A) {
+                all = true;
+            } else if i.consume_key(shift, Key::Tab) {
+                mv = Some((0, -1, true, false));
             } else if i.consume_key(none, Key::Tab) {
-                mv = Some((0, 1, true));
-            } else if i.consume_key(none, Key::PageUp) {
-                mv = Some((-page, 0, false));
-            } else if i.consume_key(none, Key::PageDown) {
-                mv = Some((page, 0, false));
-            } else if i.consume_key(cmd, Key::Home) {
-                jump = Some((Some(0), Some(0)));
-            } else if i.consume_key(cmd, Key::End) {
-                jump = Some((Some(n - 1), Some(cols - 1)));
-            } else if i.consume_key(none, Key::Home) {
-                jump = Some((None, Some(0)));
-            } else if i.consume_key(none, Key::End) {
-                jump = Some((None, Some(cols - 1)));
-            } else if i.consume_key(none, Key::Enter) || i.consume_key(none, Key::F2) {
-                edit = true;
-            } else if i.consume_key(none, Key::Delete) || i.consume_key(none, Key::Backspace) {
-                clear = true;
+                mv = Some((0, 1, true, false));
+            } else {
+                for (m, ext) in [(shift, true), (none, false)] {
+                    if mv.is_some() || jump.is_some() {
+                        break;
+                    }
+                    if i.consume_key(m, Key::ArrowUp) {
+                        mv = Some((-1, 0, false, ext));
+                    } else if i.consume_key(m, Key::ArrowDown) {
+                        mv = Some((1, 0, false, ext));
+                    } else if i.consume_key(m, Key::ArrowLeft) {
+                        mv = Some((0, -1, false, ext));
+                    } else if i.consume_key(m, Key::ArrowRight) {
+                        mv = Some((0, 1, false, ext));
+                    } else if i.consume_key(m, Key::PageUp) {
+                        mv = Some((-page, 0, false, ext));
+                    } else if i.consume_key(m, Key::PageDown) {
+                        mv = Some((page, 0, false, ext));
+                    } else if i.consume_key(m, Key::Home) {
+                        jump = Some((None, Some(0), ext));
+                    } else if i.consume_key(m, Key::End) {
+                        jump = Some((None, Some(cols - 1), ext));
+                    }
+                }
+                if mv.is_none() && jump.is_none() {
+                    if i.consume_key(none, Key::Enter) || i.consume_key(none, Key::F2) {
+                        edit = true;
+                    } else if i.consume_key(none, Key::Delete) || i.consume_key(none, Key::Backspace) {
+                        clear = true;
+                    }
+                }
             }
             i.events.retain(|e| match e {
                 egui::Event::Copy => {
                     copy = true;
+                    false
+                }
+                egui::Event::Cut => {
+                    cut = true;
                     false
                 }
                 egui::Event::Text(s) if typed.is_none() && !s.chars().any(char::is_control) => {
@@ -2425,38 +3005,31 @@ impl State {
                 _ => true,
             });
         });
-        if let Some((dr, dc, wrap)) = mv {
+        if let Some((dr, dc, wrap, ext)) = mv {
             // Arrow keys stop at the edge; Tab wraps to the next (or previous) row.
             let (_, c) = self.sel_vpos().unwrap_or((0, 0));
             let at_edge = (dc > 0 && c + 1 >= cols) || (dc < 0 && c == 0);
             if !at_edge || wrap {
-                self.move_sel(dr, dc);
+                self.move_sel(dr, dc, ext);
             }
         }
-        if let Some((row, col)) = jump {
+        if let Some((row, col, ext)) = jump {
             let (vp, c) = self.sel_vpos().unwrap_or((0, 0));
-            let vp = row.unwrap_or(vp).min(n - 1);
-            self.sel = Some((self.view[vp] as usize, col.unwrap_or(c).min(cols - 1)));
-            self.reveal = true;
+            self.jump_sel(row.unwrap_or(vp), col.unwrap_or(c), ext);
+        }
+        if all {
+            self.select_all();
         }
         if edit {
             self.begin_edit(None);
         } else if let Some(s) = typed {
             self.begin_edit(Some(s));
         }
-        if clear {
-            if let Some((r, c)) = self.sel {
-                if !self.table.cell(r, c).is_empty() {
-                    let old = self.set_cell_raw(r, c, String::new());
-                    self.push(Op::Cell { r, c, old });
-                }
-            }
+        if copy || cut {
+            self.copy_sel(ctx);
         }
-        if copy {
-            if let Some((r, c)) = self.sel {
-                ctx.copy_text(self.table.cell(r, c).to_string());
-                kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép ô"));
-            }
+        if clear || cut {
+            self.clear_sel();
         }
     }
 
@@ -2489,8 +3062,13 @@ impl State {
             Ok(()) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name}")));
-                self.dirty = false;
-                self.clean_len = self.undo.len();
+                // Only a CSV of every row with its header keeps all the edits; a filtered subset,
+                // JSON, SQL and the like do not count as saving the table.
+                let whole = self.opts.fmt == Fmt::Csv && (!self.opts.only_view || self.view.len() == self.table.rows.len()) && (self.opts.csv_header || !self.header);
+                if whole && key.rev == self.rev {
+                    self.dirty = false;
+                    self.clean_len = self.undo.len();
+                }
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được file: {e}"))),
         }
@@ -2569,12 +3147,27 @@ impl State {
                 }
             }
             if kit::btn(ui, p, "copy", t("Dán")).on_hover_text(t("Dán bảng từ clipboard, thay bảng hiện tại  (Ctrl+V)")).clicked() {
-                self.paste_wait = Some(ctx.input(|i| i.time));
+                self.paste_wait = Some((ctx.input(|i| i.time), false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 ctx.request_repaint();
             }
-            if self.has_data() && kit::btn(ui, p, "x", t("Đóng")).on_hover_text(t("Đóng bảng hiện tại")).clicked() {
-                self.guard(ctx, Pending::Clear);
+            if self.has_data() {
+                let tip = match &self.path {
+                    Some(path) => tf(format!("Lưu bảng vào {}  (Ctrl+S)", path.display())),
+                    None => t("Lưu bảng thành file CSV / TSV  (Ctrl+S)").to_string(),
+                };
+                let busy = self.save_job.is_some();
+                let save = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "save", if busy { t("Đang lưu…") } else { t("Lưu") })).inner;
+                if save.on_hover_text(tip).clicked() {
+                    self.save_table(ctx, false);
+                }
+                let save_as = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "save", t("Lưu thành…"))).inner;
+                if save_as.on_hover_text(t("Lưu bảng ra file khác  (Ctrl+Shift+S)")).clicked() {
+                    self.save_table(ctx, true);
+                }
+                if kit::btn(ui, p, "x", t("Đóng")).on_hover_text(t("Đóng bảng hiện tại")).clicked() {
+                    self.guard(ctx, Pending::Clear);
+                }
             }
             let _ = kit::icon_btn(ui, p, "help", t(KEYS_HELP));
         });
@@ -2612,6 +3205,9 @@ impl State {
                 self.spec.query.clear();
                 self.spec_at = -1.0;
             }
+            if kit::icon_btn_on(ui, p, "swap", t("Tìm và thay thế  (Ctrl+H)"), self.show_replace).clicked() {
+                self.show_replace = !self.show_replace;
+            }
             let mut col = self.spec.col;
             let label = match col {
                 Some(c) => self.table.headers.get(c).map_or_else(|| t("Mọi cột").to_string(), |h| short(h, 18)),
@@ -2642,7 +3238,7 @@ impl State {
             }
             let has_sel = self.sel.is_some();
             let del_row = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá dòng"))).inner;
-            if del_row.on_hover_text(t("Xoá dòng đang chọn")).clicked() {
+            if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).clicked() {
                 self.delete_row(ctx);
             }
             let del_col = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá cột"))).inner;
@@ -2655,6 +3251,46 @@ impl State {
             if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).clicked() {
                 self.undo_last(ctx);
             }
+            let redo = ui.add_enabled_ui(!self.redo.is_empty(), |ui| kit::btn(ui, p, "refresh", t("Làm lại"))).inner;
+            if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).clicked() {
+                self.redo_last(ctx);
+            }
+        });
+        if self.show_replace {
+            self.replace_bar(ui, p, ctx);
+        }
+    }
+
+    /// Find (the filter text) and replace in the shown rows.
+    fn replace_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let w = (ui.available_width() * 0.4).clamp(140.0, 260.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.replace_with)
+                    .hint_text(t("Thay bằng…"))
+                    .desired_width(w)
+                    .min_size(egui::vec2(0.0, 30.0))
+                    .align(egui::Align2::LEFT_CENTER),
+            );
+            let query = self.spec.query.trim().to_string();
+            let ready = self.applied.as_ref() == Some(&self.spec);
+            let can = !query.is_empty() && ready && !self.view.is_empty();
+            let b = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "swap", t("Thay tất cả"))).inner;
+            if b.on_hover_text(t("Thay chữ đang lọc (không phân biệt hoa thường) trong các dòng đang hiện; Ctrl+Z để hoàn tác")).clicked() {
+                let n = self.replace_all();
+                if n == 0 {
+                    kit::toast(ctx, kit::Kind::Info, t("Không có ô nào để thay"));
+                } else {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã thay trong {} ô (Ctrl+Z để hoàn tác)", fmt_count(n))));
+                }
+            }
+            let scope = match self.spec.col.and_then(|c| self.table.headers.get(c)) {
+                Some(h) => tf(format!("Tìm “{}” trong cột {}", short(&query, 24), short(h, 18))),
+                None => tf(format!("Tìm “{}” trong mọi cột", short(&query, 24))),
+            };
+            let hint = if query.is_empty() { t("Gõ chữ cần tìm vào ô lọc phía trên").to_string() } else { scope };
+            ui.label(RichText::new(hint).color(p.fg3));
         });
     }
 
@@ -2778,7 +3414,7 @@ impl State {
             self.pick(ctx);
         }
         if paste {
-            self.paste_wait = Some(ctx.input(|i| i.time));
+            self.paste_wait = Some((ctx.input(|i| i.time), false));
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ctx.request_repaint();
         }
@@ -2864,10 +3500,20 @@ impl State {
             let scr = vp.translate(origin.to_vec2());
             let clip = ui.clip_rect();
             let painter = ui.painter().clone();
-            let resp = ui.interact(scr, gid, Sense::click());
+            let resp = ui.interact(scr, gid, Sense::click_and_drag());
             let cell_rect = |vi: usize, c: usize| egui::Rect::from_min_size(egui::pos2(origin.x + xs[c], origin.y + HEAD_H + vi as f32 * ROW_H), Vec2::new(xs[c + 1] - xs[c], ROW_H));
+            let shift_held = ui.input(|i| i.modifiers.shift);
+            // The cell under a point, clamped into the table (for drags that leave the view).
+            let cell_at = |pos: egui::Pos2| -> (usize, usize) {
+                let lx = pos.x - origin.x;
+                let ly = pos.y - origin.y;
+                let c = xs.partition_point(|&x| x <= lx).saturating_sub(1).min(cols.saturating_sub(1));
+                let v = ((ly - HEAD_H) / ROW_H).floor().max(0.0) as usize;
+                (v.min(n.saturating_sub(1)), c)
+            };
 
-            // Clicks: header sorts, gutter selects the row, a cell selects (double click edits).
+            // Clicks: header sorts, gutter selects the row, a cell selects (double click edits);
+            // Shift+click and dragging select a block.
             if resp.clicked() || resp.secondary_clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let in_head = pos.y < scr.top() + HEAD_H;
@@ -2888,13 +3534,73 @@ impl State {
                     } else if let Some(vi) = row {
                         self.commit_edit();
                         let r = self.view[vi] as usize;
-                        let c = col.or(self.sel.map(|s| s.1)).unwrap_or(0).min(cols.saturating_sub(1));
-                        self.sel = Some((r, c));
+                        let in_block = self.sel_range().is_some_and(|(v0, v1, c0, c1)| (v0..=v1).contains(&vi) && col.is_none_or(|c| (c0..=c1).contains(&c)));
+                        if secondary && in_block {
+                            // A right click inside the block keeps it, for its menu.
+                        } else if in_gut {
+                            // The row number selects the whole row (Shift: down to it).
+                            let last = cols.saturating_sub(1);
+                            if shift_held && self.sel.is_some() {
+                                let keep = self.anchor.or(self.sel).map(|(ar, _)| ar);
+                                self.anchor = keep.map(|ar| (ar, last));
+                            } else {
+                                self.anchor = Some((r, last));
+                            }
+                            self.sel = Some((r, 0));
+                        } else {
+                            let c = col.or(self.sel.map(|s| s.1)).unwrap_or(0).min(cols.saturating_sub(1));
+                            if shift_held && !secondary && self.sel.is_some() {
+                                if self.anchor.is_none() {
+                                    self.anchor = self.sel;
+                                }
+                                self.sel = Some((r, c));
+                            } else {
+                                self.select(r, c);
+                            }
+                        }
                         if secondary {
-                            self.menu = if col.is_some() { Some(Menu::Cell(r, c)) } else { None };
+                            let c = col.or(self.sel.map(|s| s.1)).unwrap_or(0).min(cols.saturating_sub(1));
+                            self.menu = Some(Menu::Cell(self.sel.map_or(r, |s| s.0), self.sel.map_or(c, |s| s.1)));
                         }
                     }
                     resp.request_focus();
+                }
+            }
+            if n > 0 && cols > 0 {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if pos.y >= scr.top() + HEAD_H && pos.x >= scr.left() + gut {
+                            self.commit_edit();
+                            let (v, c) = cell_at(pos);
+                            if !(shift_held && self.sel.is_some()) {
+                                self.select(self.view[v] as usize, c);
+                            }
+                            self.drag_sel = true;
+                            resp.request_focus();
+                        }
+                    }
+                }
+                if self.drag_sel && resp.dragged_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let (v, c) = cell_at(pos);
+                        if self.anchor.is_none() {
+                            self.anchor = self.sel;
+                        }
+                        let target = Some((self.view[v] as usize, c));
+                        if self.sel != target {
+                            self.sel = target;
+                        }
+                        // Past the edge of the view: scroll along.
+                        if !scr.shrink2(Vec2::new(0.0, HEAD_H / 2.0)).contains(pos) {
+                            reveal = true;
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.drag_sel = false;
+                    if self.anchor == self.sel {
+                        self.anchor = None;
+                    }
                 }
             }
             if resp.double_clicked() {
@@ -2907,6 +3613,7 @@ impl State {
             let _ = resp.context_menu(|ui| self.menu_ui(ui, &mut acts));
 
             let sel_v = self.sel_vpos();
+            let block = self.sel_range().filter(|(v0, v1, c0, c1)| v0 != v1 || c0 != c1);
             let r0 = ((vp.min.y - HEAD_H).max(0.0) / ROW_H) as usize;
             let r1 = (((vp.max.y - HEAD_H).max(0.0) / ROW_H).ceil() as usize + 1).min(n);
             let c0 = xs.partition_point(|&x| x <= vp.min.x + gut).saturating_sub(1).min(cols);
@@ -2920,10 +3627,16 @@ impl State {
                 let r = self.view[vi] as usize;
                 let y = origin.y + HEAD_H + vi as f32 * ROW_H;
                 let row_rect = egui::Rect::from_min_max(egui::pos2(origin.x + gut, y), egui::pos2(origin.x + x_end, y + ROW_H));
-                if sel_v.is_some_and(|s| s.0 == vi) {
+                if block.is_none() && sel_v.is_some_and(|s| s.0 == vi) {
                     painter.rect_filled(row_rect, 0.0, kit::accent_bg(p));
                 } else if vi % 2 == 1 {
                     painter.rect_filled(row_rect, 0.0, zebra);
+                }
+                if let Some((v0, v1, bc0, bc1)) = block {
+                    if (v0..=v1).contains(&vi) {
+                        let br = egui::Rect::from_min_max(egui::pos2(origin.x + xs[bc0], y), egui::pos2(origin.x + xs[bc1 + 1], y + ROW_H));
+                        painter.rect_filled(br, 0.0, kit::accent_bg(p));
+                    }
                 }
                 let row = self.table.rows.get(r);
                 for c in c0..c1 {
@@ -2942,6 +3655,16 @@ impl State {
                 }
                 painter.hline(row_rect.x_range(), y + ROW_H - 0.5, Stroke::new(1.0, line));
             }
+            if let Some((v0, v1, bc0, bc1)) = block {
+                // The block's outline, cut to the rows in view (it may span 100k rows).
+                let (a, b) = (v0.max(r0.saturating_sub(1)), v1.min(r1));
+                if a <= b {
+                    let top = origin.y + HEAD_H + a as f32 * ROW_H;
+                    let bot = origin.y + HEAD_H + (b + 1) as f32 * ROW_H;
+                    let br = egui::Rect::from_min_max(egui::pos2(origin.x + xs[bc0], top), egui::pos2(origin.x + xs[bc1 + 1], bot));
+                    painter.rect_stroke(br, 0.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                }
+            }
             if let Some((sv, sc)) = sel_v {
                 if sc < cols {
                     let cell = cell_rect(sv, sc);
@@ -2957,7 +3680,7 @@ impl State {
 
             // The cell editor.
             if let Some(Edit::Cell(er, ec)) = self.edit {
-                let evp = self.view.iter().position(|&v| v as usize == er);
+                let evp = self.vpos_of(er);
                 if let Some(evi) = evp.filter(|v| (r0..r1).contains(v)).filter(|_| ec < cols) {
                     let cell = cell_rect(evi, ec);
                     let te = egui::TextEdit::singleline(&mut self.edit_buf)
@@ -3015,7 +3738,7 @@ impl State {
             for vi in r0..r1 {
                 let y = origin.y + HEAD_H + vi as f32 * ROW_H;
                 let rr = egui::Rect::from_min_size(egui::pos2(gx, y), Vec2::new(gut, ROW_H));
-                let is_sel = sel_v.is_some_and(|s| s.0 == vi);
+                let is_sel = sel_v.is_some_and(|s| s.0 == vi) || block.is_some_and(|b| (b.0..=b.1).contains(&vi));
                 let num = (self.view[vi] as usize + 1).to_string();
                 painter.text(egui::pos2(rr.right() - 8.0, rr.center().y), egui::Align2::RIGHT_CENTER, num, nfont.clone(), if is_sel { p.accent } else { p.fg3 });
                 painter.hline(rr.x_range(), y + ROW_H - 0.5, Stroke::new(1.0, line));
@@ -3063,10 +3786,16 @@ impl State {
         match self.menu {
             Some(Menu::Cell(r, c)) => {
                 item(ui, t("Sửa ô  (F2)"), Act::EditCell);
-                item(ui, t("Xoá nội dung ô  (Delete)"), Act::ClearCell);
+                let block = self.has_block();
+                item(ui, if block { t("Xoá nội dung vùng chọn  (Delete)") } else { t("Xoá nội dung ô  (Delete)") }, Act::ClearCell);
                 ui.separator();
-                item(ui, t("Sao chép ô  (Ctrl+C)"), Act::CopyCell(r, c));
+                if block {
+                    item(ui, t("Sao chép vùng chọn (TSV)  (Ctrl+C)"), Act::CopySel);
+                } else {
+                    item(ui, t("Sao chép ô  (Ctrl+C)"), Act::CopyCell(r, c));
+                }
                 item(ui, t("Sao chép dòng (TSV)"), Act::CopyRow(r));
+                item(ui, t("Dán vào đây  (Ctrl+V)"), Act::Paste);
                 let v = self.table.cell(r, c).to_string();
                 if !v.trim().is_empty() {
                     item(ui, t("Lọc theo giá trị này"), Act::FilterBy(c, v));
@@ -3074,7 +3803,9 @@ impl State {
                 ui.separator();
                 item(ui, t("Chèn dòng phía trên"), Act::InsRow(false));
                 item(ui, t("Chèn dòng phía dưới"), Act::InsRow(true));
-                item(ui, t("Xoá dòng"), Act::DelRow);
+                let rows = self.sel_range().map_or(1, |(v0, v1, _, _)| v1 - v0 + 1);
+                let del = if rows > 1 { tf(format!("Xoá {} dòng đã chọn", fmt_count(rows))) } else { t("Xoá dòng").to_string() };
+                item(ui, &del, Act::DelRow);
                 ui.separator();
                 item(ui, t("Chèn cột bên trái"), Act::InsCol(c));
                 item(ui, t("Chèn cột bên phải"), Act::InsCol(c + 1));
@@ -3150,6 +3881,7 @@ impl State {
         if let Some(c) = goto {
             let r = self.sel.map(|s| s.0).or_else(|| self.view.first().map(|&x| x as usize));
             self.sel = r.map(|r| (r, c));
+            self.anchor = None;
             self.reveal = true;
             self.tab = Tab::Grid;
         }
@@ -3205,6 +3937,29 @@ impl State {
         });
     }
 
+    /// Count / sum / mean of the selected block, cached until the data or the selection changes;
+    /// None for a block too big to add up on every change (over `SUM_MAX` cells).
+    fn block_summary(&mut self) -> Option<Summary> {
+        const SUM_MAX: usize = 200_000;
+        let key = (self.rev, self.vrev, self.sel, self.anchor);
+        if let Some((k, s)) = &self.sum_cache {
+            if *k == key {
+                return s.clone();
+            }
+        }
+        let s = self.sel_range().filter(|(v0, v1, c0, c1)| (v1 - v0 + 1) * (c1 - c0 + 1) <= SUM_MAX).map(|(v0, v1, c0, c1)| {
+            let mut s = Summary::default();
+            for &r in &self.view[v0..=v1] {
+                for c in c0..=c1 {
+                    s.add(self.table.cell(r as usize, c));
+                }
+            }
+            s
+        });
+        self.sum_cache = Some((key, s.clone()));
+        s
+    }
+
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut left = Vec::new();
         let mut right = Vec::new();
@@ -3218,6 +3973,19 @@ impl State {
                 if let Some(h) = self.table.headers.get(c) {
                     left.push(tf(format!("Ô: dòng {}, cột {}", r + 1, short(h, 24))));
                 }
+            }
+            if let Some((v0, v1, c0, c1)) = self.sel_range().filter(|(v0, v1, c0, c1)| v0 != v1 || c0 != c1) {
+                left.push(tf(format!("Chọn {} × {}", fmt_count(v1 - v0 + 1), c1 - c0 + 1)));
+                if let Some(s) = self.block_summary() {
+                    if s.nums > 0 {
+                        left.push(tf(format!("Tổng: {}", fmt_num(s.sum))));
+                        left.push(tf(format!("TB: {}", fmt_num(s.mean().unwrap_or(0.0)))));
+                    }
+                    left.push(tf(format!("Có giá trị: {}", fmt_count(s.filled))));
+                }
+            }
+            if self.save_job.is_some() {
+                left.push(t("Đang lưu…").to_string());
             }
             if self.view_job.is_some() {
                 left.push(t("Đang lọc…").to_string());
@@ -3243,9 +4011,9 @@ impl State {
     fn modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(pending) = &self.pending else { return };
         let (title, body, ok) = match pending {
-            Pending::DelCol(c) => {
-                let name = self.table.headers.get(*c).cloned().unwrap_or_default();
-                let filled = self.table.rows.iter().filter(|r| r.get(*c).is_some_and(|s| !s.trim().is_empty())).count();
+            Pending::DelCol(c, filled) => {
+                let (c, filled) = (*c, *filled);
+                let name = self.table.headers.get(c).cloned().unwrap_or_default();
                 (tf(format!("Xoá cột “{name}”?")), tf(format!("Cột này có {} ô có dữ liệu. Có thể hoàn tác bằng Ctrl+Z.", fmt_count(filled))), t("Xoá cột"))
             }
             _ => (t("Bỏ các chỉnh sửa?").to_string(), t("Bảng có chỉnh sửa chưa được lưu ra file. Tiếp tục sẽ bỏ các chỉnh sửa này.").to_string(), t("Bỏ chỉnh sửa")),
@@ -3312,7 +4080,14 @@ fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path:
     let text = strip_bom(&raw);
     let delim = forced.unwrap_or_else(|| detect_delimiter(text));
     let table = Table::from_records(parse_records(text, delim), header);
-    Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis() }
+    let crlf = uses_crlf(text);
+    Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf }
+}
+
+/// Whether the first line break of `text` (in its first 64 KB) is CRLF.
+pub fn uses_crlf(text: &str) -> bool {
+    let b = &text.as_bytes()[..text.len().min(64 * 1024)];
+    b.iter().position(|&c| c == b'\n').is_some_and(|i| i > 0 && b[i - 1] == b'\r')
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3616,6 +4391,170 @@ mod tests {
         s.toggle_header();
         assert_eq!(s.table.headers, vec!["a", "b", "c"]);
         assert_eq!(s.view.len(), 2);
+    }
+
+    #[test]
+    fn keeps_blank_lines_when_asked() {
+        assert_eq!(parse_records_opt("a\n\nb", b'\t', true), vec![vec!["a"], vec![""], vec!["b"]]);
+        assert_eq!(parse_records("a\n\nb", b'\t'), vec![vec!["a"], vec!["b"]]);
+        assert_eq!(parse_records_opt("x\ty\n\t\nz\tw", b'\t', true), vec![vec!["x", "y"], vec!["", ""], vec!["z", "w"]]);
+    }
+
+    #[test]
+    fn replaces_ignoring_case() {
+        assert_eq!(replace_ci("Ha Noi, ha noi", "ha", "HN").as_deref(), Some("HN Noi, HN noi"));
+        assert_eq!(replace_ci("abc", "x", "y"), None);
+        assert_eq!(replace_ci("abc", "", "y"), None);
+        assert_eq!(replace_ci("aaaa", "aa", "b").as_deref(), Some("bb"));
+        assert_eq!(replace_ci("Đà Nẵng ĐÀ", "đà", "Da").as_deref(), Some("Da Nẵng Da"));
+        assert_eq!(replace_ci("x.y", ".", "").as_deref(), Some("xy"));
+        assert_eq!(replace_ci("Ünïcode", "ünï", "U").as_deref(), Some("Ucode"));
+    }
+
+    #[test]
+    fn sums_blocks_and_picks_save_options() {
+        let mut s = Summary::default();
+        for v in ["1", " 2.5 ", "x", "", "-0.5"] {
+            s.add(v);
+        }
+        assert_eq!((s.filled, s.nums), (4, 3));
+        assert_eq!(s.sum, 3.0);
+        assert_eq!(s.mean(), Some(1.0));
+        assert_eq!(Summary::default().mean(), None);
+        assert_eq!(save_delim(Path::new("a.tsv"), b','), b'\t');
+        assert_eq!(save_delim(Path::new("a.CSV"), b'\t'), b',');
+        assert_eq!(save_delim(Path::new("a.csv"), b';'), b';');
+        assert_eq!(save_delim(Path::new("a.txt"), b'|'), b'|');
+        assert!(uses_crlf("a,b\r\nc,d\r\n"));
+        assert!(!uses_crlf("a,b\nc,d\r\n"));
+        assert!(!uses_crlf("a,b"));
+    }
+
+    fn col0(s: &State) -> Vec<&str> {
+        s.table.rows.iter().map(|r| r[0].as_str()).collect()
+    }
+
+    #[test]
+    fn block_select_copy_clear_and_paste() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b,c\n1,2,3\n4,5,6\n7,8,9\n");
+        s.sel = Some((0, 0));
+        s.move_sel(1, 1, true);
+        assert_eq!(s.sel_range(), Some((0, 1, 0, 1)));
+        assert_eq!(s.sel_text().unwrap(), "1\t2\n4\t5\n");
+        s.clear_sel();
+        assert_eq!(s.table.rows[1], vec!["", "", "6"]);
+        s.undo_last(&ctx);
+        assert_eq!(s.table.rows[1], vec!["4", "5", "6"]);
+        // One value over a block fills it.
+        s.anchor = Some((0, 1));
+        s.sel = Some((2, 1));
+        s.paste_cells(&ctx, "z");
+        assert_eq!(s.table.rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(), vec!["z", "z", "z"]);
+        s.undo_last(&ctx);
+        // A column with a blank cell keeps its rows; rows past the end are added.
+        s.select(2, 0);
+        s.paste_cells(&ctx, "p\n\nq\n");
+        assert_eq!(col0(&s), vec!["1", "4", "p", "", "q"]);
+        assert_eq!(s.view.len(), 5);
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "4", "7"]);
+        assert_eq!(s.view.len(), 3);
+        s.redo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "4", "p", "", "q"]);
+        assert_eq!(*s.view, vec![0, 1, 2, 3, 4]);
+        // Ctrl+A covers every shown cell.
+        s.select_all();
+        assert_eq!(s.sel_range(), Some((0, 4, 0, 2)));
+        assert_eq!(s.sel_cells(), 15);
+    }
+
+    #[test]
+    fn deletes_block_rows_in_a_filtered_sorted_view_and_redoes() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("k\nd\na\nc\nb\ne\n");
+        // Sorted, "e" filtered out: view a(1), b(3), c(2), d(0).
+        s.view = Arc::new(vec![1, 3, 2, 0]);
+        s.sel = Some((3, 0));
+        s.anchor = Some((2, 0));
+        s.delete_row(&ctx);
+        assert_eq!(col0(&s), vec!["d", "a", "e"]);
+        assert_eq!(*s.view, vec![1, 0]);
+        assert_eq!(s.sel, Some((0, 0)), "the cursor moves to the row now in its place");
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["d", "a", "c", "b", "e"]);
+        assert_eq!(*s.view, vec![1, 3, 2, 0]);
+        assert!(!s.dirty);
+        s.redo_last(&ctx);
+        assert_eq!(col0(&s), vec!["d", "a", "e"]);
+        assert_eq!(*s.view, vec![1, 0]);
+        assert!(s.dirty);
+        s.undo_last(&ctx);
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn a_new_edit_drops_redo_and_a_lost_saved_state() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a\n1\n");
+        s.select(0, 0);
+        s.begin_edit(Some("x".into()));
+        s.commit_edit();
+        // Saved here, with "x".
+        s.clean_len = s.undo.len();
+        s.dirty = false;
+        s.undo_last(&ctx);
+        assert!(s.dirty);
+        assert_eq!(s.redo.len(), 1);
+        s.begin_edit(Some("y".into()));
+        s.commit_edit();
+        assert!(s.redo.is_empty());
+        s.begin_edit(Some("z".into()));
+        s.commit_edit();
+        s.undo_last(&ctx);
+        // Back to "y" at the saved depth, but "y" is not what was saved.
+        assert_eq!(s.table.rows[0][0], "y");
+        assert!(s.dirty);
+    }
+
+    #[test]
+    fn replace_all_in_shown_rows() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("name,city\nAn,Ha Noi\nBinh,HCM\nChi,ha noi\n");
+        s.spec.query = "ha noi".into();
+        s.view = Arc::new(compute_view(&s.table, &s.spec));
+        s.replace_with = "Hà Nội".into();
+        assert_eq!(s.replace_all(), 2);
+        assert_eq!(s.table.rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(), vec!["Hà Nội", "HCM", "Hà Nội"]);
+        s.undo_last(&ctx);
+        assert_eq!(s.table.rows[2][1], "ha noi");
+        // Only the filtered column.
+        s.spec = Spec { query: "n".into(), col: Some(0), sort: None };
+        s.view = Arc::new(compute_view(&s.table, &s.spec));
+        s.replace_with = "N".into();
+        assert_eq!(s.replace_all(), 2);
+        assert_eq!(s.table.rows[0], vec!["AN", "Ha Noi"]);
+    }
+
+    #[test]
+    fn bulk_row_ops_on_a_large_table() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("id\n");
+        for i in 0..100_000 {
+            let _ = writeln!(text, "{i}");
+        }
+        let mut s = State::with_saved(Saved::default());
+        s.set_table(tbl(&text), "t".into(), None, None, b',', 0);
+        s.sel = Some((99_999, 0));
+        s.anchor = Some((10, 0));
+        let t0 = Instant::now();
+        s.delete_row(&ctx);
+        assert_eq!(s.table.rows.len(), 10);
+        s.undo_last(&ctx);
+        assert_eq!(s.table.rows.len(), 100_000);
+        assert_eq!(s.table.rows[54_321][0], "54321");
+        assert_eq!(s.vpos_of(77_777), Some(77_777));
+        assert!(t0.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
