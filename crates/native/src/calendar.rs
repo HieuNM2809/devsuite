@@ -984,7 +984,7 @@ impl Calendar {
         ui.add_space(2.0);
         match (date, lunar) {
             (Some(s), Some(l)) => {
-                let main = if self.conv.to_lunar { lunar_text(l) } else { crate::i18n::tf(format!("Dương lịch: {}", solar_text(s))) };
+                let main = if self.conv.to_lunar { lunar_text(l) } else { { let st = solar_text(s); crate::i18n::tf(format!("Dương lịch: {st}")) } };
                 let sub = can_chi_text(s, l);
                 ui.label(RichText::new(&main).strong().color(p.fg));
                 ui.label(RichText::new(&sub).size(12.0).color(p.fg2));
