@@ -79,6 +79,7 @@ pages! {
     Regex,    tb_regex,    "regex",    "regex",    "Kiểm tra Regex",      "Thử biểu thức chính quy, thay thế, tách, giải thích", Text;
     Diff,     tb_diff,     "diff",     "diff",     "So sánh văn bản",     "Diff hai đoạn văn bản hoặc hai tệp",        Text;
     Markdown, tb_markdown, "markdown", "markdown", "Markdown",            "Soạn Markdown, xem trước, mục lục, xuất HTML", Text;
+    Table,    tb_table,    "table-csv", "table",   "Bảng CSV",            "Mở, sửa, lọc CSV/TSV; đổi sang JSON, SQL, Markdown, HTML", Text;
     Sysmon,   tb_sysmon,   "sysmon",   "activity", "Giám sát hệ thống",   "CPU, bộ nhớ, tiến trình, cổng đang mở",     System;
     Logview,  tb_logview,  "logs",     "list",     "Xem file log",        "Mở log nhiều GB, lọc theo mức, regex, theo dõi", System;
     Env,      tb_env,      "env",      "sliders",  "Biến môi trường",     "Biến môi trường, PATH, tìm lệnh, phiên bản công cụ", System;
