@@ -1059,16 +1059,42 @@ pub fn now_ms() -> i64 {
     chrono::Local::now().timestamp_millis()
 }
 
-pub fn load_history() -> Vec<Hist> {
-    let Ok(text) = std::fs::read_to_string(hist_path()) else { return vec![] };
-    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    v.as_array()
+/// The history file could not be read or parsed at start: it is kept as it is and
+/// [`save_history`] never writes it in this run.
+static HIST_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why (translated), until the API tool takes it with [`history_problem`] to show it.
+static HIST_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Reads the history file at `path` through [`crate::theme::load_or_keep`]: (entries, blocked,
+/// problem). A file that cannot be read or does not parse gives no entries and `blocked`; a broken
+/// one is copied to `<name>.bad-<ms>` when `backup`.
+fn read_history(path: &std::path::Path, backup: bool) -> (Vec<Hist>, bool, Option<String>) {
+    let k: crate::theme::Kept<Value> = crate::theme::load_or_keep(path, backup);
+    let list = k
+        .value
+        .as_array()
         .map(|a| {
             a.iter()
                 .map(|h| Hist { at: h["at"].as_i64().unwrap_or(0), req: h["req"].clone(), status: text_of(&h["status"]), ms: h["ms"].as_u64().unwrap_or(0), resp: Some(h["resp"].clone()).filter(|r| r.is_object()) })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (list, k.blocked, k.problem)
+}
+
+pub fn load_history() -> Vec<Hist> {
+    let backup = !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none();
+    let (list, blocked, problem) = read_history(&hist_path(), backup);
+    HIST_BLOCKED.store(blocked, std::sync::atomic::Ordering::SeqCst);
+    *HIST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = problem.map(|p| tf(format!("{p}. File này sẽ không bị ghi đè trong lần chạy này.")));
+    list
+}
+
+/// Why the history file was not loaded (once; None after that or when it was fine), for a toast.
+// Shown by the API tool after `load_history` (api.rs).
+#[allow(dead_code)]
+pub fn history_problem() -> Option<String> {
+    HIST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Trims the response for storage.
@@ -1377,7 +1403,7 @@ static HIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// only the newest one writes (an older save that has not started yet is dropped). Never in
 /// tests or screenshot mode.
 pub fn save_history(h: &[Hist]) {
-    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || HIST_BLOCKED.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let v = history_json(h);
@@ -3366,6 +3392,32 @@ mod jar_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_history_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("devsuite-apix-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing: empty, free to write.
+        let (list, blocked, problem) = read_history(&dir.join("none.json"), true);
+        assert!(list.is_empty() && !blocked && problem.is_none());
+        // Good.
+        std::fs::write(dir.join("ok.json"), r#"[{"at":5,"req":{"url":"x"},"status":"200","ms":3}]"#).unwrap();
+        let (list, blocked, problem) = read_history(&dir.join("ok.json"), true);
+        assert_eq!((list.len(), list[0].at, list[0].ms, blocked, problem), (1, 5, 3, false, None));
+        // Unreadable (a folder in its place): blocked, with a reason.
+        std::fs::create_dir_all(dir.join("locked.json")).unwrap();
+        let (list, blocked, problem) = read_history(&dir.join("locked.json"), true);
+        assert!(list.is_empty() && blocked && problem.is_some());
+        // Broken: blocked, copied aside, the file itself left alone.
+        std::fs::write(dir.join("bad.json"), r#"[{"at":5,"req""#).unwrap();
+        let (list, blocked, problem) = read_history(&dir.join("bad.json"), true);
+        assert!(list.is_empty() && blocked && problem.is_some());
+        assert_eq!(std::fs::read_to_string(dir.join("bad.json")).unwrap(), r#"[{"at":5,"req""#);
+        let copies = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("bad.json.bad-")).count();
+        assert_eq!(copies, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn query_params_follow_the_url() {

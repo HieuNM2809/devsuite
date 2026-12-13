@@ -1224,6 +1224,10 @@ pub struct Mermaid {
     confirm: Option<Confirm>,
     /// The file's modified time when it was last opened or saved here (None: not known).
     disk_mtime: Option<std::time::SystemTime>,
+    /// The saved state / version history file could not be read or parsed at start: it is kept
+    /// as it is and never written in this run.
+    saved_blocked: bool,
+    hist_blocked: bool,
 }
 
 /// What replaces the text once the user agrees.
@@ -1252,25 +1256,17 @@ fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Reads a saved-state file. One that exists but does not parse is copied to `<name>.bad-<ms>`
-/// (when `backup`) before the empty default is used, so the next save cannot wipe what it held;
-/// the copy's path comes back with the value.
-fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, backup: bool) -> (T, Option<PathBuf>) {
-    let Ok(text) = std::fs::read_to_string(path) else { return (T::default(), None) };
-    let body = text.trim_start_matches('\u{feff}');
-    if body.trim().is_empty() {
-        return (T::default(), None);
-    }
-    match serde_json::from_str(body) {
-        Ok(v) => (v, None),
-        Err(_) if backup => {
-            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let bak = path.with_file_name(format!("{name}.bad-{ms}"));
-            (T::default(), std::fs::copy(path, &bak).ok().map(|_| bak))
+/// Reads a saved-state file through [`crate::theme::load_or_keep`]: one that cannot be read
+/// (locked, no permission) or does not parse comes back `blocked` with the default value, copied
+/// to `<name>.bad-<ms>` when it was broken and `backup` is on, and must not be written in this
+/// run. A file an editor saved with a BOM still parses.
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, backup: bool) -> crate::theme::Kept<T> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Some(Ok(value)) = text.strip_prefix('\u{feff}').map(serde_json::from_str::<T>) {
+            return crate::theme::Kept { value, problem: None, blocked: false, copy: None };
         }
-        Err(_) => (T::default(), None),
     }
+    crate::theme::load_or_keep(path, backup)
 }
 
 /// An open completion list: the matches, the highlighted one, and the text it replaces
@@ -1291,12 +1287,15 @@ impl CompState {
 
 impl Mermaid {
     pub fn new() -> Self {
-        let (s, bad_saved): (Saved, _) = load_json(&saved_path(), !shot_mode());
+        let saved: crate::theme::Kept<Saved> = load_json(&saved_path(), !shot_mode() && !cfg!(test));
+        let (s, saved_blocked) = (saved.value, saved.blocked);
         let code = if s.code.trim().is_empty() { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
-        let (history, bad_hist): (Vec<Snap>, _) = load_json(&history_path(), !shot_mode());
-        // A broken file was copied aside: say where.
-        let status = bad_saved.or(bad_hist).map(|b| (crate::i18n::tf(format!("Không đọc được dữ liệu đã lưu, bản gốc giữ ở {}", b.display())), true));
+        let hist: crate::theme::Kept<Vec<Snap>> = load_json(&history_path(), !shot_mode() && !cfg!(test));
+        let (history, hist_blocked) = (hist.value, hist.blocked);
+        // A file that could not be read is left as it is for this run: say why (and where a broken
+        // one was copied).
+        let status = saved.problem.or(hist.problem).map(|problem| (crate::i18n::tf(format!("{problem}. File này sẽ không bị ghi đè trong lần chạy này.")), true));
         // Test switches: DEVSUITE_NATIVE_MERMAID_THEME / _SIDE.
         let theme = std::env::var("DEVSUITE_NATIVE_MERMAID_THEME").ok().or(s.theme).unwrap_or_else(|| "auto".into());
         let side = match std::env::var("DEVSUITE_NATIVE_MERMAID_SIDE").as_deref() {
@@ -1349,6 +1348,8 @@ impl Mermaid {
             outline_hover: None,
             confirm: None,
             disk_mtime: None,
+            saved_blocked,
+            hist_blocked,
             render_ms: 0,
             force: false,
             hits: vec![],
@@ -1364,7 +1365,7 @@ impl Mermaid {
 
     /// Saves the state soon (debounced, on a worker thread): this runs on every keystroke.
     fn persist(&self) {
-        if shot_mode() {
+        if shot_mode() || self.saved_blocked {
             return;
         }
         let Some(t) = self.saved_json() else { return };
@@ -1380,7 +1381,7 @@ impl Mermaid {
 
     /// Saves the state right away (exit, backup).
     fn persist_now(&self) {
-        if shot_mode() {
+        if shot_mode() || self.saved_blocked {
             return;
         }
         if let Some(t) = self.saved_json() {
@@ -1408,7 +1409,7 @@ impl Mermaid {
     }
 
     fn save_history(&self) {
-        if shot_mode() {
+        if shot_mode() || self.hist_blocked {
             return;
         }
         if let Ok(t) = serde_json::to_string(&self.history) {
@@ -2280,7 +2281,7 @@ impl Mermaid {
                     let share = kit::tb_btn(ui, p, "link", t("Chia sẻ"), true);
                     egui::Popup::menu(&share).show(|ui| {
                         ui.set_min_width(250.0);
-                        if ui.button(t("Copy link mermaid.live")).clicked() {
+                        if ui.button(t("Sao chép link mermaid.live")).clicked() {
                             ctx.copy_text(self.live_link());
                             self.note(t("Đã copy link mermaid.live"));
                             ui.close();
@@ -2290,22 +2291,22 @@ impl Mermaid {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(t("Copy link ảnh PNG (mermaid.ink)")).clicked() {
+                        if ui.button(t("Sao chép link ảnh PNG (mermaid.ink)")).clicked() {
                             ctx.copy_text(self.ink_link("img"));
                             self.note(t("Đã copy link ảnh"));
                             ui.close();
                         }
-                        if ui.button(t("Copy link ảnh SVG (mermaid.ink)")).clicked() {
+                        if ui.button(t("Sao chép link ảnh SVG (mermaid.ink)")).clicked() {
                             ctx.copy_text(self.ink_link("svg"));
                             self.note(t("Đã copy link ảnh"));
                             ui.close();
                         }
-                        if ui.button(t("Copy Markdown")).on_hover_text("```mermaid … ```").clicked() {
+                        if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
                             ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
                             self.note(t("Đã copy Markdown"));
                             ui.close();
                         }
-                        if ui.button(t("Copy mã Mermaid")).clicked() {
+                        if ui.button(t("Sao chép mã Mermaid")).clicked() {
                             ctx.copy_text(self.code.clone());
                             self.note(t("Đã copy mã"));
                             ui.close();
@@ -2339,11 +2340,11 @@ impl Mermaid {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(t("Copy ảnh PNG")).on_hover_text(t("Dán được vào Word, Slack, Paint…")).clicked() {
+                        if ui.button(t("Sao chép ảnh PNG")).on_hover_text(t("Dán được vào Word, Slack, Paint…")).clicked() {
                             self.copy_image(ctx);
                             ui.close();
                         }
-                        if ui.button(t("Copy mã SVG")).clicked() {
+                        if ui.button(t("Sao chép mã SVG")).clicked() {
                             ctx.copy_text(self.export_svg());
                             self.note(t("Đã copy SVG vào clipboard"));
                             ui.close();
@@ -2868,7 +2869,7 @@ impl Mermaid {
                             pin = Some(i);
                             ui.close();
                         }
-                        if ui.button(t("Copy nội dung")).clicked() {
+                        if ui.button(t("Sao chép nội dung")).clicked() {
                             ui.ctx().copy_text(s.code.clone());
                             ui.close();
                         }
@@ -3007,7 +3008,7 @@ impl Mermaid {
         }
         resp.context_menu(|ui| {
             let has = !self.svg.is_empty();
-            if ui.add_enabled(has, egui::Button::new(t("Copy ảnh PNG"))).clicked() {
+            if ui.add_enabled(has, egui::Button::new(t("Sao chép ảnh PNG"))).clicked() {
                 self.copy_image(ui.ctx());
                 ui.close();
             }
@@ -3020,7 +3021,7 @@ impl Mermaid {
                 ui.close();
             }
             ui.separator();
-            if ui.add_enabled(has, egui::Button::new(t("Copy mã SVG"))).clicked() {
+            if ui.add_enabled(has, egui::Button::new(t("Sao chép mã SVG"))).clicked() {
                 ui.ctx().copy_text(self.export_svg());
                 self.note(t("Đã copy SVG vào clipboard"));
                 ui.close();
@@ -4768,23 +4769,30 @@ mod tests {
     fn broken_saved_files_are_kept_aside() {
         let dir = std::env::temp_dir().join(format!("mm-load-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
         std::fs::create_dir_all(&dir).unwrap();
-        // Missing and blank: the default, nothing copied.
-        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("none.json"), true);
-        assert!(v.is_empty() && bak.is_none());
+        // Missing and blank: the default, nothing copied, free to write.
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("none.json"), true);
+        assert!(k.value.is_empty() && k.copy.is_none() && !k.blocked && k.problem.is_none());
         std::fs::write(dir.join("blank.json"), "  \n").unwrap();
-        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("blank.json"), true);
-        assert!(v.is_empty() && bak.is_none());
-        // Good, with a BOM.
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("blank.json"), true);
+        assert!(k.value.is_empty() && k.copy.is_none() && !k.blocked);
+        // Good, with and without a BOM.
         std::fs::write(dir.join("ok.json"), "\u{feff}[{\"at\":1,\"code\":\"pie\"}]").unwrap();
-        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("ok.json"), true);
-        assert_eq!((v.len(), bak), (1, None));
-        // Broken: copied aside with its bytes, unless backups are off.
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("ok.json"), true);
+        assert_eq!((k.value.len(), k.copy, k.blocked), (1, None, false));
+        std::fs::write(dir.join("ok2.json"), "[{\"at\":1,\"code\":\"pie\"}]").unwrap();
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("ok2.json"), true);
+        assert_eq!((k.value.len(), k.blocked), (1, false));
+        // Cannot be read (a folder in its place): blocked, nothing copied, with a reason.
+        std::fs::create_dir_all(dir.join("locked.json")).unwrap();
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("locked.json"), true);
+        assert!(k.value.is_empty() && k.blocked && k.copy.is_none() && k.problem.is_some());
+        // Broken: blocked, and copied aside with its bytes unless backups are off.
         std::fs::write(dir.join("bad.json"), "[{\"at\":1,\"code\":\"pi").unwrap();
-        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("bad.json"), false);
-        assert!(v.is_empty() && bak.is_none());
-        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("bad.json"), true);
-        assert!(v.is_empty());
-        let bak = bak.expect("a copy");
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("bad.json"), false);
+        assert!(k.value.is_empty() && k.copy.is_none() && k.blocked);
+        let k: crate::theme::Kept<Vec<Snap>> = load_json(&dir.join("bad.json"), true);
+        assert!(k.value.is_empty() && k.blocked && k.problem.is_some());
+        let bak = k.copy.expect("a copy");
         assert!(bak.file_name().unwrap().to_string_lossy().starts_with("bad.json.bad-"));
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "[{\"at\":1,\"code\":\"pi");
         let _ = std::fs::remove_dir_all(&dir);
