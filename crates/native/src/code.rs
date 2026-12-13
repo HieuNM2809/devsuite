@@ -316,6 +316,9 @@ enum Cmd {
     FocusRight,
     Outline,
     OpenChanges,
+    ReopenClosed,
+    GotoBracket,
+    CloseSaved,
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -329,6 +332,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("File: Bật/tắt xoá khoảng trắng cuối dòng khi lưu", "", Cmd::TrimOnSave),
     ("View: Đóng editor", "Ctrl+W", Cmd::CloseEditor),
     ("View: Đóng tất cả editor", "", Cmd::CloseAll),
+    ("View: Đóng các editor đã lưu", "", Cmd::CloseSaved),
+    ("View: Mở lại editor vừa đóng", "Ctrl+Shift+T", Cmd::ReopenClosed),
     ("View: Bật/tắt Terminal", "Ctrl+`", Cmd::ToggleTerminal),
     ("Terminal: Terminal mới", "", Cmd::NewTerminal),
     ("View: Bật/tắt Sidebar", "Ctrl+B", Cmd::ToggleSide),
@@ -358,6 +363,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Giảm thụt lề dòng", "Ctrl+[", Cmd::OutdentLine),
     ("Editor: Nối dòng", "Ctrl+J", Cmd::JoinLines),
     ("Editor: Đi tới symbol…", "Ctrl+Shift+O", Cmd::Outline),
+    ("Editor: Đi tới dấu ngoặc khớp", "Ctrl+Shift+\\", Cmd::GotoBracket),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
     ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
     ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
@@ -402,6 +408,10 @@ pub struct Code {
     /// palette is gone. `bool`: something else has had the focus since.
     refocus: Option<(u64, bool)>,
     recent: Vec<PathBuf>,
+    /// Recently closed file tabs, newest last: (path, 1-based line, 1-based column). Ctrl+Shift+T.
+    closed: Vec<(PathBuf, usize, usize)>,
+    /// Breadcrumb symbols of the shown text: (doc, text hash) they were made from.
+    crumb_syms: Vec<(u64, u64, Vec<Sym>)>,
     jobs: Vec<(Job, Pending)>,
     images: crate::preview::Images,
     // search
@@ -645,6 +655,114 @@ fn cap_top(g: &egui::Galley, y: f32, size: f32) -> f32 {
     y - baseline + size * 0.34
 }
 
+/// One breadcrumb above the editor.
+#[derive(Clone)]
+enum Crumb {
+    /// A folder (click: show it in the Explorer).
+    Dir(PathBuf, String),
+    /// The file (click: Go to Symbol).
+    File(String),
+    /// A symbol around the caret: 1-based line (click: go there).
+    Sym(usize, String, SymKind),
+}
+
+/// How many leading crumbs to leave out so the rest fit in `room` (folders go first, the file
+/// and the symbols stay). `widths`: each crumb's width; `sep`: a separator; `dots`: the "…".
+fn crumbs_skip(widths: &[f32], dirs: usize, sep: f32, dots: f32, room: f32) -> usize {
+    let total = |skip: usize| widths[skip..].iter().sum::<f32>() + sep * widths.len().saturating_sub(skip + 1) as f32 + if skip > 0 { dots + sep } else { 0.0 };
+    (0..=dirs).find(|s| total(*s) <= room).unwrap_or(dirs)
+}
+
+/// Draws the breadcrumbs in a row `room` wide; returns the one clicked.
+fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: &str) -> Option<Crumb> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(room, 28.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let cy = rect.center().y;
+    let size = 12.0;
+    let font = egui::FontId::proportional(size);
+    let lay = |t: &str, c: Color32| ui.painter().layout_no_wrap(t.to_string(), font.clone(), c);
+    // Icon room before the text: the file's badge, a symbol's letter.
+    let icon_w = |c: &Crumb| match c {
+        Crumb::Dir(..) => 0.0,
+        Crumb::File(_) | Crumb::Sym(..) => 18.0,
+    };
+    let label = |c: &Crumb| -> String {
+        match c {
+            Crumb::Dir(_, n) | Crumb::File(n) | Crumb::Sym(_, n, _) => n.clone(),
+        }
+    };
+    let widths: Vec<f32> = crumbs.iter().map(|c| icon_w(c) + lay(&crate::kit::elide(ui, &label(c), 220.0, size), p.fg3).size().x + 8.0).collect();
+    let sep_g = lay("›", p.fg3);
+    let sep_w = sep_g.size().x + 8.0;
+    let dots_w = lay("…", p.fg3).size().x + 8.0;
+    let dirs = crumbs.iter().take_while(|c| matches!(c, Crumb::Dir(..))).count();
+    let skip = crumbs_skip(&widths, dirs, sep_w, dots_w, room);
+    let mut x = rect.left();
+    let mut hit = None;
+    let sep = |x: &mut f32| {
+        let g = lay("›", p.fg3);
+        painter.galley(egui::pos2(*x + 4.0, cap_top(&g, cy, size)), g, p.fg3);
+        *x += sep_w;
+    };
+    if skip > 0 {
+        let g = lay("…", p.fg3);
+        painter.galley(egui::pos2(x + 4.0, cap_top(&g, cy, size)), g, p.fg3);
+        x += dots_w;
+        sep(&mut x);
+    }
+    let n = crumbs.len();
+    for (i, c) in crumbs.iter().enumerate().skip(skip) {
+        let w = widths[i];
+        let r = egui::Rect::from_min_size(egui::pos2(x, cy - 11.0), egui::vec2(w, 22.0)).intersect(rect);
+        let cr = ui.interact(r, ui.make_persistent_id(("code-crumb", i)), egui::Sense::click());
+        let hover = cr.hovered();
+        if hover {
+            painter.rect_filled(r, 4.0, p.bg2);
+        }
+        let last = i + 1 == n;
+        let color = if hover || last { p.fg } else { p.fg3 };
+        let mut tx = x + 4.0;
+        match c {
+            Crumb::File(name) => file_icon(ui, egui::pos2(x + 11.0, cy), name, None),
+            Crumb::Sym(_, _, kind) => {
+                let (b, col) = kind.badge();
+                let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::monospace(10.0), col);
+                painter.galley(egui::pos2(x + 11.0 - g.size().x / 2.0, cap_top(&g, cy, 10.0)), g, col);
+            }
+            Crumb::Dir(..) => {}
+        }
+        tx += icon_w(c);
+        let g = lay(&crate::kit::elide(ui, &label(c), 220.0, size), color);
+        painter.galley(egui::pos2(tx, cap_top(&g, cy, size)), g, color);
+        let tip = match c {
+            Crumb::Dir(path, _) => {
+                let dir = path.display();
+                crate::i18n::tf(format!("{dir} — bấm để hiện trong Explorer"))
+            }
+            Crumb::File(_) => crate::i18n::t("Đi tới symbol… (Ctrl+Shift+O)").to_string(),
+            Crumb::Sym(line, name, kind) => {
+                let kind = kind.label();
+                crate::i18n::tf(format!("{kind} {name} — dòng {line}"))
+            }
+        };
+        let cr = cr.on_hover_text(tip);
+        if cr.clicked() {
+            hit = Some(c.clone());
+        }
+        if hover {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        x += w;
+        if !last {
+            sep(&mut x);
+        }
+    }
+    if skip > 0 {
+        resp.on_hover_text(full);
+    }
+    hit
+}
+
 fn previewable(d: &Doc) -> bool {
     matches!(d.body, Body::Preview(_)) || (d.is_text() && (matches!(d.lang, Lang::Markdown | Lang::Mermaid) || d.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))))
 }
@@ -707,6 +825,8 @@ impl Code {
             trim_ws: s.trim_ws,
             refocus: None,
             recent: s.recent.clone(),
+            closed: vec![],
+            crumb_syms: vec![],
             jobs: vec![],
             images: Default::default(),
             sq: String::new(),
@@ -815,7 +935,7 @@ impl Code {
             trim_ws: self.trim_ws,
         };
         if let Ok(t) = serde_json::to_string(&s) {
-            let _ = std::fs::write(saved_path(), t);
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
     }
 
@@ -1075,7 +1195,12 @@ impl Code {
             return;
         }
         let list = self.group_ids(self.fg);
-        self.docs.remove(i);
+        let d = self.docs.remove(i);
+        if let (Some(path), true) = (d.path.clone(), d.is_text() || matches!(d.body, Body::Image)) {
+            let (l, c) = d.last_cursor.map(|(h, _)| line_col(&d.text, h.min(d.text.chars().count()))).unwrap_or((0, 0));
+            push_closed(&mut self.closed, path, l + 1, c + 1);
+        }
+        self.crumb_syms.retain(|c| c.0 != id);
         if self.other == Some(id) {
             self.other = None;
         }
@@ -1093,6 +1218,24 @@ impl Code {
         }
         self.find = self.find.take().filter(|_| self.active.is_some());
         self.persist();
+    }
+
+    /// Ctrl+Shift+T: opens the most recently closed file that is not open now, at its old caret.
+    fn reopen_closed(&mut self, ctx: &egui::Context) {
+        let open: Vec<PathBuf> = self.docs.iter().filter(|d| !matches!(d.body, Body::Diff(_) | Body::Changes(_) | Body::Preview(_))).filter_map(|d| d.path.clone()).collect();
+        let Some((path, l, c)) = pop_closed(&mut self.closed, &open, |p| p.is_file()) else {
+            self.toast(crate::i18n::t("Không còn editor nào vừa đóng để mở lại"), false);
+            return;
+        };
+        self.open_file(ctx, &path, false, Some((l, c, 0)));
+    }
+
+    /// Closes the focused group's tabs without unsaved changes (Close Saved).
+    fn close_saved(&mut self) {
+        let ids: Vec<u64> = self.group_ids(self.fg).into_iter().filter(|id| self.docs.iter().any(|d| d.id == *id && !d.dirty)).collect();
+        for id in ids {
+            self.close_tab(id);
+        }
     }
 
     fn cycle(&mut self, step: i32) {
@@ -1675,6 +1818,26 @@ impl Code {
                 }
             }
             Cmd::OpenChanges => self.open_changes(ctx),
+            Cmd::ReopenClosed => self.reopen_closed(ctx),
+            Cmd::CloseSaved => self.close_saved(),
+            Cmd::GotoBracket => {
+                if let Some(a) = self.active {
+                    let fg = self.fg;
+                    if let Some(d) = self.doc_mut(a).filter(|d| d.is_text()) {
+                        let ed = ed_key(d.id, fg);
+                        let caret = cursor_of(ctx, ed).map(|(_, h)| h).or(d.last_cursor.map(|c| c.0)).unwrap_or(0);
+                        match bracket_jump(&d.text, caret) {
+                            Some(to) => {
+                                d.reveal = Some((to, to, true));
+                                d.extra.clear();
+                            }
+                            None => {
+                                ctx.memory_mut(|m| m.request_focus(ed));
+                            }
+                        }
+                    }
+                }
+            }
             Cmd::CloseAll => {
                 for id in self.docs.iter().map(|d| d.id).collect::<Vec<_>>() {
                     self.close(id, false);
@@ -1889,7 +2052,13 @@ impl Code {
             if i.consume_key(cs, Key::O) {
                 cmds.push(Some(Cmd::Outline));
             }
-            if i.consume_key(ctrl, Key::Backslash) {
+            if i.consume_key(cs, Key::T) {
+                cmds.push(Some(Cmd::ReopenClosed));
+            }
+            // With Shift the layout may report "|" instead of "\".
+            if i.consume_key(cs, Key::Backslash) || i.consume_key(cs, Key::Pipe) {
+                cmds.push(Some(Cmd::GotoBracket));
+            } else if i.consume_key(ctrl, Key::Backslash) {
                 cmds.push(Some(Cmd::Split));
             }
             let ca = Modifiers::COMMAND | Modifiers::ALT;
@@ -2611,19 +2780,55 @@ impl Code {
         self.tabs_ui(ui, p, ctx, g);
         let Some(id) = (if g == self.fg { self.active } else { self.other }) else { return };
         let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
-        // Breadcrumb, and the tab's actions on the right.
-        let crumb = match &doc.path {
-            Some(path) => self.rel(path).split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ›  "),
-            None => doc.name.clone(),
+        // Breadcrumbs (folders, the file, the symbols around the caret), and the tab's actions on the right.
+        let mut crumbs: Vec<Crumb> = vec![];
+        let full_crumb = match &doc.path {
+            Some(path) => {
+                let rel = self.rel(path);
+                let parts: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+                if let Some(root) = self.root.as_ref().filter(|r| path.starts_with(r)) {
+                    let mut dir = root.clone();
+                    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                        dir.push(part);
+                        crumbs.push(Crumb::Dir(dir.clone(), part.to_string()));
+                    }
+                } else if let Some(dir) = path.parent() {
+                    crumbs.push(Crumb::Dir(dir.to_path_buf(), dir.display().to_string()));
+                }
+                crumbs.push(Crumb::File(doc.name.clone()));
+                parts.join("  ›  ")
+            }
+            None => {
+                crumbs.push(Crumb::File(doc.name.clone()));
+                doc.name.clone()
+            }
         };
+        let doc_is_text = doc.is_text();
+        if doc_is_text && doc.text.len() <= 1 << 20 && (doc.lang == Lang::Markdown || sym_rules(doc.lang).is_some()) {
+            let key = text_hash(&[&doc.text, doc.lang.name()]);
+            if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
+                let syms = symbols(&doc.text, doc.lang);
+                self.crumb_syms.retain(|c| c.0 != id);
+                self.crumb_syms.push((id, key, syms));
+                if self.crumb_syms.len() > 2 {
+                    self.crumb_syms.remove(0);
+                }
+            }
+            if let Some((_, _, syms)) = self.crumb_syms.iter().find(|c| c.0 == id) {
+                for s in sym_trail(syms, doc.pos.0) {
+                    crumbs.push(Crumb::Sym(s.line, s.name.clone(), s.kind));
+                }
+            }
+        }
         let can_preview = previewable(doc);
         let can_diff = doc.is_text() && doc.path.is_some() && (!doc.gutter.is_empty() || doc.dirty);
         let mut want: Option<Cmd> = None;
+        let mut crumb_hit: Option<Crumb> = None;
         ui.horizontal(|ui| {
             ui.set_height(28.0);
             ui.add_space(14.0);
             let room = (ui.available_width() - 120.0).max(40.0);
-            ui.label(RichText::new(crate::kit::elide(ui, &crumb, room, 12.0)).size(12.0).color(p.fg3)).on_hover_text(&crumb);
+            crumb_hit = crumbs_ui(ui, p, &crumbs, room, &full_crumb);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -2638,6 +2843,28 @@ impl Code {
                 }
             });
         });
+        match crumb_hit {
+            Some(Crumb::Dir(dir, _)) => {
+                self.reveal_in_tree(&dir);
+                if self.root.as_ref().is_some_and(|r| dir.starts_with(r)) {
+                    self.expanded.insert(dir);
+                }
+            }
+            Some(Crumb::File(_)) if doc_is_text => want = Some(Cmd::Outline),
+            Some(Crumb::Sym(line, ..)) => {
+                self.focus_group(g);
+                self.active = Some(id);
+                if let Some(d) = self.doc_mut(id) {
+                    let l = d.text.split('\n').nth(line.saturating_sub(1)).unwrap_or("");
+                    let col = l.chars().take_while(|c| c.is_whitespace()).count() + 1;
+                    let a = char_at_line(&d.text, line, col);
+                    d.reveal = Some((a, a, true));
+                    d.extra.clear();
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(c) = want {
             self.focus_group(g);
             self.active = Some(id);
@@ -2794,6 +3021,7 @@ impl Code {
         let mut close = None;
         let mut pin = None;
         let mut menu: Option<(u64, &'static str)> = None;
+        let can_reopen = !self.closed.is_empty();
         egui::Frame::new().fill(p.panel).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
@@ -2861,11 +3089,15 @@ impl Code {
                         let has_path = d.path.is_some();
                         resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
                             ui.set_min_width(190.0);
-                            for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng tất cả"), "all")] {
+                            for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng các tab bên phải"), "right"), (crate::i18n::t("Đóng các tab đã lưu"), "saved"), (crate::i18n::t("Đóng tất cả"), "all")] {
                                 if ui.button(label).clicked() {
                                     menu = Some((id, what));
                                     ui.close();
                                 }
+                            }
+                            if ui.add_enabled(can_reopen, egui::Button::new(crate::i18n::t("Mở lại tab vừa đóng   Ctrl+Shift+T"))).clicked() {
+                                menu = Some((id, "reopen"));
+                                ui.close();
                             }
                             ui.separator();
                             let other = if grp == 0 { crate::i18n::t("Chuyển sang nhóm bên phải") } else { crate::i18n::t("Chuyển sang nhóm bên trái") };
@@ -2934,6 +3166,16 @@ impl Code {
                         }
                     }
                 }
+                "right" => {
+                    for x in ids_right_of(&self.group_ids(g), id) {
+                        self.close_tab(x);
+                        if self.modal.is_some() {
+                            break;
+                        }
+                    }
+                }
+                "saved" => self.close_saved(),
+                "reopen" => self.reopen_closed(ctx),
                 "split" => {
                     self.active = Some(id);
                     self.split_editor();
@@ -4888,6 +5130,56 @@ fn match_bracket(text: &str, caret: usize) -> Option<(usize, usize)> {
     (b > 0).then(|| partner(b - 1, caret - 1)).flatten().or_else(|| partner(b, caret))
 }
 
+/// Go to Bracket (Ctrl+Shift+\): the caret goes just after the partner of the bracket at the
+/// caret, so the bracket before it is the one matched next time and the key goes back and forth.
+fn bracket_jump(text: &str, caret: usize) -> Option<usize> {
+    match_bracket(text, caret).map(|(_, to)| to + 1)
+}
+
+/// Remembers a closed file tab (newest last, one entry per path, at most 20).
+fn push_closed(list: &mut Vec<(PathBuf, usize, usize)>, path: PathBuf, line: usize, col: usize) {
+    list.retain(|(p, _, _)| !same_path(p, &path));
+    list.push((path, line, col));
+    if list.len() > 20 {
+        list.remove(0);
+    }
+}
+
+/// Takes the newest closed file that is not open now and still `exists`; entries passed over
+/// because they are gone are dropped, open ones are kept for later.
+fn pop_closed(list: &mut Vec<(PathBuf, usize, usize)>, open: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<(PathBuf, usize, usize)> {
+    let mut i = list.len();
+    while i > 0 {
+        i -= 1;
+        if open.iter().any(|o| same_path(o, &list[i].0)) {
+            continue;
+        }
+        let e = list.remove(i);
+        if exists(&e.0) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// The symbols around 1-based `line`, outermost first (the breadcrumb trail): each symbol at or
+/// above the line, kept while nothing at its depth or shallower comes after it.
+fn sym_trail(syms: &[Sym], line: usize) -> Vec<&Sym> {
+    let mut stack: Vec<&Sym> = vec![];
+    for s in syms.iter().take_while(|s| s.line <= line) {
+        while stack.last().is_some_and(|t| t.depth >= s.depth) {
+            stack.pop();
+        }
+        stack.push(s);
+    }
+    stack
+}
+
+/// The tabs after `id` in `list` (Close to the Right).
+fn ids_right_of(list: &[u64], id: u64) -> Vec<u64> {
+    list.iter().position(|x| *x == id).map(|i| list[i + 1..].to_vec()).unwrap_or_default()
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -6296,5 +6588,98 @@ mod editor_extra_tests {
         // Other keys still reach it.
         frame(vec![egui::Event::Text("!".into())], true, &mut text);
         assert_eq!(text.chars().count(), 12);
+    }
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+
+    fn sym(name: &str, line: usize, depth: usize) -> Sym {
+        Sym { name: name.into(), kind: SymKind::Function, line, depth }
+    }
+
+    #[test]
+    fn closed_tabs_newest_last_one_per_path() {
+        let mut l = vec![];
+        push_closed(&mut l, PathBuf::from("C:/a.rs"), 3, 1);
+        push_closed(&mut l, PathBuf::from("C:/b.rs"), 1, 1);
+        push_closed(&mut l, PathBuf::from("c:/A.rs"), 9, 2);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.last().unwrap().1, 9);
+        for i in 0..30 {
+            push_closed(&mut l, PathBuf::from(format!("C:/f{i}.rs")), 1, 1);
+        }
+        assert_eq!(l.len(), 20);
+        assert_eq!(l.last().unwrap().0, PathBuf::from("C:/f29.rs"));
+    }
+
+    #[test]
+    fn reopen_skips_open_and_drops_missing() {
+        let mut l = vec![];
+        push_closed(&mut l, PathBuf::from("C:/keep.rs"), 1, 1);
+        push_closed(&mut l, PathBuf::from("C:/gone.rs"), 1, 1);
+        push_closed(&mut l, PathBuf::from("C:/open.rs"), 1, 1);
+        let open = vec![PathBuf::from("C:/OPEN.rs")];
+        let got = pop_closed(&mut l, &open, |p| !p.ends_with("gone.rs"));
+        assert_eq!(got.map(|g| g.0), Some(PathBuf::from("C:/keep.rs")));
+        // The open one stays for later, the missing one is gone.
+        assert_eq!(l, vec![(PathBuf::from("C:/open.rs"), 1, 1)]);
+        assert_eq!(pop_closed(&mut l, &open, |_| true), None);
+        assert_eq!(pop_closed(&mut l, &[], |_| true).map(|g| g.0), Some(PathBuf::from("C:/open.rs")));
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn breadcrumb_symbol_trail() {
+        let syms = vec![sym("A", 1, 0), sym("a1", 2, 1), sym("a2", 5, 1), sym("B", 10, 0), sym("b1", 11, 1)];
+        let names = |line| sym_trail(&syms, line).iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert!(names(0).is_empty());
+        assert_eq!(names(1), ["A"]);
+        assert_eq!(names(3), ["A", "a1"]);
+        assert_eq!(names(7), ["A", "a2"]);
+        assert_eq!(names(10), ["B"]);
+        assert_eq!(names(99), ["B", "b1"]);
+        // Real symbols: a method inside its impl.
+        let src = "struct S;\nimpl S {\n    fn go(&self) {\n        let x = 1;\n    }\n}\n";
+        let s = symbols(src, Lang::Rust);
+        let t: Vec<String> = sym_trail(&s, 4).iter().map(|s| s.name.clone()).collect();
+        assert_eq!(t.last().map(String::as_str), Some("go"));
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn crumbs_drop_folders_first() {
+        // dir, dir, file, symbol: 40 each, separators 10, "…" 10.
+        let w = [40.0, 40.0, 40.0, 40.0];
+        assert_eq!(crumbs_skip(&w, 2, 10.0, 10.0, 1000.0), 0);
+        assert_eq!(crumbs_skip(&w, 2, 10.0, 10.0, 190.0), 0);
+        // Without the first folder: "…" + sep + 3 crumbs + 2 seps = 20 + 120 + 20 = 160.
+        assert_eq!(crumbs_skip(&w, 2, 10.0, 10.0, 180.0), 1);
+        assert_eq!(crumbs_skip(&w, 2, 10.0, 10.0, 100.0), 2);
+        assert_eq!(crumbs_skip(&[50.0], 0, 10.0, 10.0, 10.0), 0);
+    }
+
+    #[test]
+    fn close_to_the_right() {
+        assert_eq!(ids_right_of(&[1, 2, 3, 4], 2), vec![3, 4]);
+        assert!(ids_right_of(&[1, 2], 2).is_empty());
+        assert!(ids_right_of(&[1, 2], 9).is_empty());
+    }
+
+    #[test]
+    fn go_to_bracket_goes_back_and_forth() {
+        let t = "f((a), [b])";
+        // After the outer "(" (caret 2): to just after its ")".
+        assert_eq!(bracket_jump(t, 2), Some(11));
+        // And back: just after the "(".
+        assert_eq!(bracket_jump(t, 11), Some(2));
+        assert_eq!(bracket_jump(t, 3), Some(5));
+        assert_eq!(bracket_jump(t, 5), Some(3));
+        assert_eq!(bracket_jump("abc", 1), None);
+        // Char indexes with Vietnamese text inside.
+        let v = "(chào)";
+        assert_eq!(bracket_jump(v, 1), Some(6));
+        assert_eq!(bracket_jump(v, 6), Some(1));
     }
 }
