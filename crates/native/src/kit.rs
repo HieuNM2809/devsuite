@@ -8,6 +8,20 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 
 pub const GREEN: Color32 = Color32::from_rgb(0x5f, 0xb7, 0x60);
 pub const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
+/// Base amber for warnings. Use `warn_text` for text: plain amber is ~2.5:1 on light themes.
+pub const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
+
+/// Status colours for TEXT (and thin marks) that keep 4.5:1 contrast on the page background in
+/// every theme. Use these instead of fixed greens, ambers and reds, which fail on light or dark.
+pub fn ok_text(p: &Palette) -> Color32 {
+    crate::theme::readable(GREEN, p.bg, p.fg, 4.5)
+}
+pub fn warn_text(p: &Palette) -> Color32 {
+    crate::theme::readable(AMBER, p.bg, p.fg, 4.5)
+}
+pub fn bad_text(p: &Palette) -> Color32 {
+    crate::theme::readable(RED, p.bg, p.fg, 4.5)
+}
 
 /// Hover and press amounts (0..1) for a widget, eased over ~120 ms / 80 ms, so fills and colours
 /// fade in and out instead of snapping. Also sets the pointing-hand cursor on hover.
@@ -133,7 +147,7 @@ pub fn accent_bg(p: &Palette) -> Color32 {
 
 /// `.btn.primary`.
 pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(5)
+    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(5).min_size(Vec2::new(0.0, 30.0))
 }
 
 /// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
