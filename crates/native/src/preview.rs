@@ -26,6 +26,9 @@ pub struct Images {
     allowed: HashSet<String>,
     /// Keys of downloaded web images: kept by `trim`, so they are not fetched again.
     keep: HashSet<u64>,
+    /// `trim` calls so far, and the call count when each key was last asked for.
+    tick: u64,
+    used: HashMap<u64, u64>,
 }
 
 impl Images {
@@ -35,6 +38,7 @@ impl Images {
     where
         F: FnOnce() -> Decoded + Send + 'static,
     {
+        self.used.insert(key, self.tick);
         if let Some(r) = self.done.get(&key) {
             return Some(r.clone());
         }
@@ -66,12 +70,19 @@ impl Images {
         }
     }
 
-    /// Drops cached textures (theme change, many files); downloaded web images stay.
+    /// Drops cached textures (theme change, many files) once there are many, except the ones
+    /// asked for since the last call (still on screen: dropping those would decode them again
+    /// every frame) and downloaded web images. Call once per frame, after drawing.
     pub fn trim(&mut self) {
-        if self.done.len() > 64 {
-            let keep = &self.keep;
-            self.done.retain(|k, v| keep.contains(k) && v.is_ok());
+        let now = self.tick;
+        self.tick += 1;
+        if self.done.len() <= 64 {
+            return;
         }
+        let (keep, used) = (&self.keep, &self.used);
+        self.done.retain(|k, v| (keep.contains(k) && v.is_ok()) || used.get(k) == Some(&now));
+        let (done, pending) = (&self.done, &self.pending);
+        self.used.retain(|k, _| done.contains_key(k) || pending.contains_key(k));
     }
 
     /// Forgets one result (a failed download, to try again).
@@ -220,6 +231,8 @@ impl Run {
 struct Item {
     /// `Some(done)` in a task list.
     task: Option<bool>,
+    /// The task's number among the document's task markers (in source order), for clicks.
+    no: usize,
     blocks: Vec<Block>,
 }
 
@@ -253,7 +266,7 @@ enum Frame {
     Root(Vec<Block>),
     Quote(Option<BlockQuoteKind>, Vec<Block>),
     List(Option<u64>, bool, Vec<Item>),
-    Item(Option<bool>, Vec<Block>),
+    Item(Option<bool>, usize, Vec<Block>),
     Note(String, Vec<Block>),
     Center(Vec<Block>),
     Details(Vec<Run>, bool, Vec<Block>),
@@ -264,7 +277,7 @@ enum Frame {
 impl Frame {
     fn blocks(&mut self) -> Option<&mut Vec<Block>> {
         match self {
-            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
+            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, _, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
             Frame::List(..) | Frame::DefList(_) => None,
         }
     }
@@ -311,6 +324,8 @@ struct Parse {
     notes: Vec<(String, Vec<Block>)>,
     refs: Vec<String>,
     slugs: HashMap<String, usize>,
+    /// Task markers seen so far.
+    tasks: usize,
 }
 
 const HTML_CONTAINERS: &[&str] = &["p", "div", "center", "details", "section", "article", "header", "footer", "main", "nav", "aside", "figure", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"];
@@ -410,9 +425,11 @@ impl Parse {
                 self.push(Block::Rule);
             }
             Event::TaskListMarker(done) => {
-                if let Some(Frame::Item(task, _)) = self.stack.last_mut() {
+                if let Some(Frame::Item(task, no, _)) = self.stack.last_mut() {
                     *task = Some(done);
+                    *no = self.tasks;
                 }
+                self.tasks += 1;
             }
             Event::FootnoteReference(label) => {
                 let key = label.to_lowercase();
@@ -471,7 +488,7 @@ impl Parse {
             Tag::Item => {
                 self.flush();
                 self.style = Run::default();
-                self.stack.push(Frame::Item(None, vec![]));
+                self.stack.push(Frame::Item(None, 0, vec![]));
             }
             Tag::FootnoteDefinition(label) => {
                 self.flush();
@@ -539,9 +556,9 @@ impl Parse {
             }
             TagEnd::Item => {
                 self.close_md();
-                if let Some(Frame::Item(task, blocks)) = self.pop_if(|f| matches!(f, Frame::Item(..))) {
+                if let Some(Frame::Item(task, no, blocks)) = self.pop_if(|f| matches!(f, Frame::Item(..))) {
                     if let Some(Frame::List(_, _, items)) = self.stack.last_mut() {
-                        items.push(Item { task, blocks });
+                        items.push(Item { task, no, blocks });
                     }
                 }
             }
@@ -839,7 +856,7 @@ impl Parse {
             let b = match self.stack.pop() {
                 Some(Frame::Quote(kind, blocks)) => Block::Quote { kind, blocks },
                 Some(Frame::List(start, loose, items)) => Block::List { start, loose, items },
-                Some(Frame::Item(task, blocks)) => Block::List { start: None, loose: false, items: vec![Item { task, blocks }] },
+                Some(Frame::Item(task, no, blocks)) => Block::List { start: None, loose: false, items: vec![Item { task, no, blocks }] },
                 Some(Frame::Center(b)) => Block::Center(b),
                 Some(Frame::Details(summary, open, blocks)) => Block::Details { summary, open, blocks },
                 Some(Frame::Note(label, blocks)) => {
@@ -878,21 +895,43 @@ impl Parse {
     }
 }
 
+fn md_opts() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH | Options::ENABLE_DEFINITION_LIST
+}
+
+/// The part of `text` read as Markdown (BOM and front matter left out): its byte offset in
+/// `text`, the front matter's YAML if any, and the body.
+fn split_body(text: &str) -> (usize, Option<&str>, &str) {
+    let t = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match front_matter(t) {
+        Some((yaml, rest)) => (text.len() - rest.len(), Some(yaml), rest),
+        None => (text.len() - t.len(), None, t),
+    }
+}
+
 fn parse(text: &str) -> Vec<Block> {
     let mut p = Parse { stack: vec![Frame::Root(vec![])], ..Default::default() };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let body = match front_matter(text) {
-        Some((yaml, rest)) => {
-            p.push(Block::Code { lang: "yaml".into(), text: yaml.to_string() });
-            rest
-        }
-        None => text,
-    };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH | Options::ENABLE_DEFINITION_LIST;
-    for ev in Parser::new_ext(body, opts) {
+    let (_, yaml, body) = split_body(text);
+    if let Some(yaml) = yaml {
+        p.push(Block::Code { lang: "yaml".into(), text: yaml.to_string() });
+    }
+    for ev in Parser::new_ext(body, md_opts()) {
         p.event(ev);
     }
     p.finish()
+}
+
+/// The task list markers of `text` in source order, as the preview numbers them (`Click::Task`):
+/// the byte range of each marker (it contains the `[ ]` or `[x]`) and whether it is checked.
+pub fn task_markers(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let (off, _, body) = split_body(text);
+    Parser::new_ext(body, md_opts())
+        .into_offset_iter()
+        .filter_map(|(ev, r)| match ev {
+            Event::TaskListMarker(done) => Some((r.start + off..r.end + off, done)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// YAML front matter (`---` … `---` at the very top) and the text after it. Done here because
@@ -1478,6 +1517,8 @@ fn heading_level(name: &str) -> Option<u8> {
 /// What a click in the preview asks for.
 pub enum Click {
     Link(String),
+    /// A task checkbox: its number among `task_markers` (only from `markdown_tasks`).
+    Task(usize),
 }
 
 pub struct Env<'a> {
@@ -1514,6 +1555,19 @@ thread_local! {
     static DOCS: RefCell<Vec<Doc>> = const { RefCell::new(Vec::new()) };
     // Highlighted code blocks, by text, language, theme and size.
     static CODE_JOBS: RefCell<HashMap<u64, Arc<LayoutJob>>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    // Set while `markdown_tasks` draws: task checkboxes take clicks.
+    static TASK_CLICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `markdown` with clickable task checkboxes: a click sets `env.click` to `Click::Task(n)`,
+/// the caller toggles marker `n` of `task_markers` in its source.
+pub fn markdown_tasks(ui: &mut egui::Ui, text: &str, env: &mut Env) {
+    TASK_CLICKS.with(|c| c.set(true));
+    markdown(ui, text, env);
+    TASK_CLICKS.with(|c| c.set(false));
 }
 
 /// Draws Markdown `text` as a column of readable width, centred in the scroll area.
@@ -2244,7 +2298,20 @@ fn list_ui(ui: &mut egui::Ui, start: Option<u64>, loose: bool, items: &[Item], e
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(col, lh), egui::Sense::hover());
             match (it.task, marks.get(k)) {
-                (Some(done), _) => checkbox(ui, r, done, size, p),
+                (Some(done), _) => {
+                    checkbox(ui, r, done, size, p);
+                    if TASK_CLICKS.with(|c| c.get()) {
+                        let b = egui::Rect::from_center_size(egui::pos2(r.right() - size * 0.75, r.center().y), egui::Vec2::splat(size.round() + 6.0));
+                        let resp = ui.interact(b, ui.scope_id().with(("md-task", it.no)), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_stroke(b.shrink(3.0), 3.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Outside);
+                        }
+                        if resp.on_hover_text(crate::i18n::t("Bấm để đánh dấu xong / chưa xong")).clicked() {
+                            env.click = Some(Click::Task(it.no));
+                        }
+                    }
+                }
                 (None, Some(m)) => {
                     ui.painter().text(egui::pos2(r.right() - size * 0.4, r.center().y), egui::Align2::RIGHT_CENTER, m, font.clone(), cx.fg);
                 }
@@ -2588,7 +2655,7 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
             if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
                 out.push(v);
                 i += 3;
@@ -2816,7 +2883,7 @@ mod tests {
     }
 
     fn item(blocks: Vec<Block>) -> Item {
-        Item { task: None, blocks }
+        Item { task: None, no: 0, blocks }
     }
 
     fn text(runs: &[Run]) -> String {
@@ -2893,7 +2960,7 @@ mod tests {
             vec![Block::List {
                 start: None,
                 loose: false,
-                items: vec![Item { task: Some(true), blocks: vec![para("done")] }, Item { task: Some(false), blocks: vec![para("todo")] }],
+                items: vec![Item { task: Some(true), no: 0, blocks: vec![para("done")] }, Item { task: Some(false), no: 1, blocks: vec![para("todo")] }],
             }]
         );
         let b = parse("- a\n\n- b\n");
@@ -3146,5 +3213,59 @@ mod tests {
     #[test]
     fn heading_links_copy_the_anchor() {
         assert_eq!(anchor_link("install--now"), "#install--now");
+    }
+
+    #[test]
+    fn task_markers_number_like_the_preview() {
+        let t = "\u{feff}---\na: 1\n---\n- [ ] a\n  - [x] b\n\n```\n- [ ] no\n```\n1. [X] c\n";
+        let m = task_markers(t);
+        assert_eq!(m.len(), 3);
+        let boxes: Vec<&str> = m.iter().map(|(r, _)| t[r.clone()].trim()).collect();
+        assert_eq!(boxes, ["[ ]", "[x]", "[X]"]);
+        assert_eq!(m.iter().map(|x| x.1).collect::<Vec<_>>(), [false, true, true]);
+        // The parsed items carry the same numbers.
+        let b = parse(t);
+        let mut nos = vec![];
+        fn walk(bs: &[Block], out: &mut Vec<(usize, bool)>) {
+            for b in bs {
+                if let Block::List { items, .. } = b {
+                    for it in items {
+                        if let Some(d) = it.task {
+                            out.push((it.no, d));
+                        }
+                        walk(&it.blocks, out);
+                    }
+                }
+            }
+        }
+        walk(&b, &mut nos);
+        nos.sort();
+        assert_eq!(nos, [(0, false), (1, true), (2, true)]);
+    }
+
+    #[test]
+    fn percent_decoding_needs_two_hex_digits() {
+        assert_eq!(pct_decode("a%20b"), "a b");
+        assert_eq!(pct_decode("%+1x"), "%+1x");
+        assert_eq!(pct_decode("100%"), "100%");
+        assert_eq!(pct_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn trim_keeps_what_is_on_screen() {
+        let mut im = Images::default();
+        for k in 0..100u64 {
+            im.done.insert(k, Err("x".into()));
+        }
+        // Keys asked for since the last trim (as `get` marks them) survive.
+        for k in 0..10u64 {
+            im.used.insert(k, im.tick);
+        }
+        im.trim();
+        assert_eq!(im.done.len(), 10);
+        assert!((0..10).all(|k| im.done.contains_key(&k)));
+        // Below the limit nothing is dropped.
+        im.trim();
+        assert_eq!(im.done.len(), 10);
     }
 }
