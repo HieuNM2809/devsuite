@@ -257,6 +257,8 @@ struct Tab {
     note: Option<(String, bool)>,
     /// A write waiting for confirmation (production connections).
     guard: Option<Guard>,
+    /// Shown in its own window (see `Database::popups`): the window's number, part of its key.
+    popped: Option<u64>,
 }
 
 /// One condition of the filter builder (Navicat's Filter Wizard): `[x] AND column operator value`.
@@ -629,6 +631,8 @@ pub struct Database {
     buf_keep: bool,
     /// The problems reading native-db-env.json / native-db-saved.json were shown.
     store_warned: bool,
+    /// Numbers the windows of popped-out tabs.
+    pop_seq: u64,
 }
 
 /// The query tabs are written every 1.5 s only while Database is shown: write the last edits when
@@ -643,7 +647,48 @@ impl Database {
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
-    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+    ///
+    /// Query and table tabs can be popped out: each is drawn in its own window with the same tab
+    /// state and the same drawing as in the main view, and stays in the strip dimmed with a ↗.
+    /// It goes back into the strip when its window is closed or sent back; closing the tab (or
+    /// deleting its connection) closes the window, since a window is drawn only for a tab that
+    /// is still here.
+    pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        if !self.tabs.iter().any(|t| t.popped.is_some()) {
+            return;
+        }
+        // The main view may be hidden: the answers to the popped tabs' requests come in here too.
+        self.poll(ctx);
+        let sp = crate::theme::strata(p);
+        let p = &sp;
+        let conns = self.sql_conns();
+        let mut outs = vec![];
+        for i in 0..self.tabs.len() {
+            let Some(n) = self.tabs[i].popped else { continue };
+            let cname = self.conn(&self.tabs[i].conn).and_then(|c| c["name"].as_str()).unwrap_or("").to_string();
+            let title = popup_title(&self.tabs[i].title, &cname);
+            let icon = if matches!(self.tabs[i].kind, TabKind::Query { .. }) { "file" } else { "table" };
+            let tab = &mut self.tabs[i];
+            let mut out = TabOut::default();
+            let ev = kit::popup_window(ctx, p, ("db-tab", n), icon, &title, |ui| {
+                // Input, focus and dialogs here are this window's own: Ctrl+Enter and the other
+                // editor and grid keys act on this tab only, and its confirmations open here.
+                *ui.visuals_mut() = crate::theme::visuals(p);
+                let c = ui.ctx().clone();
+                out = tab_body(ui, p, &c, tab, &conns);
+            });
+            if ev != kit::PopupEvent::Open {
+                tab.popped = None;
+                self.active = i;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            outs.push(out);
+        }
+        for o in outs {
+            self.apply_tab_out(ctx, o);
+        }
+        self.save_buffers(ctx.input(|i| i.time));
+    }
 
     pub fn new(ctx: &egui::Context) -> Self {
         Self {
@@ -666,6 +711,7 @@ impl Database {
             buf_at: 0.0,
             buf_keep: false,
             store_warned: false,
+            pop_seq: 0,
         }
     }
 
@@ -719,6 +765,7 @@ impl Database {
             job: None,
             note: None,
             guard: None,
+            popped: None,
         };
         // Test switch DEVSUITE_NATIVE_DB_FILTER=<column>: opens the filter and sort builders with a sample condition.
         if let Ok(c) = std::env::var("DEVSUITE_NATIVE_DB_FILTER") {
@@ -757,6 +804,7 @@ impl Database {
             job: None,
             note: None,
             guard: None,
+            popped: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -776,6 +824,7 @@ impl Database {
             job: None,
             note: None,
             guard: None,
+            popped: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -1632,6 +1681,8 @@ impl Database {
         let mut close = None;
         let mut dup: Option<usize> = None;
         let mut close_others: Option<usize> = None;
+        // (tab, true = into its own window / false = back into the strip).
+        let mut pop: Option<(usize, bool)> = None;
         // Ctrl+T new query tab (on the active tab's connection), Ctrl+W close, Ctrl+Tab next.
         let (new_tab, close_tab, next_tab, prev_tab) = ctx.input_mut(|i| {
             let ct = i.consume_key(egui::Modifiers::COMMAND, egui::Key::T);
@@ -1641,11 +1692,11 @@ impl Database {
             (ct, cw, next, prev)
         });
         let n_tabs = self.tabs.len();
-        if next_tab {
-            self.active = (self.active + 1) % n_tabs;
-        }
-        if prev_tab {
-            self.active = (self.active + n_tabs - 1) % n_tabs;
+        // Tabs in their own window are skipped (unless every tab is).
+        if next_tab || prev_tab {
+            let popped: Vec<bool> = self.tabs.iter().map(|t| t.popped.is_some()).collect();
+            let from = self.active.min(n_tabs - 1);
+            self.active = step_shown(&popped, from, next_tab).unwrap_or((from + if next_tab { 1 } else { n_tabs - 1 }) % n_tabs);
         }
         if new_tab {
             let a = self.active.min(n_tabs - 1);
@@ -1678,7 +1729,13 @@ impl Database {
                             TabKind::Compare(_) => "⇄",
                             _ => "▦",
                         };
-                        let b = ui.add(egui::Button::new(RichText::new(format!("{icon} {}", t.title)).color(if on { p.fg } else { p.fg2 })).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).min_size(egui::vec2(0.0, 26.0)));
+                        // A tab in its own window stays here, dimmed and marked ↗; a click shows its window.
+                        let (label, col) = match t.popped {
+                            Some(_) => (format!("{icon} {} ↗", t.title), p.fg3),
+                            None => (format!("{icon} {}", t.title), if on { p.fg } else { p.fg2 }),
+                        };
+                        let b = ui.add(egui::Button::new(RichText::new(label).color(col)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).min_size(egui::vec2(0.0, 26.0)));
+                        let b = if t.popped.is_some() { b.on_hover_text(crate::i18n::t("Đang mở trong cửa sổ riêng: bấm để hiện cửa sổ đó")) } else { b };
                         // The connection's environment: a coloured line under the tab.
                         if let Some(c) = crate::dbx::env_color(&crate::dbx::env_of(&t.conn)) {
                             let r = b.rect;
@@ -1686,11 +1743,16 @@ impl Database {
                         }
                         if b.clicked() {
                             self.active = i;
+                            if let Some(n) = t.popped {
+                                ctx.send_viewport_cmd_to(pop_viewport(n), egui::ViewportCommand::Focus);
+                            }
                         }
                         if b.middle_clicked() {
                             close = Some(i);
                         }
                         let is_query = matches!(t.kind, TabKind::Query { .. });
+                        let can_pop = can_pop_out(&t.kind);
+                        let popped = t.popped.is_some();
                         b.on_hover_text(crate::i18n::t("Chuột phải: đổi tên, nhân bản, đóng · Ctrl+T tab truy vấn mới · Ctrl+W đóng · Ctrl+Tab tab sau")).context_menu(|ui| {
                             if is_query {
                                 ui.label(RichText::new(crate::i18n::t("Tên tab")).size(11.5).color(p.fg3));
@@ -1704,6 +1766,19 @@ impl Database {
                                 }
                                 ui.separator();
                             }
+                            if popped {
+                                if ui.button(crate::i18n::t("Đưa về cửa sổ chính")).clicked() {
+                                    pop = Some((i, false));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            } else if can_pop {
+                                if ui.button(crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                                    pop = Some((i, true));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui.add(egui::Button::new(crate::i18n::t("Đóng tab")).shortcut_text("Ctrl+W")).clicked() {
                                 close = Some(i);
                                 ui.close();
@@ -1713,6 +1788,9 @@ impl Database {
                                 ui.close();
                             }
                         });
+                        if on && can_pop && !popped && kit::icon_btn(ui, p, "external", crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                            pop = Some((i, true));
+                        }
                         if on && kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng tab (chuột giữa)")).clicked() {
                             close = Some(i);
                         }
@@ -1720,6 +1798,18 @@ impl Database {
                 });
             });
         });
+        match pop {
+            Some((i, true)) => {
+                self.pop_out(i);
+                return;
+            }
+            Some((i, false)) => {
+                self.tabs[i].popped = None;
+                self.active = i;
+                return;
+            }
+            None => {}
+        }
         if let Some(i) = dup {
             if let (TabKind::Query { db, sql, .. }, conn, title) = (&self.tabs[i].kind, self.tabs[i].conn.clone(), self.tabs[i].title.clone()) {
                 let (db, sql) = (db.clone(), sql.clone());
@@ -1731,9 +1821,9 @@ impl Database {
             return;
         }
         if let Some(i) = close_others {
-            // Tabs with unsaved row edits stay open.
+            // Tabs with unsaved row edits, and tabs in their own window, stay open.
             let keep = self.tabs.remove(i);
-            self.tabs.retain(|t| t.edit.count() > 0);
+            self.tabs.retain(|t| t.edit.count() > 0 || t.popped.is_some());
             self.tabs.insert(0, keep);
             self.active = 0;
             return;
@@ -1744,75 +1834,53 @@ impl Database {
             return;
         }
         let i = self.active.min(self.tabs.len() - 1);
-        let mut es_open: Option<(String, String, String)> = None;
-        let mut open_sql: Option<(String, String, String)> = None;
-        let conns: Vec<(String, String, String)> = self.conns.iter().filter(|c| is_sql(c["kind"].as_str().unwrap_or(""))).map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["name"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("").to_string())).collect();
-        let tab = &mut self.tabs[i];
-        let env = crate::dbx::env_of(&tab.conn);
-        // Production: a red frame around the tab, as DataGrip and TablePlus do.
-        let stroke = if env == "prod" { egui::Stroke::new(2.0, crate::dbx::env_color("prod").unwrap_or(Color32::RED)) } else { egui::Stroke::NONE };
-        egui::Frame::new().inner_margin(10).stroke(stroke).show(ui, |ui| {
-            if env == "prod" {
-                ui.set_min_height(ui.available_height());
-            }
-            // A query tab shows its error itself, with the line it points to.
-            if let Some(e) = tab.error.clone().filter(|_| !matches!(tab.kind, TabKind::Query { .. })) {
+        if let Some(n) = self.tabs[i].popped {
+            // The tab is in its own window: say so here, with ways to show it or bring it back.
+            let title = self.tabs[i].title.clone();
+            let mut back = false;
+            kit::empty_state(ui, p, "external", crate::i18n::tf(format!("“{title}” đang mở trong cửa sổ riêng")), crate::i18n::t("Chạy truy vấn và sửa dữ liệu ngay trong cửa sổ đó. Đóng cửa sổ hoặc bấm Đưa về cửa sổ chính để tab quay lại đây."), |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(e).color(err_col(p))).wrap());
-                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng thông báo")).clicked() {
-                        tab.error = None;
+                    ui.add_space(((ui.available_width() - 330.0) / 2.0).max(0.0));
+                    if kit::primary_btn(ui, p, "external", crate::i18n::t("Hiện cửa sổ")).clicked() {
+                        ctx.send_viewport_cmd_to(pop_viewport(n), egui::ViewportCommand::Focus);
                     }
+                    back = kit::btn(ui, p, "", crate::i18n::t("Đưa về cửa sổ chính")).clicked();
                 });
+            });
+            if back {
+                self.tabs[i].popped = None;
             }
-            if let TabKind::Elastic(v) = &mut tab.kind {
-                if let Some(crate::elastic::EsAct::OpenIndex(db, index)) = v.ui(ui, p, ctx) {
-                    es_open = Some((tab.conn.clone(), db, index));
-                }
-            } else if let TabKind::Er(v) = &mut tab.kind {
-                er_ui(ui, p, ctx, v);
-            } else if let TabKind::Compare(v) = &mut tab.kind {
-                if let Some(sql) = compare_ui(ui, p, ctx, v, &conns) {
-                    open_sql = Some((v.dst.0.clone(), v.dst.1.clone(), sql));
-                }
-            } else if matches!(tab.kind, TabKind::Table { .. }) {
-                table_tab_ui(ui, p, ctx, tab);
-            } else {
-                query_tab_ui(ui, p, ctx, tab);
-            }
-        });
-        if let Some(g) = tab.guard.as_ref() {
-            match guard_ui(ctx, p, g) {
-                Some(true) => {
-                    let g = tab.guard.take().unwrap();
-                    // The run's time starts now, when it is sent, not when Run was pressed (the
-                    // wait for this confirmation is not part of it).
-                    if let TabKind::Query { x, .. } = &mut tab.kind {
-                        let now = ctx.input(|i| i.time);
-                        restart_hist(&mut x.hist, now);
-                    }
-                    match (&mut tab.kind, g.kind) {
-                        (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, results),
-                        (TabKind::Query { req, .. }, "query") => *req = Some(backend::post(ctx, &g.path, g.body)),
-                        (_, k) => tab.job = Some((k, backend::post(ctx, &g.path, g.body))),
-                    }
-                }
-                Some(false) => {
-                    if let TabKind::Query { x, .. } = &mut tab.kind {
-                        x.batch = None;
-                        // Not sent: nothing to note on its history entry.
-                        x.hist = None;
-                    }
-                    tab.guard = None;
-                }
-                None => {}
-            }
+            return;
         }
-        if let Some((conn, db, index)) = es_open {
+        let conns = self.sql_conns();
+        let out = tab_body(ui, p, ctx, &mut self.tabs[i], &conns);
+        self.apply_tab_out(ctx, out);
+    }
+
+    /// The SQL connections, for the schema comparison: (id, name, kind).
+    fn sql_conns(&self) -> Vec<(String, String, String)> {
+        self.conns.iter().filter(|c| is_sql(c["kind"].as_str().unwrap_or(""))).map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["name"].as_str().unwrap_or("").to_string(), c["kind"].as_str().unwrap_or("").to_string())).collect()
+    }
+
+    /// Does what a tab's body asked for (open an index as a table, SQL in a new tab).
+    fn apply_tab_out(&mut self, ctx: &egui::Context, out: TabOut) {
+        if let Some((conn, db, index)) = out.es_open {
             self.open_table(ctx, &conn, &db, &json!({ "name": index, "kind": "index" }));
         }
-        if let Some((conn, db, sql)) = open_sql {
+        if let Some((conn, db, sql)) = out.open_sql {
             self.open_sql(&conn, Some(db), sql);
         }
+    }
+
+    /// Moves tab `i` into its own window; the main view goes to the next tab still in the strip.
+    fn pop_out(&mut self, i: usize) {
+        if !self.tabs.get(i).is_some_and(|t| can_pop_out(&t.kind) && t.popped.is_none()) {
+            return;
+        }
+        self.pop_seq += 1;
+        self.tabs[i].popped = Some(self.pop_seq);
+        let popped: Vec<bool> = self.tabs.iter().map(|t| t.popped.is_some()).collect();
+        self.active = step_shown(&popped, i, true).unwrap_or(i);
     }
 
     fn open_er(&mut self, ctx: &egui::Context, conn: &str, db: &str) {
@@ -1832,6 +1900,7 @@ impl Database {
             job: None,
             note: None,
             guard: None,
+            popped: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -1849,6 +1918,7 @@ impl Database {
             job: None,
             note: None,
             guard: None,
+            popped: None,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -3437,6 +3507,109 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
 }
 
 /// A held run is sent: its history timing starts at `now`.
+/// What a tab's body asks of the tool once drawn.
+#[derive(Default)]
+struct TabOut {
+    /// Open an Elasticsearch index as a table: (connection, database, index).
+    es_open: Option<(String, String, String)>,
+    /// SQL for a new query tab: (connection, database, text).
+    open_sql: Option<(String, String, String)>,
+}
+
+/// Can this tab go into its own window: query tabs and table tabs.
+fn can_pop_out(kind: &TabKind) -> bool {
+    matches!(kind, TabKind::Query { .. } | TabKind::Table { .. })
+}
+
+/// The window of a popped-out tab, as `kit::popup_window` names it for the key `("db-tab", n)`.
+fn pop_viewport(n: u64) -> egui::ViewportId {
+    kit::popup_viewport_id(&("db-tab", n))
+}
+
+/// The title of a tab's own window: "<tab> · <connection>", without the connection twice when
+/// the tab's name already ends with it (query tabs are named "Truy vấn 1 · <connection>").
+fn popup_title(title: &str, conn: &str) -> String {
+    let title = title.trim();
+    if conn.is_empty() || title == conn || title.ends_with(&format!(" · {conn}")) {
+        title.to_string()
+    } else {
+        format!("{title} · {conn}")
+    }
+}
+
+/// The next tab after `from` (or before it, `fwd` false), wrapping, that is not in its own
+/// window: `from` itself when it is the only one, `None` when every tab is popped out.
+fn step_shown(popped: &[bool], from: usize, fwd: bool) -> Option<usize> {
+    let n = popped.len();
+    (1..=n).map(|k| if fwd { (from + k) % n } else { (from + n - k) % n }).find(|&j| !popped[j])
+}
+
+/// Draws one tab: its content and its held-write confirmation. The same for the main view and
+/// for the tab's own window (`ctx` and `ui` are then that window's: its input, focus and dialogs).
+fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, conns: &[(String, String, String)]) -> TabOut {
+    let mut out = TabOut::default();
+    let env = crate::dbx::env_of(&tab.conn);
+    // Production: a red frame around the tab, as DataGrip and TablePlus do.
+    let stroke = if env == "prod" { egui::Stroke::new(2.0, crate::dbx::env_color("prod").unwrap_or(Color32::RED)) } else { egui::Stroke::NONE };
+    egui::Frame::new().inner_margin(10).stroke(stroke).show(ui, |ui| {
+        if env == "prod" {
+            ui.set_min_height(ui.available_height());
+        }
+        // A query tab shows its error itself, with the line it points to.
+        if let Some(e) = tab.error.clone().filter(|_| !matches!(tab.kind, TabKind::Query { .. })) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(e).color(err_col(p))).wrap());
+                if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng thông báo")).clicked() {
+                    tab.error = None;
+                }
+            });
+        }
+        if let TabKind::Elastic(v) = &mut tab.kind {
+            if let Some(crate::elastic::EsAct::OpenIndex(db, index)) = v.ui(ui, p, ctx) {
+                out.es_open = Some((tab.conn.clone(), db, index));
+            }
+        } else if let TabKind::Er(v) = &mut tab.kind {
+            er_ui(ui, p, ctx, v);
+        } else if let TabKind::Compare(v) = &mut tab.kind {
+            if let Some(sql) = compare_ui(ui, p, ctx, v, conns) {
+                out.open_sql = Some((v.dst.0.clone(), v.dst.1.clone(), sql));
+            }
+        } else if matches!(tab.kind, TabKind::Table { .. }) {
+            table_tab_ui(ui, p, ctx, tab);
+        } else {
+            query_tab_ui(ui, p, ctx, tab);
+        }
+    });
+    if let Some(g) = tab.guard.as_ref() {
+        match guard_ui(ctx, p, g) {
+            Some(true) => {
+                let g = tab.guard.take().unwrap();
+                // The run's time starts now, when it is sent, not when Run was pressed (the
+                // wait for this confirmation is not part of it).
+                if let TabKind::Query { x, .. } = &mut tab.kind {
+                    let now = ctx.input(|i| i.time);
+                    restart_hist(&mut x.hist, now);
+                }
+                match (&mut tab.kind, g.kind) {
+                    (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, results),
+                    (TabKind::Query { req, .. }, "query") => *req = Some(backend::post(ctx, &g.path, g.body)),
+                    (_, k) => tab.job = Some((k, backend::post(ctx, &g.path, g.body))),
+                }
+            }
+            Some(false) => {
+                if let TabKind::Query { x, .. } = &mut tab.kind {
+                    x.batch = None;
+                    // Not sent: nothing to note on its history entry.
+                    x.hist = None;
+                }
+                tab.guard = None;
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 fn restart_hist(hist: &mut Option<(String, f64)>, now: f64) {
     if let Some((_, at)) = hist.as_mut() {
         *at = now;
@@ -4832,5 +5005,22 @@ mod tests {
         assert_eq!(view_rows(&cols, &set, &[], "").len(), 4);
         assert_eq!(short_sql("a\n".repeat(20).as_str()).lines().count(), 15);
         assert_eq!(short_sql("  select 1  "), "select 1");
+    }
+
+    #[test]
+    fn popped_tab_windows() {
+        assert_eq!(popup_title("users", "Local MySQL"), "users · Local MySQL");
+        // Query tabs already end with their connection.
+        assert_eq!(popup_title("Truy vấn 2 · Local MySQL", "Local MySQL"), "Truy vấn 2 · Local MySQL");
+        assert_eq!(popup_title(" users ", ""), "users");
+        // The next tab still in the strip, both ways, wrapping.
+        let popped = [false, true, false, true];
+        assert_eq!(step_shown(&popped, 0, true), Some(2));
+        assert_eq!(step_shown(&popped, 2, true), Some(0));
+        assert_eq!(step_shown(&popped, 0, false), Some(2));
+        assert_eq!(step_shown(&popped, 1, false), Some(0));
+        assert_eq!(step_shown(&[false], 0, true), Some(0));
+        assert_eq!(step_shown(&[true, true], 1, true), None);
+        assert_eq!(step_shown(&[], 0, true), None);
     }
 }
