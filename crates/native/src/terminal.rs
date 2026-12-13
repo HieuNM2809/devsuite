@@ -11,15 +11,29 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 struct Profile {
+    /// How the shell is started and hooked: "pwsh", "powershell", "cmd", "gitbash", "wsl",
+    /// "ssh", "agent", or "custom" (a profile of the user's that gets no shell integration).
     id: &'static str,
+    /// Unique per profile: the built-in ones use `id`, the user's own "custom-<n>".
+    key: String,
     name: String,
     exe: String,
     args: Vec<String>,
+    /// Start folder of a user's profile (None: where the tab is opened).
+    dir: Option<PathBuf>,
+    /// Extra environment variables of a user's profile.
+    env: Vec<(String, String)>,
+}
+
+impl Profile {
+    fn builtin(id: &'static str, name: &str, exe: String, args: &[&str]) -> Self {
+        Self { id, key: id.to_string(), name: name.to_string(), exe, args: args.iter().map(|a| a.to_string()).collect(), dir: None, env: vec![] }
+    }
 }
 
 fn on_path(exe: &str) -> Option<PathBuf> {
@@ -63,19 +77,130 @@ fn agents() -> &'static [(&'static str, &'static str, [u8; 3])] {
 fn profiles() -> Vec<Profile> {
     let mut v = vec![];
     if let Some(p) = on_path("pwsh.exe") {
-        v.push(Profile { id: "pwsh", name: "PowerShell 7".into(), exe: p.to_string_lossy().into_owned(), args: vec!["-NoLogo".into()] });
+        v.push(Profile::builtin("pwsh", "PowerShell 7", p.to_string_lossy().into_owned(), &["-NoLogo"]));
     }
-    v.push(Profile { id: "powershell", name: "Windows PowerShell".into(), exe: "powershell.exe".into(), args: vec!["-NoLogo".into()] });
-    v.push(Profile { id: "cmd", name: "Command Prompt".into(), exe: "cmd.exe".into(), args: vec![] });
+    v.push(Profile::builtin("powershell", "Windows PowerShell", "powershell.exe".into(), &["-NoLogo"]));
+    v.push(Profile::builtin("cmd", "Command Prompt", "cmd.exe".into(), &[]));
     let bash = [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"].iter().map(PathBuf::from).find(|p| p.is_file());
     if let Some(b) = bash {
-        v.push(Profile { id: "gitbash", name: "Git Bash".into(), exe: b.to_string_lossy().into_owned(), args: vec!["--login".into(), "-i".into()] });
+        v.push(Profile::builtin("gitbash", "Git Bash", b.to_string_lossy().into_owned(), &["--login", "-i"]));
     }
     let wsl = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\wsl.exe");
     if wsl.is_file() {
-        v.push(Profile { id: "wsl", name: "WSL".into(), exe: wsl.to_string_lossy().into_owned(), args: vec![] });
+        v.push(Profile::builtin("wsl", "WSL", wsl.to_string_lossy().into_owned(), &[]));
     }
     v
+}
+
+/// A shell profile of the user's own (the profile editor), as saved: the arguments as one line,
+/// the environment as KEY=VALUE lines.
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct CustomProfile {
+    key: String,
+    name: String,
+    exe: String,
+    args: String,
+    dir: String,
+    env: String,
+}
+
+/// The user's profiles, one list for the Terminal tab and Code's panel.
+fn custom_cell() -> &'static Mutex<Vec<CustomProfile>> {
+    static C: std::sync::OnceLock<Mutex<Vec<CustomProfile>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(read_saved().map(|s| s.custom).unwrap_or_default()))
+}
+
+/// Splits an argument line like a shell would: spaces separate, "double" or 'single' quotes
+/// keep spaces in one argument.
+fn split_args(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quote, mut any) = (vec![], String::new(), None::<char>, false);
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// KEY=VALUE lines (blank lines and # comments skipped). Err names the first bad line.
+/// The session's nonce variable is never taken from here.
+fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = vec![];
+    for (n, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { return Err(crate::i18n::tf(format!("Dòng {}: cần dạng TÊN=GIÁ_TRỊ", n + 1))) };
+        let k = k.trim();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '(' || c == ')') {
+            return Err(crate::i18n::tf(format!("Dòng {}: tên biến không hợp lệ", n + 1)));
+        }
+        if k.eq_ignore_ascii_case(NONCE_ENV) {
+            continue;
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+/// How a user's profile is hooked, from its program's file name: PowerShell and cmd get the
+/// same shell integration as the built-in ones; anything else starts plain.
+fn custom_kind(exe: &str) -> &'static str {
+    let name = exe.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    match name.trim_end_matches(".exe") {
+        "pwsh" => "pwsh",
+        "powershell" => "powershell",
+        "cmd" => "cmd",
+        _ => "custom",
+    }
+}
+
+impl CustomProfile {
+    /// What is wrong with the form, if anything.
+    fn problem(&self) -> Option<String> {
+        if self.name.trim().is_empty() {
+            return Some(crate::i18n::t("Cần đặt tên hồ sơ").to_string());
+        }
+        if self.exe.trim().is_empty() {
+            return Some(crate::i18n::t("Cần chọn chương trình shell").to_string());
+        }
+        parse_env(&self.env).err()
+    }
+
+    fn to_profile(&self) -> Profile {
+        let dir = self.dir.trim();
+        Profile {
+            id: custom_kind(&self.exe),
+            key: self.key.clone(),
+            name: self.name.trim().to_string(),
+            exe: self.exe.trim().trim_matches('"').to_string(),
+            args: split_args(&self.args),
+            dir: (!dir.is_empty()).then(|| PathBuf::from(dir)),
+            env: parse_env(&self.env).unwrap_or_default(),
+        }
+    }
+}
+
+/// A key for a new user's profile that no profile in `taken` has.
+fn new_custom_key(taken: &[CustomProfile]) -> String {
+    (1..).map(|n| format!("custom-{n}")).find(|k| !taken.iter().any(|c| &c.key == k)).unwrap_or_default()
 }
 
 /// Environment variable that hands a session's mark nonce to the bash hook, which takes it
@@ -519,7 +644,7 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(ctx: &egui::Context, profile: &Profile, cwd: &Path, size: (u16, u16), id: u64) -> Result<Self, String> {
+    fn spawn(ctx: &egui::Context, profile: &Profile, cwd: &Path, size: (u16, u16), id: u64, drawn: &Arc<AtomicU64>) -> Result<Self, String> {
         let pair = native_pty_system().openpty(PtySize { rows: size.0, cols: size.1, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new(&profile.exe);
         let nonce = new_nonce();
@@ -540,6 +665,10 @@ impl Session {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // A user's profile: its own variables (never the nonce, set below and filtered out).
+        for (k, v) in &profile.env {
+            cmd.env(k, v);
+        }
         // The bash hook reads the nonce from here and unsets it at once (WSL gets it from its
         // launcher, PowerShell inside its hook).
         if nonce_in_env(profile.id) {
@@ -567,7 +696,7 @@ impl Session {
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(size.0), nz(size.1), 5000, cb)));
         let done = Arc::new(AtomicBool::new(false));
         {
-            let (parser, done, ctx, writer) = (parser.clone(), done.clone(), ctx.clone(), writer.clone());
+            let (parser, done, ctx, writer, drawn) = (parser.clone(), done.clone(), ctx.clone(), writer.clone(), drawn.clone());
             std::thread::Builder::new()
                 .name("pty-read".into())
                 .spawn(move || {
@@ -586,12 +715,18 @@ impl Session {
                                     let _ = w.write_all(&replies);
                                     let _ = w.flush();
                                 }
-                                ctx.request_repaint();
+                                // Only while the terminal is on screen, and at most ~30 times a
+                                // second: a busy program in a hidden tab costs no frames.
+                                if shown_lately(drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                                }
                             }
                         }
                     }
                     done.store(true, Ordering::SeqCst);
-                    ctx.request_repaint();
+                    if shown_lately(drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
+                        ctx.request_repaint();
+                    }
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -665,6 +800,12 @@ impl Session {
     }
 }
 
+/// Whether a terminal last drawn in frame `drawn` is still on screen at frame `now` (drawn in
+/// this frame or the one before): its shells' output then asks for a repaint.
+fn shown_lately(drawn: u64, now: u64) -> bool {
+    drawn != 0 && drawn + 2 >= now
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -697,6 +838,49 @@ struct Saved {
     colors: Colors,
     #[serde(default)]
     snippets: Vec<Snippet>,
+    /// The user's own shell profiles.
+    #[serde(default)]
+    custom: Vec<CustomProfile>,
+    /// Ask before a paste with line breaks in it.
+    #[serde(default = "yes")]
+    paste_warn: bool,
+    /// Open the Terminal tab's tabs again (folder, name, colour) at the next start.
+    #[serde(default = "yes")]
+    restore: bool,
+    /// The Terminal tab's tabs when last seen, and which one was active.
+    #[serde(default)]
+    tabs: Vec<SavedTab>,
+    #[serde(default)]
+    active_tab: usize,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A tab as saved for the next start (shell tabs only: an ssh or agent tab is not opened again).
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SavedTab {
+    profile: String,
+    dir: String,
+    name: Option<String>,
+    color: Option<usize>,
+}
+
+/// The tabs to open at start from what was saved: an unknown profile becomes `default`, a
+/// folder that is gone becomes `home`, a colour out of range none, a name as if typed.
+fn restore_plan(saved: &[SavedTab], keys: &[String], default: &str, home: &Path) -> Vec<(String, PathBuf, Option<String>, Option<usize>)> {
+    saved
+        .iter()
+        .take(12)
+        .map(|t| {
+            let key = if keys.iter().any(|k| *k == t.profile) { t.profile.clone() } else { default.to_string() };
+            let dir = PathBuf::from(&t.dir);
+            let dir = if !t.dir.is_empty() && !is_remote(&t.dir) && dir.is_dir() { dir } else { home.to_path_buf() };
+            (key, dir, t.name.as_deref().and_then(tab_name), t.color.filter(|&c| c < TAB_COLORS.len()))
+        })
+        .collect()
 }
 
 /// A saved command line, pasted at the prompt from the snippet palette (never run: the user
@@ -872,6 +1056,10 @@ enum Changed {
     Ssh,
     Colors,
     Snippets,
+    Custom,
+    PasteWarn,
+    Restore,
+    Tabs,
 }
 
 fn saved_path() -> PathBuf {
@@ -921,6 +1109,40 @@ pub struct Terminal {
     snips: Option<SnipPalette>,
     /// "Save output to file" asked for this tab (by id), done after the frame's borrows end.
     export: Option<u64>,
+    /// Ask before pasting text with line breaks (each line may run as a command).
+    paste_warn: bool,
+    /// A paste waiting for the user's yes.
+    paste_ask: Option<PasteAsk>,
+    /// Reopen the tabs at the next start (the Terminal tab only, not Code's panel).
+    restore: bool,
+    /// The tabs as last saved (compared each frame; written when they change), and the active
+    /// one among them.
+    saved_tabs: Vec<SavedTab>,
+    saved_active: usize,
+    /// The saved tabs were opened again (or there were none): from now on they are saved.
+    restored: bool,
+    /// The profile editor, when open.
+    prof_ed: Option<ProfileEditor>,
+    /// The frame this terminal was last drawn in (+1, 0 = never), read by the pty readers.
+    drawn: Arc<AtomicU64>,
+}
+
+/// A multi-line paste held back until the user confirms it.
+struct PasteAsk {
+    /// The tab it goes to, and the other half of a broadcast split, which gets it too.
+    tab: u64,
+    mirror: Option<u64>,
+    text: String,
+    dont_ask: bool,
+}
+
+#[derive(Default)]
+struct ProfileEditor {
+    /// The add / edit form: (index in custom_cell being edited, the profile, make it the default).
+    form: Option<(Option<usize>, CustomProfile, bool)>,
+    /// A delete waiting for "Xoá" to be pressed again: the index.
+    confirm_del: Option<usize>,
+    focus: bool,
 }
 
 #[derive(Default)]
@@ -985,10 +1207,47 @@ fn ssh_config_hosts() -> Vec<String> {
 struct Find {
     query: String,
     case: bool,
+    /// The query is a regular expression.
+    regex: bool,
+    /// Lines with a match (0 = oldest line of the scrollback).
     hits: Vec<usize>,
+    /// Matches in all, several per line counted.
+    count: usize,
+    /// The regular expression does not compile: why.
+    error: Option<String>,
     cur: usize,
     focus: bool,
-    searched: Option<(String, bool, u64)>,
+    searched: Option<(String, bool, bool, u64)>,
+    /// The compiled query, for drawing the matches.
+    re: Option<regex::Regex>,
+}
+
+/// The matcher for a find query: the text as is, or a regular expression; any case unless
+/// `case`. Ok(None) for an empty query, Err with the reason for a broken expression.
+fn find_regex(query: &str, case: bool, regex: bool) -> Result<Option<regex::Regex>, String> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let pat = if regex { query.to_string() } else { regex::escape(query) };
+    regex::RegexBuilder::new(&pat).case_insensitive(!case).size_limit(1 << 20).build().map(Some).map_err(|e| e.to_string().lines().last().unwrap_or("").trim().to_string())
+}
+
+/// The lines with a match and the number of matches in all (empty matches not counted).
+fn search_lines(lines: &[String], re: &regex::Regex) -> (Vec<usize>, usize) {
+    let (mut hits, mut count) = (vec![], 0);
+    for (i, l) in lines.iter().enumerate() {
+        let n = re.find_iter(l).filter(|m| !m.is_empty()).count();
+        if n > 0 {
+            hits.push(i);
+            count += n;
+        }
+    }
+    (hits, count)
+}
+
+/// The matches in one line as (first char, chars), for drawing them over the grid.
+fn match_spans(line: &str, re: &regex::Regex) -> Vec<(usize, usize)> {
+    re.find_iter(line).filter(|m| !m.is_empty()).map(|m| (line[..m.start()].chars().count(), m.as_str().chars().count())).collect()
 }
 
 impl Terminal {
@@ -1000,12 +1259,14 @@ impl Terminal {
     pub fn new() -> Self {
         let s: Option<Saved> = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
         let profiles = profiles();
-        let default_profile = std::env::var("DEVSUITE_NATIVE_TERM_PROFILE").ok().or_else(|| s.as_ref().map(|s| s.profile.clone())).filter(|id| profiles.iter().any(|p| p.id == id)).unwrap_or_else(|| profiles[0].id.to_string());
+        let custom = custom_cell().lock().unwrap().clone();
+        let known = |k: &str| profiles.iter().any(|p| p.key == k) || custom.iter().any(|c| c.key == k);
+        let default_profile = std::env::var("DEVSUITE_NATIVE_TERM_PROFILE").ok().or_else(|| s.as_ref().map(|s| s.profile.clone())).filter(|id| known(id)).unwrap_or_else(|| profiles[0].key.clone());
         Self {
             tabs: vec![],
             active: 0,
             profiles,
-            font: s.map(|s| s.font).unwrap_or(DEFAULT_FONT).clamp(9.0, 28.0),
+            font: s.as_ref().map(|s| s.font).unwrap_or(DEFAULT_FONT).clamp(9.0, 28.0),
             default_profile,
             error: None,
             next_id: 1,
@@ -1031,6 +1292,14 @@ impl Terminal {
             broadcast: false,
             snips: std::env::var_os("DEVSUITE_NATIVE_TERM_SNIPPETS").map(|_| SnipPalette { focus: true, ..Default::default() }),
             export: None,
+            paste_warn: s.as_ref().is_none_or(|s| s.paste_warn),
+            paste_ask: None,
+            restore: s.as_ref().is_none_or(|s| s.restore),
+            saved_tabs: s.as_ref().map(|s| s.tabs.clone()).unwrap_or_default(),
+            saved_active: s.as_ref().map(|s| s.active_tab).unwrap_or(0),
+            restored: false,
+            prof_ed: std::env::var_os("DEVSUITE_NATIVE_TERM_PROFILES").map(|_| ProfileEditor::default()),
+            drawn: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1040,6 +1309,8 @@ impl Terminal {
         t.embedded = Some(dir);
         t.next_id = 1 << 20;
         t.demo = None;
+        // Code's panel opens in its project folder and leaves the Terminal tab's tabs alone.
+        t.restored = true;
         t
     }
 
@@ -1061,13 +1332,20 @@ impl Terminal {
         }
         // Read, change that one thing, write: the Terminal tab and Code's panel each loaded
         // font and profile at their start and must not write them back over the other's change.
-        let mut s = read_saved().unwrap_or_else(|| Saved { font: self.font, profile: self.default_profile.clone(), ssh: vec![], colors: colors(), snippets: vec![] });
+        let mut s = read_saved().unwrap_or_else(|| Saved { font: self.font, profile: self.default_profile.clone(), ssh: vec![], colors: colors(), snippets: vec![], custom: vec![], paste_warn: true, restore: true, tabs: vec![], active_tab: 0 });
         match what {
             Changed::Font => s.font = self.font,
             Changed::Profile => s.profile = self.default_profile.clone(),
             Changed::Ssh => s.ssh = ssh_cell().lock().unwrap().clone(),
             Changed::Colors => s.colors = colors(),
             Changed::Snippets => s.snippets = snippets_cell().lock().unwrap().clone(),
+            Changed::Custom => s.custom = custom_cell().lock().unwrap().clone(),
+            Changed::PasteWarn => s.paste_warn = self.paste_warn,
+            Changed::Restore => s.restore = self.restore,
+            Changed::Tabs => {
+                s.tabs = self.saved_tabs.clone();
+                s.active_tab = self.saved_active;
+            }
         }
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
@@ -1080,9 +1358,20 @@ impl Terminal {
         self.new_tab(ctx, &id, dir.to_path_buf());
     }
 
-    fn new_tab(&mut self, ctx: &egui::Context, profile_id: &str, cwd: PathBuf) {
-        let Some(p) = self.profiles.iter().find(|p| p.id == profile_id).or(self.profiles.first()).cloned() else { return };
-        self.spawn_profile(ctx, p, cwd);
+    /// The built-in profiles, then the user's own.
+    fn profile_list(&self) -> Vec<Profile> {
+        let mut v = self.profiles.clone();
+        v.extend(custom_cell().lock().unwrap().iter().map(CustomProfile::to_profile));
+        v
+    }
+
+    /// A new tab with profile `key` (the first profile if there is none such) in `cwd`, or in
+    /// the profile's own start folder when it has one that exists.
+    fn new_tab(&mut self, ctx: &egui::Context, key: &str, cwd: PathBuf) -> bool {
+        let list = self.profile_list();
+        let Some(p) = list.iter().find(|p| p.key == key).or(list.first()).cloned() else { return false };
+        let cwd = p.dir.clone().filter(|d| d.is_dir()).unwrap_or(cwd);
+        self.spawn_profile(ctx, p, cwd)
     }
 
     /// Opens an ssh session in a new tab (from the Linux tool). The password, if any, is typed
@@ -1091,14 +1380,14 @@ impl Terminal {
         let exe = on_path("ssh.exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| {
             PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\OpenSSH\ssh.exe").to_string_lossy().into_owned()
         });
-        let p = Profile { id: "ssh", name: title, exe, args };
+        let p = Profile { id: "ssh", key: "ssh".into(), name: title, exe, args, dir: None, env: vec![] };
         self.spawn_profile(ctx, p, Self::home());
     }
 
     /// Opens a tab; false (and the error shown) when the shell did not start.
     fn spawn_profile(&mut self, ctx: &egui::Context, p: Profile, cwd: PathBuf) -> bool {
         let size = self.tabs.get(self.active).map(|t| t.size).unwrap_or((30, 100));
-        match Session::spawn(ctx, &p, &cwd, size, self.next_id) {
+        match Session::spawn(ctx, &p, &cwd, size, self.next_id, &self.drawn) {
             Ok(s) => {
                 self.next_id += 1;
                 self.tabs.push(s);
@@ -1119,8 +1408,53 @@ impl Terminal {
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"))
     }
 
+    /// Opens the tabs saved at the last run, each in its folder with its name and colour (the
+    /// Terminal tab only, and never in a screenshot run).
+    fn restore_tabs(&mut self, ctx: &egui::Context) {
+        if self.embedded.is_some() || !self.restore || !self.tabs.is_empty() || self.demo.is_some() || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            return;
+        }
+        let list = self.profile_list();
+        let keys: Vec<String> = list.iter().map(|p| p.key.clone()).collect();
+        let active = read_saved().map(|s| s.active_tab).unwrap_or(0);
+        for (key, dir, name, color) in restore_plan(&self.saved_tabs, &keys, &self.default_profile, &Self::home()) {
+            let Some(p) = list.iter().find(|p| p.key == key).or(list.first()).cloned() else { continue };
+            if self.spawn_profile(ctx, p, dir) {
+                if let Some(t) = self.tabs.last_mut() {
+                    t.name = name;
+                    t.color = color;
+                }
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.active = active.min(self.tabs.len() - 1);
+        }
+    }
+
+    /// Saves the shell tabs (profile, folder, name, colour) when they changed, for the next start.
+    fn track_tabs(&mut self) {
+        if self.embedded.is_some() || !self.restored || (self.tabs.is_empty() && self.error.is_some()) {
+            return;
+        }
+        let shell = |t: &&Session| !matches!(t.profile.id, "ssh" | "agent");
+        let now: Vec<SavedTab> = self.tabs.iter().filter(shell).map(|t| SavedTab { profile: t.profile.key.clone(), dir: t.cur_dir().to_string_lossy().into_owned(), name: t.name.clone(), color: t.color }).collect();
+        let active = self.tabs.iter().take(self.active + 1).filter(shell).count().saturating_sub(1);
+        if now != self.saved_tabs || active != self.saved_active {
+            self.saved_tabs = now;
+            self.saved_active = active;
+            if self.restore {
+                self.persist(Changed::Tabs);
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        self.drawn.store(ctx.cumulative_frame_nr() + 1, Ordering::Relaxed);
+        if !self.restored {
+            self.restored = true;
+            self.restore_tabs(&ctx);
+        }
         if self.tabs.is_empty() && self.error.is_none() && !self.closed_all {
             let id = self.default_profile.clone();
             let dir = self.embedded.clone().unwrap_or_else(Self::home);
@@ -1148,6 +1482,8 @@ impl Terminal {
         let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.toolbar(ui, p, &ctx);
         ui.spacing_mut().item_spacing.y = gap;
+        self.track_tabs();
+        self.drops(ui, p, &ctx);
         if let Some(e) = &self.error {
             ui.add_space(gap);
             ui.label(RichText::new(e).color(Color32::from_rgb(0xcf, 0x22, 0x2e)));
@@ -1250,6 +1586,7 @@ impl Terminal {
             }
         }
         self.snips_ui(&ctx, p);
+        self.paste_ui(&ctx, p);
         if let Some(i) = focus_idx {
             self.active = i;
         }
@@ -1280,8 +1617,9 @@ impl Terminal {
     /// No tab open (the user closed the last one, or the shell did not start): what to do next.
     fn empty_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let mut open: Option<String> = None;
-        let default_name = self.profiles.iter().find(|pr| pr.id == self.default_profile).map(|pr| pr.name.clone()).unwrap_or_default();
-        let others: Vec<(&'static str, String)> = self.profiles.iter().filter(|pr| pr.id != self.default_profile).map(|pr| (pr.id, pr.name.clone())).collect();
+        let list = self.profile_list();
+        let default_name = list.iter().find(|pr| pr.key == self.default_profile).map(|pr| pr.name.clone()).unwrap_or_default();
+        let others: Vec<(String, String)> = list.iter().filter(|pr| pr.key != self.default_profile).map(|pr| (pr.key.clone(), pr.name.clone())).collect();
         crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Không có terminal nào đang mở")).size(16.0).family(crate::theme::semibold()).color(p.fg), crate::i18n::t("Mở một shell mới để bắt đầu (Ctrl+Shift+T)."), |ui| {
             if ui.add(crate::kit::primary(crate::i18n::tf(format!("Mở {default_name}")), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                 open = Some(self.default_profile.clone());
@@ -1294,7 +1632,7 @@ impl Terminal {
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                     for (id, name) in &others {
                         if ui.add(egui::Button::new(RichText::new(name).color(p.fg)).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                            open = Some(id.to_string());
+                            open = Some(id.clone());
                         }
                     }
                 });
@@ -1324,7 +1662,9 @@ impl Terminal {
     #[allow(clippy::too_many_arguments)]
     fn pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, rect: egui::Rect, want_focus: bool, mirror: Option<usize>) -> (bool, bool) {
         let mut sent: Vec<Sent> = vec![];
-        let modal = self.snips.is_some() || self.ssh_form.is_some();
+        let mut held: Option<String> = None;
+        let warn = self.paste_warn;
+        let modal = self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some();
         let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
         let broadcast = self.broadcast;
         let ctx = ctx.clone();
@@ -1507,7 +1847,9 @@ impl Terminal {
                         jump_block(t, up);
                     }
                 }
-                sent = keyboard(ui, t, &ctx);
+                let (s, h) = keyboard(ui, t, &ctx, warn);
+                sent = s;
+                held = h;
             }
             // Draw.
             let mut block_act = None;
@@ -1517,25 +1859,19 @@ impl Terminal {
                 let guard = t.parser.lock().unwrap();
                 let s = guard.screen();
                 draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, p.sel);
-                if let Some(f) = self.find.as_ref().filter(|f| !f.query.is_empty() && !f.hits.is_empty()) {
-                    // Highlight the matches on screen; the current one stronger.
+                if let Some((f, re)) = self.find.as_ref().filter(|f| !f.hits.is_empty()).and_then(|f| Some((f, f.re.as_ref()?))) {
+                    // Highlight the matches on screen; the current line's stronger.
                     let first = line_of_top(s);
                     let (rows_n, cols_n) = s.size();
-                    let needle = if f.case { f.query.clone() } else { f.query.to_lowercase() };
                     for (r, text) in s.rows(0, cols_n.get()).enumerate().take(rows_n.get() as usize) {
                         let line = first + r;
                         if f.hits.binary_search(&line).is_err() {
                             continue;
                         }
-                        let hay = if f.case { text.clone() } else { text.to_lowercase() };
                         let current = f.hits.get(f.cur) == Some(&line);
-                        let mut from = 0;
-                        while let Some(i) = hay[from..].find(&needle) {
-                            let col = hay[..from + i].chars().count();
-                            let w = needle.chars().count();
+                        for (col, w) in match_spans(&text, re) {
                             let rr = egui::Rect::from_min_size(egui::pos2(area.left() + col as f32 * cw, area.top() + r as f32 * rh), egui::vec2(w as f32 * cw, rh));
                             ui.painter().rect_filled(rr, 2.0, Color32::from_rgba_unmultiplied(0xf2, 0xc0, 0x37, if current { 150 } else { 70 }));
-                            from += i + needle.len().max(1);
                         }
                     }
                 }
@@ -1545,7 +1881,9 @@ impl Terminal {
                 let (cr, cc) = s.cursor_position();
                 if !s.hide_cursor() && s.scrollback() == 0 && !done {
                     let r = egui::Rect::from_min_size(egui::pos2(area.left() + cc as f32 * cw, area.top() + cr as f32 * rh), egui::vec2(cw, rh));
-                    let blink = (ui.input(|i| i.time) * 1.9) as i64 % 2 == 0;
+                    // Blinks only while the window has the keyboard: no repaints in the background.
+                    let win = ctx.input(|i| i.focused);
+                    let blink = !win || (ui.input(|i| i.time) * 1.9) as i64 % 2 == 0;
                     if focused {
                         if blink {
                             ui.painter().rect_filled(r, 1.0, fg.gamma_multiply(0.75));
@@ -1553,7 +1891,9 @@ impl Terminal {
                                 ui.painter().text(r.left_top(), egui::Align2::LEFT_TOP, ch, font.clone(), bg);
                             }
                         }
-                        ctx.request_repaint_after(std::time::Duration::from_millis(530));
+                        if win {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(530));
+                        }
                     } else {
                         ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(1.0, fg.gamma_multiply(0.6)), egui::StrokeKind::Inside);
                     }
@@ -1631,6 +1971,10 @@ impl Terminal {
             }
             (restart, focused)
         };
+        if let Some(text) = held {
+            let mirror = mirror.filter(|&o| o != idx).and_then(|o| self.tabs.get(o)).map(|t| t.id);
+            self.paste_ask = Some(PasteAsk { tab: self.tabs[idx].id, mirror, text, dont_ask: false });
+        }
         // Broadcast input: the same keys to the other half of the split.
         if let Some(o) = mirror.filter(|&o| o != idx && o < self.tabs.len()) {
             let other = &mut self.tabs[o];
@@ -1652,7 +1996,8 @@ impl Terminal {
         res
     }
 
-    /// The find bar over the output: matching lines, previous/next (Enter, Shift+Enter), case.
+    /// The find bar over the output: matching lines, previous/next (Enter, Shift+Enter), case
+    /// (Alt+C), regular expression (Alt+R), the number of matches.
     fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(t) = self.tabs.get(self.active) else { return };
         let Some(f) = self.find.as_mut() else { return };
@@ -1661,7 +2006,14 @@ impl Terminal {
         crate::kit::toolbar_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "search", 14.0, p.fg3);
-                let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text(crate::i18n::t("Tìm trong output")).desired_width(260.0));
+                let mut edit = egui::TextEdit::singleline(&mut f.query).hint_text(if f.regex { crate::i18n::t("Biểu thức chính quy, vd. error|warn") } else { crate::i18n::t("Tìm trong output") }).desired_width(260.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER);
+                if f.regex {
+                    edit = edit.font(egui::TextStyle::Monospace);
+                }
+                if f.error.is_some() {
+                    edit = edit.text_color(FAIL_RED);
+                }
+                let r = ui.add(edit);
                 if std::mem::take(&mut f.focus) {
                     r.request_focus();
                 }
@@ -1674,19 +2026,40 @@ impl Terminal {
                     if esc {
                         close = true;
                     }
+                    let (alt_c, alt_r) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::R)));
+                    if alt_c {
+                        f.case = !f.case;
+                    }
+                    if alt_r {
+                        f.regex = !f.regex;
+                    }
                 } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
                     r.request_focus();
                 }
-                if crate::kit::icon_btn_on(ui, p, "filter", crate::i18n::t("Phân biệt hoa/thường"), f.case).clicked() {
+                if crate::kit::icon_btn_on(ui, p, "filter", crate::i18n::t("Phân biệt hoa/thường (Alt+C)"), f.case).clicked() {
                     f.case = !f.case;
                 }
-                let label = if f.query.is_empty() { String::new() } else if f.hits.is_empty() { crate::i18n::t("Không có kết quả").into() } else { format!("{} / {}", f.cur + 1, f.hits.len()) };
-                ui.label(RichText::new(label).size(12.0).color(p.fg2));
+                if crate::kit::icon_btn_on(ui, p, "regex", crate::i18n::t("Biểu thức chính quy (Alt+R)"), f.regex).clicked() {
+                    f.regex = !f.regex;
+                }
+                let label = if f.query.is_empty() {
+                    RichText::new("")
+                } else if f.error.is_some() {
+                    RichText::new(crate::i18n::t("Biểu thức lỗi")).color(FAIL_RED)
+                } else if f.hits.is_empty() {
+                    RichText::new(crate::i18n::t("Không có kết quả")).color(p.fg2)
+                } else {
+                    RichText::new(crate::i18n::tf(format!("{} / {} dòng · {} kết quả", f.cur + 1, f.hits.len(), f.count))).color(p.fg2)
+                };
+                let lr = ui.label(label.size(12.0));
+                if let Some(e) = &f.error {
+                    lr.on_hover_text(e.as_str());
+                }
                 if crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Kết quả sau (Enter)")).clicked() {
                     step = 1;
                 }
-                if crate::kit::icon_btn(ui, p, "collapse", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
+                if crate::kit::icon_btn(ui, p, "chevron-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
                     step = -1;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1703,17 +2076,28 @@ impl Terminal {
             g.screen_mut().set_scrollback(0);
             return;
         }
-        // Search again when the query changes or new output arrived.
+        // Search again when the query or its options change or new output arrived.
         let mut g = t.parser.lock().unwrap();
         let max = max_scrollback(&mut g);
         TOTAL_SB.store(max, Ordering::Relaxed);
         let stamp = (g.screen().contents().len() + max) as u64;
-        let key = (f.query.clone(), f.case, stamp);
+        let key = (f.query.clone(), f.case, f.regex, stamp);
         if f.searched.as_ref() != Some(&key) {
-            let lines = all_lines(&mut g);
-            let needle = if f.case { f.query.clone() } else { f.query.to_lowercase() };
-            let new_query = f.hits.is_empty() || f.searched.as_ref().is_none_or(|k| k.0 != f.query || k.1 != f.case);
-            f.hits = if needle.is_empty() { vec![] } else { lines.iter().enumerate().filter(|(_, l)| if f.case { l.contains(&needle) } else { l.to_lowercase().contains(&needle) }).map(|(i, _)| i).collect() };
+            let new_query = f.hits.is_empty() || f.searched.as_ref().is_none_or(|k| k.0 != f.query || k.1 != f.case || k.2 != f.regex);
+            match find_regex(&f.query, f.case, f.regex) {
+                Ok(Some(re)) => {
+                    let lines = all_lines(&mut g);
+                    (f.hits, f.count) = search_lines(&lines, &re);
+                    f.re = Some(re);
+                    f.error = None;
+                }
+                Ok(None) => {
+                    (f.hits, f.count, f.re, f.error) = (vec![], 0, None, None);
+                }
+                Err(e) => {
+                    (f.hits, f.count, f.re, f.error) = (vec![], 0, None, Some(e));
+                }
+            }
             f.searched = Some(key);
             if new_query && !f.hits.is_empty() {
                 // Start from the newest match, like a terminal's search.
@@ -1744,6 +2128,7 @@ impl Terminal {
         // A tab colour picked: (tab id, colour).
         let mut recolor: Option<(u64, Option<usize>)> = None;
         let mut snips_toggle = false;
+        let mut prof_open = false;
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 10, top: 6, bottom: STRIP_BOTTOM }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1904,14 +2289,19 @@ impl Terminal {
                     new = Some(self.default_profile.clone());
                 }
                 let more = crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Chọn shell"));
+                let list = self.profile_list();
                 egui::Popup::menu(&more).show(|ui| {
-                    ui.set_min_width(210.0);
-                    for pr in &self.profiles {
-                        let mark = if pr.id == self.default_profile { crate::i18n::t("  ✓ mặc định") } else { "" };
+                    ui.set_min_width(230.0);
+                    for pr in &list {
+                        let mark = if pr.key == self.default_profile { crate::i18n::t("  ✓ mặc định") } else { "" };
                         if ui.button(format!("{}{mark}", pr.name)).clicked() {
-                            new = Some(pr.id.to_string());
+                            new = Some(pr.key.clone());
                             ui.close();
                         }
+                    }
+                    if ui.button(crate::i18n::t("Quản lý hồ sơ shell…")).clicked() {
+                        prof_open = true;
+                        ui.close();
                     }
                     ui.separator();
                     ui.label(RichText::new("SSH").size(11.5).color(p.fg3));
@@ -1945,10 +2335,26 @@ impl Terminal {
                     }
                     ui.separator();
                     ui.label(RichText::new(crate::i18n::t("Mặc định cho tab mới")).size(11.5).color(p.fg3));
-                    for pr in &self.profiles {
-                        if ui.radio(pr.id == self.default_profile, pr.name.as_str()).clicked() {
-                            self.default_profile = pr.id.to_string();
+                    for pr in &list {
+                        if ui.radio(pr.key == self.default_profile, pr.name.as_str()).clicked() {
+                            self.default_profile = pr.key.clone();
                             self.persist(Changed::Profile);
+                        }
+                    }
+                    ui.separator();
+                    let mut warn = self.paste_warn;
+                    if ui.checkbox(&mut warn, crate::i18n::t("Hỏi trước khi dán nhiều dòng")).changed() {
+                        self.paste_warn = warn;
+                        self.persist(Changed::PasteWarn);
+                    }
+                    if self.embedded.is_none() {
+                        let mut on = self.restore;
+                        if ui.checkbox(&mut on, crate::i18n::t("Mở lại các tab khi khởi động")).on_hover_text(crate::i18n::t("Shell, thư mục, tên và màu của từng tab (không gồm SSH và AI)")).changed() {
+                            self.restore = on;
+                            self.persist(Changed::Restore);
+                            if on {
+                                self.persist(Changed::Tabs);
+                            }
                         }
                     }
                 });
@@ -2212,7 +2618,11 @@ impl Terminal {
         if ssh_edit.is_some() {
             self.ssh_form = ssh_edit;
         }
+        if prof_open {
+            self.prof_ed = Some(ProfileEditor::default());
+        }
         self.ssh_form_ui(ctx, p);
+        self.profiles_ui(ctx, p);
     }
 
     /// Add / edit an SSH connection. No password field: ssh asks for it in the terminal.
@@ -2290,9 +2700,356 @@ impl Terminal {
     /// Runs an agent CLI in a new tab through PowerShell, which stays open when the agent exits.
     fn launch_agent(&mut self, ctx: &egui::Context, cmd: &str, label: &str) {
         let cwd = self.tabs.get(self.active).map(|t| t.cur_dir()).unwrap_or_else(Self::home);
-        let shell = self.profiles.iter().find(|p| p.id == "pwsh").map(|p| p.exe.clone()).unwrap_or_else(|| "powershell.exe".into());
-        let p = Profile { id: "agent", name: label.to_string(), exe: shell, args: vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.to_string()] };
+        let shell = self.profiles.iter().find(|p| p.key == "pwsh").map(|p| p.exe.clone()).unwrap_or_else(|| "powershell.exe".into());
+        let p = Profile { id: "agent", key: "agent".into(), name: label.to_string(), exe: shell, args: vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.to_string()], dir: None, env: vec![] };
         self.spawn_profile(ctx, p, cwd);
+    }
+
+    /// The profile with key `key`, else the first one.
+    fn profile_by_key(&self, key: &str) -> Option<Profile> {
+        let list = self.profile_list();
+        list.iter().find(|p| p.key == key).or(list.first()).cloned()
+    }
+
+    /// Files dragged onto the Terminal tab: a folder opens a new tab there, a file's path is typed
+    /// at the prompt, quoted for the shell (never run: no Enter).
+    fn drops(&mut self, ui: &egui::Ui, p: &Palette, ctx: &egui::Context) {
+        if self.embedded.is_some() || self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() {
+            return;
+        }
+        let (hover, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()));
+        if hover {
+            let area = ui.available_rect_before_wrap().shrink(8.0);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("term-drop")));
+            painter.rect(area, 10.0, crate::kit::mix(p.bg, p.accent, 0.08).gamma_multiply(0.94), egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            let ic = egui::Rect::from_center_size(area.center() - egui::vec2(0.0, 26.0), egui::vec2(30.0, 30.0));
+            painter.text(ic.center(), egui::Align2::CENTER_CENTER, "⤓", egui::FontId::proportional(28.0), p.accent);
+            painter.text(area.center() + egui::vec2(0.0, 6.0), egui::Align2::CENTER_CENTER, crate::i18n::t("Thả thư mục để mở terminal tại đó"), egui::FontId::new(15.0, crate::theme::semibold()), p.fg);
+            painter.text(area.center() + egui::vec2(0.0, 28.0), egui::Align2::CENTER_CENTER, crate::i18n::t("Thả file để dán đường dẫn vào dấu nhắc (không tự chạy)"), egui::FontId::proportional(12.5), p.fg2);
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let (dirs, files) = split_drops(&dropped);
+        if !dirs.is_empty() {
+            let Some(pr) = self.profile_by_key(&self.default_profile.clone()) else { return };
+            for d in dirs.into_iter().take(6) {
+                self.spawn_profile(ctx, pr.clone(), d);
+            }
+            return;
+        }
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        if files.is_empty() || t.done.load(Ordering::SeqCst) {
+            return;
+        }
+        let text = files.iter().map(|f| quote_path(f, t.profile.id)).collect::<Vec<_>>().join(" ");
+        scroll_to_bottom(t);
+        t.paste(&text);
+        self.want_focus = true;
+        crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã dán đường dẫn — không tự chạy"));
+    }
+
+    /// The confirmation of a multi-line paste: its lines, then paste as is, as one line, or not.
+    fn paste_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(ask) = self.paste_ask.as_mut() else { return };
+        let (lines, ends) = paste_preview(&ask.text);
+        let mut act = 0; // 1 paste, 2 one line, 3 cancel
+        let r = egui::Modal::new(egui::Id::NULL.with("term-paste-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 16.0, WARN_AMBER);
+                ui.label(RichText::new(crate::i18n::tf(format!("Dán {} dòng?", lines.len()))).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.label(RichText::new(crate::i18n::t("Mỗi dòng có thể chạy như một lệnh riêng khi dán vào shell. Xem lại trước khi dán.")).size(12.0).color(p.fg3));
+            if ends {
+                ui.label(RichText::new(crate::i18n::t("Đoạn dán kết thúc bằng xuống dòng — dòng cuối sẽ chạy ngay.")).size(12.0).color(WARN_AMBER));
+            }
+            if ask.mirror.is_some() {
+                ui.label(RichText::new(crate::i18n::t("Đang gửi phím tới cả hai khung: cả hai shell sẽ nhận đoạn dán.")).size(12.0).color(WARN_AMBER));
+            }
+            ui.add_space(8.0);
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::both().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, l) in lines.iter().enumerate().take(500) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{:>3}", i + 1)).monospace().size(11.5).color(p.fg3));
+                            ui.add(egui::Label::new(RichText::new(l).monospace().size(12.0).color(p.fg)).extend());
+                        });
+                    }
+                    if lines.len() > 500 {
+                        ui.label(RichText::new(crate::i18n::tf(format!("… và {} dòng nữa", lines.len() - 500))).size(12.0).color(p.fg3));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.checkbox(&mut ask.dont_ask, crate::i18n::t("Không hỏi lại (bật lại trong menu Chọn shell)"));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(crate::kit::primary(crate::i18n::t("Dán"), p).min_size(egui::vec2(72.0, 30.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    act = 1;
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Dán thành một dòng")).on_hover_text(crate::i18n::t("Thay xuống dòng bằng dấu cách — không lệnh nào tự chạy")).clicked() {
+                    act = 2;
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    act = 3;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(crate::i18n::t("Enter dán · Esc huỷ")).size(11.5).color(p.fg3));
+                });
+            });
+        });
+        if r.should_close() && act == 0 {
+            act = 3;
+        }
+        if act == 0 {
+            return;
+        }
+        let Some(ask) = self.paste_ask.take() else { return };
+        self.want_focus = true;
+        if act == 3 {
+            return;
+        }
+        if ask.dont_ask {
+            self.paste_warn = false;
+            self.persist(Changed::PasteWarn);
+        }
+        let text = if act == 2 { snippet_paste_text(&ask.text) } else { ask.text };
+        for id in [Some(ask.tab), ask.mirror].into_iter().flatten() {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id).filter(|t| !t.done.load(Ordering::SeqCst)) {
+                scroll_to_bottom(t);
+                t.paste(&text);
+            }
+        }
+    }
+
+    /// The profile editor: the built-in shells and the user's own (program, arguments, start
+    /// folder, environment), which one new tabs use.
+    fn profiles_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.prof_ed.is_none() {
+            return;
+        }
+        let builtins = self.profiles.clone();
+        let custom = custom_cell().lock().unwrap().clone();
+        let default = self.default_profile.clone();
+        let Some(ed) = self.prof_ed.as_mut() else { return };
+        let (mut close, mut save, mut delete, mut make_default, mut open) = (false, None::<(Option<usize>, CustomProfile, bool)>, None::<usize>, None::<String>, None::<String>);
+        let mut cancel_form = false;
+        let r = egui::Modal::new(egui::Id::NULL.with("term-profiles")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(580.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "terminal", 16.0, p.accent);
+                ui.label(RichText::new(crate::i18n::t("Hồ sơ shell")).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.label(RichText::new(crate::i18n::t("Mỗi hồ sơ là một loại tab: chương trình, tham số, thư mục bắt đầu và biến môi trường.")).size(12.0).color(p.fg3));
+            ui.add_space(10.0);
+            if let Some((idx, c, def)) = ed.form.as_mut() {
+                let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, w: f32, mono: bool| {
+                    let mut e = egui::TextEdit::singleline(text).hint_text(hint).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER);
+                    if mono {
+                        e = e.font(egui::TextStyle::Monospace);
+                    }
+                    ui.add(e)
+                };
+                egui::Grid::new("term-prof-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label(crate::i18n::t("Tên"));
+                    let nr = field(ui, &mut c.name, crate::i18n::t("vd. Nushell, PowerShell không profile"), 440.0, false);
+                    if std::mem::take(&mut ed.focus) {
+                        nr.request_focus();
+                    }
+                    ui.end_row();
+                    ui.label(crate::i18n::t("Chương trình"));
+                    ui.horizontal(|ui| {
+                        field(ui, &mut c.exe, r"C:\Program Files\PowerShell\7\pwsh.exe", 370.0, true);
+                        if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
+                            if let Some(f) = rfd::FileDialog::new().add_filter(crate::i18n::t("Chương trình"), &["exe", "cmd", "bat"]).pick_file() {
+                                c.exe = f.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(crate::i18n::t("Tham số"));
+                    field(ui, &mut c.args, "-NoLogo -NoProfile", 440.0, true);
+                    ui.end_row();
+                    ui.label(crate::i18n::t("Thư mục bắt đầu"));
+                    ui.horizontal(|ui| {
+                        field(ui, &mut c.dir, crate::i18n::t("để trống: thư mục của tab đang mở"), 370.0, false);
+                        if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
+                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                c.dir = d.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(crate::i18n::t("Biến môi trường"));
+                    ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(440.0));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.checkbox(def, crate::i18n::t("Dùng làm mặc định cho tab mới"));
+                let note = match custom_kind(&c.exe) {
+                    "custom" if !c.exe.trim().is_empty() => crate::i18n::t("Shell này chạy không có tích hợp: không đánh dấu từng lệnh, không theo dõi thư mục."),
+                    "custom" => "",
+                    _ => crate::i18n::t("Có tích hợp shell: đánh dấu từng lệnh, mã thoát, thư mục hiện tại."),
+                };
+                if !note.is_empty() {
+                    ui.label(RichText::new(note).size(12.0).color(p.fg3));
+                }
+                let dir = c.dir.trim();
+                if !dir.is_empty() && !is_remote(dir) && !Path::new(dir).is_dir() {
+                    ui.label(RichText::new(crate::i18n::t("Thư mục không tồn tại — tab sẽ mở ở thư mục hiện tại.")).size(12.0).color(WARN_AMBER));
+                }
+                let problem = c.problem();
+                if let Some(e) = &problem {
+                    ui.label(RichText::new(e.as_str()).size(12.0).color(FAIL_RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(problem.is_none(), crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(72.0, 30.0))).clicked() {
+                        save = Some((*idx, c.clone(), *def));
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                        cancel_form = true;
+                    }
+                });
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                let rows = builtins.iter().map(|b| (None, b.key.clone(), b.name.clone(), format!("{} {}", b.exe, b.args.join(" ")))).chain(custom.iter().enumerate().map(|(i, c)| (Some(i), c.key.clone(), c.name.clone(), format!("{} {}", c.exe, c.args))));
+                for (ci, key, name, line) in rows {
+                    if let Some(i) = ci.filter(|i| ed.confirm_del == Some(*i)) {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(38.0);
+                            ui.label(RichText::new(crate::i18n::tf(format!("Xoá hồ sơ «{name}»?"))).color(p.fg));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                                    ed.confirm_del = None;
+                                }
+                                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá")).color(Color32::WHITE)).fill(FAIL_RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                    delete = Some(i);
+                                }
+                            });
+                        });
+                        continue;
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::hover());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, p.bg2);
+                    }
+                    let is_def = key == default;
+                    let tw = rect.width() - 230.0;
+                    let title = crate::kit::elide(ui, &name, tw, 13.5);
+                    ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+                    let mono = egui::FontId::monospace(11.0);
+                    let sub = crate::kit::elide_with(line.trim(), tw, |x| ui.fonts_mut(|g| g.layout_no_wrap(x.to_string(), mono.clone(), p.fg).size().x));
+                    ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 29.0), egui::Align2::LEFT_CENTER, sub, mono, p.fg3);
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(rect.right() - 224.0, rect.top() + 6.0), rect.max - egui::vec2(4.0, 6.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                    child.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(i) = ci {
+                        if crate::kit::icon_btn(&mut child, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                            ed.confirm_del = Some(i);
+                        }
+                        if crate::kit::icon_btn(&mut child, p, "edit", crate::i18n::t("Sửa")).clicked() {
+                            ed.form = Some((Some(i), custom[i].clone(), is_def));
+                            ed.focus = true;
+                        }
+                    }
+                    if crate::kit::icon_btn(&mut child, p, "play", crate::i18n::t("Mở tab mới với hồ sơ này")).clicked() {
+                        open = Some(key.clone());
+                    }
+                    if is_def {
+                        child.label(RichText::new(crate::i18n::t("✓ Mặc định")).size(12.0).family(crate::theme::semibold()).color(p.accent));
+                    } else if child.add(egui::Button::new(RichText::new(crate::i18n::t("Đặt mặc định")).size(12.0)).min_size(egui::vec2(0.0, 24.0))).clicked() {
+                        make_default = Some(key.clone());
+                    }
+                }
+                if custom.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(crate::i18n::t("Chưa có hồ sơ riêng. Thêm một hồ sơ để chạy shell khác (Nushell, PowerShell không profile…) hoặc đặt sẵn biến môi trường.")).size(12.0).color(p.fg3));
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm hồ sơ")).clicked() {
+                    ed.form = Some((None, CustomProfile::default(), false));
+                    ed.focus = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Đóng")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        let in_form = self.prof_ed.as_ref().is_some_and(|e| e.form.is_some());
+        if r.should_close() {
+            if in_form {
+                cancel_form = true;
+            } else {
+                close = true;
+            }
+        }
+        if cancel_form {
+            if let Some(e) = self.prof_ed.as_mut() {
+                e.form = None;
+            }
+        }
+        if let Some((idx, mut c, def)) = save {
+            c.name = c.name.trim().to_string();
+            c.exe = c.exe.trim().to_string();
+            let key = {
+                let mut l = custom_cell().lock().unwrap();
+                match idx {
+                    Some(i) if i < l.len() => {
+                        c.key = l[i].key.clone();
+                        l[i] = c.clone();
+                    }
+                    _ => {
+                        c.key = new_custom_key(&l);
+                        l.push(c.clone());
+                    }
+                }
+                c.key
+            };
+            self.persist(Changed::Custom);
+            if def {
+                make_default = Some(key);
+            } else if self.default_profile == key {
+                // No longer the default: back to the first built-in shell.
+                make_default = builtins.first().map(|b| b.key.clone());
+            }
+            if let Some(e) = self.prof_ed.as_mut() {
+                e.form = None;
+            }
+        }
+        if let Some(i) = delete {
+            let gone = {
+                let mut l = custom_cell().lock().unwrap();
+                (i < l.len()).then(|| l.remove(i).key)
+            };
+            self.persist(Changed::Custom);
+            if gone.is_some_and(|k| k == self.default_profile) {
+                make_default = builtins.first().map(|b| b.key.clone());
+            }
+            if let Some(e) = self.prof_ed.as_mut() {
+                e.confirm_del = None;
+            }
+        }
+        if let Some(k) = make_default {
+            self.default_profile = k;
+            self.persist(Changed::Profile);
+        }
+        if let Some(k) = open {
+            let cwd = self.tabs.get(self.active).map(|t| t.cur_dir()).unwrap_or_else(Self::home);
+            if self.new_tab(ctx, &k, cwd) {
+                close = true;
+            }
+        }
+        if close {
+            self.prof_ed = None;
+            self.want_focus = true;
+        }
     }
 
     fn toggle_snips(&mut self) {
@@ -2561,11 +3318,56 @@ fn agent_btn(ui: &mut egui::Ui, p: &Palette, label: &str, dot: Color32) -> egui:
     resp
 }
 
-/// Sends keyboard input to the shell; returns what was sent (for broadcast input).
-fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) -> Vec<Sent> {
+/// Dropped paths: the folders (to open a tab in) and the files (to type the path of). Network
+/// paths are left out (looking at them would reach out to the host).
+fn split_drops(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let local: Vec<&PathBuf> = paths.iter().filter(|p| !p.as_os_str().is_empty() && !is_remote(&p.to_string_lossy())).collect();
+    let dirs = local.iter().filter(|p| p.is_dir()).map(|p| p.to_path_buf()).collect();
+    let files = local.iter().filter(|p| !p.is_dir()).map(|p| p.to_path_buf()).collect();
+    (dirs, files)
+}
+
+/// A path as typed at a prompt of shell `kind`: quoted only when it has to be, the way that
+/// shell reads quotes, as a Linux path in WSL.
+fn quote_path(path: &Path, kind: &str) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    let plain = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.:\\/".contains(c) || extra.contains(c));
+    let sh = |s: String| if plain(&s, "") && !s.contains('\\') { s } else { format!("'{}'", s.replace('\'', "'\\''")) };
+    match kind {
+        "pwsh" | "powershell" | "agent" => {
+            if plain(&raw, "") { raw } else { format!("'{}'", raw.replace('\'', "''")) }
+        }
+        "wsl" => sh(win_to_wsl(&raw).unwrap_or(raw)),
+        "gitbash" => sh(raw.replace('\\', "/")),
+        _ => {
+            if plain(&raw, "'") { raw } else { format!("\"{raw}\"") }
+        }
+    }
+}
+
+/// Whether a paste is held for a yes: it has a line break (each line may run as a command, a
+/// trailing one runs the last) and no full-screen program (an editor) is taking it.
+fn paste_needs_confirm(text: &str, alt_screen: bool) -> bool {
+    !alt_screen && text.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+}
+
+/// The lines of a paste as the confirmation shows them, and whether it ends with a line break.
+fn paste_preview(text: &str) -> (Vec<String>, bool) {
+    let norm = text.replace("\r\n", "\n").replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+    let ends = norm.ends_with('\n');
+    (norm.lines().map(|l| l.replace('\t', "    ")).collect(), ends)
+}
+
+/// Sends keyboard input to the shell; returns what was sent (for broadcast input) and a paste
+/// held back for a yes (`warn`: multi-line pastes are asked about).
+fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> (Vec<Sent>, Option<String>) {
     let mut out = vec![];
+    let mut held = None;
     let events = ui.input(|i| i.events.clone());
-    let app = t.parser.lock().unwrap().screen().application_cursor();
+    let (app, alt) = {
+        let g = t.parser.lock().unwrap();
+        (g.screen().application_cursor(), g.screen().alternate_screen())
+    };
     for e in events {
         match e {
             egui::Event::Text(s) => {
@@ -2574,6 +3376,7 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) -> Vec<Sent> {
                 t.send(s.as_bytes());
                 out.push(Sent::Bytes(s.into_bytes()));
             }
+            egui::Event::Paste(s) if warn && paste_needs_confirm(&s, alt) => held = Some(s),
             egui::Event::Paste(s) => {
                 scroll_to_bottom(t);
                 t.paste(&s);
@@ -2678,7 +3481,7 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) -> Vec<Sent> {
             _ => {}
         }
     }
-    out
+    (out, held)
 }
 
 /// A link found in the terminal text.
@@ -2979,6 +3782,7 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
     let now = ui.input(|i| i.time);
     let mut act = None;
     let mut animate = false;
+    let focused = ui.input(|i| i.focused);
     // Test switch DEVSUITE_NATIVE_TERM_HOVER: the last finished block drawn as hovered.
     let force_hover = std::env::var_os("DEVSUITE_NATIVE_TERM_HOVER").is_some();
     let last_done = cb.blocks.iter().rposition(|b| b.end.is_some() && b.start.is_some());
@@ -2997,7 +3801,7 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         let (v0, v1) = (r0.max(0), r1.min(rows));
         let (y0, y1) = (area.top() + v0 as f32 * rh, area.top() + v1 as f32 * rh);
         let mut col = block_color(b, p);
-        if b.running() {
+        if b.running() && pulses(b.start.map(|(_, t)| t.elapsed()).unwrap_or_default(), focused) {
             animate = true;
             col = col.gamma_multiply(0.55 + 0.45 * ((now * 4.0).sin() as f32 * 0.5 + 0.5));
         }
@@ -3067,6 +3871,12 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
     }
     act
+}
+
+/// Whether a running command's bar pulses: only its first 3 s (a dev server, tail -f or ssh
+/// runs for hours and must not cost a frame every 60 ms), and only while the window has focus.
+fn pulses(running_for: std::time::Duration, window_focused: bool) -> bool {
+    window_focused && running_for < std::time::Duration::from_secs(3)
 }
 
 /// The output of block `i` as text (prompt and command line left out).
@@ -3968,5 +4778,126 @@ mod tests {
             let lines = all_lines(&mut p);
             assert!(!lines.is_empty());
         }
+    }
+
+    #[test]
+    fn profile_args_env_and_kind() {
+        assert_eq!(split_args(r#"-NoLogo  -Command "Write-Host 'hi there'" ''"#), ["-NoLogo", "-Command", "Write-Host 'hi there'", ""]);
+        assert_eq!(split_args("  "), Vec::<String>::new());
+        assert_eq!(split_args("--login -i"), ["--login", "-i"]);
+        assert_eq!(parse_env("# note\nNODE_ENV=dev\n\n RUST_LOG = debug=1 \nProgramFiles(x86)=C:\\x").unwrap(), [("NODE_ENV".into(), "dev".into()), ("RUST_LOG".into(), " debug=1".into()), ("ProgramFiles(x86)".into(), "C:\\x".into())]);
+        assert!(parse_env("JUSTNAME").unwrap_err().contains('1'));
+        assert!(parse_env("A=1\nbad name=2").unwrap_err().contains('2'));
+        // The nonce never comes from a profile.
+        assert!(parse_env("DEVSUITE_TERM_NONCE=x\ndevsuite_term_nonce=y").unwrap().is_empty());
+        assert_eq!(custom_kind(r"C:\Program Files\PowerShell\7\pwsh.exe"), "pwsh");
+        assert_eq!(custom_kind("\"powershell.EXE\""), "powershell");
+        assert_eq!(custom_kind("cmd"), "cmd");
+        assert_eq!(custom_kind(r"C:\Program Files\Git\bin\bash.exe"), "custom");
+        assert_eq!(custom_kind("nu.exe"), "custom");
+        let c = CustomProfile { key: "custom-1".into(), name: " Nu ".into(), exe: " \"C:\\nu\\nu.exe\" ".into(), args: "-l".into(), dir: " ".into(), env: "A=1".into() };
+        assert!(c.problem().is_none());
+        let pr = c.to_profile();
+        assert_eq!((pr.id, pr.key.as_str(), pr.name.as_str(), pr.exe.as_str(), pr.dir.clone(), pr.env.clone()), ("custom", "custom-1", "Nu", "C:\\nu\\nu.exe", None, vec![("A".into(), "1".into())]));
+        assert_eq!(pr.args, ["-l"]);
+        assert!(CustomProfile { exe: "x".into(), ..Default::default() }.problem().is_some());
+        assert!(CustomProfile { name: "x".into(), ..Default::default() }.problem().is_some());
+        assert!(CustomProfile { name: "x".into(), exe: "x".into(), env: "=1".into(), ..Default::default() }.problem().is_some());
+        let taken = vec![CustomProfile { key: "custom-1".into(), ..Default::default() }, CustomProfile { key: "custom-3".into(), ..Default::default() }];
+        assert_eq!(new_custom_key(&taken), "custom-2");
+        assert_eq!(new_custom_key(&[]), "custom-1");
+    }
+
+    #[test]
+    fn multi_line_paste_is_held() {
+        assert!(!paste_needs_confirm("git status", false));
+        assert!(paste_needs_confirm("ls\n", false));
+        assert!(paste_needs_confirm("a\r\nb", false));
+        assert!(paste_needs_confirm("a\u{2028}b", false));
+        // A full-screen program (an editor) takes it as text.
+        assert!(!paste_needs_confirm("a\nb", true));
+        let (lines, ends) = paste_preview("cd x\r\nrm -rf build\n");
+        assert_eq!((lines, ends), (vec!["cd x".to_string(), "rm -rf build".to_string()], true));
+        let (lines, ends) = paste_preview("a\rb\tc");
+        assert_eq!((lines, ends), (vec!["a".to_string(), "b    c".to_string()], false));
+        // "Paste as one line" leaves no line break, so nothing runs.
+        assert!(!snippet_paste_text("cd x\r\nrm -rf build\n").contains(['\r', '\n']));
+    }
+
+    #[test]
+    fn find_with_regex_and_case() {
+        let lines: Vec<String> = ["Error: a error", "ok", "warning: x", "ERROR"].map(String::from).to_vec();
+        let re = find_regex("error", false, false).unwrap().unwrap();
+        assert_eq!(search_lines(&lines, &re), (vec![0, 3], 3));
+        let re = find_regex("error", true, false).unwrap().unwrap();
+        assert_eq!(search_lines(&lines, &re), (vec![0], 1));
+        let re = find_regex("err|warn", false, true).unwrap().unwrap();
+        assert_eq!(search_lines(&lines, &re), (vec![0, 2, 3], 4));
+        // Plain text is not a pattern; an empty query finds nothing; a broken pattern says why.
+        assert!(find_regex("a.b", false, false).unwrap().unwrap().is_match("a.b") && !find_regex("a.b", false, false).unwrap().unwrap().is_match("axb"));
+        assert!(find_regex("", false, true).unwrap().is_none());
+        assert!(find_regex("(", false, true).is_err());
+        // Matches that are empty are not counted (x* matches everywhere).
+        let re = find_regex("x*", false, true).unwrap().unwrap();
+        assert_eq!(search_lines(&lines, &re), (vec![2], 1));
+        // Spans in chars, after a wide or accented text.
+        let re = find_regex("ok", false, false).unwrap().unwrap();
+        assert_eq!(match_spans("Thử ok, OK", &re), [(4, 2), (8, 2)]);
+    }
+
+    #[test]
+    fn tabs_restored_from_settings() {
+        let dir = std::env::temp_dir().join("ds-term-restore-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = std::env::temp_dir();
+        let keys: Vec<String> = ["pwsh", "cmd", "custom-1"].map(String::from).to_vec();
+        let saved = vec![
+            SavedTab { profile: "cmd".into(), dir: dir.to_string_lossy().into_owned(), name: Some("  build  srv ".into()), color: Some(2) },
+            SavedTab { profile: "gone".into(), dir: dir.join("nope").to_string_lossy().into_owned(), name: Some("   ".into()), color: Some(99) },
+            SavedTab { profile: "custom-1".into(), dir: r"\\203.0.113.5\share".into(), name: None, color: None },
+        ];
+        let plan = restore_plan(&saved, &keys, "pwsh", &home);
+        assert_eq!(plan[0], ("cmd".into(), dir.clone(), Some("build srv".into()), Some(2)));
+        assert_eq!(plan[1], ("pwsh".into(), home.clone(), None, None));
+        // A network folder is never looked at.
+        assert_eq!(plan[2], ("custom-1".into(), home.clone(), None, None));
+        assert_eq!(restore_plan(&vec![SavedTab::default(); 40], &keys, "pwsh", &home).len(), 12);
+        // Older settings files load with the new fields at their defaults.
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh"}"#).unwrap();
+        assert!(s.paste_warn && s.restore && s.tabs.is_empty() && s.custom.is_empty());
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","paste_warn":false,"tabs":[{"profile":"cmd","dir":"C:\\x","name":null,"color":1}]}"#).unwrap();
+        assert!(!s.paste_warn && s.tabs[0].color == Some(1));
+    }
+
+    #[test]
+    fn dropped_paths_quoted_for_each_shell() {
+        let q = |p: &str, k: &str| quote_path(Path::new(p), k);
+        assert_eq!(q(r"C:\src\app", "pwsh"), r"C:\src\app");
+        assert_eq!(q(r"C:\My Files\it's.txt", "pwsh"), r"'C:\My Files\it''s.txt'");
+        assert_eq!(q(r"C:\a $b", "powershell"), r"'C:\a $b'");
+        assert_eq!(q(r"C:\My Files\a&b.txt", "cmd"), r#""C:\My Files\a&b.txt""#);
+        assert_eq!(q(r"C:\x\y.txt", "cmd"), r"C:\x\y.txt");
+        assert_eq!(q(r"C:\My Files\a.txt", "wsl"), "'/mnt/c/My Files/a.txt'");
+        assert_eq!(q(r"C:\x\it's", "wsl"), r"'/mnt/c/x/it'\''s'");
+        assert_eq!(q(r"C:\x\y.rs", "gitbash"), "C:/x/y.rs");
+        // A path WSL cannot mount keeps its backslashes inside quotes.
+        assert_eq!(q(r"\\wsl.localhost\U\a", "wsl"), r"'\\wsl.localhost\U\a'");
+        let dir = std::env::temp_dir().join("ds-term-drop-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let (dirs, files) = split_drops(&[dir.clone(), file.clone(), PathBuf::from(r"\\203.0.113.5\share\x"), PathBuf::new()]);
+        assert_eq!((dirs, files), (vec![dir], vec![file]));
+    }
+
+    #[test]
+    fn idle_terminal_costs_no_frames() {
+        // Output asks for a frame only while the terminal is drawn.
+        assert!(shown_lately(10, 10) && shown_lately(10, 11) && shown_lately(10, 12));
+        assert!(!shown_lately(10, 13) && !shown_lately(0, 1));
+        // A running command's bar pulses for its first seconds only, with the window in front.
+        assert!(pulses(std::time::Duration::from_millis(500), true));
+        assert!(!pulses(std::time::Duration::from_secs(4), true));
+        assert!(!pulses(std::time::Duration::from_millis(500), false));
     }
 }
