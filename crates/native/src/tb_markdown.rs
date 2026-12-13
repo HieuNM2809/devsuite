@@ -18,12 +18,14 @@
 //! it), Tab / Shift+Tab nest and un-nest list items, pasting a URL over selected text makes a
 //! link, the H button sets heading levels 1–6, task boxes in the preview can be clicked, links to
 //! other .md files open them, and files dropped on the page open (.md) or insert (images). The
-//! status bar counts the selection. A draft file that cannot be read is copied to `….json.bad`
-//! before it can be overwritten.
+//! status bar counts the selection. A draft file that does not parse is copied to `….json.bad`
+//! (or `.bad-2`, …) before it can be overwritten; one that cannot be read, or copied, is never
+//! written in that run.
 //!
 //! The draft (text, file path, view settings) is kept in native-tb-markdown.json, written by a
-//! background thread a moment after the last change, never while DEVSUITE_NATIVE_SHOT is set.
-//! File dialogs and file reads and writes run on worker threads.
+//! background thread a moment after the last change and once more when the page is dropped (on
+//! exit), never while DEVSUITE_NATIVE_SHOT is set. File dialogs and file reads and writes run on
+//! worker threads; no spinner turns while a native file dialog is open.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -1083,25 +1085,53 @@ fn shot_mode() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
-/// The saved draft. A file that exists but cannot be read as a draft is copied to
-/// `….json.bad` first, so the next autosave does not lose the text in it for good.
-fn load_saved(path: &Path) -> Saved {
-    let Ok(bytes) = std::fs::read(path) else { return Saved::default() };
+/// What `load_saved` found: the draft, whether the file may be written, and a warning.
+#[derive(Debug, PartialEq)]
+struct Loaded {
+    saved: Saved,
+    writable: bool,
+    note: Option<String>,
+}
+
+/// The saved draft. A file that exists but cannot be read as a draft is copied aside first
+/// (`bad_copy_path`), so the next autosave does not lose the text in it for good. When the file
+/// cannot be read at all (locked, no access) or the copy fails, it is left alone: nothing is
+/// written to it in this run.
+fn load_saved(path: &Path) -> Loaded {
+    let fine = |saved: Saved| Loaded { saved, writable: true, note: None };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fine(Saved::default()),
+        Err(e) => return Loaded { saved: Saved::default(), writable: false, note: Some(tf(format!("Không đọc được bản nháp Markdown đã lưu ({e}); bản nháp sẽ không được lưu lần này để không ghi đè lên nó"))) },
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return fine(Saved::default());
+    }
     match serde_json::from_slice(&bytes) {
-        Ok(s) => s,
+        Ok(s) => fine(s),
         Err(_) => {
-            if !bytes.iter().all(u8::is_ascii_whitespace) {
-                let _ = std::fs::copy(path, bad_copy_path(path));
+            let bak = bad_copy_path(path);
+            match std::fs::copy(path, &bak) {
+                Ok(_) => Loaded { saved: Saved::default(), writable: true, note: Some(tf(format!("Bản nháp Markdown đã lưu bị hỏng, bản gốc được giữ ở {}", bak.display()))) },
+                Err(e) => Loaded { saved: Saved::default(), writable: false, note: Some(tf(format!("Bản nháp Markdown đã lưu bị hỏng và không sao lưu được ({e}); bản nháp sẽ không được lưu lần này"))) },
             }
-            Saved::default()
         }
     }
 }
 
+/// Where a broken draft file is copied: `….json.bad`, or `.bad-2`, `.bad-3`… when that is
+/// taken, so an older copy is never replaced.
 fn bad_copy_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".bad");
-    PathBuf::from(s)
+    let with = |suffix: String| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    let first = with(".bad".into());
+    if !first.exists() {
+        return first;
+    }
+    (2..10_000).map(|n| with(format!(".bad-{n}"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
 // ------------------------------------------------------------------ state
@@ -1211,6 +1241,9 @@ pub struct State {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     busy: bool,
+    /// The job in `busy` waits on a native file dialog: no spinner, the dialog is the feedback
+    /// (and a spinner would repaint the window the whole time it is open).
+    in_dialog: bool,
     confirm: Option<Pending>,
     /// New or Open to continue with once the save asked for by the confirmation succeeds.
     after_save: Option<Pending>,
@@ -1222,13 +1255,30 @@ pub struct State {
     // Draft saving.
     dirty_at: Option<f64>,
     store: PathBuf,
+    /// False when the draft file could not be read (or a broken one copied aside): it is then
+    /// never written in this run, by the autosave or on exit.
+    store_ok: bool,
+    /// A warning from loading the draft, shown once as a toast.
+    note: Option<String>,
+    /// The autosave writer still running, joined before the next write and on drop so an older
+    /// draft never lands after a newer one.
+    saver: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 impl Default for State {
     fn default() -> Self {
         let store = settings_path();
-        let s = if shot_mode() { Saved::default() } else { load_saved(&store) };
-        Self::from_saved(s, store)
+        let l = if shot_mode() { Loaded { saved: Saved::default(), writable: false, note: None } } else { load_saved(&store) };
+        let mut st = Self::from_saved(l.saved, store);
+        st.store_ok = l.writable;
+        st.note = l.note;
+        st
     }
 }
 
@@ -1275,12 +1325,16 @@ impl State {
             tx,
             rx,
             busy: false,
+            in_dialog: false,
             confirm: None,
             after_save: None,
             incoming: None,
             discard_ok: None,
             dirty_at: None,
             store,
+            store_ok: true,
+            note: None,
+            saver: None,
         }
     }
 
@@ -1342,15 +1396,37 @@ impl State {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAVE_DELAY - (now - at) + 0.05));
             return;
         }
+        if shot_mode() || !self.store_ok {
+            self.dirty_at = None;
+            return;
+        }
+        // The previous write is still going: try again shortly rather than race it.
+        if self.saver.as_ref().is_some_and(|h| !h.is_finished()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         self.dirty_at = None;
-        if shot_mode() {
+        if let Ok(json) = serde_json::to_string(&self.snapshot()) {
+            let path = self.store.clone();
+            self.saver = Some(std::thread::spawn(move || {
+                let _ = crate::theme::write_atomic(&path, &json);
+            }));
+        }
+    }
+
+    /// Writes changes the autosave has not written yet, now, on this thread (the page is going
+    /// away: closing the app, or edits made less than a second before leaving the page for good).
+    fn flush(&mut self) {
+        if let Some(h) = self.saver.take() {
+            let _ = h.join();
+        }
+        if self.dirty_at.is_none() || !self.store_ok || shot_mode() {
             return;
         }
         if let Ok(json) = serde_json::to_string(&self.snapshot()) {
-            let path = self.store.clone();
-            std::thread::spawn(move || {
-                let _ = crate::theme::write_atomic(&path, &json);
-            });
+            if crate::theme::write_atomic(&self.store, &json).is_ok() {
+                self.dirty_at = None;
+            }
         }
     }
 
@@ -1428,6 +1504,7 @@ impl State {
             }
             Pending::Open => {
                 self.busy = true;
+                self.in_dialog = true;
                 let tx = self.tx.clone();
                 let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
                 let ctx = ctx.clone();
@@ -1482,6 +1559,7 @@ impl State {
             }
             None => {
                 self.busy = true;
+                self.in_dialog = true;
                 let name = format!("{}.md", file_stem_for(&self.text, self.path.as_deref()));
                 let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
                 let title = t("Lưu tệp Markdown").to_string();
@@ -1514,6 +1592,7 @@ impl State {
             return;
         }
         self.busy = true;
+        self.in_dialog = true;
         let html = html_page(&self.text, &doc_title(&self.text, self.path.as_deref()), print);
         let stem = file_stem_for(&self.text, self.path.as_deref());
         let name = if print { format!("{stem}-print.html") } else { format!("{stem}.html") };
@@ -1558,6 +1637,7 @@ impl State {
     fn poll(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok(m) = self.rx.try_recv() {
             self.busy = false;
+            self.in_dialog = false;
             match m {
                 Msg::Cancelled => {
                     self.after_save = None;
@@ -1690,6 +1770,9 @@ impl State {
         self.confirm_ui(&ctx, p);
         self.images.trim();
         self.autosave(&ctx, now);
+        if let Some(n) = self.note.take() {
+            kit::toast(&ctx, kit::Kind::Error, n);
+        }
     }
 
     /// Files dragged onto the page: a hint while they hover; dropped, a Markdown file is opened
@@ -2082,8 +2165,8 @@ impl State {
                         ui.close();
                     }
                 });
-                if self.busy {
-                    ui.add(egui::Spinner::new().size(14.0).color(p.fg3));
+                if self.busy && !self.in_dialog {
+                    kit::spinner(ui, 14.0, p.fg3);
                 }
                 kit::tb_sep(ui, p);
                 let mut v = self.view;
@@ -2735,8 +2818,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tb-md-test-{}", std::process::id()));
         let path = dir.join("native-tb-markdown.json");
         crate::theme::write_atomic(&path, &json).unwrap();
-        assert_eq!(load_saved(&path), s);
-        assert_eq!(load_saved(&dir.join("missing.json")), Saved::default());
+        assert_eq!(load_saved(&path).saved, s);
+        assert_eq!(load_saved(&dir.join("missing.json")).saved, Saved::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2980,18 +3063,70 @@ mod tests {
         assert_eq!(e.sel, (8, 8));
     }
 
+    /// A fresh, empty folder under the system temp dir for one test.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("devsuite-tbmd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn unreadable_draft_is_kept_aside() {
-        let dir = std::env::temp_dir().join(format!("devsuite-tbmd-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = temp_dir("bad");
         let f = dir.join("native-tb-markdown.json");
+        let copy = |sfx: &str| PathBuf::from(format!("{}{sfx}", f.display()));
         std::fs::write(&f, "{\"text\": \"precious").unwrap();
-        assert_eq!(load_saved(&f), Saved::default());
-        assert_eq!(std::fs::read_to_string(bad_copy_path(&f)).unwrap(), "{\"text\": \"precious");
-        // A missing file is just the defaults, with no copy.
+        let l = load_saved(&f);
+        assert!(l.writable && l.note.is_some());
+        assert_eq!(l.saved, Saved::default());
+        assert_eq!(std::fs::read_to_string(copy(".bad")).unwrap(), "{\"text\": \"precious");
+        // Broken again later: the first copy stays, the new one goes next to it.
+        std::fs::write(&f, "{\"text\": \"second").unwrap();
+        assert!(load_saved(&f).writable);
+        assert_eq!(std::fs::read_to_string(copy(".bad")).unwrap(), "{\"text\": \"precious");
+        assert_eq!(std::fs::read_to_string(copy(".bad-2")).unwrap(), "{\"text\": \"second");
+        // A missing or blank file is just the defaults, with no copy.
         let g = dir.join("missing.json");
-        assert_eq!(load_saved(&g), Saved::default());
-        assert!(!bad_copy_path(&g).exists());
+        assert_eq!(load_saved(&g), Loaded { saved: Saved::default(), writable: true, note: None });
+        std::fs::write(&g, " \n").unwrap();
+        assert_eq!(load_saved(&g), Loaded { saved: Saved::default(), writable: true, note: None });
+        assert!(!PathBuf::from(format!("{}.bad", g.display())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_that_cannot_be_read_is_never_written() {
+        let dir = temp_dir("locked");
+        // A folder where the file should be: reading fails with something other than NotFound.
+        let f = dir.join("native-tb-markdown.json");
+        std::fs::create_dir_all(&f).unwrap();
+        let l = load_saved(&f);
+        assert!(!l.writable && l.note.is_some());
+        let mut st = State::from_saved(l.saved, f.clone());
+        st.store_ok = l.writable;
+        st.text = "typed".into();
+        st.dirty_at = Some(0.0);
+        drop(st);
+        assert!(f.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_writes_edits_the_autosave_has_not() {
+        let dir = temp_dir("drop");
+        let f = dir.join("native-tb-markdown.json");
+        // Nothing pending: nothing written.
+        drop(State::from_saved(Saved::default(), f.clone()));
+        assert!(!f.exists());
+        // Typed less than a second before closing.
+        let mut st = State::from_saved(Saved::default(), f.clone());
+        st.text = "last words".into();
+        st.dirty_at = Some(0.0);
+        drop(st);
+        let l = load_saved(&f);
+        assert!(l.writable);
+        assert_eq!(l.saved.text, "last words");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

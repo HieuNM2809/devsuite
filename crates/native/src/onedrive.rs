@@ -391,6 +391,9 @@ pub struct OneDrive {
     selected: HashSet<PathBuf>,
     sort: (SortKey, bool),
     message: Option<(String, bool)>,
+    /// The settings file could not be read (or a broken one could not be copied aside): saving
+    /// would overwrite it, so settings changes stay in memory for this run.
+    save_blocked: bool,
     /// The rename / new-folder dialog: (item being renamed or None for a new folder, name).
     naming: Option<(Option<PathBuf>, String)>,
     /// The row the keyboard is on and where a Shift range starts (paths, so they survive sorting).
@@ -461,7 +464,7 @@ impl OneDrive {
         let cwd = saved
             .filter(|p| p.is_dir() && roots.iter().any(|(_, r)| starts_with_ci(p, r)))
             .or_else(|| roots.first().map(|(_, p)| p.clone()));
-        let saved = load_saved();
+        let LoadedSaved { saved, note, writable } = load_saved_from(&saved_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let mut me = Self {
             roots,
@@ -471,6 +474,7 @@ impl OneDrive {
             selected: HashSet::new(),
             sort: (saved.sort, saved.asc),
             message: None,
+            save_blocked: !writable,
             naming: None,
             focus: None,
             anchor: None,
@@ -512,6 +516,10 @@ impl OneDrive {
         };
         if let Some(c) = cwd {
             me.go(c);
+        }
+        // After `go`, which clears the message line.
+        if let Some(n) = note {
+            me.message = Some((n, true));
         }
         me
     }
@@ -1317,7 +1325,7 @@ impl OneDrive {
         let b = breakdown(shown);
         let title = self.cwd.as_deref().map(name_of).unwrap_or_default();
         ui.horizontal(|ui| {
-            crate::icons::show(ui, "folder", 18.0, Color32::from_rgb(0xe8, 0xa9, 0x3a));
+            crate::icons::show(ui, "folder", 18.0, folder_color(p));
             ui.add(egui::Label::new(RichText::new(title).family(crate::theme::semibold()).size(15.0)).truncate());
         });
         ui.add_space(8.0);
@@ -1446,7 +1454,7 @@ impl OneDrive {
                         row.set_hovered(true);
                     }
                     row.col(|ui| {
-                        let (g, c) = icon(e);
+                        let (g, c) = icon(e, p);
                         ui.label(RichText::new(g).size(16.0).color(c));
                     });
                     row.col(|ui| {
@@ -1610,7 +1618,7 @@ impl OneDrive {
             painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
         } else {
-            let (g, c) = icon(e);
+            let (g, c) = icon(e, p);
             painter.text(pic.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(40.0), c);
         }
         // The sync state: a small dot at the picture's corner.
@@ -1810,7 +1818,7 @@ impl OneDrive {
                 let ir = fit(tex.resolution_vec2(), r.shrink(10.0), 1.0);
                 ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             } else {
-                let (g, c) = icon(&e);
+                let (g, c) = icon(&e, p);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(56.0), c);
                 if e.state == "cloud" && is_image_ext(&ext_of(&e.path)) {
                     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 14.0), egui::Align2::CENTER_CENTER, t("Chưa có trên máy này: không xem trước"), egui::FontId::proportional(11.0), p.fg3);
@@ -2145,8 +2153,7 @@ impl OneDrive {
                 ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khôi phục được từ Thùng rác của Windows. OneDrive cũng xoá bản trên mạng và trên các máy khác; bản đó vẫn khôi phục được từ Thùng rác của OneDrive trên web.")).size(12.5).color(p.fg2)).wrap());
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(RichText::new(crate::i18n::t("Chuyển vào Thùng rác")).color(Color32::WHITE)).fill(crate::kit::RED).stroke(egui::Stroke::new(1.0, crate::kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
-                    if ui.add(b).clicked() {
+                    if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Chuyển vào Thùng rác")).clicked() {
                         ok = true;
                     }
                     if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -2232,6 +2239,14 @@ fn sync_text(state: &str) -> &'static str {
 /// The OneDrive blue, lighter on dark themes.
 fn brand_blue(p: &Palette) -> Color32 {
     if p.dark { Color32::from_rgb(0x4c, 0xa4, 0xf0) } else { Color32::from_rgb(0x0f, 0x6c, 0xbd) }
+}
+
+/// The folder icon's amber, a light/dark pair as in Code, nudged toward the text colour where a
+/// theme still needs it, so the icon keeps 3:1 (non-text contrast) on both the page and the card.
+fn folder_color(p: &Palette) -> Color32 {
+    let base = if p.dark { Color32::from_rgb(0xdc, 0xb6, 0x4f) } else { Color32::from_rgb(0xc0, 0x8a, 0x10) };
+    let (page, card) = surfaces(p);
+    crate::theme::readable(crate::theme::readable(base, page, p.fg, 3.0), card, p.fg, 3.0)
 }
 
 /// The colour of a success message, readable on light and dark pages.
@@ -2461,9 +2476,9 @@ fn badge(state: &str, dark: bool) -> (&'static str, Color32, Color32) {
     }
 }
 
-fn icon(e: &Entry) -> (&'static str, Color32) {
+fn icon(e: &Entry, p: &Palette) -> (&'static str, Color32) {
     if e.dir {
-        return ("📁", Color32::from_rgb(0xe8, 0xa9, 0x3a));
+        return ("📁", folder_color(p));
     }
     let g = match e.path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("pdf") => "📕",
@@ -2763,8 +2778,44 @@ fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-onedrive.json")
 }
 
-fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+/// What `load_saved_from` found: the settings, a warning for the user, and whether the file may
+/// be written.
+struct LoadedSaved {
+    saved: Saved,
+    note: Option<String>,
+    writable: bool,
+}
+
+/// Reads the settings at `path`. Missing or blank is the defaults. A file that does not parse is
+/// copied aside first (when `backup`), so the defaults saved later never replace the only copy;
+/// when it cannot be read, or copied, saving is refused for this run.
+fn load_saved_from(path: &Path, backup: bool) -> LoadedSaved {
+    use crate::i18n::tf;
+    let fine = |saved: Saved| LoadedSaved { saved, note: None, writable: true };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fine(Saved::default()),
+        Err(e) => {
+            return LoadedSaved { saved: Saved::default(), note: Some(tf(format!("Không đọc được cài đặt OneDrive ({e}); thay đổi cài đặt sẽ không được lưu lần này"))), writable: false };
+        }
+    };
+    let body = text.trim_start_matches('\u{feff}');
+    if body.trim().is_empty() {
+        return fine(Saved::default());
+    }
+    match serde_json::from_str::<Saved>(body) {
+        Ok(s) => fine(s),
+        Err(_) if !backup => LoadedSaved { saved: Saved::default(), note: None, writable: false },
+        Err(_) => {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+            match std::fs::copy(path, &bak) {
+                Ok(_) => LoadedSaved { saved: Saved::default(), note: Some(tf(format!("Cài đặt OneDrive bị hỏng, đã dùng mặc định. Bản gốc được giữ ở {}", bak.display()))), writable: true },
+                Err(e) => LoadedSaved { saved: Saved::default(), note: Some(tf(format!("Cài đặt OneDrive bị hỏng và không sao lưu được ({e}); thay đổi cài đặt sẽ không được lưu lần này"))), writable: false },
+            }
+        }
+    }
 }
 
 fn save_saved(s: &Saved) {
@@ -2779,6 +2830,9 @@ fn save_saved(s: &Saved) {
 
 impl OneDrive {
     fn save(&self) {
+        if self.save_blocked {
+            return;
+        }
         save_saved(&Saved { sort: self.sort.0, asc: self.sort.1, view: self.view, details: self.details, columns: self.columns, sidebar: self.sidebar, favs: self.favs.clone(), recent: self.recent.clone() });
     }
 
@@ -3279,8 +3333,7 @@ impl OneDrive {
                 }
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(RichText::new(crate::i18n::t("Ghi đè")).color(Color32::WHITE)).fill(crate::kit::RED).stroke(egui::Stroke::new(1.0, crate::kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
-                    if ui.add(b).clicked() {
+                    if crate::kit::danger_btn(ui, p, "", crate::i18n::t("Ghi đè")).clicked() {
                         choice = Some(Some(true));
                     }
                     let skip = crate::i18n::tf(format!("Bỏ qua mục trùng ({} mục còn lại)", fresh));
@@ -3517,7 +3570,7 @@ fn report_row(ui: &mut egui::Ui, p: &Palette, e: &Entry, base: &Path, right: &st
     let name = crate::kit::elide(ui, &e.name, (avail * 0.6).max(60.0), 13.0);
     let rel = rel_parent(&e.path, base);
     let painter = ui.painter();
-    let (g, c) = icon(e);
+    let (g, c) = icon(e, p);
     painter.text(egui::pos2(rect.left() + 14.0, cy), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(15.0), c);
     painter.galley(egui::pos2(rect.right() - 8.0 - right_w, cy - right_g.size().y / 2.0), right_g, p.fg2);
     let name_g = painter.layout_no_wrap(name, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
@@ -4580,6 +4633,54 @@ mod tests {
             let (page, card) = surfaces(p);
             assert!(lum(card) >= lum(page), "{}", p.id);
         }
+    }
+
+    #[test]
+    fn folder_icon_keeps_3_to_1_in_every_theme() {
+        for p in crate::theme::PRESETS {
+            let c = folder_color(p);
+            let (page, card) = surfaces(p);
+            for bg in [page, card] {
+                assert!(crate::theme::contrast(c, bg) >= 3.0, "{}: {:.2}", p.id, crate::theme::contrast(c, bg));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_loader_keeps_a_broken_file_aside() {
+        let d = temp_dir("bad");
+        let f = d.join("native-onedrive.json");
+        // Missing and blank: defaults, writable, nothing copied.
+        let r = load_saved_from(&f, true);
+        assert!(r.writable && r.note.is_none());
+        std::fs::write(&f, "  \n").unwrap();
+        assert!(load_saved_from(&f, true).writable);
+        // Good: read as is.
+        std::fs::write(&f, r#"{"sort":"Size","asc":false}"#).unwrap();
+        let r = load_saved_from(&f, true);
+        assert!(r.writable && r.note.is_none() && !r.saved.asc && r.saved.sort == SortKey::Size);
+        // Broken: defaults, and the original is copied next to it before anything is saved.
+        std::fs::write(&f, "{\"sort\":\"Size\",").unwrap();
+        let r = load_saved_from(&f, true);
+        assert!(r.writable && r.note.is_some() && r.saved.asc);
+        let copies: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("native-onedrive.json.bad-")).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(copies[0].path()).unwrap(), "{\"sort\":\"Size\",");
+        // Without backups (screenshot runs): nothing copied, and nothing may be written.
+        let r = load_saved_from(&f, false);
+        assert!(!r.writable);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_loader_refuses_to_save_over_an_unreadable_file() {
+        let d = temp_dir("dir");
+        // A folder where the file should be: reading fails with something other than NotFound.
+        let f = d.join("native-onedrive.json");
+        std::fs::create_dir_all(&f).unwrap();
+        let r = load_saved_from(&f, true);
+        assert!(!r.writable && r.note.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
