@@ -330,6 +330,8 @@ struct Doc {
     groups: u8,
     /// "Save" in the close dialog: close the tab once the save has succeeded.
     close_after_save: bool,
+    /// Shown in its own window (see `Code::popups`), not in a tab of the main editor.
+    popped: bool,
 }
 
 impl Doc {
@@ -360,6 +362,7 @@ impl Doc {
             follow: false,
             groups: 0,
             close_after_save: false,
+            popped: false,
         }
     }
     fn is_text(&self) -> bool {
@@ -456,6 +459,44 @@ struct Find {
     key: u64,
     matches: Vec<(usize, usize)>,
     error: Option<String>,
+}
+
+/// A document popped out into its own window: that window's own find bar and close prompt.
+struct Pop {
+    id: u64,
+    find: Option<Find>,
+    /// Ctrl+W with unsaved changes: the window asks Save / Don't save / Cancel.
+    ask_close: bool,
+    /// The window had the keyboard last frame (auto save "when leaving the editor").
+    focused: bool,
+}
+
+/// The editor "group" of a popped-out document: its TextEdit id, scroll and minimap are its own.
+const POP_G: usize = 2;
+
+/// Is a tab shown in group `g` of the main editor? `fg` is the focused group, which takes the
+/// tabs that are not placed yet. A popped-out document is in no group.
+fn in_group(groups: u8, popped: bool, g: usize, fg: usize) -> bool {
+    !popped && (groups & (1 << g) != 0 || (groups == 0 && g == fg))
+}
+
+/// The title of a popped-out document's window: a dot in front while it has unsaved changes.
+fn pop_title(name: &str, dirty: bool) -> String {
+    if dirty {
+        format!("● {name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The key of a popped-out document's window (kit::popup_window, kit::popup_viewport_id).
+fn pop_key(id: u64) -> (&'static str, u64) {
+    ("code-doc", id)
+}
+
+/// The window kit::popup_window opens for a popped-out document.
+fn pop_viewport(id: u64) -> egui::ViewportId {
+    crate::kit::popup_viewport_id(&pop_key(id))
 }
 
 #[derive(Clone, Copy)]
@@ -667,6 +708,8 @@ pub struct Code {
     window_focused: bool,
     /// Test switch DEVSUITE_NATIVE_CODE_OPEN: opens a folder or file and never writes the session.
     no_persist: bool,
+    /// Documents shown in their own windows, in the order they were popped out.
+    pops: Vec<Pop>,
 }
 
 fn enc(s: &str) -> String {
@@ -1132,7 +1175,257 @@ impl Code {
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
-    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+    ///
+    /// A popped-out document keeps its `Doc` (text, undo, dirty dot, auto save, drafts) and is
+    /// drawn by the same `editor_ui`, as group `POP_G`; it leaves the main editor's tabs until
+    /// its window is put back or closed, which both bring it back as a tab (never discarding).
+    pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        // Tabs popped out of the terminal panel.
+        if let Some(t) = self.term.as_mut() {
+            t.popups(ctx, p);
+        }
+        // Documents that are gone (closed, deleted) take their windows with them.
+        let docs = &self.docs;
+        self.pops.retain(|x| docs.iter().any(|d| d.id == x.id && d.popped));
+        for d in self.docs.iter_mut().filter(|d| d.popped) {
+            if !self.pops.iter().any(|x| x.id == d.id) {
+                d.popped = false;
+            }
+        }
+        if self.pops.is_empty() {
+            return;
+        }
+        // Saves finish and auto save runs also while the tool itself is hidden.
+        self.poll(ctx);
+        self.autosave_tick(ctx);
+        let mut back = vec![];
+        for mut pop in std::mem::take(&mut self.pops) {
+            let Some(d) = self.docs.iter().find(|d| d.id == pop.id) else { continue };
+            let title = pop_title(&d.name, d.dirty);
+            let ev = crate::kit::popup_window(ctx, p, pop_key(pop.id), "file", &title, |ui| self.pop_ui(ui, p, &mut pop));
+            if ev == crate::kit::PopupEvent::Open {
+                self.pops.push(pop);
+            } else {
+                // Back, or the window's close button: a tab again, unsaved changes and all.
+                back.push(pop.id);
+            }
+        }
+        for id in back {
+            self.pop_in(ctx, id);
+        }
+    }
+
+    /// Moves a text document from the main editor into its own window.
+    fn pop_out(&mut self, ctx: &egui::Context, id: u64) {
+        let fg = self.fg;
+        let list = self.group_ids(fg);
+        let was_active = self.active == Some(id);
+        let Some(d) = self.doc_mut(id).filter(|d| d.is_text() && !d.popped) else { return };
+        d.popped = true;
+        d.groups = 0;
+        d.preview = false;
+        d.extra.clear();
+        // The same selection, focused in the new window.
+        d.reveal = Some(d.last_cursor.map(|(h, a)| (a, h, true)).unwrap_or((0, 0, true)));
+        // The undo history goes along.
+        if let Some(st) = egui::TextEdit::load_state(ctx, ed_key(id, fg)) {
+            egui::TextEdit::store_state(ctx, ed_key(id, POP_G), st);
+        }
+        if was_active {
+            self.active = neighbor(&list, id);
+        }
+        if self.other == Some(id) {
+            self.other = None;
+        }
+        // Its find bar goes along too.
+        let find = if was_active { self.find.take() } else { None };
+        self.normalize_groups();
+        self.pops.push(Pop { id, find, ask_close: false, focused: false });
+        self.persist();
+    }
+
+    /// Puts a popped-out document back as the active tab of the main editor.
+    fn pop_in(&mut self, ctx: &egui::Context, id: u64) {
+        self.pops.retain(|x| x.id != id);
+        let Some(d) = self.doc_mut(id) else { return };
+        if !d.popped {
+            return;
+        }
+        d.popped = false;
+        d.groups = 0;
+        d.extra.clear();
+        d.reveal = Some(d.last_cursor.map(|(h, a)| (a, h, true)).unwrap_or((0, 0, true)));
+        self.active = Some(id);
+        self.normalize_groups();
+        if let Some(st) = egui::TextEdit::load_state(ctx, ed_key(id, POP_G)) {
+            egui::TextEdit::store_state(ctx, ed_key(id, self.fg), st);
+        }
+        self.persist();
+    }
+
+    /// A popped-out document's window: the editor with its find bar, a status line, and the
+    /// "save changes?" prompt. Runs inside that window, so `ui.ctx()` input is its keyboard only.
+    fn pop_ui(&mut self, ui: &mut egui::Ui, p: &Palette, pop: &mut Pop) {
+        let ctx = ui.ctx().clone();
+        let id = pop.id;
+        // Leaving the window saves it when auto save is "when leaving the editor".
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if pop.focused && !focused && self.auto_save == AutoSave::OnFocusChange && self.docs.iter().any(|d| d.id == id && d.dirty && d.path.is_some()) {
+            self.save_ex(&ctx, id, true);
+        }
+        pop.focused = focused;
+        if !pop.ask_close {
+            self.pop_keys(&ctx, pop);
+        }
+        let Some(idx) = self.docs.iter().position(|d| d.id == id) else { return };
+        let area = ui.max_rect();
+        let status_h = 26.0;
+        let body = egui::Rect::from_min_max(area.min, egui::pos2(area.right(), (area.bottom() - status_h).max(area.top())));
+        let bar = egui::Rect::from_min_max(egui::pos2(area.left(), body.bottom()), area.max);
+        self.update_syms(id);
+        // The editor works with the find bar of the window it is drawn in.
+        std::mem::swap(&mut self.find, &mut pop.find);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            self.editor_ui(ui, p, &ctx, idx, POP_G);
+            self.find_ui(ui, p, &ctx, idx, body, POP_G);
+        });
+        std::mem::swap(&mut self.find, &mut pop.find);
+        // Status line: where the file is, the caret, the line breaks and encoding, save.
+        let Some(d) = self.docs.iter().find(|d| d.id == id) else { return };
+        let (l, c, n) = d.pos;
+        let place = d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone());
+        let (crlf, encoding, dirty) = (d.crlf, encoding_label(&d.encoding).to_string(), d.dirty);
+        ui.painter().rect_filled(bar, 0.0, p.panel);
+        ui.painter().hline(bar.x_range(), bar.top() + 0.5, egui::Stroke::new(1.0, p.border));
+        let mut save = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(10.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if crate::kit::icon_btn(ui, p, "save", crate::i18n::t("Lưu (Ctrl+S)")).clicked() {
+                save = true;
+            }
+            let small = |ui: &mut egui::Ui, text: String| ui.label(RichText::new(text).size(12.0).color(p.fg2));
+            small(ui, if crlf { "CRLF".into() } else { "LF".into() });
+            small(ui, encoding);
+            small(ui, if n > 0 { crate::i18n::tf(format!("Dòng {l}, Cột {c} (đã chọn {n})")) } else { crate::i18n::tf(format!("Dòng {l}, Cột {c}")) });
+            if dirty {
+                ui.painter().circle_filled(ui.cursor().right_center() - egui::vec2(4.0, 0.0), 4.0, p.fg2);
+                ui.add_space(8.0);
+            }
+            let room = (ui.available_width() - 8.0).max(20.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(crate::kit::elide(ui, &place, room, 12.0)).size(12.0).color(p.fg3)).on_hover_text(place.as_str());
+            });
+        });
+        if save {
+            self.save(&ctx, id);
+        }
+        if pop.ask_close {
+            self.pop_close_prompt(&ctx, p, pop);
+        }
+        self.toast_ui(&ctx, p);
+    }
+
+    /// The keys of a popped-out document's window. Only this window's input is read, so the
+    /// main editor and the other windows never see these presses (nor this one theirs).
+    fn pop_keys(&mut self, ctx: &egui::Context, pop: &mut Pop) {
+        let id = pop.id;
+        let ed = ed_key(id, POP_G);
+        let has_focus = ctx.memory(|m| m.has_focus(ed));
+        let (mut save_all, mut save, mut find, mut replace, mut close, mut comment, mut wrap, mut font) = (false, false, false, false, false, false, false, 0.0f32);
+        ctx.input_mut(|i| {
+            let ctrl = Modifiers::COMMAND;
+            save_all = i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S);
+            save = i.consume_key(ctrl, Key::S);
+            replace = i.consume_key(ctrl, Key::H);
+            find = i.consume_key(ctrl, Key::F);
+            close = i.consume_key(ctrl, Key::W);
+            comment = has_focus && i.consume_key(ctrl, Key::Slash);
+            wrap = i.consume_key(Modifiers::ALT, Key::Z);
+            if i.consume_key(ctrl, Key::Equals) || i.consume_key(ctrl, Key::Plus) {
+                font = 1.0;
+            } else if i.consume_key(ctrl, Key::Minus) {
+                font = -1.0;
+            }
+        });
+        if save_all {
+            self.save_all(ctx, false);
+        }
+        if save {
+            self.save(ctx, id);
+        }
+        if find || replace {
+            pop.find = Self::open_find(pop.find.take(), self.docs.iter().find(|d| d.id == id), replace);
+        }
+        if comment {
+            if let (Some(d), Some(sel)) = (self.doc_mut(id), cursor_of(ctx, ed)) {
+                if line_cmd(ctx, ed, d, Cmd::Comment, sel) {
+                    self.persist_at = Some(Instant::now());
+                }
+            }
+        }
+        if wrap {
+            self.wrap = !self.wrap;
+            self.persist();
+        }
+        if font != 0.0 {
+            self.font = (self.font + font).clamp(8.0, 32.0);
+            self.persist();
+        }
+        // Ctrl+W closes the document; with unsaved changes it asks first, in this window.
+        if close {
+            if self.docs.iter().any(|d| d.id == id && d.dirty) {
+                pop.ask_close = true;
+            } else {
+                self.close(id, true);
+            }
+        }
+    }
+
+    /// "Save changes?" for a popped-out document being closed (Ctrl+W), shown in its window.
+    fn pop_close_prompt(&mut self, ctx: &egui::Context, p: &Palette, pop: &mut Pop) {
+        let id = pop.id;
+        let name = self.docs.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+        // 0: save, 1: don't save, 2: cancel.
+        let mut result: Option<u8> = None;
+        let resp = egui::Modal::new(egui::Id::NULL.with(("code-pop-close", id))).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 80.0).max(200.0));
+            ui.label(RichText::new("Code").size(16.0).family(crate::theme::semibold()));
+            ui.add_space(6.0);
+            ui.label(crate::i18n::tf(format!("Lưu thay đổi của \"{name}\"?")));
+            ui.label(RichText::new(crate::i18n::t("Thay đổi sẽ mất nếu không lưu.")).color(p.fg2));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::primary_btn(ui, p, "", crate::i18n::t("Lưu")).clicked() {
+                        result = Some(0);
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Không lưu")).clicked() {
+                        result = Some(1);
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                        result = Some(2);
+                    }
+                });
+            });
+        });
+        if resp.should_close() && result.is_none() {
+            result = Some(2);
+        }
+        let Some(r) = result else { return };
+        pop.ask_close = false;
+        match r {
+            0 => {
+                // Closed by the save's result: a failed save keeps the window and its text.
+                if let Some(d) = self.doc_mut(id) {
+                    d.close_after_save = true;
+                }
+                self.save(ctx, id);
+            }
+            1 => self.close(id, true),
+            _ => {}
+        }
+    }
 
     pub fn new(ctx: &egui::Context) -> Self {
         // The file holds the only copy of unsaved Untitled tabs: one that cannot be read is kept
@@ -1202,6 +1495,7 @@ impl Code {
             last_poll: Instant::now(),
             window_focused: true,
             no_persist: open_env.is_some() || loaded.blocked,
+            pops: vec![],
         };
         if let Some(p) = open_env {
             if p.is_dir() {
@@ -1449,6 +1743,13 @@ impl Code {
                     d.reveal = Some((a, a, true));
                 }
             }
+            // Shown in its own window: that window comes to the front.
+            if d.popped {
+                let vp = pop_viewport(d.id);
+                ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
+                return;
+            }
             self.active = Some(d.id);
             self.persist();
             return;
@@ -1472,7 +1773,7 @@ impl Code {
         // A new preview tab takes the place of the old one (unless that one was edited).
         if preview {
             let bit = 1u8 << self.fg;
-            if let Some(i) = self.docs.iter().position(|x| x.preview && !x.dirty && (x.groups == 0 || x.groups == bit)) {
+            if let Some(i) = self.docs.iter().position(|x| x.preview && !x.dirty && !x.popped && (x.groups == 0 || x.groups == bit)) {
                 self.docs[i] = d;
                 return id;
             }
@@ -1489,7 +1790,7 @@ impl Code {
 
     /// `auto`: an auto save, which leaves the trailing whitespace of the caret's line alone.
     fn save_ex(&mut self, ctx: &egui::Context, id: u64, auto: bool) {
-        let (trim, final_nl, fg) = (self.trim_ws, self.final_nl, self.fg);
+        let (trim, final_nl, fg) = (self.trim_ws, self.final_nl, self.ed_group(id));
         let Some(d) = self.doc_mut(id) else { return };
         if !d.is_text() || d.saving {
             return;
@@ -1553,10 +1854,16 @@ impl Code {
     fn close(&mut self, id: u64, force: bool) {
         let Some(i) = self.docs.iter().position(|d| d.id == id) else { return };
         if self.docs[i].dirty && !force {
+            // A popped-out document asks in its own window.
+            if let Some(pop) = self.pops.iter_mut().find(|x| x.id == id) {
+                pop.ask_close = true;
+                return;
+            }
             self.active = Some(id);
             self.modal = Some(Modal::CloseDirty { id });
             return;
         }
+        self.pops.retain(|x| x.id != id);
         let list = self.group_ids(self.fg);
         let d = self.docs.remove(i);
         if let (Some(path), true) = (d.path.clone(), d.is_text() || matches!(d.body, Body::Image)) {
@@ -1615,8 +1922,16 @@ impl Code {
 
     /// The tabs of group `g`, in tab order.
     fn group_ids(&self, g: usize) -> Vec<u64> {
-        let bit = 1u8 << g;
-        self.docs.iter().filter(|d| d.groups & bit != 0 || (d.groups == 0 && g == self.fg)).map(|d| d.id).collect()
+        self.docs.iter().filter(|d| in_group(d.groups, d.popped, g, self.fg)).map(|d| d.id).collect()
+    }
+
+    /// The editor group whose TextEdit holds this document's caret: its own when popped out.
+    fn ed_group(&self, id: u64) -> usize {
+        if self.docs.iter().any(|d| d.id == id && d.popped) {
+            POP_G
+        } else {
+            self.fg
+        }
     }
 
     /// Makes group `g` the focused one: `active` and `other` trade places.
@@ -1631,19 +1946,19 @@ impl Code {
     /// active tab shown in the focused group.
     fn normalize_groups(&mut self) {
         let bit = 1u8 << self.fg;
-        for d in self.docs.iter_mut().filter(|d| d.groups == 0) {
+        for d in self.docs.iter_mut().filter(|d| d.groups == 0 && !d.popped) {
             d.groups = bit;
         }
-        let exists = |c: &Code, id: Option<u64>| id.filter(|a| c.docs.iter().any(|d| d.id == *a));
+        let exists = |c: &Code, id: Option<u64>| id.filter(|a| c.docs.iter().any(|d| d.id == *a && !d.popped));
         if self.split {
-            let has = |g: usize| self.docs.iter().any(|d| d.groups & (1 << g) != 0);
+            let has = |g: usize| self.docs.iter().any(|d| !d.popped && d.groups & (1 << g) != 0);
             if !has(0) || !has(1) {
                 self.active = exists(self, self.active).or(exists(self, self.other));
                 self.split = false;
             }
         }
         if !self.split {
-            for d in self.docs.iter_mut() {
+            for d in self.docs.iter_mut().filter(|d| !d.popped) {
                 d.groups = 1;
             }
             self.fg = 0;
@@ -2334,7 +2649,8 @@ impl Code {
                 }
             }
             Cmd::CloseAll => {
-                for id in self.docs.iter().map(|d| d.id).collect::<Vec<_>>() {
+                // The main editor's tabs: popped-out documents have their own windows.
+                for id in self.docs.iter().filter(|d| !d.popped).map(|d| d.id).collect::<Vec<_>>() {
                     self.close(id, false);
                     if self.modal.is_some() {
                         break;
@@ -2373,24 +2689,8 @@ impl Code {
                 self.quick = Some(Quick { mode: QMode::Files, q: ":".into(), sel: 0, focus: true });
             }
             Cmd::Find | Cmd::Replace => {
-                if self.active_doc().is_some_and(|d| d.is_text()) {
-                    let replace = matches!(c, Cmd::Replace);
-                    let seed = self.active_doc().and_then(|d| {
-                        let (a, b) = d.last_cursor?;
-                        let (a, b) = (a.min(b), a.max(b));
-                        let s: String = d.text.chars().skip(a).take(b - a).collect();
-                        (!s.is_empty() && !s.contains('\n')).then_some(s)
-                    });
-                    match &mut self.find {
-                        Some(f) => {
-                            f.replace = replace || f.replace;
-                            f.focus = true;
-                            if let Some(s) = seed {
-                                f.q = s;
-                            }
-                        }
-                        None => self.find = Some(Find { q: seed.unwrap_or_default(), rep: String::new(), case: false, word: false, regex: false, replace, cur: 0, focus: true, key: 0, matches: vec![], error: None }),
-                    }
+                if let Some(a) = self.active {
+                    self.find = Self::open_find(self.find.take(), self.docs.iter().find(|d| d.id == a), matches!(c, Cmd::Replace));
                 }
             }
             Cmd::Lang => {
@@ -2526,6 +2826,28 @@ impl Code {
                 self.persist();
             }
         }
+    }
+
+    /// Ctrl+F / Ctrl+H on `doc`: opens the find bar `find` (or focuses it), seeded with the
+    /// selected text when it is on one line. Not a text document: `find` stays as it is.
+    fn open_find(find: Option<Find>, doc: Option<&Doc>, replace: bool) -> Option<Find> {
+        let Some(d) = doc.filter(|d| d.is_text()) else { return find };
+        let seed = d.last_cursor.and_then(|(a, b)| {
+            let (a, b) = (a.min(b), a.max(b));
+            let s: String = d.text.chars().skip(a).take(b - a).collect();
+            (!s.is_empty() && !s.contains('\n')).then_some(s)
+        });
+        Some(match find {
+            Some(mut f) => {
+                f.replace = replace || f.replace;
+                f.focus = true;
+                if let Some(s) = seed {
+                    f.q = s;
+                }
+                f
+            }
+            None => Find { q: seed.unwrap_or_default(), rep: String::new(), case: false, word: false, regex: false, replace, cur: 0, focus: true, key: 0, matches: vec![], error: None },
+        })
     }
 
     /// Opens (or shows) the side-by-side diff of the active file against its git HEAD.
@@ -2781,6 +3103,11 @@ impl Code {
 
         self.quick_ui(&ctx, p, actions);
         self.modal_ui(&ctx, p);
+        self.toast_ui(&ctx, p);
+    }
+
+    /// The tool's toast, in the bottom right corner of the window `ctx` is drawing.
+    fn toast_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         if let Some((msg, ok, at)) = &self.toast {
             let age = at.elapsed().as_secs_f32();
             if age > 4.0 {
@@ -2788,7 +3115,7 @@ impl Code {
             } else {
                 let alpha = ((4.0 - age) * 3.0).clamp(0.0, 1.0);
                 let r = ctx.content_rect();
-                egui::Area::new(egui::Id::NULL.with("code-toast")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(r.right() - 24.0, r.bottom() - 46.0)).pivot(egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::NULL.with("code-toast")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(r.right() - 24.0, r.bottom() - 46.0)).pivot(egui::Align2::RIGHT_BOTTOM).show(ctx, |ui| {
                     ui.multiply_opacity(alpha);
                     egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if *ok { p.border } else { crate::kit::RED })).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                         ui.label(RichText::new(msg.as_str()).color(if *ok { p.fg } else { crate::kit::bad_text(p) }));
@@ -2800,25 +3127,7 @@ impl Code {
     }
 
     fn timers(&mut self, ctx: &egui::Context) {
-        // Auto save after a pause in typing.
-        if self.auto_save == AutoSave::AfterDelay {
-            // An untitled tab cannot be auto saved and an undo back to the saved text leaves nothing
-            // to save: their timers would keep the window repainting four times a second for ever.
-            for d in self.docs.iter_mut().filter(|d| d.edited.is_some() && !autosave_pending(d.dirty, d.path.is_some())) {
-                d.edited = None;
-            }
-            let due: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && !d.saving && d.edited.is_some_and(|t| t.elapsed() >= AUTO_SAVE_DELAY)).map(|d| d.id).collect();
-            for id in due {
-                if let Some(d) = self.doc_mut(id) {
-                    d.edited = None;
-                }
-                self.save_ex(ctx, id, true);
-            }
-            // Wake once when the next timer is due, not on a fixed poll.
-            if let Some(left) = self.docs.iter().filter_map(|d| d.edited).map(|t| autosave_wait(t.elapsed())).min() {
-                ctx.request_repaint_after(left);
-            }
-        }
+        self.autosave_tick(ctx);
         // On focus change: save when the window loses focus; re-read changed files when it gets it back.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused != self.window_focused {
@@ -2840,6 +3149,29 @@ impl Code {
         if self.last_poll.elapsed() > Duration::from_secs(3) {
             self.last_poll = Instant::now();
             self.check_disk(ctx, false);
+        }
+    }
+
+    /// Auto save after a pause in typing, and the session (unsaved drafts) shortly after an
+    /// edit. Also run by `popups`, for popped-out documents while the tool itself is hidden.
+    fn autosave_tick(&mut self, ctx: &egui::Context) {
+        if self.auto_save == AutoSave::AfterDelay {
+            // An untitled tab cannot be auto saved and an undo back to the saved text leaves nothing
+            // to save: their timers would keep the window repainting four times a second for ever.
+            for d in self.docs.iter_mut().filter(|d| d.edited.is_some() && !autosave_pending(d.dirty, d.path.is_some())) {
+                d.edited = None;
+            }
+            let due: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && !d.saving && d.edited.is_some_and(|t| t.elapsed() >= AUTO_SAVE_DELAY)).map(|d| d.id).collect();
+            for id in due {
+                if let Some(d) = self.doc_mut(id) {
+                    d.edited = None;
+                }
+                self.save_ex(ctx, id, true);
+            }
+            // Wake once when the next timer is due, not on a fixed poll.
+            if let Some(left) = self.docs.iter().filter_map(|d| d.edited).map(|t| autosave_wait(t.elapsed())).min() {
+                ctx.request_repaint_after(left);
+            }
         }
         if let Some(t) = self.persist_at {
             if t.elapsed() > Duration::from_millis(800) {
@@ -3456,7 +3788,7 @@ impl Code {
     // ---------------------------------------------------------------- center
 
     fn center_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if self.docs.is_empty() {
+        if self.docs.iter().all(|d| d.popped) {
             self.split = false;
             self.fg = 0;
             self.other = None;
@@ -3503,7 +3835,7 @@ impl Code {
             (to != from).then_some(to)
         } else {
             let _ = id;
-            (self.docs.len() > 1 && full.contains(pt) && pt.x > full.right() - full.width() / 3.0).then_some(1)
+            (self.docs.iter().filter(|d| !d.popped).count() > 1 && full.contains(pt) && pt.x > full.right() - full.width() / 3.0).then_some(1)
         }
     }
 
@@ -3528,6 +3860,24 @@ impl Code {
             self.drag_tab = None;
             if let Some(to) = target {
                 self.move_to_group(id, from, to);
+            }
+        }
+    }
+
+    /// The symbols of a text document (breadcrumbs, sticky scroll), made again when its text changed.
+    fn update_syms(&mut self, id: u64) {
+        let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
+        if !(doc.is_text() && doc.text.len() <= 1 << 20 && (doc.lang == Lang::Markdown || sym_rules(doc.lang).is_some())) {
+            return;
+        }
+        let key = text_hash(&[&doc.text, doc.lang.name()]);
+        if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
+            let syms = symbols(&doc.text, doc.lang);
+            self.crumb_syms.retain(|c| c.0 != id);
+            self.crumb_syms.push((id, key, syms));
+            // Two groups and a few popped-out windows each keep theirs.
+            if self.crumb_syms.len() > 2 + self.pops.len() {
+                self.crumb_syms.remove(0);
             }
         }
     }
@@ -3560,34 +3910,31 @@ impl Code {
             }
         };
         let doc_is_text = doc.is_text();
-        if doc_is_text && doc.text.len() <= 1 << 20 && (doc.lang == Lang::Markdown || sym_rules(doc.lang).is_some()) {
-            let key = text_hash(&[&doc.text, doc.lang.name()]);
-            if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
-                let syms = symbols(&doc.text, doc.lang);
-                self.crumb_syms.retain(|c| c.0 != id);
-                self.crumb_syms.push((id, key, syms));
-                if self.crumb_syms.len() > 2 {
-                    self.crumb_syms.remove(0);
-                }
-            }
-            if let Some((_, _, syms)) = self.crumb_syms.iter().find(|c| c.0 == id) {
-                for s in sym_trail(syms, doc.pos.0) {
-                    crumbs.push(Crumb::Sym(s.line, s.name.clone(), s.kind));
-                }
+        let line = doc.pos.0;
+        self.update_syms(id);
+        let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
+        if let Some((_, _, syms)) = self.crumb_syms.iter().find(|c| c.0 == id) {
+            for s in sym_trail(syms, line) {
+                crumbs.push(Crumb::Sym(s.line, s.name.clone(), s.kind));
             }
         }
         let can_preview = previewable(doc);
+        let can_pop = doc_is_text;
         let can_diff = doc.is_text() && doc.path.is_some() && (!doc.gutter.is_empty() || doc.dirty);
         let mut want: Option<Cmd> = None;
         let mut crumb_hit: Option<Crumb> = None;
+        let mut pop_out = false;
         ui.horizontal(|ui| {
             ui.set_height(28.0);
             ui.add_space(14.0);
-            let room = (ui.available_width() - 120.0).max(40.0);
+            let room = (ui.available_width() - 150.0).max(40.0);
             crumb_hit = crumbs_ui(ui, p, &crumbs, room, &full_crumb);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if can_pop && crate::kit::icon_btn(ui, p, "external", crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                    pop_out = true;
+                }
                 if crate::kit::icon_btn(ui, p, "split", crate::i18n::t("Tách editor sang phải (Ctrl+\\)")).clicked() {
                     want = Some(Cmd::Split);
                 }
@@ -3620,6 +3967,10 @@ impl Code {
                 return;
             }
             _ => {}
+        }
+        if pop_out {
+            self.pop_out(ctx, id);
+            return;
         }
         if let Some(c) = want {
             self.focus_group(g);
@@ -3658,7 +4009,7 @@ impl Code {
             Body::Text => {
                 self.editor_ui(ui, p, ctx, idx, g);
                 if g == self.fg {
-                    self.find_ui(ui, p, ctx, idx, rect);
+                    self.find_ui(ui, p, ctx, idx, rect, g);
                 }
             }
         }
@@ -3783,7 +4134,7 @@ impl Code {
             egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for d in self.docs.iter().filter(|d| d.groups & bit != 0) {
+                    for d in self.docs.iter().filter(|d| d.groups & bit != 0 && !d.popped) {
                         let on = Some(d.id) == shown_id;
                         let font = egui::FontId::proportional(13.0);
                         let badge = match d.body {
@@ -3843,6 +4194,7 @@ impl Code {
                         }
                         let id = d.id;
                         let has_path = d.path.is_some();
+                        let can_pop = d.is_text();
                         resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
                             ui.set_min_width(190.0);
                             for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng các tab bên phải"), "right"), (crate::i18n::t("Đóng các tab đã lưu"), "saved"), (crate::i18n::t("Đóng tất cả"), "all")] {
@@ -3862,6 +4214,10 @@ impl Code {
                                     menu = Some((id, what));
                                     ui.close();
                                 }
+                            }
+                            if can_pop && ui.button(crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                                menu = Some((id, "popout"));
+                                ui.close();
                             }
                             if has_path {
                                 ui.separator();
@@ -3937,6 +4293,7 @@ impl Code {
                     self.split_editor();
                 }
                 "move" => self.move_to_group(id, g, 1 - g.min(1)),
+                "popout" => self.pop_out(ctx, id),
                 "copy" => {
                     if let Some(p) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) {
                         ctx.copy_text(p.display().to_string());
@@ -4236,9 +4593,11 @@ impl Code {
         let font = egui::FontId::monospace(self.font);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = self.wrap;
-        // Programmatic selection, scrolling and the find bar belong to the focused group.
-        let is_fg = g == self.fg;
-        if self.docs[idx].text.is_empty() || self.demo_multi.is_none() || !is_fg {
+        // Programmatic selection, scrolling and the find bar belong to the focused group (a
+        // popped-out document's window is the only one showing it).
+        let main_fg = g == self.fg;
+        let is_fg = main_fg || g == POP_G;
+        if self.docs[idx].text.is_empty() || self.demo_multi.is_none() || !main_fg {
         } else if let Some(w) = self.demo_multi.take() {
             let d = &mut self.docs[idx];
             let hits: Vec<usize> = d.text.match_indices(&w).take(4).map(|(b, _)| char_of(&d.text, b)).collect();
@@ -4258,7 +4617,7 @@ impl Code {
         let mut keyed = false;
         // Ctrl+K went to the palette: once it is gone (something else had the keyboard, now
         // nothing has), the editor takes the keyboard back. A click anywhere decides instead.
-        if let (Some((rid, seen)), true) = (self.refocus, is_fg) {
+        if let (Some((rid, seen)), true) = (self.refocus, main_fg) {
             let focused = ctx.memory(|m| m.focused());
             if rid != doc.id || ctx.input(|i| i.pointer.any_pressed()) || focused == Some(ed_id) {
                 self.refocus = None;
@@ -4269,7 +4628,8 @@ impl Code {
                 self.refocus = None;
             }
         }
-        if ui.memory(|m| m.has_focus(ed_id)) && ctrl_k_guard(ctx, ed_id) {
+        // Ctrl+K opens the app's palette in the main window only.
+        if main_fg && ui.memory(|m| m.has_focus(ed_id)) && ctrl_k_guard(ctx, ed_id) {
             self.refocus = Some((doc.id, false));
         }
         if ui.memory(|m| m.has_focus(ed_id)) {
@@ -4632,7 +4992,7 @@ impl Code {
         }
     }
 
-    fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, area: egui::Rect) {
+    fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, area: egui::Rect, g: usize) {
         let Some(f) = self.find.as_mut() else { return };
         let doc = &mut self.docs[idx];
         // Recompute matches when the query, options or text change.
@@ -4677,9 +5037,10 @@ impl Code {
         let mut step = 0i32;
         let mut replace_one = false;
         let mut replace_all = false;
-        let w = 500.0;
+        // Narrow popped-out windows get a narrower bar.
+        let w = 500.0_f32.min(area.width() - 48.0).max(300.0);
         let pos = egui::pos2(area.right() - w - 24.0, area.top() + 2.0);
-        egui::Area::new(egui::Id::NULL.with("code-find")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_width(w);
                 ui.horizontal(|ui| {
@@ -7779,6 +8140,56 @@ mod pass3_tests {
         // Narrow windows keep clear of the exit button, but never below 360 px when there is room.
         assert_eq!(zen_width(900.0, 14.0), 820.0);
         assert_eq!(zen_width(300.0, 14.0), 300.0);
+    }
+}
+
+#[cfg(test)]
+mod popout_tests {
+    use super::*;
+
+    #[test]
+    fn popped_docs_are_in_no_group() {
+        // Placed in the left group.
+        assert!(in_group(1, false, 0, 0));
+        assert!(!in_group(1, false, 1, 0));
+        // Not placed yet: the focused group takes it.
+        assert!(in_group(0, false, 1, 1));
+        assert!(!in_group(0, false, 0, 1));
+        // In both groups.
+        assert!(in_group(3, false, 0, 1) && in_group(3, false, 1, 0));
+        // Popped out: none, whatever its bits say.
+        for g in 0..2 {
+            assert!(!in_group(0, true, g, g));
+            assert!(!in_group(3, true, g, 0));
+        }
+    }
+
+    #[test]
+    fn window_title_shows_unsaved_changes() {
+        assert_eq!(pop_title("main.rs", false), "main.rs");
+        assert_eq!(pop_title("main.rs", true), "● main.rs");
+        assert_eq!(pop_title("ghi chú.md", true), "● ghi chú.md");
+    }
+
+    #[test]
+    fn find_bar_opens_seeded_from_a_one_line_selection() {
+        let mut d = Doc::new(1, None, "a".into());
+        d.body = Body::Text;
+        d.text = "hello world\nnext".into();
+        // (head, anchor) of "world".
+        d.last_cursor = Some((11, 6));
+        let f = Code::open_find(None, Some(&d), false).unwrap();
+        assert_eq!(f.q, "world");
+        assert!(!f.replace && f.focus);
+        // Open again with Ctrl+H: the same bar, now with replace.
+        let f = Code::open_find(Some(f), Some(&d), true).unwrap();
+        assert!(f.replace);
+        // A selection over two lines does not seed it.
+        d.last_cursor = Some((0, 14));
+        assert_eq!(Code::open_find(None, Some(&d), false).unwrap().q, "");
+        // Not a text document: nothing opens.
+        d.body = Body::Image;
+        assert!(Code::open_find(None, Some(&d), false).is_none());
     }
 }
 
