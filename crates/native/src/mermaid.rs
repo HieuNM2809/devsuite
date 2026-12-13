@@ -3,7 +3,9 @@
 //! auto-render on/off, pan & zoom, PNG (1–4×, transparent) / SVG export, copy as image, share
 //! links (mermaid.live, mermaid.ink, Markdown), a history of versions, 23 sample diagrams,
 //! error line marking (the banner jumps to the line and column) and a full-screen view; find &
-//! replace (Ctrl+F / Ctrl+H), recent files, a sample filter and a side-by-side / stacked layout.
+//! replace (Ctrl+F / Ctrl+H), recent files, a sample filter and a side-by-side / stacked layout;
+//! an Insert menu of line snippets per diagram type, an Outline tab (nodes, participants… with
+//! click-to-jump and hover-to-highlight), a minimap while zoomed in, and a shortcuts tooltip.
 //!
 //! Drawn entirely in Rust: mermaid-rs-renderer turns the text into SVG, resvg turns the SVG into
 //! pixels, egui shows them. Rendering runs on a worker thread; the last good diagram stays
@@ -1100,6 +1102,8 @@ enum Side {
     Code,
     Config,
     History,
+    /// Nodes, participants… of the diagram; a click goes to the line.
+    Outline,
 }
 
 pub struct Mermaid {
@@ -1161,6 +1165,15 @@ pub struct Mermaid {
     find: Option<Find>,
     /// The filter in the Samples menu.
     tpl_q: String,
+    /// The code editor's widget id, for the Insert menu (set once the editor is drawn).
+    editor_id: Option<egui::Id>,
+    /// After a goto, select these chars instead of the whole line (an inserted placeholder).
+    sel_after: Option<(usize, usize)>,
+    /// The Outline tab: its filter, the text it was built from and its rows.
+    outline_q: String,
+    outline_cache: Option<(String, Vec<OutlineItem>)>,
+    /// The outline row under the pointer: its shapes are outlined in the diagram.
+    outline_hover: Option<usize>,
 }
 
 /// An open completion list: the matches, the highlighted one, and the text it replaces
@@ -1190,6 +1203,7 @@ impl Mermaid {
         let side = match std::env::var("DEVSUITE_NATIVE_MERMAID_SIDE").as_deref() {
             Ok("config") => Side::Config,
             Ok("history") => Side::History,
+            Ok("outline") => Side::Outline,
             _ => Side::Code,
         };
         Self {
@@ -1230,6 +1244,11 @@ impl Mermaid {
             recent: s.recent,
             find: None,
             tpl_q: String::new(),
+            editor_id: None,
+            sel_after: None,
+            outline_q: String::new(),
+            outline_cache: None,
+            outline_hover: None,
             render_ms: 0,
             force: false,
             hits: vec![],
@@ -1531,6 +1550,83 @@ impl Mermaid {
         self.status_at = None;
     }
 
+    /// Puts a palette snippet on its own line after the editor's cursor (the end without one),
+    /// shows the Code tab there and selects the snippet's placeholder.
+    fn insert_snippet(&mut self, ctx: &egui::Context, text: &str) {
+        let cursor: Option<usize> = self.editor_id.and_then(|id| egui::TextEdit::load_state(ctx, id)).and_then(|st| st.cursor.char_range()).map(|r| r.primary.index.into());
+        let (code, a, b) = insert_line(&self.code, cursor, text);
+        self.code = code;
+        let line = self.code.chars().take(a).filter(|&c| c == '\n').count();
+        self.goto = Some((line, None));
+        self.sel_after = Some((a, b));
+        self.side = Side::Code;
+        self.present = false;
+        self.dirty = true;
+        self.changed_at = Some(Instant::now());
+        self.persist();
+    }
+
+    /// The Outline tab: the diagram's nodes, participants, classes… (filterable); a click selects
+    /// the line in the editor, hovering a row outlines its shapes in the diagram.
+    fn outline_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.outline_cache.as_ref().is_none_or(|c| c.0 != self.code) {
+            self.outline_cache = Some((self.code.clone(), outline(&self.code)));
+        }
+        let items = self.outline_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        let mut jump = None;
+        let mut hover = None;
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 70.0;
+                ui.add(egui::TextEdit::singleline(&mut self.outline_q).hint_text(t("Lọc nút, participant…")).desired_width(w.max(80.0)).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(8, 7)));
+                let shown = outline_filter(&items, &self.outline_q).len();
+                ui.add_sized([62.0, 30.0], egui::Label::new(RichText::new(if self.outline_q.trim().is_empty() { format!("{}", items.len()) } else { format!("{shown} / {}", items.len()) }).size(11.5).color(p.fg3)));
+            });
+            ui.add_space(4.0);
+            if items.is_empty() {
+                let (title, help) = if kind_of(&self.code).is_none() { (t("Chưa có sơ đồ"), t("Dòng đầu phải là loại sơ đồ, vd. flowchart LR")) } else { (t("Chưa có phần tử nào"), t("Thêm nút, participant… bằng nút Chèn trên thanh công cụ")) };
+                kit::empty_state(ui, p, "list", RichText::new(title).family(crate::theme::semibold()).size(14.0), help, |_| {});
+                return;
+            }
+            let rows = outline_filter(&items, &self.outline_q);
+            if rows.is_empty() {
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new(t("Không có mục nào khớp")).color(p.fg3)));
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt("mm-outline").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for it in rows {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 5.0, p.bg3);
+                        hover = Some(it.line);
+                    }
+                    let x = r.left() + 8.0 + 14.0 * it.depth.min(8) as f32;
+                    let strong = matches!(it.tag, O_GROUP | O_SECTION | O_TITLE);
+                    let dot = if strong { p.accent } else { p.fg3 };
+                    ui.painter().circle_filled(egui::pos2(x + 3.0, r.center().y), 3.0, dot);
+                    let right = format!("{} · {}", t(it.tag), it.line + 1);
+                    let rw = ui.fonts_mut(|f| f.layout_no_wrap(right.clone(), egui::FontId::proportional(11.0), p.fg3).size().x);
+                    let font = if strong { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
+                    let label = kit::elide(ui, &it.label, (r.right() - rw - 16.0 - (x + 12.0)).max(20.0), 13.0);
+                    ui.painter().text(egui::pos2(x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+                    ui.painter().text(r.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.0), p.fg3);
+                    let resp = if it.label.chars().count() > 40 { resp.on_hover_text(&it.label) } else { resp };
+                    if resp.clicked() {
+                        jump = Some(it.line);
+                    }
+                }
+            });
+        });
+        self.outline_hover = hover;
+        if let Some(l) = jump {
+            self.goto = Some((l, None));
+            self.side = Side::Code;
+            self.outline_hover = None;
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -1608,11 +1704,28 @@ impl Mermaid {
             self.tex_scale = (self.zoom * ppp).clamp(0.25, 4.0);
             self.render(&ctx, &look, self.tex_scale);
         }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+        if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
             match self.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.ask("save", format!("{}.mmd", self.base_name())),
             }
+        }
+        let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let (save_as, export_png, outline_key, full) = ui.input_mut(|i| (i.consume_key(cs, egui::Key::S), i.consume_key(cs, egui::Key::E), i.consume_key(cs, egui::Key::O), i.consume_key(egui::Modifiers::NONE, egui::Key::F11)));
+        if save_as {
+            self.ask("save", format!("{}.mmd", self.base_name()));
+        }
+        if export_png && !self.svg.is_empty() {
+            self.ask("png", format!("{}.png", self.base_name()));
+        }
+        if outline_key {
+            self.side = if self.side == Side::Outline { Side::Code } else { Side::Outline };
+            self.present = false;
+        }
+        if full {
+            self.present = !self.present;
+            self.fit = true;
+            self.pan = egui::Vec2::ZERO;
         }
         if self.present && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.present = false;
@@ -1788,6 +1901,35 @@ impl Mermaid {
                 if kit::tb_btn(ui, p, "ai-claude", t("AI"), true).on_hover_text(t("Tạo hoặc sửa sơ đồ bằng Claude")).clicked() {
                     self.ai_open = true;
                 }
+                // Insert: line snippets for the diagram type, put after the cursor's line.
+                let kind = kind_of(&self.code).map(|k| k.0);
+                let ins = kit::tb_btn(ui, p, "snippet", t("Chèn"), true).on_hover_text(t("Chèn dòng mẫu (nút, cạnh, participant…) sau dòng đang đứng"));
+                let mut insert = None;
+                egui::Popup::menu(&ins).show(|ui| {
+                    ui.set_min_width(300.0);
+                    let head = match kind {
+                        Some(k) => crate::i18n::tf(format!("Chèn vào sơ đồ {k}")),
+                        None => t("Chưa có loại sơ đồ: chọn dòng đầu").to_string(),
+                    };
+                    ui.label(RichText::new(head).size(11.5).color(p.fg3));
+                    ui.add_space(2.0);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        for (label, text) in palette_items(kind) {
+                            let plain = expand("", 0, 0, text).0;
+                            let preview: String = plain.lines().next().unwrap_or("").chars().take(34).collect();
+                            let r = ui.add(egui::Button::new("").frame(false).min_size(egui::vec2(ui.available_width(), 26.0)));
+                            ui.painter().text(r.rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, t(label), egui::FontId::proportional(13.0), p.fg);
+                            ui.painter().text(r.rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, preview, egui::FontId::monospace(11.5), p.fg3);
+                            if r.on_hover_text(RichText::new(plain).monospace()).clicked() {
+                                insert = Some(text);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if let Some(text) = insert {
+                    self.insert_snippet(ctx, text);
+                }
                 kit::tb_sep(ui, p);
                 if kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
                     self.set_code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }, true);
@@ -1879,6 +2021,8 @@ impl Mermaid {
                 };
                 right_side(ui, &mut |ui: &mut egui::Ui| {
                     let has = !self.svg.is_empty();
+                    let keys = kit::icon_btn(ui, p, "keyboard", "");
+                    keys.on_hover_ui(|ui| shortcuts_ui(ui, p));
                     if kit::tb_btn(ui, p, "external", if self.present { t("Thoát") } else { t("Toàn màn") }, true).on_hover_text(t("Chỉ xem sơ đồ (Esc để thoát)")).clicked() {
                         self.present = !self.present;
                         self.fit = true;
@@ -1971,7 +2115,7 @@ impl Mermaid {
         egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
             ui.set_width(rect.width() - 16.0);
             ui.push_id("mm-side", |ui| {
-                kit::tabs(ui, p, &mut self.side, &[(Side::Code, "Code"), (Side::Config, "Config"), (Side::History, &hist_label)]);
+                kit::tabs(ui, p, &mut self.side, &[(Side::Code, "Code"), (Side::Outline, t("Dàn ý")), (Side::Config, "Config"), (Side::History, &hist_label)]);
             });
         });
         let body = ui.available_rect_before_wrap();
@@ -1982,6 +2126,10 @@ impl Mermaid {
             Side::Code => self.code_ui(&mut m, p, main),
             Side::Config => self.config_ui(&mut m, p),
             Side::History => self.history_ui(&mut m, p),
+            Side::Outline => self.outline_ui(&mut m, p),
+        }
+        if self.side != Side::Outline {
+            self.outline_hover = None;
         }
         // Status line: type, lines, render time.
         let sr = egui::Rect::from_min_max(egui::pos2(body.min.x, body.max.y - status_h), body.max);
@@ -2007,6 +2155,7 @@ impl Mermaid {
         let red = err_red(p);
         // Keys for the completion list go to it before the editor sees them.
         let id = ui.make_persistent_id("mm-editor");
+        self.editor_id = Some(id);
         // Ctrl+F finds, Ctrl+H also replaces; a one-line selection becomes the query.
         let (kf, kh) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::F), i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)));
         if kf || kh {
@@ -2083,6 +2232,7 @@ impl Mermaid {
                         None => (start, start + len),
                     };
                     let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    let (a, b) = self.sel_after.take().unwrap_or((a, b));
                     st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
                     st.store(ui.ctx(), id);
                     ui.memory_mut(|m| m.request_focus(id));
@@ -2496,6 +2646,46 @@ impl Mermaid {
         }
     }
 
+    /// A small map of the whole diagram over the preview's corner while it does not fit the view:
+    /// the lit box is what the view shows; click or drag on the map to move there.
+    fn minimap_ui(&mut self, ui: &mut egui::Ui, p: &Palette, pv_rect: egui::Rect, base: egui::Pos2) {
+        let Some(tex) = self.tex.as_ref().map(|t| t.id()) else { return };
+        if self.fit || self.natural.x <= 0.0 || pv_rect.width() < 360.0 || pv_rect.height() < 260.0 {
+            return;
+        }
+        let rect = egui::Rect::from_center_size(base + self.pan, self.natural * self.zoom);
+        if pv_rect.contains_rect(rect) {
+            return;
+        }
+        let ms = minimap_size(self.natural, egui::vec2(180.0, 120.0));
+        if ms.x < 8.0 || ms.y < 8.0 {
+            return;
+        }
+        let mr = egui::Rect::from_min_size(pv_rect.right_bottom() - egui::vec2(20.0 + ms.x, 66.0 + ms.y), ms);
+        let outer = mr.expand(6.0);
+        let painter = ui.painter_at(pv_rect);
+        let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if p.dark { 80 } else { 22 }) };
+        painter.add(shadow.as_shape(outer, 8));
+        painter.rect(outer, 8, p.bg, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let [r, g, b, _] = self.svg_bg;
+        painter.rect_filled(mr, 2, Color32::from_rgb(r, g, b));
+        painter.image(tex, mr, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        let k = ms.x / self.natural.x;
+        if let Some(v) = visible_part(pv_rect, rect, self.zoom) {
+            let vr = egui::Rect::from_min_max(mr.min + v.min.to_vec2() * k, mr.min + v.max.to_vec2() * k).intersect(mr);
+            painter.rect_filled(vr, 2, p.accent.gamma_multiply(0.14));
+            painter.rect_stroke(vr, 2, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+        }
+        let resp = ui.interact(outer, ui.make_persistent_id("mm-minimap"), egui::Sense::click_and_drag()).on_hover_text(t("Bản đồ thu nhỏ: bấm hoặc kéo để di chuyển"));
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.clicked()) {
+            let pt = (((pos - mr.min) / k).to_pos2()).clamp(egui::Pos2::ZERO, self.natural.to_pos2());
+            self.pan = pan_to_show(pt, self.natural, self.zoom, base, pv_rect.center());
+        }
+    }
+
     fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, pv_rect: egui::Rect, ppp: f32) {
         let dark = p.dark;
         // Preview: dotted canvas, diagram on a card.
@@ -2601,6 +2791,14 @@ impl Mermaid {
                     self.side = Side::Code;
                 }
             }
+            // The Outline row under the pointer: its shapes, outlined.
+            if let Some(l) = self.outline_hover {
+                for (r, _) in self.hits.iter().filter(|h| h.1 == l) {
+                    let sr = egui::Rect::from_min_max(rect.min + r.min.to_vec2() * z, rect.min + r.max.to_vec2() * z).expand(4.0);
+                    painter.rect_filled(sr, 4, p.accent.gamma_multiply(0.10));
+                    painter.rect_stroke(sr, 4, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+                }
+            }
         } else if self.error.is_none() {
             painter.text(pv_rect.center(), egui::Align2::CENTER_CENTER, t("Đang vẽ…"), egui::FontId::proportional(14.0), p.fg2);
         }
@@ -2645,6 +2843,8 @@ impl Mermaid {
                     }
                 });
             });
+
+        self.minimap_ui(ui, p, pv_rect, base);
 
         // Error banner (the last good diagram stays visible); click for the full text.
         if let Some(e) = self.error.clone() {
@@ -2712,6 +2912,33 @@ impl Mermaid {
             self.status_at = None;
         }
     }
+}
+
+/// The editor's keyboard shortcuts (the toolbar's keyboard button shows them on hover).
+fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
+    ui.add_space(4.0);
+    let rows: [(&str, &str); 12] = [
+        ("Ctrl+Enter", t("Vẽ lại ngay")),
+        ("Ctrl+S", t("Lưu")),
+        ("Ctrl+Shift+S", t("Lưu thành")),
+        ("Ctrl+Shift+E", t("Xuất PNG…")),
+        ("Ctrl+F / Ctrl+H", t("Tìm / Thay thế")),
+        ("Ctrl+Space", t("Gợi ý")),
+        ("Ctrl+/", t("Bật/tắt chú thích %% cho dòng")),
+        ("Ctrl+Shift+O", t("Dàn ý (bật/tắt)")),
+        ("F11", t("Toàn màn hình (Esc để thoát)")),
+        ("Ctrl+lăn chuột", t("Phóng to / thu nhỏ")),
+        ("Nhấp đúp", t("Vừa khung")),
+        ("Nhấp vào hình", t("Đến dòng của hình đó")),
+    ];
+    egui::Grid::new("mm-keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+        for (k, d) in rows {
+            ui.label(RichText::new(t(k)).monospace().size(12.0).color(p.accent));
+            ui.label(RichText::new(d).size(12.5).color(p.fg2));
+            ui.end_row();
+        }
+    });
 }
 
 /// Error text that reads on both themes.
@@ -3139,6 +3366,442 @@ fn expand(code: &str, start: usize, end: usize, insert: &str) -> (String, usize,
     let out: String = chars[..start].iter().copied().chain(text.chars()).chain(chars[end..].iter().copied()).collect();
     let (a, b) = sel.unwrap_or((n, n));
     (out, start + a, start + b)
+}
+
+/// `insert` (a palette snippet) as a line of its own: on the cursor's line when that is blank,
+/// else on a new line after it (the end of the text without a cursor), indented like the line
+/// above or one level under the header. Returns the text and the char range to select.
+fn insert_line(code: &str, cursor: Option<usize>, insert: &str) -> (String, usize, usize) {
+    let chars: Vec<char> = code.chars().collect();
+    let cur = cursor.unwrap_or(chars.len()).min(chars.len());
+    let ls = chars[..cur].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let le = chars[cur..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| cur + i);
+    let blank = chars[ls..le].iter().all(|c| c.is_whitespace());
+    // The line to take the indentation from: this one, or the last non-blank one above it.
+    let lines: Vec<&str> = code.split('\n').collect();
+    let line_no = chars[..ls].iter().filter(|&&c| c == '\n').count();
+    let head = header_index(&diagram_lines(code));
+    let r = (0..=line_no.min(lines.len().saturating_sub(1))).rev().find(|&i| !lines[i].trim().is_empty() && !(blank && i == line_no));
+    let indent: String = match r {
+        Some(i) if Some(i) == head && !matches!(kind_of(code).map(|k| k.0), Some("Sankey" | "Treemap")) => "    ".into(),
+        Some(i) => {
+            let l = lines[i].trim_end_matches('\r');
+            let own: String = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+            // Under an opening line (subgraph, loop, `{`…) one level deeper.
+            let t = l.trim();
+            let opens = t.ends_with('{') || ["subgraph", "loop", "alt", "opt", "par", "critical", "break", "rect", "box", "namespace"].iter().any(|k| t.split_whitespace().next() == Some(k));
+            if opens { format!("{own}    ") } else { own }
+        }
+        None => String::new(),
+    };
+    let (base, pos) = if blank {
+        let s: String = chars[..ls].iter().copied().chain(indent.chars()).chain(chars[le..].iter().copied()).collect();
+        (s, ls + indent.chars().count())
+    } else {
+        let s: String = chars[..le].iter().copied().chain(std::iter::once('\n')).chain(indent.chars()).chain(chars[le..].iter().copied()).collect();
+        (s, le + 1 + indent.chars().count())
+    };
+    expand(&base, pos, pos, insert)
+}
+
+/// Line-level snippets a diagram type gets first in the Insert menu: (label, text). Labels are
+/// Vietnamese UI words (shown through t()) or Mermaid keywords.
+fn quick_snippets(kind: Option<&str>) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        Some("Flowchart") => &[("Nút", "${id}[Text]"), ("Nút quyết định", "${id}{Question?}"), ("Cạnh", "${A} --> B"), ("Cạnh có nhãn", "${A} -->|text| B"), ("Cạnh nét đứt", "${A} -.-> B")],
+        Some("Sequence") => &[("participant", "participant ${A}"), ("actor", "actor ${U}"), ("Tin nhắn", "${A}->>B: text"), ("Trả lời", "${B}-->>A: text"), ("autonumber", "autonumber")],
+        Some("Class") => &[("Kế thừa", "${Parent} <|-- Child"), ("Liên kết", "${A} --> B"), ("Thuộc tính", "${Name} : +field")],
+        Some("State") => &[("Bắt đầu", "[*] --> ${A}"), ("Chuyển trạng thái", "${A} --> B : event"), ("Kết thúc", "${A} --> [*]")],
+        Some("ER") => &[("Quan hệ", "${A} ||--o{ B : has")],
+        Some("Gantt") => &[("section", "section ${Name}")],
+        Some("Mindmap") => &[("Nút con", "${Child}")],
+        Some("Git graph") => &[("commit", "commit"), ("branch", "branch ${feature}"), ("checkout", "checkout ${main}"), ("merge", "merge ${feature}")],
+        Some("Kanban") => &[("Cột", "${Column}")],
+        _ => &[],
+    }
+}
+
+/// Everything the Insert menu offers for a type: its quick lines, then the type's snippets and
+/// line keywords from the completion table (inline ones — shapes, arrows — are left out).
+fn palette_items(kind: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    if kind.is_none() {
+        return C_HEAD.iter().map(|c| (c.0, if c.1.is_empty() { c.0 } else { c.1 })).collect();
+    }
+    let mut v: Vec<(&'static str, &'static str)> = quick_snippets(kind).to_vec();
+    for c in comp_table(kind) {
+        let line_kw = c.2 == G_KW && !c.1.is_empty() && !c.1.ends_with(", ") && !c.1.starts_with("after");
+        if (c.2 == G_SNIP || c.2 == G_DIR || line_kw) && !v.iter().any(|x| x.0 == c.0) {
+            v.push((c.0, if c.1.is_empty() { c.0 } else { c.1 }));
+        }
+    }
+    v
+}
+
+/// One row of the Outline tab.
+#[derive(Debug, Clone, PartialEq)]
+struct OutlineItem {
+    /// 0-based line in the editor.
+    line: usize,
+    depth: usize,
+    label: String,
+    /// What it is: a Vietnamese word shown through t().
+    tag: &'static str,
+}
+
+const O_NODE: &str = "nút";
+const O_GROUP: &str = "nhóm";
+const O_PART: &str = "người tham gia";
+const O_CLASS: &str = "lớp";
+const O_STATE: &str = "trạng thái";
+const O_ENTITY: &str = "thực thể";
+const O_SECTION: &str = "phần";
+const O_ITEM: &str = "mục";
+const O_BRANCH: &str = "nhánh";
+const O_TITLE: &str = "tiêu đề";
+
+/// Outline rows, each id once; a later line that gives a bare id its label takes its place.
+#[derive(Default)]
+struct OutlineAcc {
+    out: Vec<OutlineItem>,
+    keys: Vec<String>,
+}
+
+impl OutlineAcc {
+    fn add(&mut self, line: usize, depth: usize, key: &str, label: &str, tag: &'static str) {
+        let key = format!("{tag}:{key}");
+        let label = label.trim().trim_matches(['"', '\'', '`']).trim();
+        let label = if label.is_empty() { key.split_once(':').map_or("", |x| x.1).to_string() } else { label.to_string() };
+        if label.is_empty() {
+            return;
+        }
+        if let Some(i) = self.keys.iter().position(|k| *k == key) {
+            let bare = key.split_once(':').is_some_and(|x| x.1 == self.out[i].label);
+            if bare && label != self.out[i].label {
+                self.out[i].label = label.to_string();
+                self.out[i].line = line;
+            }
+            return;
+        }
+        self.keys.push(key);
+        self.out.push(OutlineItem { line, depth, label: label.to_string(), tag });
+    }
+}
+
+fn rx(cell: &'static OnceLock<regex::Regex>, pat: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(pat).unwrap())
+}
+
+/// A flowchart node: id, then a shape's opening bracket and its label.
+fn flow_shape() -> &'static regex::Regex {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    rx(&R, r#"([A-Za-z_][\w]*)\s*(?:\(\[|\[\[|\[\(|\(\(\(|\(\(|\{\{|\[/|\[\\|\[|\(|\{|>)\s*(?:"([^"]*)"|([^\]\)\}"|/\\]*))[/\\]?[\]\)\}]*"#)
+}
+
+/// The nodes, participants, classes… of the diagram, in text order, for the Outline tab.
+fn outline(code: &str) -> Vec<OutlineItem> {
+    let lines = diagram_lines(code);
+    let Some(h) = header_index(&lines) else { return vec![] };
+    let kind = kind_of(code).map(|k| k.0);
+    let mut acc = OutlineAcc::default();
+    let body = lines.iter().enumerate().skip(h + 1).map(|(i, l)| (i, l.trim_end_matches('\r'))).filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with("%%"));
+    let first_word = |t: &str| t.split_whitespace().next().unwrap_or("").to_string();
+    let after = |t: &str, kw: &str| t[kw.len()..].trim().to_string();
+    match kind {
+        Some("Flowchart") => {
+            static EDGE_TEXT: OnceLock<regex::Regex> = OnceLock::new();
+            static ARROW: OnceLock<regex::Regex> = OnceLock::new();
+            static NOISE: OnceLock<regex::Regex> = OnceLock::new();
+            let edge_text = rx(&EDGE_TEXT, r"(--|==|-\.)\s+[^>|]*?\s+(-->|==>|\.->|---|===|-\.-)");
+            let arrow = rx(&ARROW, r"<?(?:-{2,}|={2,}|-\.+-)(?:>|[ox](?:\s|$))?");
+            let noise = rx(&NOISE, r"\|[^|]*\||@\{[^}]*\}|:::[\w-]+");
+            let mut depth = 0usize;
+            for (i, l) in body {
+                let t = l.trim();
+                let w = first_word(t);
+                if w == "subgraph" {
+                    let rest = after(t, "subgraph");
+                    match flow_shape().captures(&rest).filter(|c| c.get(0).is_some_and(|m| m.start() == 0)) {
+                        Some(c) => acc.add(i, depth, &c[1], c.get(2).or(c.get(3)).map_or(&c[1], |m| m.as_str()), O_GROUP),
+                        None => acc.add(i, depth, &rest, &rest, O_GROUP),
+                    }
+                    depth += 1;
+                    continue;
+                }
+                if t == "end" {
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                if matches!(w.as_str(), "classDef" | "class" | "style" | "click" | "linkStyle" | "direction" | "accTitle" | "accDescr" | "title") {
+                    continue;
+                }
+                let s = noise.replace_all(t, " ");
+                let s = edge_text.replace_all(&s, " --> ");
+                for c in flow_shape().captures_iter(&s) {
+                    acc.add(i, depth, &c[1], c.get(2).or(c.get(3)).map_or(&c[1], |m| m.as_str()), O_NODE);
+                }
+                let bare = flow_shape().replace_all(&s, " $1 ");
+                let bare = arrow.replace_all(&bare, " ");
+                for word in bare.split(|c: char| c.is_whitespace() || c == '&' || c == ';') {
+                    if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && word.chars().all(|c| c.is_alphanumeric() || c == '_') && word != "end" {
+                        acc.add(i, depth, word, word, O_NODE);
+                    }
+                }
+            }
+        }
+        Some("Sequence") => {
+            static PART: OnceLock<regex::Regex> = OnceLock::new();
+            static MSG: OnceLock<regex::Regex> = OnceLock::new();
+            let part = rx(&PART, r"^(?:create\s+)?(participant|actor)\s+(.+?)(?:\s+as\s+(.+))?$");
+            let msg = rx(&MSG, r"^([^\s:+\-<>]+)\s*(?:<<)?-{1,2}(?:>>|>|x|\))\s*[+-]?([^\s:]+)\s*:");
+            let mut depth = 0usize;
+            for (i, l) in body {
+                let t = l.trim();
+                if let Some(c) = part.captures(t) {
+                    acc.add(i, depth, &c[2], c.get(3).map_or(&c[2], |m| m.as_str()), O_PART);
+                } else if let Some(c) = msg.captures(t) {
+                    acc.add(i, depth, &c[1], &c[1], O_PART);
+                    acc.add(i, depth, &c[2], &c[2], O_PART);
+                } else if matches!(first_word(t).as_str(), "loop" | "alt" | "opt" | "par" | "critical" | "break" | "rect" | "box") {
+                    acc.add(i, depth, &format!("{i}"), t, O_GROUP);
+                    depth += 1;
+                } else if t == "end" {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        Some("Class") => {
+            static CLS: OnceLock<regex::Regex> = OnceLock::new();
+            static REL: OnceLock<regex::Regex> = OnceLock::new();
+            static MEMBER: OnceLock<regex::Regex> = OnceLock::new();
+            let cls = rx(&CLS, r"^class\s+([\w]+)(?:~[^~]*~)?(?:\[\s*\x22([^\x22]*)\x22\s*\])?");
+            let rel = rx(&REL, r#"^([\w]+)\s*(?:"[^"]*"\s*)?(?:<\|--|\*--|o--|<--|-->|--\*|--o|--\|>|\.\.>|<\.\.|\.\.\|>|<\|\.\.|--|\.\.)\s*(?:"[^"]*"\s*)?([\w]+)"#);
+            let member = rx(&MEMBER, r"^([\w]+)\s*:\s*\S");
+            for (i, l) in body {
+                let t = l.trim();
+                if let Some(c) = cls.captures(t) {
+                    acc.add(i, 0, &c[1], c.get(2).map_or(&c[1], |m| m.as_str()), O_CLASS);
+                } else if let Some(c) = rel.captures(t) {
+                    acc.add(i, 0, &c[1], &c[1], O_CLASS);
+                    acc.add(i, 0, &c[2], &c[2], O_CLASS);
+                } else if let Some(c) = member.captures(t) {
+                    acc.add(i, 0, &c[1], &c[1], O_CLASS);
+                }
+            }
+        }
+        Some("State") => {
+            static ST: OnceLock<regex::Regex> = OnceLock::new();
+            static TR: OnceLock<regex::Regex> = OnceLock::new();
+            let st = rx(&ST, r#"^state\s+(?:"([^"]*)"\s+as\s+)?([\w]+)"#);
+            let tr = rx(&TR, r"^(\[\*\]|[\w]+)\s*-->\s*(\[\*\]|[\w]+)");
+            let mut depth = 0usize;
+            for (i, l) in body {
+                let t = l.trim();
+                if let Some(c) = st.captures(t) {
+                    acc.add(i, depth, &c[2], c.get(1).map_or(&c[2], |m| m.as_str()), O_STATE);
+                    if t.ends_with('{') {
+                        depth += 1;
+                    }
+                } else if t == "}" {
+                    depth = depth.saturating_sub(1);
+                } else if let Some(c) = tr.captures(t) {
+                    for k in [&c[1], &c[2]] {
+                        if k != "[*]" {
+                            acc.add(i, depth, k, k, O_STATE);
+                        }
+                    }
+                }
+            }
+        }
+        Some("ER") => {
+            static ENT: OnceLock<regex::Regex> = OnceLock::new();
+            static REL: OnceLock<regex::Regex> = OnceLock::new();
+            let ent = rx(&ENT, r"^([\w-]+)\s*(?:\[[^\]]*\])?\s*\{");
+            let rel = rx(&REL, r"^([\w-]+)\s*[|}o]{1,2}(?:--|\.\.)[|{o]{1,2}\s*([\w-]+)");
+            for (i, l) in body {
+                let t = l.trim();
+                if let Some(c) = rel.captures(t) {
+                    acc.add(i, 0, &c[1], &c[1], O_ENTITY);
+                    acc.add(i, 0, &c[2], &c[2], O_ENTITY);
+                } else if let Some(c) = ent.captures(t) {
+                    acc.add(i, 0, &c[1], &c[1], O_ENTITY);
+                }
+            }
+        }
+        Some("Gantt" | "User journey" | "Timeline") => {
+            let mut in_section = false;
+            for (i, l) in body {
+                let t = l.trim();
+                let w = first_word(t);
+                match w.as_str() {
+                    "title" => acc.add(i, 0, "title", &after(t, "title"), O_TITLE),
+                    "section" => {
+                        acc.add(i, 0, &format!("{i}"), &after(t, "section"), O_SECTION);
+                        in_section = true;
+                    }
+                    "dateFormat" | "axisFormat" | "excludes" | "includes" | "todayMarker" | "tickInterval" | "weekday" | "inclusiveEndDates" | "topAxis" | "displayMode" | "accTitle" | "accDescr" => {}
+                    _ => {
+                        if let Some((name, _)) = t.split_once(':') {
+                            // A timeline period shows its events too: "2025 · Beta · First users".
+                            let label = if kind == Some("Timeline") { t.split(':').map(str::trim).collect::<Vec<_>>().join(" · ") } else { name.to_string() };
+                            acc.add(i, usize::from(in_section), &format!("{i}"), &label, O_ITEM);
+                        }
+                    }
+                }
+            }
+        }
+        Some("Mindmap" | "Kanban" | "Treemap") => {
+            static SHAPED: OnceLock<regex::Regex> = OnceLock::new();
+            let shaped = rx(&SHAPED, r#"^[^\s\[\(\{\)]*[\[\(\{\)]+\s*"?(.*?)"?\s*[\]\)\}\(]+$"#);
+            let mut stack: Vec<usize> = vec![];
+            let mut first = kind == Some("Mindmap");
+            for (i, l) in body {
+                let width: usize = l.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum();
+                let t = l.trim();
+                if t.starts_with("::") {
+                    continue;
+                }
+                while stack.last().is_some_and(|&w| w >= width) {
+                    stack.pop();
+                }
+                let t = t.split("@{").next().unwrap_or(t).split(":::").next().unwrap_or(t).trim();
+                let t = if kind == Some("Treemap") { t.rsplit_once(':').filter(|(_, n)| n.trim().parse::<f64>().is_ok()).map_or(t, |(a, _)| a) } else { t };
+                let label = shaped.captures(t).map_or(t.to_string(), |c| c[1].to_string());
+                let tag = if first || (kind == Some("Kanban") && stack.is_empty()) || (kind == Some("Treemap") && !t.contains(':') && stack.is_empty()) { O_GROUP } else { O_NODE };
+                first = false;
+                acc.add(i, stack.len(), &format!("{i}"), &label, tag);
+                stack.push(width);
+            }
+        }
+        Some("Pie") => {
+            for (i, l) in body {
+                if let Some((name, n)) = l.trim().rsplit_once(':').filter(|(n, _)| n.trim().starts_with('"')) {
+                    acc.add(i, 0, &format!("{i}"), &format!("{} · {}", name.trim().trim_matches('"'), n.trim()), O_ITEM);
+                }
+            }
+        }
+        Some("Git graph") => {
+            acc.add(h, 0, "main", "main", O_BRANCH);
+            for (i, l) in body {
+                let t = l.trim();
+                if first_word(t) == "branch" {
+                    let b = after(t, "branch");
+                    let b = b.split_whitespace().next().unwrap_or("").to_string();
+                    acc.add(i, 0, &b, &b, O_BRANCH);
+                }
+            }
+        }
+        Some("C4") => {
+            static EL: OnceLock<regex::Regex> = OnceLock::new();
+            let el = rx(&EL, r#"^(\w+)\(\s*([\w]+)\s*(?:,\s*"([^"]*)")?"#);
+            let mut depth = 0usize;
+            for (i, l) in body {
+                let t = l.trim();
+                if t == "}" {
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let Some(c) = el.captures(t) else { continue };
+                let f = &c[1];
+                if f.starts_with("Rel") || f.starts_with("BiRel") || f.starts_with("Update") {
+                    continue;
+                }
+                let tag = if f.ends_with("Boundary") { O_GROUP } else { O_NODE };
+                acc.add(i, depth, &c[2], c.get(3).map_or(&c[2], |m| m.as_str()), tag);
+                if t.ends_with('{') {
+                    depth += 1;
+                }
+            }
+        }
+        Some("Architecture") => {
+            static EL: OnceLock<regex::Regex> = OnceLock::new();
+            let el = rx(&EL, r"^(group|service|junction)\s+([\w-]+)(?:\([^)]*\))?(?:\[([^\]]*)\])?(?:\s+in\s+([\w-]+))?");
+            for (i, l) in body {
+                if let Some(c) = el.captures(l.trim()) {
+                    let tag = if &c[1] == "group" { O_GROUP } else { O_NODE };
+                    acc.add(i, usize::from(c.get(4).is_some()), &c[2], c.get(3).map_or(&c[2], |m| m.as_str()), tag);
+                }
+            }
+        }
+        Some("Requirement") => {
+            static EL: OnceLock<regex::Regex> = OnceLock::new();
+            let el = rx(&EL, r"^(\w*[rR]equirement|element)\s+([\w-]+)\s*\{");
+            for (i, l) in body {
+                if let Some(c) = el.captures(l.trim()) {
+                    acc.add(i, 0, &c[2], &c[2], if &c[1] == "element" { O_NODE } else { O_ITEM });
+                }
+            }
+        }
+        Some("Block") => {
+            let mut depth = 0usize;
+            for (i, l) in body {
+                let t = l.trim();
+                if let Some(g) = t.strip_prefix("block:") {
+                    let id = g.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                    acc.add(i, depth, id, id, O_GROUP);
+                    depth += 1;
+                } else if t == "end" {
+                    depth = depth.saturating_sub(1);
+                } else {
+                    for c in flow_shape().captures_iter(t) {
+                        acc.add(i, depth, &c[1], c.get(2).or(c.get(3)).map_or(&c[1], |m| m.as_str()), O_NODE);
+                    }
+                }
+            }
+        }
+        Some("Sankey") => {
+            for (i, l) in body {
+                let cols: Vec<&str> = l.split(',').collect();
+                if cols.len() >= 3 {
+                    acc.add(i, 0, cols[0].trim(), cols[0], O_NODE);
+                    acc.add(i, 0, cols[1].trim(), cols[1], O_NODE);
+                }
+            }
+        }
+        _ => {
+            static POINT: OnceLock<regex::Regex> = OnceLock::new();
+            let point = rx(&POINT, r#"^([^:\[]+?)(?::::[\w-]+)?\s*:\s*\[|^\d+(?:-\d+)?\s*:\s*"([^"]*)""#);
+            for (i, l) in body {
+                let t = l.trim();
+                if first_word(t) == "title" {
+                    acc.add(i, 0, "title", &after(t, "title"), O_TITLE);
+                } else if let Some(c) = point.captures(t) {
+                    acc.add(i, 0, &format!("{i}"), c.get(1).or(c.get(2)).map_or("", |m| m.as_str()), O_ITEM);
+                }
+            }
+        }
+    }
+    acc.out
+}
+
+/// Rows of the outline whose label or tag contains `q` (any case).
+fn outline_filter<'a>(items: &'a [OutlineItem], q: &str) -> Vec<&'a OutlineItem> {
+    let q = q.trim().to_lowercase();
+    items.iter().filter(|x| q.is_empty() || x.label.to_lowercase().contains(&q) || t(x.tag).to_lowercase().contains(&q)).collect()
+}
+
+/// The minimap's size: the diagram's shape, within `max`.
+fn minimap_size(natural: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
+    if natural.x <= 0.0 || natural.y <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let k = (max.x / natural.x).min(max.y / natural.y);
+    natural * k
+}
+
+/// The part of the diagram (in its own units) that `view` shows when it is drawn at `rect` and
+/// `zoom`; empty (None) when none of it is in view.
+fn visible_part(view: egui::Rect, rect: egui::Rect, zoom: f32) -> Option<egui::Rect> {
+    let v = view.intersect(rect);
+    if zoom <= 0.0 || !v.is_positive() {
+        return None;
+    }
+    Some(egui::Rect::from_min_max(((v.min - rect.min) / zoom).to_pos2(), ((v.max - rect.min) / zoom).to_pos2()))
+}
+
+/// The pan that puts diagram point `pt` (its own units) at `center`, the diagram's middle being
+/// at `base + pan`.
+fn pan_to_show(pt: egui::Pos2, natural: egui::Vec2, zoom: f32, base: egui::Pos2, center: egui::Pos2) -> egui::Vec2 {
+    center - base - (pt.to_vec2() - natural / 2.0) * zoom
 }
 
 #[cfg(test)]
@@ -3645,5 +4308,141 @@ mod tests {
         assert_eq!(out, vec!["c", "e"]);
         // After a flush the next edit starts a new worker.
         assert!(w.put("f".into()));
+    }
+
+    fn labels(code: &str) -> Vec<(usize, usize, String, &'static str)> {
+        outline(code).into_iter().map(|x| (x.line, x.depth, x.label, x.tag)).collect()
+    }
+
+    #[test]
+    fn outline_lists_flowchart_nodes_and_groups() {
+        let o = labels(TEMPLATES[0].2);
+        let names: Vec<&str> = o.iter().map(|x| x.2.as_str()).collect();
+        assert_eq!(names, ["User", "API Gateway", "Signed in?", "Service", "Login page", "Database"]);
+        assert!(o.iter().all(|x| x.3 == O_NODE));
+        // Edge labels and arrow heads are not nodes; a later label replaces a bare id.
+        let o = labels("flowchart TB\n    UI -- WebSocket --> API\n    A --o B\n    subgraph S[Server]\n      API[Axum API]\n    end\n");
+        let names: Vec<(&str, usize)> = o.iter().map(|x| (x.2.as_str(), x.1)).collect();
+        assert_eq!(names, [("UI", 0), ("Axum API", 0), ("A", 0), ("B", 0), ("Server", 0)]);
+        assert_eq!(o[1].0, 4);
+        assert_eq!(o[4].3, O_GROUP);
+        assert!(outline("").is_empty());
+        assert!(outline("%% only a comment\n").is_empty());
+    }
+
+    #[test]
+    fn outline_lists_other_types() {
+        let seq = labels(TEMPLATES[1].2);
+        assert_eq!(seq.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["User", "Web", "API", "DB"]);
+        assert!(seq.iter().all(|x| x.3 == O_PART));
+        // Participants used without being declared count too, once.
+        let o = labels("sequenceDiagram\n    A->>B: hi\n    loop Every day\n      B-->>A: ok\n    end\n");
+        assert_eq!(o.iter().map(|x| (x.2.as_str(), x.1)).collect::<Vec<_>>(), [("A", 0), ("B", 0), ("loop Every day", 0)]);
+        let cls = labels(TEMPLATES[2].2);
+        assert_eq!(cls.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Order", "OrderItem", "Customer"]);
+        let st = labels(TEMPLATES[3].2);
+        assert_eq!(st.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Draft", "Review", "Approved", "Merged"]);
+        let er = labels(TEMPLATES[4].2);
+        assert_eq!(er.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["CUSTOMER", "ORDER", "ORDER_ITEM", "PRODUCT"]);
+        let gantt = labels(TEMPLATES[5].2);
+        assert_eq!(gantt[0], (1, 0, "Release plan".to_string(), O_TITLE));
+        assert_eq!(gantt[2], (4, 1, "Design".to_string(), O_ITEM));
+        assert_eq!(gantt.iter().filter(|x| x.3 == O_SECTION).count(), 3);
+        let mind = labels(TEMPLATES[7].2);
+        assert_eq!(mind[0], (1, 0, "DevSuite".to_string(), O_GROUP));
+        assert_eq!(mind[2], (3, 2, "MySQL".to_string(), O_NODE));
+        let git = labels(TEMPLATES[8].2);
+        assert_eq!(git.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["main", "feature"]);
+        let c4 = labels(TEMPLATES[13].2);
+        assert_eq!(c4.iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Customer", "Web shop", "Payment gateway"]);
+        let quad = labels(TEMPLATES[15].2);
+        assert!(quad.iter().any(|x| x.2 == "Dark mode" && x.3 == O_ITEM));
+        // Every sample gives something to jump to, in both languages.
+        for tpl in TEMPLATES {
+            for code in [tpl.1, tpl.2] {
+                let o = outline(code);
+                assert!(!o.is_empty(), "{}: empty outline", tpl.0);
+                let n = code.lines().count();
+                assert!(o.iter().all(|x| x.line < n), "{}: line out of range", tpl.0);
+            }
+        }
+    }
+
+    #[test]
+    fn outline_filter_matches_label_and_tag() {
+        let o = outline(TEMPLATES[0].2);
+        assert_eq!(outline_filter(&o, "").len(), o.len());
+        assert_eq!(outline_filter(&o, "  dATA ").iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["Database"]);
+        assert!(outline_filter(&o, "zzz").is_empty());
+    }
+
+    #[test]
+    fn insert_line_puts_snippets_on_their_own_line() {
+        // After the cursor's line, with its indentation, the placeholder selected.
+        let code = "flowchart LR\n    A --> B\n";
+        let (s, a, b) = insert_line(code, Some(15), "${A} --> B");
+        assert_eq!(s, "flowchart LR\n    A --> B\n    A --> B\n");
+        assert_eq!((a, b), (29, 30));
+        // On the header line: one level in.
+        let (s, ..) = insert_line("flowchart LR", Some(3), "${id}[Text]");
+        assert_eq!(s, "flowchart LR\n    id[Text]");
+        // A blank line is used as it is, indented like the line above.
+        let (s, a, _) = insert_line("sequenceDiagram\n  A->>B: x\n\n", Some(27), "participant ${C}");
+        assert_eq!(s, "sequenceDiagram\n  A->>B: x\n  participant C\n");
+        assert_eq!(a, 41);
+        // The cursor at the very end (after the last newline) fills that empty line.
+        let (s, ..) = insert_line("pie\n    \"A\" : 1\n", Some(17), "\"${B}\" : 10");
+        assert_eq!(s, "pie\n    \"A\" : 1\n    \"B\" : 10");
+        // No cursor: at the end. Under an opening line: one level deeper, multi-line kept aligned.
+        let (s, ..) = insert_line("sequenceDiagram\n    loop L", None, "alt ${x}\n    \nend");
+        assert_eq!(s, "sequenceDiagram\n    loop L\n        alt x\n            \n        end");
+        // Sankey lines are not indented.
+        let (s, ..) = insert_line("sankey-beta", None, "${Source},Target,10");
+        assert_eq!(s, "sankey-beta\nSource,Target,10");
+    }
+
+    #[test]
+    fn palette_offers_line_snippets_by_type() {
+        let flow: Vec<&str> = palette_items(Some("Flowchart")).iter().map(|x| x.0).collect();
+        assert_eq!(flow[0], "Nút");
+        assert!(flow.contains(&"subgraph") && flow.contains(&"classDef"));
+        // Inline pieces (shapes, arrows) are not lines.
+        assert!(!flow.contains(&"-->") && !flow.contains(&"[…]"));
+        let seq: Vec<&str> = palette_items(Some("Sequence")).iter().map(|x| x.0).collect();
+        assert!(seq.contains(&"participant") && seq.contains(&"loop") && seq.contains(&"Tin nhắn"));
+        assert_eq!(seq.iter().filter(|x| **x == "participant").count(), 1);
+        let gantt: Vec<&str> = palette_items(Some("Gantt")).iter().map(|x| x.0).collect();
+        assert!(!gantt.contains(&"done") && !gantt.contains(&"after"));
+        // No type yet: the type lines.
+        assert!(palette_items(None).iter().any(|x| x.0 == "sequenceDiagram"));
+        // Every type has something to insert, and every snippet inserts cleanly.
+        for (_, name, _) in KINDS {
+            let items = palette_items(Some(name));
+            assert!(!items.is_empty(), "{name}");
+            for (_, text) in items {
+                let (s, a, b) = insert_line("x\n", Some(0), text);
+                assert!(!s.contains("${") && a <= b && b <= s.chars().count(), "{name}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn minimap_math() {
+        assert_eq!(minimap_size(egui::vec2(400.0, 100.0), egui::vec2(180.0, 120.0)), egui::vec2(180.0, 45.0));
+        assert!((minimap_size(egui::vec2(100.0, 400.0), egui::vec2(180.0, 120.0)) - egui::vec2(30.0, 120.0)).length() < 1e-3);
+        assert_eq!(minimap_size(egui::Vec2::ZERO, egui::vec2(180.0, 120.0)), egui::Vec2::ZERO);
+        // A 200×100 diagram at 2× drawn from (0,0); the view shows its middle.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 200.0));
+        let view = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 100.0));
+        assert_eq!(visible_part(view, rect, 2.0), Some(egui::Rect::from_min_max(egui::pos2(50.0, 25.0), egui::pos2(150.0, 75.0))));
+        assert_eq!(visible_part(egui::Rect::from_min_size(egui::pos2(500.0, 0.0), egui::vec2(10.0, 10.0)), rect, 2.0), None);
+        // Showing a point puts it at the center.
+        let (natural, zoom, base, center) = (egui::vec2(200.0, 100.0), 2.0, egui::pos2(300.0, 200.0), egui::pos2(300.0, 216.0));
+        for pt in [egui::pos2(0.0, 0.0), egui::pos2(150.0, 20.0), egui::pos2(100.0, 50.0)] {
+            let pan = pan_to_show(pt, natural, zoom, base, center);
+            let r = egui::Rect::from_center_size(base + pan, natural * zoom);
+            let at = r.min + pt.to_vec2() * zoom;
+            assert!((at - center).length() < 1e-3, "{pt:?}");
+        }
     }
 }
