@@ -129,13 +129,40 @@ fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-tb-timer.json")
 }
 
+// Settings are read with `theme::load_or_keep`: a file that cannot be read or parsed is kept (a
+// `.bad-<ms>` copy is made of a broken one), is never written in this run, and its problem is
+// shown once as a toast.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
+/// written. No copy is made in tests or screenshot runs.
+fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = k.problem {
+        LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    }
+    k.value
+}
+
+/// Shows (once) what went wrong loading the settings.
+fn show_load_problems(ctx: &egui::Context) {
+    let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in list {
+        kit::toast(ctx, kit::Kind::Error, m);
+    }
+}
+
+/// Set while the settings file could not be read or parsed: it is not written in this run.
+static KEEP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).map(clean).unwrap_or_default()
+    clean(load_kept(&saved_path(), &KEEP_SAVED))
 }
 
 fn store_saved(s: &Saved) {
-    // A screenshot run never writes the user's settings.
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    // A screenshot run never writes the user's settings, nor is a broken file written over.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(t) = serde_json::to_string_pretty(s) {
@@ -679,6 +706,7 @@ impl State {
     /// this every frame, whatever page is shown; `ui` calls it too, so calling both is fine.
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.ensure_loaded();
+        show_load_problems(ctx);
         let now = Instant::now();
         let mut msgs = Vec::new();
         for x in &mut self.timers {

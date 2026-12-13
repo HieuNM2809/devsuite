@@ -624,6 +624,9 @@ pub struct Database {
     /// The query buffers as last written to `native-db-tabs.json`, and when they were last checked.
     buf_last: Option<Vec<crate::dbx::Buffer>>,
     buf_at: f64,
+    /// `native-db-tabs.json` could not be read or parsed: it is kept as it is and not written in
+    /// this run.
+    buf_keep: bool,
     /// The problems reading native-db-env.json / native-db-saved.json were shown.
     store_warned: bool,
 }
@@ -656,6 +659,7 @@ impl Database {
             restored: false,
             buf_last: None,
             buf_at: 0.0,
+            buf_keep: false,
             store_warned: false,
         }
     }
@@ -786,7 +790,15 @@ impl Database {
     fn restore_buffers(&mut self) {
         self.restored = true;
         let known: Vec<String> = self.conns.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
-        let list = crate::dbx::buffers_load(&known);
+        // Nothing is read while a test screenshot is taken. A file that cannot be read or parsed
+        // is kept (copied aside when broken) and never replaced in this run.
+        if !crate::dbx::can_write() {
+            return;
+        }
+        let keep = std::sync::atomic::AtomicBool::new(false);
+        let v: Value = load_kept(&buffers_path(), &keep);
+        self.buf_keep = keep.into_inner();
+        let list = crate::dbx::buffers_parse(&v, &known);
         let n = list.len();
         for b in list {
             self.open_sql(&b.conn, b.db, b.sql);
@@ -811,7 +823,7 @@ impl Database {
     /// Writes the query buffers now if they changed since the last write (and the ones of last
     /// time were reopened first, so they are never replaced by an empty list).
     pub fn flush_buffers(&mut self) {
-        if !self.restored {
+        if !self.restored || self.buf_keep {
             return;
         }
         let cur = self.buffers();
@@ -1140,6 +1152,7 @@ impl Database {
         });
         self.confirm_delete_ui(&ctx, p);
         self.save_buffers(ctx.input(|i| i.time));
+        show_load_problems(&ctx);
         if !self.store_warned {
             // Settings files that could not be read are kept as they are; say so once.
             self.store_warned = true;
@@ -1333,7 +1346,7 @@ impl Database {
                                                     actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                                                     ui.close();
                                                 }
-                                                if ui.button(crate::i18n::t("Chép tên")).clicked() {
+                                                if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                                                     ui.ctx().copy_text(name.to_string());
                                                     ui.close();
                                                 }
@@ -1372,7 +1385,7 @@ impl Database {
                                     actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                                     ui.close();
                                 }
-                                if ui.button(crate::i18n::t("Chép tên")).clicked() {
+                                if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                                     ui.ctx().copy_text(db.clone());
                                     ui.close();
                                 }
@@ -1424,7 +1437,7 @@ impl Database {
                         actions.push(TreeAct::LoadDbs(id.clone()));
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Chép tên")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                         ui.ctx().copy_text(cname.to_string());
                         ui.close();
                     }
@@ -1582,7 +1595,7 @@ impl Database {
                 ui.horizontal(|ui| {
                     let cards = [
                         ("Trình soạn truy vấn", "Ctrl+Enter chạy câu lệnh tại con trỏ, Ctrl+Shift+Enter chạy cả script."),
-                        ("Lưới dữ liệu", "Sửa ô, thêm và xoá dòng, chép ô dạng CSV / JSON / INSERT, xuất bảng. Ctrl+C chép, Ctrl+Shift+C chép kèm tiêu đề, F2 sửa ô."),
+                        ("Lưới dữ liệu", "Sửa ô, thêm và xoá dòng, sao chép ô dạng CSV / JSON / INSERT, xuất bảng. Ctrl+C sao chép, Ctrl+Shift+C sao chép kèm tiêu đề, F2 sửa ô."),
                         ("Cấu trúc", "Cột, khoá và index của từng bảng, cùng DDL."),
                     ];
                     let w = 3.0 * 210.0 + 2.0 * 12.0;
@@ -2643,7 +2656,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(crate::i18n::t("Chép")).clicked() {
+                if ui.button(crate::i18n::t("Sao chép")).clicked() {
                     ui.ctx().copy_text(joined.clone());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button(crate::i18n::t("Đóng")).clicked()).inner
@@ -2689,10 +2702,10 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
         ui.horizontal(|ui| {
             title(ui, crate::i18n::t("Cột"), cols.len());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "copy", crate::i18n::t("Chép định nghĩa cột")).on_hover_text(crate::i18n::t("Các cột đang hiện, dạng: tên kiểu NOT NULL DEFAULT …")).clicked() {
+                if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép định nghĩa cột")).on_hover_text(crate::i18n::t("Các cột đang hiện, dạng: tên kiểu NOT NULL DEFAULT …")).clicked() {
                     let text = shown.iter().map(|c| crate::dbx::column_def(engine, c)).collect::<Vec<_>>().join(",\n");
                     ui.ctx().copy_text(text);
-                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã chép {} cột", shown.len())));
+                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} cột", shown.len())));
                 }
                 let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(crate::i18n::t("Lọc cột theo tên hoặc kiểu…")).desired_width(220.0).min_size(egui::vec2(0.0, 30.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2737,9 +2750,9 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
                             });
                             row.col(|ui| {
                                 let r = ui.add(egui::Label::new(RichText::new(name).family(crate::theme::semibold())).truncate().sense(egui::Sense::click()));
-                                if r.on_hover_text(crate::i18n::t("Bấm để chép định nghĩa cột")).clicked() {
+                                if r.on_hover_text(crate::i18n::t("Bấm để sao chép định nghĩa cột")).clicked() {
                                     ui.ctx().copy_text(crate::dbx::column_def(engine, c));
-                                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép định nghĩa cột"));
+                                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép định nghĩa cột"));
                                 }
                             });
                             row.col(|ui| {
@@ -2767,11 +2780,11 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
                     ui.label(RichText::new(format!(" {tag} ")).size(10.5).family(crate::theme::bold()).color(Color32::WHITE).background_color(tag_col));
                     ui.label(RichText::new(if name.is_empty() { crate::i18n::t("(không tên)") } else { name }).family(crate::theme::semibold()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép DDL")).on_hover_ui(|ui| {
+                        if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép DDL")).on_hover_ui(|ui| {
                             ui.label(RichText::new(&ddl).monospace().size(12.0));
                         }).clicked() {
                             ui.ctx().copy_text(ddl.clone());
-                            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép DDL"));
+                            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép DDL"));
                         }
                     });
                 });
@@ -2784,9 +2797,9 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
             title(ui, crate::i18n::t("Chỉ mục"), idx.len());
             if !idx.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::flat_btn(ui, p, "copy", crate::i18n::t("Chép DDL tất cả")).clicked() {
+                    if kit::flat_btn(ui, p, "copy", crate::i18n::t("Sao chép DDL tất cả")).clicked() {
                         ui.ctx().copy_text(idx.iter().map(|i| crate::dbx::index_ddl(engine, schema, table, i)).collect::<Vec<_>>().join("\n"));
-                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép DDL"));
+                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép DDL"));
                     }
                 });
             }
@@ -2804,9 +2817,9 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
             title(ui, crate::i18n::t("Khoá ngoại"), fks.len());
             if !fks.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::flat_btn(ui, p, "copy", crate::i18n::t("Chép DDL tất cả")).clicked() {
+                    if kit::flat_btn(ui, p, "copy", crate::i18n::t("Sao chép DDL tất cả")).clicked() {
                         ui.ctx().copy_text(fks.iter().map(|f| crate::dbx::fk_ddl(engine, schema, table, f)).collect::<Vec<_>>().join("\n"));
-                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép DDL"));
+                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép DDL"));
                     }
                 });
             }
@@ -2918,7 +2931,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ("Ctrl+/", "Bật / tắt chú thích -- cho các dòng"),
                     ("Tab / Enter", "Nhận gợi ý bảng, cột, từ khoá"),
                     ("Ctrl+F", "Lọc dòng kết quả"),
-                    ("Ctrl+C / Ctrl+Shift+C", "Chép ô đã chọn / kèm tiêu đề"),
+                    ("Ctrl+C / Ctrl+Shift+C", "Sao chép ô đã chọn / kèm tiêu đề"),
                     ("Shift+Enter", "Xem giá trị của ô"),
                     ("Ctrl+D", "Bật / tắt bảng chi tiết dòng"),
                 ] {
@@ -3272,7 +3285,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     if kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng thông báo")).clicked() {
                         close = true;
                     }
-                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép thông báo lỗi")).clicked() {
+                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép thông báo lỗi")).clicked() {
                         ui.ctx().copy_text(e.clone());
                     }
                 });
@@ -3749,10 +3762,10 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             s.form = false;
                         }
                         if s.on && total > 0 {
-                            if ui.add_enabled_ui(r < rows.len(), |ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép dòng dạng JSON (tên cột → giá trị)"))).inner.clicked() && r < rows.len() {
+                            if ui.add_enabled_ui(r < rows.len(), |ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép dòng dạng JSON (tên cột → giá trị)"))).inner.clicked() && r < rows.len() {
                                 let vals: Vec<Value> = (0..ncols).map(|c| shown_value(rows, edit.as_ref().map(|e| &*e.0), r, c)).collect();
                                 ui.ctx().copy_text(serde_json::to_string_pretty(&crate::dbx::row_object(&cols, &Value::Array(vals))).unwrap_or_default());
-                                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép dòng"));
+                                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép dòng"));
                             }
                             if ui.add_enabled_ui(r < last.0, |ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Dòng sau"))).inner.clicked() && r < last.0 {
                                 s.set((r + 1, s.cur.1), false);
@@ -3789,7 +3802,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                     ui.label(RichText::new(&types[ci]).size(11.0).color(p.fg3));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép giá trị")).clicked() {
+                                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép giá trị")).clicked() {
                                         ui.ctx().copy_text(cell_text(&v));
                                     }
                                 });
@@ -3842,9 +3855,9 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         let item = |ui: &mut egui::Ui, label: &str, value: String, raw: String| {
                             ui.label(RichText::new(label).size(11.5).color(p.fg3));
                             let r = ui.add(egui::Label::new(RichText::new(&value).size(12.0).monospace().color(p.fg)).sense(egui::Sense::click()));
-                            if r.on_hover_text(crate::i18n::t("Bấm để chép")).clicked() {
+                            if r.on_hover_text(crate::i18n::t("Bấm để sao chép")).clicked() {
                                 ui.ctx().copy_text(raw);
-                                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã chép {value}")));
+                                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {value}")));
                             }
                             ui.add_space(8.0);
                         };
@@ -3932,7 +3945,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             out.filter = Some(Cond { on: true, col: c.clone(), op: 0, ..Default::default() });
                             ui.close();
                         }
-                        if ui.button(crate::i18n::t("Chép tên cột")).clicked() {
+                        if ui.button(crate::i18n::t("Sao chép tên cột")).clicked() {
                             ui.ctx().copy_text(c.clone());
                             ui.close();
                         }
@@ -4120,15 +4133,15 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 }
                                 ui.separator();
                             }
-                            if ui.add(egui::Button::new(crate::i18n::t("Chép")).shortcut_text("Ctrl+C")).clicked() {
+                            if ui.add(egui::Button::new(crate::i18n::t("Sao chép")).shortcut_text("Ctrl+C")).clicked() {
                                 copy_req = Some(None);
                                 ui.close();
                             }
-                            if ui.add(egui::Button::new(crate::i18n::t("Chép kèm tiêu đề")).shortcut_text("Ctrl+Shift+C")).clicked() {
+                            if ui.add(egui::Button::new(crate::i18n::t("Sao chép kèm tiêu đề")).shortcut_text("Ctrl+Shift+C")).clicked() {
                                 copy_req = Some(Some(crate::dbx::CopyAs::Tsv));
                                 ui.close();
                             }
-                            ui.menu_button(crate::i18n::t("Chép dạng"), |ui| {
+                            ui.menu_button(crate::i18n::t("Sao chép dạng"), |ui| {
                                 for (f, label) in crate::dbx::COPY_AS {
                                     if ui.button(crate::i18n::t(label)).clicked() {
                                         copy_req = Some(Some(f));
@@ -4136,7 +4149,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                     }
                                 }
                             });
-                            if ui.button(crate::i18n::t("Chép giá trị")).clicked() {
+                            if ui.button(crate::i18n::t("Sao chép giá trị")).clicked() {
                                 ui.ctx().copy_text(cell_text(&v));
                                 ui.close();
                             }
@@ -4177,7 +4190,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                     }
                                 });
                             }
-                            if ins.is_none() && ui.button(crate::i18n::t("Chép dòng dạng JSON")).clicked() {
+                            if ins.is_none() && ui.button(crate::i18n::t("Sao chép dòng dạng JSON")).clicked() {
                                 ui.ctx().copy_text(rows[i].to_string());
                                 ui.close();
                             }
@@ -4261,7 +4274,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             keep = false;
                         }
                     }
-                    if ui.button(crate::i18n::t("Chép")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép")).clicked() {
                         ui.ctx().copy_text(if can { text.clone() } else { shown.clone() });
                     }
                     if let Some(j) = &json {
@@ -4328,22 +4341,53 @@ fn conn_title(kind: &str, name: &str, p: &Palette, q: &str) -> egui::text::Layou
     job
 }
 
+// Settings are read with `theme::load_or_keep`: a file that cannot be read or parsed is kept (a
+// `.bad-<ms>` copy is made of a broken one), is never written in this run, and its problem is
+// shown once as a toast.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
+/// written. No copy is made in tests or screenshot runs.
+fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = k.problem {
+        LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    }
+    k.value
+}
+
+/// Shows (once) what went wrong loading the settings.
+fn show_load_problems(ctx: &egui::Context) {
+    let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in list {
+        kit::toast(ctx, kit::Kind::Error, m);
+    }
+}
+
 // ---------- query history ----------
 
+/// The query tabs of last time (same path as `dbx::buffers_store` writes).
+fn buffers_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-db-tabs.json")
+}
+
 static HISTORY: std::sync::Mutex<Option<Vec<Value>>> = std::sync::Mutex::new(None);
+/// Set while native-db-history.json could not be read or parsed: it is not written in this run.
+static HISTORY_KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn history_path() -> std::path::PathBuf {
     dirs::config_dir().unwrap_or_default().join("DevSuite").join("native-db-history.json")
 }
 
 fn with_history<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
-    let mut g = HISTORY.lock().unwrap();
-    let list = g.get_or_insert_with(|| std::fs::read_to_string(history_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+    let mut g = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let list = g.get_or_insert_with(|| load_kept(&history_path(), &HISTORY_KEEP));
     f(list)
 }
 
 fn history_save(list: &[Value]) {
-    if !crate::dbx::can_write() {
+    if !crate::dbx::can_write() || HISTORY_KEEP.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let _ = crate::theme::write_atomic(&history_path(), &serde_json::to_string(list).unwrap_or_default());
@@ -4478,9 +4522,9 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
             v.drawn = None;
         }
         kit::tb_sep(ui, p);
-        if ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Chép Mermaid"))).on_hover_text(crate::i18n::t("Dán vào tab Mermaid để sửa")).clicked() {
+        if ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Sao chép Mermaid"))).on_hover_text(crate::i18n::t("Dán vào tab Mermaid để sửa")).clicked() {
             ctx.copy_text(v.text.clone());
-            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã chép mã Mermaid"));
+            kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép mã Mermaid"));
         }
         save = ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Lưu PNG…"))).clicked();
         if v.req.is_some() {
@@ -4656,7 +4700,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
         let ui = &mut cols[1];
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::t("SQL cho đích")).family(crate::theme::semibold()));
-            if ui.button(crate::i18n::t("Chép")).clicked() {
+            if ui.button(crate::i18n::t("Sao chép")).clicked() {
                 ui.ctx().copy_text(v.sql.clone());
             }
             if ui.button(crate::i18n::t("Mở trong tab Query")).on_hover_text(crate::i18n::t("Xem lại rồi tự chạy; không có gì bị xoá")).clicked() {
