@@ -347,6 +347,12 @@ mod imp {
         if area < 100 * 100 {
             return 1;
         }
+        // DevSuite tools popped out into their own window ("Code · DevSuite") are never the dock parent.
+        let mut title = [0u16; 256];
+        let n = GetWindowTextW(h, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&title[..n]).ends_with(" · DevSuite") {
+            return 1;
+        }
         if h as isize == f.foreground {
             f.best = h as isize;
             return 0;

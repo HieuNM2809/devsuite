@@ -867,6 +867,11 @@ struct Find {
 }
 
 impl Terminal {
+    /// Takes the keyboard on the next frame (after moving to another window).
+    pub fn focus(&mut self) {
+        self.want_focus = true;
+    }
+
     pub fn new() -> Self {
         let s: Option<Saved> = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
         let profiles = profiles();

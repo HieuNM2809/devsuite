@@ -564,6 +564,10 @@ impl App {
         if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SIDEBAR") {
             settings.sidebar = s;
         }
+        // Screenshot runs never open extra windows on the desktop.
+        if shot.is_some() {
+            settings.popouts.clear();
+        }
         let panel = std::env::var("DEVSUITE_NATIVE_PANEL").unwrap_or_default();
         let sys_accent = if settings.system_accent { shell::windows_accent() } else { None };
         let mut palette_ui = palette::PaletteUi::new(std::env::var_os("DEVSUITE_NATIVE_PALETTE").is_some());
@@ -678,12 +682,12 @@ impl App {
     }
 
     fn open_split(&mut self, t: Tool) {
-        if !splittable(t) {
+        if !splittable(t) || self.popped(t) {
             return;
         }
         if !splittable(self.settings.tool) || self.settings.tool == t {
             // Keep a tool that can share on the left.
-            let left = self.settings.visible().into_iter().find(|x| splittable(*x) && *x != t).unwrap_or(Tool::Code);
+            let left = self.settings.visible().into_iter().find(|x| splittable(*x) && *x != t && !self.popped(*x)).unwrap_or(Tool::Code);
             self.select(left);
         }
         self.settings.split = Some(t);
@@ -731,7 +735,17 @@ impl App {
             }
         }
         self.focus_popout = Some(t);
+        self.refocus(t);
         self.save_settings();
+    }
+
+    /// The keyboard follows a tool that moved between windows.
+    fn refocus(&mut self, t: Tool) {
+        if t == Tool::Terminal {
+            if let Some(term) = self.terminal.as_mut() {
+                term.focus();
+            }
+        }
     }
 
     /// Closes a tool's own window and shows the tool in the main window again.
@@ -741,6 +755,7 @@ impl App {
         if show {
             self.select(t);
         }
+        self.refocus(t);
         self.save_settings();
     }
 
@@ -864,7 +879,7 @@ impl App {
                 }
                 resp.context_menu(|ui| {
                     ui.set_min_width(200.0);
-                    if splittable(t) && split != Some(t) && ui.button(crate::i18n::t("Mở bên phải (chia đôi)")).clicked() {
+                    if splittable(t) && split != Some(t) && !self.popped(t) && ui.button(crate::i18n::t("Mở bên phải (chia đôi)")).clicked() {
                         menu_act = Some((t, "split"));
                         ui.close();
                     }
@@ -1298,17 +1313,24 @@ impl App {
                 if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
                     act = Some("in");
                 }
+                // App-wide keys typed in this window: lock.
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::L)) {
+                    act = Some("lock");
+                }
                 let body = egui::Rect::from_min_max(egui::pos2(area.min.x, head.bottom()), area.max);
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("popout", t.label())).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(body);
                 self.in_popout = Some(t);
                 self.tool_ui(t, &mut child, frame, actions);
                 self.in_popout = None;
-                kit::toasts_ui(ui.ctx(), &p);
                 (closed, act)
             });
             match act {
                 Some("in") => self.pop_in(t, true),
+                Some("lock") => {
+                    self.lock.lock();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
                 Some("top") => {
                     if top {
                         self.settings.popout_top.retain(|x| *x != t);
@@ -1457,7 +1479,7 @@ impl App {
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
         items.push(cmd("cloud", t("Sao lưu cài đặt lên OneDrive"), "", "app:backup"));
-        for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
+        for tl in self.settings.visible().into_iter().filter(|x| splittable(*x) && !self.popped(*x)) {
             items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.display())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
         }
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
@@ -1722,22 +1744,23 @@ impl eframe::App for App {
             if self.split_tool().is_some() {
                 self.close_split();
             } else {
-                let other = self.settings.visible().into_iter().find(|t| splittable(*t) && *t != self.settings.tool);
+                let other = self.settings.visible().into_iter().find(|t| splittable(*t) && *t != self.settings.tool && !self.popped(*t));
                 if let Some(o) = other {
                     self.open_split(o);
                 }
             }
         }
-        self.sidebar(ui);
-        let p = self.palette;
-        let mut actions = Vec::new();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
-        // Ctrl+Alt+P: the current tool in its own window.
+        // Ctrl+Alt+P: the current tool in its own window (before any tool reads the keys).
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
             let t = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
             self.pop_out(t);
         }
+        self.sidebar(ui);
+        let p = self.palette;
+        let mut actions = Vec::new();
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
         self.popouts_ui(&ctx, frame, &mut actions);
+        kit::set_note_source(&ctx, self.settings.tool.label());
         if std::mem::take(&mut self.fade) {
             ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
         }
