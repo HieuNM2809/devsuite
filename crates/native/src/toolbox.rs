@@ -155,6 +155,38 @@ fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-toolbox.json")
 }
 
+/// Reads a small JSON settings file; the bool says whether saving over it later is safe.
+///
+/// A missing or blank file gives the defaults. A file that does not parse is first copied aside
+/// to `<name>.bad-<ms>` (when `keep_aside`), so the next save cannot destroy the only copy; if
+/// that copy fails, or the file cannot be read at all (held by OneDrive or an antivirus scan), the
+/// defaults are used but saving stays off for this run, leaving the file as it is.
+pub(crate) fn load_settings<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep_aside: bool) -> (T, bool) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (T::default(), true),
+        Err(_) => return (T::default(), false),
+    };
+    let body = text.trim_start_matches('\u{feff}');
+    if body.trim().is_empty() {
+        return (T::default(), true);
+    }
+    match serde_json::from_str(body) {
+        Ok(v) => (v, true),
+        Err(_) if keep_aside => (T::default(), keep_bad_copy(path).is_ok()),
+        Err(_) => (T::default(), false),
+    }
+}
+
+/// Copies a broken settings file to `<name>.bad-<ms>` next to it.
+fn keep_bad_copy(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    std::fs::copy(path, &bak)?;
+    Ok(bak)
+}
+
 /// Known pages from saved ids, without unknown or repeated ones.
 fn pages_from_ids(ids: &[String], max: usize) -> Vec<Page> {
     let mut out = Vec::new();
@@ -219,14 +251,19 @@ pub struct Toolbox {
     search_focus: bool,
     /// The full list shown for a search although the list is folded to icons.
     peek: bool,
+    /// The settings file could be read (or was kept aside): saving over it is safe.
+    save_ok: bool,
 }
 
 impl Toolbox {
     pub fn new() -> Self {
-        let saved: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
+        let (saved, save_ok): (Saved, bool) = load_settings(&saved_path(), !shot);
         // Screenshot runs can pick the page.
         let env_page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s));
-        Self::from_saved(saved, env_page)
+        let mut tb = Self::from_saved(saved, env_page);
+        tb.save_ok = save_ok;
+        tb
     }
 
     fn from_saved(saved: Saved, env_page: Option<Page>) -> Self {
@@ -243,6 +280,7 @@ impl Toolbox {
             scroll_cursor: false,
             search_focus: false,
             peek: false,
+            save_ok: true,
         }
     }
 
@@ -252,15 +290,12 @@ impl Toolbox {
     }
 
     fn save(&self) {
-        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || cfg!(test) {
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || cfg!(test) || !self.save_ok {
             return;
         }
         if let Ok(t) = serde_json::to_string(&self.to_saved()) {
-            let path = saved_path();
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, t).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            // A unique temp name, flushed to disk before the rename.
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
     }
 
@@ -697,6 +732,62 @@ mod tests {
 
     fn tb() -> Toolbox {
         Toolbox::from_saved(Saved { page: Some(Page::ALL[0].id().into()), ..Default::default() }, None)
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("devsuite-toolbox-test-{tag}-{}-{ms}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn bad_copies(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().contains(".bad-")).collect()
+    }
+
+    #[test]
+    fn load_settings_missing_blank_and_good() {
+        let dir = temp_dir("load");
+        let path = dir.join("s.json");
+        let (s, ok): (Saved, bool) = load_settings(&path, true);
+        assert!(ok && s.page.is_none());
+        std::fs::write(&path, "\u{feff}  \n").unwrap();
+        let (_, ok): (Saved, bool) = load_settings(&path, true);
+        assert!(ok);
+        std::fs::write(&path, "\u{feff}{\"page\":\"json\",\"folded\":true}").unwrap();
+        let (s, ok): (Saved, bool) = load_settings(&path, true);
+        assert!(ok && s.folded && s.page.as_deref() == Some("json"));
+        assert!(bad_copies(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_keeps_a_broken_file_aside() {
+        let dir = temp_dir("broken");
+        let path = dir.join("s.json");
+        std::fs::write(&path, "{\"page\": \"js").unwrap();
+        // Not allowed to copy (screenshot runs): defaults, and never save over it.
+        let (s, ok): (Saved, bool) = load_settings(&path, false);
+        assert!(!ok && s.page.is_none());
+        assert!(bad_copies(&dir).is_empty());
+        // Copied aside: the next save may replace the file.
+        let (_, ok): (Saved, bool) = load_settings(&path, true);
+        assert!(ok);
+        let copies = bad_copies(&dir);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "{\"page\": \"js");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_unreadable_blocks_saving() {
+        // A directory where the file should be: reading fails with something other than NotFound.
+        let dir = temp_dir("unreadable");
+        let path = dir.join("s.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let (_, ok): (Saved, bool) = load_settings(&path, true);
+        assert!(!ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

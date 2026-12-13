@@ -2575,10 +2575,10 @@ impl State {
                 ui.label(RichText::new(body).color(p.fg2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).min_size(vec2(0.0, 30.0))).clicked() {
+                    if kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.add(egui::Button::new(t("Huỷ")).min_size(vec2(0.0, 30.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(false);
                     }
                 });

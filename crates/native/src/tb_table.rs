@@ -4027,7 +4027,7 @@ impl State {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
+                    let b = kit::danger_btn(ui, p, "trash", ok);
                     if b.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
                         choice = Some(true);
                     }

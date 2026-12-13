@@ -2197,10 +2197,10 @@ impl State {
                 ui.label(RichText::new(t("Không thể hoàn tác.")).color(p.fg2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(t("Thay")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+                    if kit::danger_btn(ui, p, "swap", t("Thay")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.add(egui::Button::new(t("Huỷ")).min_size(Vec2::new(0.0, CTRL_H))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(false);
                     }
                 });
@@ -2574,10 +2574,10 @@ impl State {
                 ui.label(RichText::new(t("Ảnh gốc sẽ bị thay bằng ảnh đã sửa. Không thể hoàn tác.")).color(p.fg2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(t("Ghi đè")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+                    if kit::danger_btn(ui, p, "save", t("Ghi đè")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.add(egui::Button::new(t("Huỷ")).min_size(Vec2::new(0.0, CTRL_H))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(false);
                     }
                 });

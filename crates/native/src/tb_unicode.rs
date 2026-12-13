@@ -2649,12 +2649,12 @@ impl State {
                 kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép bản sạch"));
             }
             let msg = if can { tf(format!("Sẽ đổi hoặc xoá {changes} ký tự")) } else { t("Không còn gì cần làm sạch theo lựa chọn này").to_string() };
-            ui.label(RichText::new(msg).size(12.5).color(if can { p.fg2 } else { kit::GREEN }));
+            ui.label(RichText::new(msg).size(12.5).color(if can { p.fg2 } else { kit::ok_text(p) }));
         });
         ui.add_space(10.0);
         card(ui, p, t("Văn bản, ký tự lạ được đánh dấu"), |ui| {
             if a.stats.odd_total() == 0 {
-                ui.label(RichText::new(t("Không thấy ký tự vô hình hay bất thường nào.")).color(kit::GREEN));
+                ui.label(RichText::new(t("Không thấy ký tự vô hình hay bất thường nào.")).color(kit::ok_text(p)));
                 ui.add_space(4.0);
             }
             let job = marked_job(&a, p, ui.available_width());
@@ -2970,7 +2970,7 @@ impl State {
             let astral = a.chars.iter().filter(|c| c.len_utf16() == 2).count();
             if multi > 0 || astral > 0 {
                 ui.add_space(4.0);
-                ui.label(RichText::new(tf(format!("{multi} ký tự hiển thị ghép từ nhiều điểm mã · {astral} điểm mã cần cặp UTF-16 (emoji, chữ hiếm)"))).size(12.0).color(readable(AMBER, p)));
+                ui.label(RichText::new(tf(format!("{multi} ký tự hiển thị ghép từ nhiều điểm mã · {astral} điểm mã cần cặp UTF-16 (emoji, chữ hiếm)"))).size(12.0).color(kit::warn_text(p)));
             }
         });
         ui.add_space(8.0);
@@ -3015,7 +3015,7 @@ impl State {
             ui.add_space(4.0);
             let rows: Vec<(usize, std::ops::Range<usize>)> = spans.iter().cloned().enumerate().filter(|(_, r)| !self.only_multi || text[r.clone()].chars().count() > 1).collect();
             if rows.is_empty() {
-                ui.label(RichText::new(t("Không có ký tự ghép nào: mỗi ký tự hiển thị là một điểm mã.")).size(12.0).color(kit::GREEN));
+                ui.label(RichText::new(t("Không có ký tự ghép nào: mỗi ký tự hiển thị là một điểm mã.")).size(12.0).color(kit::ok_text(p)));
                 return;
             }
             let font = egui::FontId::new(11.5, crate::theme::semibold());
@@ -3055,7 +3055,7 @@ impl State {
                         g.to_string()
                     };
                     painter.text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(17.0), p.fg);
-                    let strong = |n: usize| if n > 1 { readable(AMBER, p) } else { p.fg2 };
+                    let strong = |n: usize| if n > 1 { kit::warn_text(p) } else { p.fg2 };
                     let mono = egui::FontId::monospace(12.5);
                     painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, cps.len().to_string(), mono.clone(), strong(cps.len()));
                     painter.text(at(cols[3]), egui::Align2::LEFT_CENTER, g.len().to_string(), mono.clone(), p.fg2);
@@ -3114,7 +3114,7 @@ impl State {
                         let mut job = egui::text::LayoutJob::default();
                         let plain = egui::TextFormat { font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
                         let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
-                        let hid = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: readable(AMBER, p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
+                        let hid = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: kit::warn_text(p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
                         for c in f.word.chars() {
                             if is_hidden(c) {
                                 job.append(&format!(" {} ", tag(c)), 0.0, hid.clone());
@@ -3206,7 +3206,7 @@ impl State {
                 ui.painter().rect_filled(r, 10.0, p.bg2);
                 match glyph(c, odd) {
                     Glyph::Tag(s) => {
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::monospace(15.0), if odd.is_some() { readable(AMBER, p) } else { p.fg2 });
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::monospace(15.0), if odd.is_some() { kit::warn_text(p) } else { p.fg2 });
                     }
                     Glyph::Text(s) => {
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(46.0), p.fg);
@@ -3243,7 +3243,7 @@ impl State {
                         });
                     }
                     if let Some(l) = lookalike(c) {
-                        ui.label(RichText::new(tf(format!("Trông giống chữ Latin \"{l}\" ({}) nhưng là chữ khác", ucode(l)))).size(12.5).color(readable(AMBER, p)));
+                        ui.label(RichText::new(tf(format!("Trông giống chữ Latin \"{l}\" ({}) nhưng là chữ khác", ucode(l)))).size(12.5).color(kit::warn_text(p)));
                     }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
@@ -3388,7 +3388,7 @@ impl Cols {
         }
         match glyph(r.c, r.odd) {
             Glyph::Tag(s) => {
-                let col = if r.odd.is_some() { readable(AMBER, p) } else { p.fg2 };
+                let col = if r.odd.is_some() { kit::warn_text(p) } else { p.fg2 };
                 let g = painter.layout_no_wrap(s, egui::FontId::monospace(10.5), col);
                 let br = egui::Rect::from_min_size(at(self.glyph) - Vec2::new(0.0, 9.0), Vec2::new(g.size().x + 10.0, 18.0));
                 painter.rect_filled(br, 4.0, if r.odd.is_some() { AMBER.gamma_multiply(if p.dark { 0.22 } else { 0.14 }) } else { p.bg3 });
@@ -3546,7 +3546,7 @@ fn mini_row(ui: &mut egui::Ui, p: &Palette, c: char) -> bool {
     let s = match glyph(c, odd) {
         Glyph::Tag(s) | Glyph::Text(s) => s,
     };
-    ui.painter().text(egui::pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(15.0), if odd.is_some() { readable(AMBER, p) } else { p.fg });
+    ui.painter().text(egui::pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(15.0), if odd.is_some() { kit::warn_text(p) } else { p.fg });
     ui.painter().text(egui::pos2(rect.left() + 70.0, y), egui::Align2::LEFT_CENTER, ucode(c), egui::FontId::monospace(12.5), p.fg);
     let nm = name(c).unwrap_or_else(|| block(c).to_string());
     let shown = kit::elide(ui, &nm, (rect.width() - 170.0).max(10.0), 12.0);
@@ -3559,7 +3559,7 @@ fn marked_job(a: &Analysis, p: &Palette, width: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let plain = egui::TextFormat { font_id: egui::FontId::monospace(13.0), color: p.fg, ..Default::default() };
-    let col = readable(AMBER, p);
+    let col = kit::warn_text(p);
     let mark = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: col, background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
     let look = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
     let mut run = String::new();

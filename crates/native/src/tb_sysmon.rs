@@ -1438,6 +1438,17 @@ fn load_color(p: &Palette, pct: f32) -> Color32 {
     }
 }
 
+/// `load_color` for text: the red and amber kept readable on the page background.
+fn load_text(p: &Palette, pct: f32) -> Color32 {
+    if pct > 90.0 {
+        kit::bad_text(p)
+    } else if pct > 75.0 {
+        kit::warn_text(p)
+    } else {
+        p.accent
+    }
+}
+
 /// The history as a line with a light fill, newest on the right, 0–100 % high.
 fn sparkline(ui: &mut egui::Ui, p: &Palette, vals: &[f32], color: Color32) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
@@ -1585,7 +1596,7 @@ impl State {
                     kit::empty_state(ui, p, "alert", t("Không đọc được số liệu hệ thống"), e, |_| {});
                     return;
                 }
-                ui.label(RichText::new(e).color(kit::RED));
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
             match self.tab {
                 Tab::Overview => self.overview_ui(ui, p, s),
@@ -1660,7 +1671,7 @@ impl State {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                 card(ui, p, w, |ui| {
                     ui.label(RichText::new("CPU").size(11.5).color(p.fg3));
-                    ui.label(RichText::new(format!("{:.0}%", s.cpu)).size(24.0).family(crate::theme::semibold()).color(load_color(p, s.cpu)));
+                    ui.label(RichText::new(format!("{:.0}%", s.cpu)).size(24.0).family(crate::theme::semibold()).color(load_text(p, s.cpu)));
                     sparkline(ui, p, &s.cpu_hist, p.accent);
                     if !s.core_cpu.is_empty() {
                         ui.add_space(4.0);
@@ -1673,7 +1684,7 @@ impl State {
                 card(ui, p, w, |ui| {
                     ui.label(RichText::new(t("BỘ NHỚ")).size(11.5).color(p.fg3));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{mp:.0}%")).size(24.0).family(crate::theme::semibold()).color(load_color(p, mp)));
+                        ui.label(RichText::new(format!("{mp:.0}%")).size(24.0).family(crate::theme::semibold()).color(load_text(p, mp)));
                         ui.label(RichText::new(format!("{} / {}", size(used), size(s.mem_total))).size(12.5).color(p.fg2));
                     });
                     sparkline(ui, p, &s.mem_hist, PURPLE);
@@ -1961,7 +1972,7 @@ impl State {
                     });
                     row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
                     row.col(|ui| {
-                        let c = if x.cpu >= 50.0 { kit::RED } else if x.cpu >= 15.0 { AMBER } else if x.cpu < 0.05 { p.fg3 } else { max_cpu_col };
+                        let c = if x.cpu >= 50.0 { kit::bad_text(p) } else if x.cpu >= 15.0 { kit::warn_text(p) } else if x.cpu < 0.05 { p.fg3 } else { max_cpu_col };
                         right_label(ui, RichText::new(format!("{:.1}", x.cpu)).monospace().color(c));
                     });
                     row.col(|ui| right_label(ui, RichText::new(if x.mem == 0 { "—".to_string() } else { size(x.mem) }).monospace()));
@@ -1979,7 +1990,7 @@ impl State {
                         click = Some(x.pid);
                     }
                     r.context_menu(|ui| {
-                        if let Some(a) = proc_menu(ui, x) {
+                        if let Some(a) = proc_menu(ui, p, x) {
                             menu = Some((x.pid, a));
                         }
                     });
@@ -2165,7 +2176,7 @@ impl State {
                         });
                         row.col(|ui| {
                             let st = if x.proto == Proto::Udp { "" } else { tcp_state(x.state) };
-                            ui.label(RichText::new(st).size(11.5).color(if x.state == TCP_LISTEN { kit::GREEN } else { p.fg2 }));
+                            ui.label(RichText::new(st).size(11.5).color(if x.state == TCP_LISTEN { kit::ok_text(p) } else { p.fg2 }));
                         });
                     }
                     row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
@@ -2188,7 +2199,7 @@ impl State {
                             menu = Some((x.pid, MenuAct::Ports));
                             ui.close();
                         }
-                        if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::RED)).clicked() {
+                        if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::bad_text(p))).clicked() {
                             menu = Some((x.pid, MenuAct::End));
                             ui.close();
                         }
@@ -2319,7 +2330,7 @@ impl State {
             return;
         };
         for e in &sn.errors {
-            ui.label(RichText::new(tf(format!("Không đọc được: {e}"))).size(12.0).color(kit::RED));
+            ui.label(RichText::new(tf(format!("Không đọc được: {e}"))).size(12.0).color(kit::bad_text(p)));
         }
         if rows.is_empty() {
             if sn.items.is_empty() {
@@ -2395,11 +2406,11 @@ impl State {
                 row.col(|ui| {
                     ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
                     if x.once {
-                        ui.label(RichText::new(t("một lần")).size(11.0).color(AMBER)).on_hover_text(t("RunOnce: chạy ở lần đăng nhập tới rồi Windows tự xoá."));
+                        ui.label(RichText::new(t("một lần")).size(11.0).color(kit::warn_text(p))).on_hover_text(t("RunOnce: chạy ở lần đăng nhập tới rồi Windows tự xoá."));
                     }
                 });
                 row.col(|ui| {
-                    let (txt, c) = if x.enabled { (t("Bật"), kit::GREEN) } else { (t("Tắt"), p.fg3) };
+                    let (txt, c) = if x.enabled { (t("Bật"), kit::ok_text(p)) } else { (t("Tắt"), p.fg3) };
                     ui.label(RichText::new(txt).size(12.0).color(c));
                 });
                 row.col(|ui| match startup_running(x, procs) {
@@ -2421,7 +2432,7 @@ impl State {
                 }
                 row.col(|ui| {
                     ui.add_space(4.0);
-                    let col = if x.exe_exists || x.exe.is_empty() { p.fg3 } else { kit::RED };
+                    let col = if x.exe_exists || x.exe.is_empty() { p.fg3 } else { kit::bad_text(p) };
                     let r = ui.add(egui::Label::new(RichText::new(&x.command).monospace().size(11.5).color(col)).truncate().selectable(false));
                     if !x.exe_exists && !x.exe.is_empty() {
                         r.on_hover_text(tf(format!("Không tìm thấy tệp: {}", x.exe)));
@@ -2511,7 +2522,7 @@ impl State {
             });
             ui.add_space(10.0);
             if let Some(why) = c.refuse {
-                ui.label(RichText::new(t(why)).color(kit::RED));
+                ui.label(RichText::new(t(why)).color(kit::bad_text(p)));
             } else if !alive {
                 ui.label(RichText::new(t("Tiến trình này đã thoát.")).color(p.fg2));
             } else {
@@ -2519,13 +2530,12 @@ impl State {
             }
             if let Some(e) = &c.err {
                 ui.add_space(4.0);
-                ui.label(RichText::new(e).color(kit::RED));
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if c.refuse.is_none() && alive {
-                    let b = egui::Button::new(RichText::new(t("Dừng tiến trình")).color(Color32::WHITE)).fill(kit::RED).min_size(egui::vec2(0.0, 30.0)).corner_radius(7);
-                    if ui.add(b).clicked() {
+                    if kit::danger_btn(ui, p, "stop", t("Dừng tiến trình")).clicked() {
                         answer = Some(true);
                     }
                 }
@@ -2570,7 +2580,7 @@ enum MenuAct {
 }
 
 /// The right-click menu of a process row; copies happen here, other actions are returned.
-fn proc_menu(ui: &mut egui::Ui, x: &Proc) -> Option<MenuAct> {
+fn proc_menu(ui: &mut egui::Ui, p: &Palette, x: &Proc) -> Option<MenuAct> {
     let mut act = None;
     if ui.button(t("Sao chép tên")).clicked() {
         ui.ctx().copy_text(x.name.clone());
@@ -2596,7 +2606,7 @@ fn proc_menu(ui: &mut egui::Ui, x: &Proc) -> Option<MenuAct> {
         act = Some(MenuAct::Ports);
         ui.close();
     }
-    if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::RED)).clicked() {
+    if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::bad_text(p))).clicked() {
         act = Some(MenuAct::End);
         ui.close();
     }

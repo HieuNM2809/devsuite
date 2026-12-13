@@ -2576,10 +2576,10 @@ impl State {
                 ui.label(RichText::new(tf(format!("{} mã sẽ bị xoá. Không thể hoàn tác.", self.history.len()))).color(p.fg2));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                    if kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.add(egui::Button::new(t("Huỷ")).min_size(Vec2::new(0.0, 30.0))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(false);
                     }
                 });
@@ -3038,7 +3038,7 @@ impl State {
                         .margin(egui::Margin::symmetric(8, 6)),
                 );
                 let n = self.text.len();
-                let color = if n > max { egui::Color32::from_rgb(0xd1, 0x24, 0x2f) } else { p.fg3 };
+                let color = if n > max { kit::bad_text(p) } else { p.fg3 };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tf(format!("{n} / {max} byte"))).size(11.5).color(color));
                     if !self.text.is_empty() {
@@ -3367,7 +3367,7 @@ impl State {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tf(format!("{} mã", lines.len()))).size(11.5).color(p.fg3));
             if too_long > 0 {
-                ui.label(RichText::new(tf(format!("· {too_long} dòng quá dài sẽ bị bỏ qua"))).size(11.5).color(kit::RED));
+                ui.label(RichText::new(tf(format!("· {too_long} dòng quá dài sẽ bị bỏ qua"))).size(11.5).color(kit::bad_text(p)));
             }
             if !self.batch_text.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

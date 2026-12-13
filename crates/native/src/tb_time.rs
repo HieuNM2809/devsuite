@@ -281,6 +281,14 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
 }
 
 /// A status line: a coloured icon and a text.
+/// Wakes the page after `after` so a clock on it moves, but not while the window is minimised:
+/// nothing is seen then, and restoring the window repaints it anyway.
+fn clock_tick(ctx: &egui::Context, after: std::time::Duration) {
+    if !ctx.input(|i| i.viewport().minimized == Some(true)) {
+        ctx.request_repaint_after(after);
+    }
+}
+
 fn status(ui: &mut egui::Ui, icon: &str, color: Color32, text: &str) {
     ui.horizontal_wrapped(|ui| {
         crate::icons::show(ui, icon, 14.0, color);
@@ -333,7 +341,7 @@ fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
 /// The "add a city" button and its menu: a search field (name or offset, Enter adds the first
 /// match) over the cities not in `taken`. Returns the id of the city picked.
 fn city_picker(ui: &mut egui::Ui, p: &Palette, id: &str, filter: &mut String, taken: &[String], when: DateTime<Utc>, en: bool) -> Option<String> {
-    let pid = egui::Id::new(("tb-time-city-picker", id));
+    let pid = egui::Id::unique(("tb-time-city-picker", id));
     let was_open = egui::Popup::is_id_open(ui.ctx(), pid);
     let resp = kit::btn(ui, p, "plus", t("Thêm thành phố…"));
     if resp.clicked() && !was_open {
@@ -440,7 +448,7 @@ impl State {
         let now = Utc::now();
         let zone = self.s.zone;
         // Wake up just after the next whole second, so the clock ticks on time.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1005 - now.timestamp_subsec_millis().min(1000) as u64));
+        clock_tick(ui.ctx(), std::time::Duration::from_millis(1005 - now.timestamp_subsec_millis().min(1000) as u64));
         card(ui, p, |ui| {
             head(ui, p, t("Bây giờ"), |_| {});
             let z = in_zone(now, zone);
@@ -482,8 +490,8 @@ impl State {
                 return;
             }
             match parse_instant(&self.input, now, zone) {
-                Ok((_, src)) => status(ui, "ok", kit::GREEN, &tf(format!("Đã nhận dạng: {}", src.label(en)))),
-                Err(e) => status(ui, "alert", kit::RED, parse_error_text(e, en)),
+                Ok((_, src)) => status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {}", src.label(en)))),
+                Err(e) => status(ui, "alert", kit::bad_text(p), parse_error_text(e, en)),
             }
         });
 
@@ -660,9 +668,9 @@ impl State {
                     if self.add_dur.trim().is_empty() {
                         status(ui, "info", p.fg3, t("Đơn vị: y (năm), mo (tháng), w (tuần), d (ngày), h (giờ), m (phút), s (giây), ms; hoặc ISO 8601 như P1DT2H."));
                     } else if terms.is_none() {
-                        status(ui, "alert", kit::RED, t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
+                        status(ui, "alert", kit::bad_text(p), t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
                     } else {
-                        status(ui, "ok", kit::GREEN, t("Năm và tháng cộng theo lịch (31/01 + 1 tháng = 28 hoặc 29/02), phần còn lại cộng đúng số giây."));
+                        status(ui, "ok", kit::ok_text(p), t("Năm và tháng cộng theo lịch (31/01 + 1 tháng = 28 hoặc 29/02), phần còn lại cộng đúng số giây."));
                     }
                     if terms.as_deref().and_then(whole_days).is_some() {
                         ui.checkbox(&mut self.s.vn_holidays, t("Ngày làm việc: trừ ngày lễ Việt Nam"));
@@ -691,13 +699,13 @@ impl State {
                             kv(ui, p, k, v);
                         }
                     }
-                    None => status(ui, "alert", kit::RED, t("Kết quả nằm ngoài khoảng ngày giờ hợp lệ.")),
+                    None => status(ui, "alert", kit::bad_text(p), t("Kết quả nằm ngoài khoảng ngày giờ hợp lệ.")),
                 });
             }
             DiffMode::Format => self.format_ui(ui, p, en),
         }
         if [&self.diff_a, &self.diff_b, &self.add_base].iter().any(|s| s.trim().eq_ignore_ascii_case("now")) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            clock_tick(ui.ctx(), std::time::Duration::from_secs(1));
         }
     }
 
@@ -716,7 +724,7 @@ impl State {
             if self.fmt_in.trim().is_empty() {
                 status(ui, "info", p.fg3, t("Số giây (90, 1.5), đồng hồ (1:02:03, 02:03), đơn vị (1d 2h 3m, 90 phút) hoặc ISO 8601 (PT1H30M)."));
             } else if parsed.is_none() {
-                status(ui, "alert", kit::RED, t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
+                status(ui, "alert", kit::bad_text(p), t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
             } else if parsed.is_some_and(|x| x.1) {
                 status(ui, "info", p.fg3, t("Năm tính là 365 ngày, tháng là 30 ngày."));
             }
@@ -853,7 +861,7 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
                     let (a, b) = runs[i];
-                    cell(ui, 64.0, RichText::new(tf(format!("{} giờ", b - a))).family(crate::theme::semibold()).color(kit::GREEN));
+                    cell(ui, 64.0, RichText::new(tf(format!("{} giờ", b - a))).family(crate::theme::semibold()).color(kit::ok_text(p)));
                     let w = (ui.available_width() - 32.0).max(40.0);
                     cell(ui, w, RichText::new(l).monospace().color(p.fg));
                     copy_btn(ui, p, l);
@@ -861,7 +869,7 @@ impl State {
             }
         });
         // The "now" marker moves.
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+        clock_tick(ui.ctx(), std::time::Duration::from_secs(30));
     }
 
     // ---- cron ----
@@ -909,13 +917,13 @@ impl State {
         let c = match parsed {
             Ok(c) => c,
             Err(e) => {
-                card(ui, p, |ui| status(ui, "alert", kit::RED, &e.text(en)));
+                card(ui, p, |ui| status(ui, "alert", kit::bad_text(p), &e.text(en)));
                 return;
             }
         };
         card(ui, p, |ui| {
             let fields = if c.has_seconds { t("Hợp lệ · 6 trường (có giây)") } else { t("Hợp lệ · 5 trường") };
-            status(ui, "ok", kit::GREEN, fields);
+            status(ui, "ok", kit::ok_text(p), fields);
             ui.add_space(4.0);
             let words = c.describe(en);
             ui.horizontal(|ui| {
@@ -1001,7 +1009,7 @@ impl State {
             }
         });
         // The relative times and the first run move with the clock.
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        clock_tick(ui.ctx(), std::time::Duration::from_secs(1));
     }
 
     // ---- generators ----
@@ -1084,7 +1092,7 @@ impl State {
             ui.add_space(6.0);
             let pool = self.s.pw.pool();
             if pool == 0 {
-                status(ui, "alert", kit::RED, t("Chọn ít nhất một nhóm ký tự."));
+                status(ui, "alert", kit::bad_text(p), t("Chọn ít nhất một nhóm ký tự."));
             } else {
                 strength_bar(ui, p, entropy_bits(pool, self.s.pw.len), pool, en);
             }
@@ -1156,7 +1164,7 @@ impl State {
                     v.len()
                 };
                 if n == 0 {
-                    status(ui, "alert", kit::RED, t("Bộ ký tự đang trống."));
+                    status(ui, "alert", kit::bad_text(p), t("Bộ ký tự đang trống."));
                 } else {
                     strength_bar(ui, p, entropy_bits(n, self.s.rand_len), n, en);
                 }
@@ -1203,7 +1211,7 @@ fn strength_bar(ui: &mut egui::Ui, p: &Palette, bits: f64, pool: usize, en: bool
             let seg = egui::Rect::from_min_size(egui::pos2(r.left() + i as f32 * (w + 3.0), r.top()), Vec2::new(w, r.height()));
             ui.painter().rect_filled(seg, 3.0, if i <= level { colors[level] } else { p.bg3 });
         }
-        ui.label(RichText::new(strength_label(level, en)).family(crate::theme::semibold()).color(colors[level]));
+        ui.label(RichText::new(strength_label(level, en)).family(crate::theme::semibold()).color(crate::theme::readable(colors[level], p.bg, p.fg, 4.5)));
         ui.label(RichText::new(tf(format!("≈ {} bit · {} ký tự khả dụng", bits.round() as i64, pool))).size(12.0).color(p.fg2));
     });
 }
@@ -1257,7 +1265,7 @@ fn parse_line(ui: &mut egui::Ui, p: &Palette, text: &str, now: DateTime<Utc>, zo
             Some(d)
         }
         Err(e) => {
-            status(ui, "alert", kit::RED, parse_error_text(e, en));
+            status(ui, "alert", kit::bad_text(p), parse_error_text(e, en));
             None
         }
     }
