@@ -805,6 +805,9 @@ pub fn percent_decode(s: &str, plus: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Schemes written without "//" whose rest is not a host.
+const OPAQUE_SCHEMES: [&str; 9] = ["javascript", "data", "vbscript", "mailto", "tel", "sms", "about", "blob", "urn"];
+
 /// Takes a URL apart without touching the network. A missing scheme is allowed ("example.com/a").
 pub fn parse_url(input: &str) -> Result<UrlParts, String> {
     let s = input.trim();
@@ -815,6 +818,16 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
         return Err(t("URL có ký tự điều khiển (xuống dòng, tab…)").to_string());
     }
     let mut u = UrlParts::default();
+    // "javascript:alert(1)", "mailto:a@b.c", "data:text/html,…": no "//" and no host; the rest
+    // is kept whole as the path (read as a host it would give nonsense like port "alert(1)").
+    if let Some((sc, body)) = s.split_once(':') {
+        let sc = sc.to_ascii_lowercase();
+        if OPAQUE_SCHEMES.contains(&sc.as_str()) && !body.starts_with("//") {
+            u.scheme = sc;
+            u.path = body.to_string();
+            return Ok(u);
+        }
+    }
     let mut rest = s;
     if let Some(i) = rest.find("://") {
         let sc = &rest[..i];
@@ -871,7 +884,8 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
         }
     }
     u.host = percent_decode(&u.host, false).trim_end_matches('.').to_lowercase();
-    if u.host.is_empty() {
+    // "file:///C:/x" has no host, and that is fine.
+    if u.host.is_empty() && u.scheme != "file" {
         return Err(t("URL không có tên máy").to_string());
     }
     Ok(u)
@@ -1033,7 +1047,13 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
         "http" | "ws" | "ftp" => out.push((Level::Warn, tf(format!("{}:// không mã hoá: dữ liệu đi trên mạng ở dạng đọc được", u.scheme)))),
         "https" | "wss" => out.push((Level::Ok, t("Kết nối mã hoá (TLS)").to_string())),
         "javascript" | "data" | "vbscript" | "file" => out.push((Level::Bad, tf(format!("Scheme {}: có thể chạy mã hoặc mở tệp cục bộ", u.scheme)))),
+        "mailto" | "tel" | "sms" => out.push((Level::Info, tf(format!("Liên kết {}: mở ứng dụng thư, gọi điện hoặc nhắn tin, không phải trang web", u.scheme)))),
         _ => {}
+    }
+    // Without a host (javascript:, mailto:, file:///…) the host checks below do not apply.
+    if host.is_empty() {
+        out.sort_by_key(|x| level_rank(x.0));
+        return out;
     }
     if let (Some(p), Some(d)) = (u.port, default_port(&u.scheme)) {
         if p == d {
@@ -1105,14 +1125,18 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
     if u.path.contains("//") || u.path.contains("/../") || u.path.ends_with("/..") {
         out.push((Level::Warn, t("Đường dẫn có // hoặc ../").to_string()));
     }
-    let rank = |l: Level| match l {
+    out.sort_by_key(|x| level_rank(x.0));
+    out
+}
+
+/// Worst first: Bad, Warn, Info, Ok.
+fn level_rank(l: Level) -> u8 {
+    match l {
         Level::Bad => 0,
         Level::Warn => 1,
         Level::Info => 2,
         Level::Ok => 3,
-    };
-    out.sort_by_key(|x| rank(x.0));
-    out
+    }
 }
 
 // ---------- saved inputs ----------
@@ -1538,12 +1562,14 @@ pub struct State {
     local_rx: Option<mpsc::Receiver<LocalInfo>>,
     local: Option<LocalInfo>,
     focus_once: bool,
+    /// The merge list before "clear" or "replace with result", for undo.
+    merge_undo: Option<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
-        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true }
+        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None }
     }
 }
 
@@ -1714,6 +1740,7 @@ impl State {
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
 
+        let tab_before = self.s.tab;
         egui::ScrollArea::vertical().id_salt("tb-net-body").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1729,7 +1756,9 @@ impl State {
                 }
             });
         });
-        self.focus_once = false;
+        // A tab switched from inside a page (URL → ports, adapter → CIDR) focuses its field on
+        // the next frame; clearing the flag outright here used to swallow that request.
+        self.focus_once = self.s.tab != tab_before;
 
         // Debounced: each change restarts the clock; the write happens off the UI thread once the
         // settings have been still for SAVE_DEBOUNCE.
@@ -2218,10 +2247,19 @@ impl State {
                 title(ui, t("Danh sách mạng"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.s.merge.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá danh sách")).clicked() {
-                        self.s.merge.clear();
+                        self.merge_undo = Some(std::mem::take(&mut self.s.merge));
                     }
                     if kit::btn(ui, p, "note", t("Ví dụ")).clicked() {
+                        if !self.s.merge.trim().is_empty() && self.s.merge != MERGE_SAMPLE {
+                            self.merge_undo = Some(self.s.merge.clone());
+                        }
                         self.s.merge = MERGE_SAMPLE.into();
+                    }
+                    if let Some(old) = self.merge_undo.clone() {
+                        if kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Trả lại danh sách trước lần xoá hoặc thay gần nhất")).clicked() {
+                            self.s.merge = old;
+                            self.merge_undo = None;
+                        }
                     }
                 });
             });
@@ -2234,6 +2272,10 @@ impl State {
             );
             if self.focus_once {
                 r.request_focus();
+            }
+            if r.changed() {
+                // Typing makes the list the user's again: an old undo would throw that away.
+                self.merge_undo = None;
             }
             hint(ui, p, t("Mỗi dòng một mạng (hoặc cách nhau bởi dấu phẩy): CIDR, địa chỉ đơn, địa chỉ + mặt nạ, hoặc khoảng \"đầu - cuối\". Dòng bắt đầu bằng # bị bỏ qua."));
         });
@@ -2265,8 +2307,10 @@ impl State {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
                     }
-                    if kit::btn(ui, p, "arrow-up", t("Thay danh sách")).on_hover_text(t("Thay danh sách ở trên bằng kết quả gộp")).clicked() {
-                        self.s.merge = merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n");
+                    let tip = if errs.is_empty() { t("Thay danh sách ở trên bằng kết quả gộp") } else { t("Thay danh sách ở trên bằng kết quả gộp (các dòng lỗi sẽ mất; có thể hoàn tác)") };
+                    if kit::btn(ui, p, "arrow-up", t("Thay danh sách")).on_hover_text(tip).clicked() {
+                        let new = merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n");
+                        self.merge_undo = Some(std::mem::replace(&mut self.s.merge, new));
                     }
                 });
             });
@@ -2353,13 +2397,16 @@ impl State {
         });
         let mut go_dns = false;
         let mut go_port = false;
+        let has_host = !u.host.is_empty();
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Các phần"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
-                    go_dns = kit::btn(ui, p, "search", t("Tra DNS")).on_hover_text(t("Phân giải tên máy này qua DNS (gửi truy vấn ra mạng)")).clicked();
-                });
+                if has_host {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
+                        go_dns = kit::btn(ui, p, "search", t("Tra DNS")).on_hover_text(t("Phân giải tên máy này qua DNS (gửi truy vấn ra mạng)")).clicked();
+                    });
+                }
             });
             if !u.scheme.is_empty() {
                 kv(ui, p, "Scheme", &u.scheme, None);
@@ -2367,23 +2414,26 @@ impl State {
             if !u.user.is_empty() {
                 kv(ui, p, t("Người dùng"), &u.user, Some(amber(p)));
             }
-            kv(ui, p, t("Tên máy"), &u.host, None);
-            if !u.host.is_ascii() {
-                if let Some(a) = host_to_ascii(&u.host) {
-                    kv(ui, p, t("Dạng ASCII (Punycode)"), &a, None);
+            if has_host {
+                kv(ui, p, t("Tên máy"), &u.host, None);
+                if !u.host.is_ascii() {
+                    if let Some(a) = host_to_ascii(&u.host) {
+                        kv(ui, p, t("Dạng ASCII (Punycode)"), &a, None);
+                    }
                 }
+                if let Some(ip) = obfuscated_v4(&u.host) {
+                    kv(ui, p, t("IP thật"), &ip.to_string(), Some(red(p)));
+                }
+                let port = match (u.port, default_port(&u.scheme)) {
+                    (Some(x), _) => x.to_string(),
+                    (None, Some(d)) => tf(format!("{d} (mặc định)")),
+                    (None, None) => "—".into(),
+                };
+                kv(ui, p, t("Cổng"), &port, None);
             }
-            if let Some(ip) = obfuscated_v4(&u.host) {
-                kv(ui, p, t("IP thật"), &ip.to_string(), Some(red(p)));
-            }
-            let port = match (u.port, default_port(&u.scheme)) {
-                (Some(x), _) => x.to_string(),
-                (None, Some(d)) => tf(format!("{d} (mặc định)")),
-                (None, None) => "—".into(),
-            };
-            kv(ui, p, t("Cổng"), &port, None);
             if !u.path.is_empty() {
-                kv(ui, p, t("Đường dẫn"), &percent_decode(&u.path, false), None);
+                let label = if has_host || u.scheme == "file" { t("Đường dẫn") } else { t("Nội dung") };
+                kv(ui, p, label, &percent_decode(&u.path, false), None);
             }
             for (k, v) in &u.query {
                 kv(ui, p, &format!("?{k}"), v, None);
@@ -2909,6 +2959,27 @@ mod tests {
         assert_eq!(parse_url("Example.com.").unwrap().host, "example.com");
         assert_eq!(percent_decode("%41%zz%4", false), "A%zz%4");
         assert_eq!(default_port("wss"), Some(443));
+    }
+
+    #[test]
+    fn urls_without_host() {
+        // Read as host:port these used to fail ("alert(1)" is not a port) or invent a user.
+        let u = parse_url("javascript:alert(1)").unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str()), ("javascript", "", "alert(1)"));
+        let u = parse_url("MAILTO:a@b.com?subject=hi").unwrap();
+        assert_eq!((u.scheme.as_str(), u.user.as_str(), u.has_password), ("mailto", "", false));
+        assert_eq!(u.path, "a@b.com?subject=hi");
+        let u = parse_url("file:///C:/x.txt").unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str()), ("file", "", "/C:/x.txt"));
+        assert!(parse_url("http:///x").is_err());
+        // A host that only looks like a scheme still parses as host:port.
+        assert_eq!(parse_url("localhost:8080").unwrap().port, Some(8080));
+        let lv = |s: &str| url_checks(&parse_url(s).unwrap());
+        let js = lv("javascript:alert(1)");
+        assert_eq!(js[0].0, Level::Bad, "{js:?}");
+        assert!(lv("data:text/html,<b>x</b>").iter().any(|c| c.0 == Level::Bad));
+        let mail = lv("mailto:a@b.com");
+        assert!(mail.iter().all(|c| c.0 == Level::Info), "{mail:?}");
     }
 
     #[test]

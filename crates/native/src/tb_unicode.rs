@@ -2089,13 +2089,31 @@ fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-tb-unicode.json")
 }
 
+fn shot_mode() -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
+}
+
+/// How long the options must stay unchanged before they are written (dragging the cut limit
+/// used to write the file on every frame).
+const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// When a change first seen at `since` is due to be saved: `None` if now, else how long to wait.
+fn save_wait(since: std::time::Instant, now: std::time::Instant) -> Option<std::time::Duration> {
+    let age = now.saturating_duration_since(since);
+    if age >= SAVE_DEBOUNCE { None } else { Some(SAVE_DEBOUNCE - age) }
+}
+
 fn load_opts() -> Opts {
+    // A screenshot run shows the defaults, not the user's settings.
+    if shot_mode() {
+        return Opts::default();
+    }
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Opts>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
 fn save_opts(o: &Opts) {
     // A screenshot run never writes the user's settings.
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    if shot_mode() {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
@@ -2202,6 +2220,8 @@ pub struct State {
     conf_cache: Option<(u64, Arc<(Vec<WordFlag>, String)>)>,
     /// The text compared with the input on the look-alike tab.
     cmp_b: String,
+    /// When the options last changed without being written yet (debounced save).
+    dirty_since: Option<std::time::Instant>,
 }
 
 impl Default for State {
@@ -2234,6 +2254,16 @@ impl Default for State {
             only_multi: false,
             conf_cache: None,
             cmp_b: String::new(),
+            dirty_since: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change still waiting out the save delay is written now, before the app exits.
+        if self.dirty_since.take().is_some() || self.o != self.saved_o {
+            save_opts(&self.o);
         }
     }
 }
@@ -2298,7 +2328,11 @@ impl State {
                 if self.o.tab != Tab::Lookup {
                     kit::tb_sep(ui, p);
                     if kit::btn(ui, p, "note", t("Ví dụ")).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
-                        self.undo = Some(std::mem::take(&mut self.input));
+                        // Nothing to undo when the box was empty (the button would bring back nothing).
+                        let old = std::mem::take(&mut self.input);
+                        if !old.is_empty() && old != SAMPLE {
+                            self.undo = Some(old);
+                        }
                         self.set_input(SAMPLE.to_string());
                     }
                     if !self.input.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá văn bản")).clicked() {
@@ -2347,9 +2381,20 @@ impl State {
             }
         });
 
+        // Debounced: each change restarts the clock; written once the options have been still.
+        let now = std::time::Instant::now();
         if self.o != self.saved_o {
             self.saved_o = self.o.clone();
-            save_opts(&self.o);
+            self.dirty_since = Some(now);
+        }
+        if let Some(since) = self.dirty_since {
+            match save_wait(since, now) {
+                None => {
+                    self.dirty_since = None;
+                    save_opts(&self.o);
+                }
+                Some(wait) => ctx.request_repaint_after(wait),
+            }
         }
     }
 
@@ -2451,6 +2496,7 @@ impl State {
                     kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", self.rows.len())));
                 }
                 ui.label(RichText::new(tf(format!("{} dòng", self.rows.len()))).size(12.0).color(p.fg3));
+                crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt (khi không gõ trong ô nhập):\n↑ / ↓: chọn dòng\nHome / End: dòng đầu / dòng cuối\nEnter: tra mã ký tự đang chọn\nBấm đúp một dòng: tra mã\nChuột phải: sao chép mã, tên, UTF-8"));
             });
         });
         ui.add_space(6.0);
@@ -2574,10 +2620,12 @@ impl State {
                 });
             }
         });
-        let key_ok = self.clean_cache.as_ref().is_some_and(|c| c.0 == self.an_gen && c.1 == self.o.clean);
+        // Keyed by the input's generation, not the analysis': while a big text is still being
+        // analysed, a result made from the older text would overwrite the newer edits on "apply".
+        let key_ok = self.clean_cache.as_ref().is_some_and(|c| c.0 == self.gen && c.1 == self.o.clean);
         if !key_ok {
             let r = clean(&self.input, &self.o.clean);
-            self.clean_cache = Some((self.an_gen, self.o.clean.clone(), Arc::new(r)));
+            self.clean_cache = Some((self.gen, self.o.clean.clone(), Arc::new(r)));
         }
         let res = self.clean_cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
         ui.add_space(8.0);
@@ -2658,7 +2706,7 @@ impl State {
             ui.label(RichText::new(help).size(12.0).color(p.fg3));
         });
         ui.add_space(8.0);
-        let ok = self.vn_cache.as_ref().is_some_and(|c| c.0 == self.an_gen && c.1 == self.o.vn && c.2 == self.o.dd);
+        let ok = self.vn_cache.as_ref().is_some_and(|c| c.0 == self.gen && c.1 == self.o.vn && c.2 == self.o.dd);
         if !ok {
             let out = match self.o.vn {
                 VnOut::Nfc => to_nfc(&self.input),
@@ -2666,7 +2714,7 @@ impl State {
                 VnOut::Plain => strip_diacritics(&self.input, self.o.dd),
                 VnOut::Slug => slug(&self.input),
             };
-            self.vn_cache = Some((self.an_gen, self.o.vn, self.o.dd, Arc::new(out)));
+            self.vn_cache = Some((self.gen, self.o.vn, self.o.dd, Arc::new(out)));
         }
         let out = self.vn_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default();
         let same = *out == self.input;
@@ -3808,6 +3856,15 @@ mod tests {
         assert_eq!(prev_char('\u{E000}'), Some('\u{D7FF}'));
         assert_eq!(prev_char('\0'), None);
         assert_eq!(next_char('\u{10FFFF}'), None);
+    }
+
+    #[test]
+    fn save_debounce_timing() {
+        let t0 = std::time::Instant::now();
+        assert_eq!(save_wait(t0, t0), Some(SAVE_DEBOUNCE));
+        assert_eq!(save_wait(t0, t0 + std::time::Duration::from_millis(300)), Some(SAVE_DEBOUNCE - std::time::Duration::from_millis(300)));
+        assert_eq!(save_wait(t0, t0 + SAVE_DEBOUNCE), None);
+        assert_eq!(save_wait(t0 + SAVE_DEBOUNCE, t0), Some(SAVE_DEBOUNCE));
     }
 
     #[test]

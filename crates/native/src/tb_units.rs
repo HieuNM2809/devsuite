@@ -596,6 +596,19 @@ pub fn fmt_duration(secs: f64) -> String {
         .join(" ")
 }
 
+/// The category `delta` places after `c` in the list, wrapping around at both ends.
+pub fn step_cat(c: Cat, delta: i32) -> Cat {
+    let n = CATS.len() as i32;
+    let i = CATS.iter().position(|&x| x == c).unwrap_or(0) as i32;
+    CATS[(i + delta).rem_euclid(n) as usize]
+}
+
+/// True for a temperature colder than absolute zero (0 K), which cannot exist.
+pub fn below_absolute_zero(cat: Cat, unit: usize, v: f64, css: &CssCtx) -> bool {
+    // A little slack, so -273.15 °C typed exactly is not flagged by rounding.
+    cat == Cat::Temp && to_base(cat, unit, v, css) < -1e-9
+}
+
 /// How long `bytes` take at `bps` bits per second.
 pub fn download_secs(bytes: f64, bps: f64) -> f64 {
     if bps <= 0.0 { f64::INFINITY } else { bytes * 8.0 / bps }
@@ -966,31 +979,36 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
-fn store_saved(s: &Saved) {
+/// Saves `s`: on a worker thread, or on this one when `wait` (the page is closing, so the
+/// write must land before the app exits).
+fn store_saved(s: &Saved, wait: bool) {
     // A screenshot run never writes the user's settings.
     if shot_mode() {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(s) {
-        save_in_background(saved_path(), text);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let path = saved_path();
+        if wait {
+            write_if_newest(&path, seq, &text);
+        } else {
+            std::thread::spawn(move || write_if_newest(&path, seq, &text));
+        }
     }
 }
 
-/// Saves run on their own thread; a write overtaken by a newer one is dropped, so an older
-/// save never lands after a newer one. Each write goes through a temp file and a rename.
+/// Every save takes a number; a write overtaken by a newer one is dropped, so an older save
+/// never lands after a newer one. Each write goes through a temp file and a rename.
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 
-fn save_in_background(path: PathBuf, text: String) {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if seq <= *last {
-            return;
-        }
-        *last = seq;
-        let _ = crate::theme::write_atomic(&path, &text);
-    });
+fn write_if_newest(path: &std::path::Path, seq: u64, text: &str) -> bool {
+    let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last {
+        return false;
+    }
+    *last = seq;
+    crate::theme::write_atomic(path, text).is_ok()
 }
 
 // ==== UI ====
@@ -1128,7 +1146,7 @@ impl State {
         self.dirty = Some(Instant::now());
     }
 
-    fn save_now(&mut self) {
+    fn save_now(&mut self, wait: bool) {
         self.dirty = None;
         let values = CATS
             .iter()
@@ -1148,7 +1166,7 @@ impl State {
             }),
             pins: self.pins.iter().map(pin_to_saved).collect(),
             history: self.history.clone(),
-        });
+        }, wait);
     }
 
     /// Pins a conversion and says so.
@@ -1202,10 +1220,24 @@ impl State {
         let ctx = ui.ctx().clone();
         if let Some(at) = self.dirty {
             if at.elapsed() >= Duration::from_millis(800) {
-                self.save_now();
+                self.save_now(false);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(850));
             }
+        }
+        // Alt+↑ / Alt+↓ step through the categories from anywhere on the page.
+        let step = ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown) {
+                1
+            } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
+                -1
+            } else {
+                0
+            }
+        });
+        if step != 0 {
+            self.cat = step_cat(self.cat, step);
+            self.touch();
         }
 
         self.toolbar(ui, p);
@@ -1261,7 +1293,7 @@ impl State {
                 if std::mem::take(&mut self.focus_quick) {
                     r.request_focus();
                 }
-                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô"));
+                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị"));
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.quick.clear();
                 }
@@ -1535,6 +1567,12 @@ impl State {
                 crate::icons::show(ui, "alert", 14.0, kit::RED);
                 ui.label(RichText::new(t("Không đọc được số. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3")).size(12.0).color(p.fg2));
             });
+        } else if src_value.is_some_and(|v| below_absolute_zero(cat, src.unit, v, &self.css)) {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 14.0, kit::RED);
+                ui.label(RichText::new(t("Lạnh hơn độ không tuyệt đối (0 K = −273,15 °C = −459,67 °F): nhiệt độ này không tồn tại.")).size(12.0).color(p.fg2));
+            });
         }
         if let Some(s) = new_src {
             self.src.insert(cat, s);
@@ -1675,9 +1713,49 @@ impl State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change still waiting out the save delay is written now, before the app exits.
+        if self.dirty.is_some() {
+            self.save_now(true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn category_steps_wrap() {
+        assert_eq!(step_cat(Cat::Data, 1), Cat::Rate);
+        assert_eq!(step_cat(Cat::Data, -1), Cat::Freq);
+        assert_eq!(step_cat(Cat::Freq, 1), Cat::Data);
+        assert_eq!(step_cat(Cat::Temp, 0), Cat::Temp);
+        // Every category is reached once going round.
+        let mut c = Cat::Data;
+        let mut seen = Vec::new();
+        for _ in 0..CATS.len() {
+            seen.push(c);
+            c = step_cat(c, 1);
+        }
+        assert_eq!(c, Cat::Data);
+        assert_eq!(seen, CATS.to_vec());
+    }
+
+    #[test]
+    fn absolute_zero() {
+        let c = css();
+        let (cel, fah, kel) = (idx(Cat::Temp, "°C"), idx(Cat::Temp, "°F"), idx(Cat::Temp, "K"));
+        assert!(below_absolute_zero(Cat::Temp, cel, -300.0, &c));
+        assert!(!below_absolute_zero(Cat::Temp, cel, -273.15, &c));
+        assert!(!below_absolute_zero(Cat::Temp, fah, -459.67, &c));
+        assert!(below_absolute_zero(Cat::Temp, fah, -460.0, &c));
+        assert!(below_absolute_zero(Cat::Temp, kel, -1.0, &c));
+        assert!(!below_absolute_zero(Cat::Temp, kel, 0.0, &c));
+        // Negative values elsewhere are fine.
+        assert!(!below_absolute_zero(Cat::Length, 0, -5.0, &c));
+    }
 
     fn css() -> CssCtx {
         CssCtx::default()
