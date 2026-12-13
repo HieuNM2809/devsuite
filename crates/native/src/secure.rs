@@ -22,7 +22,7 @@
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -302,6 +302,24 @@ fn auto_ask(asked: bool, no_prompt: bool, focused: bool, hello: Option<bool>) ->
     !asked && !no_prompt && focused && hello == Some(true)
 }
 
+/// How long after locking the screen keeps looking for native windows to hide: a dock request
+/// sent just before the lock (Arke waits up to ~20 s for its window) may still show one.
+const LOCK_WATCH: Duration = Duration::from_secs(30);
+
+/// When the lock screen needs its next frame without any input, `since` after it showed: soon
+/// while the Windows Hello check runs (its background answer does not wake the window), once a
+/// second during `LOCK_WATCH`, then never: nothing on the screen changes by itself (the time shown
+/// is when it locked, and the Windows Hello prompt wakes it when it answers).
+fn locked_wait(hello: Option<bool>, since: Duration) -> Option<Duration> {
+    if hello.is_none() {
+        Some(Duration::from_millis(250))
+    } else if since < LOCK_WATCH {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
 /// The lock screen and its timers.
 pub struct Lock {
     pub locked: bool,
@@ -442,8 +460,10 @@ impl Lock {
         }
         // Again every frame: Arke docks on its own thread and may show up after the lock.
         self.hidden.extend(os::hide_children());
-        // Sooner while the Windows Hello check is still out.
-        ctx.request_repaint_after(if hello_state().is_none() { Duration::from_millis(250) } else { Duration::from_secs(1) });
+        // Input, focus changes and the Windows Hello answer wake the screen by themselves.
+        if let Some(wait) = locked_wait(hello_state(), self.since.elapsed()) {
+            ctx.request_repaint_after(wait);
+        }
         match self.rx.as_ref().map(|r| r.try_recv()) {
             Some(Ok(Ok(Verdict::Verified))) => {
                 self.rx = None;
@@ -506,7 +526,7 @@ impl Lock {
                 }
                 if busy {
                     ui.add_space(10.0);
-                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    kit::spinner(ui, 16.0, p.accent);
                 }
                 if let Some(e) = &self.err {
                     ui.add_space(14.0);
@@ -515,7 +535,7 @@ impl Lock {
                 if avail.is_none() && !busy {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(12.0).color(p.fg3));
+                        kit::spinner(ui, 12.0, p.fg3);
                         ui.label(RichText::new(t("Đang kiểm tra Windows Hello…")).size(12.0).color(p.fg3));
                     });
                 }
@@ -779,7 +799,7 @@ fn write_tmp(to: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// Temporary file then rename: a crash or a full disk never leaves a half-written file.
 fn write_atomic(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = write_tmp(to, bytes)?;
-    std::fs::rename(&tmp, to).map_err(|e| {
+    crate::theme::replace_file(&tmp, to).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e
     })
@@ -846,6 +866,12 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
     items.push((data.join(HOSTS), HOSTS_BAK, true));
     items.push((strata.to_path_buf(), STRATA, true));
     for (src, name, secret) in items {
+        // A restore refuses files this big as not settings: backing one up would only make the
+        // whole backup impossible to restore.
+        if std::fs::metadata(&src).is_ok_and(|m| m.len() > MAX_FILE) {
+            skipped.push(name);
+            continue;
+        }
         let raw = match std::fs::read(&src) {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1069,8 +1095,9 @@ fn plan(src: &Path, data: &Path, strata: &Path) -> Result<Plan, String> {
 fn put_back(done: &[(PathBuf, Vec<u8>, String)], keep: Option<&Path>) {
     for (to, _, name) in done {
         match keep.map(|k| k.join(name)).filter(|k| k.is_file()) {
+            // Through a temp file too: a copy cut short would leave half a settings file.
             Some(k) => {
-                let _ = std::fs::copy(&k, to);
+                let _ = std::fs::read(&k).and_then(|b| write_atomic(to, &b));
             }
             None => {
                 let _ = std::fs::remove_file(to);
@@ -1112,7 +1139,7 @@ fn apply(plan: &Plan, keep_root: &Path) -> Result<Option<PathBuf>, String> {
         }
     }
     for (i, tmp) in tmps.iter().enumerate() {
-        if let Err(e) = std::fs::rename(tmp, &plan.writes[i].0) {
+        if let Err(e) = crate::theme::replace_file(tmp, &plan.writes[i].0) {
             tmps[i..].iter().for_each(|t| {
                 let _ = std::fs::remove_file(t);
             });
@@ -1326,7 +1353,7 @@ impl BackupPanel {
                 }
             });
             if self.listing.is_some() || making {
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                kit::spinner(ui, 14.0, p.accent);
             }
             if let Some(b) = self.list.first() {
                 ui.label(RichText::new(tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
@@ -1393,7 +1420,7 @@ impl BackupPanel {
                 _ if wait.is_some() => {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                        kit::spinner(ui, 14.0, p.accent);
                         ui.label(RichText::new(wait.unwrap_or_default()).size(12.5).color(p.fg2));
                     });
                 }
@@ -1409,12 +1436,10 @@ impl BackupPanel {
             }
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = if danger {
-                    egui::Button::new(RichText::new(t("Xoá")).color(Color32::WHITE)).fill(kit::RED).stroke(egui::Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0))
-                } else {
-                    kit::primary(t("Khôi phục và mở lại"), p).min_size(egui::vec2(0.0, 30.0))
-                };
-                if ui.add_enabled(ok, go).clicked() {
+                let go = ui
+                    .add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "trash", t("Xoá")) } else { kit::primary_btn(ui, p, "history", t("Khôi phục và mở lại")) })
+                    .inner;
+                if ok && go.clicked() {
                     act = 1;
                 }
                 ui.add_enabled_ui(!staging, |ui| {
@@ -1505,6 +1530,19 @@ mod tests {
         let b = std::env::temp_dir().join(format!("devsuite-bk-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&b);
         b
+    }
+
+    #[test]
+    fn lock_screen_sleeps_once_nothing_can_change() {
+        // The Windows Hello check is out: look often, whatever the time.
+        assert_eq!(locked_wait(None, Duration::ZERO), Some(Duration::from_millis(250)));
+        assert_eq!(locked_wait(None, Duration::from_secs(600)), Some(Duration::from_millis(250)));
+        // Just locked: watch for a late native window once a second.
+        assert_eq!(locked_wait(Some(true), Duration::from_secs(2)), Some(Duration::from_secs(1)));
+        assert_eq!(locked_wait(Some(false), Duration::from_secs(29)), Some(Duration::from_secs(1)));
+        // Then only input and the Windows Hello answer wake it.
+        assert_eq!(locked_wait(Some(true), LOCK_WATCH), None);
+        assert_eq!(locked_wait(Some(false), Duration::from_secs(3600)), None);
     }
 
     #[test]
