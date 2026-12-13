@@ -2,7 +2,8 @@
 //!
 //! Notes: a list (pinned first, then the latest edit), search across titles, contents and tags
 //! that ignores case and Vietnamese marks ("#tag" and the tag chips filter by tag), a Markdown
-//! editor with a rendered view whose checkboxes can be ticked, and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
+//! editor with a rendered view whose checkboxes can be ticked and whose `[[title]]` links open (or
+//! create) another note, backlinks, a sort menu (latest edit / newest / title), and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
 //! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
 //! to "Thùng rác", where they can be restored or emptied for good (after a confirmation).
 //!
@@ -99,6 +100,43 @@ pub struct TrashItem {
     pub item: Trashed,
 }
 
+/// The order of the note list (pinned notes always come first).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteSort {
+    /// Latest edit first.
+    #[default]
+    Updated,
+    /// Newest first.
+    Created,
+    /// A to Z, marks ignored.
+    Title,
+}
+
+impl NoteSort {
+    fn label(self) -> &'static str {
+        match self {
+            NoteSort::Updated => t("Sửa gần nhất"),
+            NoteSort::Created => t("Tạo gần nhất"),
+            NoteSort::Title => t("Tiêu đề A–Z"),
+        }
+    }
+}
+
+/// Note ids in list order: pinned first, then by `sort`.
+pub fn sort_notes(notes: &[Note], sort: NoteSort) -> Vec<u64> {
+    let mut v: Vec<(&Note, String)> = notes.iter().map(|n| (n, if sort == NoteSort::Title { fold(&display_title(n)) } else { String::new() })).collect();
+    v.sort_by(|(a, ka), (b, kb)| {
+        let by = match sort {
+            NoteSort::Updated => b.updated.cmp(&a.updated),
+            NoteSort::Created => b.created.cmp(&a.created),
+            NoteSort::Title => ka.cmp(kb),
+        };
+        b.pinned.cmp(&a.pinned).then(by).then(b.id.cmp(&a.id))
+    });
+    v.into_iter().map(|(n, _)| n.id).collect()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Data {
@@ -107,6 +145,7 @@ pub struct Data {
     pub tasks: Vec<Task>,
     pub trash: Vec<TrashItem>,
     pub next_id: u64,
+    pub sort: NoteSort,
 }
 
 impl Data {
@@ -651,7 +690,98 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
     if !spans.is_empty() {
         out.push(Blk::Para(take(&mut spans), false));
     }
+    wiki_blocks(out)
+}
+
+/// Splits text at `[[title]]` links: (text, None) pieces and (shown title, Some(title)) links.
+/// A link needs a non-empty title on one line without brackets.
+pub fn split_wiki(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = vec![];
+    let mut rest = text;
+    let mut plain = String::new();
+    while let Some(s) = rest.find("[[") {
+        let after = &rest[s + 2..];
+        let Some(e) = after.find("]]") else { break };
+        let inner = &after[..e];
+        if inner.trim().is_empty() || inner.contains(['[', ']', '\n']) {
+            // Not a link: keep "[" and look again from the next char.
+            plain.push_str(&rest[..s + 1]);
+            rest = &rest[s + 1..];
+            continue;
+        }
+        plain.push_str(&rest[..s]);
+        if !plain.is_empty() {
+            out.push((std::mem::take(&mut plain), None));
+        }
+        out.push((inner.trim().to_string(), Some(inner.trim().to_string())));
+        rest = &after[e + 2..];
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        out.push((plain, None));
+    }
     out
+}
+
+/// The titles a body links to with `[[title]]`, each once (marks and case ignored).
+pub fn wiki_targets(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for (_, l) in split_wiki(body) {
+        if let Some(l) = l {
+            if !out.iter().any(|x| fold(x) == fold(&l)) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+/// The note a `[[title]]` link opens: same shown title, marks and case ignored.
+pub fn find_note(notes: &[Note], title: &str) -> Option<u64> {
+    let want = fold(title.trim());
+    notes.iter().find(|n| fold(&display_title(n)) == want).map(|n| n.id)
+}
+
+/// Notes (other than `id`) whose body links to note `id`, in list order of `notes`.
+pub fn backlinks(notes: &[Note], id: u64) -> Vec<u64> {
+    let Some(me) = notes.iter().find(|n| n.id == id) else { return vec![] };
+    let mine = fold(&display_title(me));
+    notes.iter().filter(|n| n.id != id && wiki_targets(&n.body).iter().any(|t| fold(t) == mine)).map(|n| n.id).collect()
+}
+
+/// Joins neighbouring plain spans of the same style (the Markdown reader splits text at
+/// brackets), then turns `[[title]]` into links to "note:title".
+fn wiki_spans(spans: Vec<Span>) -> Vec<Span> {
+    let mut merged: Vec<Span> = vec![];
+    for s in spans {
+        match merged.last_mut() {
+            Some(l) if !l.code && !s.code && l.link.is_none() && s.link.is_none() && l.strong == s.strong && l.italic == s.italic && l.strike == s.strike => l.text.push_str(&s.text),
+            _ => merged.push(s),
+        }
+    }
+    let mut out = vec![];
+    for s in merged {
+        if s.code || s.link.is_some() || !s.text.contains("[[") {
+            out.push(s);
+            continue;
+        }
+        for (text, link) in split_wiki(&s.text) {
+            out.push(Span { text, link: link.map(|l| format!("note:{l}")), ..s.clone() });
+        }
+    }
+    out
+}
+
+fn wiki_blocks(blocks: Vec<Blk>) -> Vec<Blk> {
+    blocks
+        .into_iter()
+        .map(|b| match b {
+            Blk::Heading(l, s) => Blk::Heading(l, wiki_spans(s)),
+            Blk::Para(s, q) => Blk::Para(wiki_spans(s), q),
+            Blk::Item(d, m, s) => Blk::Item(d, m, wiki_spans(s)),
+            other => other,
+        })
+        .collect()
 }
 
 /// Ticks or unticks the checkbox whose mark is at byte `off` ("[ ]" ↔ "[x]").
@@ -669,8 +799,14 @@ pub fn toggle_task(text: &mut String, off: usize) -> bool {
     true
 }
 
+/// `[[title]]` links in the rendered view: which titles exist, and the one clicked.
+struct Links<'a> {
+    exists: &'a dyn Fn(&str) -> bool,
+    open: Option<String>,
+}
+
 /// Draws the rendered note. Returns the checkbox offset to toggle, if one was clicked.
-fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
+fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Option<usize> {
     let mut toggle = None;
     for (i, b) in blocks.iter().enumerate() {
         match b {
@@ -682,7 +818,7 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
                     3 => 16.0,
                     _ => 14.5,
                 };
-                spans_ui(ui, p, s, size, true);
+                spans_ui(ui, p, lk, s, size, true);
                 if *l <= 2 {
                     let y = ui.cursor().top() + 2.0;
                     ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
@@ -694,12 +830,12 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
                 if *quote {
                     let r = ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.vertical(|ui| spans_ui(ui, p, s, 14.0, false));
+                        ui.vertical(|ui| spans_ui(ui, p, lk, s, 14.0, false));
                     });
                     let rr = r.response.rect;
                     ui.painter().rect_filled(egui::Rect::from_min_size(rr.min, egui::vec2(3.0, rr.height())), 1.5, p.border);
                 } else {
-                    spans_ui(ui, p, s, 14.0, false);
+                    spans_ui(ui, p, lk, s, 14.0, false);
                 }
                 ui.add_space(6.0);
             }
@@ -733,10 +869,10 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
                             let s: Vec<Span> = s.iter().map(|x| Span { strike: true, ..x.clone() }).collect();
                             ui.scope(|ui| {
                                 ui.visuals_mut().override_text_color = Some(p.fg3);
-                                spans_ui(ui, p, &s, 14.0, false);
+                                spans_ui(ui, p, lk, &s, 14.0, false);
                             });
                         } else {
-                            spans_ui(ui, p, s, 14.0, false);
+                            spans_ui(ui, p, lk, s, 14.0, false);
                         }
                     });
                 });
@@ -770,7 +906,7 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk]) -> Option<usize> {
     toggle
 }
 
-fn spans_ui(ui: &mut egui::Ui, p: &Palette, spans: &[Span], size: f32, heading: bool) {
+fn spans_ui(ui: &mut egui::Ui, p: &Palette, lk: &mut Links, spans: &[Span], size: f32, heading: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
         for s in spans {
@@ -790,6 +926,15 @@ fn spans_ui(ui: &mut egui::Ui, p: &Palette, spans: &[Span], size: f32, heading: 
                 rt = rt.color(p.fg);
             }
             match &s.link {
+                Some(url) if url.starts_with("note:") => {
+                    let title = &url[5..];
+                    let found = (lk.exists)(title);
+                    let rt = if found { rt.color(p.accent) } else { rt.color(p.fg3).italics() };
+                    let tip = if found { tf(format!("Mở ghi chú \"{}\"", title)) } else { tf(format!("Chưa có ghi chú \"{}\" — bấm để tạo", title)) };
+                    if ui.link(rt).on_hover_text(tip).clicked() {
+                        lk.open = Some(title.to_string());
+                    }
+                }
                 Some(url) => {
                     let r = ui.link(rt.color(p.accent)).on_hover_text(url);
                     if r.clicked() && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
@@ -1006,11 +1151,9 @@ impl State {
         self.saving = saver.send(self.path.clone(), text);
     }
 
-    /// Note ids in list order: pinned first, then the latest edit.
+    /// Note ids in list order: pinned first, then by the chosen sort.
     fn sorted_notes(&self) -> Vec<u64> {
-        let mut v: Vec<&Note> = self.data.notes.iter().collect();
-        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)).then(b.id.cmp(&a.id)));
-        v.into_iter().map(|n| n.id).collect()
+        sort_notes(&self.data.notes, self.data.sort)
     }
 
     fn note_idx(&self, id: Option<u64>) -> Option<usize> {
@@ -1045,6 +1188,22 @@ impl State {
         self.focus_title = true;
         self.narrow_editor = true;
         self.touch(ctx);
+    }
+
+    /// A clicked [[title]] link: opens that note, or makes a new one with that title.
+    fn open_link(&mut self, ctx: &egui::Context, title: &str) {
+        if let Some(id) = find_note(&self.data.notes, title) {
+            self.select(Some(id));
+            self.narrow_editor = true;
+            return;
+        }
+        self.new_note(ctx);
+        if let Some(i) = self.note_idx(self.sel) {
+            self.data.notes[i].title = title.trim().to_string();
+        }
+        self.focus_title = false;
+        self.rendered = false;
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã tạo ghi chú \"{}\"", title.trim())));
     }
 
     fn delete_note(&mut self, ctx: &egui::Context, id: u64) {
@@ -1138,7 +1297,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xóa tìm kiếm"));
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xóa tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -1264,14 +1423,37 @@ impl State {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
             ui.set_width(width - 16.0);
             let id = egui::Id::NULL.with("tb-notes-search");
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .id(id)
-                    .hint_text(t("Tìm ghi chú… (Ctrl+F)"))
-                    .desired_width(f32::INFINITY)
-                    .min_size(egui::vec2(0.0, 30.0))
-                    .align(egui::Align2::LEFT_CENTER),
-            );
+            let r = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = kit::icon_btn_on(ui, p, "sort", &tf(format!("Sắp xếp: {}", self.data.sort.label())), self.data.sort != NoteSort::Updated);
+                        egui::Popup::menu(&b).show(|ui| {
+                            for s in [NoteSort::Updated, NoteSort::Created, NoteSort::Title] {
+                                if ui.selectable_label(self.data.sort == s, s.label()).clicked() {
+                                    if self.data.sort != s {
+                                        self.data.sort = s;
+                                        self.touch(&ctx);
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .id(id)
+                                    .hint_text(t("Tìm ghi chú… (Ctrl+F)"))
+                                    .desired_width(ui.available_width())
+                                    .min_size(egui::vec2(0.0, 30.0))
+                                    .align(egui::Align2::LEFT_CENTER),
+                            )
+                        })
+                        .inner
+                    })
+                    .inner
+                })
+                .inner;
             if self.focus_search {
                 self.focus_search = false;
                 r.request_focus();
@@ -1362,7 +1544,7 @@ impl State {
                     icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 6.0, row.top() + 14.0), Vec2::splat(12.0)), "pin", 12.0, p.accent);
                     right -= 16.0;
                 }
-                let stamp = when(n.updated, now);
+                let stamp = when(if self.data.sort == NoteSort::Created { n.created } else { n.updated }, now);
                 let sw = ui.fonts_mut(|f| f.layout_no_wrap(stamp.clone(), egui::FontId::proportional(11.0), p.fg3).size().x);
                 ui.painter().text(egui::pos2(right, row.top() + 14.0), egui::Align2::RIGHT_CENTER, &stamp, egui::FontId::proportional(11.0), p.fg3);
                 let title = kit::elide(ui, &display_title(n), (right - sw - 8.0 - x).max(0.0), 13.0);
@@ -1414,6 +1596,9 @@ impl State {
         let Some(idx) = self.note_idx(self.sel) else { return };
         let mut changed = false;
         let mut delete = false;
+        let mut open_link: Option<String> = None;
+        let mut open_back: Option<u64> = None;
+        let back = backlinks(&self.data.notes, self.data.notes[idx].id);
         // Header: back (narrow), title, view switch, pin, copy, delete.
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1484,6 +1669,8 @@ impl State {
                     self.data.notes[idx].tags.remove(k);
                     changed = true;
                 }
+                // Before the edit: Backspace may have just removed the field's last char.
+                let was_empty = self.tag_input.is_empty();
                 let r = ui.add(egui::TextEdit::singleline(&mut self.tag_input).id(egui::Id::NULL.with("tb-notes-tag")).hint_text(t("+ thẻ")).desired_width(110.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || self.tag_input.contains([',', ' ']) {
@@ -1495,17 +1682,35 @@ impl State {
                         r.request_focus();
                     }
                 }
-                if r.has_focus() && self.tag_input.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && self.data.notes[idx].tags.pop().is_some() {
+                if r.has_focus() && was_empty && self.tag_input.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && self.data.notes[idx].tags.pop().is_some() {
                     changed = true;
                 }
                 r.on_hover_text(t("Thêm thẻ: gõ rồi Enter, dấu phẩy hoặc khoảng trắng. Backspace khi trống để bỏ thẻ cuối."));
             });
+            // Notes linking here with [[title]].
+            if !back.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.label(RichText::new(t("Liên kết đến đây:")).size(11.5).color(p.fg3));
+                    for id in back.iter().take(12) {
+                        let Some(n) = self.data.notes.iter().find(|n| n.id == *id) else { continue };
+                        let name = kit::elide(ui, &display_title(n), 180.0, 11.5);
+                        if chip(ui, p, &name, p.fg2, t("Mở ghi chú này")).clicked() {
+                            open_back = Some(*id);
+                        }
+                    }
+                });
+            }
         });
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
 
         if self.rendered {
             let blocks = parse_md(&self.data.notes[idx].body);
+            let titles: Vec<String> = self.data.notes.iter().map(|n| fold(&display_title(n))).collect();
+            let exists = |t: &str| titles.contains(&fold(t.trim()));
+            let mut lk = Links { exists: &exists, open: None };
             let mut toggle = None;
             egui::ScrollArea::vertical().id_salt(("tb-notes-view", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
@@ -1513,7 +1718,7 @@ impl State {
                     if blocks.is_empty() {
                         ui.label(RichText::new(t("Ghi chú trống. Chuyển sang Soạn để viết.")).color(p.fg3).italics());
                     }
-                    toggle = md_ui(ui, p, &blocks);
+                    toggle = md_ui(ui, p, &blocks, &mut lk);
                 });
             });
             if let Some(off) = toggle {
@@ -1521,6 +1726,7 @@ impl State {
                     changed = true;
                 }
             }
+            open_link = lk.open;
         } else {
             egui::ScrollArea::vertical().id_salt(("tb-notes-edit", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1530,7 +1736,7 @@ impl State {
                             .id(egui::Id::NULL.with("tb-notes-body"))
                             .font(egui::FontId::monospace(13.0))
                             .frame(egui::Frame::NONE)
-                            .hint_text(t("Viết bằng Markdown: # tiêu đề, - danh sách, - [ ] việc, **đậm**, *nghiêng*, `mã`, [liên kết](https://…)"))
+                            .hint_text(t("Viết bằng Markdown: # tiêu đề, - danh sách, - [ ] việc, **đậm**, *nghiêng*, `mã`, [liên kết](https://…), [[ghi chú khác]]"))
                             .desired_width(f32::INFINITY)
                             .min_size(egui::vec2(0.0, h))
                             .lock_focus(true),
@@ -1544,6 +1750,15 @@ impl State {
         if changed {
             self.data.notes[idx].updated = now_ms();
             self.touch(&ctx);
+        }
+        if let Some(title) = open_link.filter(|_| !delete) {
+            self.open_link(&ctx, &title);
+            return;
+        }
+        if let Some(id) = open_back.filter(|_| !delete) {
+            self.select(Some(id));
+            self.narrow_editor = true;
+            return;
         }
         if delete {
             let id = self.data.notes[idx].id;
@@ -2096,5 +2311,55 @@ mod tests {
         assert_eq!(when(at(2026, 12, 11, 9, 5), now), "Hôm qua");
         assert_eq!(when(at(2026, 3, 1, 9, 5), now), "01/03");
         assert_eq!(when(at(2025, 3, 1, 9, 5), now), "01/03/2025");
+    }
+
+    #[test]
+    fn sort_orders_keep_pinned_first() {
+        let mk = |id: u64, title: &str, created: i64, updated: i64, pinned: bool| Note { id, title: title.into(), created, updated, pinned, ..Default::default() };
+        let notes = vec![mk(1, "Bò", 10, 50, false), mk(2, "an", 30, 20, false), mk(3, "Cá", 20, 40, false), mk(4, "Zeta", 5, 5, true)];
+        assert_eq!(sort_notes(&notes, NoteSort::Updated), vec![4, 1, 3, 2]);
+        assert_eq!(sort_notes(&notes, NoteSort::Created), vec![4, 2, 3, 1]);
+        assert_eq!(sort_notes(&notes, NoteSort::Title), vec![4, 2, 1, 3], "marks and case ignored");
+        // Old files have no sort and load as "latest edit".
+        let d: Data = serde_json::from_str(r#"{"notes":[]}"#).unwrap();
+        assert_eq!(d.sort, NoteSort::Updated);
+        let d: Data = serde_json::from_str(r#"{"sort":"title"}"#).unwrap();
+        assert_eq!(d.sort, NoteSort::Title);
+    }
+
+    #[test]
+    fn wiki_links_split_find_and_backlink() {
+        assert_eq!(
+            split_wiki("xem [[Kế hoạch]] và [[ a ]]."),
+            vec![("xem ".to_string(), None), ("Kế hoạch".to_string(), Some("Kế hoạch".to_string())), (" và ".to_string(), None), ("a".to_string(), Some("a".to_string())), (".".to_string(), None)]
+        );
+        assert_eq!(split_wiki("[[ ]] [[a\nb]] [[x"), vec![("[[ ]] [[a\nb]] [[x".to_string(), None)]);
+        assert_eq!(split_wiki("[[[a]]"), vec![("[".to_string(), None), ("a".to_string(), Some("a".to_string()))]);
+        assert_eq!(wiki_targets("[[A]] [[a]] [[Ă]] [[b]]"), vec!["A".to_string(), "b".to_string()]);
+        let mut a = note("Kế hoạch", "");
+        a.id = 1;
+        let mut b = note("", "# Nhật ký\nxem [[ke hoach]]");
+        b.id = 2;
+        let mut c = note("C", "[[Không có]]");
+        c.id = 3;
+        let notes = vec![a, b, c];
+        assert_eq!(find_note(&notes, " KẾ HOẠCH "), Some(1));
+        assert_eq!(find_note(&notes, "nhat ky"), Some(2), "a title from the body counts");
+        assert_eq!(find_note(&notes, "Không có"), None);
+        assert_eq!(backlinks(&notes, 1), vec![2]);
+        assert!(backlinks(&notes, 2).is_empty());
+    }
+
+    #[test]
+    fn rendered_view_turns_wiki_links_into_note_links() {
+        let b = parse_md("Xem [[Kế hoạch]] nhé, và `[[mã]]` thì không.");
+        let Blk::Para(s, _) = &b[0] else { panic!("{:?}", b) };
+        let links: Vec<&str> = s.iter().filter_map(|x| x.link.as_deref()).collect();
+        assert_eq!(links, vec!["note:Kế hoạch"]);
+        assert!(s.iter().any(|x| x.link.is_some() && x.text == "Kế hoạch"));
+        assert!(s.iter().any(|x| x.code && x.text == "[[mã]]"));
+        let b = parse_md("- [ ] gọi [[Hiếu]]");
+        let Blk::Item(_, Marker::Task(false, _), s) = &b[0] else { panic!("{:?}", b) };
+        assert!(s.iter().any(|x| x.link.as_deref() == Some("note:Hiếu")));
     }
 }

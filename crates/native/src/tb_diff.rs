@@ -1,5 +1,5 @@
-//! Toolbox page "So sánh văn bản": two texts side by side or as one unified list, with word or
-//! character highlights inside changed lines, options to ignore whitespace / case / blank lines,
+//! Toolbox page "So sánh văn bản": two texts side by side or as one unified list, with word,
+//! character or automatic (characters for a lone changed line) highlights inside changed lines, clipboard paste into the empty side, options to ignore whitespace / case / blank lines,
 //! next / previous change, a minimap and a patch (unified diff) to copy or save.
 //!
 //! The diff runs on a worker thread (Myers, linear space, after dropping lines found on one side
@@ -588,6 +588,43 @@ pub mod engine {
         after.iter().for_each(|&k| push(b' ', k));
         out
     }
+
+    /// Whether side-by-side row `row` is a changed line on its own: a `Mod` row whose change
+    /// is just that one row (the "auto" highlight then goes down to characters).
+    pub fn single_line_change(d: &Diff, row: u32) -> bool {
+        if d.rows.get(row as usize).map(|r| r.kind) != Some(Kind::Mod) {
+            return false;
+        }
+        let k = d.blocks.partition_point(|b| b.end <= row);
+        d.blocks.get(k).is_some_and(|b| b.start <= row && b.end - b.start == 1)
+    }
+}
+
+/// How finely changed lines are highlighted.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+enum Gran {
+    Word,
+    /// Characters for a single changed line, words for longer changes.
+    #[default]
+    Auto,
+    Char,
+}
+
+impl Gran {
+    /// Whether row `row` of `d` is highlighted by characters.
+    fn chars(self, d: &Diff, row: u32) -> bool {
+        match self {
+            Gran::Word => false,
+            Gran::Char => true,
+            Gran::Auto => engine::single_line_change(d, row),
+        }
+    }
+}
+
+/// Which side clipboard text goes to: the left while it is empty, else the right.
+fn clipboard_side(left_empty: bool) -> bool {
+    !left_empty
 }
 
 // =============================================================================================
@@ -671,8 +708,10 @@ struct Saved {
     ws: bool,
     case: bool,
     blank: bool,
+    /// Older files: true = by character (read when `gran` is missing).
     chars: bool,
     fold: bool,
+    gran: Option<Gran>,
 }
 
 const ROW_H: f32 = 19.0;
@@ -695,7 +734,7 @@ pub struct State {
     right: Side,
     view: View,
     opts: Opts,
-    chars: bool,
+    gran: Gran,
     fold: bool,
     /// Bumped on every change of the texts or the options.
     gen: u64,
@@ -716,8 +755,9 @@ pub struct State {
     max_w: f32,
     /// Word / character ranges of changed rows on screen.
     intra: std::collections::HashMap<u32, (Vec<Range<usize>>, Vec<Range<usize>>)>,
-    /// Waiting for the clipboard text for one side (right?, since).
-    paste_into: Option<(bool, f64)>,
+    /// Waiting for the clipboard text for one side (right?, since, open the comparison when
+    /// both sides have text).
+    paste_into: Option<(bool, f64, bool)>,
     /// The editors' rects (file drop target).
     ed_rects: [Rect; 2],
     /// Asking before a reload throws away edits.
@@ -732,7 +772,7 @@ impl Default for State {
             right: Side::default(),
             view: s.view,
             opts: Opts { ws: s.ws, case: s.case, blank: s.blank },
-            chars: s.chars,
+            gran: s.gran.unwrap_or(if s.chars { Gran::Char } else { Gran::Auto }),
             fold: s.fold,
             gen: 0,
             edited_at: None,
@@ -937,7 +977,7 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.chars, fold: self.fold };
+        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran) };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -984,7 +1024,7 @@ impl State {
 
     /// Clipboard text asked for with the "Dán" button arrives as a paste event.
     fn take_paste(&mut self, ctx: &egui::Context, now: f64) {
-        let Some((right, since)) = self.paste_into else { return };
+        let Some((right, since, open)) = self.paste_into else { return };
         let got = ctx.input_mut(|i| {
             let mut got = None;
             i.events.retain(|e| match e {
@@ -998,12 +1038,43 @@ impl State {
         });
         if let Some(s) = got {
             self.paste_into = None;
+            if s.is_empty() {
+                kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có văn bản"));
+                return;
+            }
             self.side_mut(right).set(s, String::new(), None);
             self.touch();
+            if open {
+                let both = !self.left.text.is_empty() && !self.right.text.is_empty();
+                if both && self.view == View::Input {
+                    self.view = View::Side;
+                    self.scroll_to = Some(0.0);
+                    self.cur = None;
+                    self.save();
+                }
+                let msg = match (right, both) {
+                    (false, _) => t("Đã dán vào bên trái — dán lần nữa để điền bên phải"),
+                    (true, true) => t("Đã dán vào bên phải và so sánh"),
+                    (true, false) => t("Đã dán vào bên phải"),
+                };
+                kit::toast(ctx, kit::Kind::Ok, msg);
+            }
         } else if now - since > 1.5 {
             self.paste_into = None;
             kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có văn bản"));
         } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// "Từ bộ nhớ tạm" / Ctrl+Shift+V: the clipboard goes to the left while it is empty, else
+    /// to the right; with both sides filled the comparison opens.
+    fn paste_clipboard(&mut self, ctx: &egui::Context, now: f64) {
+        self.paste_into = Some((clipboard_side(self.left.text.is_empty()), now, true));
+        // Ctrl+Shift+V already brings a paste event this frame; the button has to ask for one.
+        self.take_paste(ctx, now);
+        if self.paste_into.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ctx.request_repaint();
         }
     }
@@ -1144,6 +1215,10 @@ impl State {
         if sc(Modifiers::NONE, Key::F5) {
             self.ask_reload(ctx);
         }
+        if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
+            let now = ctx.input(|i| i.time);
+            self.paste_clipboard(ctx, now);
+        }
     }
 
     /// The patch of the current change only.
@@ -1240,9 +1315,9 @@ impl State {
                 }
                 if self.view != View::Input {
                     kit::tb_sep(ui, p);
-                    let mut chars = self.chars;
-                    if kit::seg(ui, p, &mut chars, &[(false, t("Theo từ")), (true, t("Theo ký tự"))]) {
-                        self.chars = chars;
+                    let mut gran = self.gran;
+                    if kit::seg(ui, p, &mut gran, &[(Gran::Word, t("Theo từ")), (Gran::Auto, t("Tự động")), (Gran::Char, t("Theo ký tự"))]) {
+                        self.gran = gran;
                         self.intra.clear();
                         self.save();
                     }
@@ -1270,6 +1345,10 @@ impl State {
                 if kit::btn(ui, p, "swap", t("Đổi bên")).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
                     self.swap();
                 }
+                if kit::btn(ui, p, "import", t("Từ bộ nhớ tạm")).on_hover_text(t("Dán bộ nhớ tạm vào bên trái nếu đang trống, nếu không thì bên phải; đủ hai bên thì mở so sánh (Ctrl+Shift+V)")).clicked() {
+                    let now = ctx.input(|i| i.time);
+                    self.paste_clipboard(&ctx, now);
+                }
                 if self.left.path.is_some() || self.right.path.is_some() {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Tải lại tệp từ đĩa (F5)")).clicked() {
                         self.ask_reload(&ctx);
@@ -1295,7 +1374,7 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                     }
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nShift + lăn chuột — cuộn ngang"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
             });
         });
     }
@@ -1452,7 +1531,7 @@ impl State {
             self.pick(&ctx, right);
         }
         if paste {
-            self.paste_into = Some((right, now));
+            self.paste_into = Some((right, now, false));
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ctx.request_repaint();
         }
@@ -1469,16 +1548,22 @@ impl State {
         if self.left.text.is_empty() && self.right.text.is_empty() {
             let mut go_input = false;
             let mut open = false;
+            let mut clip = false;
             kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Nhập, mở hai tệp, hoặc thả hai tệp vào cửa sổ."), |ui| {
                 ui.horizontal(|ui| {
-                    let w = 260.0;
+                    let w = 400.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                     go_input = kit::btn(ui, p, "edit", t("Nhập văn bản")).clicked();
                     open = kit::btn(ui, p, "folder", t("Mở hai tệp…")).clicked();
+                    clip = kit::btn(ui, p, "import", t("Từ bộ nhớ tạm")).on_hover_text("Ctrl+Shift+V").clicked();
                 });
             });
             if go_input {
                 self.view = View::Input;
+            }
+            if clip {
+                let now = ctx.input(|i| i.time);
+                self.paste_clipboard(&ctx, now);
             }
             if open {
                 self.pick_two(&ctx);
@@ -1604,7 +1689,7 @@ impl State {
         }
         let r = d.rows[row as usize];
         let v = match (r.kind, r.l, r.r) {
-            (Kind::Mod, Some(l), Some(x)) => engine::intra(&d.left[l as usize], &d.right[x as usize], self.chars, d.opts),
+            (Kind::Mod, Some(l), Some(x)) => engine::intra(&d.left[l as usize], &d.right[x as usize], self.gran.chars(d, row), d.opts),
             _ => (Vec::new(), Vec::new()),
         };
         if self.intra.len() > 4000 {
@@ -1773,7 +1858,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::engine::*;
-    use super::{build_layout, Disp};
+    use super::{build_layout, clipboard_side, Disp, Gran, Saved};
+    use super::engine;
     use std::collections::HashSet;
 
     fn lcs_len(a: &[u32], b: &[u32]) -> usize {
@@ -1909,7 +1995,7 @@ mod tests {
         assert!(!d(a, b).blocks.is_empty());
         let x = diff_texts(a, b, Opts { blank: true, ..Default::default() });
         assert!(x.blocks.is_empty(), "{:?}", x.rows);
-        assert_eq!(kinds(&x), "=~=~~=");
+        assert_eq!(kinds(&x), "=*=**=");
         assert_eq!((x.added, x.removed), (0, 0));
         // A real change next to blank lines is still found, and blanks never pair with it.
         let x = diff_texts("a\n\nb\n", "a\nB\n\n", Opts { blank: true, ..Default::default() });
@@ -2058,5 +2144,37 @@ mod tests {
         let lay = build_layout(30, change, false, HashSet::new());
         assert_eq!(lay.disp.len(), 30);
         assert_eq!(lay.starts, vec![10]);
+    }
+
+    #[test]
+    fn auto_highlight_uses_chars_for_single_changed_lines_only() {
+        // Row 1 is a lone changed line; rows 3-4 are a two-line change.
+        let x = d("a\nfoo bar\nb\nc1\nc2\nz\n", "a\nfoo baz\nb\nC1\nC2\nz\n");
+        assert_eq!(kinds(&x), "=*=**=");
+        assert!(engine::single_line_change(&x, 1));
+        assert!(!engine::single_line_change(&x, 0), "unchanged row");
+        assert!(!engine::single_line_change(&x, 3) && !engine::single_line_change(&x, 4), "part of a longer change");
+        assert!(!engine::single_line_change(&x, 99));
+        // A lone added line is not a changed pair.
+        let y = d("a\n", "a\nb\n");
+        assert!(!engine::single_line_change(&y, 1));
+        assert!(Gran::Auto.chars(&x, 1) && !Gran::Auto.chars(&x, 3));
+        assert!(Gran::Char.chars(&x, 3) && !Gran::Word.chars(&x, 1));
+    }
+
+    #[test]
+    fn saved_settings_read_old_files() {
+        let old: Saved = serde_json::from_str(r#"{"view":"Side","chars":true}"#).unwrap();
+        assert_eq!(old.gran, None);
+        assert!(old.chars);
+        let new: Saved = serde_json::from_str(r#"{"gran":"auto"}"#).unwrap();
+        assert_eq!(new.gran, Some(Gran::Auto));
+        assert_eq!(Gran::default(), Gran::Auto);
+    }
+
+    #[test]
+    fn clipboard_fills_the_empty_left_first() {
+        assert!(!clipboard_side(true));
+        assert!(clipboard_side(false));
     }
 }

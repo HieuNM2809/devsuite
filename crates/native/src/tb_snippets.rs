@@ -1,8 +1,9 @@
 //! Toolbox page "Đoạn mã": a library of code snippets (title, folder, language, tags, description,
 //! code) with accent-insensitive search, folder / language / tag filters, language colours, a
 //! highlighted editor, one-click copy, `${name}` / `${name:default}` and VS Code style `${1:text}`
-//! placeholders filled in a small form before copying, JSON import / export, and atomic persistence
-//! in native-tb-snippets.json.
+//! placeholders filled in a small form before copying, a usage count with "recently used" /
+//! "most used" / title sorting, search matches highlighted in the code and the list, duplicate
+//! (Ctrl+D), JSON import / export, and atomic persistence in native-tb-snippets.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -32,11 +33,15 @@ pub struct Snippet {
     pub updated: i64,
     /// "" for none; "a/b" for a folder inside another.
     pub folder: String,
+    /// How many times it was copied.
+    pub uses: u32,
+    /// When it was last copied (Unix seconds, 0 = never).
+    pub last_used: i64,
 }
 
 impl Default for Snippet {
     fn default() -> Self {
-        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0, folder: String::new() }
+        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0, folder: String::new(), uses: 0, last_used: 0 }
     }
 }
 
@@ -349,6 +354,144 @@ pub fn filter_in(list: &[Snippet], query: &str, folder: Option<&str>, lang: Opti
     out.into_iter().map(|x| x.2).collect()
 }
 
+/// The order of the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SnipSort {
+    /// Title matches first while searching, then the latest change.
+    #[default]
+    Updated,
+    /// Last copied first; never copied ones after, by latest change.
+    Recent,
+    /// Copied most often first.
+    Uses,
+    /// A to Z, marks ignored.
+    Title,
+}
+
+impl SnipSort {
+    const ALL: [SnipSort; 4] = [SnipSort::Updated, SnipSort::Recent, SnipSort::Uses, SnipSort::Title];
+    fn label(self) -> &'static str {
+        match self {
+            SnipSort::Updated => t("Sửa gần nhất"),
+            SnipSort::Recent => t("Dùng gần đây"),
+            SnipSort::Uses => t("Dùng nhiều nhất"),
+            SnipSort::Title => t("Tiêu đề A–Z"),
+        }
+    }
+}
+
+/// Counts one copy of a snippet at `now` (Unix seconds).
+pub fn record_use(s: &mut Snippet, now: i64) {
+    s.uses = s.uses.saturating_add(1);
+    s.last_used = now;
+}
+
+/// Re-orders the indexes `filter_in` gave (stable: its order breaks ties).
+pub fn sort_view(list: &[Snippet], view: &mut [usize], sort: SnipSort) {
+    match sort {
+        SnipSort::Updated => {}
+        SnipSort::Recent => view.sort_by(|&a, &b| list[b].last_used.cmp(&list[a].last_used)),
+        SnipSort::Uses => view.sort_by(|&a, &b| list[b].uses.cmp(&list[a].uses).then(list[b].last_used.cmp(&list[a].last_used))),
+        SnipSort::Title => view.sort_by_cached_key(|&i| fold(&list[i].title)),
+    }
+}
+
+/// Byte ranges of `text` where a search word appears (marks and case ignored), sorted and
+/// merged.
+pub fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let ws: Vec<Vec<char>> = words(query).iter().map(|w| w.chars().collect()).collect();
+    if ws.is_empty() {
+        return Vec::new();
+    }
+    // Folded chars with the bytes they came from (combining marks join the char before).
+    let mut chars: Vec<char> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            if let Some(l) = spans.last_mut() {
+                l.1 = end;
+            }
+            continue;
+        }
+        chars.push(crate::palette::fold(c));
+        spans.push((i, end));
+    }
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for w in &ws {
+        let n = w.len();
+        let mut i = 0;
+        while n > 0 && i + n <= chars.len() {
+            if chars[i..i + n] == w[..] {
+                out.push(spans[i].0..spans[i + n - 1].1);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in out {
+        match merged.last_mut() {
+            Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// Gives the bytes in `ranges` of a laid-out text a background (search matches).
+pub fn mark_job(job: &mut egui::text::LayoutJob, ranges: &[std::ops::Range<usize>], bg: Color32) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(job.sections.len() + ranges.len() * 2);
+    for sec in job.sections.drain(..) {
+        let (start, end) = (sec.byte_range.start, sec.byte_range.end);
+        let mut pos = start;
+        let mut lead = sec.leading_space;
+        let mut push = |r: std::ops::Range<usize>, marked: bool, lead: &mut f32| {
+            let mut format = sec.format.clone();
+            if marked {
+                format.background = bg;
+            }
+            out.push(egui::text::LayoutSection { leading_space: std::mem::take(lead), byte_range: r, format });
+        };
+        for r in ranges.iter().filter(|r| r.end > start && r.start < end) {
+            let (a, b) = (r.start.max(pos), r.end.min(end));
+            if a >= b {
+                continue;
+            }
+            if a > pos {
+                push(pos..a, false, &mut lead);
+            }
+            push(a..b, true, &mut lead);
+            pos = b;
+        }
+        if pos < end {
+            push(pos..end, false, &mut lead);
+        }
+    }
+    job.sections = out;
+}
+
+/// The search match colour (a soft yellow that reads in light and dark themes).
+fn match_bg(p: &Palette) -> Color32 {
+    Color32::from_rgb(0xf2, 0xc9, 0x4c).gamma_multiply(if p.dark { 0.38 } else { 0.55 })
+}
+
+/// The line a list row shows: the first code line with a search match, else the first one.
+pub fn preview_line<'a>(code: &'a str, query: &str) -> &'a str {
+    let lines = || code.lines().map(str::trim).filter(|l| !l.is_empty());
+    if !words(query).is_empty() {
+        if let Some(l) = lines().find(|l| !match_ranges(l, query).is_empty()) {
+            return l;
+        }
+    }
+    lines().next().unwrap_or("")
+}
+
 // ---------- JSON ----------
 
 pub fn to_json(list: &[Snippet]) -> String {
@@ -468,6 +611,8 @@ fn starters() -> Vec<Snippet> {
             Some("sql") => "SQL".into(),
             _ => "PowerShell".into(),
         },
+        uses: 0,
+        last_used: 0,
     };
     let mut v = vec![
         mk(t("Hoàn tác commit cuối, giữ thay đổi"), Lang::Shell, &["git"], t("Bỏ commit gần nhất nhưng giữ nguyên các tệp đã sửa."), "git reset --soft HEAD~1"),
@@ -495,6 +640,7 @@ fn starters() -> Vec<Snippet> {
 // ---------- state ----------
 
 struct FillForm {
+    id: u64,
     title: String,
     code: String,
     fields: Vec<(Placeholder, String)>,
@@ -514,6 +660,7 @@ struct ViewKey {
     lang: Option<String>,
     tags: Vec<String>,
     folder: Option<String>,
+    sort: SnipSort,
 }
 
 pub struct State {
@@ -524,6 +671,7 @@ pub struct State {
     lang_filter: Option<String>,
     tag_filter: Vec<String>,
     folder_filter: Option<String>,
+    sort: SnipSort,
     /// The "new folder" field in the editor's folder menu.
     folder_input: String,
     /// Bumped on every change of the library: the filtered view is rebuilt when it moves.
@@ -558,6 +706,7 @@ impl Default for State {
             lang_filter: None,
             tag_filter: Vec::new(),
             folder_filter: None,
+            sort: SnipSort::Updated,
             folder_input: String::new(),
             rev: 0,
             view_key: None,
@@ -642,9 +791,10 @@ impl State {
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone() };
+        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone(), sort: self.sort };
         if self.view_key.as_ref() != Some(&key) {
             self.view = filter_in(&self.snippets, &self.query, self.folder_filter.as_deref(), self.lang_filter.as_deref(), &self.tag_filter);
+            sort_view(&self.snippets, &mut self.view, self.sort);
             self.view_key = Some(key);
         }
     }
@@ -673,6 +823,8 @@ impl State {
         s.id = self.next_id();
         s.title = format!("{}{}", s.title, t(" (bản sao)"));
         s.updated = now_ts();
+        s.uses = 0;
+        s.last_used = 0;
         self.selected = Some(s.id);
         self.snippets.push(s);
         self.focus_title = true;
@@ -689,6 +841,17 @@ impl State {
         self.selected = pos.and_then(|p| self.view.get(p.min(self.view.len().saturating_sub(1)))).map(|&v| self.snippets[v].id);
     }
 
+    /// Counts a copy of snippet `id` (usage count and "recently used" order).
+    fn record_use(&mut self, id: u64) {
+        let Some(i) = self.index_of(id) else { return };
+        record_use(&mut self.snippets[i], now_ts());
+        // Saved on the next frame (no edit pause to wait for); the order updates now.
+        self.rev += 1;
+        if self.dirty_at.is_none() {
+            self.dirty_at = Some(f64::NEG_INFINITY);
+        }
+    }
+
     /// Copies a snippet, or opens the fill form first when it has placeholders.
     fn copy(&mut self, ctx: &egui::Context, id: u64) {
         let Some(i) = self.index_of(id) else { return };
@@ -697,6 +860,7 @@ impl State {
         if ph.is_empty() {
             ctx.copy_text(fill(&s.code, &HashMap::new()));
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\"", display_title(&s.title))));
+            self.record_use(id);
             return;
         }
         let fields = ph
@@ -706,7 +870,7 @@ impl State {
                 (p, v)
             })
             .collect();
-        self.fill = Some(FillForm { title: s.title.clone(), code: s.code.clone(), fields, focus: true });
+        self.fill = Some(FillForm { id, title: s.title.clone(), code: s.code.clone(), fields, focus: true });
     }
 
     fn start_import(&mut self) {
@@ -843,6 +1007,12 @@ impl State {
         let search_id = egui::Id::NULL.with("tb-snip-search");
         let focused = ctx.memory(|m| m.focused());
         let free = focused.is_none() || focused == Some(search_id);
+        let dup = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D));
+        if dup {
+            if let Some(id) = self.selected {
+                self.duplicate(id, now);
+            }
+        }
         let (find, new, copy, up, down) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
@@ -1022,6 +1192,20 @@ impl State {
             let shown = self.view.len();
             let text = if shown == total { tf(format!("{} đoạn mã", total)) } else { tf(format!("{} / {} đoạn mã", shown, total)) };
             ui.label(RichText::new(text).size(11.5).color(p.fg3));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = kit::icon_btn_on(ui, p, "sort", &tf(format!("Sắp xếp: {}", self.sort.label())), self.sort != SnipSort::Updated);
+                egui::Popup::menu(&b).show(|ui| {
+                    for s in SnipSort::ALL {
+                        if ui.selectable_label(self.sort == s, s.label()).clicked() {
+                            self.sort = s;
+                            ui.close();
+                        }
+                    }
+                });
+                if self.sort != SnipSort::Updated {
+                    ui.label(RichText::new(self.sort.label()).size(11.5).color(p.accent));
+                }
+            });
         });
         ui.add_space(2.0);
         if self.view.is_empty() {
@@ -1042,7 +1226,7 @@ impl State {
             for &i in &self.view {
                 let s = &self.snippets[i];
                 let sel = self.selected == Some(s.id);
-                let (resp, c) = row(ui, p, s, sel);
+                let (resp, c) = row(ui, p, s, sel, &self.query);
                 if resp.clicked() {
                     pick = Some(s.id);
                 }
@@ -1101,7 +1285,7 @@ impl State {
                 changed |= r.changed();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xóa")).clicked();
-                    do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản")).clicked();
+                    do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
                     do_copy = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter)")).clicked();
                 });
             });
@@ -1165,6 +1349,8 @@ impl State {
                     s.tags.remove(k);
                     changed = true;
                 }
+                // Before the edit: Backspace may have just removed the field's last char.
+                let was_empty = self.tag_input.is_empty();
                 let r = ui.add_sized([110.0, 30.0], egui::TextEdit::singleline(&mut self.tag_input).hint_text(t("+ thẻ")).align(egui::Align2::LEFT_CENTER));
                 let commit = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || self.tag_input.contains(',');
                 if commit {
@@ -1180,7 +1366,7 @@ impl State {
                         r.request_focus();
                     }
                 }
-                if r.has_focus() && self.tag_input.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && s.tags.pop().is_some() {
+                if r.has_focus() && was_empty && self.tag_input.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && s.tags.pop().is_some() {
                     changed = true;
                 }
             });
@@ -1196,6 +1382,8 @@ impl State {
             let code_h = (ui.available_height() - footer_h - 6.0).max(120.0);
             let lang = lang_of(&self.snippets[i].lang);
             let (dark, fg) = (p.dark, p.fg);
+            let (query, mbg) = (self.query.clone(), match_bg(p));
+            let hits = match_ranges(&self.snippets[i].code, &query).len();
             let hl = &mut self.hl;
             let s = &mut self.snippets[i];
             egui::Frame::new().fill(if p.dark { p.bg2 } else { p.bg }).stroke(Stroke::new(1.0, p.border)).corner_radius(7).inner_margin(8).show(ui, |ui| {
@@ -1205,6 +1393,10 @@ impl State {
                     let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                         let mut job = hl.get(buf.as_str(), lang, dark, fg, &font);
                         job.wrap.max_width = f32::INFINITY;
+                        if !query.trim().is_empty() {
+                            let r = match_ranges(&job.text, &query);
+                            mark_job(&mut job, &r, mbg);
+                        }
                         ui.fonts_mut(|f| f.layout_job(job))
                     };
                     let r = ui.add(
@@ -1236,7 +1428,16 @@ impl State {
                         kit::badge(ui, p, &v.label()).on_hover_text(if v.default.is_empty() { String::new() } else { tf(format!("Mặc định: {}", v.default)) });
                     }
                 }
+                if hits > 0 {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tf(format!("{} chỗ khớp tìm kiếm", hits))).size(11.5).color(p.accent));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if s.uses > 0 {
+                        let last = chrono::DateTime::from_timestamp(s.last_used, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default();
+                        ui.label(RichText::new(tf(format!("Đã dùng {} lần, gần nhất {}", s.uses, last))).size(11.5).color(p.fg3));
+                        ui.label(RichText::new("·").size(11.5).color(p.fg3));
+                    }
                     let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
                     let lines = s.code.lines().count().max(1);
                     ui.label(RichText::new(tf(format!("{} dòng · {} ký tự · {}", lines, s.code.chars().count(), date))).size(11.5).color(p.fg3));
@@ -1317,11 +1518,15 @@ impl State {
             }
             ctx.copy_text(fill(&form.code, &values));
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\"", display_title(&form.title))));
+            let id = form.id;
             self.fill = None;
+            self.record_use(id);
         } else if copy_raw {
             ctx.copy_text(form.code.clone());
             kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép bản gốc"));
+            let id = form.id;
             self.fill = None;
+            self.record_use(id);
         } else if cancel {
             self.fill = None;
         }
@@ -1404,7 +1609,7 @@ fn tag_chip(ui: &mut egui::Ui, p: &Palette, tag: &str) -> egui::Response {
 
 /// One snippet in the list: title and language, the first line of code, the tags. Returns the
 /// row's response and whether its copy button was clicked.
-fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool) -> (egui::Response, bool) {
+fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (egui::Response, bool) {
     let has_tags = !s.tags.is_empty();
     let h = if has_tags { 64.0 } else { 48.0 };
     let w = ui.available_width();
@@ -1434,23 +1639,31 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool) -> (egui::Respons
         ui.painter().circle_filled(egui::pos2(right - lw - 7.0, rect.top() + 15.0), 3.5, dot_color(p, lang_of(&lang)));
         ui.painter().text(egui::pos2(right, rect.top() + 15.0), egui::Align2::RIGHT_CENTER, lang, egui::FontId::proportional(11.0), p.fg3);
     }
-    // The first non-empty line of code.
-    let first = s.code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    // The first code line with a search match (highlighted), else the first non-empty one.
+    let first = preview_line(&s.code, query);
     let mono = egui::FontId::monospace(11.5);
     let line = kit::elide_with(first, right - left, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), mono.clone(), p.fg).size().x));
-    ui.painter().text(egui::pos2(left, rect.top() + 33.0), egui::Align2::LEFT_CENTER, line, mono, p.fg2);
+    let mut job = egui::text::LayoutJob::single_section(line.clone(), egui::TextFormat { font_id: mono.clone(), color: p.fg2, ..Default::default() });
+    mark_job(&mut job, &match_ranges(&line, query), match_bg(p));
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(left, rect.top() + 33.0 - g.size().y / 2.0), g, p.fg2);
     if has_tags {
         let tags = s.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
         let tags = kit::elide(ui, &tags, right - left, 11.0);
         ui.painter().text(egui::pos2(left, rect.top() + 50.0), egui::Align2::LEFT_CENTER, tags, egui::FontId::proportional(11.0), p.accent);
     }
     let desc = s.description.trim();
-    let tip = match (s.folder.is_empty(), desc.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => desc.to_string(),
-        (false, true) => tf(format!("Thư mục: {}", s.folder)),
-        (false, false) => format!("{}\n{}", tf(format!("Thư mục: {}", s.folder)), desc),
-    };
+    let mut tip: Vec<String> = Vec::new();
+    if !s.folder.is_empty() {
+        tip.push(tf(format!("Thư mục: {}", s.folder)));
+    }
+    if !desc.is_empty() {
+        tip.push(desc.to_string());
+    }
+    if s.uses > 0 {
+        tip.push(tf(format!("Đã dùng {} lần", s.uses)));
+    }
+    let tip = tip.join("\n");
     let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     (resp, copy)
 }
@@ -1550,7 +1763,7 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let list = vec![
-            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000, folder: "Git/Nhánh".into() },
+            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000, folder: "Git/Nhánh".into(), uses: 3, last_used: 1_700_000_100 },
             snip(2, "", "SQL", &[], ""),
         ];
         let back = from_json(&to_json(&list)).unwrap();
@@ -1666,5 +1879,66 @@ mod tests {
         assert_eq!(lang_of("PowerShell"), Lang::PowerShell);
         assert_eq!(lang_of("sql"), Lang::Sql);
         assert_eq!(lang_of("whatever"), Lang::Plain);
+    }
+
+    #[test]
+    fn usage_is_counted_and_sorts() {
+        let mut list = vec![snip(1, "Bê", "SQL", &[], ""), snip(2, "an", "SQL", &[], ""), snip(3, "Cá", "SQL", &[], "")];
+        record_use(&mut list[0], 100);
+        record_use(&mut list[0], 200);
+        record_use(&mut list[2], 300);
+        assert_eq!((list[0].uses, list[0].last_used), (2, 200));
+        let base = filter(&list, "", None, &[]);
+        assert_eq!(base, vec![2, 1, 0], "latest change first");
+        let mut v = base.clone();
+        sort_view(&list, &mut v, SnipSort::Recent);
+        assert_eq!(v, vec![2, 0, 1], "last copied first, never-copied last");
+        let mut v = base.clone();
+        sort_view(&list, &mut v, SnipSort::Uses);
+        assert_eq!(v, vec![0, 2, 1]);
+        let mut v = base.clone();
+        sort_view(&list, &mut v, SnipSort::Title);
+        assert_eq!(v, vec![1, 0, 2], "marks and case ignored");
+        let mut v = base.clone();
+        sort_view(&list, &mut v, SnipSort::Updated);
+        assert_eq!(v, base);
+        // Old files without the fields load with zero uses.
+        let old = from_json(r#"[{"title":"x"}]"#).unwrap();
+        assert_eq!((old[0].uses, old[0].last_used), (0, 0));
+    }
+
+    #[test]
+    fn match_ranges_ignore_marks_and_case() {
+        let text = "SELECT Tên FROM bảng; -- bang";
+        let r = match_ranges(text, "bang ten");
+        let got: Vec<&str> = r.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(got, vec!["Tên", "bảng", "bang"]);
+        assert!(match_ranges(text, "  ").is_empty());
+        assert!(match_ranges(text, "khong").is_empty());
+        // Decomposed marks stay inside the match; overlapping words merge.
+        let d = "cafe\u{301} x";
+        assert_eq!(match_ranges(d, "cafe"), vec![0..6]);
+        assert_eq!(match_ranges("abcd", "abc bcd"), vec![0..4]);
+        assert_eq!(match_ranges("#tag", "#tag"), vec![1..4]);
+    }
+
+    #[test]
+    fn mark_job_splits_sections() {
+        let fmt = egui::TextFormat::default();
+        let mut job = egui::text::LayoutJob::default();
+        job.append("hello ", 0.0, fmt.clone());
+        job.append("world", 0.0, fmt);
+        mark_job(&mut job, &[3..8], Color32::RED);
+        let parts: Vec<(std::ops::Range<usize>, bool)> = job.sections.iter().map(|s| (s.byte_range.clone(), s.format.background == Color32::RED)).collect();
+        assert_eq!(parts, vec![(0..3, false), (3..6, true), (6..8, true), (8..11, false)]);
+    }
+
+    #[test]
+    fn preview_line_prefers_a_matching_line() {
+        let code = "\n  first line\nsecond has Docker\n";
+        assert_eq!(preview_line(code, ""), "first line");
+        assert_eq!(preview_line(code, "docker"), "second has Docker");
+        assert_eq!(preview_line(code, "nothing"), "first line");
+        assert_eq!(preview_line("", "x"), "");
     }
 }
