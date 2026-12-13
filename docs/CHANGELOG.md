@@ -6,10 +6,58 @@
 
 Built as `dist\DevSuite-0.2.0-setup.exe`. The version number has not been raised yet.
 
+### Native app: tools in their own window
+- Any tool except Calendar and Arke can move into its own window: right-click it in the sidebar (**Open in its own window**), use the command palette, or press **Ctrl+Alt+P**. Ctrl+Alt+P in that window, its back button, or closing it brings the tool back.
+- The main window shows where the tool went, with **Go to that window** and **Back to the main window**. A popped-out tool is never one half of the split view.
+- Each own window has an **Always on top** pin. Own windows open again on the next start, at their last place and size.
+- Ctrl+Alt+L locks from an own window too. Own windows are hidden while DevSuite is locked and come back after unlocking.
+- Arke never docks into an own window, and the keyboard follows Terminal when it moves between windows.
+
+### Native app: Toolbox pages
+- New **Markdown** page: editor with a format bar and shortcuts, live preview with synced scroll, contents panel, word and reading-time counts, open / save `.md`, export and copy HTML.
+- **JSON:** compare with a second document by path, repair broken JSON (comments, quotes, bare keys, commas, `True` / `None` / `NaN`, unclosed brackets), Go struct and JSON Schema output, JavaScript / Python path copy.
+- **Regex:** line-by-line test tab, find-all code for JavaScript, Python, Go, Java, C# and PHP, saved patterns.
+- **Programmer calculator:** variables, more functions and a function list, IEEE-754 inspector, Alt+1 … Alt+5 switch tabs.
+- **Encoding and hashes:** HS256 / HS384 / HS512 JWT signature check (the secret stays in memory), HMAC with MD5 to SHA-512 and MAC compare, Base64 image preview, URL parts with a query table.
+- **Time:** world clock, relative and written-out inputs, ISO week, working days without Vietnamese public holidays, 5 to 50 next cron runs.
+- **Text:** wrap at N columns, unique lines with counts, keep or drop matching lines, word stats.
+- **Text compare:** copy one change as a patch, reload files (F5), Alt+↑ / Alt+↓, Ctrl+Shift+C, Ctrl+S.
+- **Notes:** tags with `#tag` search, export to `.md` (Ctrl+Shift+S), pin with Ctrl+Shift+P. **Snippets:** nested folders, language colour dots, `${1:text}` tab stops.
+- **System monitor:** per-core CPU bars, network and disk throughput, process tree.
+- **Log viewer:** tabs, bookmarks (Ctrl+F2, F2 / Shift+F2), saved highlight rules, export of the shown lines.
+- **Environment variables:** user PATH editor on a draft, written only after a reviewed diff and a confirmation, with a backup first; copy variables as PowerShell, cmd or bash.
+- **Colours:** 50–950 scale, export as CSS, SCSS, Tailwind or JSON, named palettes.
+- **Images:** EXIF info, expected file size, batch convert with progress (never overwrites).
+- **QR codes:** scan from a picture, batch export to a folder, logo in the middle, read-back check.
+- Page settings are written to a temporary file and then renamed into place.
+
+### Native app: Gõ Việt
+- Engine simulator: type keys and see what the input method makes with the current settings.
+- A key card for Telex, VNI and VIQR, and live examples for tone place and spell check.
+- Converter: Telex / VNI keys to marked text, Unicode → VIQR and VIQR → Unicode.
+- Abbreviations can follow capitals (`Vn` → *Việt Nam*, `VN` → *VIỆT NAM*; off by default), can be searched with Ctrl+F, and rows with a problem are marked. Delete all needs a second click.
+
+### Native app: Calendar
+- The header shows today's Vietnamese lunar date. Click it for a month of solar and lunar days; a day opens in Google Calendar.
+- Day / week / month / schedule switcher and a **New event** button on the Calendar page. Keys while DevSuite has the keyboard: D, W, M, A (views), T (today), N or C (new event), R or F5 (reload). A popup lists them.
+
+### Native app: API, Code, Database, Elasticsearch, Terminal
+- **API:** Rust (reqwest) code snippet and Copy as; Copy as cURL with variables filled in; the filled-in URL under the URL bar; history filter by result and **Send again**; response header filter; Ctrl+T, Ctrl+W, Ctrl+D, Ctrl+L and Ctrl+Tab / Ctrl+PageDown tab keys, with a shortcuts popup.
+- **Code:** clickable breadcrumbs with symbols, reopen a closed tab (Ctrl+Shift+T), go to bracket (`Ctrl+Shift+\`), close tabs to the right, close saved tabs.
+- **Database:** row detail panel (Ctrl+D), columns sized to their content, SQL snippet menu, shortcuts popup, run time and row count in the query history.
+- **Elasticsearch:** query builder (Ctrl+B), saved searches per connection, auto refresh of Overview and Nodes, mapping tree with types and path copy, copy a document's `GET` request.
+- **Terminal:** saved commands (Ctrl+Shift+P; pasted at the prompt, never run), send keys to both panes of a split, tab colours, bell marker, save output to a file, shortcuts list.
+
+### Native app: Git, Linux, Mermaid, OneDrive
+- **Git:** push, pull with rebase, detached checkout, cherry-pick and revert ask first; the push dialog says where and how many commits; `author:` and `path:` in the history search; ahead / behind on branch hover; keyboard shortcuts with a card (Ctrl+Shift+S asks before stashing); an unreadable repository shows Retry.
+- **Linux:** pinned servers, copy `user@host` or the `ssh` command, a confirmation before risky commands (`rm`, `systemctl stop`, `docker rm`, …), a filter for saved commands and history, run time and server under the output, F5 and Ctrl+F, copy a process's command line or PID.
+- **Mermaid:** find and replace (Ctrl+F / Ctrl+H), recent files, stacked layout, an error banner that jumps to the line, a filter in the samples menu.
+- **OneDrive:** kind filter, sort by type, breadcrumb drop-downs, a selection bar for several items (Recycle Bin asks first), folder summary, safer rename (invalid names are flagged, an extension change asks), **Open with…** and **Copy name**.
+
 ### Native app: Toolbox [*Tiện ích*]
-- A new tool in the sidebar with 22 utility pages in five groups:
+- A new tool in the sidebar with 23 utility pages in five groups:
   - **Development:** JSON, programmer calculator, code formatter (SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON), fake data, encoding and hashes, unit converter, time and generators (timestamps, cron, UUID, passwords).
-  - **Text:** text tools (case, Vietnamese marks, lines, find and replace, lorem), Unicode characters, regex tester, text compare.
+  - **Text:** text tools (case, Vietnamese marks, lines, find and replace, lorem), Unicode characters, regex tester, text compare, Markdown.
   - **System:** system monitor (CPU, memory, processes, ports), log viewer for files of any size, environment variables and PATH, network (IP/CIDR, DNS, TCP port check, adapters).
   - **Design:** colours with a contrast check, images (resize, crop, convert, ICO, data URI, SVG to PNG), QR codes.
   - **Notes:** timers (stopwatch, countdowns, Pomodoro), cheat sheets, Markdown notes and todos, snippets.

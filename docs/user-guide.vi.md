@@ -18,6 +18,14 @@ Tab Notepad đã bỏ: Code làm thay việc của nó (xem mục 3). Bản nhá
 
 Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File đang mở, phiên terminal, tab truy vấn và ghi chú review vẫn còn khi quay lại.
 
+**Mở công cụ trong cửa sổ riêng (bản native):** chuột phải vào công cụ trên thanh bên rồi chọn **Mở trong cửa sổ riêng**, chọn *Cửa sổ riêng: mở …* trong command palette (Ctrl+K), hoặc bấm **Ctrl+Alt+P** cho công cụ đang mở. Mọi công cụ đều làm được trừ Lịch và Arke.
+
+- Cửa sổ chính chuyển sang công cụ kế tiếp. Nếu chọn lại công cụ đã tách ở cửa sổ chính, bạn sẽ thấy nó đang ở đâu, kèm nút **Đến cửa sổ đó** và **Đưa về cửa sổ chính**.
+- Thanh mỏng trên cùng của cửa sổ riêng có nút ghim (**Luôn ở trên cùng**) và nút đưa công cụ về. Bấm Ctrl+Alt+P trong cửa sổ đó, hoặc đóng nó, cũng đưa công cụ về.
+- Công cụ đang ở cửa sổ riêng không thể là một nửa của chế độ chia đôi.
+- Lần chạy sau, các cửa sổ riêng mở lại đúng vị trí và kích thước cũ.
+- Ctrl+Alt+L khoá DevSuite từ cả cửa sổ riêng. Khi DevSuite đang khoá, các cửa sổ riêng bị ẩn và hiện lại sau khi mở khoá.
+
 ---
 
 ## 1. Database (kiểu Navicat)
@@ -40,6 +48,28 @@ Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreS
 - Trong lưới kết quả, **Ctrl+C** sao chép các ô đang chọn dạng TSV, **Ctrl+Shift+C** sao chép kèm tên cột.
 - Khi đang tải dữ liệu, cấu trúc, DDL hoặc truy vấn, thẻ chờ có nút **Huỷ**. Lệnh ghi đã gửi đi thì vẫn chờ cho xong.
 - Kết nối Elasticsearch mở trang xem cụm. **Tổng quan** hiện tình trạng cụm, phân bổ shard và lưới node (vai trò, heap, CPU, ổ đĩa); bấm vào shard chưa được gán để xem lý do (chỉ đọc). Console có menu đoạn mẫu và lưu lịch sử riêng cho từng kết nối. Request `_bulk` có lệnh xoá sẽ hỏi lại trước. Kết quả tìm kiếm chuyển giữa bảng và JSON, chọn được cột, và xuất trang hiện tại ra CSV hoặc JSON.
+- Cột trong lưới kết quả có độ rộng ban đầu vừa với nội dung. **Ctrl+D** (hoặc bấm tiêu đề **#**, hoặc menu của ô) mở **bảng chi tiết dòng**: dòng hiện tại dưới dạng form, có ô lọc trường, dòng trước / sau, chép một giá trị và chép cả dòng thành object JSON.
+- Ô soạn truy vấn có menu đoạn mẫu chèn mẫu vào vị trí con trỏ (truy vấn xem dung lượng bảng theo đúng loại CSDL), và nút bàn phím liệt kê phím tắt:
+
+  | Phím | Tác dụng |
+  |---|---|
+  | Ctrl+Enter | Chạy câu lệnh tại con trỏ hoặc đoạn đang chọn |
+  | Ctrl+Shift+Enter | Chạy cả script |
+  | Ctrl+E | Kế hoạch thực thi |
+  | Ctrl+Shift+F | Định dạng SQL |
+  | Tab / Enter | Nhận gợi ý bảng, cột, từ khoá |
+  | Ctrl+F | Lọc dòng kết quả |
+  | Ctrl+C / Ctrl+Shift+C | Chép ô đã chọn / kèm tên cột |
+  | Shift+Enter | Xem giá trị của ô |
+  | Ctrl+D | Bật / tắt bảng chi tiết dòng |
+
+- Lịch sử truy vấn ghi thời gian chạy và số dòng của mỗi lần chạy, hoặc lỗi.
+- **Elasticsearch, thêm:**
+  - Trang tìm kiếm có **bộ dựng truy vấn** (Ctrl+B): các dòng trường, toán tử, giá trị nối bằng AND hoặc OR. Truy vấn bool được hiện ra trước khi áp dụng; có thể chép nó hoặc mở trong Console (không tự chạy).
+  - **Tìm kiếm đã lưu** theo từng kết nối. Xoá phải bấm hai lần.
+  - **Tổng quan** và **Node** tự làm mới theo khoảng thời gian bạn chọn (chỉ gửi request đọc), có hiện lúc cập nhật cuối.
+  - Cây mapping hiện kiểu của trường. Bấm vào trường để chép đường dẫn; chuột phải để chép đường dẫn hoặc kiểu, hay đưa trường vào bộ dựng truy vấn.
+  - Khung document chép được request `GET` của document đó.
 
 Kết nối dùng chung với ứng dụng Strata chạy riêng.
 
@@ -54,6 +84,25 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - **Dán lệnh cURL** thẳng vào ô URL: method, URL, headers và body được điền sẵn. Lệnh copy từ bash, cmd của Windows (xuống dòng bằng `^`) và PowerShell (`curl.exe`, xuống dòng bằng dấu backtick) đều dùng được.
 - **Tự lưu:** khi tick ô **Auto save** cạnh nút **Save**, thay đổi của request đã lưu được ghi sau khoảng một giây ngừng gõ. Request mới phải lưu một lần trước. Request trong collection chia sẻ chỉ đọc thì không được lưu.
 
+**Trong bản native:**
+
+- Sinh code và **Copy as** có thêm **Rust (reqwest, async)**, gồm headers, basic auth, body, file và multipart.
+- **Copy as → cURL (đã điền biến)** lấy giá trị từ environment đang dùng, collection và globals.
+- Dưới ô URL hiện URL đã điền `{{biến}}` và biến `:path` khi nó khác với chữ bạn gõ. Bấm vào để chép.
+- **Lịch sử** lọc theo kết quả (Tất cả, 2xx, 4xx, 5xx, Lỗi), menu của mỗi dòng có **Gửi lại**.
+- Headers của response có ô lọc, chép một giá trị và chép tất cả.
+- Nút bàn phím liệt kê phím tắt:
+
+  | Phím | Tác dụng |
+  |---|---|
+  | Ctrl+Enter | Gửi request |
+  | Ctrl+S | Lưu vào Relay |
+  | Ctrl+T / Ctrl+W | Tab request mới / đóng tab |
+  | Ctrl+D | Nhân bản tab |
+  | Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp | Tab kế / tab trước |
+  | Ctrl+L | Đến ô URL |
+  | F3 / Shift+F3 | Kết quả kế / trước khi tìm trong response |
+
 ## 3. Code (kiểu VS Code)
 
 - **Mở thư mục** để hiện Explorer. Thư mục gần đây nằm ở màn hình chào. **Ctrl+O** mở một file, **Ctrl+N** tạo file mới.
@@ -64,6 +113,8 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - Chuột phải vào file để dùng **Git: Lịch sử file / Blame**, mở bằng Git, Mermaid hoặc Arke, hay hiện trong Explorer.
 - **Tự lưu:** mục **Auto Save** trên thanh trạng thái chuyển giữa *after delay* (lưu sau một giây ngừng gõ, mặc định), *on focus change* (lưu khi rời editor, cửa sổ hoặc tab Code) và *off*. File chưa có tên thì không tự lưu: hãy lưu một lần bằng Ctrl+S.
 - **Trong bản native:** `Ctrl+\` tách editor thành hai nhóm (kéo tab sang nhóm kia, hoặc chuyển bằng Ctrl+Alt+phím mũi tên). **Ctrl+Shift+O** liệt kê các symbol trong file (hàm, kiểu, tiêu đề Markdown) để nhảy tới. **Thay tất cả** trong thư mục cho xem trước từng file, có ô tick, trước khi ghi. Nút **Mở thay đổi** so sánh file với HEAD theo hai bên, tính cả phần chưa lưu.
+- **Breadcrumb (bản native):** đường dẫn phía trên editor bấm được. Bấm thư mục để hiện nó trong Explorer, bấm tên file để mở Đi tới symbol, bấm các symbol quanh con trỏ để nhảy tới. Khi hàng hẹp, các thư mục đầu được gộp thành "…".
+- **Ctrl+Shift+T** mở lại tab vừa đóng, đúng vị trí con trỏ cũ (có cả trong menu tab và command palette). `Ctrl+Shift+\` nhảy tới dấu ngoặc tương ứng và quay lại. Menu tab có **Đóng các tab bên phải** và **Đóng các tab đã lưu**; command palette có **View: Đóng các editor đã lưu**.
 
 ## 4. Git: tập trung review code
 
@@ -120,6 +171,30 @@ Giống hộp thoại commit của WebStorm, ô **Phân tích code** dưới ô 
   - Chuột phải vào branch → **Review** để review branch đó vào branch hiện tại.
   - Chuột phải vào remote để fetch, sửa hoặc xoá. Dùng **Thêm remote…** để thêm remote mới.
 
+### Trong bản native
+
+- **Hỏi trước khi làm:** push (từ thanh công cụ, branch, tag hoặc tất cả tag), pull kiểu rebase, và checkout commit (detached), cherry-pick, revert từ đồ thị. Hộp thoại push cho biết đẩy lên đâu và bao nhiêu commit.
+- Ô tìm lịch sử hiểu `author:tên` và `path:đoạn-đường-dẫn` (chỉ các commit sửa đường dẫn đó, trên mọi branch, không phân biệt hoa thường).
+- Rê chuột lên branch để xem nó đi trước hoặc sau HEAD bao nhiêu commit.
+- Repository không đọc được thì hiện lỗi kèm nút **Thử lại**, không tải mãi.
+- Nút bàn phím trên thanh công cụ liệt kê phím tắt. Trừ Ctrl+F, các phím này không chạy khi bạn đang gõ trong ô nhập.
+
+  | Phím | Tác dụng |
+  |---|---|
+  | Ctrl+F | Tìm commit (`author:`, `path:`) |
+  | F5 | Làm mới |
+  | ↑ ↓ PgUp PgDn Home End | Chọn commit trong đồ thị |
+  | Ctrl+bấm | So sánh commit được bấm với commit đang chọn |
+  | Ctrl+Shift+U | Thay đổi chưa commit |
+  | Ctrl+Enter | Commit (khi đang gõ message) |
+  | Ctrl+Shift+F | Fetch |
+  | Ctrl+Shift+L | Pull (chỉ fast-forward) |
+  | Ctrl+Shift+P | Push (hỏi trước) |
+  | Ctrl+Shift+S | Stash (hỏi trước) |
+  | Ctrl+B | Branch mới tại HEAD |
+  | Ctrl+Shift+T | Tag mới tại HEAD |
+  | Esc | Đóng khung xem / xoá ô tìm |
+
 ## 5. Terminal
 
 Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** và **WSL**, tuỳ cái nào đã cài.
@@ -129,6 +204,12 @@ Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**,
 - Bôi đen để copy. Dán bằng Ctrl+V hoặc chuột phải.
 - **Tab SSH** mở từ công cụ Linux cũng nằm ở đây.
 - **Trong bản native:** nhấp đúp vào tab để đổi tên. Chuột phải trong terminal để sao chép, dán, chọn tất cả, **sao chép đầu ra của lệnh cuối**, tìm, xoá màn hình và chia khung. Ctrl+0 đưa cỡ chữ về mặc định. Khi đã đóng tab cuối cùng, trang trống có nút để mở shell mới.
+- **Đoạn lệnh đã lưu (bản native):** **Ctrl+Shift+P** (hoặc nút đoạn lệnh) mở danh sách. Lọc theo tên hoặc lệnh, chọn bằng ↑ / ↓ rồi Enter hoặc bấm chuột. Lệnh được dán vào dấu nhắc của tab đang mở thành một dòng và **không tự chạy**: bạn xem lại rồi tự nhấn Enter. Thêm, sửa, xoá (xoá có hỏi lại) ngay trong danh sách. Khung terminal của Code dùng chung danh sách này.
+- **Gửi phím tới cả hai khung:** khi đang chia khung, bật mục này (menu của khung hoặc ô tick) thì phím gõ ở một nửa cũng được gửi sang nửa kia. Khi đang bật có thanh màu hổ phách cảnh báo, kèm nút tắt.
+- **Màu tab:** menu tab cho tab một vạch màu, hoặc bỏ màu.
+- Tab có chương trình phát chuông (BEL) mà bạn chưa xem lại sẽ có dấu báo.
+- **Lưu output ra file…** (menu tab hoặc menu khung) lưu toàn bộ scrollback và màn hình ra file văn bản, tên mặc định `terminal-<tên tab>-<ngày>-<giờ>.txt`.
+- Nút thông tin trên thanh tab liệt kê phím: Ctrl+Shift+T tab mới, Ctrl+Shift+W đóng, Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ, Ctrl+Shift+F tìm, Ctrl+Shift+P đoạn lệnh, Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh, Alt+Shift+D chia màn hình, Ctrl+bấm để mở link.
 - **AI agent:** các nút bên phải thanh tab mở **Claude Code**, **Codex**, **Gemini CLI**, **Copilot CLI**, **Qwen Code** hoặc **OpenCode** trong tab mới, tại thư mục của tab hiện tại (chuột phải vào nút để chọn thư mục khác). Nút mờ là CLI đó chưa cài: bấm vào sẽ mở tab PowerShell có sẵn lệnh cài (ví dụ `npm install -g @anthropic-ai/claude-code`) để bạn xem rồi bấm Enter. **↻** kiểm tra lại sau khi cài.
 
 ## 6. Lịch
@@ -140,6 +221,13 @@ Tab hiện **Google Calendar**, **Google Tasks** và **Google Keep** (ghi chú) 
 - Khi đang mở menu hoặc hộp thoại của DevSuite, trang tạm ẩn và hiện lại khi đóng.
 - Ở chế độ trình duyệt (devsuite-web), tab hiện chế độ nhúng lịch của Google.
 
+**Trong bản native:**
+
+- Thanh trên cùng hiện ngày hôm nay kèm **ngày âm lịch** (tính ngay trên máy, theo múi giờ UTC+7). Bấm vào để xem cả tháng với ngày dương và ngày âm; bấm một ngày để mở ngày đó trong Google Calendar.
+- Ở trang Calendar có nút đổi kiểu xem (ngày, tuần, tháng, lịch biểu) và nút **Sự kiện mới**.
+- Nút bàn phím liệt kê phím tắt. Khi DevSuite giữ bàn phím (bấm vào trang Google sẽ lấy mất bàn phím): **R** hoặc **F5** tải lại, **D / W / M / A** xem theo ngày, tuần, tháng, lịch biểu, **T** về hôm nay, **N** hoặc **C** tạo sự kiện mới. Ctrl+= / Ctrl+− / Ctrl+0 thu phóng trang cả khi trang đang giữ bàn phím. Bấm vào trang để gõ vào đó; khi ấy các phím tắt riêng của Google hoạt động.
+- Khi cửa sổ hẹp, các nút chỉ còn biểu tượng.
+
 ## 7. Mermaid
 
 Trình vẽ sơ đồ: viết mã Mermaid bên trái, sơ đồ cập nhật ngay bên phải khi gõ.
@@ -150,6 +238,7 @@ Trình vẽ sơ đồ: viết mã Mermaid bên trái, sơ đồ cập nhật nga
 - **Copy SVG**, **Xuất SVG** và **Xuất PNG** (độ phân giải 2×, nền theo giao diện).
 - Lỗi cú pháp hiện dưới sơ đồ, sơ đồ đúng gần nhất vẫn được giữ.
 - Sơ đồ Mermaid cũng hiện trong xem trước Markdown của Code. File `.mmd` từ Code hoặc OneDrive mở thẳng vào đây.
+- **Trong bản native:** **Ctrl+F** / **Ctrl+H** mở thanh tìm trên editor (tô sáng kết quả, phân biệt hoa thường, kết quả trước / sau, thay, thay tất cả). Menu **file gần đây** liệt kê các file `.mmd` đã mở hoặc lưu. Editor và sơ đồ đặt cạnh nhau hoặc trên dưới, mỗi kiểu có thanh chia riêng. Thanh báo lỗi hiện dòng và cột; bấm vào để nhảy tới. Menu mẫu có ô lọc.
 
 ## 8. Linux: quản trị server qua SSH
 
@@ -182,6 +271,15 @@ Bấm **Kiểm tra kết nối**. Lần đầu, DevSuite hiện fingerprint host
 
 Chuột phải vào server trong danh sách để mở terminal, sửa, nhân bản, copy lệnh `ssh` hoặc xoá.
 
+**Trong bản native:**
+
+- Chuột phải vào server để **ghim** lên đầu danh sách, hoặc chép `user@host` hay lệnh `ssh`.
+- **Chạy lệnh** hỏi lại trước, hiện đúng câu lệnh, khi lệnh có thể xoá, dừng, kill hoặc khởi động lại thứ gì đó (ví dụ `rm`, `systemctl stop`, `docker rm`).
+- Menu lệnh đã lưu / lịch sử có ô lọc. Dòng dưới kết quả cho biết lệnh chạy mất bao lâu và trên server nào.
+- **F5** làm mới. **Ctrl+F** nhảy tới ô lọc của tab đang mở, hoặc ô tìm server.
+- Chuột phải vào tiến trình để chép dòng lệnh hoặc PID của nó.
+- Danh sách báo rõ khi không có gì khớp, và danh sách tải lỗi có nút thử lại.
+
 ## 9. OneDrive
 
 DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows đang đồng bộ trên máy, gồm cả tài khoản cá nhân và cơ quan/trường học.
@@ -199,6 +297,16 @@ DevSuite hiện các thư mục OneDrive mà ứng dụng OneDrive của Windows
 - **OneDrive trên web** mở onedrive.live.com trong cửa sổ riêng, dùng để chia sẻ link, xem thùng rác và lịch sử phiên bản.
 
 Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng dụng OneDrive của Windows, hoặc dùng OneDrive trên web.
+
+**Trong bản native:**
+
+- **Lọc theo loại** trên thanh công cụ: thư mục, ảnh, tài liệu, media, file nén hoặc code.
+- **Sắp xếp theo loại** (phần mở rộng), từ lưới hoặc cột biểu tượng của danh sách. Cách sắp xếp được nhớ.
+- Mỗi dấu **›** trên đường dẫn thả xuống danh sách thư mục cùng cấp, để nhảy ngang.
+- Khi chọn từ hai mục trở lên, **thanh lựa chọn** có: mở các file, chép đường dẫn (Ctrl+Shift+C), luôn giữ trên máy, giải phóng dung lượng, dung lượng thư mục, đưa vào Thùng rác (hỏi trước) và bỏ chọn.
+- Khi không chọn gì, khung chi tiết tổng hợp thư mục theo trạng thái đồng bộ và hiện dung lượng trống của ổ đĩa.
+- **Đổi tên** (F2) chọn sẵn phần tên không gồm phần mở rộng, cảnh báo ngay khi gõ tên không hợp lệ hoặc tên Windows dành riêng, và hỏi lại khi đổi phần mở rộng. Tên không đổi thì không làm gì.
+- Menu chuột phải có thêm **Mở bằng…** (hộp thoại của Windows) và **Chép tên**.
 
 ## 10. Arke (trình quản lý file)
 
@@ -221,7 +329,7 @@ Các tiện ích nhỏ cho lập trình viên, mỗi tiện ích một trang, n�
 | Nhóm | Trang |
 |---|---|
 | Lập trình | JSON, máy tính lập trình, định dạng mã, dữ liệu mẫu, mã hoá và hash, đổi đơn vị, thời gian và tạo mã (timestamp, cron, UUID, mật khẩu) |
-| Văn bản | Xử lý văn bản, ký tự Unicode, kiểm tra regex, so sánh văn bản |
+| Văn bản | Xử lý văn bản, ký tự Unicode, kiểm tra regex, so sánh văn bản, Markdown |
 | Hệ thống | Giám sát hệ thống, xem file log, biến môi trường và PATH, mạng (IP/CIDR, DNS, kiểm tra cổng) |
 | Thiết kế | Màu sắc, ảnh, mã QR |
 | Ghi chép | Hẹn giờ và Pomodoro, tra cứu nhanh, ghi chú và việc cần làm, đoạn mã |
@@ -232,6 +340,38 @@ Các tiện ích nhỏ cho lập trình viên, mỗi tiện ích một trang, n�
 - Mỗi trang giữ nguyên công việc khi DevSuite đang chạy, và lưu cài đặt riêng vào `native-tb-<tên>.json` trong thư mục dữ liệu (ví dụ ghi chú, đoạn mã, màu đã lưu hay hẹn giờ).
 - Vài phím tắt trên các trang: F3 / Shift+F3 kết quả kế tiếp / trước (regex, xem log), F7 / Shift+F7 thay đổi kế tiếp / trước (so sánh văn bản), Ctrl+Enter tạo dữ liệu (dữ liệu mẫu, thời gian) hoặc sao chép (đoạn mã), Ctrl+N ghi chú hoặc đoạn mã mới, Space / L / R để chạy/dừng, ghi vòng và đặt lại đồng hồ bấm giờ.
 - Hẹn giờ vẫn chạy khi bạn dùng công cụ khác, và hiện thông báo khi hết giờ.
+
+### Các trang làm được gì
+
+- **Markdown** (trang mới): editor tô màu Markdown, thanh định dạng (tiêu đề, đậm, nghiêng, gạch ngang, mã, liên kết, trích dẫn, danh sách, danh sách việc, bảng, đường kẻ), xem trước trực tiếp với cuộn đồng bộ và thanh chia kéo được (nhấp đúp để đặt lại), khung mục lục nhảy cả hai bên, đếm từ / ký tự / dòng và thời gian đọc. Mở và lưu `.md`, xuất HTML, sao chép HTML. Bản nháp được giữ giữa các lần chạy. Phím: Ctrl+O mở, Ctrl+S lưu, Ctrl+Shift+S lưu thành, Ctrl+Shift+C sao chép HTML, Ctrl+B / Ctrl+I đậm / nghiêng, Ctrl+E mã, Ctrl+K liên kết, Ctrl+Shift+X gạch ngang, Ctrl+Shift+8 danh sách, Ctrl+Shift+L danh sách việc.
+- **JSON:** tab **So sánh** đối chiếu tài liệu với một tài liệu thứ hai theo đường dẫn (object theo key, mảng theo chỉ số, `1` bằng `1.0`), có ô lọc, chép báo cáo và hiện trong cây. **Sửa JSON** sửa chú thích, nháy đơn hoặc nháy cong, key không có nháy, thiếu hoặc thừa dấu phẩy, `True` / `None` / `NaN`, số kiểu `+1`, `.5`, `0x1F`, và ngoặc chưa đóng. Còn sinh struct Go và JSON Schema, chép đường dẫn dạng JavaScript hoặc Python.
+- **Regex:** tab **Từng dòng** thử từng dòng (có chứa kết quả khớp, hoặc khớp cả dòng), lọc, và chép các dòng khớp hoặc không khớp. Menu chép cho code tìm tất cả bằng JavaScript, Python, Go, Java, C# và PHP. **Mẫu đã lưu** giữ cả cờ và mẫu thay thế.
+- **Máy tính lập trình:** biến (`x = 5`, có danh sách, bấm để dùng), `gcd`, `lcm`, `exp`, `hypot`, danh sách hàm và hằng để chèn, và tab **IEEE-754** (f32 / f64, các bit tô màu theo trường và bấm được, giá trị thập phân chính xác, số liền kề, ULP). Xoá lịch sử hoặc biến có hỏi lại. Alt+1 … Alt+5 chuyển tab.
+- **Mã hoá & Hash:** kiểm tra chữ ký JWT HS256 / HS384 / HS512 bằng secret bạn nhập (chỉ giữ trong bộ nhớ), HMAC với MD5, SHA-1, SHA-256, SHA-384 hoặc SHA-512 kèm so sánh MAC, xem ảnh khi Base64 giải ra là ảnh, và tách URL thành các phần kèm bảng query. Ctrl+O mở file, Ctrl+Shift+C chép kết quả.
+- **Thời gian & Tạo mã:** đồng hồ thế giới cho các thành phố bạn chọn (có giờ mùa hè, ở thời điểm hiện tại hoặc thời điểm đã gõ), nhập kiểu tương đối hoặc viết chữ (`3 days ago`, `hôm qua`, `+2h`, `14:30`, `1 May 2024`, thời gian trong log nginx), tuần ISO, số ngày làm việc trừ ngày lễ Việt Nam (gồm Tết âm lịch và Giỗ Tổ Hùng Vương) kèm danh sách ngày lễ, và 5 / 10 / 20 / 50 lần chạy cron kế tiếp.
+- **Xử lý văn bản:** ngắt dòng ở N cột, lọc dòng trùng và đếm số lần trùng (tuỳ chọn không phân biệt hoa thường), giữ hoặc bỏ các dòng khớp từ tìm, và thống kê (số từ khác nhau, độ dài từ trung bình, dòng dài nhất, 10 từ dùng nhiều nhất).
+- **So sánh văn bản:** chép patch của riêng một thay đổi (chọn bằng F7), tải lại file từ đĩa (F5, hỏi lại nếu đã sửa). Phím: F7 / Shift+F7 hoặc Alt+↓ / Alt+↑ thay đổi kế / trước, Ctrl+Shift+C chép patch, Ctrl+S lưu patch, Shift+lăn chuột để cuộn ngang.
+- **Ghi chú:** thẻ (chip trong editor và trong danh sách, gõ `#thẻ` trong ô tìm), xuất ghi chú ra `.md`. Phím: Ctrl+N ghi chú mới, Ctrl+F tìm, Ctrl+E chuyển Soạn / Xem, Ctrl+Shift+P ghim / bỏ ghim, Ctrl+Shift+S xuất.
+- **Đoạn mã:** thư mục lồng nhau có chip lọc, chấm màu theo ngôn ngữ, và tab stop kiểu VS Code `${1:text}` được hỏi theo thứ tự trong form điền.
+- **Giám sát hệ thống:** thanh nhỏ cho từng nhân CPU, biểu đồ tốc độ mạng và ổ đĩa, cây tiến trình gập mở được. Cách sắp xếp, kiểu xem và tab được nhớ. Phím: Ctrl+F tìm tiến trình, ↑ / ↓ chọn dòng, ← / → thu gọn / mở nhánh, Delete dừng tiến trình đang chọn (có hỏi lại).
+- **Xem file log:** nhiều file thành các thẻ, dấu trang theo từng file (chấm ở lề và vạch trên thanh cuộn), quy tắc tô màu đã lưu (regex → màu), và xuất các dòng đang hiện ra file mới. Phím: Ctrl+O mở, Ctrl+W đóng thẻ, Ctrl+Tab / Ctrl+Shift+Tab chuyển thẻ, Ctrl+F lọc, F3 / Shift+F3 kết quả kế / trước, Ctrl+G tới dòng, Ctrl+F2 đánh dấu dòng, F2 / Shift+F2 dấu trang kế / trước, Ctrl+C chép dòng đã chọn, Ctrl+A chọn hết, Enter mở / gập JSON, Ctrl+Home / Ctrl+End đầu / cuối, Ctrl+Shift+S xuất.
+- **Biến môi trường:** **trình sửa PATH của người dùng** làm trên bản nháp: đổi thứ tự (Alt+↑ / Alt+↓), thêm, bỏ (Delete), bỏ thư mục trùng và thư mục không tồn tại. Chưa ghi gì cho tới khi bạn xem lại thay đổi và xác nhận; giá trị cũ được sao lưu trước, và chỉ PATH của người dùng bị sửa. Chép biến dạng PowerShell, cmd hoặc bash, lọc PATH (Ctrl+F).
+- **Màu sắc:** thang 50–950, thẻ xuất (thang màu, phối màu, màu đã lưu hoặc bảng màu đã lưu) dạng CSS, SCSS, Tailwind hoặc JSON, để chép hoặc lưu ra file, và **bảng màu có tên**. Xoá bảng màu hoặc xoá hết có hỏi lại.
+- **Ảnh:** tab **Thông tin** (máy ảnh, ống kính, ngày, phơi sáng, khẩu độ, ISO, tiêu cự, GPS, tác giả, bản quyền, ICC profile; chép tất cả), dung lượng dự kiến ở tab Xuất, và tab **Hàng loạt** đổi nhiều file (chọn hoặc kéo thả) sang PNG, JPEG, WebP, BMP, GIF hoặc ICO, có chất lượng và giới hạn cạnh dài nhất, có tiến độ và nút Dừng. Không bao giờ ghi đè file có sẵn (`tên-2.ext`).
+- **Mã QR:** **đọc** mã QR từ ảnh (Ctrl+O, kéo thả, hoặc dán bằng Ctrl+V), chế độ **hàng loạt** lưu mỗi dòng thành một mã vào thư mục dạng PNG hoặc SVG, **logo** ở giữa (PNG, clipboard hoặc SVG; mức sửa lỗi chuyển lên H), và nhãn cho biết mã đọc lại có đúng không.
+
+## 12. Gõ Việt (bản native)
+
+Bộ gõ tiếng Việt cho mọi ứng dụng trên máy, có trang riêng trên thanh bên.
+
+- **Kiểu gõ:** Telex hoặc VNI. **Đặt dấu:** kiểu mới (*hoà, thuý*) hoặc kiểu cũ (*hòa, thúy*). **Kiểm tra chính tả** giữ nguyên các từ không thể là tiếng Việt, nên từ tiếng Anh không bị đổi.
+- Chuyển Việt / Anh bằng **Ctrl+Shift** (nhấn rồi thả, không kèm phím khác) hoặc **Alt+Z**, hoặc bấm biểu tượng V / E ở khay hệ thống (chuột phải để mở menu). Gõ phím dấu hai lần để bỏ dấu vừa đặt (`ass` → `as`); `z` (Telex) hoặc `0` (VNI) xoá dấu thanh.
+- Loại trừ ứng dụng, và nhớ bật/tắt riêng cho từng ứng dụng.
+- **Từ tắt:** một từ, được thay khi gõ. **Ctrl+F** tìm từ tắt, Esc xoá ô tìm. Dòng có vấn đề (trống, có dấu cách, hoặc trùng dòng phía trên) được đánh dấu. **Xoá tất cả từ tắt** phải bấm hai lần. Tuỳ chọn **Theo chữ hoa khi gõ** (mặc định tắt) cho `Vn` ra *Việt Nam* và `VN` ra *VIỆT NAM*.
+- **Mô phỏng bộ máy:** gõ phím và xem bộ gõ sẽ ra chữ gì với cài đặt hiện tại (không gồm gõ tắt), ví dụ `Vieejt` → *Việt*. Phím gõ trong ô này không bị hook đổi khi cửa sổ DevSuite đang được chọn.
+- Thẻ tra cứu phím của Telex, VNI và VIQR. Ví dụ trực tiếp cho thấy tác dụng của tuỳ chọn đặt dấu và kiểm tra chính tả.
+- **Chuyển đổi văn bản:** phím Telex hoặc VNI sang chữ có dấu, **Unicode → VIQR** (`Việt Nam` → `Vie^.t Nam`) và **VIQR → Unicode**.
+- Nếu có bộ gõ tiếng Việt khác đang chạy, trang sẽ báo: hãy dừng một trong hai.
 
 ---
 
