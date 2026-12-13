@@ -326,6 +326,18 @@ mod tests {
         // The toolbox's page table: the fourth cell.
         let pages = "pages! {\n    Json, tb_json, \"json\", \"braces\", \"JSON\", \"Định dạng, kiểm tra\", Dev;\n}";
         assert_eq!(used_icons("toolbox.rs", pages), vec![(2, "braces".to_string())]);
+        // A helper that takes a table of (value, icon, label) rows, inline or through a binding.
+        let tabs = "fn f() {\n let items = [(Tab::A, \"info\", t(\"Thông tin\")), (Tab::B, \"sliders\", \"Sửa\")];\n icon_tabs(ui, p, &mut tab, &items);\n icon_tabs(ui, p, &mut tab, &[(Tab::C, \"list\", \"x\")]);\n}";
+        let mut got: Vec<String> = used_icons("tb_image.rs", tabs).into_iter().map(|(_, n)| n).collect();
+        got.sort();
+        assert_eq!(got, ["info", "list", "sliders"]);
+        // A function that returns its icon inside a tuple.
+        let style = "fn alert_style(k: K) -> (Color32, &'static str, &'static str) {\n match k { K::A => (c(1, 2), \"info\", t(\"Ghi chú\")), _ => (c(3, 4), \"bell\", t(\"x\")) }\n}";
+        let got: Vec<String> = used_icons("preview.rs", style).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(got, ["info", "bell"]);
+        // Kit's buttons with a fill, from a tool and inside kit.rs.
+        assert_eq!(used_icons("x.rs", "kit::primary_btn(ui, p, \"save\", \"Lưu\"); kit::danger_btn(ui, p, \"trash\", \"Xoá\");").len(), 2);
+        assert_eq!(used_icons("kit.rs", "solid_btn(ui, p, base, \"play\", label);").len(), 1);
     }
 
     #[test]
@@ -383,6 +395,8 @@ mod tests {
         ("kit::tree_row", 2, None),
         ("kit::app_header", 2, None),
         ("kit::flat_btn", 2, None),
+        ("kit::primary_btn", 2, None),
+        ("kit::danger_btn", 2, None),
         ("Item::new", 0, None),
         // kit.rs calls its own helpers without the `kit::`.
         ("btn", 2, Some("kit.rs")),
@@ -393,12 +407,16 @@ mod tests {
         ("tree_row", 2, Some("kit.rs")),
         ("app_header", 2, Some("kit.rs")),
         ("flat_btn", 2, Some("kit.rs")),
+        ("primary_btn", 2, Some("kit.rs")),
+        ("danger_btn", 2, Some("kit.rs")),
+        ("solid_btn", 3, Some("kit.rs")),
         // Each tool's own icon helpers.
         ("Self::icon_btn", 1, Some("code.rs")),
         ("hl_row", 2, Some("database.rs")),
         ("toggle_btn", 2, Some("database.rs")),
         ("ref_row", 2, Some("git.rs")),
         ("group_header", 4, Some("linux.rs")),
+        ("alert_chip", 3, Some("linux.rs")),
         ("rail_btn", 2, Some("main.rs")),
         ("cmd", 0, Some("main.rs")),
         ("set", 0, Some("main.rs")),
@@ -411,7 +429,15 @@ mod tests {
         ("status_chip", 2, Some("tb_timer.rs")),
         ("chip_btn", 2, Some("terminal.rs")),
         ("chip_btn_on", 2, Some("terminal.rs")),
+        ("group_heading", 2, Some("tb_cheat.rs")),
     ];
+
+    /// Calls that take a table of tuples with the icon at (index, arity) in each row, given inline
+    /// or through a `let` binding: (callee, argument index, position, only in this file).
+    const TABLE_CALLS: &[(&str, usize, (usize, usize), Option<&str>)] = &[("icon_tabs", 3, (1, 3), Some("tb_image.rs"))];
+
+    /// Functions whose returned tuples carry an icon at (index, arity): (name, position, file).
+    const TUPLE_FNS: &[(&str, (usize, usize), Option<&str>)] = &[("alert_style", (1, 3), Some("preview.rs"))];
 
     fn is_ident(c: u8) -> bool {
         c.is_ascii_alphanumeric() || c == b'_'
@@ -746,6 +772,36 @@ mod tests {
                 if let Some(&a) = args.get(arg) {
                     add(i, value_literals(b, a));
                 }
+            }
+        }
+        // Tables of rows: `icon_tabs(ui, p, &mut tab, &items)` or `…, &[(A, "icon", "label")])`.
+        for &(callee, arg, at, only) in TABLE_CALLS {
+            if only.is_some_and(|f| f != file) {
+                continue;
+            }
+            for i in find_word(b, callee) {
+                let after = trim(b, (i + callee.len(), b.len())).0;
+                if b.get(after) != Some(&b'(') || b[..i].ends_with(b"fn ") {
+                    continue;
+                }
+                let args = split_top(b, after + 1, close_of(b, after), b',');
+                let Some(&a) = args.get(arg) else { continue };
+                let (s, e) = trim(b, a);
+                let name = String::from_utf8_lossy(&b[s..e]).trim_start_matches('&').to_string();
+                let value = if !name.is_empty() && name.bytes().all(is_ident) { let_value(b, &name, i) } else { Some((s, e)) };
+                if let Some(v) = value {
+                    add(i, tuple_literals(b, v, &[at]));
+                }
+            }
+        }
+        // `fn alert_style(…) -> (Color32, &'static str, …) { … (c, "info", t("…")) … }`.
+        for &(name, at, only) in TUPLE_FNS {
+            if only.is_some_and(|f| f != file) {
+                continue;
+            }
+            for i in find_word(b, name).into_iter().filter(|&i| b[..i].ends_with(b"fn ")) {
+                let Some(open) = (i..b.len()).find(|&j| b[j] == b'{') else { continue };
+                add(open, tuple_literals(b, (open + 1, close_of(b, open)), &[at]));
             }
         }
         // `icon: "name"` in struct literals.
