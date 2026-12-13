@@ -3,9 +3,10 @@
 //! Notes: a list (pinned first, then the latest edit), search across titles, contents and tags
 //! that ignores case and Vietnamese marks ("#tag" and the tag chips filter by tag), a Markdown
 //! editor with a rendered view whose checkboxes can be ticked and whose `[[title]]` links open (or
-//! create) another note, backlinks, a sort menu (latest edit / newest / title), and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
+//! create) another note (renaming a note updates the links to it), backlinks, a word count, a sort menu (latest edit / newest / title), and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
 //! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
-//! to "Thùng rác", where they can be restored or emptied for good (after a confirmation).
+//! to "Thùng rác", where they can be restored, deleted one by one or emptied for good (each
+//! after a confirmation). A failed write is retried and the data is written again on close.
 //!
 //! Every change is saved after a short pause by a writer thread: the JSON goes to a temp file
 //! which is then renamed over the real one, so a crash never leaves half a file behind.
@@ -227,18 +228,19 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     crate::theme::write_atomic(path, text).map_err(std::io::Error::other)
 }
 
-/// The writer thread: always writes the newest snapshot waiting in the queue.
+/// The writer thread: always writes the newest snapshot waiting in the queue. `result` holds
+/// how the last write went (`Ok` or the error) until the page reads it.
 struct Saver {
     tx: Option<mpsc::Sender<(PathBuf, String)>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    error: Arc<Mutex<Option<String>>>,
+    result: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
 impl Saver {
     fn start() -> Saver {
         let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
-        let error = Arc::new(Mutex::new(None));
-        let err = error.clone();
+        let result = Arc::new(Mutex::new(None));
+        let err = result.clone();
         let handle = std::thread::Builder::new()
             .name("tb-notes-save".into())
             .spawn(move || {
@@ -246,14 +248,14 @@ impl Saver {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
-                    let r = write_atomic(&job.0, &job.1).err().map(|e| e.to_string());
+                    let r = write_atomic(&job.0, &job.1).map_err(|e| e.to_string());
                     if let Ok(mut g) = err.lock() {
-                        *g = r;
+                        *g = Some(r);
                     }
                 }
             })
             .ok();
-        Saver { tx: Some(tx), handle, error }
+        Saver { tx: Some(tx), handle, result }
     }
 
     fn send(&self, path: PathBuf, text: String) -> bool {
@@ -749,6 +751,45 @@ pub fn backlinks(notes: &[Note], id: u64) -> Vec<u64> {
     notes.iter().filter(|n| n.id != id && wiki_targets(&n.body).iter().any(|t| fold(t) == mine)).map(|n| n.id).collect()
 }
 
+/// The body with every `[[old]]` link (marks and case ignored) pointing at `new` instead, or
+/// `None` when it has no such link. Other text, other links and their spacing stay as written.
+pub fn rename_links(body: &str, old: &str, new: &str) -> Option<String> {
+    let (want, new) = (fold(old.trim()), new.trim());
+    if want.is_empty() || new.is_empty() || new.contains(['[', ']', '\n']) {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    let mut hit = false;
+    while let Some(s) = rest.find("[[") {
+        let after = &rest[s + 2..];
+        let Some(e) = after.find("]]") else { break };
+        let inner = &after[..e];
+        if inner.trim().is_empty() || inner.contains(['[', ']', '\n']) {
+            out.push_str(&rest[..s + 1]);
+            rest = &rest[s + 1..];
+            continue;
+        }
+        out.push_str(&rest[..s]);
+        if fold(inner.trim()) == want {
+            out.push_str("[[");
+            out.push_str(new);
+            out.push_str("]]");
+            hit = true;
+        } else {
+            out.push_str(&rest[s..s + 2 + e + 2]);
+        }
+        rest = &after[e + 2..];
+    }
+    out.push_str(rest);
+    hit.then_some(out)
+}
+
+/// How many words a text has (runs of letters or digits; Markdown marks do not count).
+pub fn word_count(s: &str) -> usize {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || ('\u{300}'..='\u{36f}').contains(&c))).filter(|w| w.chars().any(char::is_alphanumeric)).count()
+}
+
 /// Joins neighbouring plain spans of the same style (the Markdown reader splits text at
 /// brackets), then turns `[[title]]` into links to "note:title".
 fn wiki_spans(spans: Vec<Span>) -> Vec<Span> {
@@ -1033,6 +1074,13 @@ pub struct State {
     edit_due: Option<(u64, String)>,
     drag: Option<u64>,
     confirm_empty: bool,
+    /// A trash entry to delete for good, after a confirmation.
+    purge_one: Option<usize>,
+    /// The note whose title is being edited and its shown title before: when the field loses
+    /// focus, [[links]] to the old title are pointed at the new one.
+    rename_from: Option<(u64, String)>,
+    /// The last write failed: it is tried again, and the data is written when the page closes.
+    save_failed: bool,
     dirty: bool,
     last_change: f64,
     saving: bool,
@@ -1062,6 +1110,9 @@ impl Default for State {
             edit_due: None,
             drag: None,
             confirm_empty: false,
+            purge_one: None,
+            rename_from: None,
+            save_failed: false,
             dirty: false,
             last_change: 0.0,
             saving: false,
@@ -1075,7 +1126,7 @@ impl Drop for State {
         if let Some(mut s) = self.saver.take() {
             s.finish();
         }
-        if self.dirty && self.loaded && !no_write() {
+        if (self.dirty || self.save_failed) && self.loaded && !no_write() {
             if let Ok(text) = serde_json::to_string_pretty(&self.data) {
                 let _ = write_atomic(&self.path, &text);
             }
@@ -1121,16 +1172,35 @@ impl State {
     }
 
     fn save_tick(&mut self, ctx: &egui::Context) {
-        if let Some(s) = &self.saver {
-            if let Some(e) = s.error.lock().ok().and_then(|mut g| g.take()) {
-                kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
+        let now = ctx.input(|i| i.time);
+        let result = self.saver.as_ref().and_then(|s| s.result.lock().ok().and_then(|mut g| g.take()));
+        match result {
+            Some(Ok(())) => {
+                self.save_failed = false;
+                self.saving = false;
             }
+            Some(Err(e)) => {
+                // Shown once per run of failures; the data stays marked changed and is
+                // written again a few seconds later (and when the page closes).
+                if !self.save_failed {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
+                }
+                self.save_failed = true;
+                self.saving = false;
+                if !self.dirty {
+                    self.dirty = true;
+                    self.last_change = now + 4.0;
+                }
+            }
+            None => {}
         }
         if !self.dirty {
-            self.saving = false;
+            if self.saving {
+                // Waiting for the writer thread.
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
             return;
         }
-        let now = ctx.input(|i| i.time);
         let wait = SAVE_DELAY - (now - self.last_change);
         if wait > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.02));
@@ -1227,9 +1297,37 @@ impl State {
         self.touch(ctx);
     }
 
+    /// Once the title field of a renamed note loses focus: `[[old title]]` links in other notes
+    /// now point at the new title (like Obsidian), unless another note still has the old title.
+    fn finish_rename(&mut self, ctx: &egui::Context) {
+        let Some((id, _)) = &self.rename_from else { return };
+        let title_focused = ctx.memory(|m| m.has_focus(egui::Id::NULL.with("tb-notes-title")));
+        if title_focused && self.sel == Some(*id) && self.view == View::Notes {
+            return;
+        }
+        let Some((id, old)) = self.rename_from.take() else { return };
+        let Some(i) = self.note_idx(Some(id)) else { return };
+        let new = display_title(&self.data.notes[i]);
+        if old == t_untitled() || new == t_untitled() || fold(&old) == fold(&new) || find_note(&self.data.notes, &old).is_some() {
+            return;
+        }
+        let mut n = 0;
+        for note in self.data.notes.iter_mut().filter(|x| x.id != id) {
+            if let Some(body) = rename_links(&note.body, &old, &new) {
+                note.body = body;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã cập nhật liên kết trong {} ghi chú", n)));
+            self.touch(ctx);
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.ensure_loaded(&ctx);
+        self.finish_rename(&ctx);
         self.shortcuts(ui);
 
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -1334,9 +1432,11 @@ impl State {
         }
         let right = if no_write() {
             t("Chế độ chụp màn hình: không lưu").to_string()
-        } else if self.dirty {
+        } else if self.save_failed {
+            t("Chưa lưu được — sẽ thử lại").to_string()
+        } else if self.dirty || self.saving {
             t("Đang lưu…").to_string()
-        } else if self.saving {
+        } else if self.saver.is_some() {
             t("Đã lưu").to_string()
         } else {
             String::new()
@@ -1347,26 +1447,45 @@ impl State {
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.confirm_empty {
+        if self.purge_one.is_some_and(|i| i >= self.data.trash.len()) {
+            self.purge_one = None;
+        }
+        if !self.confirm_empty && self.purge_one.is_none() {
             return;
         }
         let n = self.data.trash.len();
+        let one = self.purge_one.map(|i| match &self.data.trash[i].item {
+            Trashed::Note(x) => display_title(x),
+            Trashed::Task(x) => x.text.clone(),
+        });
+        let (title, msg) = match &one {
+            Some(name) => (t("Xóa vĩnh viễn?").to_string(), tf(format!("\"{}\" sẽ bị xóa vĩnh viễn và không thể khôi phục.", name))),
+            None => (t("Dọn sạch thùng rác?").to_string(), tf(format!("{} mục sẽ bị xóa vĩnh viễn và không thể khôi phục.", n))),
+        };
         let mut close = false;
         let r = egui::Modal::new(egui::Id::NULL.with("tb-notes-empty"))
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(380.0_f32.min(ctx.content_rect().width() - 60.0));
-                ui.label(RichText::new(t("Dọn sạch thùng rác?")).family(crate::theme::semibold()).size(15.0));
+                ui.label(RichText::new(title.as_str()).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(tf(format!("{} mục sẽ bị xóa vĩnh viễn và không thể khôi phục.", n))).color(p.fg2)).wrap());
+                ui.add(egui::Label::new(RichText::new(msg.as_str()).color(p.fg2)).wrap());
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let del = ui.add(egui::Button::new(RichText::new(t("Xóa vĩnh viễn")).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
                         if del.clicked() {
-                            self.data.trash.clear();
+                            match self.purge_one {
+                                Some(i) => {
+                                    self.data.trash.remove(i);
+                                    kit::toast(ctx, kit::Kind::Ok, t("Đã xóa vĩnh viễn"));
+                                }
+                                None => {
+                                    self.data.trash.clear();
+                                    kit::toast(ctx, kit::Kind::Ok, t("Đã dọn sạch thùng rác"));
+                                }
+                            }
                             close = true;
-                            kit::toast(ctx, kit::Kind::Ok, t("Đã dọn sạch thùng rác"));
                             self.touch(ctx);
                         }
                         if kit::btn(ui, p, "", t("Hủy")).clicked() {
@@ -1377,6 +1496,7 @@ impl State {
             });
         if close || r.should_close() {
             self.confirm_empty = false;
+            self.purge_one = None;
         }
     }
 
@@ -1628,6 +1748,8 @@ impl State {
                         self.rendered = r;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let note_id = self.data.notes[idx].id;
+                        let shown_before = display_title(&self.data.notes[idx]);
                         let te = egui::TextEdit::singleline(&mut self.data.notes[idx].title)
                             .id(egui::Id::NULL.with("tb-notes-title"))
                             .hint_text(t("Tiêu đề"))
@@ -1644,6 +1766,10 @@ impl State {
                         if r.changed() {
                             changed = true;
                         }
+                        // Remember the title before editing, to update [[links]] afterwards.
+                        if r.has_focus() && self.rename_from.as_ref().map(|x| x.0) != Some(note_id) {
+                            self.rename_from = Some((note_id, shown_before));
+                        }
                         // Enter in the title moves on to the body.
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             self.rendered = false;
@@ -1654,7 +1780,7 @@ impl State {
             });
             let n = &self.data.notes[idx];
             let now = now_ms();
-            ui.label(RichText::new(tf(format!("Sửa lúc {} · tạo lúc {}", when(n.updated, now), when(n.created, now)))).size(11.0).color(p.fg3));
+            ui.label(RichText::new(tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when(n.updated, now), when(n.created, now), word_count(&n.body)))).size(11.0).color(p.fg3));
             // Tags: chips with a × and a field to add more.
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -2059,6 +2185,7 @@ impl State {
         }
         let now = now_ms();
         let mut restore = None;
+        let mut purge = None;
         egui::ScrollArea::vertical().id_salt("tb-notes-trash").auto_shrink([false; 2]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -2079,6 +2206,9 @@ impl State {
                         if kit::btn(ui, p, "history", t("Khôi phục")).clicked() {
                             restore = Some(i);
                         }
+                        if kit::icon_btn(ui, p, "trash", t("Xóa vĩnh viễn…")).clicked() {
+                            purge = Some(i);
+                        }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             let w = ui.available_width();
                             ui.label(RichText::new(kit::elide(ui, &name, w, 13.0)).size(13.0).color(p.fg));
@@ -2088,6 +2218,9 @@ impl State {
                 }
             });
         });
+        if purge.is_some() {
+            self.purge_one = purge;
+        }
         if let Some(i) = restore {
             self.data.restore(i);
             kit::toast(&ctx, kit::Kind::Ok, t("Đã khôi phục"));
@@ -2348,6 +2481,28 @@ mod tests {
         assert_eq!(find_note(&notes, "Không có"), None);
         assert_eq!(backlinks(&notes, 1), vec![2]);
         assert!(backlinks(&notes, 2).is_empty());
+    }
+
+    #[test]
+    fn renaming_rewrites_only_matching_links() {
+        let body = "xem [[Kế hoạch]], [[ ke hoach ]] và [[Khác]] [[ ]] `[[x]]` [[Kế";
+        assert_eq!(rename_links(body, "kế hoạch", " Kế hoạch 2027 ").as_deref(), Some("xem [[Kế hoạch 2027]], [[Kế hoạch 2027]] và [[Khác]] [[ ]] `[[x]]` [[Kế"));
+        assert_eq!(rename_links(body, "Không có", "Mới"), None);
+        assert_eq!(rename_links("[[a]]", "a", ""), None, "an empty new title changes nothing");
+        assert_eq!(rename_links("[[a]]", "a", "b]]c"), None, "a title that cannot be a link");
+        assert_eq!(rename_links("[[[a]]", "a", "b").as_deref(), Some("[[[b]]"));
+        // The renamed links still lead to the note under its new title.
+        let mut n = note("Kế hoạch 2027", "");
+        n.id = 5;
+        let back = rename_links(body, "Kế hoạch", "Kế hoạch 2027").unwrap();
+        assert!(wiki_targets(&back).iter().any(|t| find_note(std::slice::from_ref(&n), t) == Some(5)));
+    }
+
+    #[test]
+    fn words_are_counted_without_markdown_marks() {
+        assert_eq!(word_count(""), 0);
+        assert_eq!(word_count("# Tiêu đề\n\n- [ ] mua **sữa** ở `chợ`, 2 hộp — xong!"), 9);
+        assert_eq!(word_count("it's cafe\u{301} ---"), 2);
     }
 
     #[test]

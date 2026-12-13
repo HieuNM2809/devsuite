@@ -3,7 +3,8 @@
 //! highlighted editor, one-click copy, `${name}` / `${name:default}` and VS Code style `${1:text}`
 //! placeholders filled in a small form before copying, a usage count with "recently used" /
 //! "most used" / title sorting, search matches highlighted in the code and the list, duplicate
-//! (Ctrl+D), JSON import / export, and atomic persistence in native-tb-snippets.json.
+//! (Ctrl+D), stars with a "Yêu thích" filter (Ctrl+Shift+S), JSON import / export, a library file
+//! that cannot be read is backed up and never saved over until the user starts a new one, and atomic persistence in native-tb-snippets.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -37,11 +38,13 @@ pub struct Snippet {
     pub uses: u32,
     /// When it was last copied (Unix seconds, 0 = never).
     pub last_used: i64,
+    /// Starred: listed under the "Yêu thích" filter.
+    pub favorite: bool,
 }
 
 impl Default for Snippet {
     fn default() -> Self {
-        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0, folder: String::new(), uses: 0, last_used: 0 }
+        Snippet { id: 0, title: String::new(), lang: Lang::Plain.name().to_string(), tags: Vec::new(), description: String::new(), code: String::new(), updated: 0, folder: String::new(), uses: 0, last_used: 0, favorite: false }
     }
 }
 
@@ -563,17 +566,24 @@ fn load_from(path: &Path) -> Loaded {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing,
-        Err(e) => return Loaded::Bad(e.to_string(), None),
+        // Locked or unreadable: try to keep a copy anyway (it may be readable for copying).
+        Err(e) => return Loaded::Bad(e.to_string(), back_up(path)),
     };
     match from_json(&text) {
         Ok(list) => Loaded::Ok(list),
-        Err(e) => {
-            // Keep the broken file, so a later save cannot lose what was in it.
-            let bak = path.with_extension("json.bad");
-            let saved = std::fs::copy(path, &bak).ok().map(|_| bak);
-            Loaded::Bad(e, saved)
-        }
+        // Keep the broken file, so a later save cannot lose what was in it.
+        Err(e) => Loaded::Bad(e, back_up(path)),
     }
+}
+
+/// Copies a file that could not be loaded next to it: "….json.bad", or with a time stamp
+/// when an earlier copy is already there (it is never overwritten).
+fn back_up(path: &Path) -> Option<PathBuf> {
+    let mut bak = path.with_extension("json.bad");
+    if bak.exists() {
+        bak = path.with_extension(format!("json.bad-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    }
+    std::fs::copy(path, &bak).ok().map(|_| bak)
 }
 
 /// Saves run on their own thread; a write that was overtaken by a newer one is dropped.
@@ -583,15 +593,27 @@ static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>>>) {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if seq <= *last {
-            return;
-        }
-        *last = seq;
-        if let Err(e) = write_atomic(&path, &text) {
+        if let Some(Err(e)) = write_in_turn(seq, &path, &text) {
             *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
         }
     });
+}
+
+/// Writes now, on this thread, after any save already running: a background save started
+/// earlier can no longer rename its older text over this one (they also share a temp file name).
+fn save_blocking(path: &Path, text: &str) -> Result<(), String> {
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    write_in_turn(seq, path, text).unwrap_or(Ok(()))
+}
+
+/// Writes save number `seq` unless a newer one was written already (`None` then).
+fn write_in_turn(seq: u64, path: &Path, text: &str) -> Option<Result<(), String>> {
+    let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last {
+        return None;
+    }
+    *last = seq;
+    Some(write_atomic(path, text))
 }
 
 // ---------- starters ----------
@@ -613,6 +635,7 @@ fn starters() -> Vec<Snippet> {
         },
         uses: 0,
         last_used: 0,
+        favorite: false,
     };
     let mut v = vec![
         mk(t("Hoàn tác commit cuối, giữ thay đổi"), Lang::Shell, &["git"], t("Bỏ commit gần nhất nhưng giữ nguyên các tệp đã sửa."), "git reset --soft HEAD~1"),
@@ -661,6 +684,7 @@ struct ViewKey {
     tags: Vec<String>,
     folder: Option<String>,
     sort: SnipSort,
+    fav_only: bool,
 }
 
 pub struct State {
@@ -671,7 +695,12 @@ pub struct State {
     lang_filter: Option<String>,
     tag_filter: Vec<String>,
     folder_filter: Option<String>,
+    /// Only starred snippets are listed.
+    fav_only: bool,
     sort: SnipSort,
+    /// The library file could not be read: nothing is saved over it until the user starts a
+    /// new library or a reload works.
+    load_error: Option<String>,
     /// The "new folder" field in the editor's folder menu.
     folder_input: String,
     /// Bumped on every change of the library: the filtered view is rebuilt when it moves.
@@ -706,7 +735,9 @@ impl Default for State {
             lang_filter: None,
             tag_filter: Vec::new(),
             folder_filter: None,
+            fav_only: false,
             sort: SnipSort::Updated,
+            load_error: None,
             folder_input: String::new(),
             rev: 0,
             view_key: None,
@@ -730,8 +761,8 @@ impl Default for State {
 impl Drop for State {
     fn drop(&mut self) {
         // Unsaved edits are written before the page goes away.
-        if self.dirty_at.is_some() && !shot() {
-            let _ = write_atomic(&data_path(), &to_json(&self.snippets));
+        if self.dirty_at.is_some() && self.load_error.is_none() && !shot() {
+            let _ = save_blocking(&data_path(), &to_json(&self.snippets));
         }
     }
 }
@@ -739,6 +770,7 @@ impl Drop for State {
 impl State {
     fn load(&mut self) {
         self.loaded = true;
+        self.load_error = None;
         match load_from(&data_path()) {
             Loaded::Ok(list) => self.snippets = list,
             Loaded::Missing => {
@@ -752,7 +784,8 @@ impl State {
                     Some(b) => tf(format!("Tệp đoạn mã bị lỗi ({}), đã sao lưu sang {}", e, b.display())),
                     None => tf(format!("Không đọc được tệp đoạn mã: {}", e)),
                 };
-                self.pending_toast = Some((kit::Kind::Error, msg));
+                self.snippets.clear();
+                self.load_error = Some(msg);
             }
         }
         // Ids must be unique: a hand-edited file may repeat them.
@@ -776,7 +809,7 @@ impl State {
 
     fn save_now(&mut self) {
         self.dirty_at = None;
-        if shot() {
+        if shot() || self.load_error.is_some() {
             return;
         }
         save_in_background(data_path(), to_json(&self.snippets), self.save_err.clone());
@@ -791,9 +824,12 @@ impl State {
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone(), sort: self.sort };
+        let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone(), sort: self.sort, fav_only: self.fav_only };
         if self.view_key.as_ref() != Some(&key) {
             self.view = filter_in(&self.snippets, &self.query, self.folder_filter.as_deref(), self.lang_filter.as_deref(), &self.tag_filter);
+            if self.fav_only {
+                self.view.retain(|&i| self.snippets[i].favorite);
+            }
             sort_view(&self.snippets, &mut self.view, self.sort);
             self.view_key = Some(key);
         }
@@ -839,6 +875,13 @@ impl State {
         self.touch(now);
         self.refresh_view();
         self.selected = pos.and_then(|p| self.view.get(p.min(self.view.len().saturating_sub(1)))).map(|&v| self.snippets[v].id);
+    }
+
+    /// Stars or unstars a snippet (does not count as an edit of its text).
+    fn toggle_favorite(&mut self, id: u64, now: f64) {
+        let Some(i) = self.index_of(id) else { return };
+        self.snippets[i].favorite ^= true;
+        self.touch(now);
     }
 
     /// Counts a copy of snippet `id` (usage count and "recently used" order).
@@ -949,6 +992,10 @@ impl State {
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         self.poll(&ctx, now);
+        if let Some(err) = self.load_error.clone() {
+            self.load_error_ui(ui, p, &err, now);
+            return;
+        }
         self.refresh_view();
         if self.selected.is_some_and(|id| self.index_of(id).is_none()) {
             self.selected = None;
@@ -1000,6 +1047,32 @@ impl State {
         self.delete_ui(&ctx, p, now);
     }
 
+    /// The library file could not be read: try again, or start a new library over it.
+    fn load_error_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err: &str, now: f64) {
+        let (mut retry, mut fresh) = (false, false);
+        kit::empty_state(ui, p, "alert", RichText::new(t("Không mở được thư viện đoạn mã")).size(15.0).family(crate::theme::semibold()), err, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - 260.0) / 2.0).max(0.0));
+                retry = kit::btn(ui, p, "refresh", t("Thử lại")).clicked();
+                fresh = kit::btn(ui, p, "plus", t("Bắt đầu thư viện mới"))
+                    .on_hover_text(t("Dùng thư viện mẫu và lưu đè lên tệp hiện tại. Bản sao của tệp cũ (nếu tạo được) vẫn được giữ."))
+                    .clicked();
+            });
+        });
+        if retry {
+            self.load();
+            if let Some(e) = &self.load_error {
+                kit::toast(ui.ctx(), kit::Kind::Error, e.clone());
+            }
+        } else if fresh {
+            let _ = back_up(&data_path());
+            self.load_error = None;
+            self.snippets = starters();
+            self.selected = self.snippets.first().map(|s| s.id);
+            self.touch(now);
+        }
+    }
+
     fn keys(&mut self, ctx: &egui::Context, now: f64, narrow: bool) {
         if self.fill.is_some() || self.confirm_delete.is_some() {
             return;
@@ -1011,6 +1084,11 @@ impl State {
         if dup {
             if let Some(id) = self.selected {
                 self.duplicate(id, now);
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S)) {
+            if let Some(id) = self.selected {
+                self.toggle_favorite(id, now);
             }
         }
         let (find, new, copy, up, down) = ctx.input_mut(|i| {
@@ -1054,7 +1132,7 @@ impl State {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let compact = ui.available_width() < 520.0;
-                let buttons_w = if compact { 3.0 * 36.0 } else { 270.0 };
+                let buttons_w = if compact { 4.0 * 36.0 } else { 306.0 };
                 let w = (ui.available_width() - buttons_w).max(120.0);
                 // The search box: an icon and a frameless edit in one 30 px field.
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -1104,6 +1182,7 @@ impl State {
                 if r.clicked() && !busy && !self.snippets.is_empty() {
                     self.start_export();
                 }
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nEsc trong ô tìm — xóa tìm kiếm\nNhấn đúp một dòng — sao chép\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật"));
             });
         });
     }
@@ -1138,6 +1217,16 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                let favs = self.snippets.iter().filter(|s| s.favorite).count();
+                if favs == 0 {
+                    self.fav_only = false;
+                } else {
+                    let on = self.fav_only;
+                    if chip(ui, p, &format!("★ {}", t("Yêu thích")), favs, on, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked() {
+                        self.fav_only = !on;
+                    }
+                    ui.add_space(6.0);
+                }
                 if !folders.is_empty() {
                     ui.label(RichText::new(t("Thư mục")).size(11.5).color(p.fg3));
                     for (fd, n) in &folders {
@@ -1172,12 +1261,13 @@ impl State {
                         }
                     }
                 }
-                if self.lang_filter.is_some() || !self.tag_filter.is_empty() || self.folder_filter.is_some() {
+                if self.lang_filter.is_some() || !self.tag_filter.is_empty() || self.folder_filter.is_some() || self.fav_only {
                     ui.add_space(4.0);
                     if ui.add(egui::Label::new(RichText::new(t("Bỏ lọc")).size(12.0).color(p.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.lang_filter = None;
                         self.tag_filter.clear();
                         self.folder_filter = None;
+                        self.fav_only = false;
                     }
                 }
             });
@@ -1215,6 +1305,7 @@ impl State {
                     self.lang_filter = None;
                     self.tag_filter.clear();
                     self.folder_filter = None;
+                    self.fav_only = false;
                 }
             });
             return;
@@ -1255,7 +1346,7 @@ impl State {
         let ctx = ui.ctx().clone();
         let id = self.snippets[i].id;
         let mut changed = false;
-        let (mut do_copy, mut do_dup, mut do_del) = (false, false, false);
+        let (mut do_copy, mut do_dup, mut do_del, mut do_fav) = (false, false, false, false);
         if narrow {
             egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 0 }).show(ui, |ui| {
                 if kit::btn(ui, p, "chevron-left", t("Quay lại")).clicked() {
@@ -1268,7 +1359,7 @@ impl State {
             // Title and actions.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let actions_w = 36.0 * 2.0 + 110.0;
+                let actions_w = 36.0 * 3.0 + 110.0;
                 let s = &mut self.snippets[i];
                 let r = ui.add_sized(
                     [(ui.available_width() - actions_w).max(80.0), 30.0],
@@ -1286,6 +1377,8 @@ impl State {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xóa")).clicked();
                     do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
+                    let fav = self.snippets[i].favorite;
+                    do_fav = kit::icon_btn_on(ui, p, "star", if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") }, fav).clicked();
                     do_copy = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter)")).clicked();
                 });
             });
@@ -1453,6 +1546,9 @@ impl State {
         }
         if do_dup {
             self.duplicate(id, now);
+        }
+        if do_fav {
+            self.toggle_favorite(id, now);
         }
         if do_del {
             self.confirm_delete = Some(id);
@@ -1629,8 +1725,13 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (
     let lang = s.lang.clone();
     let lw = ui.fonts_mut(|f| f.layout_no_wrap(lang.clone(), egui::FontId::proportional(11.0), p.fg).size().x);
     let side = if hovered { 28.0 } else { lw + 20.0 };
-    let title = kit::elide(ui, &display_title(&s.title), (right - left - side).max(10.0), 13.0);
-    ui.painter().text(egui::pos2(left, rect.top() + 15.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+    // A starred snippet has a small star before its title.
+    let star_w = if s.favorite { 16.0 } else { 0.0 };
+    if s.favorite {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + 6.0, rect.top() + 15.0), Vec2::splat(12.0)), "star", 12.0, Color32::from_rgb(0xe0, 0xa1, 0x1b));
+    }
+    let title = kit::elide(ui, &display_title(&s.title), (right - left - side - star_w).max(10.0), 13.0);
+    ui.painter().text(egui::pos2(left + star_w, rect.top() + 15.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
     let mut copy = false;
     if hovered {
         let br = egui::Rect::from_center_size(egui::pos2(right - 10.0, rect.top() + 15.0), Vec2::splat(24.0));
@@ -1763,7 +1864,7 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let list = vec![
-            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000, folder: "Git/Nhánh".into(), uses: 3, last_used: 1_700_000_100 },
+            Snippet { id: 1, title: "Tạo nhánh".into(), lang: "Shell".into(), tags: vec!["git".into()], description: "mô tả \"quoted\"".into(), code: "git switch -c ${b}\n\tx".into(), updated: 1_700_000_000, folder: "Git/Nhánh".into(), uses: 3, last_used: 1_700_000_100, favorite: true },
             snip(2, "", "SQL", &[], ""),
         ];
         let back = from_json(&to_json(&list)).unwrap();
@@ -1807,6 +1908,49 @@ mod tests {
         assert!(matches!(load_from(&path), Loaded::Bad(_, Some(_))));
         assert!(path.with_extension("json.bad").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_never_overwrite_and_older_saves_lose_to_newer() {
+        let dir = std::env::temp_dir().join(format!("tb-snip-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native-tb-snippets.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let a = back_up(&path).unwrap();
+        assert_eq!(a, path.with_extension("json.bad"));
+        std::fs::write(&path, "{other").unwrap();
+        let b = back_up(&path).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "{broken", "the first copy is kept");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "{other");
+        // A save numbered before one already written is dropped.
+        let s1 = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let s2 = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(write_in_turn(s2, &path, "new").is_some());
+        assert!(write_in_turn(s1, &path, "old").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        save_blocking(&path, "last").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "last");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn favourites_filter_and_load_with_old_files() {
+        let mut st = State::default();
+        st.snippets = vec![snip(1, "a", "SQL", &[], ""), snip(2, "b", "SQL", &[], ""), snip(3, "c", "SQL", &[], "")];
+        st.snippets[1].favorite = true;
+        st.refresh_view();
+        assert_eq!(st.view.len(), 3);
+        st.fav_only = true;
+        st.refresh_view();
+        assert_eq!(st.view, vec![1]);
+        st.toggle_favorite(1, 0.0);
+        // Never let the page write the real library when the test ends.
+        st.dirty_at = None;
+        st.refresh_view();
+        assert_eq!(st.view.iter().map(|&i| st.snippets[i].id).collect::<Vec<_>>(), vec![2, 1]);
+        assert!(!from_json(r#"[{"title":"x"}]"#).unwrap()[0].favorite);
     }
 
     #[test]
