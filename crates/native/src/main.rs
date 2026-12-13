@@ -2033,6 +2033,10 @@ impl eframe::App for App {
         if let Some(c) = &self.code {
             c.on_exit();
         }
+        // Unsaved query tabs, even if eframe never drops the app.
+        if let Some(d) = self.database.as_mut() {
+            d.flush_buffers();
+        }
         if self.settings.backup_auto && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             if let Some(root) = secure::backup_root().filter(|r| !secure::recent(r, 20)) {
                 let _ = secure::make(&root);
