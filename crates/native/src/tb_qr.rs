@@ -291,7 +291,7 @@ pub mod qr {
     pub fn data_codewords_of(data: &[u8], version: u8, ecl: Ecl) -> Vec<u8> {
         let cap = data_codewords(version, ecl) * 8;
         let mut bits: Vec<bool> = Vec::with_capacity(cap);
-        let mut push = |bits: &mut Vec<bool>, v: u32, n: usize| {
+        let push = |bits: &mut Vec<bool>, v: u32, n: usize| {
             for i in (0..n).rev() {
                 bits.push((v >> i) & 1 != 0);
             }
@@ -647,6 +647,276 @@ pub mod qr {
         Ok((0..len).map(|k| read(4 + cb + k * 8, 8) as u8).collect())
     }
 
+    // --- Reading a sampled code (the scanner) ---------------------------------------------
+
+    /// GF(256) exp / log tables (α = 2, modulo 0x11D).
+    fn gf_tables() -> &'static ([u8; 512], [u8; 256]) {
+        static T: std::sync::OnceLock<([u8; 512], [u8; 256])> = std::sync::OnceLock::new();
+        T.get_or_init(|| {
+            let (mut exp, mut log) = ([0u8; 512], [0u8; 256]);
+            let mut x = 1u8;
+            for i in 0..255 {
+                exp[i] = x;
+                log[x as usize] = i as u8;
+                x = gf_mul(x, 2);
+            }
+            for i in 255..512 {
+                exp[i] = exp[i - 255];
+            }
+            (exp, log)
+        })
+    }
+
+    fn gf_pow2(e: usize) -> u8 {
+        gf_tables().0[e % 255]
+    }
+
+    fn gf_inv(x: u8) -> u8 {
+        let (exp, log) = gf_tables();
+        exp[255 - log[x as usize] as usize]
+    }
+
+    /// Evaluates a polynomial stored lowest degree first.
+    fn poly_eval_low(p: &[u8], x: u8) -> u8 {
+        p.iter().rev().fold(0u8, |acc, &c| gf_mul(acc, x) ^ c)
+    }
+
+    /// Corrects a Reed–Solomon block in place (data then `ecc_len` check codewords, generator
+    /// roots α^0 …): Berlekamp–Massey, Chien search and Forney. Returns the number of codewords
+    /// fixed, or None when there are too many errors.
+    pub fn rs_correct(block: &mut [u8], ecc_len: usize) -> Option<usize> {
+        let n = block.len();
+        if ecc_len == 0 || n > 255 || ecc_len >= n {
+            return Some(0);
+        }
+        // Syndromes S_i = r(α^i), the first codeword being the highest power.
+        let synd: Vec<u8> = (0..ecc_len).map(|i| block.iter().fold(0u8, |acc, &c| gf_mul(acc, gf_pow2(i)) ^ c)).collect();
+        if synd.iter().all(|&s| s == 0) {
+            return Some(0);
+        }
+        // Berlekamp–Massey: the error locator Λ (lowest degree first).
+        let (mut c, mut b) = (vec![1u8], vec![1u8]);
+        let (mut l, mut m, mut bb) = (0usize, 1usize, 1u8);
+        for k in 0..ecc_len {
+            let mut d = synd[k];
+            for i in 1..=l.min(c.len() - 1) {
+                d ^= gf_mul(c[i], synd[k - i]);
+            }
+            if d == 0 {
+                m += 1;
+                continue;
+            }
+            let coef = gf_mul(d, gf_inv(bb));
+            let mut next = c.clone();
+            if next.len() < b.len() + m {
+                next.resize(b.len() + m, 0);
+            }
+            for (i, &bv) in b.iter().enumerate() {
+                next[i + m] ^= gf_mul(coef, bv);
+            }
+            if 2 * l <= k {
+                b = c;
+                l = k + 1 - l;
+                bb = d;
+                m = 1;
+            } else {
+                m += 1;
+            }
+            c = next;
+        }
+        while c.len() > 1 && *c.last().unwrap() == 0 {
+            c.pop();
+        }
+        if l == 0 || 2 * l > ecc_len || c.len() - 1 != l {
+            return None;
+        }
+        // Chien search: position j (power p = n-1-j) is wrong when Λ(α^-p) = 0.
+        let mut errs = Vec::new();
+        for j in 0..n {
+            let p = n - 1 - j;
+            let x_inv = gf_pow2(255 - p % 255);
+            if poly_eval_low(&c, x_inv) == 0 {
+                errs.push((j, p));
+            }
+        }
+        if errs.len() != l {
+            return None;
+        }
+        // Forney: Ω = S·Λ mod x^(2t); e = X·Ω(X⁻¹) / Λ'(X⁻¹).
+        let mut omega = vec![0u8; ecc_len];
+        for (i, &s) in synd.iter().enumerate() {
+            for (j, &cv) in c.iter().enumerate() {
+                if i + j < ecc_len {
+                    omega[i + j] ^= gf_mul(s, cv);
+                }
+            }
+        }
+        let deriv: Vec<u8> = (1..c.len()).map(|i| if i % 2 == 1 { c[i] } else { 0 }).collect();
+        for &(j, p) in &errs {
+            let x = gf_pow2(p);
+            let x_inv = gf_inv(x);
+            let den = poly_eval_low(&deriv, x_inv);
+            if den == 0 {
+                return None;
+            }
+            let num = gf_mul(x, poly_eval_low(&omega, x_inv));
+            block[j] ^= gf_mul(num, gf_inv(den));
+        }
+        let ok = (0..ecc_len).all(|i| block.iter().fold(0u8, |acc, &c| gf_mul(acc, gf_pow2(i)) ^ c) == 0);
+        ok.then_some(errs.len())
+    }
+
+    /// The level and mask whose format bits are nearest to `bits` (at most 3 bits off).
+    fn nearest_format(bits: &[u32]) -> Option<(Ecl, u8)> {
+        let mut best: Option<(u32, Ecl, u8)> = None;
+        for &e in &Ecl::ALL {
+            for m in 0..8u8 {
+                let f = format_bits(e, m);
+                for &b in bits {
+                    let d = (f ^ b).count_ones();
+                    if best.is_none_or(|x| d < x.0) {
+                        best = Some((d, e, m));
+                    }
+                }
+            }
+        }
+        best.filter(|b| b.0 <= 3).map(|b| (b.1, b.2))
+    }
+
+    /// Reads the data of a sampled `n`×`n` module grid (true = dark): tolerant format bits, every
+    /// block corrected with Reed–Solomon, then the numeric, alphanumeric, byte and ECI segments.
+    /// Returns the bytes and the number of codewords that had to be corrected.
+    pub fn read_matrix(m: &[bool], n: usize) -> Result<(Vec<u8>, usize), String> {
+        if n < 21 || n > 177 || (n - 17) % 4 != 0 || m.len() != n * n {
+            return Err("bad size".into());
+        }
+        let version = ((n - 17) / 4) as u8;
+        let g = |x: usize, y: usize| m[y * n + x] as u32;
+        let mut f1 = 0u32;
+        for i in 0..6 {
+            f1 |= g(8, i) << i;
+        }
+        f1 |= g(8, 7) << 6 | g(8, 8) << 7 | g(7, 8) << 8;
+        for i in 9..15 {
+            f1 |= g(14 - i, 8) << i;
+        }
+        let mut f2 = 0u32;
+        for i in 0..8 {
+            f2 |= g(n - 1 - i, 8) << i;
+        }
+        for i in 8..15 {
+            f2 |= g(8, n - 15 + i) << i;
+        }
+        let (ecl, mask) = nearest_format(&[f1, f2]).ok_or("format bits do not decode")?;
+        let mut grid = Grid::new(version);
+        grid.draw_function_patterns();
+        let pos = grid.data_positions();
+        let raw_len = total_codewords(version);
+        let mut raw = vec![0u8; raw_len];
+        for (i, &idx) in pos.iter().enumerate().take(raw_len * 8) {
+            let (x, y) = (idx % n, idx / n);
+            if m[idx] ^ mask_bit(mask, x, y) {
+                raw[i >> 3] |= 1 << (7 - (i & 7));
+            }
+        }
+        let (nb, ecc_len) = blocks(version, ecl);
+        let short = nb - raw_len % nb;
+        let short_len = raw_len / nb;
+        let mut bl: Vec<Vec<u8>> = vec![Vec::new(); nb];
+        let mut it = raw.iter();
+        for i in 0..=short_len {
+            for (j, b) in bl.iter_mut().enumerate() {
+                if i != short_len - ecc_len || j >= short {
+                    if let Some(&c) = it.next() {
+                        b.push(c);
+                    }
+                }
+            }
+        }
+        let mut data = Vec::new();
+        let mut fixed = 0;
+        for b in &mut bl {
+            fixed += rs_correct(b, ecc_len).ok_or("too many errors")?;
+            data.extend_from_slice(&b[..b.len() - ecc_len]);
+        }
+        Ok((parse_segments(&data, version)?, fixed))
+    }
+
+    /// The bytes of the segments in the data codewords.
+    pub fn parse_segments(data: &[u8], version: u8) -> Result<Vec<u8>, String> {
+        let total = data.len() * 8;
+        let mut at = 0usize;
+        let mut read = |k: usize| -> Option<u32> {
+            if at + k > total {
+                return None;
+            }
+            let v = (0..k).fold(0u32, |a, i| a << 1 | ((data[(at + i) >> 3] >> (7 - ((at + i) & 7))) & 1) as u32);
+            at += k;
+            Some(v)
+        };
+        let size_class = if version <= 9 { 0 } else if version <= 26 { 1 } else { 2 };
+        const ALNUM: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+        let mut out = Vec::new();
+        loop {
+            let Some(mode) = read(4) else { break };
+            match mode {
+                0 => break,
+                0b0001 => {
+                    let mut len = read([10, 12, 14][size_class]).ok_or("truncated")? as usize;
+                    while len >= 3 {
+                        out.extend(format!("{:03}", read(10).ok_or("truncated")?).bytes());
+                        len -= 3;
+                    }
+                    if len == 2 {
+                        out.extend(format!("{:02}", read(7).ok_or("truncated")?).bytes());
+                    } else if len == 1 {
+                        out.extend(format!("{}", read(4).ok_or("truncated")?).bytes());
+                    }
+                }
+                0b0010 => {
+                    let mut len = read([9, 11, 13][size_class]).ok_or("truncated")? as usize;
+                    while len >= 2 {
+                        let v = read(11).ok_or("truncated")? as usize;
+                        out.push(*ALNUM.get(v / 45).ok_or("bad character")?);
+                        out.push(*ALNUM.get(v % 45).ok_or("bad character")?);
+                        len -= 2;
+                    }
+                    if len == 1 {
+                        out.push(*ALNUM.get(read(6).ok_or("truncated")? as usize).ok_or("bad character")?);
+                    }
+                }
+                0b0100 => {
+                    let len = read([8, 16, 16][size_class]).ok_or("truncated")?;
+                    for _ in 0..len {
+                        out.push(read(8).ok_or("truncated")? as u8);
+                    }
+                }
+                0b0111 => {
+                    // ECI designator: 1, 2 or 3 bytes; the text is taken as UTF-8 anyway.
+                    let first = read(8).ok_or("truncated")?;
+                    if first & 0x80 != 0 {
+                        read(if first & 0x40 == 0 { 8 } else { 16 }).ok_or("truncated")?;
+                    }
+                }
+                0b0011 => {
+                    read(16).ok_or("truncated")?;
+                }
+                0b0101 => {}
+                0b1001 => {
+                    read(8).ok_or("truncated")?;
+                }
+                _ => return Err("unsupported segment mode".into()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The module grid of a code (for the scanner's tests).
+    #[cfg(test)]
+    pub fn modules_of(code: &QrCode) -> Vec<bool> {
+        code.modules.clone()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -901,6 +1171,336 @@ pub mod qr {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The scanner: finds a code in a picture and reads it
+// ---------------------------------------------------------------------------------------------
+
+pub mod scan {
+    use super::qr;
+
+    /// A finder pattern candidate: centre, module size, and how many scan lines confirmed it.
+    #[derive(Clone, Copy, Debug)]
+    struct Finder {
+        x: f32,
+        y: f32,
+        module: f32,
+        hits: u32,
+    }
+
+    /// Otsu's threshold of a grey image.
+    pub fn otsu(gray: &[u8]) -> u8 {
+        let mut hist = [0u64; 256];
+        for &v in gray {
+            hist[v as usize] += 1;
+        }
+        let total = gray.len().max(1) as f64;
+        let sum: f64 = hist.iter().enumerate().map(|(i, &c)| i as f64 * c as f64).sum();
+        let (mut sum_b, mut w_b, mut best, mut thr) = (0.0, 0.0, -1.0, 127u8);
+        for (i, &c) in hist.iter().enumerate() {
+            w_b += c as f64;
+            if w_b == 0.0 {
+                continue;
+            }
+            let w_f = total - w_b;
+            if w_f == 0.0 {
+                break;
+            }
+            sum_b += i as f64 * c as f64;
+            let (m_b, m_f) = (sum_b / w_b, (sum - sum_b) / w_f);
+            let between = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+            if between > best {
+                best = between;
+                thr = i as u8;
+            }
+        }
+        thr
+    }
+
+    /// Dark where below the global threshold.
+    fn binarize_global(gray: &[u8], thr: u8) -> Vec<bool> {
+        gray.iter().map(|&v| v <= thr).collect()
+    }
+
+    /// Dark where clearly darker than the local mean (uneven light in photos).
+    fn binarize_local(gray: &[u8], w: usize, h: usize) -> Vec<bool> {
+        let r = (w.max(h) / 16).max(8);
+        let mut integ = vec![0u64; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0u64;
+            for x in 0..w {
+                row += gray[y * w + x] as u64;
+                integ[(y + 1) * (w + 1) + x + 1] = integ[y * (w + 1) + x + 1] + row;
+            }
+        }
+        let mut out = vec![false; w * h];
+        for y in 0..h {
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+            for x in 0..w {
+                let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+                let s = integ[y1 * (w + 1) + x1] + integ[y0 * (w + 1) + x0] - integ[y0 * (w + 1) + x1] - integ[y1 * (w + 1) + x0];
+                let mean = s as f32 / ((x1 - x0) * (y1 - y0)) as f32;
+                out[y * w + x] = (gray[y * w + x] as f32) < mean * 0.88;
+            }
+        }
+        out
+    }
+
+    /// Whether five runs look like a finder's 1:1:3:1:1; gives the module size.
+    fn finder_ratio(r: &[usize; 5]) -> Option<f32> {
+        let total: usize = r.iter().sum();
+        if total < 7 || r.iter().any(|&v| v == 0) {
+            return None;
+        }
+        let m = total as f32 / 7.0;
+        let tol = m * 0.7;
+        let ok = (r[0] as f32 - m).abs() < tol && (r[1] as f32 - m).abs() < tol && (r[2] as f32 - 3.0 * m).abs() < 3.0 * tol && (r[3] as f32 - m).abs() < tol && (r[4] as f32 - m).abs() < tol;
+        ok.then_some(m)
+    }
+
+    /// The finder runs through (cx, cy) along the unit direction (ux, uy), one pixel a step: the
+    /// centre's offset along it and the module size, when they keep the 1:1:3:1:1 shape.
+    fn cross_check(bin: &[bool], w: usize, h: usize, cx: f32, cy: f32, ux: f32, uy: f32, max_run: usize) -> Option<(f32, f32)> {
+        let at = |k: isize| -> Option<bool> {
+            let (x, y) = ((cx + k as f32 * ux).floor(), (cy + k as f32 * uy).floor());
+            (x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h).then(|| bin[y as usize * w + x as usize])
+        };
+        if at(0) != Some(true) {
+            return None;
+        }
+        let mut runs = [0usize; 5];
+        // Back from the centre: centre (2), then light (1), then dark (0).
+        let mut k = 0isize;
+        for (slot, want) in [(2usize, true), (1, false), (0, true)] {
+            while at(-k) == Some(want) && runs[slot] <= max_run {
+                runs[slot] += 1;
+                k += 1;
+            }
+            if runs[slot] == 0 || runs[slot] > max_run {
+                return None;
+            }
+        }
+        let back = runs[2];
+        k = 1;
+        let mut fwd_center = 0usize;
+        while at(k) == Some(true) && fwd_center <= max_run {
+            fwd_center += 1;
+            k += 1;
+        }
+        runs[2] += fwd_center;
+        for (slot, want) in [(3usize, false), (4, true)] {
+            while at(k) == Some(want) && runs[slot] <= max_run {
+                runs[slot] += 1;
+                k += 1;
+            }
+            if runs[slot] == 0 || runs[slot] > max_run {
+                return None;
+            }
+        }
+        let m = finder_ratio(&runs)?;
+        // The centre of the middle run (steps -(back-1) ..= fwd), from the start point.
+        Some(((fwd_center as f32 - back as f32 + 1.0) / 2.0, m))
+    }
+
+    /// The finder's module size along a direction (the 1:1:3:1:1 span over 7).
+    fn module_along(bin: &[bool], w: usize, h: usize, f: &Finder, ux: f32, uy: f32) -> Option<f32> {
+        cross_check(bin, w, h, f.x, f.y, ux, uy, (f.module * 8.0).ceil() as usize + 2).map(|r| r.1)
+    }
+
+    fn find_finders(bin: &[bool], w: usize, h: usize) -> Vec<Finder> {
+        let mut found: Vec<Finder> = Vec::new();
+        let step = (h / 600).max(1);
+        // Sixteen directions: the 1:1:3:1:1 ratio holds along any line through a finder's centre.
+        let dirs: Vec<(f32, f32)> = (0..16).map(|i| {
+            let a = i as f32 * std::f32::consts::PI / 16.0;
+            (a.cos(), a.sin())
+        }).collect();
+        let mut y = 0;
+        while y < h {
+            let row = &bin[y * w..(y + 1) * w];
+            // Run lengths of the row, starting with the colour of the first pixel.
+            let mut runs: Vec<(bool, usize, usize)> = Vec::new();
+            let mut x = 0;
+            while x < w {
+                let c = row[x];
+                let s = x;
+                while x < w && row[x] == c {
+                    x += 1;
+                }
+                runs.push((c, s, x - s));
+            }
+            for i in 0..runs.len().saturating_sub(4) {
+                if !runs[i].0 {
+                    continue;
+                }
+                let r = [runs[i].2, runs[i + 1].2, runs[i + 2].2, runs[i + 3].2, runs[i + 4].2];
+                let Some(m) = finder_ratio(&r) else { continue };
+                let cx = runs[i + 2].1 as f32 + runs[i + 2].2 as f32 / 2.0;
+                let max_run = (m * 6.0).ceil() as usize + 2;
+                let Some((dy, _)) = cross_check(bin, w, h, cx, y as f32 + 0.5, 0.0, 1.0, max_run) else { continue };
+                let cy = y as f32 + 0.5 + dy;
+                let Some((dx, _)) = cross_check(bin, w, h, cx, cy, 1.0, 0.0, max_run) else { continue };
+                let cx = cx + dx;
+                // Every direction must agree: rules out text, photos and data modules.
+                let mut sizes = Vec::with_capacity(dirs.len());
+                for &(ux, uy) in &dirs {
+                    match cross_check(bin, w, h, cx, cy, ux, uy, max_run * 2) {
+                        Some((_, mm)) => sizes.push(mm),
+                        None => break,
+                    }
+                }
+                if sizes.len() < dirs.len() {
+                    continue;
+                }
+                // Along a module axis the span is shortest.
+                let module = sizes.iter().cloned().fold(f32::MAX, f32::min);
+                if let Some(f) = found.iter_mut().find(|f| (f.x - cx).abs() < f.module * 2.0 && (f.y - cy).abs() < f.module * 2.0 && (f.module - module).abs() < f.module.max(module) * 0.5) {
+                    let n = f.hits as f32;
+                    f.x = (f.x * n + cx) / (n + 1.0);
+                    f.y = (f.y * n + cy) / (n + 1.0);
+                    f.module = (f.module * n + module) / (n + 1.0);
+                    f.hits += 1;
+                } else {
+                    found.push(Finder { x: cx, y: cy, module, hits: 1 });
+                }
+            }
+            y += step;
+        }
+        found.sort_by(|a, b| b.hits.cmp(&a.hits));
+        found.truncate(12);
+        found
+    }
+    /// The three finders as (top-left, top-right, bottom-left), best-shaped triple first.
+    fn pick_triples(f: &[Finder]) -> Vec<[Finder; 3]> {
+        let mut out: Vec<(f32, [Finder; 3])> = Vec::new();
+        for i in 0..f.len() {
+            for j in i + 1..f.len() {
+                for k in j + 1..f.len() {
+                    let pts = [f[i], f[j], f[k]];
+                    let ms: Vec<f32> = pts.iter().map(|p| p.module).collect();
+                    let (mn, mx) = (ms.iter().cloned().fold(f32::MAX, f32::min), ms.iter().cloned().fold(0.0, f32::max));
+                    if mx > mn * 1.6 {
+                        continue;
+                    }
+                    let d = |a: &Finder, b: &Finder| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+                    let sides = [d(&pts[1], &pts[2]), d(&pts[0], &pts[2]), d(&pts[0], &pts[1])];
+                    // The corner is opposite the longest side.
+                    let c = (0..3).max_by(|&a, &b| sides[a].total_cmp(&sides[b])).unwrap();
+                    let (tl, mut a, mut b) = (pts[c], pts[(c + 1) % 3], pts[(c + 2) % 3]);
+                    let (da, db) = (d(&tl, &a), d(&tl, &b));
+                    if da < mn * 7.0 || db < mn * 7.0 {
+                        continue;
+                    }
+                    let cross = (a.x - tl.x) * (b.y - tl.y) - (a.y - tl.y) * (b.x - tl.x);
+                    if cross < 0.0 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let cos = ((a.x - tl.x) * (b.x - tl.x) + (a.y - tl.y) * (b.y - tl.y)) / (da * db);
+                    let score = cos.abs() * 4.0 + (da - db).abs() / da.max(db) * 2.0 + (mx - mn) / mx;
+                    if cos.abs() < 0.35 && (da - db).abs() / da.max(db) < 0.35 {
+                        out.push((score, [tl, a, b]));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|x| x.1).take(4).collect()
+    }
+
+    /// Samples an n×n grid with the affine map given by the three finder centres.
+    fn sample(bin: &[bool], w: usize, h: usize, t: &[Finder; 3], n: usize) -> Vec<bool> {
+        let [tl, tr, bl] = *t;
+        let span = (n - 7) as f32;
+        let (ux, uy) = ((tr.x - tl.x) / span, (tr.y - tl.y) / span);
+        let (vx, vy) = ((bl.x - tl.x) / span, (bl.y - tl.y) / span);
+        let at = |x: f32, y: f32| -> bool {
+            let (xi, yi) = (x.floor() as isize, y.floor() as isize);
+            xi >= 0 && yi >= 0 && (xi as usize) < w && (yi as usize) < h && bin[yi as usize * w + xi as usize]
+        };
+        let mut out = vec![false; n * n];
+        for my in 0..n {
+            for mx in 0..n {
+                let (u, v) = (mx as f32 + 0.5 - 3.5, my as f32 + 0.5 - 3.5);
+                let (x, y) = (tl.x + u * ux + v * vx, tl.y + u * uy + v * vy);
+                // A small majority vote around the module centre.
+                let q = 0.22;
+                let votes = [(0.0, 0.0), (-q, -q), (q, -q), (-q, q), (q, q)]
+                    .iter()
+                    .filter(|(du, dv)| at(x + du * ux + dv * vx, y + du * uy + dv * vy))
+                    .count();
+                out[my * n + mx] = votes >= 3;
+            }
+        }
+        out
+    }
+
+    /// Reads one code from a grey image (row-major, `w`×`h`): text bytes and corrected codewords.
+    pub fn scan_gray(gray: &[u8], w: usize, h: usize) -> Result<(Vec<u8>, usize), String> {
+        if w < 21 || h < 21 || gray.len() != w * h {
+            return Err("image too small".into());
+        }
+        let thr = otsu(gray);
+        let global = binarize_global(gray, thr);
+        let mut tries = vec![global.clone()];
+        tries.push(binarize_local(gray, w, h));
+        // Light-on-dark codes.
+        tries.push(global.iter().map(|b| !b).collect());
+        let mut last = String::from("no code found");
+        for bin in &tries {
+            let finders = find_finders(bin, w, h);
+            for t in pick_triples(&finders) {
+                let d = |a: &Finder, b: &Finder| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+                let (dh, dv_) = (d(&t[0], &t[1]), d(&t[0], &t[2]));
+                // Module sizes measured along the code's own axes.
+                let (hx, hy) = ((t[1].x - t[0].x) / dh, (t[1].y - t[0].y) / dh);
+                let (vx, vy) = ((t[2].x - t[0].x) / dv_, (t[2].y - t[0].y) / dv_);
+                let avg = |a: Option<f32>, b: Option<f32>, fallback: f32| match (a, b) {
+                    (Some(a), Some(b)) => (a + b) / 2.0,
+                    (Some(a), None) | (None, Some(a)) => a,
+                    _ => fallback,
+                };
+                let mh = avg(module_along(bin, w, h, &t[0], hx, hy), module_along(bin, w, h, &t[1], hx, hy), t[0].module);
+                let mv = avg(module_along(bin, w, h, &t[0], vx, vy), module_along(bin, w, h, &t[2], vx, vy), t[0].module);
+                let est = ((dh / mh + dv_ / mv) / 2.0).round() as i64 + 7;
+                let v0 = ((est - 17) as f32 / 4.0).round() as i64;
+                for dv in [0i64, -1, 1, -2, 2] {
+                    let v = v0 + dv;
+                    if !(1..=40).contains(&v) {
+                        continue;
+                    }
+                    let n = (17 + 4 * v) as usize;
+                    let grid = sample(bin, w, h, &t, n);
+                    match qr::read_matrix(&grid, n) {
+                        Ok(r) => return Ok(r),
+                        Err(e) => last = e,
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Reads a code from a picture; large pictures are scaled down first.
+    pub fn scan_image(img: &image::DynamicImage) -> Result<String, String> {
+        let mut attempts: Vec<image::GrayImage> = Vec::new();
+        let g = img.to_luma8();
+        let max = g.width().max(g.height());
+        if max > 1600 {
+            let k = 1600.0 / max as f32;
+            let (w, h) = (((g.width() as f32 * k) as u32).max(1), ((g.height() as f32 * k) as u32).max(1));
+            attempts.push(image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle));
+        }
+        attempts.push(g);
+        let mut err = String::new();
+        for a in attempts {
+            match scan_gray(a.as_raw(), a.width() as usize, a.height() as usize) {
+                Ok((bytes, _)) => return Ok(String::from_utf8(bytes.clone()).unwrap_or_else(|_| bytes.iter().map(|&b| b as char).collect())),
+                Err(e) => err = e,
+            }
+        }
+        Err(err)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Payloads of the presets
 // ---------------------------------------------------------------------------------------------
 
@@ -912,6 +1512,8 @@ enum Preset {
     Contact,
     Email,
     Phone,
+    /// One code per line of text, saved to a folder.
+    Batch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -1123,7 +1725,7 @@ fn render_rgb(code: &QrCode, margin: usize, scale: usize, fg: [u8; 3], bg: [u8; 
 }
 
 /// The code as an SVG: one path of horizontal runs on a background rectangle.
-fn render_svg(code: &QrCode, margin: usize, module_px: usize, fg: [u8; 3], bg: [u8; 3]) -> String {
+fn render_svg(code: &QrCode, margin: usize, module_px: usize, fg: [u8; 3], bg: [u8; 3], logo: Option<(&str, u32)>) -> String {
     let total = code.size + 2 * margin;
     let mut d = String::new();
     for y in 0..code.size {
@@ -1142,8 +1744,19 @@ fn render_svg(code: &QrCode, margin: usize, module_px: usize, fg: [u8; 3], bg: [
     }
     let hex = |c: [u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
     let px = total * module_px.max(1);
+    let extra = match logo {
+        Some((uri, pct)) => {
+            let (start, cleared, inner) = logo_box(code.size, margin, pct);
+            let off = start as f32 + (cleared - inner) as f32 / 2.0;
+            format!(
+                "<rect x=\"{start}\" y=\"{start}\" width=\"{cleared}\" height=\"{cleared}\" fill=\"{}\"/>\n<image x=\"{off}\" y=\"{off}\" width=\"{inner}\" height=\"{inner}\" preserveAspectRatio=\"xMidYMid meet\" href=\"{uri}\"/>\n",
+                hex(bg)
+            )
+        }
+        None => String::new(),
+    };
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" width=\"{px}\" height=\"{px}\" shape-rendering=\"crispEdges\">\n<rect width=\"{total}\" height=\"{total}\" fill=\"{}\"/>\n<path fill=\"{}\" d=\"{d}\"/>\n</svg>\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" width=\"{px}\" height=\"{px}\" shape-rendering=\"crispEdges\">\n<rect width=\"{total}\" height=\"{total}\" fill=\"{}\"/>\n<path fill=\"{}\" d=\"{d}\"/>\n{extra}</svg>\n",
         hex(bg),
         hex(fg)
     )
@@ -1167,6 +1780,131 @@ fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
+// --- The logo -----------------------------------------------------------------------------
+
+/// The logo's width in percent of the code's width.
+const LOGO_MIN: u32 = 10;
+const LOGO_MAX: u32 = 30;
+
+/// The square cleared for a logo, in modules from the image's top-left (quiet zone included):
+/// (start, side of the cleared square, side of the logo inside it). The logo is centred on the
+/// module grid with one module of background around it.
+fn logo_box(code_size: usize, margin: usize, pct: u32) -> (usize, usize, usize) {
+    let mut inner = ((code_size as f32 * pct.clamp(LOGO_MIN, LOGO_MAX) as f32 / 100.0).round() as usize).max(3);
+    if (code_size - inner) % 2 == 1 {
+        inner += 1;
+    }
+    let cleared = (inner + 2).min(code_size);
+    (margin + (code_size - cleared) / 2, cleared, inner.min(cleared))
+}
+
+/// The share of the code's modules the cleared square covers.
+fn logo_coverage(code_size: usize, pct: u32) -> f32 {
+    let (_, cleared, _) = logo_box(code_size, 0, pct);
+    (cleared * cleared) as f32 / (code_size * code_size) as f32
+}
+
+/// Paints the logo over RGB pixels: the cleared square in the background colour, then the logo
+/// fitted inside it (aspect kept) and blended by its alpha.
+fn overlay_logo(rgb: &mut [u8], side: usize, scale: usize, code_size: usize, margin: usize, pct: u32, bg: [u8; 3], logo: &image::RgbaImage) {
+    let (start, cleared, inner) = logo_box(code_size, margin, pct);
+    let (x0, s) = (start * scale, cleared * scale);
+    for y in x0..(x0 + s).min(side) {
+        for x in x0..(x0 + s).min(side) {
+            rgb[(y * side + x) * 3..(y * side + x) * 3 + 3].copy_from_slice(&bg);
+        }
+    }
+    let box_px = inner * scale;
+    let (lw, lh) = (logo.width().max(1) as f32, logo.height().max(1) as f32);
+    let k = (box_px as f32 / lw).min(box_px as f32 / lh);
+    let (w, h) = (((lw * k).round() as u32).max(1), ((lh * k).round() as u32).max(1));
+    let fitted = image::imageops::resize(logo, w, h, image::imageops::FilterType::Lanczos3);
+    let ox = x0 + (s - w as usize) / 2;
+    let oy = x0 + (s - h as usize) / 2;
+    for (lx, ly, px) in fitted.enumerate_pixels() {
+        let (x, y) = (ox + lx as usize, oy + ly as usize);
+        if x >= side || y >= side {
+            continue;
+        }
+        let a = px.0[3] as u32;
+        let i = (y * side + x) * 3;
+        for c in 0..3 {
+            rgb[i + c] = ((px.0[c] as u32 * a + rgb[i + c] as u32 * (255 - a) + 127) / 255) as u8;
+        }
+    }
+}
+
+/// The code as RGB pixels with the logo, if any.
+fn render_final(code: &QrCode, margin: usize, scale: usize, fg: [u8; 3], bg: [u8; 3], logo: Option<(&image::RgbaImage, u32)>) -> (usize, Vec<u8>) {
+    let (side, mut rgb) = render_rgb(code, margin, scale, fg, bg);
+    if let Some((img, pct)) = logo {
+        overlay_logo(&mut rgb, side, scale, code.size, margin, pct, bg, img);
+    }
+    (side, rgb)
+}
+
+/// The logo as a PNG data URI (embedded in exported SVGs).
+fn logo_data_uri(img: &image::RgbaImage) -> Option<String> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(out)))
+}
+
+/// Renders the code and reads it back with the scanner: whether a phone has a fair chance.
+fn verify(code: &QrCode, margin: usize, fg: [u8; 3], bg: [u8; 3], logo: Option<(&image::RgbaImage, u32)>, payload: &str) -> bool {
+    let scale = export_scale(code.size, margin.max(2), 4, 900);
+    let (side, rgb) = render_final(code, margin.max(2), scale, fg, bg, logo);
+    let gray: Vec<u8> = rgb.chunks(3).map(|c| ((c[0] as u32 * 299 + c[1] as u32 * 587 + c[2] as u32 * 114) / 1000) as u8).collect();
+    scan::scan_gray(&gray, side, side).is_ok_and(|r| r.0 == payload.as_bytes())
+}
+
+// --- Batch --------------------------------------------------------------------------------
+
+/// The lines that become codes: trimmed, blank lines skipped.
+fn batch_lines(text: &str) -> Vec<&str> {
+    text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect()
+}
+
+/// A short file-name-safe form of a line ("https://a.com/x y" → "a-com-x-y").
+fn slug(s: &str, max: usize) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.chars().count() >= max {
+            break;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// The file stem of line `i` (0-based) of `total`: "qr-007", or "007-example-com" with names.
+fn batch_stem(i: usize, total: usize, line: &str, named: bool) -> String {
+    let width = total.max(1).to_string().len().max(3);
+    let n = format!("{:0width$}", i + 1);
+    let s = if named { slug(line, 40) } else { String::new() };
+    if s.is_empty() {
+        format!("qr-{n}")
+    } else {
+        format!("{n}-{s}")
+    }
+}
+
+/// `dir/stem.ext`, or `dir/stem-2.ext` … when that name is taken: files are never overwritten.
+fn unique_path(dir: &std::path::Path, stem: &str, ext: &str, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !exists(&first) {
+        return first;
+    }
+    (2..).map(|k| dir.join(format!("{stem}-{k}.{ext}"))).find(|p| !exists(p)).unwrap()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------------------------
@@ -1182,11 +1920,17 @@ struct Settings {
     margin: u32,
     fg: [u8; 3],
     bg: [u8; 3],
+    /// The logo's width, in percent of the code's.
+    logo_pct: u32,
+    /// Batch: SVG files instead of PNG.
+    batch_svg: bool,
+    /// Batch: file names from the line's text instead of numbers only.
+    batch_named: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { preset: Preset::Text, ecl: Ecl::M, module_px: 10, margin: 4, fg: [0, 0, 0], bg: [255, 255, 255] }
+        Settings { preset: Preset::Text, ecl: Ecl::M, module_px: 10, margin: 4, fg: [0, 0, 0], bg: [255, 255, 255], logo_pct: 20, batch_svg: false, batch_named: true }
     }
 }
 
@@ -1194,6 +1938,7 @@ impl Settings {
     fn sane(mut self) -> Self {
         self.module_px = self.module_px.clamp(1, 40);
         self.margin = self.margin.min(16);
+        self.logo_pct = self.logo_pct.clamp(LOGO_MIN, LOGO_MAX);
         self
     }
 }
@@ -1219,11 +1964,7 @@ fn save_settings(s: &Settings) {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(s) {
-        let path = saved_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+        let _ = crate::theme::write_atomic(&saved_path(), &json);
     }
 }
 
@@ -1246,6 +1987,35 @@ pub struct State {
     cache: Option<(String, Ecl, Encoded)>,
     /// A PNG being written on a worker thread.
     saving: Option<Receiver<Result<PathBuf, String>>>,
+    /// Batch: one line per code.
+    batch_text: String,
+    batch: Option<BatchJob>,
+    /// The logo drawn in the middle of the code (kept in memory only).
+    logo: Option<Logo>,
+    logo_rx: Option<Receiver<Result<(String, image::RgbaImage), String>>>,
+    logo_seq: u64,
+    /// A picture being scanned, and the last scan: (file name, text or error).
+    scan_rx: Option<Receiver<(String, Result<String, String>)>>,
+    scanned: Option<(String, Result<String, String>)>,
+    /// The read-back check of the current code: its key, and the answer when known.
+    check: Option<(u64, Option<bool>)>,
+    check_rx: Option<Receiver<(u64, bool)>>,
+}
+
+struct Logo {
+    name: String,
+    img: Arc<image::RgbaImage>,
+    tex: egui::TextureHandle,
+    id: u64,
+}
+
+/// A batch export on a worker thread.
+struct BatchJob {
+    total: usize,
+    done: Arc<std::sync::atomic::AtomicUsize>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// (files written, folder, errors) when finished.
+    rx: Receiver<(usize, PathBuf, Vec<String>)>,
 }
 
 impl Default for State {
@@ -1261,6 +2031,15 @@ impl Default for State {
             phone: Phone::default(),
             cache: None,
             saving: None,
+            batch_text: String::new(),
+            batch: None,
+            logo: None,
+            logo_rx: None,
+            logo_seq: 0,
+            scan_rx: None,
+            scanned: None,
+            check: None,
+            check_rx: None,
         }
     }
 }
@@ -1282,6 +2061,7 @@ impl State {
             Preset::Contact => vcard_payload(&self.contact),
             Preset::Email => email_payload(&self.email),
             Preset::Phone => phone_payload(&self.phone),
+            Preset::Batch => batch_lines(&self.batch_text).first().map(|s| s.to_string()).unwrap_or_default(),
         }
     }
 
@@ -1307,8 +2087,13 @@ impl State {
             self.saved = self.s.clone();
         }
         self.poll_saving(ui.ctx());
+        self.poll_jobs(ui.ctx());
+        self.input(ui.ctx());
         let (payload, enc) = self.current();
         let code = enc.as_ref().and_then(|r| r.as_ref().ok().cloned());
+        if let Some(c) = &code {
+            self.run_check(ui.ctx(), c, &payload);
+        }
 
         self.toolbar(ui, p, &payload, code.as_deref());
 
@@ -1366,6 +2151,239 @@ impl State {
         }
     }
 
+    /// The logo and its size, for rendering.
+    fn logo_ref(&self) -> Option<(Arc<image::RgbaImage>, u32)> {
+        self.logo.as_ref().map(|l| (l.img.clone(), self.s.logo_pct))
+    }
+
+    /// The logo picker, the scanner, the read-back check and the batch export report here.
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let mut busy = false;
+        if let Some(rx) = &self.logo_rx {
+            match rx.try_recv() {
+                Ok(Ok((name, img))) => {
+                    self.logo_rx = None;
+                    self.logo_seq += 1;
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                    let tex = ctx.load_texture("tb-qr-logo", ci, egui::TextureOptions::LINEAR);
+                    self.logo = Some(Logo { name, img: Arc::new(img), tex, id: self.logo_seq });
+                    // A logo hides modules: the highest level gives the most room.
+                    if self.s.ecl != Ecl::H {
+                        self.s.ecl = Ecl::H;
+                        kit::toast(ctx, kit::Kind::Info, t("Đã chuyển sang mức sửa lỗi H để mã vẫn quét được khi có logo"));
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.logo_rx = None;
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được logo: {e}")));
+                }
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => self.logo_rx = None,
+            }
+        }
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.scan_rx = None;
+                    match &r.1 {
+                        Ok(_) => kit::toast(ctx, kit::Kind::Ok, t("Đã đọc được mã QR")),
+                        Err(_) => kit::toast(ctx, kit::Kind::Error, t("Không tìm thấy mã QR đọc được trong ảnh")),
+                    }
+                    self.scanned = Some(r);
+                }
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => self.scan_rx = None,
+            }
+        }
+        if let Some(rx) = &self.check_rx {
+            match rx.try_recv() {
+                Ok((key, ok)) => {
+                    self.check_rx = None;
+                    if let Some(c) = &mut self.check {
+                        if c.0 == key {
+                            c.1 = Some(ok);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => self.check_rx = None,
+            }
+        }
+        if let Some(job) = &self.batch {
+            match job.rx.try_recv() {
+                Ok((n, dir, errors)) => {
+                    let cancelled = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    self.batch = None;
+                    if errors.is_empty() {
+                        let msg = if cancelled { tf(format!("Đã dừng: đã lưu {n} mã vào {}", dir.display())) } else { tf(format!("Đã lưu {n} mã vào {}", dir.display())) };
+                        kit::toast(ctx, kit::Kind::Ok, msg);
+                    } else {
+                        kit::toast(ctx, kit::Kind::Error, tf(format!("Đã lưu {n} mã, {} lỗi: {}", errors.len(), errors[0])));
+                    }
+                }
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => self.batch = None,
+            }
+        }
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+
+    /// Dropped or pasted pictures are scanned; Ctrl+O picks one.
+    fn input(&mut self, ctx: &egui::Context) {
+        let (dropped, pasted) = ctx.input(|i| {
+            let img = i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(c) => Some(c.clone()),
+                _ => None,
+            });
+            (i.raw.dropped_files.first().cloned(), img)
+        });
+        if let Some(f) = dropped {
+            let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let path = f.path().to_path_buf();
+            self.scan_with(ctx, name, move || {
+                let bytes = match f.bytes() {
+                    Ok(b) => b,
+                    Err(_) => std::fs::read(&path).map_err(|e| e.to_string())?,
+                };
+                image::load_from_memory(&bytes).map_err(|e| e.to_string())
+            });
+        }
+        if let Some(c) = pasted {
+            self.scan_with(ctx, t("Ảnh dán").to_string(), move || {
+                let mut buf = Vec::with_capacity(c.pixels().len() * 4);
+                for px in c.pixels() {
+                    buf.extend_from_slice(&px.to_srgba_unmultiplied());
+                }
+                image::RgbaImage::from_raw(c.width() as u32, c.height() as u32, buf).map(image::DynamicImage::ImageRgba8).ok_or_else(|| "buffer".to_string())
+            });
+        }
+        if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.scan_dialog(ctx);
+        }
+    }
+
+    fn scan_dialog(&mut self, ctx: &egui::Context) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().set_title(t("Quét mã QR từ ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]).pick_file() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.scan_with(ctx, name, move || image::open(&path).map_err(|e| e.to_string()));
+    }
+
+    /// Decodes a picture and scans it on a worker thread.
+    fn scan_with(&mut self, ctx: &egui::Context, name: String, load: impl FnOnce() -> Result<image::DynamicImage, String> + Send + 'static) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load().and_then(|img| scan::scan_image(&img)))).unwrap_or_else(|_| Err("panic".into()));
+            let _ = tx.send((name, r));
+            ctx.request_repaint();
+        });
+        self.scan_rx = Some(rx);
+    }
+
+    fn pick_logo(&mut self, ctx: &egui::Context) {
+        if self.logo_rx.is_some() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().set_title(t("Chọn logo")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]).pick_file() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let r = image::open(&path).map_err(|e| e.to_string()).map(|img| {
+                // A logo never needs more than 512 px.
+                let img = if img.width().max(img.height()) > 512 { img.resize(512, 512, image::imageops::FilterType::Lanczos3) } else { img };
+                (name, img.to_rgba8())
+            });
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.logo_rx = Some(rx);
+    }
+
+    /// Starts the read-back check when the code or its look changed (one check at a time).
+    fn run_check(&mut self, ctx: &egui::Context, code: &Arc<QrCode>, payload: &str) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (payload, self.s.ecl.letter(), self.s.margin, self.s.fg, self.s.bg, self.s.logo_pct, self.logo.as_ref().map(|l| l.id)).hash(&mut h);
+        let key = h.finish();
+        if self.check.as_ref().is_some_and(|c| c.0 == key) {
+            return;
+        }
+        if self.check_rx.is_some() {
+            // Answer pending for an older look: ask again when it arrives.
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            return;
+        }
+        self.check = Some((key, None));
+        let (code, payload, margin, fg, bg, logo) = (code.clone(), payload.to_string(), self.s.margin as usize, self.s.fg, self.s.bg, self.logo_ref());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify(&code, margin, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)), &payload))).unwrap_or(false);
+            let _ = tx.send((key, ok));
+            ctx.request_repaint();
+        });
+        self.check_rx = Some(rx);
+    }
+
+    /// Writes one file per line into a folder the user picks, on a worker thread.
+    fn start_batch(&mut self, ctx: &egui::Context) {
+        if self.batch.is_some() {
+            return;
+        }
+        let lines: Vec<String> = batch_lines(&self.batch_text).into_iter().map(String::from).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title(t("Chọn thư mục lưu mã QR")).pick_folder() else { return };
+        let total = lines.len();
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d2, c2, ctx2) = (done.clone(), cancel.clone(), ctx.clone());
+        let (ecl, margin, px, fg, bg, svg, named, logo) = (self.s.ecl, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, self.s.batch_svg, self.s.batch_named, self.logo_ref());
+        std::thread::spawn(move || {
+            let uri = if svg { logo.as_ref().and_then(|(i, _)| logo_data_uri(i)) } else { None };
+            let mut errors = Vec::new();
+            let mut written = 0;
+            for (i, line) in lines.iter().enumerate() {
+                if c2.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let stem = batch_stem(i, total, line, named);
+                let r = qr::encode(line.as_bytes(), ecl).map_err(|_| tf(format!("dòng {} quá dài", i + 1))).and_then(|code| {
+                    let path = unique_path(&dir, &stem, if svg { "svg" } else { "png" }, |p| p.exists());
+                    if svg {
+                        let text = render_svg(&code, margin, px, fg, bg, uri.as_deref().zip(logo.as_ref().map(|l| l.1)));
+                        std::fs::write(&path, text).map_err(|e| e.to_string())
+                    } else {
+                        let scale = export_scale(code.size, margin, px, MAX_EXPORT_PX);
+                        let (side, rgb) = render_final(&code, margin, scale, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
+                        image::RgbImage::from_raw(side as u32, side as u32, rgb).ok_or_else(|| "buffer".to_string()).and_then(|img| img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string()))
+                    }
+                });
+                match r {
+                    Ok(()) => written += 1,
+                    Err(e) => errors.push(e),
+                }
+                d2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx2.request_repaint();
+            }
+            let _ = tx.send((written, dir, errors));
+            ctx2.request_repaint();
+        });
+        self.batch = Some(BatchJob { total, done, cancel, rx });
+    }
+
     /// The preset switch, and the copy and save buttons on the right.
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, payload: &str, code: Option<&QrCode>) {
         kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -1378,9 +2396,18 @@ impl State {
                     (Preset::Contact, t("Danh bạ")),
                     (Preset::Email, t("Email")),
                     (Preset::Phone, t("Điện thoại / SMS")),
+                    (Preset::Batch, t("Hàng loạt")),
                 ];
                 kit::seg(ui, p, &mut self.s.preset, &items);
                 ui.add_space(4.0);
+                let scanning = self.scan_rx.is_some();
+                ui.add_enabled_ui(!scanning, |ui| {
+                    let r = kit::btn(ui, p, "search", if scanning { t("Đang quét…") } else { t("Quét ảnh…") });
+                    if r.on_hover_text(t("Đọc mã QR trong một ảnh (Ctrl+O). Có thể kéo thả hoặc dán ảnh (Ctrl+V) vào trang.")).clicked() {
+                        self.scan_dialog(ui.ctx());
+                    }
+                });
+                kit::tb_sep(ui, p);
                 let enabled = code.is_some();
                 ui.add_enabled_ui(enabled, |ui| {
                     if kit::btn(ui, p, "image", t("Sao chép ảnh")).on_hover_text(t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh")).clicked() {
@@ -1413,7 +2440,8 @@ impl State {
     fn copy_image(&self, ctx: &egui::Context, code: &QrCode) {
         let margin = self.s.margin as usize;
         let scale = export_scale(code.size, margin, self.s.module_px as usize, MAX_CLIP_PX);
-        let (side, rgb) = render_rgb(code, margin, scale, self.s.fg, self.s.bg);
+        let logo = self.logo_ref();
+        let (side, rgb) = render_final(code, margin, scale, self.s.fg, self.s.bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
         let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba));
         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép ảnh {side}×{side} px")));
@@ -1426,12 +2454,12 @@ impl State {
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("PNG", &["png"]).set_file_name("qr.png").save_file() else { return };
         let path = if path.extension().is_none() { path.with_extension("png") } else { path };
         let code = code.clone();
-        let (margin, px, fg, bg) = (self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg);
+        let (margin, px, fg, bg, logo) = (self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, self.logo_ref());
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let scale = export_scale(code.size, margin, px, MAX_EXPORT_PX);
-            let (side, rgb) = render_rgb(&code, margin, scale, fg, bg);
+            let (side, rgb) = render_final(&code, margin, scale, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
             let r = image::RgbImage::from_raw(side as u32, side as u32, rgb)
                 .ok_or_else(|| "buffer".to_string())
                 .and_then(|img| img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string()))
@@ -1445,7 +2473,8 @@ impl State {
     fn save_svg(&self, ctx: &egui::Context, code: &QrCode) {
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("SVG", &["svg"]).set_file_name("qr.svg").save_file() else { return };
         let path = if path.extension().is_none() { path.with_extension("svg") } else { path };
-        let svg = render_svg(code, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg);
+        let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
+        let svg = render_svg(code, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
         match std::fs::write(&path, svg) {
             Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ảnh: {e}"))),
@@ -1457,6 +2486,7 @@ impl State {
     fn form(&mut self, ui: &mut egui::Ui, p: &Palette, payload: &str) {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.spacing_mut().interact_size.y = 30.0;
+        self.scan_card(ui, p);
         match self.s.preset {
             Preset::Text => {
                 heading(ui, p, t("Nội dung"));
@@ -1496,7 +2526,7 @@ impl State {
                                 .hint_text(t("Mật khẩu Wi-Fi"))
                                 .desired_width(w.max(80.0))
                                 .min_size(Vec2::new(0.0, 30.0))
-                                .vertical_align(egui::Align::Center),
+                                .align(egui::Align2::LEFT_CENTER),
                         );
                         let (icon, tip) = if self.wifi.show { ("eye-off", t("Ẩn mật khẩu")) } else { ("eye", t("Hiện mật khẩu")) };
                         if kit::icon_btn(ui, p, icon, tip).clicked() {
@@ -1530,6 +2560,7 @@ impl State {
                 label(ui, p, t("Tin nhắn SMS (tuỳ chọn)"));
                 ui.add(egui::TextEdit::multiline(&mut self.phone.message).hint_text(t("Để trống để tạo mã gọi điện")).desired_rows(3).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
             }
+            Preset::Batch => self.batch_form(ui, p),
         }
 
         if self.s.preset != Preset::Text && !payload.is_empty() {
@@ -1585,8 +2616,177 @@ impl State {
         if self.s.margin < 2 {
             warn(ui, p, t("Lề hẹp hơn 2 mô-đun có thể khó quét; chuẩn khuyên dùng 4."));
         }
+
+        ui.add_space(14.0);
+        self.logo_form(ui, p);
         ui.add_space(10.0);
         hint(ui, p, t("Mọi thứ được tạo ngay trên máy này; không có dữ liệu nào được gửi đi."));
+    }
+
+    /// The last scan's result, above the form.
+    fn scan_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.scan_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(t("Đang tìm mã QR trong ảnh…")).color(p.fg2));
+            });
+            ui.add_space(8.0);
+            return;
+        }
+        let Some((name, result)) = self.scanned.clone() else { return };
+        let mut close = false;
+        let mut use_text = None;
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let ok = result.is_ok();
+                crate::icons::show(ui, if ok { "qr" } else { "alert" }, 15.0, if ok { p.accent } else { kit::RED });
+                let title = if ok { t("Kết quả quét") } else { t("Không đọc được mã") };
+                ui.label(RichText::new(title).size(13.0).font(egui::FontId::new(13.0, crate::theme::semibold())).color(p.fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "x", t("Đóng")).clicked() {
+                        close = true;
+                    }
+                    let w = ui.available_width() - 4.0;
+                    ui.label(RichText::new(kit::elide(ui, &name, w, 11.5)).size(11.5).color(p.fg3)).on_hover_text(&name);
+                });
+            });
+            match &result {
+                Ok(text) => {
+                    let shown: String = if text.chars().count() > 800 { text.chars().take(800).chain("…".chars()).collect() } else { text.clone() };
+                    ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.0).color(p.fg)).wrap().selectable(true));
+                    ui.horizontal_wrapped(|ui| {
+                        if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                            ui.ctx().copy_text(text.clone());
+                            kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép nội dung"));
+                        }
+                        if kit::btn(ui, p, "edit", t("Dùng làm nội dung")).on_hover_text(t("Đưa nội dung vào ô Văn bản / URL để tạo lại mã")).clicked() {
+                            use_text = Some(text.clone());
+                        }
+                        if text.starts_with("http://") || text.starts_with("https://") {
+                            ui.label(RichText::new(t("Đường dẫn — kiểm tra kỹ trước khi mở")).size(11.5).color(p.fg3));
+                        }
+                    });
+                }
+                Err(e) => {
+                    hint(ui, p, t("Hãy dùng ảnh rõ nét, mã nằm trọn trong khung, đủ lề sáng xung quanh và không bị méo phối cảnh nhiều."));
+                    ui.label(RichText::new(e).size(11.0).color(p.fg3));
+                }
+            }
+        });
+        ui.add_space(10.0);
+        if close {
+            self.scanned = None;
+        }
+        if let Some(text) = use_text {
+            self.text = text;
+            self.s.preset = Preset::Text;
+            self.scanned = None;
+        }
+    }
+
+    fn batch_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        heading(ui, p, t("Tạo hàng loạt"));
+        hint(ui, p, t("Mỗi dòng là một mã QR riêng; dòng trống được bỏ qua."));
+        ui.add(
+            egui::TextEdit::multiline(&mut self.batch_text)
+                .hint_text("https://example.com/a\nhttps://example.com/b\n…")
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(8, 6)),
+        );
+        let text = self.batch_text.clone();
+        let lines = batch_lines(&text);
+        let max = qr::max_bytes(self.s.ecl);
+        let too_long = lines.iter().filter(|l| l.len() > max).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tf(format!("{} mã", lines.len()))).size(11.5).color(p.fg3));
+            if too_long > 0 {
+                ui.label(RichText::new(tf(format!("· {too_long} dòng quá dài sẽ bị bỏ qua"))).size(11.5).color(kit::RED));
+            }
+            if !self.batch_text.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "x", t("Xoá nội dung")).clicked() {
+                        self.batch_text.clear();
+                    }
+                });
+            }
+        });
+        label(ui, p, t("Định dạng file"));
+        kit::seg(ui, p, &mut self.s.batch_svg, &[(false, "PNG"), (true, "SVG")]);
+        ui.checkbox(&mut self.s.batch_named, t("Đặt tên file theo nội dung (001-example-com.png)"));
+        if let Some(first) = lines.first() {
+            let ext = if self.s.batch_svg { "svg" } else { "png" };
+            hint(ui, p, &tf(format!("Ví dụ: {}.{ext}", batch_stem(0, lines.len(), first, self.s.batch_named))));
+        }
+        ui.add_space(4.0);
+        match &self.batch {
+            Some(job) => {
+                let done = job.done.load(std::sync::atomic::Ordering::Relaxed);
+                ui.add(egui::ProgressBar::new(done as f32 / job.total.max(1) as f32).desired_height(8.0).fill(p.accent));
+                let mut stop = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tf(format!("Đang lưu {done} / {}", job.total))).size(12.0).color(p.fg2));
+                    if kit::btn(ui, p, "stop", t("Dừng")).clicked() {
+                        stop = true;
+                    }
+                });
+                if stop {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            None => {
+                let ok = !lines.is_empty();
+                let label = tf(format!("Lưu {} mã vào thư mục…", lines.len()));
+                if ui.add_enabled(ok, kit::primary(label, p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Chọn thư mục; file trùng tên không bị ghi đè mà được thêm số")).clicked() {
+                    self.start_batch(ui.ctx());
+                }
+            }
+        }
+    }
+
+    fn logo_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        heading(ui, p, t("Logo ở giữa"));
+        let loading = self.logo_rx.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let Some(l) = &self.logo {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+                ui.painter().rect(r, 4.0, Color32::from_rgb(self.s.bg[0], self.s.bg[1], self.s.bg[2]), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                let (lw, lh) = (l.img.width().max(1) as f32, l.img.height().max(1) as f32);
+                let k = (24.0 / lw).min(24.0 / lh);
+                ui.painter().image(l.tex.id(), egui::Rect::from_center_size(r.center(), Vec2::new(lw * k, lh * k)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.label(RichText::new(kit::elide(ui, &l.name, 140.0, 12.0)).size(12.0).color(p.fg2)).on_hover_text(&l.name);
+            }
+            ui.add_enabled_ui(!loading, |ui| {
+                let label = if loading { t("Đang mở…") } else if self.logo.is_some() { t("Đổi logo…") } else { t("Chọn logo…") };
+                if kit::btn(ui, p, "image", label).clicked() {
+                    self.pick_logo(ui.ctx());
+                }
+            });
+            if self.logo.is_some() && kit::btn(ui, p, "trash", t("Bỏ logo")).clicked() {
+                self.logo = None;
+            }
+        });
+        if self.logo.is_some() {
+            egui::Grid::new("tb-qr-logo").num_columns(2).spacing(Vec2::new(10.0, 8.0)).show(ui, |ui| {
+                ui.label(RichText::new(t("Cỡ logo")).color(p.fg2));
+                ui.add(egui::Slider::new(&mut self.s.logo_pct, LOGO_MIN..=LOGO_MAX).suffix("%"));
+                ui.end_row();
+            });
+            if let Some(Ok(code)) = self.cache.as_ref().map(|c| &c.2) {
+                let cover = logo_coverage(code.size, self.s.logo_pct) * 100.0;
+                let budget = code.ecl.recovery() as f32;
+                if cover > budget * 0.8 {
+                    warn(ui, p, &tf(format!("Logo che ~{cover:.0}% mã, gần hết khả năng sửa lỗi (~{budget:.0}%). Hãy thu nhỏ logo hoặc dùng mức H.")));
+                } else {
+                    hint(ui, p, &tf(format!("Logo che ~{cover:.0}% mã; mức {} sửa được ~{budget:.0}%.", code.ecl.letter())));
+                }
+            }
+        } else {
+            hint(ui, p, t("Logo được đặt giữa mã trên nền màu nền; nên dùng mức sửa lỗi H."));
+        }
     }
 
     // --- The preview --------------------------------------------------------------------
@@ -1603,6 +2803,7 @@ impl State {
                         Preset::Contact => t("Nhập ít nhất một thông tin liên hệ."),
                         Preset::Email => t("Nhập người nhận, tiêu đề hoặc nội dung thư."),
                         Preset::Phone => t("Nhập số điện thoại."),
+                        Preset::Batch => t("Nhập mỗi dòng một nội dung; mã của dòng đầu hiện ở đây."),
                     };
                     kit::empty_state(ui, p, "qr", RichText::new(t("Chưa có mã QR")).size(15.0).color(p.fg), help, |_| {});
                 });
@@ -1615,7 +2816,7 @@ impl State {
                 });
             }
             Some(Ok(code)) => {
-                let info_h = 64.0;
+                let info_h = 96.0;
                 let side = width.min(height - info_h).clamp(80.0, 640.0);
                 ui.vertical_centered(|ui| {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
@@ -1637,6 +2838,27 @@ impl State {
                             kit::badge(ui, p, &s);
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        // Centred: the row's own width is not known until drawn, so estimate.
+                        ui.add_space(((ui.available_width() - 260.0) / 2.0).max(0.0));
+                        match self.check.as_ref().and_then(|c| c.1) {
+                            None => {
+                                ui.add(egui::Spinner::new().size(12.0).color(p.fg3));
+                                ui.label(RichText::new(t("Đang quét thử…")).size(11.5).color(p.fg3));
+                            }
+                            Some(true) => {
+                                crate::icons::show(ui, "check", 14.0, kit::GREEN);
+                                ui.label(RichText::new(t("Quét thử: đọc được")).size(11.5).color(p.fg2))
+                                    .on_hover_text(t("Ảnh xuất ra đã được máy quét tích hợp đọc lại thành công"));
+                            }
+                            Some(false) => {
+                                crate::icons::show(ui, "alert", 14.0, kit::RED);
+                                ui.label(RichText::new(t("Quét thử: không đọc được")).size(11.5).color(p.fg2))
+                                    .on_hover_text(t("Thử thu nhỏ logo, chọn mức sửa lỗi cao hơn hoặc tăng độ tương phản"));
+                            }
+                        }
+                    });
                     if self.saving.is_some() {
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(12.0).color(p.accent));
@@ -1650,6 +2872,22 @@ impl State {
 
     /// Draws the code into `rect` with whole-pixel modules where it fits, on its background.
     fn paint_code(&self, ui: &egui::Ui, p: &Palette, rect: egui::Rect, code: &QrCode) {
+        let rect = self.paint_modules(ui, p, rect, code);
+        let Some(logo) = &self.logo else { return };
+        let margin = self.s.margin as usize;
+        let total = (code.size + 2 * margin) as f32;
+        let module = rect.width() / total;
+        let (start, cleared, inner) = logo_box(code.size, margin, self.s.logo_pct);
+        let clear = egui::Rect::from_min_size(rect.min + Vec2::splat(start as f32 * module), Vec2::splat(cleared as f32 * module));
+        ui.painter().rect_filled(clear, 0.0, Color32::from_rgb(self.s.bg[0], self.s.bg[1], self.s.bg[2]));
+        let (lw, lh) = (logo.img.width().max(1) as f32, logo.img.height().max(1) as f32);
+        let k = (inner as f32 * module / lw).min(inner as f32 * module / lh);
+        let r = egui::Rect::from_center_size(clear.center(), Vec2::new(lw * k, lh * k));
+        ui.painter().image(logo.tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
+
+    /// Returns the square the code (with its quiet zone) was drawn in.
+    fn paint_modules(&self, ui: &egui::Ui, p: &Palette, rect: egui::Rect, code: &QrCode) -> egui::Rect {
         let margin = self.s.margin as usize;
         let total = (code.size + 2 * margin) as f32;
         let ppp = ui.ctx().pixels_per_point();
@@ -1681,6 +2919,7 @@ impl State {
                 }
             }
         }
+        area
     }
 }
 
@@ -1709,7 +2948,7 @@ fn warn(ui: &mut egui::Ui, p: &Palette, text: &str) {
 /// A label over a one-line text box the full width.
 fn field(ui: &mut egui::Ui, p: &Palette, name: &str, value: &mut String, hint_text: &str) -> egui::Response {
     label(ui, p, name);
-    ui.add(egui::TextEdit::singleline(value).hint_text(hint_text).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).vertical_align(egui::Align::Center))
+    ui.add(egui::TextEdit::singleline(value).hint_text(hint_text).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER))
 }
 
 /// Two fields side by side when there is room, one under the other when not.
@@ -1789,7 +3028,7 @@ mod tests {
         assert_eq!(export_scale(177, 4, 40, 8192), 40);
         assert_eq!(export_scale(177, 16, 80, 4096), 4096 / 209);
         assert_eq!(export_scale(177, 16, 1, 10), 1);
-        let svg = render_svg(&code, 4, 10, [0x11, 0x22, 0x33], [255, 255, 255]);
+        let svg = render_svg(&code, 4, 10, [0x11, 0x22, 0x33], [255, 255, 255], None);
         assert!(svg.contains("viewBox=\"0 0 29 29\"") && svg.contains("width=\"290\"") && svg.contains("fill=\"#112233\""));
         assert!(svg.contains("M4 4h7v1h-7z"), "top row of the first finder");
     }
@@ -1825,5 +3064,172 @@ mod tests {
         s.text = "x".repeat(3000);
         s.s.preset = Preset::Text;
         assert!(matches!(s.current().1, Some(Err(EncodeError::TooLong { .. }))));
+    }
+
+    fn gray_of(code: &QrCode, margin: usize, scale: usize, logo: Option<(&image::RgbaImage, u32)>) -> (usize, Vec<u8>) {
+        let (side, rgb) = render_final(code, margin, scale, [0, 0, 0], [255, 255, 255], logo);
+        (side, rgb.chunks(3).map(|c| c[0]).collect())
+    }
+
+    #[test]
+    fn reed_solomon_corrects_up_to_half_the_check_codewords() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for ecc in [7usize, 10, 18, 30] {
+            for _ in 0..40 {
+                let n = 40 + rnd() as usize % 60;
+                let data: Vec<u8> = (0..n - ecc).map(|_| rnd() as u8).collect();
+                let mut block = data.clone();
+                block.extend(qr::rs_remainder(&data, &qr::rs_divisor(ecc)));
+                let good = block.clone();
+                assert_eq!(qr::rs_correct(&mut block.clone(), ecc), Some(0));
+                let k = rnd() as usize % (ecc / 2) + 1;
+                for _ in 0..k {
+                    let at = rnd() as usize % n;
+                    block[at] ^= rnd() as u8 | 1;
+                }
+                assert!(qr::rs_correct(&mut block, ecc).is_some(), "ecc {ecc}, {k} errors");
+                assert_eq!(block, good);
+            }
+        }
+    }
+
+    #[test]
+    fn segments_numeric_and_alphanumeric() {
+        let pack = |bits: &str| {
+            let mut b = vec![0u8; bits.len() / 8 + 3];
+            for (i, c) in bits.chars().enumerate() {
+                if c == '1' {
+                    b[i / 8] |= 1 << (7 - i % 8);
+                }
+            }
+            b
+        };
+        assert_eq!(qr::parse_segments(&pack("0001000000100000000011000101011001100001100000"), 1).unwrap(), b"01234567");
+        assert_eq!(qr::parse_segments(&pack("0010000000101001110011101110011100100001000000"), 1).unwrap(), b"AC-42");
+    }
+
+    #[test]
+    fn scanner_reads_rendered_codes() {
+        for text in ["HELLO", "https://example.com/a?b=c", "Xin chào thế giới", &"x".repeat(900)] {
+            for ecl in Ecl::ALL {
+                let code = qr::encode(text.as_bytes(), ecl).unwrap();
+                for (margin, scale) in [(4, 3), (2, 5)] {
+                    let (side, gray) = gray_of(&code, margin, scale, None);
+                    let got = scan::scan_gray(&gray, side, side).map(|r| r.0).map_err(|e| format!("v{} {e}", code.version));
+                    assert_eq!(got, Ok(text.as_bytes().to_vec()));
+                }
+            }
+        }
+        // Nothing to find in a blank picture.
+        assert!(scan::scan_gray(&vec![255u8; 100 * 100], 100, 100).is_err());
+    }
+
+    #[test]
+    fn scanner_handles_rotation_inversion_light_and_damage() {
+        let text = "https://example.com/rotated";
+        let code = qr::encode(text.as_bytes(), Ecl::H).unwrap();
+        let (side, px) = gray_of(&code, 4, 6, None);
+        for deg in [90.0f32, 180.0, 12.0, -25.0, 45.0] {
+            let a = deg.to_radians();
+            let out = side * 3 / 2;
+            let (c, ci) = (out as f32 / 2.0, side as f32 / 2.0);
+            let mut o = vec![255u8; out * out];
+            for y in 0..out {
+                for x in 0..out {
+                    let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                    let (sx, sy) = (dx * a.cos() + dy * a.sin() + ci, -dx * a.sin() + dy * a.cos() + ci);
+                    if sx >= 0.0 && sy >= 0.0 && (sx as usize) < side && (sy as usize) < side {
+                        // Light from one side, as in a photo.
+                        let light = 150.0 + 100.0 * x as f32 / out as f32;
+                        o[y * out + x] = (px[sy as usize * side + sx as usize] as f32 / 255.0 * light) as u8;
+                    }
+                }
+            }
+            assert_eq!(scan::scan_gray(&o, out, out).map(|r| r.0).map_err(|e| format!("{deg}°: {e}")), Ok(text.as_bytes().to_vec()));
+        }
+        let inverted: Vec<u8> = px.iter().map(|v| 255 - v).collect();
+        assert_eq!(scan::scan_gray(&inverted, side, side).unwrap().0, text.as_bytes());
+        let mut hole = px.clone();
+        for y in side * 2 / 5..side * 3 / 5 {
+            for x in side * 2 / 5..side * 3 / 5 {
+                hole[y * side + x] = 255;
+            }
+        }
+        let (bytes, fixed) = scan::scan_gray(&hole, side, side).unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        assert!(fixed > 0);
+        // Through the image crate, as a picked file would go.
+        let img = image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(side as u32, side as u32, px).unwrap());
+        assert_eq!(scan::scan_image(&img).unwrap(), text);
+    }
+
+    #[test]
+    fn logo_box_is_centred_and_bounded() {
+        for v in [1u8, 5, 10, 25, 40] {
+            let n = qr::size_of(v);
+            for pct in [LOGO_MIN, 20, LOGO_MAX, 99] {
+                let (start, cleared, inner) = logo_box(n, 4, pct);
+                assert_eq!((start - 4) * 2 + cleared, n, "centred v{v} {pct}%");
+                assert!(inner + 2 == cleared && cleared <= n);
+                assert!(inner as f32 <= n as f32 * 0.31 + 2.0);
+            }
+        }
+        assert!(logo_coverage(qr::size_of(10), 30) > logo_coverage(qr::size_of(10), 10));
+    }
+
+    #[test]
+    fn logo_codes_render_and_still_scan_at_level_h() {
+        let mut logo = image::RgbaImage::new(40, 20);
+        for (x, _, px) in logo.enumerate_pixels_mut() {
+            *px = image::Rgba([200, (x * 6) as u8, 40, if x < 2 { 0 } else { 255 }]);
+        }
+        let text = "https://example.com/with-a-logo";
+        let code = qr::encode(text.as_bytes(), Ecl::H).unwrap();
+        let (side, rgb) = render_final(&code, 4, 8, [0, 0, 0], [255, 255, 255], Some((&logo, 20)));
+        // The logo's colour shows in the middle.
+        let mid = (side / 2 * side + side / 2) * 3;
+        assert_eq!(rgb[mid], 200);
+        assert!(verify(&code, 4, [0, 0, 0], [255, 255, 255], Some((&logo, 20)), text));
+        assert!(verify(&code, 4, [0, 0, 0], [255, 255, 255], None, text));
+        // A big logo at level L hides too much.
+        let low = qr::encode(text.as_bytes(), Ecl::L).unwrap();
+        assert!(!verify(&low, 4, [0, 0, 0], [255, 255, 255], Some((&logo, LOGO_MAX)), text));
+        let uri = logo_data_uri(&logo).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,iVBORw0KGgo"));
+        let svg = render_svg(&code, 4, 10, [0, 0, 0], [255, 255, 255], Some((&uri, 20)));
+        assert!(svg.contains("<image ") && svg.contains(&uri) && svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
+    fn batch_names_and_paths() {
+        assert_eq!(batch_lines(" a \r\n\n  \nb\n"), vec!["a", "b"]);
+        assert_eq!(slug("https://Example.com/Hello World?x=1", 40), "example-com-hello-world-x-1");
+        assert_eq!(slug("  ***  ", 40), "");
+        assert_eq!(slug("Tiếng Việt", 40), "tiếng-việt");
+        assert_eq!(slug(&"a".repeat(80), 10).len(), 10);
+        assert_eq!(batch_stem(6, 20, "https://a.com", true), "007-a-com");
+        assert_eq!(batch_stem(6, 20, "https://a.com", false), "qr-007");
+        assert_eq!(batch_stem(0, 12345, "!!", true), "qr-00001");
+        let dir = std::path::Path::new("out");
+        let taken = [dir.join("x.png"), dir.join("x-2.png")];
+        assert_eq!(unique_path(dir, "x", "png", |p| taken.iter().any(|t| t == p)), dir.join("x-3.png"));
+        assert_eq!(unique_path(dir, "y", "png", |p| taken.iter().any(|t| t == p)), dir.join("y.png"));
+        let mut s = State::default();
+        s.s.preset = Preset::Batch;
+        s.batch_text = "\n first \nsecond".into();
+        assert_eq!(s.payload(), "first");
+    }
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let s: Settings = serde_json::from_str("{\"preset\":\"Wifi\",\"margin\":3}").unwrap();
+        assert_eq!((s.preset, s.margin, s.logo_pct, s.batch_named), (Preset::Wifi, 3, 20, true));
+        assert_eq!(Settings { logo_pct: 90, ..Default::default() }.sane().logo_pct, LOGO_MAX);
     }
 }
