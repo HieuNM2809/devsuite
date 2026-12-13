@@ -20,12 +20,69 @@ pub struct Opts {
     pub modern: bool,
     /// Words that cannot be Vietnamese are shown as typed (English words stay intact).
     pub spell: bool,
+    /// The first letter of a sentence is typed as a capital (after . ! ? and a blank, or a new
+    /// line). Off by default.
+    pub auto_cap: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { method: Method::Telex, modern: true, spell: true }
+        Self { method: Method::Telex, modern: true, spell: true, auto_cap: false }
     }
+}
+
+/// Where the caret is in a sentence, for the capital at its start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sentence {
+    /// A new sentence starts here: the next letter is a capital.
+    Start,
+    /// In the middle of a sentence (or not known: after a click nothing is capitalised).
+    #[default]
+    Mid,
+    /// Just after . ! or ?: a blank or a new line starts the next sentence ("a.vn", "3.5" do not).
+    Stop,
+}
+
+/// The state after the character `c` was typed (letters and digits give `Mid`).
+pub fn next_sentence(s: Sentence, c: char) -> Sentence {
+    match c {
+        '.' | '!' | '?' | '…' => Sentence::Stop,
+        '\n' | '\r' => Sentence::Start,
+        c if c.is_whitespace() => {
+            if s == Sentence::Stop {
+                Sentence::Start
+            } else {
+                s
+            }
+        }
+        // A closing quote or bracket after the full stop: still the end of the sentence.
+        '"' | '\'' | ')' | ']' | '”' | '’' | '»' if s == Sentence::Stop => Sentence::Stop,
+        _ => Sentence::Mid,
+    }
+}
+
+/// `s` with its first character in capitals.
+pub fn capitalize_first(s: &str) -> String {
+    let mut it = s.chars();
+    match it.next() {
+        Some(f) => f.to_uppercase().chain(it).collect(),
+        None => String::new(),
+    }
+}
+
+/// The abbreviation for a word that ended. `capped`: its first letter was made a capital at the
+/// start of a sentence, so the abbreviation typed in lower case is looked up too, and its text
+/// then starts with a capital ("vn" at the start of a sentence gives "Việt Nam").
+pub fn expand_word(word: &str, capped: bool, expand: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(t) = expand(word) {
+        return Some(t);
+    }
+    if !capped {
+        return None;
+    }
+    let mut it = word.chars();
+    let first: String = it.next()?.to_lowercase().collect();
+    expand(&format!("{first}{}", it.as_str())).map(|t| capitalize_first(&t))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -711,15 +768,26 @@ pub fn expand_abbrev(word: &str, list: &[(String, String)], follow_case: bool) -
 /// it: letters (and VNI digits) build the word, any other character ends it and may expand an
 /// abbreviation first (not one stuck to a character before it, as in "a.vn"). The word still
 /// being typed at the end is not expanded.
+///
+/// With `o.auto_cap` the text starts a sentence, and so does each . ! ? followed by a blank.
 pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     let mut ty = Typer::default();
     let mut glued = false;
+    let mut sent = Sentence::Start;
+    // The first letter of this word was made a capital.
+    let mut capped = false;
     for c in input.chars() {
         let word_key = c.is_ascii_alphabetic() || (o.method == Method::Vni && c.is_ascii_digit());
         if word_key {
-            match ty.key(c, o) {
-                None => out.push(c),
+            let first = ty.shown().is_empty();
+            let k = if o.auto_cap && first && sent == Sentence::Start && c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c };
+            if first {
+                capped = k != c;
+            }
+            sent = Sentence::Mid;
+            match ty.key(k, o) {
+                None => out.push(k),
                 Some(e) => {
                     for _ in 0..e.back {
                         out.pop();
@@ -730,7 +798,7 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
             continue;
         }
         if !glued {
-            if let Some(text) = expand(ty.shown()) {
+            if let Some(text) = expand_word(ty.shown(), capped, &expand) {
                 for _ in 0..ty.shown().chars().count() {
                     out.pop();
                 }
@@ -738,6 +806,8 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
             }
         }
         glued = !c.is_whitespace();
+        sent = next_sentence(sent, c);
+        capped = false;
         ty.reset();
         out.push(c);
     }
@@ -1606,7 +1676,7 @@ mod tests {
             let abc: Vec<char> = alphabet.chars().collect();
             let mut rng = Lcg(20240607);
             for round in 0..4000 {
-                let o = Opts { method: m, modern: round % 2 == 0, spell: round % 5 != 0 };
+                let o = Opts { method: m, modern: round % 2 == 0, spell: round % 5 != 0, auto_cap: false };
                 let mut ty = Typer::default();
                 let mut screen = String::new();
                 let mut typed = String::new();
@@ -1807,5 +1877,155 @@ mod tests {
         let mut s = Screen::new(Opts::default());
         assert_eq!(s.keys("DDuwowngf<<<<"), "Đ");
         assert_eq!(s.keys("i"), "Đi");
+    }
+
+    /// Checks each (keys, want) pair with `o`, typed at once and key by key; lists every miss.
+    fn all_typed(o: Opts, cases: &[(&str, &str)]) {
+        let mut bad = vec![];
+        for &(k, want) in cases {
+            let got = run(k, &o);
+            if got != want {
+                bad.push(format!("{:?} {k} -> {got} (want {want})", o.method));
+            }
+            let mut s = Screen::new(o);
+            if s.keys(k) != want {
+                bad.push(format!("{:?} typer {k} -> {} (want {want})", o.method, s.text));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn gi_and_qu_clusters() {
+        // The i of "gi" and the u of "qu" belong to the consonant: the tone goes on the vowel after.
+        all_typed(
+            Opts::default(),
+            &[
+                ("gias", "giá"),
+                ("gir", "gỉ"),
+                ("gieets", "giết"),
+                ("giuwax", "giữa"),
+                ("gioongs", "giống"),
+                ("giuwowngf", "giường"),
+                ("quaf", "quà"),
+                ("quees", "quế"),
+                ("quaanf", "quần"),
+                ("quyts", "quýt"),
+                ("quyeens", "quyến"),
+                ("quoocs", "quốc"),
+                ("Quys", "Quý"),
+                ("QUYS", "QUÝ"),
+            ],
+        );
+        let v = Opts { method: Method::Vni, ..Default::default() };
+        all_typed(v, &[("gia1", "giá"), ("qua2", "quà"), ("quy1", "quý"), ("giu7o72ng", "giường")]);
+        // Classic tone place does not move the tone onto the i or the u either.
+        let classic = Opts { modern: false, ..Default::default() };
+        all_typed(classic, &[("gias", "giá"), ("quas", "quá"), ("quys", "quý")]);
+    }
+
+    #[test]
+    fn uo_with_and_without_the_second_horn() {
+        all_typed(
+            Opts::default(),
+            &[
+                // "ươ" on its own and inside a word.
+                ("uow", "ươ"),
+                ("uwow", "ươ"),
+                ("ruwowuj", "rượu"),
+                ("twowis", "tưới"),
+                ("huwowngs", "hướng"),
+                // "uơ" at the end of a word after a consonant.
+                ("huow", "huơ"),
+                ("quow", "quơ"),
+                ("quowr", "quở"),
+                ("khuowr", "khuở"),
+                ("thuow", "thuơ"),
+            ],
+        );
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("u7o7", "ươ"), ("thuo73", "thuở"), ("d9u7o7c5", "được")]);
+    }
+
+    #[test]
+    fn marks_typed_twice() {
+        all_typed(
+            Opts::default(),
+            &[
+                ("ass", "as"),
+                ("aff", "af"),
+                ("ddd", "dd"),
+                ("ooo", "oo"),
+                ("tooiss", "tôis"),
+                // The tone key twice after a whole word: the tone comes off, one key stays.
+                ("dduowcjj", "đươcj"),
+            ],
+        );
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("a11", "a1"), ("a66", "a6"), ("d99", "d9")]);
+    }
+
+    #[test]
+    fn capitals_in_the_middle_of_a_word() {
+        // Each letter keeps the case it was typed in; marks and tones follow their letter.
+        all_typed(
+            Opts::default(),
+            &[("ViEEJT", "ViỆT"), ("vIEEJT", "vIỆT"), ("TieEngs", "Tiếng"), ("hOAF", "hOÀ"), ("nGUWOWIF", "nGƯỜI"), ("DDuWOwngf", "ĐưỜng")],
+        );
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("vIE65T", "vIỆT")]);
+    }
+
+    #[test]
+    fn w_at_the_start_of_a_word_is_u_with_horn() {
+        all_typed(
+            Opts::default(),
+            &[
+                ("w", "ư"),
+                ("W", "Ư"),
+                ("ws", "ứ"),
+                ("wf", "ừ"),
+                ("wj", "ự"),
+                ("wa", "ưa"),
+                ("wu", "ưu"),
+                ("wng", "ưng"),
+                ("wngs", "ứng"),
+                ("wow", "ươ"),
+                ("wowngf", "ường"),
+                ("Wowcs", "Ước"),
+                // Typed twice it is w; three times stays as typed.
+                ("ww", "w"),
+                ("www", "www"),
+            ],
+        );
+    }
+
+    #[test]
+    fn sentences_start_with_a_capital_when_asked() {
+        use Sentence::*;
+        assert_eq!(next_sentence(Mid, '.'), Stop);
+        assert_eq!(next_sentence(Stop, ' '), Start);
+        assert_eq!(next_sentence(Stop, '"'), Stop);
+        assert_eq!(next_sentence(Stop, 'v'), Mid);
+        assert_eq!(next_sentence(Mid, ' '), Mid);
+        assert_eq!(next_sentence(Start, ' '), Start);
+        assert_eq!(next_sentence(Mid, '\n'), Start);
+        assert_eq!(capitalize_first("việt nam"), "Việt nam");
+        assert_eq!(capitalize_first(""), "");
+        let on = Opts { auto_cap: true, ..Default::default() };
+        let none = |_: &str| None;
+        assert_eq!(simulate("xin chaof. ddaay laf vieejt nam! ok? vaang", &on, none), "Xin chào. Đây là việt nam! Ok? Vâng");
+        // Not after a dot inside a word or a number, nor in the middle of a sentence.
+        assert_eq!(simulate("web hasaki.vn la 3.5 diem", &on, none), "Web hasaki.vn la 3.5 diem");
+        // A new line starts a sentence; a word typed in capitals stays so.
+        assert_eq!(simulate("a\nb. VN", &on, none), "A\nB. VN");
+        // VNI and a w that is ư.
+        let vni = Opts { method: Method::Vni, ..on };
+        assert_eq!(simulate("d9i. vie65t", &vni, none), "Đi. Việt");
+        assert_eq!(simulate("wowcs", &on, none), "Ước");
+        // Off by default.
+        assert_eq!(simulate("xin. chao", &Opts::default(), none), "xin. chao");
+        // An abbreviation at the start of a sentence expands with a capital.
+        let l = abbrevs();
+        assert_eq!(simulate("vn. ko ", &on, |w| expand_abbrev(w, &l, false)), "Việt Nam. Không ");
+        assert_eq!(expand_word("Xyz", true, |w| expand_abbrev(w, &l, false)), None);
+        assert_eq!(expand_word("Vn", false, |w| expand_abbrev(w, &l, false)), None);
     }
 }
