@@ -46,6 +46,8 @@ pub struct Config {
     pub macros: Vec<(String, String)>,
     /// An abbreviation typed with a capital or in capitals expands that way too ("Vn", "VN").
     pub macro_case: bool,
+    /// The first letter of a sentence becomes a capital (off by default).
+    pub auto_cap: bool,
     pub app_state: HashMap<String, bool>,
 }
 
@@ -64,6 +66,7 @@ impl Default for Config {
             macros_on: true,
             macros: vec![("vn".into(), "Việt Nam".into()), ("ko".into(), "không".into())],
             macro_case: false,
+            auto_cap: false,
             app_state: HashMap::new(),
         }
     }
@@ -71,7 +74,7 @@ impl Default for Config {
 
 impl Config {
     fn opts(&self) -> Opts {
-        Opts { method: self.method, modern: self.modern, spell: self.spell }
+        Opts { method: self.method, modern: self.modern, spell: self.spell, auto_cap: self.auto_cap }
     }
 }
 
@@ -97,21 +100,36 @@ fn load() -> Config {
 /// Writes the settings as they are now. One writer at a time and always the newest settings:
 /// two saves at once (a switch by hotkey while the tab saves) could leave a mixed, unreadable
 /// file, and with it the abbreviations. Written beside the file first and then swapped in, so a
-/// crash or a full disk keeps the old file whole.
+/// crash or a full disk keeps the old file whole. Never written in place: when the swap fails
+/// (something holds the file open) the old file stays, the write is tried once more a moment
+/// later, and if that fails too the tab shows why.
 fn save_now() {
     if no_writes() {
         return;
     }
+    if write_cfg().is_err() {
+        later(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            if let Err(e) = write_cfg() {
+                let ctx = lock().ctx.clone();
+                if let Some(ctx) = ctx {
+                    crate::kit::toast(&ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không lưu được cài đặt Gõ Việt (tệp cũ được giữ nguyên): {e}")));
+                }
+            }
+        });
+    }
+}
+
+/// Writes the settings as they are now, swapped in whole (see `save_now`).
+fn write_cfg() -> Result<(), String> {
+    if no_writes() {
+        return Ok(());
+    }
     static WRITING: Mutex<()> = Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let c = lock().cfg.clone();
-    if let Ok(t) = serde_json::to_string_pretty(&c) {
-        let path = config_path();
-        if crate::theme::write_atomic(&path, &t).is_err() {
-            // Not swapped in (something holds the file open): written in place instead.
-            let _ = std::fs::write(&path, t);
-        }
-    }
+    let t = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
+    crate::theme::write_atomic(&config_path(), &t)
 }
 
 /// Screenshot and test runs never write the user's settings.
@@ -137,6 +155,10 @@ struct Shared {
     glued: bool,
     /// The window in front is one of DevSuite's own.
     own_fg: bool,
+    /// Where the caret is in a sentence (for the capital at its start); not known is `Mid`.
+    sentence: vnengine::Sentence,
+    /// The first letter of the word being typed was made a capital.
+    capped: bool,
     ctx: Option<egui::Context>,
     /// The tray menu asked to show the settings tab.
     open_tab: bool,
@@ -144,7 +166,7 @@ struct Shared {
 
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], glued: false, own_fg: false, ctx: None, open_tab: false }))
+    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], glued: false, own_fg: false, sentence: vnengine::Sentence::Mid, capped: false, ctx: None, open_tab: false }))
 }
 
 /// The shared state. A panic that poisoned the lock must not stop typing for good (or crash the
@@ -167,7 +189,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// are (the box shows what the engine makes of them). Other apps are never affected.
 static RAW: AtomicBool = AtomicBool::new(false);
 /// When the tab last said so (ms): a tab no longer drawn (another tool chosen with the box still
-/// focused) stops counting after a moment. The tab repaints twice a second while the hook runs.
+/// focused) stops counting after a moment. The tab repaints every second while the box is focused.
 static RAW_AT: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -254,6 +276,7 @@ fn merge(before: &Config, edited: &Config, current: &Config) -> Config {
         macros_on: pick!(macros_on),
         macros: pick!(macros),
         macro_case: pick!(macro_case),
+        auto_cap: pick!(auto_cap),
         app_state,
     }
 }
@@ -292,36 +315,153 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// The abbreviations as a text file: a line each, the abbreviation, a Tab, then the text.
+/// The abbreviations as a text file: a line each, "abbreviation=text" (a Tab instead of the = for
+/// an abbreviation that has = or : in it). Line breaks and Tabs in the text are written \n, \t.
 fn export_macros(m: &[(String, String)]) -> String {
-    let mut out = String::from("# Gõ Việt — gõ tắt: từ tắt<Tab>thay bằng\r\n");
+    let mut out = String::from("# Gõ Việt — gõ tắt: từ tắt=thay bằng\r\n");
     for (k, v) in m.iter().filter(|(k, _)| !k.trim().is_empty()) {
-        out.push_str(&format!("{}\t{}\r\n", k.trim(), escape(v)));
+        let k = k.trim();
+        let sep = if k.contains(['=', ':']) { '\t' } else { '=' };
+        out.push_str(&format!("{k}{sep}{}\r\n", escape(v)));
     }
     out
 }
 
-/// Reads an abbreviation file: ours (a Tab between the two) or the "từ:thay bằng" and
-/// "từ=thay bằng" lines other input methods write. Lines starting with # or ; are notes; an
-/// abbreviation is one word. The same abbreviation twice: the last one counts.
-fn parse_macros(text: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = vec![];
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let l = line.trim_end_matches('\r');
-        let t = l.trim_start();
+/// The abbreviations as JSON: a list of {"key", "value"} in their order.
+fn export_macros_json(m: &[(String, String)]) -> String {
+    let list: Vec<serde_json::Value> = m.iter().filter(|(k, _)| !k.trim().is_empty()).map(|(k, v)| serde_json::json!({ "key": k.trim(), "value": v })).collect();
+    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+}
+
+/// What was read from an abbreviation file.
+#[derive(Debug, Default, PartialEq)]
+struct ParsedMacros {
+    /// Each abbreviation once, in the order of the file (the last of a repeated one counts).
+    items: Vec<(String, String)>,
+    /// Abbreviations that came more than once in the file.
+    dups: usize,
+    /// Lines or entries that are not an abbreviation (no separator, empty or several words).
+    skipped: usize,
+}
+
+impl ParsedMacros {
+    fn push(&mut self, k: &str, v: String) {
+        let k = k.trim();
+        if k.is_empty() || k.chars().any(char::is_whitespace) {
+            self.skipped += 1;
+            return;
+        }
+        if let Some(i) = self.items.iter().position(|(o, _)| o == k) {
+            self.items.remove(i);
+            self.dups += 1;
+        }
+        self.items.push((k.to_string(), v));
+    }
+}
+
+/// Reads an abbreviation file: JSON (a list of {"key","value"} or [key, value], or one object of
+/// key: value), or text with a line each, "từ=thay bằng", "từ:thay bằng" or a Tab between the
+/// two. Lines starting with # or ; are notes; an abbreviation is one word.
+fn read_macros(text: &str) -> ParsedMacros {
+    let text = text.trim_start_matches('\u{feff}');
+    let t = text.trim_start();
+    if t.starts_with('[') || t.starts_with('{') {
+        if let Some(p) = read_macros_json(t) {
+            return p;
+        }
+    }
+    let mut p = ParsedMacros::default();
+    for line in text.lines() {
+        let t = line.trim_end_matches('\r').trim_start();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             continue;
         }
-        let Some((k, v)) = t.split_once('\t').or_else(|| t.split_once(':')).or_else(|| t.split_once('=')) else { continue };
-        let k = k.trim();
-        if k.is_empty() || k.chars().any(char::is_whitespace) {
+        // A Tab first (ours, and keys with = or :); else whichever of = and : comes first, so
+        // "url=https://a.vn" keeps its colon.
+        let split = t.split_once('\t').or_else(|| t.find(['=', ':']).map(|i| (&t[..i], &t[i + 1..])));
+        let Some((k, v)) = split else {
+            p.skipped += 1;
             continue;
-        }
-        let v = unescape(v.trim());
-        out.retain(|(o, _)| o != k);
-        out.push((k.to_string(), v));
+        };
+        p.push(k, unescape(v.trim()));
     }
-    out
+    p
+}
+
+fn read_macros_json(text: &str) -> Option<ParsedMacros> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(text).ok()?;
+    let mut p = ParsedMacros::default();
+    let str_of = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m {
+                match str_of(&v) {
+                    Some(v) => p.push(&k, v),
+                    None => p.skipped += 1,
+                }
+            }
+        }
+        Value::Array(a) => {
+            for e in a {
+                let pair = match &e {
+                    Value::Array(x) if x.len() == 2 => x[0].as_str().map(str::to_string).zip(str_of(&x[1])),
+                    Value::Object(o) => {
+                        let field = |names: &[&str]| names.iter().find_map(|n| o.get(*n).and_then(&str_of));
+                        field(&["key", "abbr", "short", "from"]).zip(field(&["value", "text", "expand", "to"]))
+                    }
+                    _ => None,
+                };
+                match pair {
+                    Some((k, v)) => p.push(&k, v),
+                    None => p.skipped += 1,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(p)
+}
+
+/// The abbreviations of a file, each once (see `read_macros`).
+#[cfg(test)]
+fn parse_macros(text: &str) -> Vec<(String, String)> {
+    read_macros(text).items
+}
+
+/// How an abbreviation of a file stands against the list.
+#[derive(Clone, Debug, PartialEq)]
+enum Incoming {
+    New,
+    /// Known, with this other text now.
+    Changed(String),
+    Same,
+}
+
+/// Each abbreviation of a file with how it stands against `list` (for the preview).
+fn plan_import(list: &[(String, String)], items: &[(String, String)]) -> Vec<Incoming> {
+    items
+        .iter()
+        .map(|(k, v)| match list.iter().find(|(o, _)| o == k) {
+            None => Incoming::New,
+            Some((_, old)) if old == v => Incoming::Same,
+            Some((_, old)) => Incoming::Changed(old.clone()),
+        })
+        .collect()
+}
+
+/// Takes the abbreviations of a file into the list: new ones at the end; a known one takes the
+/// new text only with `overwrite`. Gives (added, changed).
+fn apply_import(list: &mut Vec<(String, String)>, items: Vec<(String, String)>, overwrite: bool) -> (usize, usize) {
+    if overwrite {
+        return add_macros(list, items);
+    }
+    let new: Vec<(String, String)> = items.into_iter().filter(|(k, _)| !list.iter().any(|(o, _)| o == k)).collect();
+    add_macros(list, new)
 }
 
 /// Adds abbreviations to the list: a new one goes at the end, a known one takes the new text.
@@ -693,6 +833,22 @@ mod win {
         matches!(code, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
     }
 
+    /// The character a key that ends a word types, as far as sentences go (US layout): . ! ?,
+    /// blanks, a new line, closing quotes and brackets; anything else (arrows too) is `x`.
+    fn sentence_char(code: u16, shift: bool) -> char {
+        match (code, shift) {
+            (0x20, _) => ' ',
+            (0x09, _) => '\t',
+            (0x0D, _) => '\n',
+            (0xBE, false) => '.',
+            (0x31, true) => '!',
+            (0xBF, true) => '?',
+            (0xDE, _) => '"',
+            (0x30, true) | (0xDD, _) => ')',
+            _ => 'x',
+        }
+    }
+
     fn exe_of(hwnd: HWND) -> String {
         unsafe {
             let mut pid = 0u32;
@@ -765,6 +921,7 @@ mod win {
         if CLICKED.swap(false, Ordering::SeqCst) {
             s.typer.reset();
             s.glued = false;
+            s.sentence = vnengine::Sentence::Mid;
         }
         let ctrl_key = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
         let shift_key = matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
@@ -817,6 +974,7 @@ mod win {
             s.fg = fgi;
             s.typer.reset();
             s.glued = false;
+            s.sentence = vnengine::Sentence::Mid;
             let exe = exe_of(fg);
             if !exe.is_empty() {
                 s.recent.retain(|x| *x != exe);
@@ -853,6 +1011,7 @@ mod win {
         if down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
             s.typer.reset();
             s.glued = false;
+            s.sentence = vnengine::Sentence::Mid;
             return false;
         }
         let opts = s.cfg.opts();
@@ -871,9 +1030,25 @@ mod win {
             if letter && !(shift ^ caps) {
                 ch = ch.to_ascii_lowercase();
             }
+            // The first letter of a sentence, as a capital when asked.
+            let first = s.typer.shown().is_empty();
+            let cap = opts.auto_cap && first && letter && s.sentence == vnengine::Sentence::Start && ch.is_ascii_lowercase();
+            if cap {
+                ch = ch.to_ascii_uppercase();
+            }
+            if first {
+                s.capped = cap;
+            }
+            s.sentence = vnengine::Sentence::Mid;
             if let Some(e) = s.typer.key(ch, &opts) {
                 drop(s);
                 send(&e, None);
+                return true;
+            }
+            if cap {
+                // The key would type the small letter: the capital goes instead.
+                drop(s);
+                send(&vnengine::Edit { back: 0, text: ch.to_string() }, None);
                 return true;
             }
             return false;
@@ -883,6 +1058,7 @@ mod win {
             // any more, most likely the end of another word.
             if s.typer.shown().is_empty() {
                 s.glued = true;
+                s.sentence = vnengine::Sentence::Mid;
             }
             s.typer.backspace(&opts);
             return false;
@@ -890,9 +1066,11 @@ mod win {
         // End of a word: expand an abbreviation, then type the key again after it.
         let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || is_digit;
         let glued = std::mem::replace(&mut s.glued, types_char(code));
+        s.sentence = vnengine::next_sentence(s.sentence, sentence_char(code, shift));
         if ends && s.cfg.macros_on && !glued {
             let word = s.typer.shown().to_string();
-            if let Some(text) = vnengine::expand_abbrev(&word, &s.cfg.macros, s.cfg.macro_case) {
+            let (macros, case) = (&s.cfg.macros, s.cfg.macro_case);
+            if let Some(text) = vnengine::expand_word(&word, s.capped, |w| vnengine::expand_abbrev(w, macros, case)) {
                 let e = vnengine::Edit { back: word.chars().count(), text };
                 s.typer.reset();
                 drop(s);
@@ -1246,6 +1424,20 @@ mod win {
         }
 
         #[test]
+        fn keys_that_end_a_sentence_are_read() {
+            use vnengine::{next_sentence, Sentence};
+            assert_eq!(sentence_char(0xBE, false), '.');
+            assert_eq!(sentence_char(0xBE, true), 'x'); // Shift+. is >
+            assert_eq!(sentence_char(0x31, true), '!');
+            assert_eq!(sentence_char(0x31, false), 'x');
+            assert_eq!(sentence_char(0xBF, true), '?');
+            assert_eq!(sentence_char(0x25, false), 'x'); // an arrow: not known where the caret is
+            let s = next_sentence(next_sentence(Sentence::Mid, sentence_char(0xBE, false)), sentence_char(0x20, false));
+            assert_eq!(s, Sentence::Start);
+            assert_eq!(next_sentence(Sentence::Mid, sentence_char(0x0D, false)), Sentence::Start);
+        }
+
+        #[test]
         fn keys_that_type_a_character_glue_the_next_word() {
             for code in [0x30u16, 0x39, 0x41, 0x5A, 0x60, 0x6E, 0x6F, 0xBA, 0xBE, 0xBF, 0xC0, 0xDB, 0xDE, 0xE2] {
                 assert!(types_char(code), "{code:#x}");
@@ -1284,6 +1476,16 @@ pub struct VietkeyTab {
     confirm_clear: Option<f64>,
     /// Ctrl+F asked for the abbreviation search box.
     focus_search: bool,
+    /// An abbreviation file read and shown before it is taken in.
+    import: Option<ImportPreview>,
+}
+
+/// An abbreviation file waiting for the user: what is in it and how it stands against the list.
+struct ImportPreview {
+    file: String,
+    parsed: ParsedMacros,
+    /// Known abbreviations take the file's text (else they keep theirs).
+    overwrite: bool,
 }
 
 /// What is wrong with an abbreviation row (it would never expand, or another row wins).
@@ -1426,14 +1628,14 @@ impl VietkeyTab {
                 let column = egui::Rect::from_min_size(egui::pos2(full.left() + (full.width() - w) / 2.0, full.top()), egui::vec2(w, full.height()));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
                     ui.set_max_width(w);
-                    if let Some(o) = self.other.clone() {
+                    if self.other.is_some() {
                         Self::warn_frame(p).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 crate::icons::show(ui, "alert", 18.0, crate::kit::RED);
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(crate::i18n::tf(format!("Một bộ gõ tiếng Việt khác đang chạy ({o}). Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát bộ gõ đó (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy."))).color(p.fg));
+                                    ui.label(RichText::new(crate::i18n::t("Một bộ gõ tiếng Việt khác đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát bộ gõ đó (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy.")).color(p.fg));
                                     if running() {
                                         ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
                                     }
@@ -1462,8 +1664,12 @@ impl VietkeyTab {
         if c != before {
             commit(&before, &c);
         }
+        // Switches made by the hook repaint on their own. While the simulation box has the focus
+        // the tab must say so every < 2 s (see `raw_keys`); otherwise a slow refresh is enough
+        // for the "app used last" chip and the check for another input method.
         if running() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            let ms = if RAW.load(Ordering::SeqCst) { 1000 } else { 3000 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
     }
 
@@ -1692,6 +1898,8 @@ impl VietkeyTab {
             ui.checkbox(&mut c.per_app, crate::i18n::t("Nhớ bật/tắt riêng cho từng ứng dụng"));
             ui.checkbox(&mut c.beep, crate::i18n::t("Phát âm báo khi chuyển"));
             ui.checkbox(&mut c.autostart, crate::i18n::t("Chạy bộ gõ khi mở DevSuite"));
+            ui.checkbox(&mut c.auto_cap, crate::i18n::t("Tự chuyển chữ hoa đầu câu"))
+                .on_hover_text(crate::i18n::t("Chữ đầu tiên sau . ! ? và dấu cách, hoặc sau Enter, được viết hoa. Sau khi bấm chuột hay chuyển cửa sổ thì chờ đến câu sau."));
         });
     }
 
@@ -1772,7 +1980,15 @@ impl VietkeyTab {
     /// The picker of apps to leave out: those with a window now, then those used lately.
     fn app_picker(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
         ui.set_min_width(260.0);
-        field(ui, &mut self.app_q, 250.0, crate::i18n::t("Tìm ứng dụng…"));
+        ui.horizontal(|ui| {
+            let r = field(ui, &mut self.app_q, 216.0, crate::i18n::t("Tìm ứng dụng…"));
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.app_q.clear();
+            }
+            if crate::kit::icon_btn(ui, p, "refresh", crate::i18n::t("Đọc lại các ứng dụng đang mở")).clicked() {
+                self.apps = running_apps();
+            }
+        });
         ui.add_space(4.0);
         let q = self.app_q.trim().to_lowercase();
         let open = app_choices(self.apps.clone(), &c.excluded);
@@ -1892,14 +2108,25 @@ impl VietkeyTab {
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.macro_q.clear();
                 }
-                if crate::kit::btn(ui, p, "folder", imp).on_hover_text(crate::i18n::t("Thêm từ tắt từ tệp văn bản (mỗi dòng: từ tắt, Tab, thay bằng)")).clicked() {
-                    Self::import(ui.ctx(), c);
+                if crate::kit::btn(ui, p, "folder", imp).on_hover_text(crate::i18n::t("Thêm từ tắt từ tệp .txt (mỗi dòng: từ tắt=thay bằng) hoặc .json — xem trước rồi mới thêm")).clicked() {
+                    self.pick_import(ui.ctx());
                 }
-                if crate::kit::btn(ui, p, "save", exp).on_hover_text(crate::i18n::t("Lưu các từ tắt ra tệp văn bản")).clicked() {
-                    Self::export(ui.ctx(), c);
-                }
+                let b = crate::kit::btn(ui, p, "save", exp).on_hover_text(crate::i18n::t("Lưu các từ tắt ra tệp văn bản hoặc JSON"));
+                egui::Popup::menu(&b).show(|ui| {
+                    ui.set_min_width(220.0);
+                    if ui.button(crate::i18n::t("Văn bản (từ tắt=thay bằng)…")).clicked() {
+                        Self::export(ui.ctx(), c, false);
+                    }
+                    if ui.button(crate::i18n::t("JSON…")).clicked() {
+                        Self::export(ui.ctx(), c, true);
+                    }
+                });
             });
             ui.add_space(8.0);
+            if self.import.is_some() {
+                self.import_preview(ui, p, c);
+                ui.add_space(8.0);
+            }
             let q = self.macro_q.trim().to_lowercase();
             let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| q.is_empty() || c.macros[i].0.to_lowercase().contains(&q) || c.macros[i].1.to_lowercase().contains(&q)).collect();
             let gap = ui.spacing().item_spacing.x;
@@ -1986,29 +2213,121 @@ impl VietkeyTab {
         });
     }
 
-    fn import(ctx: &egui::Context, c: &mut Config) {
-        let pick = rfd::FileDialog::new().set_title(crate::i18n::t("Nhập gõ tắt")).add_filter(crate::i18n::t("Tệp văn bản"), &["txt"]).add_filter(crate::i18n::t("Mọi tệp"), &["*"]).pick_file();
+    /// Reads an abbreviation file and shows what is in it; nothing is taken in yet.
+    fn pick_import(&mut self, ctx: &egui::Context) {
+        let pick = rfd::FileDialog::new()
+            .set_title(crate::i18n::t("Nhập gõ tắt"))
+            .add_filter(crate::i18n::t("Tệp gõ tắt"), &["txt", "json"])
+            .add_filter(crate::i18n::t("Tệp văn bản"), &["txt"])
+            .add_filter("JSON", &["json"])
+            .add_filter(crate::i18n::t("Mọi tệp"), &["*"])
+            .pick_file();
         let Some(path) = pick else { return };
         match std::fs::read(&path) {
             Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không đọc được tệp: {e}"))),
             Ok(b) => {
-                let list = parse_macros(&decode_text(&b));
-                if list.is_empty() {
-                    crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không thấy từ tắt nào trong tệp (mỗi dòng: từ tắt, Tab, thay bằng)."));
+                let parsed = read_macros(&decode_text(&b));
+                if parsed.items.is_empty() {
+                    crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không thấy từ tắt nào trong tệp (mỗi dòng: từ tắt=thay bằng, hoặc JSON)."));
+                    self.import = None;
                 } else {
-                    let n = list.len();
-                    let (a, u) = add_macros(&mut c.macros, list);
-                    crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã đọc {n} từ tắt: {a} mới, {u} thay đổi.")));
+                    let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.import = Some(ImportPreview { file, parsed, overwrite: true });
                 }
             }
         }
     }
 
-    fn export(ctx: &egui::Context, c: &Config) {
-        let pick = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất gõ tắt")).set_file_name("go-tat.txt").add_filter(crate::i18n::t("Tệp văn bản"), &["txt"]).save_file();
+    /// The file read for import: counts, each abbreviation with how it stands, what to do with
+    /// those already in the list, then Add or Cancel.
+    fn import_preview(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
+        let Some(pv) = self.import.as_mut() else { return };
+        let plan = plan_import(&c.macros, &pv.parsed.items);
+        let new = plan.iter().filter(|x| **x == Incoming::New).count();
+        let changed = plan.iter().filter(|x| matches!(x, Incoming::Changed(_))).count();
+        let same = plan.len() - new - changed;
+        let mut done: Option<bool> = None;
+        egui::Frame::new().fill(crate::kit::mix(p.bg2, p.accent, if p.dark { 0.10 } else { 0.05 })).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, p.accent, 0.4))).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "folder", 15.0, p.accent);
+                let name = crate::kit::elide(ui, &pv.file, 260.0, 13.0);
+                ui.label(RichText::new(crate::i18n::tf(format!("Xem trước: {name}"))).family(crate::theme::semibold()).color(p.fg));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                chip(ui, p, &crate::i18n::tf(format!("{new} mới")), crate::kit::GREEN);
+                chip(ui, p, &crate::i18n::tf(format!("{changed} khác nội dung")), if changed > 0 { p.accent } else { p.fg2 });
+                chip(ui, p, &crate::i18n::tf(format!("{same} đã có y hệt")), p.fg2);
+                if pv.parsed.dups > 0 {
+                    chip(ui, p, &crate::i18n::tf(format!("{} lặp trong tệp (lấy dòng cuối)", pv.parsed.dups)), p.fg2);
+                }
+                if pv.parsed.skipped > 0 {
+                    chip(ui, p, &crate::i18n::tf(format!("{} dòng bỏ qua", pv.parsed.skipped)), p.fg3);
+                }
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("vk-import-grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for ((k, v), how) in pv.parsed.items.iter().zip(&plan) {
+                        let (tag, color) = match how {
+                            Incoming::New => (crate::i18n::t("Mới"), crate::kit::GREEN),
+                            Incoming::Changed(_) => (crate::i18n::t("Khác"), p.accent),
+                            Incoming::Same => (crate::i18n::t("Đã có"), p.fg3),
+                        };
+                        ui.label(RichText::new(tag).size(11.5).color(color));
+                        ui.label(RichText::new(k).monospace().color(p.fg));
+                        let shown = crate::kit::elide(ui, &v.replace('\n', " ⏎ "), 300.0, 12.5);
+                        let r = ui.label(RichText::new(shown).size(12.5).color(p.fg2));
+                        if let Incoming::Changed(old) = how {
+                            r.on_hover_text(crate::i18n::tf(format!("Hiện tại: {old}")));
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if changed > 0 {
+                ui.horizontal(|ui| {
+                    grid_label(ui, p, crate::i18n::t("Từ tắt đã có"));
+                    crate::kit::seg(ui, p, &mut pv.overwrite, &[(true, crate::i18n::t("Thay bằng nội dung trong tệp")), (false, crate::i18n::t("Giữ nội dung hiện tại"))]);
+                });
+                ui.add_space(6.0);
+            }
+            ui.horizontal(|ui| {
+                let adds = new + if pv.overwrite { changed } else { 0 };
+                let label = crate::i18n::tf(format!("Thêm {adds} từ tắt"));
+                if ui.add_enabled(adds > 0, crate::kit::primary(label, p).min_size(egui::vec2(130.0, 30.0))).clicked() {
+                    done = Some(true);
+                }
+                if crate::kit::btn(ui, p, "x", crate::i18n::t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+                if adds == 0 {
+                    ui.label(RichText::new(crate::i18n::t("Không có gì mới để thêm.")).size(11.5).color(p.fg3));
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                let pv = self.import.take().expect("shown above");
+                let (a, u) = apply_import(&mut c.macros, pv.parsed.items, pv.overwrite);
+                crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã thêm {a} từ tắt mới, thay đổi {u}.")));
+            }
+            Some(false) => self.import = None,
+            None => {}
+        }
+    }
+
+    fn export(ctx: &egui::Context, c: &Config, json: bool) {
+        let (name, ext, text) = if json { ("go-tat.json", "json", export_macros_json(&c.macros)) } else { ("go-tat.txt", "txt", export_macros(&c.macros)) };
+        let filter = if json { "JSON".to_string() } else { crate::i18n::t("Tệp văn bản").to_string() };
+        let pick = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất gõ tắt")).set_file_name(name).add_filter(filter, &[ext]).save_file();
         let Some(path) = pick else { return };
-        match std::fs::write(&path, export_macros(&c.macros)) {
-            Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {} từ tắt.", c.macros.len()))),
+        let n = c.macros.iter().filter(|(k, _)| !k.trim().is_empty()).count();
+        match crate::theme::write_atomic(&path, &text) {
+            Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {n} từ tắt."))),
             Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
         }
     }
@@ -2176,6 +2495,76 @@ mod tests {
         let old: Config = serde_json::from_str(r#"{"on":false,"macros":[["vn","Việt Nam"]]}"#).unwrap();
         assert!(!old.macro_case && !old.on);
         assert_eq!(old.macros.len(), 1);
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn abbreviations_are_written_as_key_equals_text() {
+        let text = export_macros(&pairs(&[("vn", "Việt Nam"), ("a=b", "x"), ("", "trống")]));
+        assert!(text.contains("vn=Việt Nam\r\n"));
+        // A key with = in it goes with a Tab; an empty key is not written.
+        assert!(text.contains("a=b\tx\r\n"));
+        assert!(!text.contains("trống"));
+        assert_eq!(parse_macros(&text), pairs(&[("vn", "Việt Nam"), ("a=b", "x")]));
+        // The first of = and : separates: the text keeps its colons.
+        assert_eq!(parse_macros("url=https://a.vn:80\ntime:10=5"), pairs(&[("url", "https://a.vn:80"), ("time", "10=5")]));
+    }
+
+    #[test]
+    fn abbreviations_go_to_json_and_back() {
+        let list = pairs(&[("vn", "Việt Nam"), ("sig", "Thân mến,\n\"Hiếu\"")]);
+        let j = export_macros_json(&list);
+        assert_eq!(read_macros(&j).items, list);
+        // Other JSON shapes: one object, [key, value] pairs, other field names.
+        assert_eq!(read_macros(r#"{"hn": "Hà Nội"}"#).items, pairs(&[("hn", "Hà Nội")]));
+        let p = read_macros(r#"[["ko","không"], {"abbr":"dc","text":"được"}, {"x":1}, ["a b","y"], 5]"#);
+        assert_eq!(p.items, pairs(&[("ko", "không"), ("dc", "được")]));
+        assert_eq!(p.skipped, 3);
+        // Not JSON after all: read as text lines.
+        assert_eq!(read_macros("[vn]=x").items, pairs(&[("[vn]", "x")]));
+    }
+
+    #[test]
+    fn repeats_and_bad_lines_in_a_file_are_counted() {
+        let p = read_macros("# note\nko=không\nko=không có\nbad key=x\nnosep\nvn=VN\n");
+        assert_eq!(p.items, pairs(&[("ko", "không có"), ("vn", "VN")]));
+        assert_eq!((p.dups, p.skipped), (1, 2));
+    }
+
+    #[test]
+    fn an_import_is_previewed_then_added_with_or_without_overwrite() {
+        let list = pairs(&[("vn", "Việt Nam"), ("ko", "không")]);
+        let items = pairs(&[("ko", "không có"), ("vn", "Việt Nam"), ("hn", "Hà Nội")]);
+        assert_eq!(plan_import(&list, &items), vec![Incoming::Changed("không".into()), Incoming::Same, Incoming::New]);
+        let mut keep = list.clone();
+        assert_eq!(apply_import(&mut keep, items.clone(), false), (1, 0));
+        assert_eq!(keep, pairs(&[("vn", "Việt Nam"), ("ko", "không"), ("hn", "Hà Nội")]));
+        let mut over = list.clone();
+        assert_eq!(apply_import(&mut over, items, true), (1, 1));
+        assert_eq!(over, pairs(&[("vn", "Việt Nam"), ("ko", "không có"), ("hn", "Hà Nội")]));
+    }
+
+    #[test]
+    fn capital_at_sentence_start_is_off_by_default_and_merged() {
+        assert!(!Config::default().auto_cap);
+        let old: Config = serde_json::from_str(r#"{"on":true}"#).unwrap();
+        assert!(!old.auto_cap);
+        let before = Config::default();
+        let mut edited = before.clone();
+        edited.auto_cap = true;
+        let m = merge(&before, &edited, &before);
+        assert!(m.auto_cap && m.opts().auto_cap);
+        assert_eq!(simulate_with("xin chaof. vn ", &m), "Xin chào. Việt Nam ");
+    }
+
+    #[test]
+    fn tests_never_write_settings_or_start_the_hook() {
+        assert!(no_writes());
+        assert_eq!(write_cfg(), Ok(()));
+        assert!(!running());
     }
 
     #[test]
