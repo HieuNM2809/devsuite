@@ -1343,6 +1343,12 @@ mod tests {
     }
 }
 
+/// The OS window id [`popup_window`] uses for `key`: for bringing that window to the front
+/// (`ctx.send_viewport_cmd_to(id, ViewportCommand::Focus)`) from elsewhere.
+pub fn popup_viewport_id(key: &(impl std::hash::Hash + std::fmt::Debug)) -> egui::ViewportId {
+    egui::ViewportId(egui::Id::NULL.with(("devsuite-popup", key)))
+}
+
 /// What happened to a window from [`popup_window`] this frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopupEvent {
@@ -1366,7 +1372,7 @@ pub fn popup_window(ctx: &egui::Context, p: &Palette, key: impl std::hash::Hash 
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return PopupEvent::Open;
     }
-    let id = egui::ViewportId(egui::Id::NULL.with(("devsuite-popup", &key)));
+    let id = popup_viewport_id(&key);
     let mem = egui::Id::NULL.with(("devsuite-popup-rect", id));
     let pin_id = egui::Id::NULL.with(("devsuite-popup-pin", id));
     let top = ctx.data(|d| d.get_temp::<bool>(pin_id)).unwrap_or(false);

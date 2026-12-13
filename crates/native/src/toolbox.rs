@@ -330,7 +330,7 @@ impl Toolbox {
     #[allow(deprecated)] // Id::new, to match the id kit::popup_window makes.
     fn focus_popup(ctx: &egui::Context, pg: Page) {
         // The same viewport id kit::popup_window makes from the key.
-        let id = egui::ViewportId(egui::Id::new(("devsuite-popup", &popup_key(pg))));
+        let id = crate::kit::popup_viewport_id(&popup_key(pg));
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
     }
