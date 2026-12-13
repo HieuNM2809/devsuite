@@ -14,7 +14,8 @@ use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, text::CCursor, text::CCursorRange, text::LayoutJob, Color32, RichText, Sense, Stroke, TextFormat, Vec2};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 
 pub use engine::*;
 
@@ -848,9 +849,16 @@ pub mod engine {
     // ---------- line by line ----------
 
     /// The pattern wrapped to match a whole line only. In x mode a newline ends a trailing
-    /// `# comment` before the closing parenthesis.
+    /// `# comment` before the closing parenthesis. x turned on inside the pattern (`(?x)`) is
+    /// not known up front: a trailing comment then swallows the closing `)` so the plain form
+    /// never builds, and the form with the newline is tried (the newline is ignored there, as x
+    /// is on at the end of the pattern).
     pub fn build_whole(pat: &str, f: Flags) -> Result<Regex, PatError> {
-        build(&format!("\\A(?:{}{})\\z", pat, if f.x { "\n" } else { "" }), f)
+        let plain = build(&format!("\\A(?:{}{})\\z", pat, if f.x { "\n" } else { "" }), f);
+        match plain {
+            Err(e) if !f.x => build(&format!("\\A(?:{}\n)\\z", pat), f).map_err(|_| e),
+            r => r,
+        }
     }
 
     /// Tests every line of the text on its own (a final "\r" is not part of the line; the empty
@@ -1159,9 +1167,13 @@ struct Found {
     capped: bool,
     replaced: Option<(String, Vec<(usize, usize)>, usize)>,
     pieces: Option<(Vec<String>, usize)>,
-    /// Line by line: (whole line, lines kept, lines that match, lines).
-    lines: Option<(bool, Vec<(usize, usize, bool)>, usize, usize)>,
+    /// Line by line: (whole line, lines kept, lines that match, lines), or why the whole-line
+    /// form of the pattern does not build.
+    lines: Option<Result<LineRes, String>>,
 }
+
+/// Line-by-line results: (whole line, lines kept, lines that match, lines).
+type LineRes = (bool, Vec<(usize, usize, bool)>, usize, usize);
 
 struct Done {
     gen: u64,
@@ -1176,10 +1188,10 @@ fn work(j: Job) -> Done {
         let (hits, total, capped) = find_all(&re, &j.text, MAX_KEEP, MAX_COUNT);
         let replaced = (j.mode == Mode::Replace).then(|| replace_preview(&re, &j.text, &j.tpl, MAX_KEEP));
         let pieces = (j.mode == Mode::Split).then(|| split(&re, &j.text, MAX_KEEP));
-        let lines = j.lines.and_then(|whole| {
-            let r = if whole { build_whole(&j.pat, j.flags).ok()? } else { re.clone() };
+        let lines = j.lines.map(|whole| {
+            let r = if whole { build_whole(&j.pat, j.flags).map_err(|e| e.msg)? } else { re.clone() };
             let (v, hit, n) = line_results(&r, &j.text, MAX_LINES);
-            Some((whole, v, hit, n))
+            Ok((whole, v, hit, n))
         });
         Found { names, hits, total, capped, replaced, pieces, lines }
     });
@@ -1236,11 +1248,26 @@ fn store_saved(s: &SavedFile) {
         return;
     }
     let Ok(text) = serde_json::to_string_pretty(s) else { return };
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static LOCK: Mutex<u64> = Mutex::new(0);
+    let my = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = crate::theme::write_atomic(&saved_path(), &text);
+        newest_write(&SEQ, &LOCK, my, || {
+            let _ = crate::theme::write_atomic(&saved_path(), &text);
+        });
     });
+}
+
+/// Runs `write` for snapshot number `my` unless a newer snapshot was issued (it writes itself)
+/// or already written, so threads finishing out of order never leave an older file behind.
+fn newest_write(seq: &AtomicU64, lock: &Mutex<u64>, my: u64, write: impl FnOnce()) -> bool {
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *last >= my || seq.load(Ordering::SeqCst) != my {
+        return false;
+    }
+    write();
+    *last = my;
+    true
 }
 
 impl Default for State {
@@ -2262,7 +2289,7 @@ impl State {
             ui.spacing_mut().item_spacing.x = 6.0;
             kit::seg(ui, p, &mut whole, &[(false, t("Chứa mẫu")), (true, t("Khớp cả dòng"))]);
             kit::seg(ui, p, &mut show, &[(LineShow::All, t("Tất cả")), (LineShow::Match, "✓"), (LineShow::NoMatch, "✗")]);
-            if lines.is_some() {
+            if matches!(lines, Some(Ok(_))) {
                 if kit::icon_btn(ui, p, "check", t("Sao chép các dòng khớp")).clicked() {
                     copy = Some(true);
                 }
@@ -2277,9 +2304,20 @@ impl State {
             self.mark();
         }
         self.line_show = show;
-        let Some((was_whole, v, hit, n)) = lines else {
-            kit::skeleton(ui, p, 4);
-            return;
+        let (was_whole, v, hit, n) = match lines {
+            Some(Ok(l)) => l,
+            Some(Err(msg)) => {
+                ui.label(RichText::new(tf(format!("Không dựng được mẫu khớp cả dòng: {}", msg))).color(kit::RED));
+                return;
+            }
+            None => {
+                // Results made before this tab was opened carry no lines: ask again, never spin.
+                if !self.busy() {
+                    self.mark();
+                }
+                kit::skeleton(ui, p, 4);
+                return;
+            }
         };
         if was_whole != whole && !self.busy() {
             self.mark();
@@ -2874,6 +2912,11 @@ mod tests {
         assert!(!alt.is_match("abc") && alt.is_match("123"));
         let x = build_whole("\\d+ # digits", Flags { x: true, ..Default::default() }).unwrap();
         assert!(x.is_match("42") && !x.is_match("4a"));
+        // x turned on inside the pattern, with a trailing comment.
+        let ix = build_whole("(?x)\\d+ # digits", Flags::default()).unwrap();
+        assert!(ix.is_match("42") && !ix.is_match("4a") && !ix.is_match("42\n"));
+        // A bad pattern still reports its own error.
+        assert!(build_whole("(\\d", Flags::default()).is_err());
         let (v, _, n) = line_results(&re("a"), "a\na\na", 2);
         assert_eq!((v.len(), n), (2, 3));
         assert_eq!(line_results(&re("a"), "", 10).2, 1);
@@ -2926,5 +2969,25 @@ mod tests {
         assert_eq!(back, f);
         assert_eq!(saved_from_json("\u{feff}{\"patterns\":[{\"name\":\"e\",\"pattern\":\"\"}]}"), SavedFile::default());
         assert_eq!(saved_from_json("not json"), SavedFile::default());
+    }
+
+    #[test]
+    fn newest_write_skips_stale_snapshots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        let seq = AtomicU64::new(0);
+        let lock = Mutex::new(0u64);
+        let a = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let b = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut wrote = Vec::new();
+        // The newer one runs first; the older one, finishing later, must not overwrite it.
+        assert!(super::newest_write(&seq, &lock, b, || wrote.push(b)));
+        assert!(!super::newest_write(&seq, &lock, a, || wrote.push(a)));
+        // An older snapshot whose newer one is still pending is skipped too.
+        let c = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let d = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!super::newest_write(&seq, &lock, c, || wrote.push(c)));
+        assert!(super::newest_write(&seq, &lock, d, || wrote.push(d)));
+        assert_eq!(wrote, vec![b, d]);
     }
 }

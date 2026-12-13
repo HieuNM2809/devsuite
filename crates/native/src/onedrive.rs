@@ -2412,7 +2412,7 @@ fn save_saved(s: &Saved) {
         return;
     }
     if let Ok(t) = serde_json::to_string(s) {
-        let _ = std::fs::write(saved_path(), t);
+        let _ = crate::theme::write_atomic(&saved_path(), &t);
     }
 }
 

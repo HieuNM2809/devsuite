@@ -2337,7 +2337,8 @@ use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Inputs above this are shown in a virtual read-only viewer instead of the editor.
@@ -2498,6 +2499,18 @@ impl Default for Saved {
 
 fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-tb-json.json")
+}
+
+/// Runs `write` for snapshot number `my` unless a newer snapshot was issued (it writes itself)
+/// or already written, so threads finishing out of order never leave an older file behind.
+fn newest_write(seq: &AtomicU64, lock: &Mutex<u64>, my: u64, write: impl FnOnce()) -> bool {
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *last >= my || seq.load(Ordering::SeqCst) != my {
+        return false;
+    }
+    write();
+    *last = my;
+    true
 }
 
 fn load_saved() -> Saved {
@@ -2977,11 +2990,14 @@ impl State {
             return;
         }
         if let Ok(t) = serde_json::to_string(&self.saved) {
-            // Atomically, off the UI thread, one write at a time.
+            // Atomically, off the UI thread, one write at a time, newest snapshot wins.
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            static LOCK: Mutex<u64> = Mutex::new(0);
+            let my = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
             std::thread::spawn(move || {
-                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::theme::write_atomic(&saved_path(), &t);
+                newest_write(&SEQ, &LOCK, my, || {
+                    let _ = crate::theme::write_atomic(&saved_path(), &t);
+                });
             });
         }
     }
@@ -4509,5 +4525,25 @@ mod tests {
         assert_eq!(get("$.items.properties.a"), vec![r#"{"type":"number"}"#]);
         assert_eq!(get("$.items.properties.c"), vec![r#"{"type":"null"}"#]);
         assert_eq!(get("$.items.required"), vec![r#"["a"]"#]);
+    }
+
+    #[test]
+    fn newest_write_skips_stale_snapshots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        let seq = AtomicU64::new(0);
+        let lock = Mutex::new(0u64);
+        let a = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let b = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut wrote = Vec::new();
+        // The newer one runs first; the older one, finishing later, must not overwrite it.
+        assert!(super::newest_write(&seq, &lock, b, || wrote.push(b)));
+        assert!(!super::newest_write(&seq, &lock, a, || wrote.push(a)));
+        // An older snapshot whose newer one is still pending is skipped too.
+        let c = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let d = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!super::newest_write(&seq, &lock, c, || wrote.push(c)));
+        assert!(super::newest_write(&seq, &lock, d, || wrote.push(d)));
+        assert_eq!(wrote, vec![b, d]);
     }
 }
