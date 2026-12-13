@@ -137,10 +137,16 @@ pub enum Action {
 
 /// App-wide settings (native.json): one language, background and accent for every tool, plus
 /// the sidebar layout, split view and display options.
+///
+/// Every field has a default and every `Tool` is read leniently (`lenient`), so a file from an
+/// older build (a field missing) or a newer one (a tool this build does not know) still loads.
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    #[serde(default = "default_preset")]
     preset: String,
+    #[serde(default = "default_tool", deserialize_with = "lenient::tool")]
     tool: Tool,
+    #[serde(default)]
     onedrive_cwd: Option<PathBuf>,
     /// "vi" or "en".
     #[serde(default = "default_lang")]
@@ -154,23 +160,23 @@ struct Settings {
     #[serde(default = "yes")]
     product_colors: bool,
     /// Sidebar order (drag to change) and tools hidden from it.
-    #[serde(default = "default_order")]
+    #[serde(default = "default_order", deserialize_with = "lenient::list")]
     order: Vec<Tool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     hidden: Vec<Tool>,
     /// "compact" (icons), "normal" (icon over label) or "wide" (icon and label).
     #[serde(default = "default_normal")]
     sidebar: String,
     /// The tool shown on the right in split view.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::opt")]
     split: Option<Tool>,
     #[serde(default = "half")]
     split_frac: f32,
     /// Tools shown in their own window instead of the main one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     popouts: Vec<Tool>,
     /// Popped-out windows kept above other windows.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     popout_top: Vec<Tool>,
     /// Where each popped-out window was last: tool label -> [x, y, width, height] in points.
     #[serde(default)]
@@ -201,6 +207,40 @@ struct Settings {
     backup_auto: bool,
 }
 
+/// Readers for the `Tool` fields of native.json that skip a tool this build does not know (a newer
+/// build's, or one renamed since) instead of failing the whole file.
+mod lenient {
+    use super::Tool;
+    use serde::{Deserialize, Deserializer};
+
+    fn one(v: serde_json::Value) -> Option<Tool> {
+        serde_json::from_value(v).ok()
+    }
+
+    /// An unknown tool becomes the default one.
+    pub fn tool<'de, D: Deserializer<'de>>(d: D) -> Result<Tool, D::Error> {
+        Ok(one(serde_json::Value::deserialize(d)?).unwrap_or_else(super::default_tool))
+    }
+
+    /// An unknown tool becomes none.
+    pub fn opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Tool>, D::Error> {
+        Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(one))
+    }
+
+    /// Unknown tools are dropped from the list.
+    pub fn list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Tool>, D::Error> {
+        Ok(Vec::<serde_json::Value>::deserialize(d)?.into_iter().filter_map(one).collect())
+    }
+}
+
+fn default_preset() -> String {
+    "white".into()
+}
+
+fn default_tool() -> Tool {
+    Tool::OneDrive
+}
+
 fn default_lang() -> String {
     "vi".into()
 }
@@ -227,7 +267,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        serde_json::from_str(r#"{"preset":"white","tool":"OneDrive","onedrive_cwd":null}"#).unwrap()
+        serde_json::from_str("{}").unwrap()
     }
 }
 
@@ -324,6 +364,12 @@ fn arke_view(has_exe: bool, phase: u8, popped: bool, error: &str) -> ArkeView {
     }
 }
 
+/// Whether the dock thread should keep waking (every half second, for `arke_dock::tick`) after
+/// handling `action` and ending in `phase`: only while Arke is docked and shown.
+fn dock_live(phase: u8, action: &str) -> bool {
+    phase == ARKE_DOCKED && !matches!(action, "hide" | "release" | "close")
+}
+
 /// Arke docking runs on its own thread: starting Arke can take seconds and must not block drawing.
 struct ArkeDock {
     exe: Option<PathBuf>,
@@ -340,22 +386,35 @@ struct ArkeDock {
 }
 
 impl ArkeDock {
-    fn new() -> Self {
+    /// The dock thread wakes the UI itself when the phase changes, so the Arke tab never polls.
+    /// It sleeps on the channel while nothing is docked and visible, and only then wakes every
+    /// half second (`arke_dock::tick`, which brings Arke's stray pop-ups over the docked area).
+    fn new(ctx: &egui::Context) -> Self {
         use std::sync::atomic::Ordering::SeqCst;
         let exe = devsuite_server::arke::find_arke(&devsuite_server::default_data_dir());
         let (tx, rx): (Sender<devsuite_server::arke_dock::DockReq>, Receiver<_>) = channel();
         let phase = Arc::new(std::sync::atomic::AtomicU8::new(ARKE_IDLE));
         let error = Arc::new(Mutex::new(String::new()));
-        let (ph, er, exe2) = (phase.clone(), error.clone(), exe.clone());
+        let (ph, er, exe2, ctx) = (phase.clone(), error.clone(), exe.clone(), ctx.clone());
         std::thread::spawn(move || {
+            // Arke is docked and shown: its pop-ups need watching.
+            let mut live = false;
             loop {
-                let mut req = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok(r) => r,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        devsuite_server::arke_dock::tick();
-                        continue;
+                let next = if live {
+                    match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                        Ok(r) => Some(r),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(_) => break,
                     }
-                    Err(_) => break,
+                } else {
+                    match rx.recv() {
+                        Ok(r) => Some(r),
+                        Err(_) => break,
+                    }
+                };
+                let Some(mut req) = next else {
+                    devsuite_server::arke_dock::tick();
+                    continue;
                 };
                 // Only the latest position matters.
                 while let Ok(next) = rx.try_recv() {
@@ -369,10 +428,12 @@ impl ArkeDock {
                     }
                 }
                 let Some(exe) = exe2.as_ref() else { continue };
+                let before = ph.load(SeqCst);
                 if req.action == "show" {
                     ph.store(ARKE_STARTING, SeqCst);
+                    ctx.request_repaint();
                 }
-                match devsuite_server::arke_dock::dock(exe, &req) {
+                let failed = match devsuite_server::arke_dock::dock(exe, &req) {
                     Ok(v) => {
                         if req.action == "show" {
                             ph.store(ARKE_DOCKED, SeqCst);
@@ -382,11 +443,18 @@ impl ArkeDock {
                         } else if req.action == "close" || req.action == "release" {
                             ph.store(ARKE_IDLE, SeqCst);
                         }
+                        false
                     }
                     Err(e) => {
                         *er.lock().unwrap() = e;
                         ph.store(ARKE_FAILED, SeqCst);
+                        true
                     }
+                };
+                let now = ph.load(SeqCst);
+                live = dock_live(now, &req.action);
+                if failed || now != before {
+                    ctx.request_repaint();
                 }
             }
         });
@@ -492,9 +560,7 @@ impl ArkeDock {
             self.send("bounds", Some(rect), ppp, None);
             self.last = Some(rect);
         }
-        if !docked {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-        }
+        // No polling: the dock thread asks for a frame when the phase changes.
     }
 }
 
@@ -547,6 +613,10 @@ struct App {
     open_settings: bool,
     /// The custom theme editor window (not saved).
     theme_editor_open: bool,
+    /// native.json could not be read or parsed: what went wrong and where the broken file was
+    /// copied. While set, the settings are not written (not even on exit) until the user reads the
+    /// file again or chooses to overwrite it (the banner above the tools).
+    settings_bad: Option<(String, Option<PathBuf>)>,
 }
 
 impl App {
@@ -558,7 +628,11 @@ impl App {
         }
         // A restore picked last time is applied before any setting is read.
         let restored = secure::apply_pending();
-        let mut settings: Settings = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // A file that cannot be read is copied aside and never replaced by defaults behind the
+        // user's back (no copy in screenshot mode, which writes nothing).
+        let kept = theme::load_or_keep::<Settings>(&settings_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+        let settings_bad = kept.blocked.then(|| (kept.problem.clone().unwrap_or_default(), kept.copy.clone()));
+        let mut settings = kept.value;
         settings.fix_order();
         crate::i18n::set_english(settings.lang == "en");
         theme::set_product_colors(settings.product_colors);
@@ -599,7 +673,7 @@ impl App {
             mermaid: None,
             terminal: None,
             code: None,
-            arke: ArkeDock::new(),
+            arke: ArkeDock::new(&cc.egui_ctx),
             palette_ui,
             right_active: false,
             in_popout: None,
@@ -617,12 +691,16 @@ impl App {
             backups: secure::BackupPanel::default(),
             open_settings: false,
             theme_editor_open: false,
+            settings_bad,
         };
         secure::probe_hello();
         match restored {
             Some(Ok(m)) => kit::toast(&cc.egui_ctx, kit::Kind::Ok, m),
             Some(Err(e)) => kit::toast(&cc.egui_ctx, kit::Kind::Error, e),
             None => {}
+        }
+        if let Some((problem, _)) = &app.settings_bad {
+            kit::toast(&cc.egui_ctx, kit::Kind::Error, crate::i18n::tf(format!("{problem}. {}", crate::i18n::t("Cài đặt sẽ không được lưu cho tới khi bạn đọc lại hoặc ghi đè file."))));
         }
         if panel == "notes" {
             kit::toast(&cc.egui_ctx, kit::Kind::Ok, crate::i18n::t("Đã lưu request vào Relay"));
@@ -642,7 +720,8 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        // Never over a native.json that could not be read (it is kept for the user to fix).
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || self.settings_bad.is_some() {
             return;
         }
         for (k, v) in &self.popout_live {
@@ -650,8 +729,62 @@ impl App {
         }
         self.settings.palette_recent = self.palette_ui.recent.clone();
         if let Ok(s) = serde_json::to_string_pretty(&self.settings) {
-            let _ = std::fs::create_dir_all(settings_path().parent().unwrap());
-            let _ = std::fs::write(settings_path(), s);
+            // Temp file and rename: a crash or a full disk never leaves half a file.
+            let _ = theme::write_atomic(&settings_path(), &s);
+        }
+    }
+
+    /// The banner shown while native.json is broken: read it again (after fixing it) or overwrite
+    /// it with the settings in use (its `.bad-<ms>` copy stays).
+    fn settings_notice(&mut self, ui: &mut egui::Ui) {
+        let Some((problem, copy)) = self.settings_bad.clone() else { return };
+        let ctx = ui.ctx().clone();
+        let p = self.palette;
+        let (mut reload, mut overwrite) = (false, false);
+        egui::Panel::top("settings-bad").resizable(false).frame(egui::Frame::new().fill(theme::mix(p.bg2, kit::RED, 0.12)).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(12, 6))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 16.0, kit::bad_text(&p));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let tip = match &copy {
+                        Some(c) => crate::i18n::tf(format!("Lưu cài đặt đang dùng vào native.json. Bản hỏng vẫn được giữ ở {}", c.display())),
+                        None => crate::i18n::t("Lưu cài đặt đang dùng vào native.json, thay file hiện tại (không có bản sao).").to_string(),
+                    };
+                    if kit::danger_btn(ui, &p, "save", crate::i18n::t("Ghi đè")).on_hover_text(tip).clicked() {
+                        overwrite = true;
+                    }
+                    if kit::btn(ui, &p, "refresh", crate::i18n::t("Đọc lại")).on_hover_text(crate::i18n::t("Đọc lại native.json sau khi đã sửa")).clicked() {
+                        reload = true;
+                    }
+                    let text = crate::i18n::tf(format!("{problem}. {}", crate::i18n::t("Cài đặt sẽ không được lưu cho tới khi bạn đọc lại hoặc ghi đè file.")));
+                    let room = ui.available_width().max(40.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(kit::elide(ui, &text, room, 12.5)).size(12.5).color(p.fg)).on_hover_text(text);
+                    });
+                });
+            });
+        });
+        if overwrite {
+            self.settings_bad = None;
+            self.save_settings();
+            kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã lưu cài đặt vào native.json"));
+        } else if reload {
+            let kept = theme::load_or_keep::<Settings>(&settings_path(), copy.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+            if kept.blocked {
+                let problem = kept.problem.unwrap_or_default();
+                kit::toast(&ctx, kit::Kind::Error, problem.clone());
+                self.settings_bad = Some((problem, kept.copy.or(copy)));
+            } else {
+                self.settings_bad = None;
+                self.settings = kept.value;
+                self.settings.fix_order();
+                crate::i18n::set_english(self.settings.lang == "en");
+                theme::set_product_colors(self.settings.product_colors);
+                self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
+                self.palette_ui.recent = self.settings.palette_recent.clone();
+                self.reapply(&ctx);
+                kit::toast(&ctx, kit::Kind::Ok, crate::i18n::t("Đã đọc lại cài đặt"));
+            }
         }
     }
 
@@ -1804,6 +1937,7 @@ impl eframe::App for App {
             let t = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
             self.pop_out(t);
         }
+        self.settings_notice(ui);
         self.sidebar(ui);
         let p = self.palette;
         let mut actions = Vec::new();
@@ -1899,18 +2033,25 @@ impl eframe::App for App {
         if let Some(c) = &self.code {
             c.on_exit();
         }
+        // Unsaved query tabs, even if eframe never drops the app.
+        if let Some(d) = self.database.as_mut() {
+            d.flush_buffers();
+        }
         if self.settings.backup_auto && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             if let Some(root) = secure::backup_root().filter(|r| !secure::recent(r, 20)) {
                 let _ = secure::make(&root);
             }
         }
         if self.restart {
-            // The new copy must not find this one still running.
-            shell::release_single_instance();
-            secure::relaunch();
+            // Started by `main` once `run_native` has returned, i.e. after the App (and every
+            // tool's Drop-time save) is gone: the new copy restores files nothing here still writes.
+            RELAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
+
+/// Set on exit when a staged restore needs a fresh start; read by `main` after the window closed.
+static RELAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn save_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
     let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
@@ -1953,7 +2094,14 @@ fn main() -> eframe::Result {
         viewport = viewport.with_mouse_passthrough(true).with_active(false).with_taskbar(false);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("DevSuite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let r = eframe::run_native("DevSuite", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    // The App has been dropped by now. Never from a screenshot run (it cannot stage a restore).
+    if RELAUNCH.load(std::sync::atomic::Ordering::SeqCst) && !shot {
+        // The new copy must not find this one still running.
+        shell::release_single_instance();
+        secure::relaunch();
+    }
+    r
 }
 
 /// The longest a screenshot run may live.

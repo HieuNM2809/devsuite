@@ -598,6 +598,14 @@ const HOSTS: &str = "linux/hosts.json";
 /// `linux/hosts.json` over its own and would lose its passwords.
 const HOSTS_BAK: &str = "linux-hosts.json";
 const MANIFEST: &str = "devsuite-backup.json";
+/// Terminal settings: its custom profiles' variables (`custom[].env`, "NAME=value" lines) can hold
+/// tokens and passwords, so a backup leaves those values out (`scrub_terminal`) and a restore
+/// takes them from this PC's file again (`unscrub_terminal`).
+const TERMINAL: &str = "native-terminal.json";
+/// What a left-out variable's line becomes in a backup: `# NAME=<not backed up>`. A comment, so
+/// a profile restored on another PC still starts (without that variable) and its editor shows
+/// which variable to type again. Not translated: a restore must recognise it.
+const ENV_LEFT_OUT: &str = "<not backed up>";
 const STRATA: &str = "strata-connections.json";
 /// Backup format written here; older ones are read too.
 const VERSION: u64 = 2;
@@ -706,6 +714,90 @@ fn scrub(v: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// A profile's variables ("NAME=value" lines) with the value of each one that looks secret (by
+/// name, or a URL with a password in it; `tb_env::is_secret_var`) replaced by a marker line.
+/// Comments, blank lines and the other variables stay as they are.
+///
+/// Why not encrypt them (DPAPI, as the Linux hosts' secrets are)? A DPAPI blob only opens on this
+/// PC for this user, so a backup restored elsewhere could not use it either, and it would still
+/// put the secret in the cloud. Leaving the values out keeps them off OneDrive entirely; a restore
+/// on this PC puts this PC's values back.
+fn scrub_env_text(text: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for line in text.lines() {
+        let l = line.trim();
+        match l.split_once('=') {
+            Some((k, v)) if !l.starts_with('#') && crate::tb_env::is_secret_var(k.trim(), v) => out.push(format!("# {}={ENV_LEFT_OUT}", k.trim())),
+            _ => out.push(line.to_string()),
+        }
+    }
+    out.join("\n")
+}
+
+/// The variable a marker line of `scrub_env_text` stands for.
+fn left_out_name(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('#')?.trim_start();
+    let name = rest.strip_suffix(ENV_LEFT_OUT)?.strip_suffix('=')?;
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// `text` (a backup's variables) with each marker line replaced by that variable's line in
+/// `local` (this PC's same profile), when it has one. Returns the text and how many came back.
+fn unscrub_env_text(text: &str, local: &str) -> (String, usize) {
+    let mut n = 0;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let Some(name) = left_out_name(line) else { return line.to_string() };
+            let mine = local.lines().find(|l| {
+                let l = l.trim();
+                !l.starts_with('#') && l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            });
+            match mine {
+                Some(l) => {
+                    n += 1;
+                    l.to_string()
+                }
+                None => line.to_string(),
+            }
+        })
+        .collect();
+    (lines.join("\n"), n)
+}
+
+/// The Terminal settings as they go into a backup: secret variable values left out.
+fn scrub_terminal(v: &mut Value) {
+    if let Some(list) = v.get_mut("custom").and_then(Value::as_array_mut) {
+        for prof in list {
+            if let Some(env) = prof.get_mut("env") {
+                if let Some(text) = env.as_str() {
+                    *env = Value::String(scrub_env_text(text));
+                }
+            }
+        }
+    }
+}
+
+/// A backup's Terminal settings with the values it left out taken from `ours` (this PC's file),
+/// profile by profile (same `key`). True when the backup had any left out.
+fn unscrub_terminal(theirs: &mut Value, ours: Option<&Value>) -> bool {
+    let mut marked = false;
+    let Some(list) = theirs.get_mut("custom").and_then(Value::as_array_mut) else { return false };
+    for prof in list {
+        let key = prof.get("key").cloned();
+        let Some(text) = prof.get("env").and_then(Value::as_str).map(str::to_string) else { continue };
+        if !text.lines().any(|l| left_out_name(l).is_some()) {
+            continue;
+        }
+        marked = true;
+        let local = ours.and_then(|o| o.get("custom")).and_then(Value::as_array).and_then(|a| a.iter().find(|c| key.is_some() && c.get("key") == key.as_ref())).and_then(|c| c.get("env")).and_then(Value::as_str);
+        if let Some(local) = local {
+            prof["env"] = Value::String(unscrub_env_text(&text, local).0);
+        }
+    }
+    marked
 }
 
 fn pretty(v: &Value) -> Vec<u8> {
@@ -885,6 +977,10 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
                 scrub(&mut v);
                 put(&mut files, name, &pretty(&v))?;
             }
+            Ok(mut v) if name == TERMINAL => {
+                scrub_terminal(&mut v);
+                put(&mut files, name, &pretty(&v))?;
+            }
             Ok(_) => put(&mut files, name, &raw)?,
             // A file caught half-written (or broken) would later overwrite good settings.
             Err(_) => skipped.push(name),
@@ -980,7 +1076,12 @@ pub fn stage_restore(b: &Path) -> Result<(), String> {
 }
 
 /// Applies a staged restore (before anything is loaded). Returns a note for the user.
+/// Never in screenshot mode: a screenshot run can start next to the real DevSuite, and must neither
+/// change its files under it nor use up the restore the user staged for the next real start.
 pub fn apply_pending() -> Option<Result<String, String>> {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return None;
+    }
     let src = pending_target()?;
     // Gone first: a restore that crashes the app must not run again at every start.
     let _ = std::fs::remove_file(pending_file());
@@ -1055,6 +1156,10 @@ fn plan(src: &Path, data: &Path, strata: &Path) -> Result<Plan, String> {
         if !(v.is_object() || v.is_array()) {
             return Err(damaged(f));
         }
+        // Variables the backup left out come from this PC's own Terminal settings (an unreadable
+        // file gives none back: the before-restore copy keeps it).
+        let mut v = v;
+        let raw = if f == TERMINAL && unscrub_terminal(&mut v, read_current(&data.join(f)).ok().flatten().as_ref()) { pretty(&v) } else { raw };
         p.writes.push((data.join(f), raw, f.to_string()));
         p.files += 1;
     }
@@ -1662,6 +1767,52 @@ mod tests {
         restore(&dir, &other, &ostrata).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&ostrata).unwrap()).unwrap();
         assert_eq!(v["connections"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secret_profile_variables_are_left_out_of_backups() {
+        let text = "# tools\nGITHUB_TOKEN=ghp_abc\nRUST_LOG=debug\n  DB_PASSWORD = hunter2\nPROXY=http://u:pw@proxy:8080\nGIT_AUTHOR_NAME=Me\nPATH=C:\\bin";
+        let out = scrub_env_text(text);
+        assert!(!out.contains("ghp_abc") && !out.contains("hunter2") && !out.contains("u:pw"), "{out}");
+        assert!(out.contains("RUST_LOG=debug") && out.contains("GIT_AUTHOR_NAME=Me") && out.contains("PATH=C:\\bin") && out.contains("# tools"));
+        assert!(out.contains(&format!("# GITHUB_TOKEN={ENV_LEFT_OUT}")) && out.contains(&format!("# DB_PASSWORD={ENV_LEFT_OUT}")));
+        assert_eq!(left_out_name(&format!("# PROXY={ENV_LEFT_OUT}")), Some("PROXY"));
+        assert_eq!(left_out_name("# just a comment"), None);
+        // Back on this PC: this PC's values return; a variable it does not have stays a comment.
+        let (back, n) = unscrub_env_text(&out, "GITHUB_TOKEN=ghp_new\nDB_PASSWORD=pw2");
+        assert_eq!(n, 2);
+        assert!(back.contains("GITHUB_TOKEN=ghp_new") && back.contains("DB_PASSWORD=pw2") && back.contains(&format!("# PROXY={ENV_LEFT_OUT}")), "{back}");
+    }
+
+    #[test]
+    fn terminal_backup_and_restore_keep_variables_on_this_pc() {
+        let base = base("term");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        let term = json!({ "font": 13.0, "profile": "pwsh", "custom": [
+            { "key": "c1", "name": "Dev", "exe": "pwsh.exe", "args": "", "dir": "", "env": "API_TOKEN=s3cret\nMODE=dev" },
+            { "key": "c2", "name": "Plain", "exe": "cmd.exe", "args": "", "dir": "", "env": "" }
+        ]});
+        std::fs::write(data.join(TERMINAL), pretty(&term)).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let backed = std::fs::read_to_string(dir.join(TERMINAL)).unwrap();
+        assert!(!backed.contains("s3cret") && backed.contains("MODE=dev") && backed.contains(ENV_LEFT_OUT), "{backed}");
+
+        // Restored on this PC (the value changed since): this PC's value is kept.
+        let mut now = term.clone();
+        now["custom"][0]["env"] = json!("API_TOKEN=newer\nMODE=old");
+        std::fs::write(data.join(TERMINAL), pretty(&now)).unwrap();
+        restore(&dir, &data, &strata).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join(TERMINAL)).unwrap()).unwrap();
+        assert_eq!(v["custom"][0]["env"], "API_TOKEN=newer\nMODE=dev");
+
+        // On a PC without that profile: the variable stays out, as a comment naming it.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        restore(&dir, &other, &other.join("strata.json")).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(other.join(TERMINAL)).unwrap()).unwrap();
+        assert_eq!(v["custom"][0]["env"], format!("# API_TOKEN={ENV_LEFT_OUT}\nMODE=dev"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

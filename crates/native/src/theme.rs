@@ -728,7 +728,7 @@ pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std:
     }
 }
 
-/// Copies a broken theme file to `<name>.bad-<ms>` next to it; returns the copy's path.
+/// Copies a broken theme or settings file to `<name>.bad-<ms>` next to it; returns the copy's path.
 fn backup_bad(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -842,6 +842,66 @@ pub fn overwrite_bad_store() {
         s.blocked = false;
         s.error = None;
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Any settings file: the theme file's rule ("a file that cannot be read is kept, never silently
+// replaced by defaults") as one helper other tools can adopt.
+
+/// A settings file read by [`load_or_keep`].
+pub(crate) struct Kept<T> {
+    /// What the file holds, or `T::default()` when it is missing, blank, unreadable or broken.
+    pub value: T,
+    /// What went wrong (translated, saying where the broken file was copied), for a toast or a
+    /// banner. None when the file was fine, missing or blank.
+    pub problem: Option<String>,
+    /// The file exists but could not be read or parsed: the caller must not write it until the
+    /// user reloads it (after fixing it) or chooses to overwrite it.
+    pub blocked: bool,
+    /// Where the broken file was copied (`<name>.bad-<ms>` next to it), when it was.
+    pub copy: Option<std::path::PathBuf>,
+}
+
+/// Reads the JSON settings file at `path` without ever losing it, on the model of the theme store
+/// (`load_store` / `Store::update`):
+///
+/// - missing (`NotFound`) or blank: `T::default()`, not blocked — a first start;
+/// - parses: the value, not blocked. Give `T` `#[serde(default)]` on every field (and lenient
+///   enums) so a file from an older or newer build still parses;
+/// - cannot be read (locked by OneDrive or an antivirus, no permission): defaults, blocked, no copy;
+/// - does not parse: defaults, blocked, and (when `backup`) copied to `<name>.bad-<ms>`.
+///
+/// To adopt it in a tool: load with `backup` false in tests and screenshot mode
+/// (`DEVSUITE_NATIVE_SHOT`), show `problem` when it is Some, write only through [`write_atomic`]
+/// and only while not `blocked`, and give the user a way out: read the file again (call this again
+/// with `backup: copy.is_none()`, so a second copy is not made) or overwrite it (clear `blocked`;
+/// the `.bad-<ms>` copy stays).
+pub(crate) fn load_or_keep<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, backup: bool) -> Kept<T> {
+    use crate::i18n::tf;
+    let file = path.display();
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Kept { value: T::default(), problem: None, blocked: false, copy: None },
+        Err(e) => return Kept { value: T::default(), problem: Some(tf(format!("Không đọc được {file}: {e}"))), blocked: true, copy: None },
+    };
+    if s.trim().is_empty() {
+        return Kept { value: T::default(), problem: None, blocked: false, copy: None };
+    }
+    match serde_json::from_str::<T>(&s) {
+        Ok(value) => Kept { value, problem: None, blocked: false, copy: None },
+        Err(e) => {
+            let what = tf(format!("File cài đặt {file} bị hỏng ({e})"));
+            let (problem, copy) = if !backup {
+                (what, None)
+            } else {
+                match backup_bad(path) {
+                    Ok(b) => (tf(format!("{what}. Bản gốc được giữ ở {}", b.display())), Some(b)),
+                    Err(e) => (tf(format!("{what}. Không tạo được bản sao: {e}")), None),
+                }
+            };
+            Kept { value: T::default(), problem: Some(problem), blocked: true, copy }
+        }
+    }
 }
 
 fn find_custom(name: &str) -> Option<CustomTheme> {
@@ -2115,5 +2175,56 @@ mod tests {
     fn safe_file_names() {
         assert_eq!(safe_file_name(" a/b:c "), "a_b_c");
         assert_eq!(safe_file_name("  "), "theme");
+    }
+
+    #[derive(serde::Deserialize, Default, Debug, PartialEq)]
+    struct Prefs {
+        #[serde(default)]
+        n: u32,
+    }
+
+    #[test]
+    fn load_or_keep_reads_good_missing_and_blank_files() {
+        let dir = temp_dir("keep-ok");
+        let path = dir.join("native-x.json");
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.value == Prefs::default() && k.problem.is_none() && !k.blocked);
+        std::fs::write(&path, " \n").unwrap();
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.problem.is_none() && !k.blocked);
+        std::fs::write(&path, r#"{"n": 7, "later": true}"#).unwrap();
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.value.n == 7 && k.problem.is_none() && !k.blocked && k.copy.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_or_keep_keeps_a_broken_file_and_blocks() {
+        let dir = temp_dir("keep-bad");
+        let path = dir.join("native-x.json");
+        std::fs::write(&path, r#"{"n": 7,,"#).unwrap();
+        // No copy when backups are off (tests, screenshot mode), still blocked.
+        let k = load_or_keep::<Prefs>(&path, false);
+        assert!(k.blocked && k.copy.is_none() && k.value == Prefs::default() && k.problem.is_some());
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.blocked);
+        let copy = k.copy.expect("copied aside");
+        assert!(copy.file_name().unwrap().to_string_lossy().starts_with("native-x.json.bad-"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), r#"{"n": 7,,"#);
+        assert!(k.problem.unwrap().contains(".bad-"));
+        // The original is left alone.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"n": 7,,"#);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_or_keep_blocks_on_a_read_error() {
+        let dir = temp_dir("keep-unreadable");
+        // A folder where the file should be: reading it fails with something other than NotFound.
+        let path = dir.join("native-x.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.blocked && k.problem.is_some() && k.copy.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
