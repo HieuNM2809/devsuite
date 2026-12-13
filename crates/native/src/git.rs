@@ -474,6 +474,64 @@ fn append_ignore(text: &str, pattern: &str) -> Option<String> {
     Some(out)
 }
 
+/// How a `.gitignore` file's bytes are text, so an edit writes them back the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IgnoreEnc {
+    Utf8 { bom: bool },
+    Utf16 { le: bool },
+    /// Not UTF-8 (an ANSI code page): each byte is kept as it is.
+    Bytes,
+}
+
+/// The text of a `.gitignore` file and its encoding. Bytes that are not UTF-8 map one to one onto
+/// chars U+0000..U+00FF, so they come back unchanged; a UTF-16 file must be valid UTF-16.
+fn decode_ignore(raw: &[u8]) -> Option<(String, IgnoreEnc)> {
+    let utf16 = |le: bool, b: &[u8]| -> Option<String> {
+        if b.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16(&units).ok()
+    };
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(|s| (s.to_string(), IgnoreEnc::Utf8 { bom: true }));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(true, rest).map(|s| (s, IgnoreEnc::Utf16 { le: true }));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(false, rest).map(|s| (s, IgnoreEnc::Utf16 { le: false }));
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => Some((s.to_string(), IgnoreEnc::Utf8 { bom: false })),
+        Err(_) => Some((raw.iter().map(|&b| b as char).collect(), IgnoreEnc::Bytes)),
+    }
+}
+
+/// `text` as bytes in `enc`; None when a char cannot be written that way.
+fn encode_ignore(text: &str, enc: IgnoreEnc) -> Option<Vec<u8>> {
+    Some(match enc {
+        IgnoreEnc::Utf8 { bom } => [if bom { &[0xEF, 0xBB, 0xBF][..] } else { &[][..] }, text.as_bytes()].concat(),
+        IgnoreEnc::Utf16 { le: true } => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        IgnoreEnc::Utf16 { le: false } => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+        IgnoreEnc::Bytes => text.chars().map(|c| u8::try_from(c as u32).ok()).collect::<Option<Vec<u8>>>()?,
+    })
+}
+
+/// A `.gitignore` file's bytes with `pattern` added on its own line, keeping the file's encoding
+/// (BOM included) and line endings. Ok(None) when the line is there already; Err when the file
+/// cannot be kept as it is (broken UTF-16, or a non-ASCII pattern for a file that is not UTF-8).
+fn append_ignore_bytes(raw: &[u8], pattern: &str) -> Result<Option<Vec<u8>>, ()> {
+    let (text, enc) = decode_ignore(raw).ok_or(())?;
+    if enc == IgnoreEnc::Bytes && !pattern.is_ascii() {
+        return Err(());
+    }
+    match append_ignore(&text, pattern) {
+        None => Ok(None),
+        Some(out) => encode_ignore(&out, enc).map(Some).ok_or(()),
+    }
+}
+
 // ------------------------------------------------------------------ worktrees and submodules
 
 #[derive(Clone, Debug, PartialEq)]
@@ -852,11 +910,22 @@ fn shortcut_help() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Fills (badges, bars) only: text takes `kit::bad_text` / `kit::ok_text`, which stay readable.
 fn red() -> Color32 {
     Color32::from_rgb(0xcf, 0x22, 0x2e)
 }
 fn green() -> Color32 {
     Color32::from_rgb(0x2e, 0xa0, 0x43)
+}
+
+/// `kit::btn` that is greyed out and inert unless `on`.
+fn btn_if(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
+    ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "", label)).inner
+}
+
+/// `kit::primary_btn` that is greyed out and inert unless `on`.
+fn primary_if(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
+    ui.add_enabled_ui(on, |ui| kit::primary_btn(ui, p, "", label)).inner
 }
 
 /// What the diff pane shows.
@@ -2126,12 +2195,17 @@ pub struct Git {
     close_ask: Option<usize>,
     /// The window had focus last frame (a refresh runs when it comes back, like other git apps).
     had_focus: bool,
+    /// The saved file could not be read or kept aside: it is not written this run.
+    save_blocked: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
+    #[serde(default)]
     open: Vec<String>,
+    #[serde(default)]
     active: usize,
+    #[serde(default)]
     recent: Vec<String>,
     /// Commit message templates the user saved.
     #[serde(default)]
@@ -2147,12 +2221,18 @@ fn saved_path() -> PathBuf {
 
 impl Git {
     pub fn new(ctx: &egui::Context) -> Self {
-        let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        // A file that cannot be read is kept aside (or, when that fails, never written over).
+        let loaded = crate::code::load_settings::<Saved>(&saved_path());
+        if let Some(e) = &loaded.error {
+            kit::toast(ctx, kit::Kind::Error, e.clone());
+        }
+        let save_blocked = loaded.blocked;
+        let s = loaded.value;
         let repos: Vec<Repo> = s.open.into_iter().filter(|p| PathBuf::from(p).join(".git").exists()).map(|p| Repo::new(ctx, p)).collect();
         let active = s.active.min(repos.len().saturating_sub(1));
         let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
         let prefs = CommitPrefs { templates: s.templates, conventional: s.conventional, dirty: false };
-        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs, close_ask: None, had_focus: true };
+        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs, close_ask: None, had_focus: true, save_blocked };
         // Test switch: DEVSUITE_NATIVE_GIT_REPO=<path> shows that repository without saving the list.
         if let Ok(path) = std::env::var("DEVSUITE_NATIVE_GIT_REPO") {
             g.repos.push(Repo::new(ctx, path));
@@ -2185,7 +2265,7 @@ impl Git {
 
     fn save(&self) {
         // Screenshot runs leave the saved list alone.
-        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        if self.save_blocked || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
         let s = Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone(), templates: self.prefs.templates.clone(), conventional: self.prefs.conventional };
@@ -2370,7 +2450,7 @@ impl Git {
             ui.add(egui::Label::new(RichText::new(why).color(p.fg2)).wrap());
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Vẫn đóng")).color(Color32::WHITE)).fill(red()).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                if kit::danger_btn(ui, p, "", crate::i18n::t("Vẫn đóng")).clicked() {
                     answer = Some(true);
                 }
                 if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -2399,18 +2479,18 @@ impl Git {
             let mut go = None;
             ui.horizontal(|ui| {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.open_path).hint_text("D:\\path\\to\\repo").desired_width(420.0));
-                if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | ui.button(crate::i18n::t("Mở")).clicked() {
+                if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) | kit::primary_btn(ui, p, "", crate::i18n::t("Mở")).clicked() {
                     go = Some(self.open_path.clone());
                 }
                 let dir = PathBuf::from(self.open_path.trim());
-                if dir.is_dir() && !dir.join(".git").exists() && ui.button(crate::i18n::t("Khởi tạo ở đây")).on_hover_text(crate::i18n::t("git init trong thư mục này")).clicked() {
+                if dir.is_dir() && !dir.join(".git").exists() && kit::btn(ui, p, "", crate::i18n::t("Khởi tạo ở đây")).on_hover_text(crate::i18n::t("git init trong thư mục này")).clicked() {
                     match devsuite_server::git::run_git(self.open_path.trim(), &["init".into()], None) {
                         Ok(o) if o.code == 0 => go = Some(self.open_path.clone()),
                         Ok(o) => self.open_err = Some(o.stderr),
                         Err(e) => self.open_err = Some(e.to_string()),
                     }
                 }
-                if !self.repos.is_empty() && ui.button(crate::i18n::t("Huỷ")).clicked() {
+                if !self.repos.is_empty() && kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                     self.opening = false;
                 }
             });
@@ -2424,7 +2504,7 @@ impl Git {
                 let url = self.clone_url.trim().to_string();
                 let name = url.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("").trim_end_matches(".git").to_string();
                 let busy = self.clone_req.is_some();
-                if ui.add_enabled(!busy && !name.is_empty() && PathBuf::from(self.clone_dir.trim()).is_dir(), egui::Button::new("Clone")).clicked() {
+                if primary_if(ui, p, !busy && !name.is_empty() && PathBuf::from(self.clone_dir.trim()).is_dir(), "Clone").clicked() {
                     let dest = PathBuf::from(self.clone_dir.trim()).join(&name);
                     self.open_err = None;
                     self.clone_req = Some((dest, backend::post(ctx, "/git/exec", json!({ "repo": self.clone_dir.trim(), "args": ["clone", "--", url, name] }))));
@@ -2451,7 +2531,7 @@ impl Git {
             }
             if let Some(e) = &self.open_err {
                 ui.add_space(8.0);
-                ui.label(RichText::new(e).color(red()));
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
         });
     }
@@ -2628,7 +2708,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             // git's own output, selectable, until dismissed or the next command succeeds.
             ui.horizontal(|ui| {
                 hide = kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked();
-                ui.add(egui::Label::new(RichText::new(m).size(12.0).color(if *e { red() } else { p.fg2 })).wrap());
+                ui.add(egui::Label::new(RichText::new(m).size(12.0).color(if *e { kit::bad_text(p) } else { p.fg2 })).wrap());
             });
         }
         if hide {
@@ -2643,18 +2723,18 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     let text = if conflicts > 0 { crate::i18n::tf(format!("Đang {name} — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục.")) } else { crate::i18n::tf(format!("Đang {name} — sẵn sàng tiếp tục.")) };
                     ui.label(RichText::new(text).family(crate::theme::semibold()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Huỷ bỏ"))).clicked() {
+                        if btn_if(ui, p, !busy, crate::i18n::t("Huỷ bỏ")).clicked() {
                             repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ {} và quay về trạng thái trước?", name.to_lowercase())), crate::i18n::t("Huỷ bỏ"), &[cmd, "--abort"]));
                         }
-                        if conflicts > 0 && ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Mở trình gộp 3 bên"))).clicked() {
+                        if conflicts > 0 && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
                             if let Some(f) = repo.first_conflict() {
                                 repo.open_merge(&f);
                             }
                         }
-                        if cmd == "rebase" && ui.add_enabled(!busy, egui::Button::new("Skip")).clicked() {
+                        if cmd == "rebase" && btn_if(ui, p, !busy, "Skip").clicked() {
                             repo.git(ctx, "Rebase skip", &["rebase", "--skip"]);
                         }
-                        if ui.add_enabled(!busy && conflicts == 0, egui::Button::new(RichText::new(crate::i18n::t("Tiếp tục")).color(Color32::WHITE)).fill(p.accent)).clicked() {
+                        if primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục")).clicked() {
                             if cmd == "merge" {
                                 repo.git(ctx, "Merge", &["commit", "--no-edit"]);
                             } else {
@@ -2704,7 +2784,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 let path = repo.merge.as_ref().map(|m| m.path.clone()).unwrap_or_default();
                 let full = PathBuf::from(&repo.path).join(path.replace('/', "\\"));
                 // Written whole or not at all: a half-written source file is worse than none.
-                match crate::theme::write_atomic(&full, &text) {
+                match crate::code::save_file(&full, text.as_bytes()) {
                     Ok(()) => {
                         repo.merge = None;
                         repo.git(ctx, &crate::i18n::t("Đã giải quyết"), &["add", "--", &path]);
@@ -2957,7 +3037,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Xoá {name} dù còn commit chưa merge vào đâu? Các commit đó sẽ mất.")), crate::i18n::t("Xoá cưỡng bức"), &["branch", "-D", &name]));
                     ui.close();
                 }
-                if ui.button(crate::i18n::t("Copy tên")).clicked() {
+                if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                     ui.ctx().copy_text(name.clone());
                     ui.close();
                 }
@@ -3026,7 +3106,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     action = Some(("Checkout".into(), vec!["checkout".into(), name.clone()]));
                     ui.close();
                 }
-                if ui.button(crate::i18n::t("Copy tên")).clicked() {
+                if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
                     ui.ctx().copy_text(name.clone());
                     ui.close();
                 }
@@ -3114,7 +3194,7 @@ fn links_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
             let _ = devsuite_server::onedrive::open_in_shell(std::path::Path::new(path), false);
             ui.close();
         }
-        if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+        if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
             ui.ctx().copy_text(path.to_string());
             ui.close();
         }
@@ -3171,7 +3251,7 @@ fn links_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
                 }
                 r.context_menu(|ui| {
                     menu(ui, &path, ready, &mut open);
-                    if ui.button(crate::i18n::t("Copy URL")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép URL")).clicked() {
                         ui.ctx().copy_text(s.url.clone());
                         ui.close();
                     }
@@ -3499,11 +3579,11 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Copy SHA").clicked() {
+                    if ui.button(crate::i18n::t("Sao chép SHA")).clicked() {
                         ui.ctx().copy_text(sha_s.clone());
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy nội dung commit")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép nội dung commit")).clicked() {
                         // The full message when this commit's details are loaded, else its subject.
                         let msg = repo.detail.as_ref().filter(|d| d["sha"] == sha_s.as_str()).map(|d| compose_message(d["subject"].as_str().unwrap_or(""), d["body"].as_str().unwrap_or(""))).unwrap_or_else(|| subj.to_string());
                         ui.ctx().copy_text(msg);
@@ -3624,13 +3704,13 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let busy = repo.op_req.is_some();
-                if ui.add_enabled(!busy, kit::primary(crate::i18n::t("Áp dụng"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Áp dụng vào working tree, giữ stash (git stash apply)")).clicked() {
+                if primary_if(ui, p, !busy, crate::i18n::t("Áp dụng")).on_hover_text(crate::i18n::t("Áp dụng vào working tree, giữ stash (git stash apply)")).clicked() {
                     stash_act = Some(("Stash apply".into(), vec!["stash".into(), "apply".into(), reference.clone()]));
                 }
-                if ui.add_enabled(!busy, egui::Button::new("Pop").min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Áp dụng rồi bỏ stash (git stash pop)")).clicked() {
+                if btn_if(ui, p, !busy, "Pop").on_hover_text(crate::i18n::t("Áp dụng rồi bỏ stash (git stash pop)")).clicked() {
                     stash_act = Some(("Stash pop".into(), vec!["stash".into(), "pop".into(), reference.clone()]));
                 }
-                if ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Bỏ…")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                if btn_if(ui, p, !busy, crate::i18n::t("Bỏ…")).clicked() {
                     repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Bỏ {reference}? Thay đổi trong đó sẽ mất.")), crate::i18n::t("Bỏ"), &["stash", "drop", reference]));
                 }
             });
@@ -3645,7 +3725,7 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} <{}>", d["author"].as_str().unwrap_or(""), d["email"].as_str().unwrap_or(""))).size(12.0).color(p.fg2));
         ui.label(RichText::new(fmt_date(d["time"].as_i64().unwrap_or(0))).size(12.0).color(p.fg3));
-        if ui.small_button(&sha[..sha.len().min(10)]).on_hover_text("Copy SHA").clicked() {
+        if ui.small_button(&sha[..sha.len().min(10)]).on_hover_text(crate::i18n::t("Sao chép SHA")).clicked() {
             ui.ctx().copy_text(sha.clone());
         }
     });
@@ -3687,7 +3767,7 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         view = Some((ViewKind::Blame, path.clone()));
                         ui.close();
                     }
-                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                    if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
                         ui.ctx().copy_text(path.clone());
                         ui.close();
                     }
@@ -3865,7 +3945,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     }
     // Summary line with a character count (72 is the usual limit), description under it.
     let mut typing = false;
-    let amber = Color32::from_rgb(0xd2, 0x99, 0x22);
+    let amber = kit::warn_text(p);
     ui.horizontal(|ui| {
         let n = repo.message.chars().count();
         let w = (ui.available_width() - 52.0).max(80.0);
@@ -3908,7 +3988,9 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(p.accent)
         } else {
             egui::Button::new(RichText::new(label).color(p.fg2)).fill(p.bg3).sense(egui::Sense::hover())
-        };
+        }
+        .corner_radius(7)
+        .min_size(egui::vec2(0.0, 30.0));
         let why = if busy {
             crate::i18n::t("Đang chạy…")
         } else if !repo.amend && staged.is_empty() {
@@ -3933,26 +4015,36 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                 repo.load_message(ctx, &oid);
             }
         }
-        if ui.add_enabled(!busy && !unstaged.is_empty(), egui::Button::new("Stash")).clicked() {
+        if btn_if(ui, p, !busy && !unstaged.is_empty(), "Stash").clicked() {
             action = Some(("Stash".into(), vec!["stash".into(), "push".into(), "-u".into()]));
         }
-        if ui.add_enabled(!busy && can_undo, egui::Button::new(crate::i18n::t("Hoàn tác commit cuối"))).on_hover_text(crate::i18n::t("Bỏ commit cuối, giữ thay đổi của nó ở trạng thái stage (git reset --soft HEAD~1)")).clicked() {
+        if btn_if(ui, p, !busy && can_undo, crate::i18n::t("Hoàn tác commit cuối")).on_hover_text(crate::i18n::t("Bỏ commit cuối, giữ thay đổi của nó ở trạng thái stage (git reset --soft HEAD~1)")).clicked() {
             undo = true;
         }
     });
     ui.label(RichText::new(crate::i18n::t("Nhấp đúp vào file để stage hoặc bỏ stage.")).size(11.5).color(p.fg3));
     if let Some(pat) = ignore {
         let gi = PathBuf::from(&repo.path).join(".gitignore");
-        let text = std::fs::read_to_string(&gi).unwrap_or_default();
-        match append_ignore(&text, &pat) {
-            Some(text) => {
-                repo.output = Some(match crate::theme::write_atomic(&gi, &text) {
+        // Only a missing file is empty: a locked or unreadable one is left alone, not replaced.
+        let raw = match std::fs::read(&gi) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(crate::i18n::tf(format!("Không đọc được {}: {e}", gi.display()))),
+        };
+        let added = raw.and_then(|raw| append_ignore_bytes(&raw, &pat).map_err(|()| crate::i18n::tf(format!("{} dùng bảng mã DevSuite không giữ được; hãy sửa file bằng tay", gi.display()))));
+        match added {
+            Ok(Some(bytes)) => {
+                repo.output = Some(match crate::code::save_file(&gi, &bytes) {
                     Ok(()) => (crate::i18n::tf(format!("Đã thêm {pat} vào .gitignore")), false),
                     Err(e) => (crate::i18n::tf(format!("Không ghi được .gitignore: {e}")), true),
                 });
                 repo.refresh(ctx);
             }
-            None => kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("{pat} đã có trong .gitignore"))),
+            Ok(None) => kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("{pat} đã có trong .gitignore"))),
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, e.clone());
+                repo.output = Some((e, true));
+            }
         }
     }
     if let Some(path) = merge_open {
@@ -3983,7 +4075,8 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
 
 /// The repository's `.gitignore` lines (to grey out patterns already there).
 fn repo_ignores(repo: &str) -> Vec<String> {
-    std::fs::read_to_string(PathBuf::from(repo).join(".gitignore")).unwrap_or_default().lines().map(str::to_string).collect()
+    let raw = std::fs::read(PathBuf::from(repo).join(".gitignore")).unwrap_or_default();
+    decode_ignore(&raw).map(|(t, _)| t.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// The repository's `commit.template` file, if it sets one: `~/` is the home folder, a relative
@@ -4090,7 +4183,7 @@ fn commit_tools_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, prefs: &mut 
         ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap());
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+            if kit::danger_btn(ui, p, "", ok).clicked() {
                 answer = Some(true);
             }
             if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -4132,7 +4225,7 @@ fn conventional_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
             }
         });
         if !known && !repo.cc.ty.is_empty() {
-            ui.label(RichText::new("?").color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(crate::i18n::t("Type lạ: thường dùng feat, fix, docs, refactor, perf, test, build, ci, chore, revert"));
+            ui.label(RichText::new("?").color(kit::warn_text(p))).on_hover_text(crate::i18n::t("Type lạ: thường dùng feat, fix, docs, refactor, perf, test, build, ci, chore, revert"));
         }
         let r = ui.add(egui::TextEdit::singleline(&mut repo.cc.scope).hint_text("scope").desired_width(110.0)).on_hover_text(crate::i18n::t("Phạm vi (tuỳ chọn), ví dụ api, ui, git"));
         if r.changed() {
@@ -4219,7 +4312,7 @@ fn plan_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                     if it.act == PlanAct::Reword {
                         ui.add(egui::TextEdit::multiline(&mut it.msg).desired_rows(3).desired_width(f32::INFINITY).hint_text(crate::i18n::t("Message mới")));
                         let first = it.msg.lines().next().map_or(0, |l| l.chars().count());
-                        ui.label(RichText::new(format!("{first}/72")).size(11.5).color(if first > 72 { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg3 }));
+                        ui.label(RichText::new(format!("{first}/72")).size(11.5).color(if first > 72 { kit::warn_text(p) } else { p.fg3 }));
                     }
                 });
                 ui.add_space(3.0);
@@ -4233,7 +4326,7 @@ fn plan_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         let steps = plan_steps(&pl.branch, &pl.base, &pl.items, &pl.order);
         if let Err(e) = &steps {
             ui.add_space(4.0);
-            ui.label(RichText::new(e).size(12.5).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+            ui.label(RichText::new(e).size(12.5).color(kit::warn_text(p)));
         }
         ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4286,13 +4379,13 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
             };
             ui.label(RichText::new(text).family(crate::theme::semibold()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                back = ui.add_enabled(!busy, egui::Button::new(crate::i18n::tf(format!("Huỷ, quay về {branch}…"))).min_size(egui::vec2(0.0, 30.0))).clicked();
-                if conflicts > 0 && ui.add_enabled(!busy, egui::Button::new(crate::i18n::t("Mở trình gộp 3 bên")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                back = btn_if(ui, p, !busy, &crate::i18n::tf(format!("Huỷ, quay về {branch}…"))).clicked();
+                if conflicts > 0 && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
                     if let Some(f) = repo.first_conflict() {
                         repo.open_merge(&f);
                     }
                 }
-                cont = ui.add_enabled(!busy && conflicts == 0, kit::primary(crate::i18n::t("Tiếp tục"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
+                cont = primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục")).clicked();
             });
         });
     });
@@ -4374,7 +4467,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         let name_problem = |ui: &mut egui::Ui, n: &str, taken: &[String], taken_msg: &str| -> bool {
             let why = ref_name_error(n).or_else(|| taken.iter().any(|t| t == n).then_some(taken_msg));
             if let Some(w) = why {
-                ui.label(RichText::new(w).size(12.0).color(red()));
+                ui.label(RichText::new(w).size(12.0).color(kit::bad_text(p)));
             }
             why.is_some()
         };
@@ -4412,7 +4505,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 ui.radio_value(&mut pr.a, "hard".into(), crate::i18n::t("Hard — XOÁ mọi thay đổi"));
                 let hard = pr.a == "hard";
                 if hard {
-                    ui.label(RichText::new(crate::i18n::t("Thay đổi chưa commit và các commit sau đó trên branch này sẽ mất.")).color(red()));
+                    ui.label(RichText::new(crate::i18n::t("Thay đổi chưa commit và các commit sau đó trên branch này sẽ mất.")).color(kit::bad_text(p)));
                 }
                 (true, "Reset".into(), vec!["reset".into(), format!("--{}", pr.a), to.clone()], hard)
             }
@@ -4424,7 +4517,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                 // A URL starting with "-" would be read by git as an option.
                 let bad_url = u.starts_with('-');
                 if bad_url {
-                    ui.label(RichText::new(crate::i18n::t("URL không được bắt đầu bằng dấu -")).size(12.0).color(red()));
+                    ui.label(RichText::new(crate::i18n::t("URL không được bắt đầu bằng dấu -")).size(12.0).color(kit::bad_text(p)));
                 }
                 (!n.is_empty() && !u.is_empty() && !bad && !bad_url,crate::i18n::t("Thêm remote").into(), vec!["remote".into(), "add".into(), n, u], false)
             }
@@ -4487,10 +4580,10 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fill = if danger { red() } else { p.accent };
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ok = ok && !busy;
-                if ui.add_enabled(ok, egui::Button::new(RichText::new(&label).color(Color32::WHITE)).fill(fill).min_size(egui::vec2(0.0, 30.0))).clicked() || (ok && enter && !danger) {
+                let b = ui.add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "", &label) } else { kit::primary_btn(ui, p, "", &label) }).inner;
+                if b.clicked() || (ok && enter && !danger) {
                     match &pr.kind {
                         PKind::Steps { steps, rewrite, .. } => go_steps = Some((steps.clone(), rewrite.clone())),
                         _ => go = Some((label.clone(), args.clone(), input.clone())),
@@ -4656,7 +4749,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                                 reopen = Some((ViewKind::Blame, Some(sha.to_string())));
                                 ui.close();
                             }
-                            if ui.button("Copy SHA").clicked() {
+                            if ui.button(crate::i18n::t("Sao chép SHA")).clicked() {
                                 ui.ctx().copy_text(sha.to_string());
                                 ui.close();
                             }
@@ -4952,7 +5045,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
                     if let Some(m) = here.first() {
                         let c = sev_color(&m.1);
                         painter.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, c);
-                        painter.text(Pos2::new(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("⚠ {}", m.2), egui::FontId::proportional(11.5), c);
+                        painter.text(Pos2::new(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("⚠ {}", m.2), egui::FontId::proportional(11.5), crate::theme::readable(c, p.bg, p.fg, 4.5));
                         let tip = here.iter().map(|m| format!("{}: {}", sev_label(&m.1), m.2)).collect::<Vec<_>>().join("\n");
                         row.clone().on_hover_text(tip);
                     }
@@ -5102,8 +5195,8 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                     let st = &d["stats"];
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{} commit · {} file ·", d["commits"].as_array().map_or(0, Vec::len), st["files"].as_u64().unwrap_or(0))).color(p.fg2));
-                    ui.label(RichText::new(format!("+{}", st["add"].as_u64().unwrap_or(0))).color(Color32::from_rgb(0x2e, 0xa0, 0x43)));
-                    ui.label(RichText::new(format!("−{}", st["del"].as_u64().unwrap_or(0))).color(red()));
+                    ui.label(RichText::new(format!("+{}", st["add"].as_u64().unwrap_or(0))).color(kit::ok_text(p)));
+                    ui.label(RichText::new(format!("−{}", st["del"].as_u64().unwrap_or(0))).color(kit::bad_text(p)));
                     let total = d["files"].as_array().map_or(0, Vec::len);
                     ui.label(RichText::new(crate::i18n::tf(format!("· đã xem {}/{}", rv.viewed.len().min(total), total))).color(p.fg2));
                 }
@@ -5112,7 +5205,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         close = true;
                     }
                     if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
-                        if kit::btn(ui, p, "copy", crate::i18n::t("Copy báo cáo")).clicked() {
+                        if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép báo cáo")).clicked() {
                             ctx.copy_text(review_report(rv, d, &head_name));
                             kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã copy báo cáo review"));
                         }
@@ -5143,7 +5236,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     };
     if let Some(e) = d["error"].as_str() {
         ui.add_space(30.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::tf(e.to_string())).color(red())));
+        ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::tf(e.to_string())).color(kit::bad_text(p))));
         return;
     }
     let files = d["files"].as_array().cloned().unwrap_or_default();
@@ -5403,8 +5496,8 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                         (a + s.0, d + s.1)
                     });
                     ui.label(RichText::new(format!("{} ·", count_word(files.len(), "file"))).color(p.fg2));
-                    ui.label(RichText::new(format!("+{add}")).color(green()));
-                    ui.label(RichText::new(format!("−{del}")).color(red()));
+                    ui.label(RichText::new(format!("+{add}")).color(kit::ok_text(p)));
+                    ui.label(RichText::new(format!("−{del}")).color(kit::bad_text(p)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).on_hover_text("Esc").clicked() || (ctx.memory(|m| m.focused().is_none()) && !prompt_open && !egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
@@ -5508,7 +5601,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                             view = Some((ViewKind::Blame, f.path.clone()));
                             ui.close();
                         }
-                        if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                        if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
                             ui.ctx().copy_text(f.path.clone());
                             ui.close();
                         }
@@ -6124,6 +6217,35 @@ mod tests {
         assert_eq!(append_ignore("a\nb", "*.log"), Some("a\nb\n*.log\n".into()));
         assert_eq!(append_ignore("a\r\n", "/x"), Some("a\r\n/x\r\n".into()));
         assert_eq!(append_ignore("a\n  /x  \n", "/x"), None);
+    }
+
+    #[test]
+    fn gitignore_keeps_encoding() {
+        // UTF-8 with a BOM and CRLF: both stay; an existing line is found past the BOM.
+        let bom = b"\xEF\xBB\xBF/x\r\nb\r\n";
+        assert_eq!(append_ignore_bytes(bom, "*.log").unwrap().unwrap(), b"\xEF\xBB\xBF/x\r\nb\r\n*.log\r\n");
+        assert_eq!(append_ignore_bytes(bom, "/x"), Ok(None));
+        assert_eq!(append_ignore_bytes(b"", "/x").unwrap().unwrap(), b"/x\n");
+        // UTF-16 LE / BE (as Windows PowerShell 5 writes it).
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("a\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let want: Vec<u8> = [0xFF, 0xFE].into_iter().chain("a\r\n/x\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(append_ignore_bytes(&le, "/x").unwrap().unwrap(), want);
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("a\n".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        let want: Vec<u8> = [0xFE, 0xFF].into_iter().chain("a\n/é\n".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(append_ignore_bytes(&be, "/é").unwrap().unwrap(), want);
+        assert_eq!(append_ignore_bytes(&[0xFF, 0xFE, b'a'], "/x"), Err(()), "odd UTF-16 is not rewritten");
+        // An ANSI file: its bytes stay as they are; only an ASCII pattern can be added.
+        let ansi = b"caf\xE9/\n";
+        assert_eq!(append_ignore_bytes(ansi, "*.log").unwrap().unwrap(), b"caf\xE9/\n*.log\n");
+        assert_eq!(append_ignore_bytes(ansi, "/é"), Err(()));
+        assert_eq!(decode_ignore(ansi).map(|(t, _)| t.lines().count()), Some(1));
+    }
+
+    #[test]
+    fn saved_list_fields_default() {
+        let s: Saved = serde_json::from_str("{\"templates\":[\"x\"]}").unwrap();
+        assert!(s.open.is_empty() && s.active == 0 && s.recent.is_empty());
+        assert_eq!(s.templates, ["x"]);
     }
 
     #[test]
