@@ -5,13 +5,15 @@
 //! All clocks are `Instant`-based, so they keep running while the page is hidden. The host calls
 //! [`State::tick`] every frame (whatever page is shown) so a timer that ends while hidden still
 //! raises its toast, beeps and flashes the taskbar; `tick` only asks for a repaint at the next
-//! deadline, never a busy loop. Settings and today's Pomodoro count go to native-tb-timer.json.
+//! deadline, never a busy loop. Settings, countdown presets, the alert sound and the Pomodoro
+//! sessions of each day (last year) go to native-tb-timer.json; laps export to CSV.
 
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -54,11 +56,62 @@ struct Saved {
     today_done: u32,
     /// The last length typed for a new countdown.
     last_len: String,
+    /// Which system sound plays at the end.
+    sound_kind: SoundKind,
+    /// The user's countdown presets.
+    presets: Vec<Preset>,
+    /// Pomodoro work sessions done per day (YYYY-MM-DD), the last year.
+    history: BTreeMap<String, DayStat>,
 }
+
+/// A system sound (the ones Windows plays for message boxes; no sound file).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+enum SoundKind {
+    #[default]
+    Exclamation,
+    Asterisk,
+    Hand,
+    Question,
+    Ok,
+}
+
+impl SoundKind {
+    const ALL: [SoundKind; 5] = [SoundKind::Exclamation, SoundKind::Asterisk, SoundKind::Hand, SoundKind::Question, SoundKind::Ok];
+    fn name(self) -> &'static str {
+        match self {
+            SoundKind::Exclamation => t("Cảnh báo"),
+            SoundKind::Asterisk => t("Thông báo"),
+            SoundKind::Hand => t("Lỗi hệ thống"),
+            SoundKind::Question => t("Câu hỏi"),
+            SoundKind::Ok => t("Âm mặc định"),
+        }
+    }
+}
+
+/// A saved countdown: a label and a length as typed.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Preset {
+    label: String,
+    len: String,
+}
+
+/// The Pomodoro work of one day.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DayStat {
+    sessions: u32,
+    focus_min: u32,
+}
+
+/// Days of Pomodoro history kept.
+const KEEP_DAYS: usize = 366;
+/// Presets kept.
+const MAX_PRESETS: usize = 16;
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new() }
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new() }
     }
 }
 
@@ -86,7 +139,80 @@ fn clean(mut s: Saved) -> Saved {
     s.short_min = s.short_min.clamp(1, 60);
     s.long_min = s.long_min.clamp(1, 120);
     s.cycles = s.cycles.clamp(1, 12);
+    s.presets.retain(|x| parse_duration(&x.len).is_some());
+    s.presets.truncate(MAX_PRESETS);
+    s.history.retain(|k, v| chrono::NaiveDate::parse_from_str(k, "%Y-%m-%d").is_ok() && v.sessions > 0);
+    prune_history(&mut s.history);
     s
+}
+
+/// Keeps the last `KEEP_DAYS` days (the keys sort by date).
+fn prune_history(h: &mut BTreeMap<String, DayStat>) {
+    while h.len() > KEEP_DAYS {
+        h.pop_first();
+    }
+}
+
+/// A file from before the history: today's count becomes today's history.
+fn migrate_today(s: &mut Saved, today: &str) {
+    if s.today == today && s.today_done > 0 && !s.history.contains_key(today) {
+        s.history.insert(today.to_string(), DayStat { sessions: s.today_done, focus_min: s.today_done * s.work_min });
+    }
+}
+
+/// Counts a finished work session of `mins` minutes on `day`.
+fn record_session(s: &mut Saved, day: &str, mins: u32) {
+    roll_day(s, day);
+    s.today_done += 1;
+    let d = s.history.entry(day.to_string()).or_default();
+    d.sessions += 1;
+    d.focus_min += mins;
+    prune_history(&mut s.history);
+}
+
+/// The `n` days ending `today`, oldest first: (date, that day's work).
+fn last_days(h: &BTreeMap<String, DayStat>, today: chrono::NaiveDate, n: u32) -> Vec<(chrono::NaiveDate, DayStat)> {
+    (0..n)
+        .rev()
+        .map(|i| {
+            let d = today - chrono::Duration::days(i64::from(i));
+            (d, h.get(&d.format("%Y-%m-%d").to_string()).copied().unwrap_or_default())
+        })
+        .collect()
+}
+
+/// Days in a row with at least one session, up to today (a day without one yet today does not
+/// break the streak).
+fn streak(h: &BTreeMap<String, DayStat>, today: chrono::NaiveDate) -> u32 {
+    let has = |d: chrono::NaiveDate| h.get(&d.format("%Y-%m-%d").to_string()).is_some_and(|x| x.sessions > 0);
+    let mut d = if has(today) { today } else { today - chrono::Duration::days(1) };
+    let mut n = 0;
+    while has(d) {
+        n += 1;
+        d -= chrono::Duration::days(1);
+    }
+    n
+}
+
+/// Adds a preset (a same label and length is not added twice; the oldest goes past the limit).
+/// False when the length cannot be read or it was there already.
+fn add_preset(list: &mut Vec<Preset>, label: &str, len: &str) -> bool {
+    let (label, len) = (label.trim().to_string(), len.trim().to_string());
+    let Some(d) = parse_duration(&len) else { return false };
+    if list.iter().any(|x| x.label == label && parse_duration(&x.len) == Some(d)) {
+        return false;
+    }
+    list.push(Preset { label, len });
+    while list.len() > MAX_PRESETS {
+        list.remove(0);
+    }
+    true
+}
+
+/// What a preset button reads: "Trà · 3m" or "1h 30m".
+fn preset_text(x: &Preset) -> String {
+    let len = parse_duration(&x.len).map(short_len).unwrap_or_else(|| x.len.clone());
+    if x.label.is_empty() { len } else { format!("{} · {}", x.label, len) }
 }
 
 fn today_key() -> String {
@@ -302,6 +428,26 @@ fn laps_text(rows: &[LapRow]) -> String {
     out
 }
 
+/// The laps as CSV (comma separated, CRLF lines): the shown times plus the raw milliseconds, for
+/// a spreadsheet.
+fn laps_csv(rows: &[LapRow]) -> String {
+    let q = |s: &str| if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
+    let mut out = format!("#,{},{},{},lap_ms,split_ms,delta_ms\r\n", q(t("Vòng")), q(t("Tổng")), q(t("Chênh lệch")));
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\r\n",
+            r.n,
+            fmt_sw(r.lap),
+            fmt_sw(r.split),
+            r.delta.map(|d| fmt_delta(d).replace('−', "-")).unwrap_or_default(),
+            r.lap.as_millis(),
+            r.split.as_millis(),
+            r.delta.map(|d| d.to_string()).unwrap_or_default()
+        ));
+    }
+    out
+}
+
 /// The Pomodoro phase after `phase` ends, and the work sessions done in the current set.
 fn after(phase: Phase, set_done: u32, cycles: u32) -> (Phase, u32) {
     match phase {
@@ -363,6 +509,8 @@ pub struct State {
     new_len: String,
     // pomodoro
     pomo: Pomo,
+    /// The first click of "clear the statistics" (the second one clears), with when.
+    confirm_clear: Option<Instant>,
 }
 
 impl Default for State {
@@ -379,6 +527,7 @@ impl Default for State {
             new_label: String::new(),
             new_len: String::new(),
             pomo: Pomo::default(),
+            confirm_clear: None,
         }
     }
 }
@@ -430,16 +579,25 @@ fn flash_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
 }
 
-/// The system "exclamation" sound (asynchronous, no sound file).
-fn beep() {
+/// Plays a system sound (asynchronous, no sound file), the same way the rest of the app does.
+fn beep(kind: SoundKind) {
     #[cfg(windows)]
     {
         use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-        use windows::Win32::UI::WindowsAndMessaging::MB_ICONEXCLAMATION;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONEXCLAMATION, MB_ICONHAND, MB_ICONQUESTION, MB_OK};
+        let ty = match kind {
+            SoundKind::Exclamation => MB_ICONEXCLAMATION,
+            SoundKind::Asterisk => MB_ICONASTERISK,
+            SoundKind::Hand => MB_ICONHAND,
+            SoundKind::Question => MB_ICONQUESTION,
+            SoundKind::Ok => MB_OK,
+        };
         unsafe {
-            let _ = MessageBeep(MB_ICONEXCLAMATION);
+            let _ = MessageBeep(ty);
         }
     }
+    #[cfg(not(windows))]
+    let _ = kind;
 }
 
 impl State {
@@ -447,6 +605,7 @@ impl State {
         if !self.loaded {
             self.loaded = true;
             self.s = load_saved();
+            migrate_today(&mut self.s, &today_key());
             self.last_saved = Some(self.s.clone());
             if self.s.last_len.is_empty() {
                 self.s.last_len = "5m".into();
@@ -458,7 +617,7 @@ impl State {
     fn alert(&self, ctx: &egui::Context, text: String) {
         kit::toast(ctx, kit::Kind::Ok, text);
         if self.s.sound {
-            beep();
+            beep(self.s.sound_kind);
         }
         if self.s.flash {
             flash_window(ctx);
@@ -489,8 +648,8 @@ impl State {
         if self.pomo.run.running() && self.pomo_remaining(now).is_zero() {
             let ended = self.pomo.phase;
             if ended == Phase::Work {
-                roll_day(&mut self.s, &today_key());
-                self.s.today_done += 1;
+                let mins = self.s.work_min;
+                record_session(&mut self.s, &today_key(), mins);
             }
             let (next, done) = after(ended, self.pomo.set_done, self.s.cycles);
             self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
@@ -570,6 +729,23 @@ impl State {
                     if kit::icon_btn_on(ui, p, "bell", t("Phát tiếng bíp khi hết giờ"), self.s.sound).clicked() {
                         self.s.sound = !self.s.sound;
                     }
+                    // Which sound: picking one plays it.
+                    ui.add_enabled_ui(self.s.sound, |ui| {
+                        let mut picked = None;
+                        egui::ComboBox::from_id_salt("tb-timer-sound").selected_text(self.s.sound_kind.name()).width(120.0).show_ui(ui, |ui| {
+                            for k in SoundKind::ALL {
+                                if ui.selectable_label(self.s.sound_kind == k, k.name()).clicked() {
+                                    picked = Some(k);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(t("Âm báo khi hết giờ (âm thanh của Windows); chọn để nghe thử"));
+                        if let Some(k) = picked {
+                            self.s.sound_kind = k;
+                            beep(k);
+                        }
+                    });
                 });
             });
         });
@@ -660,7 +836,13 @@ impl State {
         });
         card(ui, p, |ui| {
             head(ui, p, &tf(format!("Các vòng ({})", rows.len())), |ui| {
-                if !rows.is_empty() && kit::btn(ui, p, "copy", t("Chép")).on_hover_text(t("Chép bảng vòng (phân tách bằng tab)")).clicked() {
+                if rows.is_empty() {
+                    return;
+                }
+                if kit::btn(ui, p, "save", t("Xuất CSV")).on_hover_text(t("Lưu bảng vòng thành tệp CSV (mở được bằng Excel)")).clicked() {
+                    export_laps(&ctx, &rows);
+                }
+                if kit::btn(ui, p, "copy", t("Chép")).on_hover_text(t("Chép bảng vòng (phân tách bằng tab)")).clicked() {
                     ctx.copy_text(laps_text(&rows));
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã chép vào bộ nhớ tạm"));
                 }
@@ -775,7 +957,46 @@ impl State {
                         self.add_timer(label, Duration::from_secs(m * 60), true);
                     }
                 }
+                ui.add_space(6.0);
+                if ui.add_enabled_ui(parsed.is_some(), |ui| kit::btn(ui, p, "save", t("Lưu làm mẫu"))).inner.on_hover_text(t("Lưu nhãn và thời lượng đang gõ thành một mẫu")).clicked() {
+                    let (label, len) = (self.new_label.clone(), self.new_len.clone());
+                    if add_preset(&mut self.s.presets, &label, &len) {
+                        kit::toast(&ctx, kit::Kind::Ok, t("Đã lưu mẫu"));
+                    } else {
+                        kit::toast(&ctx, kit::Kind::Info, t("Mẫu này đã có"));
+                    }
+                }
             });
+            if !self.s.presets.is_empty() {
+                ui.add_space(4.0);
+                let mut run = None;
+                let mut remove = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t("Mẫu của bạn:")).color(p.fg2));
+                    for (i, x) in self.s.presets.iter().enumerate() {
+                        let r = kit::btn(ui, p, "pin", &preset_text(x)).on_hover_text(t("Bấm để chạy · chuột phải để xoá mẫu"));
+                        if r.clicked() {
+                            run = Some(i);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button(t("Xoá mẫu")).clicked() {
+                                remove = Some(i);
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+                if let Some(i) = run {
+                    let x = self.s.presets[i].clone();
+                    if let Some(d) = parse_duration(&x.len) {
+                        self.add_timer(x.label, d, true);
+                    }
+                }
+                if let Some(i) = remove {
+                    self.s.presets.remove(i);
+                    kit::toast(&ctx, kit::Kind::Info, t("Đã xoá mẫu"));
+                }
+            }
         });
         if self.timers.is_empty() {
             kit::empty_state(ui, p, "timer", RichText::new(t("Chưa có hẹn giờ nào")).size(15.0).color(p.fg), t("Chọn một mức có sẵn hoặc gõ thời lượng, có thể chạy nhiều hẹn giờ cùng lúc."), |_| {});
@@ -980,6 +1201,102 @@ impl State {
                 }
             });
         });
+        self.stats_ui(ui, p);
+    }
+
+    /// The work sessions of the last two weeks as bars, with today, this week, the streak and the
+    /// total.
+    fn stats_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let today = chrono::Local::now().date_naive();
+        let days = last_days(&self.s.history, today, 14);
+        let week: DayStat = days[7..].iter().fold(DayStat::default(), |a, (_, d)| DayStat { sessions: a.sessions + d.sessions, focus_min: a.focus_min + d.focus_min });
+        let all: DayStat = self.s.history.values().fold(DayStat::default(), |a, d| DayStat { sessions: a.sessions + d.sessions, focus_min: a.focus_min + d.focus_min });
+        let streak = streak(&self.s.history, today);
+        if self.confirm_clear.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
+            self.confirm_clear = None;
+        }
+        card(ui, p, |ui| {
+            head(ui, p, t("Thống kê"), |ui| {
+                if self.s.history.is_empty() {
+                    return;
+                }
+                let asking = self.confirm_clear.is_some();
+                let label = if asking { t("Bấm lần nữa để xoá") } else { t("Xoá thống kê") };
+                if kit::btn(ui, p, "trash", label).on_hover_text(t("Xoá số phiên đã lưu của mọi ngày")).clicked() {
+                    if asking {
+                        self.s.history.clear();
+                        self.s.today_done = 0;
+                        self.confirm_clear = None;
+                        kit::toast(&ctx, kit::Kind::Info, t("Đã xoá thống kê Pomodoro"));
+                    } else {
+                        self.confirm_clear = Some(Instant::now());
+                        ctx.request_repaint_after(Duration::from_secs(4));
+                    }
+                }
+            });
+            if all.sessions == 0 {
+                ui.label(RichText::new(t("Chưa có phiên tập trung nào. Mỗi phiên chạy hết giờ sẽ được tính vào ngày hôm đó.")).color(p.fg2));
+                return;
+            }
+            // The numbers.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                let today_s = days.last().map_or(DayStat::default(), |d| d.1);
+                for (label, value) in [
+                    (t("Hôm nay"), tf(format!("{} phiên · {}", today_s.sessions, fmt_mins(today_s.focus_min)))),
+                    (t("7 ngày qua"), tf(format!("{} phiên · {}", week.sessions, fmt_mins(week.focus_min)))),
+                    (t("Chuỗi ngày"), tf(format!("{} ngày", streak))),
+                    (t("Tổng cộng"), tf(format!("{} phiên · {}", all.sessions, fmt_mins(all.focus_min)))),
+                ] {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(label).size(11.5).color(p.fg3));
+                        ui.label(RichText::new(value).family(crate::theme::semibold()).color(p.fg));
+                    });
+                }
+            });
+            ui.add_space(10.0);
+            // Bars: sessions per day, the last 14 days.
+            let max = days.iter().map(|d| d.1.sessions).max().unwrap_or(0).max(1);
+            let w = ui.available_width();
+            let h = 90.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h + 18.0), egui::Sense::hover());
+            let slot = rect.width() / days.len() as f32;
+            let bar_w = (slot * 0.6).clamp(6.0, 28.0);
+            let col = phase_color(p, Phase::Work);
+            ui.painter().hline(rect.x_range(), rect.top() + h, Stroke::new(1.0, p.border));
+            for (i, (d, st)) in days.iter().enumerate() {
+                let cx = rect.left() + slot * (i as f32 + 0.5);
+                let bh = if st.sessions == 0 { 0.0 } else { (h - 14.0) * st.sessions as f32 / max as f32 };
+                let bar = egui::Rect::from_min_max(egui::pos2(cx - bar_w / 2.0, rect.top() + h - bh.max(2.0)), egui::pos2(cx + bar_w / 2.0, rect.top() + h));
+                ui.painter().rect_filled(bar, 3.0, if st.sessions == 0 { p.bg3 } else { col });
+                if st.sessions > 0 {
+                    ui.painter().text(egui::pos2(cx, bar.top() - 2.0), egui::Align2::CENTER_BOTTOM, st.sessions.to_string(), egui::FontId::proportional(10.5), p.fg2);
+                }
+                let is_today = *d == today;
+                // Narrow: every other date, today always.
+                if slot >= 32.0 || (days.len() - 1 - i) % 2 == 0 {
+                    ui.painter().text(egui::pos2(cx, rect.top() + h + 3.0), egui::Align2::CENTER_TOP, d.format("%d/%m").to_string(), egui::FontId::proportional(10.0), if is_today { p.fg } else { p.fg3 });
+                }
+                let hit = egui::Rect::from_min_max(egui::pos2(cx - slot / 2.0, rect.top()), egui::pos2(cx + slot / 2.0, rect.bottom()));
+                ui.interact(hit, egui::Id::new(("tb-timer-day", i)), egui::Sense::hover()).on_hover_text(tf(format!("{}: {} phiên · {}", d.format("%d/%m/%Y"), st.sessions, fmt_mins(st.focus_min))));
+            }
+        });
+    }
+}
+
+/// Minutes as "45 phút" or "2 giờ 5 phút".
+fn fmt_mins(m: u32) -> String {
+    if m < 60 { tf(format!("{} phút", m)) } else { tf(format!("{} giờ {} phút", m / 60, m % 60)) }
+}
+
+/// Asks where to save the laps and writes them as CSV (with a BOM so Excel reads UTF-8).
+fn export_laps(ctx: &egui::Context, rows: &[LapRow]) {
+    let name = format!("laps-{}.csv", chrono::Local::now().format("%Y%m%d-%H%M"));
+    let Some(path) = rfd::FileDialog::new().set_title(t("Xuất bảng vòng")).set_file_name(name).add_filter("CSV", &["csv"]).save_file() else { return };
+    match std::fs::write(&path, format!("\u{feff}{}", laps_csv(rows))) {
+        Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
+        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được tệp: {}", e))),
     }
 }
 
@@ -1228,5 +1545,108 @@ mod tests {
         let old: Saved = serde_json::from_str(r#"{"work_min":0,"cycles":99}"#).unwrap();
         let c = clean(old);
         assert_eq!((c.work_min, c.cycles, c.short_min), (1, 12, 5));
+    }
+
+    fn day(s: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn sessions_are_recorded_per_day() {
+        let mut s = Saved { today: "2026-12-12".into(), today_done: 2, ..Saved::default() };
+        record_session(&mut s, "2026-12-13", 25);
+        record_session(&mut s, "2026-12-13", 50);
+        assert_eq!((s.today.as_str(), s.today_done), ("2026-12-13", 2));
+        assert_eq!(s.history["2026-12-13"], DayStat { sessions: 2, focus_min: 75 });
+        // Only the last year is kept.
+        let mut d = day("2024-01-01");
+        for _ in 0..400 {
+            record_session(&mut s, &d.format("%Y-%m-%d").to_string(), 25);
+            d += chrono::Duration::days(1);
+        }
+        assert_eq!(s.history.len(), KEEP_DAYS);
+        assert!(!s.history.contains_key("2024-01-01"));
+    }
+
+    #[test]
+    fn old_files_move_today_into_history() {
+        let mut s = Saved { today: "2026-12-13".into(), today_done: 3, work_min: 30, ..Saved::default() };
+        migrate_today(&mut s, "2026-12-13");
+        assert_eq!(s.history["2026-12-13"], DayStat { sessions: 3, focus_min: 90 });
+        // Not twice, and not a stale day.
+        migrate_today(&mut s, "2026-12-13");
+        assert_eq!(s.history["2026-12-13"].sessions, 3);
+        let mut old = Saved { today: "2026-12-01".into(), today_done: 3, ..Saved::default() };
+        migrate_today(&mut old, "2026-12-13");
+        assert!(old.history.is_empty());
+    }
+
+    #[test]
+    fn last_days_and_streak() {
+        let mut h = BTreeMap::new();
+        for (k, n) in [("2026-12-10", 1), ("2026-12-11", 2), ("2026-12-12", 4)] {
+            h.insert(k.to_string(), DayStat { sessions: n, focus_min: n * 25 });
+        }
+        let d = last_days(&h, day("2026-12-13"), 4);
+        assert_eq!(d.iter().map(|x| x.1.sessions).collect::<Vec<_>>(), vec![1, 2, 4, 0]);
+        assert_eq!(d[0].0, day("2026-12-10"));
+        assert_eq!(d[3].0, day("2026-12-13"));
+        // Nothing yet today: the streak up to yesterday still counts.
+        assert_eq!(streak(&h, day("2026-12-13")), 3);
+        assert_eq!(streak(&h, day("2026-12-12")), 3);
+        assert_eq!(streak(&h, day("2026-12-14")), 0);
+        h.insert("2026-12-13".into(), DayStat { sessions: 1, focus_min: 25 });
+        assert_eq!(streak(&h, day("2026-12-13")), 4);
+        assert_eq!(streak(&BTreeMap::new(), day("2026-12-13")), 0);
+    }
+
+    #[test]
+    fn presets_are_checked_and_deduplicated() {
+        let mut v = Vec::new();
+        assert!(add_preset(&mut v, " Trà ", " 3m "));
+        assert_eq!(v[0], Preset { label: "Trà".into(), len: "3m".into() });
+        // The same length written another way is the same preset.
+        assert!(!add_preset(&mut v, "Trà", "3:00"));
+        assert!(add_preset(&mut v, "", "3m"));
+        assert!(!add_preset(&mut v, "x", "abc"));
+        assert_eq!(preset_text(&v[0]), "Trà · 3m");
+        assert_eq!(preset_text(&v[1]), "3m");
+        for i in 0..30 {
+            add_preset(&mut v, &format!("p{i}"), "1m");
+        }
+        assert_eq!(v.len(), MAX_PRESETS);
+        assert_eq!(v.last().unwrap().label, "p29");
+    }
+
+    #[test]
+    fn clean_drops_bad_presets_and_days() {
+        let mut s = Saved::default();
+        s.presets = vec![Preset { label: "a".into(), len: "5m".into() }, Preset { label: "b".into(), len: "nope".into() }];
+        s.history.insert("2026-12-13".into(), DayStat { sessions: 1, focus_min: 25 });
+        s.history.insert("garbage".into(), DayStat { sessions: 1, focus_min: 25 });
+        s.history.insert("2026-12-12".into(), DayStat::default());
+        let c = clean(s);
+        assert_eq!(c.presets.len(), 1);
+        assert_eq!(c.history.keys().collect::<Vec<_>>(), vec!["2026-12-13"]);
+        // Old files without the new fields load with defaults.
+        let old: Saved = serde_json::from_str(r#"{"work_min":25,"sound":true}"#).unwrap();
+        assert_eq!(old.sound_kind, SoundKind::Exclamation);
+        assert!(old.presets.is_empty() && old.history.is_empty());
+        let s = Saved { sound_kind: SoundKind::Question, ..Saved::default() };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sound_kind, SoundKind::Question);
+    }
+
+    #[test]
+    fn laps_export_as_csv() {
+        let ms = Duration::from_millis;
+        let rows = lap_rows(&[ms(10_000), ms(22_000), ms(31_500)]);
+        let csv = laps_csv(&rows);
+        let lines: Vec<&str> = csv.split("\r\n").collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("#,") && lines[0].ends_with(",lap_ms,split_ms,delta_ms"));
+        assert_eq!(lines[1], "1,00:10.00,00:10.00,,10000,10000,");
+        assert_eq!(lines[3], "3,00:09.50,00:31.50,-2.50,9500,31500,-2500");
+        assert_eq!(lines[4], "");
     }
 }
