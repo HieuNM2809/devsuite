@@ -658,6 +658,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Tìm thấy {n} màu — xem ở thẻ Bảng màu đã lưu", "Found {n} colours — see the Saved palettes card"),
+            ("Đã sao chép {hex}", "Copied {hex}"),
             ("Đang bận — đợi việc hiện tại xong rồi thử lại", "Busy — wait for the current job to finish, then try again"),
             ("Ảnh rỗng (0 điểm ảnh)", "Empty image (0 pixels)"),
             ("Sao chép ảnh vào clipboard (Ctrl+Shift+C)", "Copy the image to the clipboard (Ctrl+Shift+C)"),
