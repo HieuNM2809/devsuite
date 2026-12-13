@@ -322,6 +322,10 @@ fn blank_request(name: &str) -> Value {
 
 impl Api {
     pub fn new(ctx: &egui::Context) -> Self {
+        let history = crate::apix::load_history();
+        if let Some(m) = crate::apix::history_problem() {
+            crate::kit::toast(ctx, crate::kit::Kind::Error, m);
+        }
         Self {
             state: None,
             load: Some(backend::spawn(ctx, relay_call(reqwest::Method::GET, "/api/state", None))),
@@ -331,7 +335,7 @@ impl Api {
             active: 0,
             filter: String::new(),
             demo: std::env::var("DEVSUITE_NATIVE_API_SEND").ok(),
-            history: crate::apix::load_history(),
+            history,
             no_save: std::env::vars().any(|(k, _)| k.starts_with("DEVSUITE_NATIVE_API_") || k == "DEVSUITE_NATIVE_SHOT"),
             demo_repeat: 0,
             demo_ws: None,

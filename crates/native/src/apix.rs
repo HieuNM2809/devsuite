@@ -1092,7 +1092,6 @@ pub fn load_history() -> Vec<Hist> {
 
 /// Why the history file was not loaded (once; None after that or when it was fine), for a toast.
 // Shown by the API tool after `load_history` (api.rs).
-#[allow(dead_code)]
 pub fn history_problem() -> Option<String> {
     HIST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
