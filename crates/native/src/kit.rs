@@ -290,6 +290,16 @@ fn hold_born(born: f64, now: f64, dt: f64, life: f64) -> f64 {
     (born + dt.max(0.0)).min(now).max(now - life + 1.0)
 }
 
+/// A hovered toast stops holding once the pointer has rested this long (seconds): a mouse left on
+/// it would otherwise keep it, and its wake-ups, going forever.
+const TOAST_HOLD_STILL: f64 = 3.0;
+
+/// Whether a hovered toast holds its age this frame: only while the window has focus and the
+/// pointer moved within `TOAST_HOLD_STILL` seconds (someone is reading it).
+fn holds_toast(hovered: bool, focused: bool, still_for: f64) -> bool {
+    hovered && focused && still_for < TOAST_HOLD_STILL
+}
+
 /// How long a toast stays, in seconds: errors stay longer.
 fn toast_life(kind: Kind) -> f64 {
     if kind == Kind::Error { 8.0 } else { 4.0 }
@@ -576,9 +586,13 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     // A toast under the pointer does not run out while it is being read.
     // The real time since the last frame: `stable_dt` is a 1/60 s guess after an idle wait, which
     // let a hovered toast run out while it was being read.
+    // Not forever, though: a pointer resting on it for a while, or a window in the background,
+    // lets it run out.
     if let Some(i) = hovered {
-        let dt = ctx.input(|i| i.unstable_dt) as f64;
-        list[i].born = hold_born(list[i].born, now, dt, toast_life(list[i].kind));
+        let (dt, focused, still) = ctx.input(|i| (i.unstable_dt as f64, i.focused, i.pointer.time_since_last_movement() as f64));
+        if holds_toast(true, focused, still) {
+            list[i].born = hold_born(list[i].born, now, dt, toast_life(list[i].kind));
+        }
     }
     if let Some(i) = closed {
         list.remove(i);
@@ -1163,6 +1177,15 @@ mod tests {
         // At least a second left once the pointer leaves.
         assert_eq!(hold_born(5.0, 10.0, 0.016, life), 7.0);
         assert!(10.0 - hold_born(5.0, 10.0, 0.016, life) < life);
+    }
+
+    #[test]
+    fn hovered_toasts_stop_holding_when_nobody_reads_them() {
+        assert!(holds_toast(true, true, 0.5));
+        assert!(!holds_toast(false, true, 0.5));
+        // Pointer resting for a while, or the window in the background: the toast runs out.
+        assert!(!holds_toast(true, true, TOAST_HOLD_STILL + 0.1));
+        assert!(!holds_toast(true, false, 0.5));
     }
 
     #[test]
