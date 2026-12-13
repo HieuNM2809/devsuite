@@ -18,7 +18,9 @@
 //! lunar days (computed here, no data needed), whose days open in Google Calendar. It marks days
 //! off, lunar festivals, mùng 1 and rằm (with a legend), shows each day's Can Chi in its tooltip,
 //! moves by keyboard (L opens it; arrows, PgUp/PgDn, Home, Enter) and has a solar ↔ lunar
-//! converter. On the
+//! converter. Under the grid the selected day (else today) is shown as an almanac prints it, with
+//! its solar term (tiết khí) and auspicious hours (giờ hoàng đạo), and the next holidays count
+//! down. On the
 //! Calendar page it switches views (day, week, month, schedule) and starts a new event, by URL.
 
 use crate::theme::Palette;
@@ -328,6 +330,11 @@ fn new_moon_day(k: i64) -> i64 {
 
 /// The sun's longitude at the start of day `jdn` in Vietnam, as one of 12 sectors of 30°.
 fn sun_sector(jdn: i64) -> i64 {
+    (sun_longitude(jdn) / std::f64::consts::PI * 6.0).floor() as i64
+}
+
+/// The sun's longitude (radians, 0..2π) at the start of day `jdn` in Vietnam.
+fn sun_longitude(jdn: i64) -> f64 {
     use std::f64::consts::PI;
     let t = (jdn as f64 - 0.5 - TZ / 24.0 - 2451545.0) / 36525.0;
     let t2 = t * t;
@@ -337,8 +344,98 @@ fn sun_sector(jdn: i64) -> i64 {
     let mut dl = (1.914600 - 0.004817 * t - 0.000014 * t2) * (dr * m).sin();
     dl += (0.019993 - 0.000101 * t) * (dr * 2.0 * m).sin() + 0.000290 * (dr * 3.0 * m).sin();
     let l = (l0 + dl) * dr;
-    let l = l - 2.0 * PI * (l / (2.0 * PI)).floor();
-    (l / PI * 6.0).floor() as i64
+    l - 2.0 * PI * (l / (2.0 * PI)).floor()
+}
+
+/// The 24 solar terms (tiết khí), 15° of the sun's longitude each, from 0° (the March equinox).
+const TIET_KHI: [&str; 24] = [
+    "Xuân phân", "Thanh minh", "Cốc vũ", "Lập hạ", "Tiểu mãn", "Mang chủng", "Hạ chí", "Tiểu thử", "Đại thử", "Lập thu", "Xử thử", "Bạch lộ", "Thu phân", "Hàn lộ", "Sương giáng", "Lập đông", "Tiểu tuyết", "Đại tuyết", "Đông chí", "Tiểu hàn", "Đại hàn", "Lập xuân", "Vũ thủy", "Kinh trập",
+];
+
+/// The solar term of day `jdn`: the one the sun is in at the day's end (as Vietnamese almanacs
+/// print it, so a term starting during the day names that day).
+fn tiet_khi(jdn: i64) -> &'static str {
+    TIET_KHI[((sun_longitude(jdn + 1) / std::f64::consts::PI * 12.0).floor() as i64).rem_euclid(24) as usize]
+}
+
+/// The auspicious hours (giờ hoàng đạo) of day `jdn`: six of the twelve two-hour branches, which
+/// depend on the day's branch. Each is (branch, first hour, last hour), "Tý" being 23–1.
+fn gio_hoang_dao(jdn: i64) -> Vec<(&'static str, u32, u32)> {
+    // Per day branch mod 6 (Tý/Ngọ, Sửu/Mùi, …), which of the 12 hours (from Tý) are auspicious.
+    const HD: [&str; 6] = ["110100101100", "001101001011", "110011010010", "101100110100", "001011001101", "010010110011"];
+    let chi = (jdn + 1).rem_euclid(12) as usize;
+    HD[chi % 6].bytes().enumerate().filter(|(_, b)| *b == b'1').map(|(i, _)| (CHI[i], (2 * i as u32 + 23) % 24, 2 * i as u32 + 1)).collect()
+}
+
+/// "Tý (23–1), Sửu (1–3), …".
+fn gio_text(jdn: i64) -> String {
+    gio_hoang_dao(jdn).iter().map(|(c, a, b)| format!("{c} ({a}–{b})")).collect::<Vec<_>>().join(", ")
+}
+
+/// The lunar month popup's range: the lunar maths is trusted (and the converter allows) 1900–2100.
+const YEARS: std::ops::RangeInclusive<i32> = 1900..=2100;
+
+/// A month kept within `YEARS`.
+fn clamp_month((y, m): (i32, u32)) -> (i32, u32) {
+    if y < *YEARS.start() {
+        (*YEARS.start(), 1)
+    } else if y > *YEARS.end() {
+        (*YEARS.end(), 12)
+    } else {
+        (y, m)
+    }
+}
+
+/// Mouse-wheel travel that turns one month: a wheel notch (one line, 40 pt) or a touchpad swipe.
+const WHEEL_STEP: f32 = 40.0;
+
+/// Months to turn for a wheel `delta` (points, positive = content down = back in time), with
+/// `acc` the travel left over from earlier events. Touchpads send many small deltas: without the
+/// sum each of them turned a whole month.
+fn wheel_months(acc: &mut f32, delta: f32) -> i32 {
+    if delta == 0.0 {
+        return 0;
+    }
+    if acc.signum() != delta.signum() {
+        *acc = 0.0;
+    }
+    *acc += delta;
+    let n = (*acc / WHEEL_STEP).trunc();
+    *acc -= n * WHEEL_STEP;
+    -(n as i32)
+}
+
+/// The next holidays and festivals from `from` (included), at most `n`, looking a year ahead.
+/// Tết's second and third days are left out: its first day stands for it.
+fn upcoming(from: NaiveDate, n: usize) -> Vec<(NaiveDate, Mark, &'static str)> {
+    let mut v = Vec::new();
+    if n == 0 {
+        return v;
+    }
+    let mut d = from;
+    for _ in 0..400 {
+        let l = solar_to_lunar(d.day(), d.month(), d.year());
+        for (k, name) in marks(d, l) {
+            if k != Mark::Moon && !name.ends_with("(mùng 2)") && !name.ends_with("(mùng 3)") {
+                v.push((d, k, name));
+                if v.len() == n {
+                    return v;
+                }
+            }
+        }
+        let Some(next) = d.succ_opt() else { break };
+        d = next;
+    }
+    v
+}
+
+/// "Hôm nay", "Ngày mai", "Còn 12 ngày".
+fn countdown(days: i64) -> String {
+    match days {
+        0 => crate::i18n::t("Hôm nay").to_string(),
+        1 => crate::i18n::t("Ngày mai").to_string(),
+        n => crate::i18n::tf(format!("Còn {n} ngày")),
+    }
 }
 
 /// The first day of lunar month 11 (the one holding the winter solstice) in Gregorian year `y`.
@@ -541,7 +638,7 @@ struct Conv {
 
 /// The popup's id: global, so the header keys can open it and know when it is open.
 fn lunar_popup_id() -> egui::Id {
-    egui::Id::new("calendar-lunar")
+    egui::Id::unique("calendar-lunar")
 }
 
 /// "Âm lịch: ngày 5 tháng 11 năm Bính Ngọ".
@@ -593,6 +690,10 @@ pub struct Calendar {
     /// The day picked with the keyboard in the lunar month popup.
     sel: Option<NaiveDate>,
     conv: Conv,
+    /// Mouse-wheel travel over the popup not yet turned into months.
+    wheel: f32,
+    /// The next holidays from the day they were worked out (a year of lunar dates: once a day).
+    upcoming: Option<(NaiveDate, Vec<(NaiveDate, Mark, &'static str)>)>,
 }
 
 impl Calendar {
@@ -619,6 +720,8 @@ impl Calendar {
             today: None,
             sel: None,
             conv: Conv { open: false, to_lunar: true, solar: (2000, 1, 1), lunar: (1, 1, 2000, false) },
+            wheel: 0.0,
+            upcoming: None,
         }
     }
 
@@ -750,27 +853,43 @@ impl Calendar {
         let width = CELL.x * 7.0 + GAP * 6.0;
         ui.set_width(width);
         let mut picked = self.month_keys(ui, today);
+        self.month = clamp_month(self.month);
         let (y, m) = self.month;
         ui.horizontal(|ui| {
             ui.set_width(width);
             if crate::kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Tháng trước")).clicked() {
-                self.month = shift_month(self.month, -1);
+                self.month = clamp_month(shift_month(self.month, -1));
             }
             ui.label(RichText::new(crate::i18n::tf(format!("Tháng {m}/{y}"))).strong().size(14.0).color(p.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Tháng sau")).clicked() {
-                    self.month = shift_month(self.month, 1);
+                    self.month = clamp_month(shift_month(self.month, 1));
                 }
                 if (y, m) != (today.year(), today.month()) && crate::kit::flat_btn(ui, p, "home", crate::i18n::t("Hôm nay")).clicked() {
                     self.month = (today.year(), today.month());
                 }
             });
         });
-        // Mouse wheel over the popup turns the months.
+        // Mouse wheel over the popup turns the months: a notch each, a touchpad by its travel.
         if ui.ui_contains_pointer() {
-            let dy: f32 = ui.input(|i| i.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum());
-            if dy.abs() > 0.01 {
-                self.month = shift_month(self.month, if dy > 0.0 { -1 } else { 1 });
+            let dy: f32 = ui.input(|i| {
+                i.events
+                    .iter()
+                    .map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => {
+                            delta.y * match unit {
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Line => WHEEL_STEP,
+                                egui::MouseWheelUnit::Page => WHEEL_STEP * 3.0,
+                            }
+                        }
+                        _ => 0.0,
+                    })
+                    .sum()
+            });
+            let n = wheel_months(&mut self.wheel, dy);
+            if n != 0 {
+                self.month = clamp_month(shift_month(self.month, n));
             }
         }
         ui.add_space(4.0);
@@ -824,6 +943,8 @@ impl Calendar {
                         ui.label(RichText::new(solar_text(date)).strong());
                         ui.label(lunar_text(l));
                         ui.label(RichText::new(can_chi_text(date, l)).color(p.fg2));
+                        let tk = tiet_khi(jd_from_date(d as i32, m as i32, y));
+                        ui.label(RichText::new(crate::i18n::tf(format!("Tiết khí: {tk}"))).color(p.fg2));
                         for (k, name) in &ms {
                             ui.label(RichText::new(crate::i18n::t(name)).color(match k {
                                 Mark::DayOff => sunday,
@@ -843,10 +964,12 @@ impl Calendar {
         legend_ui(ui, p, sunday, festival);
         ui.add_space(4.0);
         ui.separator();
-        let tl = self.today.map_or_else(|| solar_to_lunar(today.day(), today.month(), today.year()), |t| t.1);
-        ui.label(RichText::new(solar_text(today)).strong().color(p.fg));
-        ui.label(RichText::new(lunar_text(tl)).color(p.fg2));
-        ui.label(RichText::new(can_chi_text(today, tl)).size(12.0).color(p.fg3));
+        // The selected day (else today) in full, as an almanac prints it.
+        let day = self.sel.filter(|d| YEARS.contains(&d.year())).unwrap_or(today);
+        if let Some(d) = self.day_ui(ui, p, day, today) {
+            self.month = (d.year(), d.month());
+            self.sel = Some(d);
+        }
         ui.add_space(4.0);
         let t = crate::kit::flat_btn(ui, p, if self.conv.open { "chevron-up" } else { "swap" }, crate::i18n::t("Đổi ngày âm ↔ dương"));
         if t.clicked() {
@@ -864,6 +987,69 @@ impl Calendar {
         ui.add_space(2.0);
         ui.label(RichText::new(crate::i18n::t("Bấm một ngày (hoặc Enter) để mở ngày đó trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.")).size(11.5).color(p.fg3));
         picked
+    }
+
+    /// One day in full, as an almanac prints it (dates, Can Chi, solar term, auspicious hours,
+    /// holidays, a copy button), then the next holidays with a countdown. Returns a holiday
+    /// clicked, to show in the grid.
+    fn day_ui(&mut self, ui: &mut egui::Ui, p: &Palette, day: NaiveDate, today: NaiveDate) -> Option<NaiveDate> {
+        let l = solar_to_lunar(day.day(), day.month(), day.year());
+        let jdn = jd_from_date(day.day() as i32, day.month() as i32, day.year());
+        let (sunday, festival) = mark_colors(p);
+        let (tk, gio) = (tiet_khi(jdn), gio_text(jdn));
+        let (cc, tk_line, gio_line) = (can_chi_text(day, l), crate::i18n::tf(format!("Tiết khí: {tk}")), crate::i18n::tf(format!("Giờ hoàng đạo: {gio}")));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(solar_text(day)).strong().color(p.fg));
+            if day == today {
+                crate::kit::badge(ui, p, crate::i18n::t("Hôm nay"));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép ngày này")).clicked() {
+                    ui.ctx().copy_text([solar_text(day), lunar_text(l), cc.clone(), tk_line.clone(), gio_line.clone()].join("\n"));
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép ngày"));
+                }
+            });
+        });
+        ui.label(RichText::new(lunar_text(l)).color(p.fg2));
+        ui.label(RichText::new(&cc).size(12.0).color(p.fg3));
+        ui.label(RichText::new(&tk_line).size(12.0).color(p.fg3));
+        ui.label(RichText::new(&gio_line).size(12.0).color(p.fg3));
+        for (k, name) in marks(day, l) {
+            ui.label(RichText::new(crate::i18n::t(name)).size(12.0).color(match k {
+                Mark::DayOff => sunday,
+                Mark::Festival => festival,
+                Mark::Moon => p.accent,
+            }));
+        }
+        // The next holidays, from today: worked out once a day (a year of lunar dates).
+        if self.upcoming.as_ref().is_none_or(|(d, _)| *d != today) {
+            self.upcoming = Some((today, upcoming(today, 4)));
+        }
+        let list = self.upcoming.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        if list.is_empty() {
+            return None;
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(crate::i18n::t("Sắp tới")).strong().size(12.0).color(p.fg2));
+        let mut jump = None;
+        let font = egui::FontId::proportional(12.0);
+        for (d, k, name) in list {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 4.0, p.bg3);
+            }
+            ui.painter().circle_filled(egui::pos2(r.left() + 6.0, r.center().y), 3.0, if k == Mark::DayOff { sunday } else { festival });
+            let left = format!("{}/{} · {}", d.day(), d.month(), crate::i18n::t(name));
+            let right = countdown((d - today).num_days());
+            let rw = ui.fonts_mut(|f| f.layout_no_wrap(right.clone(), font.clone(), p.fg3).size().x);
+            let left = crate::kit::elide(ui, &left, r.width() - rw - 26.0, 12.0);
+            ui.painter().text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, left, font.clone(), p.fg);
+            ui.painter().text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, right, font.clone(), p.fg3);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Xem trong lịch")).clicked() {
+                jump = Some(d);
+            }
+        }
+        jump
     }
 
     /// The popup's keys, while no text field or widget has the keyboard: arrows move the selected
@@ -905,7 +1091,7 @@ impl Calendar {
             Act::Enter => return Some((base.year(), base.month(), base.day())),
             // The first arrow press only shows where the selection is.
             Act::Step(Step::Days(_)) if !had => base,
-            Act::Step(s) => step_date(base, s),
+            Act::Step(s) => Some(step_date(base, s)).filter(|d| YEARS.contains(&d.year())).unwrap_or(base),
         };
         self.sel = Some(next);
         self.month = (next.year(), next.month());
@@ -1212,7 +1398,10 @@ impl Calendar {
             ctx.open_url(egui::OpenUrl::new_tab(u));
         }
         // A day picked in the lunar calendar opens in Google Calendar, in the view on screen.
-        if let Some(d) = picked {
+        if let Some(d) = picked.filter(|_| self.error.is_some() && !self.shot) {
+            // No page to show it in (WebView2 failed): the browser shows it instead of nothing.
+            ctx.open_url(egui::OpenUrl::new_tab(view_url(View::Day, Some(d))));
+        } else if let Some(d) = picked {
             to = Some(view_url(self.view.unwrap_or(View::Day), Some(d)));
             if self.page != 0 {
                 self.page = 0;
@@ -1950,6 +2139,80 @@ mod tests {
         // Festivals are not repeated in a leap month: rằm of leap 6/2025 is only a rằm.
         let leap_ram = lunar_to_solar(lun(15, 6, 2025, true)).unwrap();
         assert_eq!(names(leap_ram), vec![(Mark::Moon, "Rằm")]);
+    }
+
+    fn tk(y: i32, m: u32, d: u32) -> &'static str {
+        tiet_khi(jd_from_date(d as i32, m as i32, y))
+    }
+
+    #[test]
+    fn solar_terms() {
+        // The day a term starts (in Vietnam) carries it; the day before has the last one.
+        assert_eq!((tk(2026, 2, 3), tk(2026, 2, 4)), ("Đại hàn", "Lập xuân"));
+        assert_eq!((tk(2026, 3, 19), tk(2026, 3, 20)), ("Kinh trập", "Xuân phân"));
+        assert_eq!((tk(2026, 12, 21), tk(2026, 12, 22)), ("Đại tuyết", "Đông chí"));
+        assert_eq!(tk(2026, 6, 25), "Hạ chí");
+        // Every term comes round once a year, in order.
+        let mut seen = Vec::new();
+        let mut d = ymd(2026, 1, 1);
+        while d.year() == 2026 {
+            let t = tk(d.year(), d.month(), d.day());
+            if seen.last() != Some(&t) {
+                seen.push(t);
+            }
+            d = d.succ_opt().unwrap();
+        }
+        assert_eq!(seen.len(), 25); // Đông chí of 2025 runs into January, then 24 starts.
+        assert_eq!((seen[0], seen[24]), ("Đông chí", "Đông chí"));
+    }
+
+    #[test]
+    fn auspicious_hours() {
+        let names = |d: NaiveDate| gio_hoang_dao(jd_from_date(d.day() as i32, d.month() as i32, d.year())).iter().map(|g| g.0).collect::<Vec<_>>();
+        // 10/2/2024 is a Thìn day, 18/2/2024 a Tý day.
+        assert_eq!(names(ymd(2024, 2, 10)), ["Dần", "Thìn", "Tỵ", "Thân", "Dậu", "Hợi"]);
+        assert_eq!(names(ymd(2024, 2, 18)), ["Tý", "Sửu", "Mão", "Ngọ", "Thân", "Dậu"]);
+        let tys = gio_hoang_dao(jd_from_date(18, 2, 2024));
+        assert_eq!((tys[0].1, tys[0].2), (23, 1));
+        assert_eq!((tys[3].1, tys[3].2), (11, 13));
+        assert_eq!(gio_text(jd_from_date(18, 2, 2024)), "Tý (23–1), Sửu (1–3), Mão (5–7), Ngọ (11–13), Thân (15–17), Dậu (17–19)");
+        // Always six.
+        for j in 0..24 {
+            assert_eq!(gio_hoang_dao(2_460_000 + j).len(), 6);
+        }
+    }
+
+    #[test]
+    fn wheel_turns_months() {
+        let mut acc = 0.0;
+        // A wheel notch back (content down): one month back.
+        assert_eq!(wheel_months(&mut acc, 40.0), -1);
+        assert_eq!(wheel_months(&mut acc, -120.0), 3);
+        // A touchpad: small deltas add up to one month, not one each.
+        acc = 0.0;
+        assert_eq!((0..3).map(|_| wheel_months(&mut acc, -12.0)).sum::<i32>(), 0);
+        assert_eq!(wheel_months(&mut acc, -12.0), 1);
+        // Turning back drops what was left the other way.
+        assert_eq!(wheel_months(&mut acc, 30.0), 0);
+        assert_eq!(wheel_months(&mut acc, 10.0), -1);
+        assert_eq!(wheel_months(&mut acc, 0.0), 0);
+    }
+
+    #[test]
+    fn popup_month_range() {
+        assert_eq!(clamp_month((2026, 12)), (2026, 12));
+        assert_eq!(clamp_month((1899, 12)), (1900, 1));
+        assert_eq!(clamp_month((2101, 1)), (2100, 12));
+    }
+
+    #[test]
+    fn upcoming_holidays() {
+        let u = upcoming(ymd(2026, 12, 13), 2);
+        assert_eq!(u, vec![(ymd(2026, 12, 22), Mark::Festival, "Ngày thành lập Quân đội Nhân dân"), (ymd(2027, 1, 1), Mark::DayOff, "Tết Dương lịch")]);
+        // Around Tết: its first day only, then Nguyên Tiêu; today counts.
+        let u = upcoming(ymd(2026, 2, 16), 3);
+        assert_eq!(u.iter().map(|x| x.2).collect::<Vec<_>>(), ["Giao thừa", "Tết Nguyên Đán (mùng 1)", "Tết Nguyên Tiêu (Rằm tháng Giêng)"]);
+        assert!(upcoming(ymd(2026, 1, 1), 0).is_empty());
     }
 
     #[test]
