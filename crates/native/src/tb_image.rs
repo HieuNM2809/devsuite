@@ -1,6 +1,8 @@
 //! Toolbox page "Ảnh": open, paste or drop an image, look at it (zoom, pan, a checkerboard under
-//! transparent pixels, a colour picker), resize, crop, rotate and flip it, convert and save it
-//! (PNG, JPEG with a quality, lossless WebP, BMP, GIF, ICO with several sizes for app icons),
+//! transparent pixels, a colour picker), resize, crop, rotate and flip it, adjust brightness,
+//! contrast and saturation (grayscale, invert) with a live preview, convert and save it (PNG, JPEG
+//! with a quality, lossless WebP, BMP, GIF, ICO with several sizes for app icons), write a web
+//! favicon pack (favicon.ico, PNGs, site.webmanifest),
 //! turn it into a base64 data URI and back, and rasterise SVG at a chosen size with resvg.
 //!
 //! Decoding, editing, encoding and rasterising run on a worker thread; the UI only uploads the
@@ -29,6 +31,8 @@ pub const ICO_PRESETS: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 /// Width presets of the resize section.
 const WIDTH_PRESETS: [u32; 8] = [64, 128, 256, 512, 800, 1024, 1280, 1920];
 const UNDO_MAX: usize = 8;
+/// The largest side of the copy the adjustment preview is drawn from.
+const ADJ_PREVIEW: u32 = 720;
 const SIDE_W: f32 = 310.0;
 const CTRL_H: f32 = 30.0;
 
@@ -169,6 +173,68 @@ pub fn zoom_about(center: Pos2, anchor: Pos2, k: f32) -> Pos2 {
     anchor + (center - anchor) * k
 }
 
+/// Colour adjustments: brightness, contrast and saturation in -100..=100 (0 = unchanged), a
+/// grayscale switch and an invert switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub struct Adjust {
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub gray: bool,
+    pub invert: bool,
+}
+
+impl Adjust {
+    pub fn is_identity(&self) -> bool {
+        *self == Adjust::default()
+    }
+}
+
+/// The brightness and contrast curve, the same for R, G and B.
+pub fn adjust_lut(a: &Adjust) -> [u8; 256] {
+    let b = a.brightness.clamp(-100, 100) as f32 * 2.55;
+    let c = a.contrast.clamp(-100, 100) as f32 * 2.55;
+    // The usual contrast factor: 1 at 0, 0 at -255, very steep near +255.
+    let f = (259.0 * (c + 255.0)) / (255.0 * (259.0 - c));
+    let mut lut = [0u8; 256];
+    for (i, v) in lut.iter_mut().enumerate() {
+        *v = (f * (i as f32 + b - 128.0) + 128.0).round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+/// One pixel adjusted (alpha kept).
+pub fn adjust_px(px: [u8; 4], a: &Adjust, lut: &[u8; 256]) -> [u8; 4] {
+    let mut c = [lut[px[0] as usize] as f32, lut[px[1] as usize] as f32, lut[px[2] as usize] as f32];
+    let s = if a.gray { 0.0 } else { 1.0 + a.saturation.clamp(-100, 100) as f32 / 100.0 };
+    if s != 1.0 {
+        let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        for v in &mut c {
+            *v = y + (*v - y) * s;
+        }
+    }
+    let mut out = [0u8; 4];
+    for i in 0..3 {
+        let v = c[i].round().clamp(0.0, 255.0) as u8;
+        out[i] = if a.invert { 255 - v } else { v };
+    }
+    out[3] = px[3];
+    out
+}
+
+/// The image with `a` applied (as 8-bit RGBA).
+pub fn apply_adjust(img: &DynamicImage, a: Adjust) -> RgbaImage {
+    let mut out = img.to_rgba8();
+    if a.is_identity() {
+        return out;
+    }
+    let lut = adjust_lut(&a);
+    for px in out.pixels_mut() {
+        px.0 = adjust_px(px.0, &a, &lut);
+    }
+    out
+}
+
 /// An edit of the image.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Op {
@@ -180,6 +246,7 @@ pub enum Op {
     FlipH,
     FlipV,
     Orient(Orientation),
+    Adjust(Adjust),
 }
 
 pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
@@ -202,6 +269,7 @@ pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
             i.apply_orientation(o);
             i
         }
+        Op::Adjust(a) => DynamicImage::ImageRgba8(apply_adjust(img, a)),
     }
 }
 
@@ -306,6 +374,68 @@ pub fn encode(img: &DynamicImage, fmt: OutFmt, quality: u8, ico: &[u32]) -> Resu
         OutFmt::Ico => return encode_ico(img, ico),
     }
     Ok(out.into_inner())
+}
+
+/// The PNG files of a favicon pack and their sides.
+pub const FAVICON_PNGS: [(&str, u32); 5] = [
+    ("favicon-16x16.png", 16),
+    ("favicon-32x32.png", 32),
+    ("apple-touch-icon.png", 180),
+    ("android-chrome-192x192.png", 192),
+    ("android-chrome-512x512.png", 512),
+];
+
+/// Every file name a favicon pack writes.
+pub fn favicon_names() -> Vec<&'static str> {
+    let mut v = vec!["favicon.ico"];
+    v.extend(FAVICON_PNGS.iter().map(|f| f.0));
+    v.push("site.webmanifest");
+    v
+}
+
+/// The `<head>` tags that use a favicon pack served from the site's root.
+pub const FAVICON_HTML: &str = "<link rel=\"icon\" href=\"/favicon.ico\" sizes=\"48x48\">\n<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/favicon-32x32.png\">\n<link rel=\"icon\" type=\"image/png\" sizes=\"16x16\" href=\"/favicon-16x16.png\">\n<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/apple-touch-icon.png\">\n<link rel=\"manifest\" href=\"/site.webmanifest\">";
+
+/// The web app manifest naming the Android icons.
+pub fn webmanifest(name: &str) -> String {
+    let v = serde_json::json!({
+        "name": name,
+        "short_name": name,
+        "icons": [
+            { "src": "/android-chrome-192x192.png", "sizes": "192x192", "type": "image/png" },
+            { "src": "/android-chrome-512x512.png", "sizes": "512x512", "type": "image/png" }
+        ],
+        "theme_color": "#ffffff",
+        "background_color": "#ffffff",
+        "display": "standalone"
+    });
+    serde_json::to_string_pretty(&v).unwrap_or_default()
+}
+
+/// A favicon pack: favicon.ico (16, 32, 48), PNGs for browsers, iOS (opaque, on white) and
+/// Android, and site.webmanifest. Returns (file name, bytes).
+pub fn favicon_files(img: &DynamicImage, name: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = vec![("favicon.ico".to_string(), encode_ico(img, &[16, 32, 48])?)];
+    for (file, s) in FAVICON_PNGS {
+        let sq = DynamicImage::ImageRgba8(square_fit(img, s));
+        // iOS fills transparency with black: the touch icon goes on white.
+        let sq = if file.starts_with("apple") { DynamicImage::ImageRgb8(flatten_white(&sq)) } else { sq };
+        out.push((file.to_string(), encode(&sq, OutFmt::Png, 90, &[])?));
+    }
+    out.push(("site.webmanifest".to_string(), webmanifest(name).into_bytes()));
+    Ok(out)
+}
+
+/// Writes a favicon pack into `dir` (existing files of the same names are replaced: the caller
+/// asks first). Returns the number of files and bytes written.
+fn write_favicons(img: &DynamicImage, name: &str, dir: &Path) -> Result<(usize, u64), String> {
+    let files = favicon_files(img, name)?;
+    let mut bytes = 0;
+    for (f, b) in &files {
+        std::fs::write(dir.join(f), b).map_err(|e| format!("{f}: {e}"))?;
+        bytes += b.len() as u64;
+    }
+    Ok((files.len(), bytes))
 }
 
 /// System fonts for SVG text, loaded once (only for SVGs that have text).
@@ -637,6 +767,8 @@ enum Msg {
     Copy(egui::ColorImage),
     /// The encoded size for the export settings with this key.
     Estimate(u64, Result<u64, String>),
+    /// A favicon pack written: (folder, files, bytes).
+    Favicon(Result<(PathBuf, usize, u64), String>),
 }
 
 /// The texture of an image, scaled down past the GPU limit.
@@ -808,6 +940,15 @@ pub struct State {
     batch_files: Vec<PathBuf>,
     batch_max: u32,
     batch: Option<Batch>,
+    // adjustments: the sliders, a small copy of the image (for the live preview) and its
+    // adjusted texture, keyed by the image and the settings
+    adj: Adjust,
+    adj_proxy: Option<(usize, Arc<DynamicImage>)>,
+    adj_tex: Option<(usize, Adjust, egui::TextureHandle)>,
+    /// The original is shown while the "compare" button is held.
+    adj_peek: bool,
+    // favicon pack: the folder waiting for a yes, and the files there that would be replaced
+    fav_confirm: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Default for State {
@@ -854,6 +995,11 @@ impl Default for State {
             batch_files: Vec::new(),
             batch_max: saved.as_ref().map_or(0, |s| s.batch_max.min(MAX_DIM)),
             batch: None,
+            adj: Adjust::default(),
+            adj_proxy: None,
+            adj_tex: None,
+            adj_peek: false,
+            fav_confirm: None,
         }
     }
 }
@@ -1087,9 +1233,14 @@ impl State {
                     self.pan = Vec2::ZERO;
                     self.uri.clear();
                     self.hover = None;
+                    self.adj = Adjust::default();
+                    self.adj_proxy = None;
+                    self.adj_tex = None;
                     self.set_dims_fields();
                 }
                 Msg::Opened(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
+                Msg::Favicon(Ok((dir, n, bytes))) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {n} file favicon ({}) vào {}", human_size(bytes), dir.display()))),
+                Msg::Favicon(Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
                 Msg::Edited(Ok((img, color)), push) => {
                     let Some(doc) = &mut self.doc else { continue };
                     let old = std::mem::replace(&mut doc.img, img);
@@ -1106,6 +1257,8 @@ impl State {
                     doc.edited = !Arc::ptr_eq(&doc.img, &doc.original);
                     doc.tex.set(color, tex_opts());
                     self.uri.clear();
+                    self.adj_proxy = None;
+                    self.adj_tex = None;
                     self.set_dims_fields();
                 }
                 Msg::Edited(Err(e), _) => kit::toast(ctx, kit::Kind::Error, e),
@@ -1155,6 +1308,11 @@ impl State {
             return;
         }
         use egui::{Key, Modifiers};
+        // Alt+1 … Alt+6 switch the tool tabs (before the plain digits below, which ignore Alt).
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        if let Some(i) = ctx.input_mut(|inp| keys.iter().position(|k| inp.consume_key(Modifiers::ALT, *k))) {
+            self.tab = TAB_ORDER[i];
+        }
         let (open, save, undo, fit, one, zin, zout) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::O),
@@ -1256,6 +1414,7 @@ impl State {
         }
         ui.advance_cursor_after_rect(avail);
         self.overwrite_modal(&ctx, p);
+        self.favicon_modal(&ctx, p);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1389,8 +1548,21 @@ impl State {
         let cell = 16.0;
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(img_rect.width() / cell, img_rect.height() / cell));
         painter.image(checker, img_rect, uv, Color32::WHITE);
-        painter.image(tex_id, img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        // On the Edit tab, unapplied adjustments show on a preview texture.
+        let img_key = Arc::as_ptr(&doc_img) as usize;
+        let adjusted = (self.tab == Tab::Edit && !self.adj.is_identity() && !self.adj_peek)
+            .then(|| self.adj_tex.as_ref().filter(|(k, a, _)| *k == img_key && *a == self.adj).map(|x| x.2.id()))
+            .flatten();
+        painter.image(adjusted.unwrap_or(tex_id), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+        if self.tab == Tab::Edit && !self.adj.is_identity() {
+            let text = if adjusted.is_some() { t("Xem trước — chưa áp dụng") } else { t("Ảnh gốc") };
+            let font = egui::FontId::proportional(11.5);
+            let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+            let r = Rect::from_min_size(area.min + Vec2::new(10.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
+            painter.rect_filled(r, 6.0, Color32::from_black_alpha(160));
+            painter.galley(r.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+        }
         // The crop rectangle, while the Edit tab is open.
         if self.tab == Tab::Edit {
             if let Some((cx, cy, cw, ch)) = clamp_crop(self.crop.0, self.crop.1, self.crop.2, self.crop.3, w, h) {
@@ -1457,8 +1629,23 @@ impl State {
         egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let mut tab = self.tab;
-            kit::seg_fill(ui, p, &mut tab, &[(Tab::Info, t("Thông tin")), (Tab::Edit, t("Sửa")), (Tab::Export, t("Xuất")), (Tab::Base64, "Base64"), (Tab::Svg, "SVG"), (Tab::Batch, t("Hàng loạt"))]);
+            // Six tabs do not fit 310 px as words: icons with a tooltip, words when there is room.
+            let items = [
+                (Tab::Info, "info", t("Thông tin")),
+                (Tab::Edit, "sliders", t("Sửa")),
+                (Tab::Export, "download", t("Xuất")),
+                (Tab::Base64, "code", "Base64"),
+                (Tab::Svg, "image", "SVG"),
+                (Tab::Batch, "list", t("Hàng loạt")),
+            ];
+            let words = icon_tabs(ui, p, &mut tab, &items);
             self.tab = tab;
+            if !words {
+                if let Some((_, _, name)) = items.iter().find(|i| i.0 == self.tab) {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(*name).size(13.0).font(egui::FontId::new(13.0, crate::theme::semibold())).color(p.fg));
+                }
+            }
             ui.add_space(6.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = CTRL_H;
@@ -1700,6 +1887,75 @@ impl State {
                 }
             });
         });
+
+        ui.add_space(8.0);
+        ui.separator();
+        heading(ui, p, t("Điều chỉnh màu"));
+        let mut a = self.adj;
+        egui::Grid::new("tb-image-adjust").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            let gray = a.gray;
+            for (label, v, on) in [(t("Độ sáng"), &mut a.brightness, true), (t("Tương phản"), &mut a.contrast, true), (t("Bão hoà"), &mut a.saturation, !gray)] {
+                ui.label(RichText::new(label).color(p.fg2));
+                let r = ui.add_enabled(on, egui::Slider::new(v, -100..=100));
+                if r.on_hover_text(t("Nhấp đúp vào số để gõ; chuột phải để về 0")).secondary_clicked() {
+                    *v = 0;
+                }
+                ui.end_row();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut a.gray, t("Trắng đen"));
+            ui.checkbox(&mut a.invert, t("Đảo màu"));
+        });
+        self.adj = a;
+        let has_adj = !self.adj.is_identity();
+        if has_adj {
+            self.update_adjust_preview(&ctx);
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(idle && has_adj, kit::primary(t("Áp dụng"), p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Sửa ảnh thật theo các chỉnh này (Ctrl+Z để hoàn tác)")).clicked() {
+                self.edit(&ctx, Op::Adjust(self.adj));
+                self.adj = Adjust::default();
+            }
+            ui.add_enabled_ui(has_adj, |ui| {
+                if kit::btn(ui, p, "refresh", t("Đặt lại")).clicked() {
+                    self.adj = Adjust::default();
+                }
+                let peek = kit::btn(ui, p, "eye", t("Giữ để xem gốc")).on_hover_text(t("Giữ chuột trên nút để so với ảnh gốc"));
+                self.adj_peek = peek.is_pointer_button_down_on();
+            });
+        });
+        note(ui, p, t("Xem trước trên bản thu nhỏ; chỉ khi bấm Áp dụng ảnh mới bị sửa."));
+    }
+
+    /// The preview texture of the current adjustments, made from a copy at most ADJ_PREVIEW px.
+    fn update_adjust_preview(&mut self, ctx: &egui::Context) {
+        let Some(img) = self.doc.as_ref().map(|d| d.img.clone()) else { return };
+        let key = Arc::as_ptr(&img) as usize;
+        if self.adj_tex.as_ref().is_some_and(|(k, a, _)| *k == key && *a == self.adj) {
+            return;
+        }
+        let proxy = match &self.adj_proxy {
+            Some((k, small)) if *k == key => small.clone(),
+            _ => {
+                let (w, h) = img.dimensions();
+                let small = Arc::new(if w.max(h) > ADJ_PREVIEW { img.thumbnail(ADJ_PREVIEW, ADJ_PREVIEW) } else { (*img).clone() });
+                self.adj_proxy = Some((key, small.clone()));
+                small
+            }
+        };
+        let out = apply_adjust(&proxy, self.adj);
+        let ci = egui::ColorImage::from_rgba_unmultiplied([out.width() as usize, out.height() as usize], out.as_raw());
+        match &mut self.adj_tex {
+            Some((k, a, tex)) => {
+                tex.set(ci, tex_opts());
+                *k = key;
+                *a = self.adj;
+            }
+            None => self.adj_tex = Some((key, self.adj, ctx.load_texture("tb-image-adjust", ci, tex_opts()))),
+        }
+        ctx.request_repaint();
     }
 
     fn export_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1778,6 +2034,88 @@ impl State {
         note(ui, p, tf(format!("Tên gợi ý: {}", self.default_name(self.fmt.ext()))).as_str());
         if self.doc.as_ref().is_some_and(|d| d.info.path.is_some()) {
             note(ui, p, t("File gốc không bị ghi đè nếu bạn chưa xác nhận."));
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        heading(ui, p, t("Bộ favicon cho web"));
+        note(ui, p, t("favicon.ico (16, 32, 48), PNG 16 và 32, apple-touch-icon 180, Android 192 và 512, site.webmanifest."));
+        if let Some(d) = &self.doc {
+            let (w, h) = d.img.dimensions();
+            if w != h {
+                note(ui, p, t("Ảnh không vuông được đặt giữa nền trong suốt."));
+            }
+            if w.max(h) < 512 {
+                ui.label(RichText::new(tf(format!("Ảnh chỉ {}px: bản 512 px sẽ bị phóng to và mờ.", w.max(h)))).size(11.5).color(kit::RED));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(self.busy.is_none(), kit::primary(t("Lưu bộ favicon…"), p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục; nếu đã có file cùng tên sẽ hỏi trước khi thay")).clicked() {
+                self.favicon_dialog(&ctx);
+            }
+            if kit::btn(ui, p, "copy", t("Thẻ HTML")).on_hover_text(t("Sao chép các thẻ <link> để dán vào <head>")).clicked() {
+                ctx.copy_text(FAVICON_HTML.to_string());
+                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép thẻ HTML"));
+            }
+        });
+    }
+
+    fn favicon_dialog(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() || self.doc.is_none() {
+            return;
+        }
+        let mut d = rfd::FileDialog::new().set_title(t("Chọn thư mục lưu favicon"));
+        if let Some(dir) = self.doc.as_ref().and_then(|d| d.info.path.as_ref()).and_then(|p| p.parent()) {
+            d = d.set_directory(dir);
+        }
+        let Some(dir) = d.pick_folder() else { return };
+        let taken: Vec<String> = favicon_names().into_iter().filter(|n| dir.join(n).exists()).map(String::from).collect();
+        if taken.is_empty() {
+            self.write_favicons(ctx, dir);
+        } else {
+            // Never replace files without asking.
+            self.fav_confirm = Some((dir, taken));
+        }
+    }
+
+    fn write_favicons(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        let Some(doc) = &self.doc else { return };
+        let img = doc.img.clone();
+        let name = Path::new(&doc.info.name).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "App".into());
+        self.spawn(ctx, t("Đang tạo favicon…"), move || Msg::Favicon(write_favicons(&img, &name, &dir).map(|(n, b)| (dir, n, b))));
+    }
+
+    fn favicon_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((dir, taken)) = self.fav_confirm.clone() else { return };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::NULL.with("tb-image-favicon-over"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(RichText::new(t("Thay các file đã có?")).size(15.0).strong().color(p.fg));
+                ui.add_space(6.0);
+                ui.label(RichText::new(dir.display().to_string()).size(12.0).color(p.fg2));
+                ui.add_space(4.0);
+                ui.label(RichText::new(tf(format!("{} file sẽ bị thay: {}", taken.len(), taken.join(", ")))).color(p.fg2));
+                ui.label(RichText::new(t("Không thể hoàn tác.")).color(p.fg2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new(t("Thay")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(egui::Button::new(t("Huỷ")).min_size(Vec2::new(0.0, CTRL_H))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                self.fav_confirm = None;
+                self.write_favicons(ctx, dir);
+            }
+            Some(false) => self.fav_confirm = None,
+            None => {}
         }
     }
 
@@ -2138,6 +2476,62 @@ impl State {
     }
 }
 
+/// The tool tabs, in order (Alt+1 … Alt+6).
+const TAB_ORDER: [Tab; 6] = [Tab::Info, Tab::Edit, Tab::Export, Tab::Base64, Tab::Svg, Tab::Batch];
+
+/// Whether a row of `n` equal cells `w` wide has room for an icon and the widest word.
+pub fn tab_words_fit(w: f32, n: usize, widest_word: f32) -> bool {
+    let cell = (w - 6.0) / n.max(1) as f32;
+    widest_word + 15.0 + 6.0 + 16.0 <= cell
+}
+
+/// A row of equal tabs across the width, styled like kit's segmented control: icon and word when
+/// every word fits, icons only otherwise (the word, and its Alt+number, show on hover). Returns
+/// whether the words are shown.
+fn icon_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str, &str)]) -> bool {
+    let w = ui.available_width();
+    let (h, inset) = (CTRL_H, 3.0);
+    let cell_w = (w - inset * 2.0) / items.len().max(1) as f32;
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    let measure = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x);
+    let widths: Vec<f32> = items.iter().map(|i| measure(i.2)).collect();
+    let words = tab_words_fit(w, items.len(), widths.iter().copied().fold(0.0, f32::max));
+    let (track, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let track_fill = if p.dark { p.bg3 } else { kit::mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
+    ui.painter().rect_filled(track, 9.0, track_fill);
+    let cell = |i: usize| Rect::from_min_size(Pos2::new(track.left() + inset + cell_w * i as f32, track.top() + inset), Vec2::new(cell_w, h - inset * 2.0));
+    let sel = items.iter().position(|i| i.0 == *value);
+    let id = ui.scope_id().with("tb-image-tabs");
+    if let Some(s) = sel {
+        let r = cell(s);
+        let l = ui.ctx().animate_value_with_time(id.with("l"), r.left(), 0.2);
+        let pill = Rect::from_min_size(Pos2::new(l, r.top()), r.size());
+        ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha(if p.dark { 60 } else { 18 }));
+        ui.painter().rect_filled(pill, 7.0, if p.dark { crate::theme::bg4(p) } else { Color32::WHITE });
+    }
+    for (i, (v, icon, label)) in items.iter().enumerate() {
+        let r = cell(i);
+        let resp = ui.interact(r, id.with(i), Sense::click());
+        let (hv, _) = kit::anim(ui, &resp);
+        let on = sel == Some(i);
+        let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, hv) };
+        if words {
+            let x0 = r.center().x - (21.0 + widths[i]) / 2.0;
+            crate::icons::paint(ui, Rect::from_center_size(Pos2::new(x0 + 7.5, r.center().y), Vec2::splat(15.0)), icon, 15.0, fg);
+            ui.painter().text(Pos2::new(x0 + 21.0, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), fg);
+        } else {
+            crate::icons::paint(ui, Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, 16.0, fg);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, 7.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+        }
+        if resp.on_hover_text(format!("{label}  (Alt+{})", i + 1)).clicked() && !on {
+            *value = *v;
+        }
+    }
+    words
+}
+
 fn drop_overlay(ui: &egui::Ui, p: &Palette, r: Rect) {
     let painter = ui.painter_at(r);
     painter.rect(r.shrink(2.0), 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
@@ -2425,6 +2819,87 @@ mod tests {
         assert!(out.join("pic-2.jpg").is_file(), "the second run never overwrites");
         assert!(convert_one(&base.join("missing.png"), &out, OutFmt::Png, 80, &[], 0).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adjustments() {
+        let id = Adjust::default();
+        assert!(id.is_identity());
+        let lut = adjust_lut(&id);
+        assert!(lut.iter().enumerate().all(|(i, v)| *v as usize == i));
+        assert_eq!(adjust_px([10, 200, 30, 77], &id, &lut), [10, 200, 30, 77]);
+        // Brightness shifts, contrast -100 flattens to mid-grey, +100 pushes to the ends.
+        let b = Adjust { brightness: 20, ..id };
+        assert_eq!(adjust_px([100, 0, 250, 255], &b, &adjust_lut(&b)), [151, 51, 255, 255]);
+        let flat = Adjust { contrast: -100, ..id };
+        assert_eq!(adjust_px([0, 90, 255, 10], &flat, &adjust_lut(&flat)), [128, 128, 128, 10]);
+        let hard = Adjust { contrast: 100, ..id };
+        assert_eq!(adjust_px([100, 160, 128, 255], &hard, &adjust_lut(&hard)), [0, 255, 128, 255]);
+        // Grayscale gives equal channels; -100 saturation does too; invert flips; alpha stays.
+        let g = Adjust { gray: true, ..id };
+        let px = adjust_px([255, 0, 0, 200], &g, &adjust_lut(&g));
+        assert!(px[0] == px[1] && px[1] == px[2] && px[3] == 200);
+        assert_eq!(px[0], 54);
+        let s = Adjust { saturation: -100, ..id };
+        assert_eq!(adjust_px([255, 0, 0, 200], &s, &adjust_lut(&s)), px);
+        let inv = Adjust { invert: true, ..id };
+        assert_eq!(adjust_px([0, 100, 255, 5], &inv, &adjust_lut(&inv)), [255, 155, 0, 5]);
+        // On a whole image, through the edit op.
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255])));
+        let out = apply_op(&img, Op::Adjust(inv));
+        assert_eq!(out.dimensions(), (3, 2));
+        assert_eq!(out.get_pixel(2, 1).0, [245, 235, 225, 255]);
+        assert_eq!(apply_adjust(&img, id).get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn favicon_pack() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 40, image::Rgba([0, 120, 255, 255])));
+        let files = favicon_files(&img, "My App").unwrap();
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names, favicon_names());
+        for (name, bytes) in &files {
+            if let Some((_, s)) = FAVICON_PNGS.iter().find(|f| f.0 == name) {
+                let png = image::load_from_memory(bytes).unwrap();
+                assert_eq!(png.dimensions(), (*s, *s), "{name}");
+                // Padded top: transparent, except the iOS icon, which sits on white.
+                let top = png.to_rgba8().get_pixel(*s / 2, 0).0;
+                if name.starts_with("apple") {
+                    assert_eq!(top, [255, 255, 255, 255]);
+                } else {
+                    assert_eq!(top[3], 0, "{name}");
+                }
+            }
+        }
+        let ico = &files[0].1;
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 3, 0]);
+        let manifest: serde_json::Value = serde_json::from_slice(&files.last().unwrap().1).unwrap();
+        assert_eq!(manifest["name"], "My App");
+        assert_eq!(manifest["icons"][1]["sizes"], "512x512");
+        for n in favicon_names() {
+            assert!(n == "site.webmanifest" || FAVICON_HTML.contains(n) || n.starts_with("android"), "{n}");
+        }
+    }
+
+    #[test]
+    fn favicons_are_written_to_a_temp_folder() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-image-fav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])));
+        let (n, bytes) = write_favicons(&img, "x", &dir).unwrap();
+        assert_eq!(n, favicon_names().len());
+        assert!(bytes > 0);
+        assert!(favicon_names().iter().all(|f| dir.join(f).is_file()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_labels_fit_only_when_wide() {
+        // The side panel (310 px less padding) is too narrow for six words; a wide one is not.
+        assert!(!tab_words_fit(288.0, 6, 60.0));
+        assert!(tab_words_fit(700.0, 6, 60.0));
+        assert_eq!(TAB_ORDER.len(), 6);
     }
 
     #[test]
