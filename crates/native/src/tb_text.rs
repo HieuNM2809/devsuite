@@ -4,8 +4,11 @@
 //! NFC / NFD for Vietnamese letters, TCVN3 (ABC) and VNI-Windows → Unicode), line tools (sort,
 //! reverse, dedupe / unique / count duplicates with an ignore-case option, trim, prefix / suffix,
 //! numbering, shuffle, word wrap at N columns), counts (with word frequencies and the longest
-//! line), find & replace (plain or regex, or keep / drop the matching lines, with match counts)
-//! and a lorem ipsum generator (Latin and Vietnamese).
+//! line), find & replace (plain or regex, or keep / drop the matching lines, with match counts),
+//! columns (CSV / TSV aware: convert a table and pick columns, split fields into lines, join lines
+//! with quotes), escape / unescape for JSON, SQL and regex strings, comparing two lists (only in
+//! A, only in B, in both) and a lorem ipsum generator (Latin and Vietnamese). Numbering takes a
+//! format ({n}, {a}, {i}, zero padding).
 //!
 //! All transformations live in `ops` as pure functions with unit tests; the page only wires them
 //! to the panes. Inputs over `BIG` bytes are transformed on a worker thread.
@@ -598,6 +601,10 @@ pub mod ops {
         pub loose: bool,
         /// The wrap width in characters (at least 1).
         pub width: usize,
+        /// The numbering format (see `number_lines`).
+        pub num_fmt: &'a str,
+        pub num_zero: bool,
+        pub num_skip_empty: bool,
     }
 
     /// The key two lines are compared by when looking for duplicates.
@@ -690,11 +697,7 @@ pub mod ops {
             Lines::RemoveEmpty => v.retain(|l| !l.trim().is_empty()),
             Lines::Trim => v = v.iter().map(|l| l.trim().to_string()).collect(),
             Lines::Affix => v = v.iter().map(|l| format!("{}{l}{}", o.prefix, o.suffix)).collect(),
-            Lines::Number => {
-                let last = o.start.saturating_add(v.len().saturating_sub(1) as i64);
-                let width = o.start.to_string().len().max(last.to_string().len());
-                v = v.iter().enumerate().map(|(i, l)| format!("{:>width$}. {l}", o.start.saturating_add(i as i64))).collect();
-            }
+            Lines::Number => v = number_lines(&v, o.start, o.num_fmt, o.num_zero, o.num_skip_empty),
             Lines::Shuffle => shuffle(&mut v, o.seed),
         }
         join(v, end)
@@ -894,6 +897,480 @@ pub mod ops {
         let distinct: std::collections::HashSet<String> = words.iter().map(|w| w.to_lowercase()).collect();
         let avg = if words.is_empty() { 0.0 } else { words.iter().map(|w| w.chars().count()).sum::<usize>() as f64 / words.len() as f64 };
         (distinct.len(), avg)
+    }
+
+    // ---------- numbering ----------
+
+    /// "a", "b", … "z", "aa", "ab" (bijective base 26) for n ≥ 1.
+    pub fn letters(n: i64) -> Option<String> {
+        if n < 1 {
+            return None;
+        }
+        let mut n = n;
+        let mut out = Vec::new();
+        while n > 0 {
+            n -= 1;
+            out.push((b'a' + (n % 26) as u8) as char);
+            n /= 26;
+        }
+        Some(out.iter().rev().collect())
+    }
+
+    /// Lower-case Roman numerals for 1 to 3999.
+    pub fn roman(n: i64) -> Option<String> {
+        if !(1..=3999).contains(&n) {
+            return None;
+        }
+        let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+        let mut n = n;
+        let mut out = String::new();
+        for (v, s) in table {
+            while n >= v {
+                out.push_str(s);
+                n -= v;
+            }
+        }
+        Some(out)
+    }
+
+    /// Numbers lines with a format: `{n}` the number (right-aligned, or zero-padded with `zero`),
+    /// `{a}` / `{A}` a letter, `{i}` / `{I}` a Roman numeral, `{line}` the line (after the
+    /// format when absent). Empty lines are left unnumbered with `skip_empty`.
+    pub fn number_lines(lines: &[String], start: i64, fmt: &str, zero: bool, skip_empty: bool) -> Vec<String> {
+        let fmt = if fmt.is_empty() { "{n}. " } else { fmt };
+        let counted = if skip_empty { lines.iter().filter(|l| !l.trim().is_empty()).count() } else { lines.len() };
+        let last = start.saturating_add(counted.saturating_sub(1) as i64);
+        let width = start.to_string().len().max(last.to_string().len());
+        let mut k = start;
+        lines
+            .iter()
+            .map(|l| {
+                if skip_empty && l.trim().is_empty() {
+                    return l.clone();
+                }
+                let n = if zero && k >= 0 { format!("{k:0width$}") } else { format!("{k:>width$}") };
+                let a = letters(k).unwrap_or_else(|| k.to_string());
+                let i = roman(k).unwrap_or_else(|| k.to_string());
+                let head = fmt.replace("{n}", &n).replace("{a}", &a).replace("{A}", &a.to_uppercase()).replace("{i}", &i).replace("{I}", &i.to_uppercase());
+                k = k.saturating_add(1);
+                if head.contains("{line}") { head.replace("{line}", l) } else { format!("{head}{l}") }
+            })
+            .collect()
+    }
+
+    // ---------- columns: CSV / TSV split and join ----------
+
+    /// The separator of a table.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum Delim {
+        /// Guessed from the first line.
+        #[default]
+        Auto,
+        Comma,
+        Tab,
+        Semicolon,
+        Pipe,
+        /// Runs of spaces or tabs, without quoting.
+        Spaces,
+    }
+
+    impl Delim {
+        fn ch(self) -> char {
+            match self {
+                Delim::Tab => '\t',
+                Delim::Semicolon => ';',
+                Delim::Pipe => '|',
+                Delim::Spaces => ' ',
+                Delim::Auto | Delim::Comma => ',',
+            }
+        }
+    }
+
+    /// The separator of the first non-empty line: the most frequent of tab, comma, semicolon and
+    /// pipe outside quotes; runs of spaces when there is none.
+    pub fn sniff_delim(s: &str) -> Delim {
+        let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let mut n = [0usize; 4];
+        let mut quoted = false;
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                '\t' if !quoted => n[0] += 1,
+                ',' if !quoted => n[1] += 1,
+                ';' if !quoted => n[2] += 1,
+                '|' if !quoted => n[3] += 1,
+                _ => {}
+            }
+        }
+        let best = (0..4).fold(0, |b, i| if n[i] > n[b] { i } else { b });
+        if n[best] == 0 {
+            return if line.trim().contains(char::is_whitespace) { Delim::Spaces } else { Delim::Comma };
+        }
+        [Delim::Tab, Delim::Comma, Delim::Semicolon, Delim::Pipe][best]
+    }
+
+    /// Reads delimited text with RFC 4180 quoting ("a,b", "say ""hi""", line breaks inside
+    /// quotes). Blank lines are skipped.
+    pub fn parse_table(s: &str, d: Delim) -> Vec<Vec<String>> {
+        let d = if d == Delim::Auto { sniff_delim(s) } else { d };
+        if d == Delim::Spaces {
+            return s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split_whitespace().map(str::to_string).collect()).collect();
+        }
+        let sep = d.ch();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut row: Vec<String> = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        let mut it = s.chars().peekable();
+        let end_row = |row: &mut Vec<String>, rows: &mut Vec<Vec<String>>| {
+            let r = std::mem::take(row);
+            if !(r.len() == 1 && r[0].trim().is_empty()) {
+                rows.push(r);
+            }
+        };
+        while let Some(c) = it.next() {
+            if quoted {
+                if c == '"' {
+                    if it.peek() == Some(&'"') {
+                        field.push('"');
+                        it.next();
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    field.push(c);
+                }
+                continue;
+            }
+            match c {
+                '"' if field.is_empty() => quoted = true,
+                '\r' if it.peek() == Some(&'\n') => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    end_row(&mut row, &mut rows);
+                }
+                c if c == sep => row.push(std::mem::take(&mut field)),
+                c => field.push(c),
+            }
+        }
+        if !field.is_empty() || !row.is_empty() {
+            row.push(field);
+            end_row(&mut row, &mut rows);
+        }
+        rows
+    }
+
+    /// One field, quoted when it holds the separator, a quote or a line break.
+    pub fn write_field(f: &str, sep: char) -> String {
+        if f.contains(sep) || f.contains('"') || f.contains('\n') || f.contains('\r') {
+            format!("\"{}\"", f.replace('"', "\"\""))
+        } else {
+            f.to_string()
+        }
+    }
+
+    /// How a table is written out.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum TableOut {
+        #[default]
+        Csv,
+        Tsv,
+        Semicolon,
+        Pipe,
+        /// Columns padded with spaces to line up.
+        Aligned,
+        /// A Markdown table, the first row as the header.
+        Markdown,
+    }
+
+    pub fn write_table(rows: &[Vec<String>], out: TableOut) -> String {
+        let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let cell = |r: &Vec<String>, i: usize| r.get(i).cloned().unwrap_or_default();
+        match out {
+            TableOut::Csv | TableOut::Tsv | TableOut::Semicolon | TableOut::Pipe => {
+                let sep = match out {
+                    TableOut::Tsv => '\t',
+                    TableOut::Semicolon => ';',
+                    TableOut::Pipe => '|',
+                    _ => ',',
+                };
+                rows.iter().map(|r| r.iter().map(|f| write_field(f, sep)).collect::<Vec<_>>().join(&sep.to_string())).collect::<Vec<_>>().join("\n")
+            }
+            TableOut::Aligned | TableOut::Markdown => {
+                let md = out == TableOut::Markdown;
+                let text = |r: &Vec<String>, i: usize| {
+                    let c = cell(r, i).replace(['\r', '\n'], " ");
+                    if md { c.replace('|', "\\|") } else { c }
+                };
+                let widths: Vec<usize> = (0..ncols).map(|i| rows.iter().map(|r| text(r, i).chars().count()).max().unwrap_or(0).max(if md { 3 } else { 0 })).collect();
+                let line = |r: &Vec<String>| {
+                    let cells: Vec<String> = (0..ncols).map(|i| format!("{:<w$}", text(r, i), w = widths[i])).collect();
+                    if md { format!("| {} |", cells.join(" | ")) } else { cells.join("  ").trim_end().to_string() }
+                };
+                let mut out: Vec<String> = Vec::with_capacity(rows.len() + 1);
+                for (k, r) in rows.iter().enumerate() {
+                    out.push(line(r));
+                    if md && k == 0 {
+                        out.push(format!("|{}|", widths.iter().map(|w| "-".repeat(w + 2)).collect::<Vec<_>>().join("|")));
+                    }
+                }
+                out.join("\n")
+            }
+        }
+    }
+
+    /// Column numbers from 1: "1,3-5", "2-" (to the last), "" (all). 0-based indices, or the part
+    /// that could not be read.
+    pub fn parse_cols(spec: &str, ncols: usize) -> Result<Vec<usize>, String> {
+        if spec.trim().is_empty() {
+            return Ok((0..ncols).collect());
+        }
+        let num = |p: &str, whole: &str| -> Result<usize, String> { p.trim().parse::<usize>().ok().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| whole.trim().to_string()) };
+        let mut out = Vec::new();
+        for part in spec.split(',').filter(|p| !p.trim().is_empty()) {
+            match part.split_once('-') {
+                Some((a, b)) => {
+                    let a = if a.trim().is_empty() { 1 } else { num(a, part)? };
+                    let b = if b.trim().is_empty() { ncols.max(a) } else { num(b, part)? };
+                    if a > b {
+                        return Err(part.trim().to_string());
+                    }
+                    out.extend(a - 1..b);
+                }
+                None => out.push(num(part, part)? - 1),
+            }
+        }
+        Ok(out)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum ColMode {
+        /// Read a table and write it with another separator, keeping some columns.
+        #[default]
+        Convert,
+        /// Every field on its own line.
+        Split,
+        /// All lines on one line.
+        Join,
+    }
+
+    /// The quote put around each item when joining.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum Quote {
+        #[default]
+        None,
+        Single,
+        Double,
+        Backtick,
+    }
+
+    pub struct ColOpts<'a> {
+        pub mode: ColMode,
+        pub from: Delim,
+        pub to: TableOut,
+        pub cols: &'a str,
+        /// The join separator; `\t` and `\n` stand for a tab and a line break.
+        pub sep: &'a str,
+        pub quote: Quote,
+        /// Wrap the joined list in parentheses (an SQL IN list).
+        pub paren: bool,
+        pub trim: bool,
+        pub skip_empty: bool,
+    }
+
+    /// The output, and (rows, columns) for a table or (items, 0) for split and join; or the
+    /// column spec part that could not be read.
+    pub fn columns_tool(s: &str, o: &ColOpts) -> Result<(String, usize, usize), String> {
+        let tidy = |f: String| if o.trim { f.trim().to_string() } else { f };
+        match o.mode {
+            ColMode::Convert => {
+                let rows = parse_table(s, o.from);
+                let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let pick = parse_cols(o.cols, ncols)?;
+                let rows: Vec<Vec<String>> = rows.into_iter().map(|r| pick.iter().map(|&i| tidy(r.get(i).cloned().unwrap_or_default())).collect()).collect();
+                Ok((write_table(&rows, o.to), rows.len(), pick.len()))
+            }
+            ColMode::Split => {
+                let items: Vec<String> = parse_table(s, o.from).into_iter().flatten().map(tidy).filter(|f| !(o.skip_empty && f.is_empty())).collect();
+                let n = items.len();
+                Ok((items.join("\n"), n, 0))
+            }
+            ColMode::Join => {
+                let items: Vec<String> = s.lines().map(|l| tidy(l.to_string())).filter(|l| !(o.skip_empty && l.trim().is_empty())).collect();
+                let q = |x: &str| match o.quote {
+                    Quote::None => x.to_string(),
+                    Quote::Single => format!("'{}'", x.replace('\'', "''")),
+                    Quote::Double => format!("\"{}\"", x.replace('"', "\"\"")),
+                    Quote::Backtick => format!("`{}`", x.replace('`', "``")),
+                };
+                let sep = o.sep.replace("\\t", "\t").replace("\\n", "\n");
+                let body = items.iter().map(|x| q(x)).collect::<Vec<_>>().join(&sep);
+                let n = items.len();
+                Ok((if o.paren { format!("({body})") } else { body }, n, 0))
+            }
+        }
+    }
+
+    // ---------- escape / unescape ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum EscLang {
+        /// The inside of a JSON string.
+        #[default]
+        Json,
+        /// The inside of an SQL string literal ('…').
+        Sql,
+        /// A literal text inside a regular expression.
+        Regex,
+    }
+
+    pub fn escape(s: &str, lang: EscLang) -> String {
+        match lang {
+            EscLang::Json => {
+                let mut out = String::with_capacity(s.len() + 8);
+                for c in s.chars() {
+                    match c {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        '\u{8}' => out.push_str("\\b"),
+                        '\u{c}' => out.push_str("\\f"),
+                        c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                        c => out.push(c),
+                    }
+                }
+                out
+            }
+            EscLang::Sql => s.replace('\'', "''"),
+            EscLang::Regex => regex::escape(s),
+        }
+    }
+
+    /// The text an escaped string stands for; surrounding quotes are dropped. On error, the
+    /// character position (from 1) and the sequence that is not valid.
+    pub fn unescape(s: &str, lang: EscLang) -> Result<String, (usize, String)> {
+        let strip = |s: &str, q: char| -> String {
+            let t = s.trim();
+            if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) { t[1..t.len() - 1].to_string() } else { s.to_string() }
+        };
+        match lang {
+            EscLang::Sql => Ok(strip(s, '\'').replace("''", "'")),
+            EscLang::Regex => {
+                let cs: Vec<char> = s.chars().collect();
+                let mut out = String::with_capacity(s.len());
+                let mut i = 0;
+                while i < cs.len() {
+                    if cs[i] == '\\' {
+                        match cs.get(i + 1) {
+                            None => return Err((i + 1, "\\".into())),
+                            // \d, \w, \n … are classes or escapes of their own: kept.
+                            Some(&n) if n.is_alphanumeric() => {
+                                out.push('\\');
+                                out.push(n);
+                            }
+                            Some(&n) => out.push(n),
+                        }
+                        i += 2;
+                    } else {
+                        out.push(cs[i]);
+                        i += 1;
+                    }
+                }
+                Ok(out)
+            }
+            EscLang::Json => {
+                let body = strip(s, '"');
+                let cs: Vec<char> = body.chars().collect();
+                let mut out = String::with_capacity(body.len());
+                let mut i = 0;
+                let hex4 = |i: usize| -> Option<u32> {
+                    let h: String = cs.get(i..i + 4)?.iter().collect();
+                    if h.chars().all(|c| c.is_ascii_hexdigit()) { u32::from_str_radix(&h, 16).ok() } else { None }
+                };
+                while i < cs.len() {
+                    if cs[i] != '\\' {
+                        out.push(cs[i]);
+                        i += 1;
+                        continue;
+                    }
+                    let bad = |len: usize| (i + 1, cs[i..(i + len).min(cs.len())].iter().collect::<String>());
+                    let Some(&e) = cs.get(i + 1) else { return Err(bad(1)) };
+                    match e {
+                        '"' | '\\' | '/' => out.push(e),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'u' => {
+                            let hi = hex4(i + 2).ok_or_else(|| bad(6))?;
+                            let mut used = 6;
+                            let c = if (0xD800..0xDC00).contains(&hi) {
+                                // A surrogate pair: the low half must follow.
+                                let lo = (cs.get(i + 6) == Some(&'\\') && cs.get(i + 7) == Some(&'u')).then(|| hex4(i + 8)).flatten().filter(|lo| (0xDC00..0xE000).contains(lo)).ok_or_else(|| bad(6))?;
+                                used = 12;
+                                char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                            } else {
+                                char::from_u32(hi)
+                            };
+                            out.push(c.ok_or_else(|| bad(6))?);
+                            i += used;
+                            continue;
+                        }
+                        _ => return Err(bad(2)),
+                    }
+                    i += 2;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    // ---------- compare two lists ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub enum CmpOut {
+        #[default]
+        OnlyA,
+        OnlyB,
+        Both,
+        /// Everything, each item once.
+        Union,
+    }
+
+    /// How many distinct items each side has and how they overlap.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct CmpStats {
+        pub a: usize,
+        pub b: usize,
+        pub only_a: usize,
+        pub only_b: usize,
+        pub both: usize,
+    }
+
+    /// Compares two lists of lines (blank lines ignored, each item once, first spelling kept):
+    /// the chosen part in the order of A (then B), and the counts.
+    pub fn compare_lists(a: &str, b: &str, loose: bool, out: CmpOut) -> (String, CmpStats) {
+        let items = |s: &str| {
+            let mut seen = std::collections::HashSet::new();
+            s.lines().filter(|l| !l.trim().is_empty()).filter(|l| seen.insert(dup_key(l, loose))).map(str::to_string).collect::<Vec<String>>()
+        };
+        let (va, vb) = (items(a), items(b));
+        let ka: std::collections::HashSet<String> = va.iter().map(|l| dup_key(l, loose)).collect();
+        let kb: std::collections::HashSet<String> = vb.iter().map(|l| dup_key(l, loose)).collect();
+        let only_a: Vec<&String> = va.iter().filter(|l| !kb.contains(&dup_key(l, loose))).collect();
+        let only_b: Vec<&String> = vb.iter().filter(|l| !ka.contains(&dup_key(l, loose))).collect();
+        let both: Vec<&String> = va.iter().filter(|l| kb.contains(&dup_key(l, loose))).collect();
+        let st = CmpStats { a: va.len(), b: vb.len(), only_a: only_a.len(), only_b: only_b.len(), both: both.len() };
+        let pick: Vec<&String> = match out {
+            CmpOut::OnlyA => only_a,
+            CmpOut::OnlyB => only_b,
+            CmpOut::Both => both,
+            CmpOut::Union => va.iter().chain(only_b).collect(),
+        };
+        (pick.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"), st)
     }
 
     // ---------- lorem ipsum ----------
@@ -1125,7 +1602,7 @@ pub mod ops {
         }
 
         fn lo() -> LineOpts<'static> {
-            LineOpts { prefix: "- ", suffix: ";", start: 1, seed: 7, loose: false, width: 10 }
+            LineOpts { prefix: "- ", suffix: ";", start: 1, seed: 7, loose: false, width: 10, num_fmt: "{n}. ", num_zero: false, num_skip_empty: false }
         }
 
         #[test]
@@ -1284,6 +1761,130 @@ pub mod ops {
             assert_eq!(lorem(LoremLang::Latin, LoremUnit::Sentences, 4, 9, false), s);
             assert_ne!(lorem(LoremLang::Latin, LoremUnit::Sentences, 4, 10, false), s);
         }
+
+        fn strings(v: &[&str]) -> Vec<String> {
+            v.iter().map(|s| s.to_string()).collect()
+        }
+
+        #[test]
+        fn numbering_formats() {
+            let v = strings(&["a", "", "b"]);
+            assert_eq!(number_lines(&v, 1, "{n}) ", false, false), strings(&["1) a", "2) ", "3) b"]));
+            assert_eq!(number_lines(&v, 1, "[{n}] ", false, true), strings(&["[1] a", "", "[2] b"]));
+            assert_eq!(number_lines(&v, 1, "{a}. ", false, true), strings(&["a. a", "", "b. b"]));
+            assert_eq!(number_lines(&v, 4, "{I}. ", false, false), strings(&["IV. a", "V. ", "VI. b"]));
+            assert_eq!(number_lines(&v, 1, "{line} #{n}", false, true), strings(&["a #1", "", "b #2"]));
+            let ten: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+            assert_eq!(number_lines(&ten, 1, "{n}. ", true, false)[0], "01. 0");
+            assert_eq!(number_lines(&ten, 1, "", false, false)[0], " 1. 0");
+            assert_eq!(letters(26).as_deref(), Some("z"));
+            assert_eq!(letters(27).as_deref(), Some("aa"));
+            assert_eq!(letters(0), None);
+            assert_eq!(roman(1994).as_deref(), Some("mcmxciv"));
+            assert_eq!(roman(0), None);
+            // Out of range: the plain number.
+            assert_eq!(number_lines(&strings(&["x"]), 0, "{a}-{i} ", false, false), strings(&["0-0 x"]));
+        }
+
+        #[test]
+        fn tables_are_read_with_quotes() {
+            let s = "name,note\n\"Lê, Văn\",\"nói \"\"chào\"\"\"\nx,\"hai\ndòng\"\r\n\n";
+            assert_eq!(parse_table(s, Delim::Comma), vec![strings(&["name", "note"]), strings(&["Lê, Văn", "nói \"chào\""]), strings(&["x", "hai\ndòng"])]);
+            assert_eq!(parse_table(s, Delim::Auto), parse_table(s, Delim::Comma));
+            assert_eq!(sniff_delim("a\tb\tc"), Delim::Tab);
+            assert_eq!(sniff_delim("a;b;c,d"), Delim::Semicolon);
+            assert_eq!(sniff_delim("\"a;b\",c"), Delim::Comma);
+            assert_eq!(sniff_delim("a  b   c"), Delim::Spaces);
+            assert_eq!(sniff_delim("abc"), Delim::Comma);
+            assert_eq!(parse_table("a   b\n c d ", Delim::Spaces), vec![strings(&["a", "b"]), strings(&["c", "d"])]);
+            assert_eq!(parse_table("a,,b", Delim::Comma), vec![strings(&["a", "", "b"])]);
+            assert_eq!(parse_table("", Delim::Comma), Vec::<Vec<String>>::new());
+        }
+
+        #[test]
+        fn tables_are_written() {
+            let rows = vec![strings(&["id", "tên"]), strings(&["1", "a,b"]), strings(&["22"])];
+            assert_eq!(write_table(&rows, TableOut::Csv), "id,tên\n1,\"a,b\"\n22");
+            assert_eq!(write_table(&rows, TableOut::Tsv), "id\ttên\n1\ta,b\n22");
+            assert_eq!(write_table(&rows, TableOut::Aligned), "id  tên\n1   a,b\n22");
+            assert_eq!(write_table(&rows, TableOut::Markdown), "| id  | tên |\n|-----|-----|\n| 1   | a,b |\n| 22  |     |");
+            assert_eq!(write_field("say \"hi\"", ','), "\"say \"\"hi\"\"\"");
+            // What is written is read back.
+            assert_eq!(parse_table(&write_table(&rows, TableOut::Csv), Delim::Comma), rows);
+        }
+
+        #[test]
+        fn column_specs() {
+            assert_eq!(parse_cols("", 3), Ok(vec![0, 1, 2]));
+            assert_eq!(parse_cols("1,3-4", 5), Ok(vec![0, 2, 3]));
+            assert_eq!(parse_cols("2-", 4), Ok(vec![1, 2, 3]));
+            assert_eq!(parse_cols("3,1", 4), Ok(vec![2, 0]));
+            assert_eq!(parse_cols("0", 4), Err("0".into()));
+            assert_eq!(parse_cols("x, 2", 4), Err("x".into()));
+            assert_eq!(parse_cols("4-2", 4), Err("4-2".into()));
+        }
+
+        fn co() -> ColOpts<'static> {
+            ColOpts { mode: ColMode::Convert, from: Delim::Auto, to: TableOut::Tsv, cols: "", sep: ", ", quote: Quote::None, paren: false, trim: true, skip_empty: true }
+        }
+
+        #[test]
+        fn column_tool_modes() {
+            let csv = "a, b ,c\n1,2,3\n";
+            assert_eq!(columns_tool(csv, &co()), Ok(("a\tb\tc\n1\t2\t3".into(), 2, 3)));
+            assert_eq!(columns_tool(csv, &ColOpts { cols: "3,1", ..co() }).unwrap().0, "c\ta\n3\t1");
+            assert_eq!(columns_tool(csv, &ColOpts { cols: "9", ..co() }).unwrap().0, "\n");
+            assert!(columns_tool(csv, &ColOpts { cols: "x", ..co() }).is_err());
+            assert_eq!(columns_tool("a,b,,c", &ColOpts { mode: ColMode::Split, ..co() }), Ok(("a\nb\nc".into(), 3, 0)));
+            let list = "táo\n O'Neil \n\ncam\n";
+            let join = ColOpts { mode: ColMode::Join, quote: Quote::Single, paren: true, ..co() };
+            assert_eq!(columns_tool(list, &join), Ok(("('táo', 'O''Neil', 'cam')".into(), 3, 0)));
+            let tabbed = ColOpts { mode: ColMode::Join, sep: "\\t", ..co() };
+            assert_eq!(columns_tool("a\nb", &tabbed).unwrap().0, "a\tb");
+            let dq = ColOpts { mode: ColMode::Join, quote: Quote::Double, sep: ",", ..co() };
+            assert_eq!(columns_tool("x\"y\nz", &dq).unwrap().0, "\"x\"\"y\",\"z\"");
+        }
+
+        #[test]
+        fn escapes_round_trip() {
+            let s = "Tiếng \"Việt\"\n\ttab \\ end\u{1}";
+            for lang in [EscLang::Json, EscLang::Sql, EscLang::Regex] {
+                assert_eq!(unescape(&escape(s, lang), lang).as_deref(), Ok(s), "{lang:?}");
+            }
+            assert_eq!(escape("a\"b\n", EscLang::Json), "a\\\"b\\n");
+            assert_eq!(escape("\u{1}", EscLang::Json), "\\u0001");
+            assert_eq!(escape("O'Neil", EscLang::Sql), "O''Neil");
+            assert_eq!(escape("1.5*(x)", EscLang::Regex), "1\\.5\\*\\(x\\)");
+        }
+
+        #[test]
+        fn unescape_details() {
+            assert_eq!(unescape("\"a\\u00e9\\/b\"", EscLang::Json).as_deref(), Ok("aé/b"));
+            assert_eq!(unescape("\\ud83d\\ude00", EscLang::Json).as_deref(), Ok("😀"));
+            assert_eq!(unescape("x\\q", EscLang::Json), Err((2, "\\q".into())));
+            assert_eq!(unescape("\\u12", EscLang::Json), Err((1, "\\u12".into())));
+            assert_eq!(unescape("\\ud83d", EscLang::Json), Err((1, "\\ud83d".into())));
+            assert_eq!(unescape("end\\", EscLang::Json), Err((4, "\\".into())));
+            assert_eq!(unescape("'O''Neil'", EscLang::Sql).as_deref(), Ok("O'Neil"));
+            assert_eq!(unescape("\\d+\\.\\d+", EscLang::Regex).as_deref(), Ok("\\d+.\\d+"));
+            assert_eq!(unescape("a\\", EscLang::Regex), Err((2, "\\".into())));
+        }
+
+        #[test]
+        fn lists_are_compared() {
+            let a = "táo\ncam\nTáo\nnho\n\n";
+            let b = "cam \nchuối\nNHO\n";
+            let (only_a, st) = compare_lists(a, b, false, CmpOut::OnlyA);
+            assert_eq!(only_a, "táo\ncam\nTáo\nnho");
+            assert_eq!(st, CmpStats { a: 4, b: 3, only_a: 4, only_b: 3, both: 0 });
+            let (only_a, st) = compare_lists(a, b, true, CmpOut::OnlyA);
+            assert_eq!(only_a, "táo");
+            assert_eq!(st, CmpStats { a: 3, b: 3, only_a: 1, only_b: 1, both: 2 });
+            assert_eq!(compare_lists(a, b, true, CmpOut::OnlyB).0, "chuối");
+            assert_eq!(compare_lists(a, b, true, CmpOut::Both).0, "cam\nnho");
+            assert_eq!(compare_lists(a, b, true, CmpOut::Union).0, "táo\ncam\nnho\nchuối");
+            assert_eq!(compare_lists("", "", true, CmpOut::Union), (String::new(), CmpStats::default()));
+        }
     }
 }
 // ---- ops end
@@ -1298,6 +1899,12 @@ enum Cat {
     Find,
     Lorem,
     Stats,
+    /// CSV / TSV: convert a table, split fields into lines, join lines.
+    Columns,
+    /// Escape or unescape for JSON, SQL and regex strings.
+    Escape,
+    /// Two lists: only in A, only in B, in both.
+    Compare,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -1336,6 +1943,24 @@ struct Opts {
     line_loose: bool,
     wrap_width: u32,
     find_mode: ops::FindMode,
+    /// Numbering format ({n}, {a}, {A}, {i}, {I}, {line}), zero padding, empty lines skipped.
+    num_fmt: String,
+    num_zero: bool,
+    num_skip_empty: bool,
+    col_mode: ops::ColMode,
+    col_from: ops::Delim,
+    col_to: ops::TableOut,
+    col_spec: String,
+    join_sep: String,
+    join_quote: ops::Quote,
+    join_paren: bool,
+    col_trim: bool,
+    col_skip_empty: bool,
+    esc_lang: ops::EscLang,
+    /// Unescape instead of escape.
+    esc_back: bool,
+    cmp_out: ops::CmpOut,
+    cmp_loose: bool,
 }
 
 impl Default for Opts {
@@ -1362,6 +1987,22 @@ impl Default for Opts {
             line_loose: false,
             wrap_width: 80,
             find_mode: ops::FindMode::Replace,
+            num_fmt: "{n}. ".into(),
+            num_zero: false,
+            num_skip_empty: false,
+            col_mode: ops::ColMode::Convert,
+            col_from: ops::Delim::Auto,
+            col_to: ops::TableOut::Aligned,
+            col_spec: String::new(),
+            join_sep: ", ".into(),
+            join_quote: ops::Quote::None,
+            join_paren: false,
+            col_trim: true,
+            col_skip_empty: true,
+            esc_lang: ops::EscLang::Json,
+            esc_back: false,
+            cmp_out: ops::CmpOut::OnlyA,
+            cmp_loose: true,
         }
     }
 }
@@ -1374,7 +2015,8 @@ struct Outcome {
     error: Option<String>,
 }
 
-fn run(o: &Opts, input: &str) -> Outcome {
+/// Runs the chosen tool on the input (and on list B for the list comparison).
+fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
     let text = match o.cat {
         Cat::Case => ops::convert_case(input, o.case),
         Cat::Viet => match o.viet {
@@ -1386,7 +2028,17 @@ fn run(o: &Opts, input: &str) -> Outcome {
             Viet::Vni => ops::vni_to_unicode(input),
         },
         Cat::Lines => {
-            let lo = ops::LineOpts { prefix: &o.prefix, suffix: &o.suffix, start: o.start, seed: o.shuffle_seed, loose: o.line_loose, width: o.wrap_width.clamp(1, 10_000) as usize };
+            let lo = ops::LineOpts {
+                prefix: &o.prefix,
+                suffix: &o.suffix,
+                start: o.start,
+                seed: o.shuffle_seed,
+                loose: o.line_loose,
+                width: o.wrap_width.clamp(1, 10_000) as usize,
+                num_fmt: &o.num_fmt,
+                num_zero: o.num_zero,
+                num_skip_empty: o.num_skip_empty,
+            };
             ops::line_tool(input, o.lines, &lo)
         }
         Cat::Find => {
@@ -1413,6 +2065,47 @@ fn run(o: &Opts, input: &str) -> Outcome {
         }
         Cat::Lorem => ops::lorem(o.lorem_lang, o.lorem_unit, o.lorem_count as usize, o.lorem_seed, o.lorem_classic),
         Cat::Stats => String::new(),
+        Cat::Columns => {
+            let co = ops::ColOpts {
+                mode: o.col_mode,
+                from: o.col_from,
+                to: o.col_to,
+                cols: &o.col_spec,
+                sep: &o.join_sep,
+                quote: o.join_quote,
+                paren: o.join_paren,
+                trim: o.col_trim,
+                skip_empty: o.col_skip_empty,
+            };
+            return match ops::columns_tool(input, &co) {
+                Ok((text, n, cols)) => {
+                    let note = if input.is_empty() {
+                        None
+                    } else if o.col_mode == ops::ColMode::Convert {
+                        Some(tf(format!("{n} dòng × {cols} cột")))
+                    } else {
+                        Some(tf(format!("{n} mục")))
+                    };
+                    Outcome { text, note, error: None }
+                }
+                Err(part) => Outcome { text: String::new(), note: None, error: Some(tf(format!("Cột \"{part}\" không hợp lệ: dùng số từ 1, ví dụ 1,3-5 hoặc 2-"))) },
+            };
+        }
+        Cat::Escape => {
+            if !o.esc_back {
+                ops::escape(input, o.esc_lang)
+            } else {
+                return match ops::unescape(input, o.esc_lang) {
+                    Ok(text) => Outcome { text, note: None, error: None },
+                    Err((pos, seq)) => Outcome { text: String::new(), note: None, error: Some(tf(format!("Chuỗi thoát \"{seq}\" ở vị trí {pos} không hợp lệ"))) },
+                };
+            }
+        }
+        Cat::Compare => {
+            let (text, st) = ops::compare_lists(input, list_b, o.cmp_loose, o.cmp_out);
+            let note = (st.a + st.b > 0).then(|| tf(format!("A: {} · B: {} · chỉ A: {} · chỉ B: {} · cả hai: {}", st.a, st.b, st.only_a, st.only_b, st.both)));
+            return Outcome { text, note, error: None };
+        }
     };
     Outcome { text, note: None, error: None }
 }
@@ -1463,6 +2156,8 @@ pub struct State {
     in_extra: Option<(u64, Extra)>,
     /// The output pane's count line, taken whenever the output changes.
     out_info: String,
+    /// The second list of the list comparison (a change bumps `gen` too).
+    list_b: String,
 }
 
 /// The counts the Stats tab adds to `ops::Stats`.
@@ -1483,7 +2178,7 @@ fn extra_of(s: &str) -> Extra {
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new() }
+        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new(), list_b: String::new() }
     }
 }
 
@@ -1527,16 +2222,16 @@ impl State {
             self.set_out(Outcome::default());
             return;
         }
-        if self.input.len() < BIG || self.opts.cat == Cat::Lorem {
-            let out = run(&self.opts, &self.input);
+        if self.input.len() + self.list_b.len() < BIG || self.opts.cat == Cat::Lorem {
+            let out = run(&self.opts, &self.input, &self.list_b);
             self.set_out(out);
             self.done = Some(key);
             self.job = None;
         } else {
             let (tx, rx) = mpsc::channel();
-            let (o, input, ctx) = (self.opts.clone(), self.input.clone(), ctx.clone());
+            let (o, input, b, ctx) = (self.opts.clone(), self.input.clone(), self.list_b.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(run(&o, &input));
+                let _ = tx.send(run(&o, &input, &b));
                 ctx.request_repaint();
             });
             self.job = Some((key, rx));
@@ -1619,11 +2314,15 @@ impl State {
             (Cat::Viet, t("Tiếng Việt")),
             (Cat::Lines, t("Dòng")),
             (Cat::Find, t("Tìm & thay")),
+            (Cat::Columns, t("Cột / CSV")),
+            (Cat::Escape, t("Thoát chuỗi")),
+            (Cat::Compare, t("So sánh danh sách")),
             (Cat::Lorem, t("Lorem ipsum")),
             (Cat::Stats, t("Thống kê")),
         ];
         ui.spacing_mut().interact_size.y = 30.0;
-        if narrow {
+        // Nine tools only fit in a row on a wide window.
+        if narrow || ui.available_width() < 1000.0 {
             let cur = cats.iter().find(|c| c.0 == self.opts.cat).map_or("", |c| c.1);
             egui::ComboBox::from_id_salt("tb-text-cat").selected_text(cur).width(ui.available_width().min(260.0)).show_ui(ui, |ui| {
                 for (c, l) in cats {
@@ -1671,6 +2370,9 @@ impl State {
                 Cat::Lines => self.lines_bar(ui, p),
                 Cat::Find => self.find_bar(ui, p),
                 Cat::Lorem => self.lorem_bar(ui, p),
+                Cat::Columns => self.columns_bar(ui, p),
+                Cat::Escape => self.escape_bar(ui, p),
+                Cat::Compare => self.compare_bar(ui, p),
                 Cat::Stats => {
                     ui.label(RichText::new(t("Số liệu của văn bản đầu vào, cập nhật khi gõ.")).color(p.fg2));
                 }
@@ -1734,7 +2436,16 @@ impl State {
             L::Number => {
                 ui.end_row();
                 ui.label(RichText::new(t("Bắt đầu từ")).color(p.fg2));
-                ui.add(egui::DragValue::new(&mut self.opts.start).range(-1_000_000..=1_000_000).speed(0.2));
+                ui.add_sized([70.0, 30.0], egui::DragValue::new(&mut self.opts.start).range(-1_000_000..=1_000_000).speed(0.2));
+                ui.label(RichText::new(t("Mẫu")).color(p.fg2));
+                field(ui, &mut self.opts.num_fmt, 110.0, "{n}. ").on_hover_text(t("{n} số · {a} {A} chữ cái · {i} {I} số La Mã · {line} vị trí của dòng (mặc định ở sau)"));
+                for (f, l) in [("{n}. ", "1."), ("{n}) ", "1)"), ("[{n}] ", "[1]"), ("#{n} ", "#1"), ("{a}) ", "a)"), ("{I}. ", "I."), ("{n}\t", "1 Tab")] {
+                    if chip(ui, p, l, self.opts.num_fmt == f).on_hover_text(f).clicked() {
+                        self.opts.num_fmt = f.into();
+                    }
+                }
+                ui.checkbox(&mut self.opts.num_zero, t("Thêm số 0 (01, 02…)"));
+                ui.checkbox(&mut self.opts.num_skip_empty, t("Không đánh số dòng trống"));
             }
             L::Shuffle => {
                 ui.end_row();
@@ -1765,6 +2476,81 @@ impl State {
         ui.checkbox(&mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
         ui.checkbox(&mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
         ui.checkbox(&mut self.opts.whole_word, t("Nguyên từ"));
+    }
+
+    fn columns_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use ops::{ColMode, Delim, Quote, TableOut};
+        kit::seg(ui, p, &mut self.opts.col_mode, &[(ColMode::Convert, t("Đổi định dạng bảng")), (ColMode::Split, t("Tách thành dòng")), (ColMode::Join, t("Nối các dòng"))]);
+        ui.end_row();
+        let delims = [(Delim::Auto, t("Tự nhận")), (Delim::Comma, t("Dấu phẩy ,")), (Delim::Tab, t("Tab")), (Delim::Semicolon, t("Chấm phẩy ;")), (Delim::Pipe, t("Gạch đứng |")), (Delim::Spaces, t("Khoảng trắng"))];
+        let delim_combo = |ui: &mut egui::Ui, id: &str, v: &mut Delim| {
+            let cur = delims.iter().find(|d| d.0 == *v).map_or("", |d| d.1);
+            egui::ComboBox::from_id_salt(id).selected_text(cur).width(120.0).show_ui(ui, |ui| {
+                for (d, l) in delims {
+                    ui.selectable_value(v, d, l);
+                }
+            });
+        };
+        match self.opts.col_mode {
+            ColMode::Convert => {
+                ui.label(RichText::new(t("Từ")).color(p.fg2));
+                delim_combo(ui, "tb-text-col-from", &mut self.opts.col_from);
+                ui.label(RichText::new(t("Sang")).color(p.fg2));
+                let outs = [(TableOut::Csv, "CSV"), (TableOut::Tsv, "TSV"), (TableOut::Semicolon, t("Chấm phẩy ;")), (TableOut::Pipe, t("Gạch đứng |")), (TableOut::Aligned, t("Cột thẳng hàng")), (TableOut::Markdown, "Markdown")];
+                let cur = outs.iter().find(|d| d.0 == self.opts.col_to).map_or("", |d| d.1);
+                egui::ComboBox::from_id_salt("tb-text-col-to").selected_text(cur).width(130.0).show_ui(ui, |ui| {
+                    for (d, l) in outs {
+                        ui.selectable_value(&mut self.opts.col_to, d, l);
+                    }
+                });
+                ui.label(RichText::new(t("Cột")).color(p.fg2));
+                field(ui, &mut self.opts.col_spec, 90.0, t("tất cả")).on_hover_text(t("Số thứ tự cột, từ 1: 1,3-5 hoặc 2- (để trống: tất cả). Có thể đổi thứ tự: 3,1"));
+                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
+            }
+            ColMode::Split => {
+                ui.label(RichText::new(t("Tách theo")).color(p.fg2));
+                delim_combo(ui, "tb-text-col-split", &mut self.opts.col_from);
+                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
+                ui.checkbox(&mut self.opts.col_skip_empty, t("Bỏ mục trống"));
+            }
+            ColMode::Join => {
+                ui.label(RichText::new(t("Ngăn cách")).color(p.fg2));
+                field(ui, &mut self.opts.join_sep, 70.0, ", ").on_hover_text(t("\\t là tab, \\n là xuống dòng"));
+                for sep in [", ", ",", ";", " | ", "\\t"] {
+                    let label = if sep == "\\t" { "Tab".to_string() } else { format!("\"{sep}\"") };
+                    if chip(ui, p, &label, self.opts.join_sep == sep).clicked() {
+                        self.opts.join_sep = sep.into();
+                    }
+                }
+                ui.end_row();
+                ui.label(RichText::new(t("Bao mỗi mục")).color(p.fg2));
+                kit::seg(ui, p, &mut self.opts.join_quote, &[(Quote::None, t("Không")), (Quote::Single, "'…'"), (Quote::Double, "\"…\""), (Quote::Backtick, "`…`")]);
+                ui.checkbox(&mut self.opts.join_paren, t("Bọc trong ( )")).on_hover_text(t("Ví dụ danh sách IN của SQL: ('a', 'b')"));
+                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
+                ui.checkbox(&mut self.opts.col_skip_empty, t("Bỏ dòng trống"));
+            }
+        }
+    }
+
+    fn escape_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use ops::EscLang;
+        kit::seg(ui, p, &mut self.opts.esc_lang, &[(EscLang::Json, "JSON"), (EscLang::Sql, "SQL"), (EscLang::Regex, "Regex")]);
+        kit::seg(ui, p, &mut self.opts.esc_back, &[(false, t("Thoát (escape)")), (true, t("Bỏ thoát (unescape)"))]);
+        let tip = match (self.opts.esc_lang, self.opts.esc_back) {
+            (EscLang::Json, false) => t("Nội dung của chuỗi JSON: \" \\ xuống dòng, tab và ký tự điều khiển"),
+            (EscLang::Json, true) => t("Đọc \\n, \\t, \\uXXXX…; bỏ dấu \" bao ngoài nếu có"),
+            (EscLang::Sql, false) => t("Chuỗi SQL: ' thành ''"),
+            (EscLang::Sql, true) => t("'' thành '; bỏ dấu ' bao ngoài nếu có"),
+            (EscLang::Regex, false) => t("Tìm đúng nguyên văn: thêm \\ trước . * + ? ( ) [ ] { } | ^ $"),
+            (EscLang::Regex, true) => t("Bỏ \\ trước ký tự đặc biệt; giữ \\d, \\w…"),
+        };
+        ui.label(RichText::new(tip).size(12.0).color(p.fg3));
+    }
+
+    fn compare_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        use ops::CmpOut;
+        kit::seg(ui, p, &mut self.opts.cmp_out, &[(CmpOut::OnlyA, t("Chỉ có trong A")), (CmpOut::OnlyB, t("Chỉ có trong B")), (CmpOut::Both, t("Có trong cả hai")), (CmpOut::Union, t("Gộp, không trùng"))]);
+        ui.checkbox(&mut self.opts.cmp_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối"));
     }
 
     fn lorem_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1802,10 +2588,49 @@ impl State {
     }
 
     fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
+        let compare = self.opts.cat == Cat::Compare;
+        let gap = 10.0;
+        let size = if compare { egui::vec2(size.x, ((size.y - gap) / 2.0).max(60.0)) } else { size };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = gap;
+            self.input_a(ui, p, size, compare);
+            if compare {
+                self.list_b_pane(ui, p, size);
+            }
+        });
+    }
+
+    /// List B of the comparison, under the input (list A).
+    fn list_b_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
+        pane(ui, p, size, "tb-text-b", |ui| {
+            let mut clear = false;
+            let mut swap = false;
+            let n = self.list_b.lines().filter(|l| !l.trim().is_empty()).count();
+            let info = if n == 0 { String::new() } else { tf(format!("{n} dòng")) };
+            pane_head(ui, p, t("Danh sách B"), &info, |ui| {
+                clear = ui.add_enabled_ui(!self.list_b.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá danh sách B"))).inner.clicked();
+                swap = kit::icon_btn(ui, p, "swap", t("Đổi chỗ A và B")).clicked();
+            });
+            if clear {
+                self.list_b.clear();
+                self.gen += 1;
+            }
+            if swap {
+                std::mem::swap(&mut self.input, &mut self.list_b);
+                self.gen += 1;
+            }
+            if editor(ui, p, &mut self.list_b, true, t("Mỗi dòng một mục…")).changed() {
+                self.gen += 1;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    fn input_a(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2, compare: bool) {
         pane(ui, p, size, "tb-text-in", |ui| {
             let mut sample = false;
             let mut clear = false;
-            pane_head(ui, p, t("Đầu vào"), &count_line(&self.in_stats.1), |ui| {
+            pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &count_line(&self.in_stats.1), |ui| {
                 clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào"))).inner.clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
             });
@@ -1850,8 +2675,15 @@ impl State {
             } else if self.job.is_some() && self.done.as_ref().is_none_or(|d| d.0 != self.gen) && self.out.text.is_empty() {
                 kit::loading(ui, p, t("Đang xử lý…"));
             } else if let Some(e) = &self.out.error {
-                kit::empty_state(ui, p, "alert", RichText::new(t("Biểu thức chính quy không hợp lệ")).color(p.fg), e, |_| {});
-            } else if self.input.is_empty() && self.opts.cat != Cat::Lorem {
+                let title = match self.opts.cat {
+                    Cat::Escape => t("Không bỏ thoát được"),
+                    Cat::Columns => t("Danh sách cột không hợp lệ"),
+                    _ => t("Biểu thức chính quy không hợp lệ"),
+                };
+                kit::empty_state(ui, p, "alert", RichText::new(title).color(p.fg), e, |_| {});
+            } else if self.opts.cat == Cat::Compare && self.input.trim().is_empty() && self.list_b.trim().is_empty() {
+                kit::empty_state(ui, p, "diff", RichText::new(t("Chưa có danh sách")).size(15.0).color(p.fg), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), |_| {});
+            } else if self.input.is_empty() && !matches!(self.opts.cat, Cat::Lorem | Cat::Compare) {
                 let mut sample = false;
                 kit::empty_state(ui, p, "text", RichText::new(t("Chưa có văn bản")).size(15.0).color(p.fg), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), |ui| {
                     sample = kit::btn(ui, p, "text", t("Thử văn bản mẫu")).clicked();
@@ -2054,46 +2886,79 @@ fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool) -> egui::Response
 mod tests {
     use super::*;
 
+    fn run3(o: &Opts, input: &str) -> Outcome {
+        run(o, input, "")
+    }
+
     #[test]
     fn run_dispatches_every_tool() {
         let mut o = Opts::default();
         o.cat = Cat::Viet;
         o.viet = Viet::Slug;
-        assert_eq!(run(&o, "Xin chào thế giới").text, "xin-chao-the-gioi");
+        assert_eq!(run3(&o, "Xin chào thế giới").text, "xin-chao-the-gioi");
         o.viet = Viet::Tcvn3;
-        assert_eq!(run(&o, "TiÕng ViÖt").text, "Tiếng Việt");
+        assert_eq!(run3(&o, "TiÕng ViÖt").text, "Tiếng Việt");
         o.cat = Cat::Case;
         o.case = Case::Constant;
-        assert_eq!(run(&o, "max retry").text, "MAX_RETRY");
+        assert_eq!(run3(&o, "max retry").text, "MAX_RETRY");
         o.cat = Cat::Lines;
         o.lines = ops::Lines::Natural;
-        assert_eq!(run(&o, "a10\na2").text, "a2\na10");
+        assert_eq!(run3(&o, "a10\na2").text, "a2\na10");
         o.cat = Cat::Find;
         o.find = "a".into();
         o.replace = "b".into();
-        let r = run(&o, "aAa");
+        let r = run3(&o, "aAa");
         assert_eq!(r.text, "bbb");
         assert!(r.note.is_some());
         o.find_mode = ops::FindMode::KeepLines;
-        let r = run(&o, "a1\nb2\nA3\n");
+        let r = run3(&o, "a1\nb2\nA3\n");
         assert_eq!(r.text, "a1\nA3\n");
         assert!(r.note.as_deref().is_some_and(|n| n.contains('2')));
         o.find_mode = ops::FindMode::DropLines;
-        assert_eq!(run(&o, "a1\nb2\nA3\n").text, "b2\n");
+        assert_eq!(run3(&o, "a1\nb2\nA3\n").text, "b2\n");
         o.regex = true;
         o.find = "[".into();
-        assert!(run(&o, "x").error.is_some());
+        assert!(run3(&o, "x").error.is_some());
         o.cat = Cat::Lines;
         o.lines = ops::Lines::Wrap;
         o.wrap_width = 5;
-        assert_eq!(run(&o, "aaa bbb").text, "aaa\nbbb");
+        assert_eq!(run3(&o, "aaa bbb").text, "aaa\nbbb");
         o.wrap_width = 0;
-        assert_eq!(run(&o, "ab").text, "a\nb");
+        assert_eq!(run3(&o, "ab").text, "a\nb");
         o.lines = ops::Lines::Unique;
         o.line_loose = true;
-        assert_eq!(run(&o, "X\nx \ny").text, "y");
+        assert_eq!(run3(&o, "X\nx \ny").text, "y");
         o.cat = Cat::Lorem;
-        assert!(!run(&o, "").text.is_empty());
+        assert!(!run3(&o, "").text.is_empty());
+    }
+
+    #[test]
+    fn run_dispatches_the_new_tools() {
+        let mut o = Opts::default();
+        o.cat = Cat::Compare;
+        let r = run(&o, "a\nb\nc", "B\nd");
+        assert_eq!(r.text, "a\nc");
+        assert!(r.note.as_deref().is_some_and(|n| n.contains('3')));
+        o.cmp_out = ops::CmpOut::OnlyB;
+        assert_eq!(run(&o, "a\nb", "B\nd").text, "d");
+        o.cat = Cat::Escape;
+        assert_eq!(run3(&o, "a\"b").text, "a\\\"b");
+        o.esc_back = true;
+        assert_eq!(run3(&o, "\"a\\nb\"").text, "a\nb");
+        assert!(run3(&o, "\\x").error.is_some());
+        o.cat = Cat::Columns;
+        o.col_to = ops::TableOut::Csv;
+        o.col_spec = "2".into();
+        assert_eq!(run3(&o, "a;b\nc;d").text, "b\nd");
+        o.col_spec = "z".into();
+        assert!(run3(&o, "a;b").error.is_some());
+        o.col_mode = ops::ColMode::Join;
+        o.join_quote = ops::Quote::Single;
+        assert_eq!(run3(&o, "x\ny").text, "'x', 'y'");
+        o.cat = Cat::Lines;
+        o.lines = ops::Lines::Number;
+        o.num_fmt = "{a}) ".into();
+        assert_eq!(run3(&o, "x\ny").text, "a) x\nb) y");
     }
 
     #[test]

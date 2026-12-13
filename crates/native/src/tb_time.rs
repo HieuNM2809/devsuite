@@ -3,7 +3,9 @@
 //! local and UTC time, relative time, ISO week), a world clock of chosen cities (with US / EU /
 //! AU / NZ daylight saving), the difference between two times (working days, optionally without
 //! Vietnamese public holidays from the lunar calendar) and adding a duration, a cron explainer
-//! (5 or 6 fields, described in words, the next 5–50 runs) and generators: UUID v4 / v7,
+//! (5 or 6 fields, described in words, the next 5–50 runs), a duration formatter (seconds,
+//! "1d 2h 3m", clock and ISO 8601), adding working days, a meeting planner (the working hours of
+//! 2–4 cities on a 24-hour strip, with the shared hours) and generators: UUID v4 / v7,
 //! passwords with their entropy, random strings and numbers. Random bytes come from the OS
 //! CSPRNG. Settings go to native-tb-time.json.
 
@@ -22,6 +24,8 @@ enum Page {
     Diff,
     Cron,
     Gen,
+    /// The meeting planner: the working hours of 2–4 cities on one day.
+    Meet,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -29,6 +33,8 @@ enum DiffMode {
     #[default]
     Between,
     Add,
+    /// The duration formatter: one span in every notation.
+    Format,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -78,6 +84,11 @@ struct Saved {
     vn_holidays: bool,
     /// How many cron runs to list.
     cron_n: usize,
+    /// The meeting planner's cities (ids from `CITIES`, at most 4).
+    meet: Vec<String>,
+    /// The working day in the meeting planner, in whole hours (from..to).
+    work_from: u32,
+    work_to: u32,
 }
 
 impl Default for Saved {
@@ -104,6 +115,9 @@ impl Default for Saved {
             clocks: ["hanoi", "tokyo", "london", "newyork"].map(String::from).to_vec(),
             vn_holidays: true,
             cron_n: 10,
+            meet: ["hanoi", "london", "newyork"].map(String::from).to_vec(),
+            work_from: 9,
+            work_to: 18,
         }
     }
 }
@@ -149,6 +163,10 @@ pub struct State {
     rand_key: String,
     /// The world clock shows the converter's moment instead of now.
     clock_at_input: bool,
+    /// The duration formatter's input.
+    fmt_in: String,
+    /// The meeting planner's day, in days from today (on the first city's clock).
+    meet_day: i64,
 }
 
 impl Default for State {
@@ -175,6 +193,8 @@ impl Default for State {
             rands: Vec::new(),
             rand_key: String::new(),
             clock_at_input: false,
+            fmt_in: "93784".into(),
+            meet_day: 0,
         }
     }
 }
@@ -326,8 +346,8 @@ impl State {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                kit::seg(ui, p, &mut self.s.page, &[(Page::Stamp, t("Dấu thời gian")), (Page::Diff, t("Khoảng thời gian")), (Page::Cron, "Cron"), (Page::Gen, t("Bộ tạo"))]);
-                if self.s.page != Page::Gen {
+                kit::seg(ui, p, &mut self.s.page, &[(Page::Stamp, t("Dấu thời gian")), (Page::Diff, t("Khoảng thời gian")), (Page::Cron, "Cron"), (Page::Meet, t("Lịch họp")), (Page::Gen, t("Bộ tạo"))]);
+                if !matches!(self.s.page, Page::Gen | Page::Meet) {
                     ui.add_space(6.0);
                     crate::icons::show(ui, "calendar", 14.0, p.fg3);
                     zone_combo(ui, &mut self.s.zone);
@@ -344,6 +364,7 @@ impl State {
                     Page::Diff => self.diff_ui(ui, p, en),
                     Page::Cron => self.cron_ui(ui, p, en),
                     Page::Gen => self.gen_ui(ui, p, en),
+                    Page::Meet => self.meet_ui(ui, p, en),
                 }
             });
         });
@@ -527,7 +548,7 @@ impl State {
         let zone = self.s.zone;
         let now_text = in_zone(now, zone).format("%Y-%m-%d %H:%M:%S").to_string();
         ui.horizontal_wrapped(|ui| {
-            kit::seg(ui, p, &mut self.diff_mode, &[(DiffMode::Between, t("Khoảng cách giữa hai mốc")), (DiffMode::Add, t("Cộng / trừ thời lượng"))]);
+            kit::seg(ui, p, &mut self.diff_mode, &[(DiffMode::Between, t("Khoảng cách giữa hai mốc")), (DiffMode::Add, t("Cộng / trừ thời lượng")), (DiffMode::Format, t("Đổi định dạng thời lượng"))]);
         });
         ui.add_space(8.0);
         let hint = t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00");
@@ -601,11 +622,24 @@ impl State {
                     } else {
                         status(ui, "ok", kit::GREEN, t("Năm và tháng cộng theo lịch (31/01 + 1 tháng = 28 hoặc 29/02), phần còn lại cộng đúng số giây."));
                     }
+                    if terms.as_deref().and_then(whole_days).is_some() {
+                        ui.checkbox(&mut self.s.vn_holidays, t("Ngày làm việc: trừ ngày lễ Việt Nam"));
+                    }
                 });
                 let (Some(b), Some(terms)) = (base, terms) else { return };
+                let vn = self.s.vn_holidays;
                 card(ui, p, |ui| match add_duration(b, &terms, zone, self.add_sub) {
                     Some(r) => {
-                        let rows = result_rows(r, now, zone, en);
+                        let mut rows = result_rows(r, now, zone, en);
+                        // Whole days can also be counted as working days.
+                        if let Some(days) = whole_days(&terms) {
+                            let days = if self.add_sub { -days } else { days };
+                            let wall = in_zone(b, zone).naive_local();
+                            if let Some(d) = add_working_days(wall.date(), days, vn).and_then(|d| from_naive(d.and_time(wall.time()), zone)) {
+                                let label = if vn { tf(format!("{} ngày làm việc (trừ lễ Việt Nam)", days.abs())) } else { tf(format!("{} ngày làm việc (thứ Hai–Sáu)", days.abs())) };
+                                rows.push((label, human(&in_zone(d, zone), en)));
+                            }
+                        }
                         head(ui, p, t("Kết quả"), |ui| {
                             if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
                                 copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
@@ -618,10 +652,178 @@ impl State {
                     None => status(ui, "alert", kit::RED, t("Kết quả nằm ngoài khoảng ngày giờ hợp lệ.")),
                 });
             }
+            DiffMode::Format => self.format_ui(ui, p, en),
         }
         if [&self.diff_a, &self.diff_b, &self.add_base].iter().any(|s| s.trim().eq_ignore_ascii_case("now")) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
+    }
+
+    /// The duration formatter: seconds, "1d 2h 3m", a clock or ISO 8601 in, every notation out.
+    fn format_ui(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        let parsed = parse_span_ms(&self.fmt_in);
+        card(ui, p, |ui| {
+            labeled(ui, p, t("Thời lượng"));
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+                if !self.fmt_in.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá")).clicked() {
+                    self.fmt_in.clear();
+                }
+                input(ui, &mut self.fmt_in, "93784 · 1d 2h 3m 4s · 26:03:04 · PT26H3M4S", ui.available_width());
+            });
+            ui.add_space(4.0);
+            if self.fmt_in.trim().is_empty() {
+                status(ui, "info", p.fg3, t("Số giây (90, 1.5), đồng hồ (1:02:03, 02:03), đơn vị (1d 2h 3m, 90 phút) hoặc ISO 8601 (PT1H30M)."));
+            } else if parsed.is_none() {
+                status(ui, "alert", kit::RED, t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
+            } else if parsed.is_some_and(|x| x.1) {
+                status(ui, "info", p.fg3, t("Năm tính là 365 ngày, tháng là 30 ngày."));
+            }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
+                for ex in ["3600", "1.5", "1:30:00", "1d 2h 3m 4s", "90 phút", "PT1H30M", "P2W", "-45m"] {
+                    if kit::btn(ui, p, "", ex).clicked() {
+                        self.fmt_in = ex.into();
+                    }
+                }
+            });
+        });
+        let Some((ms, _)) = parsed else { return };
+        let rows = span_rows(ms, en);
+        card(ui, p, |ui| {
+            head(ui, p, t("Kết quả"), |ui| {
+                if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
+                    copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
+                }
+            });
+            for (k, v) in &rows {
+                kv(ui, p, k, v);
+            }
+        });
+    }
+
+    // ---- meeting planner ----
+
+    fn meet_ui(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        let now = Utc::now();
+        self.s.meet.retain(|id| city_by_id(id).is_some());
+        self.s.meet.truncate(MEET_MAX);
+        if self.s.work_to <= self.s.work_from {
+            self.s.work_to = (self.s.work_from + 1).min(24);
+            self.s.work_from = self.s.work_from.min(self.s.work_to - 1);
+        }
+        let cities: Vec<&'static City> = self.s.meet.iter().filter_map(|id| city_by_id(id)).collect();
+        // "Today" is the first city's today.
+        let today = match cities.first() {
+            Some(c) => (now.naive_utc() + TimeDelta::minutes(city_offset(c, now).0 as i64)).date(),
+            None => in_zone(now, self.s.zone).date_naive(),
+        };
+        // Alt+← / Alt+→ move a day when no field has the keyboard.
+        if ui.memory(|m| m.focused().is_none()) {
+            let (back, fwd) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft), i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight)));
+            self.meet_day += i64::from(fwd) - i64::from(back);
+        }
+        self.meet_day = self.meet_day.clamp(-3650, 3650);
+        let day = today.checked_add_signed(TimeDelta::days(self.meet_day)).unwrap_or(today);
+        card(ui, p, |ui| {
+            head(ui, p, t("Lên lịch họp"), |ui| {
+                let mut add = None;
+                ui.add_enabled_ui(self.s.meet.len() < MEET_MAX, |ui| {
+                    egui::ComboBox::from_id_salt("tb-time-meet-add").width(190.0).selected_text(t("Thêm thành phố…")).show_ui(ui, |ui| {
+                        for c in CITIES.iter().filter(|c| !self.s.meet.iter().any(|x| x == c.id)) {
+                            if ui.selectable_label(false, format!("{}  ·  {}", if en { c.en } else { c.vi }, offset_label(city_offset(c, now).0))).clicked() {
+                                add = Some(c.id.to_string());
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text(t("Tối đa 4 thành phố"));
+                if let Some(id) = add {
+                    self.s.meet.push(id);
+                }
+            });
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, c) in cities.iter().enumerate() {
+                    let r = kit::btn(ui, p, "close", if en { c.en } else { c.vi });
+                    if r.on_hover_text(if i == 0 { t("Thành phố mốc (hàng giờ theo thành phố này) · bấm để bỏ") } else { t("Bỏ thành phố") }).clicked() {
+                        remove = Some(i);
+                    }
+                }
+                if cities.is_empty() {
+                    ui.label(RichText::new(t("Chưa chọn thành phố nào.")).color(p.fg3));
+                }
+            });
+            if let Some(i) = remove {
+                self.s.meet.remove(i);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if kit::icon_btn(ui, p, "chevron-left", t("Ngày trước (Alt+←)")).clicked() {
+                    self.meet_day -= 1;
+                }
+                let date = if en { day.format("%Y-%m-%d").to_string() } else { day.format("%d/%m/%Y").to_string() };
+                ui.label(RichText::new(format!("{}, {date}", weekday_name(day.weekday(), en))).family(crate::theme::semibold()).color(p.fg))
+                    .on_hover_text(t("Phím tắt: Alt+← ngày trước, Alt+→ ngày sau"));
+                if kit::icon_btn(ui, p, "chevron-right", t("Ngày sau (Alt+→)")).clicked() {
+                    self.meet_day += 1;
+                }
+                ui.add_enabled_ui(self.meet_day != 0, |ui| {
+                    if kit::btn(ui, p, "calendar", t("Hôm nay")).clicked() {
+                        self.meet_day = 0;
+                    }
+                });
+                ui.add_space(10.0);
+                labeled(ui, p, t("Giờ làm việc"));
+                number(ui, &mut self.s.work_from, 0..=23, 48.0);
+                labeled(ui, p, "–");
+                number(ui, &mut self.s.work_to, 1..=24, 48.0);
+            });
+        });
+        if cities.len() < 2 {
+            card(ui, p, |ui| status(ui, "info", p.fg3, t("Chọn ít nhất 2 thành phố để tìm giờ làm việc chung.")));
+            return;
+        }
+        let (from, to) = (self.s.work_from, self.s.work_to);
+        let slots = meeting_slots(&cities, day, from, to);
+        let runs = overlap_runs(&slots);
+        card(ui, p, |ui| {
+            head(ui, p, &tf(format!("Giờ làm việc {from}:00–{to}:00, thứ Hai–Sáu")), |_| {});
+            meet_strip(ui, p, en, &cities, &slots, now);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (fill, text) in [(kit::GREEN, t("Giờ chung")), (kit::mix(p.bg3, kit::GREEN, 0.45), t("Giờ làm việc")), (p.bg3, t("Ngoài giờ")), (kit::RED, t("Bây giờ"))] {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, fill);
+                    ui.label(RichText::new(text).size(11.5).color(p.fg3));
+                    ui.add_space(6.0);
+                }
+            });
+        });
+        card(ui, p, |ui| {
+            let lines: Vec<String> = runs.iter().map(|&(a, b)| run_text(&cities, &slots, a, b, en)).collect();
+            head(ui, p, &tf(format!("Khung giờ chung ({})", runs.len())), |ui| {
+                if !lines.is_empty() && kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
+                    copy(ui.ctx(), &lines.join("\n"));
+                }
+            });
+            if lines.is_empty() {
+                status(ui, "info", p.fg3, t("Không có giờ làm việc chung trong ngày này. Thử nới giờ làm việc hoặc chọn ngày khác."));
+            }
+            for (i, l) in lines.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    let (a, b) = runs[i];
+                    cell(ui, 64.0, RichText::new(tf(format!("{} giờ", b - a))).family(crate::theme::semibold()).color(kit::GREEN));
+                    let w = (ui.available_width() - 32.0).max(40.0);
+                    cell(ui, w, RichText::new(l).monospace().color(p.fg));
+                    copy_btn(ui, p, l);
+                });
+            }
+        });
+        // The "now" marker moves.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
     }
 
     // ---- cron ----
@@ -1122,6 +1324,93 @@ fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool)
         }
     }
     rows
+}
+
+/// The duration formatter's rows (label, value) for a span in milliseconds.
+fn span_rows(ms: i64, en: bool) -> Vec<(String, String)> {
+    let secs = ms as f64 / 1000.0;
+    vec![
+        (t("Viết gọn").to_string(), compact_span(ms)),
+        (t("Bằng chữ").to_string(), span_words(ms / 1000, en)),
+        (t("Đồng hồ (giờ:phút:giây)").to_string(), clock_span(ms)),
+        ("ISO 8601".to_string(), iso_span(ms)),
+        (t("Tổng số giây").to_string(), trim_float(secs, 3)),
+        (t("Tổng số mili giây").to_string(), ms.to_string()),
+        (t("Tổng số phút").to_string(), trim_float(secs / 60.0, 4)),
+        (t("Tổng số giờ").to_string(), trim_float(secs / 3600.0, 4)),
+        (t("Tổng số ngày").to_string(), trim_float(secs / 86_400.0, 4)),
+    ]
+}
+
+/// The meeting planner's 24-hour strip: one row per city, one column per hour of the first city's
+/// day; shared hours in green, the hovered column with every city's time in a tooltip.
+fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots: &[MeetSlot], now: DateTime<Utc>) {
+    let w = ui.available_width();
+    let name_w = (w * 0.22).clamp(80.0, 180.0);
+    let cw = ((w - name_w) / 24.0).max(8.0);
+    let (row_h, gap) = (26.0, 4.0);
+    let rows = cities.len() + 1;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(name_w + cw * 24.0, rows as f32 * (row_h + gap)), egui::Sense::hover());
+    let painter = ui.painter_at(rect.expand(2.0));
+    let col_x = |h: usize| rect.left() + name_w + h as f32 * cw;
+    let hovered = resp.hover_pos().map(|pos| ((pos.x - rect.left() - name_w) / cw).floor()).filter(|c| (0.0..24.0).contains(c)).map(|c| c as usize);
+    let small = egui::FontId::monospace(10.5);
+    for (r, c) in cities.iter().enumerate() {
+        let y = rect.top() + r as f32 * (row_h + gap);
+        let name = kit::elide(ui, if en { c.en } else { c.vi }, name_w - 8.0, 12.5);
+        painter.text(egui::pos2(rect.left(), y + row_h / 2.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), p.fg);
+        for (h, s) in slots.iter().enumerate() {
+            let cell = &s.cells[r];
+            let cr = egui::Rect::from_min_size(egui::pos2(col_x(h) + 1.0, y), Vec2::new(cw - 2.0, row_h));
+            let fill = if s.all {
+                kit::GREEN
+            } else if cell.work {
+                kit::mix(p.bg3, kit::GREEN, 0.45)
+            } else {
+                p.bg3
+            };
+            painter.rect_filled(cr, 3.0, fill);
+            if cw >= 17.0 {
+                let fg = if s.all { Color32::WHITE } else if cell.work { p.fg } else { p.fg3 };
+                let txt = if cell.local.minute() == 0 || cw < 34.0 { cell.local.hour().to_string() } else { cell.local.format("%H:%M").to_string() };
+                painter.text(cr.center(), egui::Align2::CENTER_CENTER, txt, small.clone(), fg);
+            }
+            // A new local day starts in this column.
+            if h > 0 && slots[h - 1].cells[r].local.date() != cell.local.date() {
+                painter.vline(col_x(h), cr.y_range(), Stroke::new(2.0, p.accent));
+            }
+        }
+    }
+    // The last row: the shared hours.
+    let y = rect.top() + cities.len() as f32 * (row_h + gap);
+    painter.text(egui::pos2(rect.left(), y + row_h / 2.0), egui::Align2::LEFT_CENTER, t("Giờ chung"), egui::FontId::new(12.5, crate::theme::semibold()), p.fg2);
+    for (h, s) in slots.iter().enumerate() {
+        let cr = egui::Rect::from_min_size(egui::pos2(col_x(h) + 1.0, y + row_h / 2.0 - 4.0), Vec2::new(cw - 2.0, 8.0));
+        painter.rect_filled(cr, 4.0, if s.all { kit::GREEN } else { kit::mix(p.bg3, p.bg, 0.5) });
+    }
+    if let Some(h) = hovered {
+        let col = egui::Rect::from_min_max(egui::pos2(col_x(h), rect.top() - 1.0), egui::pos2(col_x(h + 1), rect.bottom() - gap + 1.0));
+        painter.rect_stroke(col, 4.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Outside);
+    }
+    // Now, if it falls on this day.
+    if let Some(first) = slots.first() {
+        let off = (now - first.utc).num_seconds() as f32 / 3600.0;
+        if (0.0..24.0).contains(&off) {
+            let x = rect.left() + name_w + off * cw;
+            painter.vline(x, egui::Rangef::new(rect.top() - 2.0, rect.bottom() - gap), Stroke::new(2.0, kit::RED));
+        }
+    }
+    if let Some(h) = hovered {
+        let s = &slots[h];
+        resp.on_hover_ui(|ui| {
+            for (c, cell) in cities.iter().zip(&s.cells) {
+                let date = if en { cell.local.format("%Y-%m-%d").to_string() } else { cell.local.format("%d/%m").to_string() };
+                let mark = if cell.work { format!(" · {}", t("trong giờ làm việc")) } else { String::new() };
+                ui.label(format!("{}: {} · {} {date}{mark}", if en { c.en } else { c.vi }, cell.local.format("%H:%M"), weekday_name(cell.local.weekday(), en)));
+            }
+            ui.label(RichText::new(format!("UTC {}", s.utc.format("%H:%M"))).size(11.5).weak());
+        });
+    }
 }
 
 // ======================================================================================
@@ -2695,6 +2984,240 @@ pub fn trim_float(x: f64, places: usize) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
+// ---------- duration formatter ----------
+
+/// Reads a span for the duration formatter, in milliseconds: a bare number of seconds ("90",
+/// "1.5"), a clock ("1:02:03" is h:m:s, "02:03" is m:s, the last part may have a fraction) or
+/// any form `parse_duration` reads ("1d 2h", "90 phút", "PT90M"). Years and months count as 365
+/// and 30 days; the bool says one was used.
+pub fn parse_span_ms(s: &str) -> Option<(i64, bool)> {
+    let s = s.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b.trim_start()),
+        None => (false, s.strip_prefix('+').unwrap_or(s).trim_start()),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let sg: i64 = if neg { -1 } else { 1 };
+    let number = |p: &str| -> Option<f64> {
+        let ok = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit() || b == b'.') && p.bytes().filter(|b| *b == b'.').count() <= 1 && p != ".";
+        ok.then(|| p.parse::<f64>().ok()).flatten().filter(|x| x.is_finite() && *x < 9.0e12)
+    };
+    if let Some(x) = number(body) {
+        return Some(((x * 1000.0).round() as i64 * sg, false));
+    }
+    if body.contains(':') {
+        let parts: Vec<&str> = body.split(':').collect();
+        let n = parts.len();
+        if !(2..=3).contains(&n) {
+            return None;
+        }
+        let mut ms: i64 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let x = number(part)?;
+            let last = i + 1 == n;
+            if !last && part.contains('.') {
+                return None;
+            }
+            // Minutes and seconds after the first part stay under 60.
+            if i > 0 && x >= 60.0 {
+                return None;
+            }
+            let unit = match n - i {
+                3 => 3_600_000.0,
+                2 => 60_000.0,
+                _ => 1000.0,
+            };
+            ms = ms.checked_add((x * unit).round() as i64)?;
+        }
+        return Some((ms * sg, false));
+    }
+    let mut approx = false;
+    let mut ms: i64 = 0;
+    for (n, u) in parse_duration(body)? {
+        let k: i64 = match u {
+            DurUnit::Year => {
+                approx = true;
+                365 * 86_400_000
+            }
+            DurUnit::Month => {
+                approx = true;
+                30 * 86_400_000
+            }
+            DurUnit::Week => 604_800_000,
+            DurUnit::Day => 86_400_000,
+            DurUnit::Hour => 3_600_000,
+            DurUnit::Minute => 60_000,
+            DurUnit::Second => 1000,
+            DurUnit::Milli => 1,
+        };
+        ms = ms.checked_add(n.checked_mul(k)?)?;
+    }
+    Some((ms.checked_mul(sg)?, approx))
+}
+
+fn sign_of(ms: i64) -> &'static str {
+    if ms < 0 { "-" } else { "" }
+}
+
+/// "1d 2h 3m 4s 500ms", "0s".
+pub fn compact_span(ms: i64) -> String {
+    let a = ms.unsigned_abs();
+    let parts = [(a / 86_400_000, "d"), (a / 3_600_000 % 24, "h"), (a / 60_000 % 60, "m"), (a / 1000 % 60, "s"), (a % 1000, "ms")];
+    let v: Vec<String> = parts.iter().filter(|x| x.0 > 0).map(|(n, u)| format!("{n}{u}")).collect();
+    if v.is_empty() { "0s".into() } else { format!("{}{}", sign_of(ms), v.join(" ")) }
+}
+
+/// "26:03:04", "00:00:01.500" (hours can pass 24).
+pub fn clock_span(ms: i64) -> String {
+    let a = ms.unsigned_abs();
+    let frac = if a % 1000 == 0 { String::new() } else { format!(".{:03}", a % 1000) };
+    format!("{}{:02}:{:02}:{:02}{frac}", sign_of(ms), a / 3_600_000, a / 60_000 % 60, a / 1000 % 60)
+}
+
+/// ISO 8601 with days as the largest unit: "P1DT2H3M4.5S", "PT0S", "-PT30M".
+pub fn iso_span(ms: i64) -> String {
+    let a = ms.unsigned_abs();
+    let (d, h, m, s, f) = (a / 86_400_000, a / 3_600_000 % 24, a / 60_000 % 60, a / 1000 % 60, a % 1000);
+    let mut out = format!("{}P", sign_of(ms));
+    if d > 0 {
+        out.push_str(&format!("{d}D"));
+    }
+    if h + m + s + f > 0 || d == 0 {
+        out.push('T');
+        if h > 0 {
+            out.push_str(&format!("{h}H"));
+        }
+        if m > 0 {
+            out.push_str(&format!("{m}M"));
+        }
+        if s + f > 0 || out.ends_with('T') {
+            let secs = if f == 0 { s.to_string() } else { format!("{s}.{f:03}").trim_end_matches('0').to_string() };
+            out.push_str(&format!("{secs}S"));
+        }
+    }
+    out
+}
+
+/// The total days of a duration made only of days and weeks (None when it has other units).
+pub fn whole_days(terms: &[(i64, DurUnit)]) -> Option<i64> {
+    terms.iter().try_fold(0i64, |acc, &(n, u)| match u {
+        DurUnit::Day => acc.checked_add(n),
+        DurUnit::Week => acc.checked_add(n.checked_mul(7)?),
+        _ => None,
+    })
+}
+
+/// The date `n` working days after `d` (before it when n < 0): Monday to Friday, and with `vn`
+/// not a Vietnamese public holiday. None past 50 000 working days.
+pub fn add_working_days(d: NaiveDate, n: i64, vn: bool) -> Option<NaiveDate> {
+    if n.unsigned_abs() > 50_000 {
+        return None;
+    }
+    let step = TimeDelta::days(n.signum());
+    let mut left = n.abs();
+    let mut cur = d;
+    let mut year = None;
+    let mut off: std::collections::HashSet<NaiveDate> = std::collections::HashSet::new();
+    while left > 0 {
+        cur = cur.checked_add_signed(step)?;
+        if vn && year != Some(cur.year()) {
+            year = Some(cur.year());
+            off = vn_holidays(cur.year()).into_iter().map(|h| h.0).collect();
+        }
+        if cur.weekday().num_days_from_monday() < 5 && !off.contains(&cur) {
+            left -= 1;
+        }
+    }
+    Some(cur)
+}
+
+// ---------- meeting planner ----------
+
+/// The most cities the meeting planner compares.
+pub const MEET_MAX: usize = 4;
+
+/// One city at one hour of the planner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetCell {
+    pub local: NaiveDateTime,
+    /// The whole hour starting here is inside the working day (Monday to Friday).
+    pub work: bool,
+}
+
+/// One hour of the planner's day, seen in every city.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetSlot {
+    pub utc: DateTime<Utc>,
+    pub cells: Vec<MeetCell>,
+    /// Working hours in every city.
+    pub all: bool,
+}
+
+/// The 24 hours of `day` on the first city's clock, each seen in every city, and whether it is a
+/// working hour there (`from` to `to` o'clock, Monday to Friday, daylight saving applied).
+pub fn meeting_slots(cities: &[&City], day: NaiveDate, from: u32, to: u32) -> Vec<MeetSlot> {
+    let Some(first) = cities.first() else { return Vec::new() };
+    let Some(noon) = day.and_hms_opt(12, 0, 0) else { return Vec::new() };
+    // The first city's offset on that day, taken at its noon.
+    let off0 = city_offset(first, Utc.from_utc_datetime(&(noon - TimeDelta::minutes(first.std as i64)))).0;
+    let start = Utc.from_utc_datetime(&(day.and_time(NaiveTime::MIN) - TimeDelta::minutes(off0 as i64)));
+    (0..24)
+        .map(|h| {
+            let utc = start + TimeDelta::hours(h);
+            let cells: Vec<MeetCell> = cities
+                .iter()
+                .map(|c| {
+                    let local = utc.naive_utc() + TimeDelta::minutes(city_offset(c, utc).0 as i64);
+                    let m = local.hour() * 60 + local.minute();
+                    let work = local.weekday().num_days_from_monday() < 5 && m >= from * 60 && m + 60 <= to * 60;
+                    MeetCell { local, work }
+                })
+                .collect();
+            let all = cells.iter().all(|c| c.work);
+            MeetSlot { utc, cells, all }
+        })
+        .collect()
+}
+
+/// The runs of consecutive shared hours, as (first slot, slot after the last).
+pub fn overlap_runs(slots: &[MeetSlot]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, s) in slots.iter().enumerate() {
+        match (s.all, start) {
+            (true, None) => start = Some(i),
+            (false, Some(a)) => {
+                out.push((a, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(a) = start {
+        out.push((a, slots.len()));
+    }
+    out
+}
+
+/// A run of shared hours in every city: "Hà Nội 14:00–16:00 · London 08:00–10:00".
+pub fn run_text(cities: &[&City], slots: &[MeetSlot], a: usize, b: usize, en: bool) -> String {
+    if a >= b || b > slots.len() {
+        return String::new();
+    }
+    cities
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let s = slots[a].cells[i].local;
+            let e = slots[b - 1].cells[i].local + TimeDelta::hours(1);
+            format!("{} {}–{}", if en { c.en } else { c.vi }, s.format("%H:%M"), e.format("%H:%M"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3150,5 +3673,109 @@ mod tests {
         assert_eq!(random_string("", 5, &mut r), None);
         assert_eq!(random_string("aaa", 4, &mut r).as_deref(), Some("aaaa"));
         assert_eq!(random_string("đ", 2, &mut r).as_deref(), Some("đđ"));
+    }
+
+    // ---- duration formatter ----
+
+    #[test]
+    fn spans_are_read_in_every_notation() {
+        assert_eq!(parse_span_ms("93784"), Some((93_784_000, false)));
+        assert_eq!(parse_span_ms("1.5"), Some((1500, false)));
+        assert_eq!(parse_span_ms("1:02:03"), Some((3_723_000, false)));
+        assert_eq!(parse_span_ms("02:03"), Some((123_000, false)));
+        assert_eq!(parse_span_ms("0:00:01.25"), Some((1250, false)));
+        assert_eq!(parse_span_ms("1d 2h 3m 4s"), Some((93_784_000, false)));
+        assert_eq!(parse_span_ms("PT1H30M"), Some((5_400_000, false)));
+        assert_eq!(parse_span_ms("90 phút"), Some((5_400_000, false)));
+        assert_eq!(parse_span_ms("-45m"), Some((-2_700_000, false)));
+        assert_eq!(parse_span_ms("500ms"), Some((500, false)));
+        assert_eq!(parse_span_ms("1y"), Some((365 * 86_400_000, true)));
+        assert_eq!(parse_span_ms("P1M"), Some((30 * 86_400_000, true)));
+        for bad in ["", "-", "abc", ".", "1:60", "1:2:3:4", "1.5:00", "1..2", "inf"] {
+            assert_eq!(parse_span_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn spans_are_written_in_every_notation() {
+        assert_eq!(compact_span(93_784_500), "1d 2h 3m 4s 500ms");
+        assert_eq!(compact_span(0), "0s");
+        assert_eq!(compact_span(-60_000), "-1m");
+        assert_eq!(clock_span(93_784_000), "26:03:04");
+        assert_eq!(clock_span(1500), "00:00:01.500");
+        assert_eq!(clock_span(-3_600_000), "-01:00:00");
+        assert_eq!(iso_span(93_784_500), "P1DT2H3M4.5S");
+        assert_eq!(iso_span(0), "PT0S");
+        assert_eq!(iso_span(86_400_000), "P1D");
+        assert_eq!(iso_span(-1_800_000), "-PT30M");
+        assert_eq!(iso_span(10_250), "PT10.25S");
+        // What is written is read back.
+        for ms in [1000, 93_784_000, 86_400_000, 59_000, 3_600_000 * 30] {
+            assert_eq!(parse_span_ms(&iso_span(ms)).map(|x| x.0), Some(ms));
+            assert_eq!(parse_span_ms(&compact_span(ms)).map(|x| x.0), Some(ms));
+        }
+    }
+
+    #[test]
+    fn working_days_are_added() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        // 2026-12-11 is a Friday.
+        assert_eq!(add_working_days(d(2026, 12, 11), 1, false), Some(d(2026, 12, 14)));
+        assert_eq!(add_working_days(d(2026, 12, 14), -1, false), Some(d(2026, 12, 11)));
+        assert_eq!(add_working_days(d(2026, 12, 12), 0, false), Some(d(2026, 12, 12)));
+        assert_eq!(add_working_days(d(2026, 12, 11), 5, false), Some(d(2026, 12, 18)));
+        // 30/4 and 1/5 are holidays.
+        assert_eq!(add_working_days(d(2026, 4, 29), 1, true), Some(d(2026, 5, 4)));
+        assert_eq!(add_working_days(d(2026, 4, 29), 1, false), Some(d(2026, 4, 30)));
+        assert_eq!(add_working_days(d(2026, 1, 1), 100_000, false), None);
+        assert_eq!(whole_days(&[(2, DurUnit::Week), (1, DurUnit::Day)]), Some(15));
+        assert_eq!(whole_days(&[(1, DurUnit::Day), (1, DurUnit::Hour)]), None);
+    }
+
+    // ---- meeting planner ----
+
+    fn cities(ids: &[&str]) -> Vec<&'static City> {
+        ids.iter().map(|i| city_by_id(i).unwrap()).collect()
+    }
+
+    #[test]
+    fn meeting_overlaps() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let hl = cities(&["hanoi", "london"]);
+        let s = meeting_slots(&hl, mon, 9, 18);
+        assert_eq!(s.len(), 24);
+        assert_eq!(s[0].utc, utc(2026, 12, 13, 17, 0, 0));
+        assert_eq!(overlap_runs(&s), vec![(16, 18)]);
+        assert_eq!(run_text(&hl, &s, 16, 18, true), "Hanoi / Ho Chi Minh City 16:00–18:00 · London 09:00–11:00");
+        // New York has no hour in common with Hanoi.
+        assert_eq!(overlap_runs(&meeting_slots(&cities(&["hanoi", "london", "newyork"]), mon, 9, 18)), vec![]);
+        assert_eq!(overlap_runs(&meeting_slots(&cities(&["london", "newyork"]), mon, 9, 18)), vec![(14, 18)]);
+        assert_eq!(overlap_runs(&meeting_slots(&cities(&["hanoi", "tokyo"]), mon, 9, 18)), vec![(9, 16)]);
+        // Half-hour offsets: a whole hour must fit in the working day.
+        assert_eq!(overlap_runs(&meeting_slots(&cities(&["hanoi", "delhi"]), mon, 9, 18)), vec![(11, 18)]);
+        // Between the US and the EU daylight saving changes the gap is 4 hours.
+        let mar = NaiveDate::from_ymd_opt(2026, 3, 16).unwrap();
+        assert_eq!(overlap_runs(&meeting_slots(&cities(&["london", "newyork"]), mar, 9, 18)), vec![(13, 18)]);
+        // Weekends have no working hours.
+        let sat = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert!(meeting_slots(&cities(&["hanoi", "tokyo"]), sat, 9, 18).iter().all(|x| !x.all));
+        assert!(meeting_slots(&[], mon, 9, 18).is_empty());
+        assert_eq!(run_text(&hl, &s, 3, 3, true), "");
+    }
+
+    #[test]
+    fn overlap_runs_close_at_the_end() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let s = meeting_slots(&cities(&["hanoi", "bangkok"]), mon, 0, 24);
+        assert_eq!(overlap_runs(&s), vec![(0, 24)]);
+    }
+
+    #[test]
+    fn saved_settings_without_the_planner_still_load() {
+        let s: Saved = serde_json::from_str(r#"{"page":"Cron"}"#).unwrap();
+        assert_eq!(s.page, Page::Cron);
+        assert_eq!((s.work_from, s.work_to, s.meet.len()), (9, 18, 3));
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { page: Page::Meet, ..Saved::default() }).unwrap()).unwrap();
+        assert_eq!(back.page, Page::Meet);
     }
 }
