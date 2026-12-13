@@ -219,6 +219,8 @@ pub enum Kind {
     Url,
     Color,
     Seq,
+    /// A character pattern: # digit, @ lower case letter, ^ upper case letter, * letter or digit.
+    Pattern,
 }
 
 impl Kind {
@@ -227,7 +229,7 @@ impl Kind {
         ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company]),
         ("Số", &[Kind::Seq, Kind::Int, Kind::Decimal, Kind::Bool]),
         ("Thời gian", &[Kind::Date, Kind::DateTime]),
-        ("Văn bản", &[Kind::Enum, Kind::Lorem, Kind::LoremVi]),
+        ("Văn bản", &[Kind::Enum, Kind::Pattern, Kind::Lorem, Kind::LoremVi]),
         ("Kỹ thuật", &[Kind::Uuid, Kind::Ip, Kind::Url, Kind::Color]),
     ];
 
@@ -252,6 +254,7 @@ impl Kind {
             Kind::Url => "URL",
             Kind::Color => t("Màu hex"),
             Kind::Seq => t("Số thứ tự"),
+            Kind::Pattern => t("Mẫu ký tự"),
         }
     }
 
@@ -324,6 +327,7 @@ impl Column {
             Kind::Bool => ("", "", 0, "", 50),
             Kind::Lorem | Kind::LoremVi => ("", "", 0, "", 1),
             Kind::Enum => ("", "", 0, "active, inactive, pending", 0),
+            Kind::Pattern => ("", "", 0, "ORD-####-^^", 0),
             _ => ("", "", 0, "", 0),
         };
         self.min = min.into();
@@ -377,6 +381,7 @@ pub enum Gen {
     Url,
     Color(bool),
     Seq(i64, i64),
+    Pattern(Vec<char>),
 }
 
 /// Parses a decimal number into units of 10^-decimals ("12.5" with 2 decimals is 1250).
@@ -475,8 +480,9 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
             if items.is_empty() {
                 return Err(t("Danh sách giá trị trống").to_string());
             }
-            // All whole numbers: written as numbers, not text.
-            let numeric = items.iter().all(|s| s.parse::<i64>().is_ok());
+            // All whole numbers written plainly: numbers, not text. "007" or "+5" stay text, or
+            // their zeros and signs would be lost.
+            let numeric = items.iter().all(|s| s.parse::<i64>().is_ok_and(|n| n.to_string() == *s));
             Gen::Enum(items, numeric)
         }
         Kind::Lorem => Gen::Lorem(c.option.clamp(1, 5)),
@@ -484,6 +490,15 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
         Kind::Ip => Gen::Ip(c.option.min(2)),
         Kind::Url => Gen::Url,
         Kind::Color => Gen::Color(c.unique),
+        Kind::Pattern => {
+            if c.list.is_empty() {
+                return Err(t("Mẫu ký tự trống").to_string());
+            }
+            if c.list.chars().count() > 500 {
+                return Err(t("Mẫu ký tự quá dài (tối đa 500)").to_string());
+            }
+            Gen::Pattern(c.list.chars().collect())
+        }
     })
 }
 
@@ -766,6 +781,30 @@ fn datetime_text(secs: i64, iso: bool) -> String {
     chrono::DateTime::from_timestamp(secs, 0).map(|d| d.naive_utc().format(if iso { "%Y-%m-%dT%H:%M:%S" } else { "%Y-%m-%d %H:%M:%S" }).to_string()).unwrap_or_default()
 }
 
+/// Fills a character pattern: # a digit, @ a lower case letter, ^ an upper case letter, * a
+/// letter or digit; a backslash writes the next character as it is; anything else is kept.
+pub fn pattern(rng: &mut Rng, pat: &[char]) -> String {
+    const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(pat.len());
+    let mut it = pat.iter();
+    while let Some(&c) = it.next() {
+        match c {
+            '#' => out.push(char::from(b'0' + rng.below(10) as u8)),
+            '@' => out.push(char::from(*rng.pick(LOWER))),
+            '^' => out.push(char::from(rng.pick(LOWER).to_ascii_uppercase())),
+            '*' => out.push(char::from(*rng.pick(ALNUM))),
+            '\\' => {
+                if let Some(&n) = it.next() {
+                    out.push(n);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// One cell. `rng` is the cell's own stream; `person` the row's person.
 pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -> Val {
     match g {
@@ -803,6 +842,7 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
             let s = format!("#{:06x}", rng.below(0x100_0000));
             Val::Str(if *upper { s.to_uppercase() } else { s })
         }
+        Gen::Pattern(pat) => Val::Str(pattern(rng, pat)),
         Gen::Seq(start, step) => Val::Int((*start as i128 + row as i128 * *step as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64),
     }
 }
@@ -961,6 +1001,15 @@ pub fn sql_ident(name: &str, d: Dialect) -> String {
         .join(".")
 }
 
+/// A column name quoted for the dialect, as one identifier: a dot is part of the name
+/// ("user.name" is one column, not table "user" column "name").
+pub fn sql_col(name: &str, d: Dialect) -> String {
+    match d {
+        Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
 /// A value as an SQL literal.
 pub fn sql_lit(v: &Val, d: Dialect, out: &mut String) {
     match v {
@@ -996,6 +1045,7 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
         Gen::Date(..) => ("DATE".into(), "DATE".into(), "TEXT"),
         Gen::DateTime(..) => ("DATETIME".into(), "TIMESTAMP".into(), "TEXT"),
         Gen::Uuid => ("CHAR(36)".into(), "UUID".into(), "TEXT"),
+        Gen::Pattern(p) if p.len() > 255 => ("TEXT".into(), "TEXT".into(), "TEXT"),
         _ if matches!(k, Kind::Lorem | Kind::LoremVi) => ("TEXT".into(), "TEXT".into(), "TEXT"),
         _ => ("VARCHAR(255)".into(), "VARCHAR(255)".into(), "TEXT"),
     };
@@ -1011,7 +1061,7 @@ fn create_table(spec: &Spec, o: &OutOpts, out: &mut String) {
     out.push_str(&format!("CREATE TABLE IF NOT EXISTS {table} (\n"));
     let pk = spec.gens.iter().position(|g| matches!(g, Gen::Seq(..)));
     for (i, n) in spec.names.iter().enumerate() {
-        out.push_str(&format!("  {} {}", sql_ident(n, o.dialect), sql_type(spec.kinds[i], &spec.gens[i], o.dialect)));
+        out.push_str(&format!("  {} {}", sql_col(n, o.dialect), sql_type(spec.kinds[i], &spec.gens[i], o.dialect)));
         if pk == Some(i) && spec.nulls[i] == 0 {
             out.push_str(" PRIMARY KEY");
         } else if spec.nulls[i] == 0 {
@@ -1080,7 +1130,7 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
         }
         _ => {}
     }
-    let cols_sql = names.iter().map(|n| sql_ident(n, o.dialect)).collect::<Vec<_>>().join(", ");
+    let cols_sql = names.iter().map(|n| sql_col(n, o.dialect)).collect::<Vec<_>>().join(", ");
     let table = sql_ident(o.table.trim(), o.dialect);
     for r in 0..rows {
         if r % 512 == 0 {
@@ -1485,6 +1535,9 @@ pub struct State {
     confirm_set: Option<usize>,
     /// When "remove all columns" was pressed once (egui time); a second press within 4 s clears.
     confirm_clear: Option<f64>,
+    /// The columns (and table name) before the last preset / set load, column delete or clear:
+    /// "Hoàn tác" (Ctrl+Z) puts them back.
+    undo: Option<(Vec<Column>, String)>,
 }
 
 /// What the column-set file threads report. An empty error means the dialog was cancelled.
@@ -1519,6 +1572,7 @@ impl Default for State {
             tpl_rx: None,
             confirm_set: None,
             confirm_clear: None,
+            undo: None,
         }
     }
 }
@@ -1688,15 +1742,8 @@ impl State {
                 ctx.request_repaint();
                 return;
             };
-            let r = (|| -> std::io::Result<()> {
-                use std::io::Write;
-                let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
-                if bom {
-                    f.write_all("\u{feff}".as_bytes())?;
-                }
-                f.write_all(o.text.as_bytes())?;
-                f.flush()
-            })();
+            // Through a temp file and a rename: a failed write never leaves half a file behind.
+            let r = if bom { write_atomic(&path, &format!("\u{feff}{}", o.text)) } else { write_atomic(&path, &o.text) };
             let _ = tx.send(r.map(|_| path).map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
@@ -1743,7 +1790,7 @@ impl State {
         std::thread::spawn(move || {
             let r = match rfd::FileDialog::new().set_title(title).set_file_name("fake-data-columns.json").add_filter("JSON", &["json"]).save_file() {
                 None => Err(String::new()),
-                Some(path) => std::fs::write(&path, text).map(|_| path).map_err(|e| e.to_string()),
+                Some(path) => write_atomic(&path, &text).map(|_| path).map_err(|e| e.to_string()),
             };
             let _ = tx.send(TplMsg::Exported(r));
             ctx.request_repaint();
@@ -1776,7 +1823,27 @@ impl State {
         }
     }
 
+    /// Remembers the columns before a change that replaces or removes them.
+    fn snapshot(&mut self) {
+        self.undo = Some((self.saved.current.columns.clone(), self.saved.current.out.table.clone()));
+    }
+
+    /// Puts back the columns from before the last replace / remove (and keeps the current ones,
+    /// so a second undo redoes).
+    fn undo(&mut self, ctx: &egui::Context) {
+        let Some((cols, table)) = self.undo.take() else { return };
+        self.snapshot();
+        self.saved.current.columns = cols;
+        self.saved.current.out.table = table;
+        self.confirm_clear = None;
+        self.focus_col = None;
+        kit::toast(ctx, kit::Kind::Info, t("Đã khôi phục các cột"));
+    }
+
     fn load_columns(&mut self, cols: Vec<Column>, table: Option<&str>) {
+        if self.saved.current.columns != cols {
+            self.snapshot();
+        }
         self.saved.current.columns = cols;
         if let Some(tb) = table {
             self.saved.current.out.table = tb.to_string();
@@ -1807,6 +1874,10 @@ impl State {
         }
         if copy {
             self.copy(&ctx);
+        }
+        // Ctrl+Z while no text field has the keys (a field keeps its own undo).
+        if self.undo.is_some() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) {
+            self.undo(&ctx);
         }
         self.poll_templates(&ctx);
         if self.confirm_clear.is_some_and(|at| now - at > CONFIRM_SECS) {
@@ -1929,6 +2000,9 @@ impl State {
                         }
                     });
                 });
+                if self.undo.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục các cột trước lần thay / xóa gần nhất (Ctrl+Z)")).clicked() {
+                    self.undo(&ctx);
+                }
                 kit::tb_sep(ui, p);
                 cap(ui, p, t("Vùng"));
                 kit::seg(ui, p, &mut self.saved.current.locale, &[(Locale::Vi, t("Việt Nam")), (Locale::En, t("Mỹ"))]);
@@ -1954,7 +2028,7 @@ impl State {
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép"))] {
+                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép")), ("Ctrl+Z", t("Khôi phục các cột vừa thay / xóa"))] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
@@ -2026,13 +2100,18 @@ impl State {
                     });
                     ui.add_space(6.0);
                 }
+                if matches!(action, Some((_, 0))) {
+                    self.snapshot();
+                }
                 if let Some((i, a)) = action {
                     let cols = &mut self.saved.current.columns;
                     match a {
                         -1 if i > 0 => cols.swap(i, i - 1),
                         1 if i + 1 < cols.len() => cols.swap(i, i + 1),
                         0 => {
-                            cols.remove(i);
+                            let c = cols.remove(i);
+                            let name = if c.name.trim().is_empty() { tf(format!("cột {}", i + 1)) } else { c.name.trim().to_string() };
+                            kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xóa cột \"{}\" — Ctrl+Z để hoàn tác", name)));
                         }
                         2 => {
                             let mut c = cols[i].clone();
@@ -2059,6 +2138,7 @@ impl State {
                     }
                     if r.on_hover_text(t("Xóa mọi cột (bấm hai lần)")).clicked() {
                         if armed {
+                            self.snapshot();
                             self.saved.current.columns.clear();
                             self.confirm_clear = None;
                         } else {
@@ -2295,6 +2375,10 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
         Kind::Enum => {
             let w = (ui.available_width() - 120.0).max(160.0);
             field(ui, &mut c.list, w, t("giá trị 1, giá trị 2, …")).on_hover_text(t("Các giá trị cách nhau bởi dấu phẩy; lặp lại một giá trị để nó ra nhiều hơn"));
+        }
+        Kind::Pattern => {
+            let w = (ui.available_width() - 120.0).max(160.0);
+            field(ui, &mut c.list, w, "ORD-####-^^").on_hover_text(t("# chữ số, @ chữ thường, ^ chữ hoa, * chữ hoặc số; \\ giữ nguyên ký tự sau; ký tự khác giữ nguyên"));
         }
         Kind::Lorem | Kind::LoremVi => {
             cap(ui, p, t("Số câu"));
@@ -2672,6 +2756,51 @@ mod tests {
         assert!(matches!(g, Gen::Enum(_, true)));
         let v = gen_value(&g, &mut Rng::new(1), 0, &person(&mut Rng::new(1)), false);
         assert!(matches!(v, Val::Int(1..=3)));
+        // Leading zeros or signs stay text.
+        let g = compile_kind(&Column::new("e", Kind::Enum).with(|c| c.list = "007, 2".into())).unwrap();
+        assert!(matches!(g, Gen::Enum(_, false)));
+        let g = compile_kind(&Column::new("e", Kind::Enum).with(|c| c.list = "+5, -2".into())).unwrap();
+        assert!(matches!(g, Gen::Enum(_, false)));
+        let g = compile_kind(&Column::new("e", Kind::Enum).with(|c| c.list = "-2, 0".into())).unwrap();
+        assert!(matches!(g, Gen::Enum(_, true)));
+    }
+
+    #[test]
+    fn patterns_fill_placeholders_and_keep_the_rest() {
+        let mut r = Rng::new(3);
+        for _ in 0..200 {
+            let pat: Vec<char> = "ORD-##@^*\\#x".chars().collect();
+            let s = pattern(&mut r, &pat);
+            let b: Vec<char> = s.chars().collect();
+            assert_eq!(b.len(), 11, "{s}");
+            assert_eq!(&s[..4], "ORD-");
+            assert!(b[4].is_ascii_digit() && b[5].is_ascii_digit());
+            assert!(b[6].is_ascii_lowercase());
+            assert!(b[7].is_ascii_uppercase());
+            assert!(b[8].is_ascii_alphanumeric());
+            assert_eq!(&s[9..], "#x");
+        }
+        // A trailing backslash is dropped, not a panic; non-ASCII is kept.
+        assert_eq!(pattern(&mut r, &['\\']), "");
+        assert_eq!(pattern(&mut r, &"Mã-".chars().collect::<Vec<_>>()), "Mã-");
+        assert!(compile_kind(&Column::new("p", Kind::Pattern).with(|c| c.list = String::new())).is_err());
+        assert!(compile_kind(&Column::new("p", Kind::Pattern).with(|c| c.list = "#".repeat(501))).is_err());
+        let g = compile_kind(&Column::new("p", Kind::Pattern).with(|c| c.list = "##".into())).unwrap();
+        assert!(matches!(gen_value(&g, &mut Rng::new(1), 0, &person(&mut Rng::new(1)), false), Val::Str(s) if s.len() == 2));
+        // The kind's default pattern compiles.
+        assert!(compile_kind(&Column::new("p", Kind::Pattern)).is_ok());
+    }
+
+    #[test]
+    fn column_names_with_dots_are_one_identifier() {
+        assert_eq!(sql_col("user.name", Dialect::Postgres), "\"user.name\"");
+        assert_eq!(sql_col("a`b.c", Dialect::MySql), "`a``b.c`");
+        assert_eq!(sql_col("q\"x", Dialect::Sqlite), "\"q\"\"x\"");
+        let cols = vec![Column::new("id", Kind::Seq), Column::new("a.b", Kind::Int)];
+        let o = OutOpts { format: Format::Sql, table: "s.t".into(), dialect: Dialect::Postgres, create_table: true, ..OutOpts::default() };
+        let g = run(&cols, 2, 1, &o);
+        assert!(g.text.contains("CREATE TABLE IF NOT EXISTS \"s\".\"t\""));
+        assert!(g.text.contains("INSERT INTO \"s\".\"t\" (\"id\", \"a.b\")"), "{}", g.text);
     }
 
     #[test]
