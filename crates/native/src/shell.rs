@@ -14,6 +14,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+K", "Bảng lệnh: công cụ, kết nối, request, thư mục, lệnh"),
             ("Ctrl+1 … Ctrl+0", "Chuyển công cụ (theo thứ tự trên thanh bên)"),
             ("Ctrl+\\", "Bật/tắt xem hai công cụ cạnh nhau"),
+            ("Ctrl+Alt+P", "Mở tool đang xem trong cửa sổ riêng; trong cửa sổ riêng: đưa về cửa sổ chính"),
             ("F1", "Bảng phím tắt này"),
             ("Ctrl+Shift+N", "Trung tâm thông báo"),
             ("Ctrl+Alt+L", "Khoá DevSuite (Windows Hello)"),

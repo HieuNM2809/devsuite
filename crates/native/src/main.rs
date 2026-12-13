@@ -319,6 +319,12 @@ fn splittable(t: Tool) -> bool {
     !matches!(t, Tool::Arke | Tool::Calendar)
 }
 
+/// What Ctrl+Alt+P (and the sidebar's "own window" button) pops out: the tool with the keyboard,
+/// unless it is a native child window that cannot leave the main window.
+fn popout_target(active: Tool) -> Option<Tool> {
+    splittable(active).then_some(active)
+}
+
 fn settings_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native.json")
 }
@@ -793,6 +799,15 @@ impl App {
         self.settings.split.filter(|s| *s != self.settings.tool && splittable(*s) && splittable(self.settings.tool))
     }
 
+    /// The tool that has the keyboard in the main window (the right one in split view when it is active).
+    fn active_tool(&self) -> Tool {
+        if self.right_active {
+            self.split_tool().unwrap_or(self.settings.tool)
+        } else {
+            self.settings.tool
+        }
+    }
+
     /// Shows a tool in the pane that has the keyboard (the left one without split view).
     fn select(&mut self, t: Tool) {
         if self.popped(t) {
@@ -1116,6 +1131,18 @@ impl App {
                 }
                 if rail_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)"), self.shortcuts).clicked() {
                     self.shortcuts = true;
+                }
+                // The tool on screen in its own window (same as Ctrl+Alt+P).
+                match popout_target(active_tool) {
+                    Some(t) => {
+                        if rail_btn(ui, &p, "external", crate::i18n::t("Mở tool đang xem trong cửa sổ riêng (Ctrl+Alt+P)"), false).clicked() {
+                            self.pop_out(t);
+                        }
+                    }
+                    None => {
+                        let tip = crate::i18n::tf(format!("{} không mở được trong cửa sổ riêng", active_tool.display()));
+                        ui.add_enabled_ui(false, |ui| rail_btn(ui, &p, "external", &tip, false).on_disabled_hover_text(tip.as_str()));
+                    }
                 }
                 // Gõ Việt: V / E, click to switch (right-click opens its tab).
                 if vietkey::running() {
@@ -1442,6 +1469,29 @@ impl App {
         }
     }
 
+    /// Pieces of tools popped into their own windows (`kit::popup_window`): every frame, whichever
+    /// tool is on screen and even when the tool itself is popped out. Not called while locked
+    /// (`ui` returns before this), so egui closes those windows then; each one comes back at the
+    /// same place (kit remembers it for the session) once DevSuite is unlocked.
+    fn piece_popups(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        if let Some(x) = self.toolbox.as_mut() {
+            x.popups(ctx, &p);
+        }
+        if let Some(x) = self.database.as_mut() {
+            x.popups(ctx, &p);
+        }
+        if let Some(x) = self.code.as_mut() {
+            x.popups(ctx, &p);
+        }
+        if let Some(x) = self.terminal.as_mut() {
+            x.popups(ctx, &p);
+        }
+        if let Some(x) = self.api.as_mut() {
+            x.popups(ctx, &p);
+        }
+    }
+
     /// Shows every popped-out tool in its own OS window.
     fn popouts_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
         for t in self.settings.popouts.clone() {
@@ -1663,11 +1713,15 @@ impl App {
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x) && !self.popped(*x)) {
             items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.display())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
         }
+        if let Some(tl) = popout_target(self.active_tool()) {
+            items.push(Item::new("external", t("Cửa sổ riêng: mở tool đang xem").to_string(), tl.display(), "Ctrl+Alt+P", "app:popout").group("Lệnh").kw("popout window cửa sổ current"));
+        }
+        let active = self.active_tool();
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
             if self.popped(tl) {
                 items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: đưa {} về cửa sổ chính", tl.display())), "", "", format!("popin:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
             } else {
-                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: mở {}", tl.display())), if tl == self.settings.tool { "Ctrl+Alt+P" } else { "" }, "", format!("popout:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
+                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: mở {}", tl.display())), if tl == active { "Ctrl+Alt+P" } else { "" }, "", format!("popout:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
             }
         }
         if self.split_tool().is_some() {
@@ -1799,6 +1853,11 @@ impl App {
                 "app:settings" => self.open_settings = true,
                 "app:notes" => self.notes = true,
                 "app:lock" => self.lock.lock(),
+                "app:popout" => {
+                    if let Some(t) = popout_target(self.active_tool()) {
+                        self.pop_out(t);
+                    }
+                }
                 "app:backup" => self.backup_now(ctx),
                 "code:open" => {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -1933,9 +1992,13 @@ impl eframe::App for App {
             }
         }
         // Ctrl+Alt+P: the current tool in its own window (before any tool reads the keys).
+        // `ctx.input` here is the main window's own input: the key pressed in a popped-out window
+        // (a whole tool or a piece) goes to that window's input and is consumed there ("back to
+        // the main window"), so it never reaches this check.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
-            let t = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
-            self.pop_out(t);
+            if let Some(t) = popout_target(self.active_tool()) {
+                self.pop_out(t);
+            }
         }
         self.settings_notice(ui);
         self.sidebar(ui);
@@ -1944,6 +2007,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
         self.ppp = ctx.pixels_per_point();
         self.popouts_ui(&ctx, frame, &mut actions);
+        self.piece_popups(&ctx);
         kit::set_note_source(&ctx, self.settings.tool.label());
         if std::mem::take(&mut self.fade) {
             ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.85, 0.0);
@@ -2143,6 +2207,17 @@ fn fit_label(label: &str, room: f32, measure: impl Fn(&str, f32) -> f32) -> (f32
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+
+    #[test]
+    fn ctrl_alt_p_pops_out_only_tools_that_can_leave_the_window() {
+        assert_eq!(popout_target(Tool::Code), Some(Tool::Code));
+        assert_eq!(popout_target(Tool::Database), Some(Tool::Database));
+        assert_eq!(popout_target(Tool::Arke), None);
+        assert_eq!(popout_target(Tool::Calendar), None);
+        for t in Tool::ALL {
+            assert_eq!(popout_target(t).is_some(), splittable(t));
+        }
+    }
 
     #[test]
     fn arke_view_reads_the_dock_state() {
