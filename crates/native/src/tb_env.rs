@@ -1904,7 +1904,7 @@ impl State {
                 }
                 let raw_expanded = expand_here(&ed.entries[i]);
                 if raw_expanded != ed.entries[i] {
-                    resp.on_hover_text(tf(format!("= {raw_expanded}")));
+                    resp.on_hover_text(format!("= {raw_expanded}"));
                 }
             }
         });

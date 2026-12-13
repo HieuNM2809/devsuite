@@ -658,6 +658,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("regex, vd: user_id=\\d+", "regex, e.g. user_id=\\d+"),
+            ("Ghi", "Write"),
             ("Chỉ hỗ trợ Windows.", "Windows only."),
             ("Không ghi trong chế độ chụp màn hình.", "Writing is disabled in screenshot mode."),
             ("PATH của người dùng vừa bị thay đổi ở nơi khác. Đóng trình sửa, đọc lại (F5) rồi sửa lại.", "User PATH was just changed elsewhere. Close the editor, reload (F5) and edit again."),
