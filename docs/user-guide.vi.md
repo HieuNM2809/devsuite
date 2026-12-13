@@ -12,6 +12,8 @@ DevSuite gộp mười công cụ lập trình vào một cửa sổ, kèm trìn
 | Ctrl+4 | Git | Ctrl+9 | OneDrive |
 | Ctrl+5 | Terminal | Ctrl+0 | Arke |
 
+Trong bản native, số theo thứ tự trên thanh bên, có thể đổi bằng cách kéo thả. Mặc định Ctrl+0 mở **Tiện ích**, còn Arke và Gõ Việt không có số.
+
 Tab Notepad đã bỏ: Code làm thay việc của nó (xem mục 3). Bản nháp trong Notepad được chuyển sang Code thành tab chưa lưu ở lần đầu chạy phiên bản này.
 
 **Giao diện:** DevSuite mặc định nền trắng. Bấm nút mặt trăng ở cuối thanh bên để chọn nền: White, Paper (ấm), Mist (xanh nhạt), Mint, Rose, Dark, Midnight (xanh đêm), Graphite (đen), hoặc **Auto** theo chế độ sáng/tối của Windows.
