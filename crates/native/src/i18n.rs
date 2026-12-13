@@ -658,6 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+
             ("Một hộp thoại đang chờ ở cửa sổ khác", "A dialog is waiting in another window"),
             ("Chuyển tới cửa sổ đó", "Go to that window"),
             ("Đang mở trong cửa sổ riêng: bấm để hiện cửa sổ đó", "Open in a separate window: click to show it"),
