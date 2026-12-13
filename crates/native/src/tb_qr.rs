@@ -1709,11 +1709,16 @@ fn parse_when(s: &str, all_day: bool) -> Option<chrono::NaiveDateTime> {
     use chrono::{NaiveDate, NaiveDateTime};
     let s = s.trim();
     let date = |d: &str| ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"].iter().find_map(|f| NaiveDate::parse_from_str(d, f).ok());
+    // %Y also takes signed years far outside a calendar's range ("+262142"): only 1..=9999.
+    let in_range = |t: &NaiveDateTime| {
+        use chrono::Datelike;
+        (1..=9999).contains(&t.year())
+    };
     if all_day {
         let d = s.split([' ', 'T']).next().unwrap_or("");
-        return date(d).and_then(|d| d.and_hms_opt(0, 0, 0));
+        return date(d).and_then(|d| d.and_hms_opt(0, 0, 0)).filter(in_range);
     }
-    ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M"].iter().find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
+    ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M"].iter().find_map(|f| NaiveDateTime::parse_from_str(s, f).ok()).filter(in_range)
 }
 
 /// An iCalendar VEVENT (what phone cameras offer to add to the calendar); empty without a valid
@@ -1726,9 +1731,10 @@ fn event_payload(e: &Event) -> String {
         v.push_str(&format!("SUMMARY:{}\r\n", vcard_escape(&e.title)));
     }
     if e.all_day {
-        let last = end.unwrap_or(start).date();
+        // The day after never overflows (succ_opt, not `+ 1 day`, which panics at chrono's max).
+        let Some(after) = end.unwrap_or(start).date().succ_opt() else { return String::new() };
         v.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", start.format("%Y%m%d")));
-        v.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", (last + chrono::Duration::days(1)).format("%Y%m%d")));
+        v.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", after.format("%Y%m%d")));
     } else {
         v.push_str(&format!("DTSTART:{}\r\n", start.format("%Y%m%dT%H%M%S")));
         if let Some(end) = end {
@@ -1975,8 +1981,23 @@ fn wifi_from_payload(payload: &str) -> Option<Wifi> {
 
 /// Adds a code to the top of the history: the same content moves up instead of repeating, and
 /// the oldest drop off past HISTORY_MAX.
+/// What of a payload may be written to the history file, whatever form made it: a Wi-Fi code
+/// (also one scanned and used as text) loses its password, and a one-time-password secret
+/// (otpauth://) is never kept. None: do not store it.
+fn history_safe(payload: &str) -> Option<String> {
+    let head: String = payload.trim_start().chars().take(20).collect::<String>().to_ascii_lowercase();
+    if head.starts_with("otpauth:") || head.starts_with("otpauth-migration:") {
+        return None;
+    }
+    if head.starts_with("wifi:") {
+        let body = &payload.trim_start()[5..];
+        return Some(redact_wifi(&format!("WIFI:{body}")));
+    }
+    Some(payload.to_string())
+}
+
 fn push_history(list: &mut Vec<HistoryItem>, kind: Preset, payload: &str, ecl: Ecl, at: i64) {
-    let payload = if kind == Preset::Wifi { redact_wifi(payload) } else { payload.to_string() };
+    let Some(payload) = history_safe(payload) else { return };
     if payload.is_empty() {
         return;
     }
@@ -2013,7 +2034,10 @@ fn load_history() -> Vec<HistoryItem> {
     if shot() {
         return Vec::new();
     }
-    let mut v: Vec<HistoryItem> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+    let v: Vec<HistoryItem> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+    // Entries written by older versions lose their secrets too (the file is rewritten on the
+    // next change).
+    let mut v: Vec<HistoryItem> = v.into_iter().filter_map(|mut h| history_safe(&h.payload).map(|p| { h.payload = p; h })).collect();
     v.truncate(HISTORY_MAX);
     v
 }
@@ -2036,6 +2060,15 @@ fn save_history(list: &[HistoryItem]) {
 const MAX_EXPORT_PX: usize = 8192;
 /// The largest image put on the clipboard.
 const MAX_CLIP_PX: usize = 4096;
+
+/// A square RGB picture `side` pixels wide as PNG file bytes (encoded in memory, so the file
+/// itself is written in one go).
+fn png_bytes(side: usize, rgb: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = image::RgbImage::from_raw(side as u32, side as u32, rgb).ok_or_else(|| t("Không tạo được ảnh").to_string())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
 
 /// The pixels per module actually used so the image stays under `max` pixels a side.
 fn export_scale(code_size: usize, margin: usize, module_px: usize, max: usize) -> usize {
@@ -2349,6 +2382,20 @@ pub struct State {
     /// The read-back check of the current code: its key, and the answer when known.
     check: Option<(u64, Option<bool>)>,
     check_rx: Option<Receiver<(u64, bool)>>,
+    /// The picture for the clipboard, rendered on a worker thread (up to 4096 px a side).
+    copy_rx: Option<Receiver<egui::ColorImage>>,
+    /// When the look last changed and is not saved yet (saved ~0.6 s later, not every frame of a
+    /// slider drag).
+    dirty: Option<std::time::Instant>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change made just before the page went away is not lost.
+        if self.dirty.is_some() {
+            save_settings(&self.s);
+        }
+    }
 }
 
 struct Logo {
@@ -2393,6 +2440,8 @@ impl Default for State {
             scanned: None,
             check: None,
             check_rx: None,
+            copy_rx: None,
+            dirty: None,
         }
     }
 }
@@ -2499,7 +2548,16 @@ impl State {
         self.clear_modal(ui.ctx(), p);
         if self.s != self.saved {
             self.saved = self.s.clone();
-            save_settings(&self.s);
+            self.dirty = Some(std::time::Instant::now());
+        }
+        if let Some(at) = self.dirty {
+            let wait = std::time::Duration::from_millis(600);
+            if at.elapsed() >= wait {
+                self.dirty = None;
+                save_settings(&self.s);
+            } else {
+                ui.ctx().request_repaint_after(wait - at.elapsed());
+            }
         }
     }
 
@@ -2612,6 +2670,21 @@ impl State {
                 Err(TryRecvError::Disconnected) => self.check_rx = None,
             }
         }
+        if let Some(rx) = &self.copy_rx {
+            match rx.try_recv() {
+                Ok(img) => {
+                    self.copy_rx = None;
+                    let side = img.width();
+                    ctx.copy_image(img);
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép ảnh {side}×{side} px")));
+                }
+                Err(TryRecvError::Empty) => busy = true,
+                Err(TryRecvError::Disconnected) => {
+                    self.copy_rx = None;
+                    kit::toast(ctx, kit::Kind::Error, t("Không sao chép được ảnh"));
+                }
+            }
+        }
         if let Some(job) = &self.batch {
             match job.rx.try_recv() {
                 Ok((n, dir, errors)) => {
@@ -2679,12 +2752,14 @@ impl State {
     /// Decodes a picture and scans it on a worker thread.
     fn scan_with(&mut self, ctx: &egui::Context, name: String, load: impl FnOnce() -> Result<image::DynamicImage, String> + Send + 'static) {
         if self.scan_rx.is_some() {
+            // A drop or paste during a scan is not lost without a word.
+            kit::toast(ctx, kit::Kind::Info, t("Đang quét ảnh trước — thử lại sau giây lát"));
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load().and_then(|img| scan::scan_image(&img)))).unwrap_or_else(|_| Err("panic".into()));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load().and_then(|img| scan::scan_image(&img)))).unwrap_or_else(|_| Err(t("Lỗi khi đọc ảnh").into()));
             let _ = tx.send((name, r));
             ctx.request_repaint();
         });
@@ -2766,11 +2841,11 @@ impl State {
                     let path = unique_path(&dir, &stem, if svg { "svg" } else { "png" }, |p| p.exists());
                     if svg {
                         let text = render_svg(&code, margin, px, fg, bg, uri.as_deref().zip(logo.as_ref().map(|l| l.1)));
-                        std::fs::write(&path, text).map_err(|e| e.to_string())
+                        crate::tb_image::write_bytes_atomic(&path, text.as_bytes())
                     } else {
                         let scale = export_scale(code.size, margin, px, MAX_EXPORT_PX);
                         let (side, rgb) = render_final(&code, margin, scale, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
-                        image::RgbImage::from_raw(side as u32, side as u32, rgb).ok_or_else(|| "buffer".to_string()).and_then(|img| img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string()))
+                        png_bytes(side, rgb).and_then(|b| crate::tb_image::write_bytes_atomic(&path, &b))
                     }
                 });
                 match r {
@@ -2830,7 +2905,17 @@ impl State {
                             made |= self.save_svg(ui.ctx(), c);
                         }
                     }
+                    if kit::btn(ui, p, "code", "").on_hover_text(t("Sao chép mã SVG (để dán vào HTML hoặc Figma)")).clicked() {
+                        if let Some(c) = code {
+                            let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
+                            let svg = render_svg(c, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
+                            ui.ctx().copy_text(svg);
+                            kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép mã SVG"));
+                            made = true;
+                        }
+                    }
                 });
+                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+S  lưu PNG\nCtrl+Shift+C  sao chép ảnh mã QR\nCtrl+O  quét mã QR từ file ảnh\nCtrl+V  dán ảnh để quét · kéo thả ảnh vào trang để quét"));
                 ui.add_enabled_ui(!payload.is_empty(), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép nội dung")).on_hover_text(t("Sao chép chuỗi được mã hoá trong mã QR")).clicked() {
                         ui.ctx().copy_text(payload.to_string());
@@ -2846,19 +2931,29 @@ impl State {
         ui.painter().hline(ui.max_rect().x_range(), ui.min_rect().bottom() - 0.5, Stroke::new(1.0, p.border));
     }
 
-    fn copy_image(&self, ctx: &egui::Context, code: &QrCode) {
-        let margin = self.s.margin as usize;
-        let scale = export_scale(code.size, margin, self.s.module_px as usize, MAX_CLIP_PX);
-        let logo = self.logo_ref();
-        let (side, rgb) = render_final(code, margin, scale, self.s.fg, self.s.bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
-        let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
-        ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba));
-        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép ảnh {side}×{side} px")));
+    /// Renders the clipboard picture on a worker thread (with a logo and big modules it is up to
+    /// 4096 px a side); `poll_jobs` puts it on the clipboard.
+    fn copy_image(&mut self, ctx: &egui::Context, code: &QrCode) {
+        if self.copy_rx.is_some() {
+            return;
+        }
+        let (code, margin, px, fg, bg, logo) = (code.clone(), self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, self.logo_ref());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let scale = export_scale(code.size, margin, px, MAX_CLIP_PX);
+            let (side, rgb) = render_final(&code, margin, scale, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
+            let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+            let _ = tx.send(egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba));
+            ctx2.request_repaint();
+        });
+        self.copy_rx = Some(rx);
     }
 
     /// Asks where and writes the PNG on a worker thread; false when nothing was started.
     fn save_png(&mut self, ctx: &egui::Context, code: &QrCode) -> bool {
         if self.saving.is_some() {
+            kit::toast(ctx, kit::Kind::Info, t("Đang lưu ảnh trước — thử lại sau giây lát"));
             return false;
         }
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("PNG", &["png"]).set_file_name("qr.png").save_file() else { return false };
@@ -2870,10 +2965,7 @@ impl State {
         std::thread::spawn(move || {
             let scale = export_scale(code.size, margin, px, MAX_EXPORT_PX);
             let (side, rgb) = render_final(&code, margin, scale, fg, bg, logo.as_ref().map(|(i, p)| (&**i, *p)));
-            let r = image::RgbImage::from_raw(side as u32, side as u32, rgb)
-                .ok_or_else(|| "buffer".to_string())
-                .and_then(|img| img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string()))
-                .map(|_| path);
+            let r = png_bytes(side, rgb).and_then(|b| crate::tb_image::write_bytes_atomic(&path, &b)).map(|_| path);
             let _ = tx.send(r);
             ctx2.request_repaint();
         });
@@ -2887,7 +2979,7 @@ impl State {
         let path = if path.extension().is_none() { path.with_extension("svg") } else { path };
         let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
         let svg = render_svg(code, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
-        match std::fs::write(&path, svg) {
+        match crate::theme::write_atomic(&path, &svg) {
             Ok(()) => {
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display())));
                 true
@@ -3607,6 +3699,19 @@ mod tests {
     }
 
     #[test]
+    fn png_bytes_decode_back_and_still_scan() {
+        let code = qr::encode(b"https://example.com", Ecl::M).unwrap();
+        let (side, rgb) = render_rgb(&code, 4, 4, [0, 0, 0], [255, 255, 255]);
+        let png = png_bytes(side, rgb).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let img = image::load_from_memory(&png).unwrap();
+        assert_eq!(img.width() as usize, side);
+        assert_eq!(scan::scan_image(&img).unwrap(), "https://example.com");
+        // A buffer of the wrong size is an error, not a panic.
+        assert!(png_bytes(10, vec![0; 5]).is_err());
+    }
+
+    #[test]
     fn contrast_and_settings() {
         assert!((contrast([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.01);
         assert!(contrast([200, 200, 200], [255, 255, 255]) < 3.0);
@@ -3800,6 +3905,22 @@ mod tests {
     }
 
     #[test]
+    fn event_dates_at_the_calendar_edge_never_panic() {
+        // %Y takes "+262142" (chrono's max year): such dates are rejected, never added to.
+        for start in ["+262142-12-31", "31/12/+262142", "+262142-12-31 09:00", "0000-01-01", "10000-01-01"] {
+            for all_day in [true, false] {
+                let e = Event { title: "x".into(), start: start.into(), all_day, ..Default::default() };
+                assert_eq!(parse_when(start, all_day), None, "{start}");
+                assert_eq!(event_payload(&e), "");
+                assert!(event_issues(&e).contains(&Issue::StartBad));
+            }
+        }
+        // The last valid day still gets its day-after end.
+        let e = Event { title: "x".into(), start: "9999-12-31".into(), all_day: true, ..Default::default() };
+        assert!(event_payload(&e).contains("DTEND;VALUE=DATE:"));
+    }
+
+    #[test]
     fn event_payloads() {
         let mut e = Event { title: "Họp, nhóm".into(), location: "Phòng 2".into(), start: "2025-12-31 09:00".into(), end: "31/12/2025 10:30".into(), ..Default::default() };
         assert_eq!(event_payload(&e), "BEGIN:VEVENT\r\nSUMMARY:Họp\\, nhóm\r\nDTSTART:20251231T090000\r\nDTEND:20251231T103000\r\nLOCATION:Phòng 2\r\nEND:VEVENT");
@@ -3856,6 +3977,24 @@ mod tests {
         assert_eq!(e("2025-01-01 09:00", "2025-01-01 08:00"), vec![Issue::EndBeforeStart]);
         assert_eq!(event_issues(&Event { start: "2025-01-01 09:00".into(), ..Default::default() }), vec![Issue::TitleEmpty]);
         assert!(Issue::ALL_FOR_TEST.iter().all(|i| !i.text().is_empty()));
+    }
+
+    #[test]
+    fn history_never_keeps_secrets_whatever_the_preset() {
+        let mut h = Vec::new();
+        // A scanned Wi-Fi code used as text still loses its password (any case of the prefix).
+        push_history(&mut h, Preset::Text, "WIFI:T:WPA;S:Home;P:hunter22;;", Ecl::M, 1);
+        assert_eq!(h.len(), 1);
+        assert!(!h[0].payload.contains("hunter22") && h[0].payload.contains("S:Home"));
+        push_history(&mut h, Preset::Text, "  wifi:S:Cafe;P:s3cret;;", Ecl::M, 2);
+        assert!(!h[0].payload.contains("s3cret") && h[0].payload.contains("S:Cafe"));
+        // One-time-password secrets are not stored at all.
+        push_history(&mut h, Preset::Text, "otpauth://totp/Acme:me?secret=JBSWY3DPEHPK3PXP", Ecl::M, 3);
+        push_history(&mut h, Preset::Text, "OTPAUTH-MIGRATION://offline?data=abc", Ecl::M, 4);
+        assert_eq!(h.len(), 2);
+        assert!(h.iter().all(|x| !x.payload.to_lowercase().contains("otpauth")));
+        // Ordinary text is kept as is.
+        assert_eq!(history_safe("https://example.com/wifi:x").as_deref(), Some("https://example.com/wifi:x"));
     }
 
     #[test]

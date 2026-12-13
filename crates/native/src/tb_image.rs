@@ -31,10 +31,13 @@ pub const ICO_PRESETS: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 /// Width presets of the resize section.
 const WIDTH_PRESETS: [u32; 8] = [64, 128, 256, 512, 800, 1024, 1280, 1920];
 const UNDO_MAX: usize = 8;
+/// The most memory the undo and redo steps may hold each (a 16k image is 1 GB).
+const UNDO_BYTES: u64 = 768 << 20;
+/// The largest side an SVG is rasterised at when it is opened at its own (huge) size.
+const SVG_AUTO_MAX: u32 = 8192;
 /// The largest side of the copy the adjustment preview is drawn from.
 const ADJ_PREVIEW: u32 = 720;
-const SIDE_W: f32 = 310.0;
-const CTRL_H: f32 = 30.0;
+const SIDE_W: f32 = 310.0;const CTRL_H: f32 = 30.0;
 
 // ---------------------------------------------------------------------------------------------
 // Pure logic (unit tested)
@@ -432,10 +435,47 @@ fn write_favicons(img: &DynamicImage, name: &str, dir: &Path) -> Result<(usize, 
     let files = favicon_files(img, name)?;
     let mut bytes = 0;
     for (f, b) in &files {
-        std::fs::write(dir.join(f), b).map_err(|e| format!("{f}: {e}"))?;
+        write_bytes_atomic(&dir.join(f), b).map_err(|e| format!("{f}: {e}"))?;
         bytes += b.len() as u64;
     }
     Ok((files.len(), bytes))
+}
+
+/// Writes `data` to a temporary file next to `path`, then renames it over `path`: a failed or
+/// interrupted save never leaves a half-written image (and never damages the file it replaces).
+pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map_err(|e| e.to_string())
+}
+
+/// How many of the oldest undo steps to drop so that at most `max_n` steps and `max_bytes` bytes
+/// stay (`sizes` oldest first). The newest step is always kept.
+pub fn undo_overflow(sizes: &[u64], max_n: usize, max_bytes: u64) -> usize {
+    let mut drop = sizes.len().saturating_sub(max_n.max(1));
+    let mut total: u64 = sizes[drop..].iter().sum();
+    while drop + 1 < sizes.len() && total > max_bytes {
+        total -= sizes[drop];
+        drop += 1;
+    }
+    drop
+}
+
+/// The small copy the live adjustment preview is drawn from (made on the worker thread).
+fn adjust_proxy(img: &DynamicImage) -> Arc<DynamicImage> {
+    let (w, h) = img.dimensions();
+    Arc::new(if w.max(h) > ADJ_PREVIEW { img.thumbnail(ADJ_PREVIEW, ADJ_PREVIEW) } else { img.clone() })
 }
 
 /// System fonts for SVG text, loaded once (only for SVGs that have text).
@@ -460,7 +500,8 @@ pub fn rasterise_svg(data: &[u8], w: u32, h: u32, bg: Option<[u8; 4]>) -> Result
     let tree = usvg::Tree::from_data(data, &opt).map_err(|e| tf(format!("SVG không hợp lệ: {e}")))?;
     let size = tree.size();
     let (nw, nh) = (size.width(), size.height());
-    let (w, h) = if w == 0 || h == 0 { ((nw.ceil() as u32).max(1), (nh.ceil() as u32).max(1)) } else { (w, h) };
+    // At its own size, a huge viewBox is scaled down to fit instead of failing.
+    let (w, h) = if w == 0 || h == 0 { fit_within((nw.ceil().min(1e6) as u32).max(1), (nh.ceil().min(1e6) as u32).max(1), SVG_AUTO_MAX) } else { (w, h) };
     if w > MAX_DIM || h > MAX_DIM {
         return Err(tf(format!("Kích thước quá lớn (tối đa {MAX_DIM} px)")));
     }
@@ -724,7 +765,7 @@ fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], ma
     let out = encode(&img, fmt, quality, ico)?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "image".into());
     let path = unique_out(dir, &stem, fmt.ext(), |p| p.exists());
-    std::fs::write(&path, &out).map_err(|e| e.to_string())?;
+    write_bytes_atomic(&path, &out)?;
     Ok(out.len() as u64)
 }
 
@@ -753,6 +794,8 @@ struct Info {
 struct Opened {
     img: DynamicImage,
     color: egui::ColorImage,
+    /// The small copy for the adjustment preview.
+    proxy: Arc<DynamicImage>,
     info: Info,
     bytes: Option<Arc<Vec<u8>>>,
     svg: Option<(String, (f32, f32))>,
@@ -760,8 +803,9 @@ struct Opened {
 
 enum Msg {
     Opened(Result<Opened, String>),
-    /// The new image, its texture, and whether the old one goes on the undo stack.
-    Edited(Result<(Arc<DynamicImage>, egui::ColorImage), String>, bool),
+    /// The new image, its texture, its adjustment-preview copy, and whether the old one goes on
+    /// the undo stack.
+    Edited(Result<(Arc<DynamicImage>, egui::ColorImage, Arc<DynamicImage>), String>, bool),
     Saved(Result<(PathBuf, u64), String>),
     Uri(Result<String, String>),
     Copy(egui::ColorImage),
@@ -800,7 +844,8 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
         let (w, h) = img.dimensions();
         let info = Info { name, path, format: "SVG".into(), mime: "image/svg+xml".into(), file_size: Some(size), color: "RGBA 8-bit".into(), orientation: None, orig: (w, h), gif: false, meta: Vec::new(), icc: None };
         let color = display_image(&img);
-        return Ok(Opened { img, color, info, bytes: Some(Arc::new(bytes)), svg: Some((text, nat)) });
+        let proxy = adjust_proxy(&img);
+        return Ok(Opened { img, color, proxy, info, bytes: Some(Arc::new(bytes)), svg: Some((text, nat)) });
     }
     let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     let fmt = reader.format().ok_or_else(|| t("Không nhận ra định dạng ảnh").to_string())?;
@@ -824,13 +869,15 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
         icc,
     };
     let color = display_image(&img);
-    Ok(Opened { img, color, info, bytes: Some(Arc::new(bytes)), svg: None })
+    let proxy = adjust_proxy(&img);
+    Ok(Opened { img, color, proxy, info, bytes: Some(Arc::new(bytes)), svg: None })
 }
 
 fn from_pixels(img: DynamicImage, name: &str, format: &str) -> Opened {
     let info = Info { name: name.into(), path: None, format: format.into(), mime: "image/png".into(), file_size: None, color: color_label(img.color()), orientation: None, orig: img.dimensions(), gif: false, meta: Vec::new(), icc: None };
     let color = display_image(&img);
-    Opened { img, color, info, bytes: None, svg: None }
+    let proxy = adjust_proxy(&img);
+    Opened { img, color, proxy, info, bytes: None, svg: None }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -895,7 +942,18 @@ struct Doc {
     edited: bool,
     tex: egui::TextureHandle,
     undo: Vec<Arc<DynamicImage>>,
+    /// Steps taken back with undo (Ctrl+Y / Ctrl+Shift+Z brings them back); a new edit clears it.
+    redo: Vec<Arc<DynamicImage>>,
     original: Arc<DynamicImage>,
+}
+
+/// Pushes `img` on an undo or redo stack, then drops the oldest steps past the count and memory
+/// limits.
+fn push_step(stack: &mut Vec<Arc<DynamicImage>>, img: Arc<DynamicImage>) {
+    stack.push(img);
+    let sizes: Vec<u64> = stack.iter().map(|i| i.as_bytes().len() as u64).collect();
+    let n = undo_overflow(&sizes, UNDO_MAX, UNDO_BYTES);
+    stack.drain(..n);
 }
 
 pub struct State {
@@ -940,6 +998,8 @@ pub struct State {
     batch_files: Vec<PathBuf>,
     batch_max: u32,
     batch: Option<Batch>,
+    /// The errors of the last batch run, one line per file that failed.
+    batch_errors: Vec<String>,
     // adjustments: the sliders, a small copy of the image (for the live preview) and its
     // adjusted texture, keyed by the image and the settings
     adj: Adjust,
@@ -995,6 +1055,7 @@ impl Default for State {
             batch_files: Vec::new(),
             batch_max: saved.as_ref().map_or(0, |s| s.batch_max.min(MAX_DIM)),
             batch: None,
+            batch_errors: Vec::new(),
             adj: Adjust::default(),
             adj_proxy: None,
             adj_tex: None,
@@ -1044,6 +1105,8 @@ impl State {
     /// Runs `f` on a worker thread; one job at a time.
     fn spawn(&mut self, ctx: &egui::Context, label: &str, f: impl FnOnce() -> Msg + Send + 'static) -> bool {
         if self.busy.is_some() {
+            // Never drop a request silently (a drop or paste while a job runs).
+            kit::toast(ctx, kit::Kind::Info, t("Đang bận — đợi việc hiện tại xong rồi thử lại"));
             return false;
         }
         self.busy = Some(label.to_string());
@@ -1087,15 +1150,17 @@ impl State {
         self.spawn(ctx, t("Đang xử lý…"), move || {
             let out = apply_op(&img, op);
             let color = display_image(&out);
-            Msg::Edited(Ok((Arc::new(out), color)), true)
+            let proxy = adjust_proxy(&out);
+            Msg::Edited(Ok((Arc::new(out), color, proxy)), true)
         });
     }
 
-    /// Shows `img` without touching the undo stack (undo, revert).
+    /// Shows `img` without touching the undo stack (undo, redo, revert).
     fn restore(&mut self, ctx: &egui::Context, img: Arc<DynamicImage>) {
         self.spawn(ctx, t("Đang xử lý…"), move || {
             let color = display_image(&img);
-            Msg::Edited(Ok((img, color)), false)
+            let proxy = adjust_proxy(&img);
+            Msg::Edited(Ok((img, color, proxy)), false)
         });
     }
 
@@ -1103,8 +1168,20 @@ impl State {
         if self.busy.is_some() {
             return;
         }
-        let Some(prev) = self.doc.as_mut().and_then(|d| d.undo.pop()) else { return };
+        let Some(doc) = &mut self.doc else { return };
+        let Some(prev) = doc.undo.pop() else { return };
+        push_step(&mut doc.redo, doc.img.clone());
         self.restore(ctx, prev);
+    }
+
+    fn redo(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(doc) = &mut self.doc else { return };
+        let Some(next) = doc.redo.pop() else { return };
+        push_step(&mut doc.undo, doc.img.clone());
+        self.restore(ctx, next);
     }
 
     fn revert(&mut self, ctx: &egui::Context) {
@@ -1113,11 +1190,8 @@ impl State {
         }
         let Some(doc) = &mut self.doc else { return };
         let orig = doc.original.clone();
-        let cur = doc.img.clone();
-        doc.undo.push(cur);
-        if doc.undo.len() > UNDO_MAX {
-            doc.undo.remove(0);
-        }
+        push_step(&mut doc.undo, doc.img.clone());
+        doc.redo.clear();
         self.restore(ctx, orig);
     }
 
@@ -1134,6 +1208,12 @@ impl State {
 
     fn save_dialog(&mut self, ctx: &egui::Context) {
         if self.busy.is_some() || self.doc.is_none() {
+            return;
+        }
+        if self.fmt == OutFmt::Ico && self.ico_selected().is_empty() {
+            // Ctrl+S reaches here without the Export tab's check.
+            kit::toast(ctx, kit::Kind::Error, t("Chọn ít nhất một kích thước ICO"));
+            self.tab = Tab::Export;
             return;
         }
         self.save_settings();
@@ -1157,7 +1237,7 @@ impl State {
         let (img, fmt, q, ico) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected());
         self.spawn(ctx, t("Đang lưu…"), move || {
             Msg::Saved(encode(&img, fmt, q, &ico).and_then(|b| {
-                std::fs::write(&path, &b).map_err(|e| e.to_string())?;
+                write_bytes_atomic(&path, &b)?;
                 Ok((path, b.len() as u64))
             }))
         });
@@ -1220,6 +1300,10 @@ impl State {
         while let Ok(m) = self.rx.try_recv() {
             self.busy = None;
             match m {
+                Msg::Opened(Ok(o)) if o.img.width() == 0 || o.img.height() == 0 => {
+                    // An empty picture (a 0×0 clipboard image) would break the crop and zoom maths.
+                    kit::toast(ctx, kit::Kind::Error, t("Ảnh rỗng (0 điểm ảnh)"));
+                }
                 Msg::Opened(Ok(o)) => {
                     if let Some((text, nat)) = &o.svg {
                         self.svg_text = text.clone();
@@ -1228,20 +1312,20 @@ impl State {
                     }
                     let tex = ctx.load_texture("tb-image", o.color, tex_opts());
                     let img = Arc::new(o.img);
-                    self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex, undo: Vec::new() });
+                    self.adj_proxy = Some((Arc::as_ptr(&img) as usize, o.proxy));
+                    self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex, undo: Vec::new(), redo: Vec::new() });
                     self.zoom = None;
                     self.pan = Vec2::ZERO;
                     self.uri.clear();
                     self.hover = None;
                     self.adj = Adjust::default();
-                    self.adj_proxy = None;
                     self.adj_tex = None;
                     self.set_dims_fields();
                 }
                 Msg::Opened(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
                 Msg::Favicon(Ok((dir, n, bytes))) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {n} file favicon ({}) vào {}", human_size(bytes), dir.display()))),
                 Msg::Favicon(Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
-                Msg::Edited(Ok((img, color)), push) => {
+                Msg::Edited(Ok((img, color, proxy)), push) => {
                     let Some(doc) = &mut self.doc else { continue };
                     let old = std::mem::replace(&mut doc.img, img);
                     if old.dimensions() != doc.img.dimensions() {
@@ -1249,15 +1333,13 @@ impl State {
                         self.pan = Vec2::ZERO;
                     }
                     if push {
-                        doc.undo.push(old);
-                        if doc.undo.len() > UNDO_MAX {
-                            doc.undo.remove(0);
-                        }
+                        push_step(&mut doc.undo, old);
+                        doc.redo.clear();
                     }
                     doc.edited = !Arc::ptr_eq(&doc.img, &doc.original);
                     doc.tex.set(color, tex_opts());
                     self.uri.clear();
-                    self.adj_proxy = None;
+                    self.adj_proxy = Some((Arc::as_ptr(&doc.img) as usize, proxy));
                     self.adj_tex = None;
                     self.set_dims_fields();
                 }
@@ -1312,6 +1394,19 @@ impl State {
         let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
         if let Some(i) = ctx.input_mut(|inp| keys.iter().position(|k| inp.consume_key(Modifiers::ALT, *k))) {
             self.tab = TAB_ORDER[i];
+        }
+        // The Shift chords first: a plain Ctrl+Z check would also take Ctrl+Shift+Z.
+        let (redo, copy) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C),
+            )
+        });
+        if redo {
+            self.redo(ctx);
+        }
+        if copy && self.doc.is_some() {
+            self.copy_image(ctx);
         }
         let (open, save, undo, fit, one, zin, zout) = ctx.input_mut(|i| {
             (
@@ -1430,7 +1525,7 @@ impl State {
                 if kit::btn(ui, p, "save", t("Lưu thành…")).on_hover_text(t("Lưu ảnh với định dạng ở tab Xuất (Ctrl+S)")).clicked() {
                     self.save_dialog(&ctx);
                 }
-                if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép ảnh vào clipboard")).clicked() {
+                if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép ảnh vào clipboard (Ctrl+Shift+C)")).clicked() {
                     self.copy_image(&ctx);
                 }
             });
@@ -1439,6 +1534,12 @@ impl State {
             ui.add_enabled_ui(can_undo && idle, |ui| {
                 if kit::btn(ui, p, "history", "").on_hover_text(t("Hoàn tác (Ctrl+Z)")).clicked() {
                     self.undo(&ctx);
+                }
+            });
+            let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
+            ui.add_enabled_ui(can_redo && idle, |ui| {
+                if kit::btn(ui, p, "arrow-right", "").on_hover_text(t("Làm lại (Ctrl+Y hoặc Ctrl+Shift+Z)")).clicked() {
+                    self.redo(&ctx);
                 }
             });
             let edited = self.doc.as_ref().is_some_and(|d| d.edited);
@@ -1471,6 +1572,8 @@ impl State {
                     self.picking = !self.picking;
                 }
             });
+            // The page's keyboard shortcuts.
+            crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nAlt+1 … Alt+6  đổi tab công cụ"));
             if let Some(b) = &self.busy {
                 ui.add_space(6.0);
                 ui.add(egui::Spinner::new().size(14.0).color(p.accent));
@@ -1936,15 +2039,8 @@ impl State {
         if self.adj_tex.as_ref().is_some_and(|(k, a, _)| *k == key && *a == self.adj) {
             return;
         }
-        let proxy = match &self.adj_proxy {
-            Some((k, small)) if *k == key => small.clone(),
-            _ => {
-                let (w, h) = img.dimensions();
-                let small = Arc::new(if w.max(h) > ADJ_PREVIEW { img.thumbnail(ADJ_PREVIEW, ADJ_PREVIEW) } else { (*img).clone() });
-                self.adj_proxy = Some((key, small.clone()));
-                small
-            }
-        };
+        // The small copy is made on the worker with every new image; never scale a big image here.
+        let Some(proxy) = self.adj_proxy.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone()) else { return };
         let out = apply_adjust(&proxy, self.adj);
         let ci = egui::ColorImage::from_rgba_unmultiplied([out.width() as usize, out.height() as usize], out.as_raw());
         match &mut self.adj_tex {
@@ -2295,6 +2391,8 @@ impl State {
                 } else {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("{head} · {} lỗi: {}", errors.len(), errors[0])));
                 }
+                // Every failure stays listed on the batch tab (a toast shows only the first).
+                self.batch_errors = errors;
             }
             Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
             Err(mpsc::TryRecvError::Disconnected) => self.batch = None,
@@ -2440,6 +2538,25 @@ impl State {
                     self.start_batch(&ctx);
                 }
             }
+        }
+        if self.batch.is_none() && !self.batch_errors.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::show(ui, "alert", 14.0, kit::RED);
+                ui.label(RichText::new(tf(format!("Lần chạy trước: {} file lỗi", self.batch_errors.len()))).size(12.0).color(p.fg2));
+                if kit::icon_btn(ui, p, "copy", t("Sao chép danh sách lỗi")).clicked() {
+                    ctx.copy_text(self.batch_errors.join("\n"));
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
+                }
+                if kit::icon_btn(ui, p, "x", t("Ẩn")).clicked() {
+                    self.batch_errors.clear();
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("tb-image-batch-errors").max_height(110.0).show(ui, |ui| {
+                for e in &self.batch_errors {
+                    ui.add(egui::Label::new(RichText::new(e).size(11.5).color(p.fg3)).wrap());
+                }
+            });
         }
     }
 
@@ -2906,5 +3023,51 @@ mod tests {
     fn old_settings_load_without_batch_fields() {
         let s: Saved = serde_json::from_str("{\"fmt\":\"Png\",\"quality\":80,\"ico\":[16],\"keep\":true,\"hq\":false}").unwrap();
         assert_eq!(s.batch_max, 0);
+    }
+
+    #[test]
+    fn undo_keeps_the_count_and_memory_limits() {
+        // Under both limits: nothing dropped.
+        assert_eq!(undo_overflow(&[10, 10, 10], 8, 100), 0);
+        // Over the count: the oldest go.
+        assert_eq!(undo_overflow(&[1; 10], 8, 100), 2);
+        // Over the memory: oldest first, until it fits.
+        assert_eq!(undo_overflow(&[50, 50, 50], 8, 100), 1);
+        // One step bigger than the budget is still kept (the newest).
+        assert_eq!(undo_overflow(&[500, 900], 8, 100), 1);
+        assert_eq!(undo_overflow(&[], 8, 100), 0);
+        // The stack helper applies it.
+        let mut stack = Vec::new();
+        for _ in 0..12 {
+            push_step(&mut stack, Arc::new(DynamicImage::new_rgba8(4, 4)));
+        }
+        assert_eq!(stack.len(), UNDO_MAX);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-image-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.png");
+        write_bytes_atomic(&f, b"one").unwrap();
+        write_bytes_atomic(&f, b"two!").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two!");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A folder that does not exist: an error, nothing written.
+        assert!(write_bytes_atomic(&dir.join("missing").join("b.png"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_svg_opens_scaled_down_and_the_preview_copy_is_small() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40000" height="20000"><rect width="40000" height="20000" fill="#00ff00"/></svg>"##;
+        let (img, nat) = rasterise_svg(svg, 0, 0, None).unwrap();
+        assert_eq!(nat, (40000.0, 20000.0));
+        assert_eq!(img.dimensions(), (SVG_AUTO_MAX, SVG_AUTO_MAX / 2));
+        let proxy = adjust_proxy(&img);
+        assert!(proxy.width().max(proxy.height()) <= ADJ_PREVIEW);
+        let small = DynamicImage::new_rgba8(10, 5);
+        assert_eq!(adjust_proxy(&small).dimensions(), (10, 5));
     }
 }

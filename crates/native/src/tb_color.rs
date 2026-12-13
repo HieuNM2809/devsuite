@@ -873,6 +873,51 @@ pub fn spread_stops(stops: &mut Vec<Stop>) {
     }
 }
 
+/// Every colour written in a piece of text (CSS, SCSS, a Tailwind config, JSON, a list of hex
+/// codes): `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` and rgb() / hsl() / hsv() / oklch(), in order,
+/// without repeats, at most `max`. Names are left out (too many false hits in prose).
+pub fn extract_colors(text: &str, max: usize) -> Vec<Rgba> {
+    let lower = text.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut out: Vec<Rgba> = Vec::new();
+    let mut i = 0;
+    while i < b.len() && out.len() < max {
+        let before_ok = |extra: u8| i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == extra || b[i - 1] == b'_');
+        let mut end = None;
+        if b[i] == b'#' && before_ok(b'&') {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let delimited = j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_');
+            if delimited && matches!(j - i - 1, 3 | 4 | 6 | 8) {
+                end = Some(j);
+            }
+        } else if b[i].is_ascii_alphabetic() && before_ok(b'-') {
+            for f in ["rgba(", "rgb(", "hsla(", "hsl(", "hsva(", "hsv(", "oklch("] {
+                if lower[i..].starts_with(f) {
+                    // A ")" far away is not this call's: skip the word, keep scanning.
+                    end = lower[i..].find(')').filter(|k| *k < 80).map(|k| i + k + 1);
+                    break;
+                }
+            }
+        }
+        match end {
+            Some(e) => {
+                if let Some(c) = parse(&text[i..e]) {
+                    let c = c.quantized();
+                    if !out.iter().any(|o| o.to_u8() == c.to_u8()) {
+                        out.push(c);
+                    }
+                }
+                i = e;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
 // ==== model end ====
 
 // ---- persistence (native-tb-color.json) ----
@@ -932,8 +977,19 @@ fn store_saved(s: &Saved) {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(s) {
+        // One writer at a time: write_atomic's temp file is named per process, so two saves in
+        // flight at once could rename each other's half-written temp file into place.
+        // The lock holds the number of the newest save written, so an older save that gets the
+        // lock late never overwrites a newer one.
+        static WRITE: Mutex<u64> = Mutex::new(0);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
         std::thread::spawn(move || {
-            let _ = crate::theme::write_atomic(&saved_path(), &text);
+            let mut last = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            if seq > *last {
+                let _ = crate::theme::write_atomic(&saved_path(), &text);
+                *last = seq;
+            }
         });
     }
 }
@@ -1006,17 +1062,28 @@ const COUNTDOWN: Duration = Duration::from_secs(3);
 struct Dropper {
     run: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<Sample>>>,
+    /// When the page last drew; the sampler stops by itself once the page is no longer shown
+    /// (it would otherwise keep waking the app 40 times a second).
+    seen: Arc<Mutex<Instant>>,
     hold: bool,
     deadline: Option<Instant>,
 }
+
+/// How long the eyedropper keeps sampling without the page being drawn.
+const DROPPER_UNSEEN: Duration = Duration::from_millis(1500);
 
 impl Dropper {
     fn start(ctx: &egui::Context, hold: bool) -> Self {
         let run = Arc::new(AtomicBool::new(true));
         let latest = Arc::new(Mutex::new(None));
-        let (r, l, ctx) = (run.clone(), latest.clone(), ctx.clone());
+        let seen = Arc::new(Mutex::new(Instant::now()));
+        let (r, l, s, ctx) = (run.clone(), latest.clone(), seen.clone(), ctx.clone());
         std::thread::spawn(move || {
             while r.load(Ordering::Relaxed) {
+                if s.lock().map(|t| t.elapsed() > DROPPER_UNSEEN).unwrap_or(true) {
+                    r.store(false, Ordering::Relaxed);
+                    break;
+                }
                 if let Some((x, y, rgb)) = screen::pixel_at_cursor() {
                     *l.lock().unwrap() = Some(Sample { x, y, rgb });
                 }
@@ -1024,7 +1091,14 @@ impl Dropper {
                 std::thread::sleep(Duration::from_millis(25));
             }
         });
-        Dropper { run, latest, hold, deadline: (!hold).then(|| Instant::now() + COUNTDOWN) }
+        Dropper { run, latest, seen, hold, deadline: (!hold).then(|| Instant::now() + COUNTDOWN) }
+    }
+    /// The page is drawing: keep sampling. False when the sampler already stopped.
+    fn keep_alive(&self) -> bool {
+        if let Ok(mut t) = self.seen.lock() {
+            *t = Instant::now();
+        }
+        self.run.load(Ordering::Relaxed)
     }
     fn latest(&self) -> Option<Sample> {
         *self.latest.lock().unwrap()
@@ -1079,6 +1153,9 @@ pub struct State {
     grad_tex: Option<(u64, egui::TextureHandle)>,
     /// The colours of the colour-blindness card and their hard-to-tell pairs, per kind.
     cvd_cache: Option<(Vec<[u8; 4]>, Vec<Vec<(usize, usize)>>)>,
+    /// "Import from text": open, and the pasted text.
+    import_open: bool,
+    import_text: String,
 }
 
 /// What the export card turns into code.
@@ -1145,6 +1222,8 @@ impl Default for State {
             grad_hex_edit: false,
             grad_tex: None,
             cvd_cache: None,
+            import_open: false,
+            import_text: String::new(),
         }
     }
 }
@@ -1411,6 +1490,10 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         // The countdown eyedropper picks when its time is up; Esc cancels any eyedropper.
+        if self.dropper.as_ref().is_some_and(|d| !d.keep_alive()) {
+            // It stopped while the page was hidden: a stale sample is never applied.
+            self.dropper = None;
+        }
         if let Some(d) = &self.dropper {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.dropper = None;
@@ -1427,6 +1510,7 @@ impl State {
             }
         }
 
+        self.shortcuts(&ctx);
         self.confirm_modal(&ctx, p);
         self.toolbar(ui, p);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1465,6 +1549,51 @@ impl State {
                 }
             });
         });
+    }
+
+    /// Outside text boxes: Ctrl+V takes a pasted colour (several colours open the import box),
+    /// Ctrl+Shift+C copies the hex code, Ctrl+Shift+S saves the colour.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.confirm.is_some() {
+            return;
+        }
+        let pasted = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(s) => Some(s.clone()),
+                _ => None,
+            })
+        });
+        if let Some(s) = pasted {
+            if let Some(c) = parse(&s) {
+                self.set_color(c);
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dán màu {}", fmt_hex(c))));
+            } else {
+                let found = extract_colors(&s, MAX_SWATCHES);
+                match found.len() {
+                    0 => kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có mã màu")),
+                    1 => {
+                        self.set_color(found[0]);
+                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dán màu {}", fmt_hex(found[0]))));
+                    }
+                    n => {
+                        self.import_text = s;
+                        self.import_open = true;
+                        kit::toast(ctx, kit::Kind::Info, tf(format!("Tìm thấy {n} màu — xem ở thẻ Bảng màu đã lưu")));
+                    }
+                }
+            }
+        }
+        use egui::{Key, Modifiers};
+        let (copy, save) = ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C), i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)));
+        if copy {
+            let hex = fmt_hex(self.color());
+            ctx.copy_text(hex.clone());
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {hex}")));
+        }
+        if save {
+            self.save_swatch(self.color());
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu màu {}", fmt_hex(self.color()))));
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1516,9 +1645,10 @@ impl State {
                         self.dropper = Some(Dropper::start(&ctx, false));
                     }
                 });
-                if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu")).clicked() {
+                if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu (Ctrl+Shift+S)")).clicked() {
                     self.save_swatch(cur);
                 }
+                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+V  dán màu; nhiều màu thì mở ô Nhập từ văn bản\nCtrl+Shift+C  sao chép mã hex\nCtrl+Shift+S  lưu màu đang chọn\nPhím mũi tên  chỉnh ô màu / thanh đang chọn (Shift: bước lớn)\nEsc  huỷ hút màu"));
                 if let Some(d) = &self.dropper {
                     ui.add_space(6.0);
                     let s = d.latest();
@@ -2281,7 +2411,7 @@ impl State {
             if kit::btn(ui, p, "save", t("Lưu file…")).clicked() {
                 let name = format!("{}.{}", css_ident(&self.export_name), self.export_fmt.ext());
                 if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu bảng màu")).set_file_name(name).save_file() {
-                    match std::fs::write(&path, &code) {
+                    match crate::theme::write_atomic(&path, &code) {
                         Ok(()) => kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
                         Err(e) => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
                     }
@@ -2309,7 +2439,75 @@ impl State {
         });
     }
 
+    /// Pasted CSS, Tailwind, JSON or a list of codes → a saved palette or saved colours.
+    fn import_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| {
+            let r = kit::btn(ui, p, "import", if self.import_open { t("Đóng nhập") } else { t("Nhập từ văn bản…") });
+            if r.on_hover_text(t("Dán CSS, SCSS, Tailwind, JSON hoặc danh sách mã màu; mọi mã #hex, rgb(), hsl(), oklch() được lấy ra")).clicked() {
+                self.import_open = !self.import_open;
+            }
+        });
+        if !self.import_open {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.import_text)
+                .font(egui::TextStyle::Monospace)
+                .hint_text("--primary: #1e90ff;\n--accent: rgb(255 99 71);")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        let found = extract_colors(&self.import_text, MAX_SWATCHES);
+        ui.add_space(4.0);
+        if found.is_empty() {
+            ui.label(small(if self.import_text.trim().is_empty() { t("Dán văn bản có mã màu vào ô trên.") } else { t("Không tìm thấy mã màu nào.") }, p));
+            ui.add_space(6.0);
+            return;
+        }
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            for c in &found {
+                if swatch(ui, p, *c, 20.0).on_hover_text(fmt_hex(*c)).clicked() {
+                    pick = Some(*c);
+                }
+            }
+        });
+        ui.label(small(&tf(format!("Tìm thấy {} màu", found.len())), p));
+        ui.horizontal_wrapped(|ui| {
+            let full = self.palettes.len() >= MAX_PALETTES;
+            let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
+            if r.on_hover_text(if full { t("Đã đủ 32 bảng màu; hãy xoá bớt") } else { t("Giữ các màu này trong Bảng màu đã lưu") }).clicked() {
+                let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
+                self.palettes.insert(0, NamedPalette { name: name.clone(), colors: found.iter().map(|c| fmt_hex8(*c)).collect() });
+                for src in [&mut self.export_src, &mut self.cvd_src] {
+                    if let ExportSrc::Saved(i) = *src {
+                        *src = ExportSrc::Saved(i + 1);
+                    }
+                }
+                self.pal_name.clear();
+                self.import_text.clear();
+                self.import_open = false;
+                self.touch();
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu bảng màu {name}")));
+            }
+            if kit::btn(ui, p, "plus", t("Thêm vào Màu đã lưu")).clicked() {
+                for c in found.iter().rev() {
+                    self.save_swatch(*c);
+                }
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã thêm {} màu", found.len())));
+            }
+        });
+        if let Some(c) = pick {
+            self.set_color(c);
+        }
+        ui.add_space(8.0);
+    }
+
     fn palettes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.import_ui(ui, p);
         if self.palettes.is_empty() {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "palette", 16.0, p.fg3);
@@ -2767,5 +2965,24 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.gradient, s.gradient);
         assert_eq!(default_stops(rgb(0x3b, 0x82, 0xf6)).len(), 2);
+    }
+
+    #[test]
+    fn colours_are_found_in_pasted_text() {
+        let css = ":root {\n  --primary: #1e90ff;\n  --accent: rgb(255 99 71);\n  --soft: hsl(0 0% 100% / 50%);\n  --dup: #1E90FF;\n  --short:#f00\n}";
+        let found: Vec<String> = extract_colors(css, 64).into_iter().map(fmt_hex8).collect();
+        assert_eq!(found, vec!["#1e90ffff", "#ff6347ff", "#ffffff80", "#ff0000ff"]);
+        // Tailwind / JSON style values, and a list of bare codes.
+        let tw = "colors: { brand: { 50: '#eff6ff', 500: \"#3b82f6\" } }";
+        assert_eq!(extract_colors(tw, 64).len(), 2);
+        assert_eq!(extract_colors("#000 #fff #abcdef #11223344", 64).len(), 4);
+        // Not colours: wrong lengths, ids inside words, HTML entities, an unclosed call.
+        assert!(extract_colors("#12345 #1234567 issue#123 &#123; a#fff rgb(1, 2", 64).is_empty());
+        // oklch() is read; a word ending in "rgb(" is not a call.
+        assert_eq!(extract_colors("oklch(65% 0.18 250)", 64).len(), 1);
+        assert!(extract_colors("xrgb(1,2,3)", 64).is_empty());
+        // The limit holds.
+        assert_eq!(extract_colors("#100 #200 #300 #400", 2).len(), 2);
+        assert!(extract_colors("", 64).is_empty());
     }
 }
