@@ -1364,6 +1364,588 @@ impl<R: Send + 'static> Default for Newest<R> {
         Self::new()
     }
 }
+// ----- lengths: graphemes, code points, UTF-16, UTF-8 -----
+
+/// The byte range of each visible character (grapheme cluster), split as `grapheme_count`
+/// counts them.
+pub fn grapheme_spans(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    let mut ri_run = 0usize;
+    for (i, c) in s.char_indices() {
+        let joined = match prev {
+            None => false,
+            Some('\r') => c == '\n',
+            Some('\u{200D}') => !c.is_control(),
+            Some(_) if c.is_control() => false,
+            Some(p) => extends(c) || (is_regional(c) && is_regional(p) && ri_run % 2 == 1),
+        };
+        ri_run = if is_regional(c) { ri_run + 1 } else { 0 };
+        if !joined && i > 0 {
+            out.push(start..i);
+            start = i;
+        }
+        prev = Some(c);
+    }
+    if !s.is_empty() {
+        out.push(start..s.len());
+    }
+    out
+}
+
+/// The four ways to measure the length of a string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum LenUnit {
+    /// What the eye sees (grapheme clusters).
+    #[default]
+    Graphemes,
+    /// Unicode code points (Python len, Rust chars().count()).
+    Chars,
+    /// UTF-16 code units (JavaScript, Java, C# length).
+    Utf16,
+    /// UTF-8 bytes (file size, Rust / Go len).
+    Utf8,
+}
+
+pub fn len_in(s: &str, u: LenUnit) -> usize {
+    match u {
+        LenUnit::Graphemes => grapheme_count(s),
+        LenUnit::Chars => s.chars().count(),
+        LenUnit::Utf16 => s.chars().map(char::len_utf16).sum(),
+        LenUnit::Utf8 => s.len(),
+    }
+}
+
+/// `s` cut to at most `limit` units without breaking a visible character.
+#[derive(Debug, PartialEq)]
+pub struct Cut<'a> {
+    /// The longest prefix of whole visible characters that fits.
+    pub safe: &'a str,
+    /// The text was longer than the limit.
+    pub cut: bool,
+    /// A blind cut at exactly `limit` units would land inside a visible character (splitting an
+    /// accent from its letter, an emoji sequence, a surrogate pair or a UTF-8 sequence).
+    pub naive_breaks: bool,
+}
+
+pub fn cut_to(s: &str, limit: usize, u: LenUnit) -> Cut<'_> {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for g in grapheme_spans(s) {
+        let n = len_in(&s[g.clone()], u);
+        if used + n > limit {
+            // A blind cut at `limit` lands on a boundary only if the whole clusters fill it.
+            return Cut { safe: &s[..end], cut: true, naive_breaks: used != limit };
+        }
+        used += n;
+        end = g.end;
+    }
+    Cut { safe: s, cut: false, naive_breaks: false }
+}
+
+// ----- confusables (homoglyphs) -----
+
+/// The ASCII letter or digit a character is easily mistaken for: Cyrillic and Greek look-alikes,
+/// fullwidth forms, mathematical letters and digits, Roman numerals and a few more.
+pub fn confusable_latin(c: char) -> Option<char> {
+    if let Some(l) = lookalike(c) {
+        return Some(l);
+    }
+    let u = c as u32;
+    match u {
+        0xFF01..=0xFF5E => return char::from_u32(u - 0xFF01 + 0x21),
+        // Thirteen 52-letter alphabets (bold, italic, script, fraktur, double-struck, sans, mono…).
+        0x1D400..=0x1D6A3 => {
+            let k = ((u - 0x1D400) % 52) as u8;
+            return Some(if k < 26 { (b'A' + k) as char } else { (b'a' + k - 26) as char });
+        }
+        0x1D7CE..=0x1D7FF => return Some((b'0' + ((u - 0x1D7CE) % 10) as u8) as char),
+        _ => {}
+    }
+    Some(match c {
+        'ı' | 'ɩ' | 'ι' | 'ⅰ' => 'i',
+        'ɑ' | 'α' => 'a',
+        'ɡ' => 'g',
+        'ℓ' | 'ⅼ' | 'ӏ' => 'l',
+        '\u{212A}' => 'K',
+        'κ' => 'k',
+        'Ⅰ' | 'Ӏ' => 'I',
+        'Ⅴ' => 'V',
+        'ⅴ' | 'ν' | 'ѵ' => 'v',
+        'Ⅹ' => 'X',
+        'ⅹ' => 'x',
+        'Ⅽ' | 'Ϲ' => 'C',
+        'ⅽ' | 'ϲ' => 'c',
+        'Ⅾ' => 'D',
+        'ⅾ' => 'd',
+        'Ⅿ' => 'M',
+        'ⅿ' => 'm',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'ρ' => 'p',
+        'ϳ' => 'j',
+        _ => return None,
+    })
+}
+
+/// A hidden char that changes nothing visible (dropped by the skeleton).
+fn is_hidden(c: char) -> bool {
+    is_invisible(c) || is_bidi(c) || c == '\u{200D}' || matches!(c as u32, 0xFE00..=0xFE0F)
+}
+
+/// What a text looks like, for comparing look-alikes (a simplified UTS #39 skeleton): hidden
+/// chars dropped, look-alikes mapped to Latin, I / 1 / | read as l and 0 as o, "rn" as m and
+/// "vv" as w, case ignored. Two texts with the same skeleton are easy to mistake for each other.
+pub fn skeleton(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in nfd_chars(s) {
+        if is_hidden(c) {
+            continue;
+        }
+        let c = confusable_latin(c).unwrap_or(c);
+        let c = match c {
+            'I' | '1' | '|' | 'ǀ' => 'l',
+            '0' => 'o',
+            _ => c,
+        };
+        out.extend(c.to_lowercase());
+    }
+    out.replace("rn", "m").replace("vv", "w")
+}
+
+/// The writing system of a letter (None for digits, punctuation, symbols).
+pub fn script_of(c: char) -> Option<&'static str> {
+    if !c.is_alphabetic() {
+        return None;
+    }
+    Some(match c as u32 {
+        0x0000..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A | 0x1D400..=0x1D6A3 => "Latin",
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => "Greek",
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => "Cyrillic",
+        0x0530..=0x058F => "Armenian",
+        0x0590..=0x05FF => "Hebrew",
+        0x0600..=0x06FF | 0x0750..=0x077F => "Arabic",
+        0x0E00..=0x0E7F => "Thai",
+        0x13A0..=0x13FF => "Cherokee",
+        0x3040..=0x30FF => "Kana",
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF => "Han",
+        0x1100..=0x11FF | 0xAC00..=0xD7AF => "Hangul",
+        0x2160..=0x2188 => "Number forms",
+        _ => "Other",
+    })
+}
+
+/// The scripts used by the letters of `s`, in order of first use.
+pub fn scripts(s: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for c in s.chars() {
+        if let Some(sc) = script_of(c) {
+            if !out.contains(&sc) {
+                out.push(sc);
+            }
+        }
+    }
+    out
+}
+
+/// A word that may not be what it looks like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordFlag {
+    pub word: String,
+    /// Index (in chars) of the word in the text.
+    pub at: usize,
+    pub scripts: Vec<&'static str>,
+    /// Each look-alike in the word and the Latin letter it imitates.
+    pub fakes: Vec<(char, char)>,
+    /// Hidden chars inside the word (zero-width, direction marks…).
+    pub hidden: usize,
+}
+
+/// The words that mix writing systems, use look-alike letters among Latin text, or hide
+/// invisible chars. Words wholly in another script (Russian, Greek) count only when every letter
+/// imitates a Latin one and the text also has Latin letters ("аррӏе" next to English).
+pub fn confusable_words(s: &str) -> Vec<WordFlag> {
+    let chars: Vec<char> = s.chars().collect();
+    let latin_ctx = chars.iter().any(|c| c.is_ascii_alphabetic());
+    let in_word = |c: char| c.is_alphanumeric() || is_mark(c) || is_hidden(c) || confusable_latin(c).is_some();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !in_word(chars[i]) || is_hidden(chars[i]) && !chars.get(i + 1).is_some_and(|&n| n.is_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && in_word(chars[i]) {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        let sc: Vec<&'static str> = scripts(&word).into_iter().filter(|s| *s != "Number forms").collect();
+        let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+        let fakes: Vec<(char, char)> = word.chars().filter(|c| !c.is_ascii()).filter_map(|c| confusable_latin(c).map(|l| (c, l))).collect();
+        let hidden = word.chars().filter(|&c| is_hidden(c)).count();
+        // Han, Kana and Hangul mix with each other and with Latin in normal writing (UTS #39
+        // "highly restrictive"); any two of the other scripts in one word do not.
+        let mixed = sc.iter().filter(|s| !matches!(**s, "Han" | "Kana" | "Hangul")).count() > 1;
+        let fake_latin = !fakes.is_empty() && (sc.contains(&"Latin") || (latin_ctx && letters.len() >= 2 && fakes.len() == letters.len()));
+        if mixed || fake_latin || hidden > 0 {
+            out.push(WordFlag { word, at: start, scripts: sc, fakes, hidden });
+        }
+    }
+    out
+}
+
+/// How two texts compare.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Same {
+    Identical,
+    /// Different code points that look the same.
+    Confusable,
+    Different,
+}
+
+pub fn compare(a: &str, b: &str) -> Same {
+    if a == b {
+        Same::Identical
+    } else if skeleton(a) == skeleton(b) {
+        Same::Confusable
+    } else {
+        Same::Different
+    }
+}
+
+/// Where two texts differ, char by char: (index, char of `a`, char of `b`), at most `max`.
+pub fn char_diffs(a: &str, b: &str, max: usize) -> Vec<(usize, Option<char>, Option<char>)> {
+    let (va, vb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    (0..va.len().max(vb.len()))
+        .filter_map(|i| {
+            let (x, y) = (va.get(i).copied(), vb.get(i).copied());
+            (x != y).then_some((i, x, y))
+        })
+        .take(max)
+        .collect()
+}
+
+// ----- search by name -----
+
+/// Emoji and symbols the name search knows besides the Latin letters, ASCII and the special
+/// chars above: code point, name (CLDR short name for emoji), extra keywords (some Vietnamese).
+const NAMED: &[(u32, &str, &str)] = &[
+    (0x1F600, "GRINNING FACE", "smile happy cười"),
+    (0x1F601, "BEAMING FACE WITH SMILING EYES", "smile grin cười"),
+    (0x1F602, "FACE WITH TEARS OF JOY", "laugh lol cười"),
+    (0x1F603, "GRINNING FACE WITH BIG EYES", "smile happy cười"),
+    (0x1F604, "GRINNING FACE WITH SMILING EYES", "smile happy cười"),
+    (0x1F605, "GRINNING FACE WITH SWEAT", "phew cười"),
+    (0x1F606, "GRINNING SQUINTING FACE", "laugh cười"),
+    (0x1F609, "WINKING FACE", "wink nháy mắt"),
+    (0x1F60A, "SMILING FACE WITH SMILING EYES", "blush smile cười"),
+    (0x1F60D, "SMILING FACE WITH HEART-EYES", "love yêu"),
+    (0x1F60E, "SMILING FACE WITH SUNGLASSES", "cool ngầu"),
+    (0x1F610, "NEUTRAL FACE", "meh"),
+    (0x1F611, "EXPRESSIONLESS FACE", "blank"),
+    (0x1F618, "FACE BLOWING A KISS", "kiss hôn"),
+    (0x1F61C, "WINKING FACE WITH TONGUE", "tongue joke"),
+    (0x1F620, "ANGRY FACE", "mad giận"),
+    (0x1F621, "ENRAGED FACE", "pouting mad giận"),
+    (0x1F622, "CRYING FACE", "sad tear khóc"),
+    (0x1F62D, "LOUDLY CRYING FACE", "sob sad khóc"),
+    (0x1F62E, "FACE WITH OPEN MOUTH", "wow surprised ngạc nhiên"),
+    (0x1F631, "FACE SCREAMING IN FEAR", "scream sợ"),
+    (0x1F633, "FLUSHED FACE", "embarrassed ngại"),
+    (0x1F634, "SLEEPING FACE", "sleep zzz ngủ"),
+    (0x1F637, "FACE WITH MEDICAL MASK", "sick mask ốm"),
+    (0x1F641, "SLIGHTLY FROWNING FACE", "sad buồn"),
+    (0x1F642, "SLIGHTLY SMILING FACE", "smile cười"),
+    (0x1F643, "UPSIDE-DOWN FACE", "silly"),
+    (0x1F644, "FACE WITH ROLLING EYES", "eyeroll"),
+    (0x1F910, "ZIPPER-MOUTH FACE", "secret quiet"),
+    (0x1F912, "FACE WITH THERMOMETER", "sick fever ốm sốt"),
+    (0x1F914, "THINKING FACE", "think hmm suy nghĩ"),
+    (0x1F923, "ROLLING ON THE FLOOR LAUGHING", "rofl laugh cười"),
+    (0x1F92E, "FACE VOMITING", "sick nôn"),
+    (0x1F92F, "EXPLODING HEAD", "mind blown"),
+    (0x1F970, "SMILING FACE WITH HEARTS", "love yêu"),
+    (0x1F971, "YAWNING FACE", "tired bored ngáp"),
+    (0x1F973, "PARTYING FACE", "party celebrate tiệc"),
+    (0x1F97A, "PLEADING FACE", "please puppy eyes"),
+    (0x1F480, "SKULL", "dead đầu lâu"),
+    (0x1F47B, "GHOST", "boo ma"),
+    (0x1F47D, "ALIEN", "ufo người ngoài hành tinh"),
+    (0x1F916, "ROBOT", "bot rô bốt"),
+    (0x1F4A9, "PILE OF POO", "poop"),
+    (0x1F648, "SEE-NO-EVIL MONKEY", "monkey khỉ"),
+    (0x1F44D, "THUMBS UP", "like ok yes thích"),
+    (0x1F44E, "THUMBS DOWN", "dislike no"),
+    (0x1F44C, "OK HAND", "ok perfect"),
+    (0x270C, "VICTORY HAND", "peace"),
+    (0x1F91D, "HANDSHAKE", "deal agreement bắt tay"),
+    (0x1F44F, "CLAPPING HANDS", "clap applause vỗ tay"),
+    (0x1F64F, "FOLDED HANDS", "please thanks pray cảm ơn"),
+    (0x1F4AA, "FLEXED BICEPS", "strong mạnh"),
+    (0x1F44B, "WAVING HAND", "hello bye wave chào"),
+    (0x270B, "RAISED HAND", "stop high five"),
+    (0x261D, "INDEX POINTING UP", "point"),
+    (0x1F446, "BACKHAND INDEX POINTING UP", "point"),
+    (0x1F447, "BACKHAND INDEX POINTING DOWN", "point"),
+    (0x1F448, "BACKHAND INDEX POINTING LEFT", "point"),
+    (0x1F449, "BACKHAND INDEX POINTING RIGHT", "point"),
+    (0x1F440, "EYES", "look see mắt"),
+    (0x1F9E0, "BRAIN", "smart não"),
+    (0x2764, "RED HEART", "love tim yêu"),
+    (0x1F494, "BROKEN HEART", "tim vỡ"),
+    (0x1F495, "TWO HEARTS", "love tim"),
+    (0x1F499, "BLUE HEART", "tim"),
+    (0x1F49A, "GREEN HEART", "tim"),
+    (0x1F49B, "YELLOW HEART", "tim"),
+    (0x1F49C, "PURPLE HEART", "tim"),
+    (0x1F5A4, "BLACK HEART", "tim"),
+    (0x1F90D, "WHITE HEART", "tim"),
+    (0x1F525, "FIRE", "hot lit lửa"),
+    (0x2728, "SPARKLES", "shiny new lấp lánh"),
+    (0x2B50, "STAR", "favourite sao"),
+    (0x1F31F, "GLOWING STAR", "sao"),
+    (0x26A1, "HIGH VOLTAGE", "lightning zap điện sét"),
+    (0x1F4A5, "COLLISION", "boom nổ"),
+    (0x1F4AF, "HUNDRED POINTS", "100 perfect"),
+    (0x2705, "CHECK MARK BUTTON", "done ok yes tick xong"),
+    (0x2714, "CHECK MARK", "done tick"),
+    (0x274C, "CROSS MARK", "no wrong error sai"),
+    (0x26A0, "WARNING", "caution alert cảnh báo"),
+    (0x26D4, "NO ENTRY", "forbidden cấm"),
+    (0x1F6AB, "PROHIBITED", "forbidden cấm"),
+    (0x2753, "RED QUESTION MARK", "question hỏi"),
+    (0x2757, "RED EXCLAMATION MARK", "important"),
+    (0x1F4A1, "LIGHT BULB", "idea ý tưởng"),
+    (0x1F4CC, "PUSHPIN", "pin ghim"),
+    (0x1F4CE, "PAPERCLIP", "attach đính kèm"),
+    (0x1F512, "LOCKED", "lock secure khoá"),
+    (0x1F513, "UNLOCKED", "unlock mở khoá"),
+    (0x1F511, "KEY", "password chìa khoá"),
+    (0x1F50D, "MAGNIFYING GLASS TILTED LEFT", "search find tìm"),
+    (0x1F4E7, "E-MAIL", "email mail thư"),
+    (0x1F4C5, "CALENDAR", "date lịch"),
+    (0x1F4C8, "CHART INCREASING", "graph up tăng"),
+    (0x1F4C9, "CHART DECREASING", "graph down giảm"),
+    (0x1F4CA, "BAR CHART", "graph stats biểu đồ"),
+    (0x1F4DD, "MEMO", "note write ghi chú"),
+    (0x1F4C1, "FILE FOLDER", "folder thư mục"),
+    (0x1F4BB, "LAPTOP", "computer máy tính"),
+    (0x1F5A5, "DESKTOP COMPUTER", "pc máy tính"),
+    (0x1F4F1, "MOBILE PHONE", "phone điện thoại"),
+    (0x2328, "KEYBOARD", "bàn phím"),
+    (0x1F4BE, "FLOPPY DISK", "save lưu"),
+    (0x1F41B, "BUG", "insect lỗi con bọ"),
+    (0x1F680, "ROCKET", "launch ship deploy tên lửa"),
+    (0x1F389, "PARTY POPPER", "tada celebrate chúc mừng"),
+    (0x1F381, "WRAPPED GIFT", "present quà"),
+    (0x1F382, "BIRTHDAY CAKE", "sinh nhật bánh"),
+    (0x1F3C6, "TROPHY", "win cúp"),
+    (0x1F947, "1ST PLACE MEDAL", "gold first huy chương"),
+    (0x1F3AF, "BULLSEYE", "target goal mục tiêu"),
+    (0x1F6A7, "CONSTRUCTION", "wip đang làm"),
+    (0x1F527, "WRENCH", "tool fix sửa"),
+    (0x1F528, "HAMMER", "tool búa"),
+    (0x2699, "GEAR", "settings cài đặt"),
+    (0x1F6E0, "HAMMER AND WRENCH", "tools build"),
+    (0x1F9EA, "TEST TUBE", "test experiment thử"),
+    (0x23F0, "ALARM CLOCK", "time báo thức"),
+    (0x23F3, "HOURGLASS NOT DONE", "wait loading chờ"),
+    (0x231B, "HOURGLASS DONE", "time"),
+    (0x2615, "HOT BEVERAGE", "coffee tea cà phê"),
+    (0x1F37A, "BEER MUG", "bia"),
+    (0x1F355, "PIZZA", ""),
+    (0x1F35C, "STEAMING BOWL", "noodles ramen pho phở"),
+    (0x1F35A, "COOKED RICE", "cơm"),
+    (0x1F34E, "RED APPLE", "fruit táo"),
+    (0x1F34C, "BANANA", "fruit chuối"),
+    (0x2600, "SUN", "sunny weather nắng mặt trời"),
+    (0x1F319, "CRESCENT MOON", "night trăng"),
+    (0x2601, "CLOUD", "weather mây"),
+    (0x1F327, "CLOUD WITH RAIN", "rain mưa"),
+    (0x2744, "SNOWFLAKE", "snow cold tuyết"),
+    (0x1F308, "RAINBOW", "cầu vồng"),
+    (0x1F30F, "GLOBE SHOWING ASIA-AUSTRALIA", "world earth trái đất"),
+    (0x1F310, "GLOBE WITH MERIDIANS", "web internet"),
+    (0x1F3E0, "HOUSE", "home nhà"),
+    (0x1F697, "AUTOMOBILE", "car ô tô xe"),
+    (0x2708, "AIRPLANE", "plane flight máy bay"),
+    (0x1F436, "DOG FACE", "dog chó"),
+    (0x1F431, "CAT FACE", "cat mèo"),
+    (0x1F40D, "SNAKE", "python rắn"),
+    (0x1F984, "UNICORN", "kỳ lân"),
+    (0x1F338, "CHERRY BLOSSOM", "flower hoa"),
+    (0x1F4B0, "MONEY BAG", "money tiền"),
+    (0x1F4B5, "DOLLAR BANKNOTE", "money tiền"),
+    (0x1F4B3, "CREDIT CARD", "card thẻ"),
+    (0x1F514, "BELL", "notification chuông"),
+    (0x1F515, "BELL WITH SLASH", "mute"),
+    (0x1F50A, "SPEAKER HIGH VOLUME", "sound loud loa"),
+    (0x1F507, "MUTED SPEAKER", "mute tắt tiếng"),
+    (0x2B06, "UP ARROW", "mũi tên lên"),
+    (0x2B07, "DOWN ARROW", "mũi tên xuống"),
+    (0x2B05, "LEFT ARROW", "mũi tên trái"),
+    (0x27A1, "RIGHT ARROW", "mũi tên phải"),
+    (0x1F504, "COUNTERCLOCKWISE ARROWS BUTTON", "refresh reload"),
+    (0x1F534, "RED CIRCLE", "đỏ"),
+    (0x1F7E2, "GREEN CIRCLE", "xanh"),
+    (0x1F7E1, "YELLOW CIRCLE", "vàng"),
+    (0x1F535, "BLUE CIRCLE", "xanh"),
+    (0x2191, "UPWARDS ARROW", "mũi tên"),
+    (0x2193, "DOWNWARDS ARROW", "mũi tên"),
+    (0x2194, "LEFT RIGHT ARROW", "mũi tên"),
+    (0x21D0, "LEFTWARDS DOUBLE ARROW", "mũi tên"),
+    (0x21D2, "RIGHTWARDS DOUBLE ARROW", "implies mũi tên"),
+    (0x21D4, "LEFT RIGHT DOUBLE ARROW", "iff mũi tên"),
+    (0x21B5, "DOWNWARDS ARROW WITH CORNER LEFTWARDS", "return enter key phím"),
+    (0x21E7, "UPWARDS WHITE ARROW", "shift key phím"),
+    (0x2318, "PLACE OF INTEREST SIGN", "command cmd mac key phím"),
+    (0x2325, "OPTION KEY", "alt mac phím"),
+    (0x2303, "UP ARROWHEAD", "control ctrl mac phím"),
+    (0x232B, "ERASE TO THE LEFT", "backspace delete phím"),
+    (0x238B, "BROKEN CIRCLE WITH NORTHWEST ARROW", "escape esc phím"),
+    (0x2200, "FOR ALL", "math toán"),
+    (0x2202, "PARTIAL DIFFERENTIAL", "math đạo hàm"),
+    (0x2203, "THERE EXISTS", "math toán"),
+    (0x2205, "EMPTY SET", "math rỗng"),
+    (0x2206, "INCREMENT", "delta math"),
+    (0x2208, "ELEMENT OF", "math thuộc"),
+    (0x2209, "NOT AN ELEMENT OF", "math"),
+    (0x220F, "N-ARY PRODUCT", "math tích"),
+    (0x2211, "N-ARY SUMMATION", "sum sigma math tổng"),
+    (0x221A, "SQUARE ROOT", "sqrt math căn"),
+    (0x221E, "INFINITY", "math vô cực"),
+    (0x2227, "LOGICAL AND", "math và"),
+    (0x2228, "LOGICAL OR", "math hoặc"),
+    (0x2229, "INTERSECTION", "math giao"),
+    (0x222A, "UNION", "math hợp"),
+    (0x222B, "INTEGRAL", "math tích phân"),
+    (0x2248, "ALMOST EQUAL TO", "approx math xấp xỉ"),
+    (0x2260, "NOT EQUAL TO", "math khác"),
+    (0x2261, "IDENTICAL TO", "math"),
+    (0x2264, "LESS-THAN OR EQUAL TO", "math"),
+    (0x2265, "GREATER-THAN OR EQUAL TO", "math"),
+    (0x2282, "SUBSET OF", "math"),
+    (0x2283, "SUPERSET OF", "math"),
+    (0x00B5, "MICRO SIGN", "mu"),
+    (0x03B1, "GREEK SMALL LETTER ALPHA", "alpha"),
+    (0x03B2, "GREEK SMALL LETTER BETA", "beta"),
+    (0x03BB, "GREEK SMALL LETTER LAMDA", "lambda"),
+    (0x03BC, "GREEK SMALL LETTER MU", "mu"),
+    (0x03C0, "GREEK SMALL LETTER PI", "pi"),
+    (0x03C3, "GREEK SMALL LETTER SIGMA", "sigma"),
+    (0x0394, "GREEK CAPITAL LETTER DELTA", "delta"),
+    (0x03A9, "GREEK CAPITAL LETTER OMEGA", "omega ohm"),
+    (0x00B9, "SUPERSCRIPT ONE", "mũ"),
+    (0x00B2, "SUPERSCRIPT TWO", "squared mũ"),
+    (0x00B3, "SUPERSCRIPT THREE", "cubed mũ"),
+    (0x00BC, "VULGAR FRACTION ONE QUARTER", "phân số"),
+    (0x00BD, "VULGAR FRACTION ONE HALF", "phân số"),
+    (0x00BE, "VULGAR FRACTION THREE QUARTERS", "phân số"),
+    (0x00A2, "CENT SIGN", "money currency tiền"),
+    (0x00A3, "POUND SIGN", "money currency gbp tiền"),
+    (0x00A5, "YEN SIGN", "money currency jpy tiền"),
+    (0x20A9, "WON SIGN", "money currency krw tiền"),
+    (0x20B9, "INDIAN RUPEE SIGN", "money currency inr tiền"),
+    (0x20BD, "RUBLE SIGN", "money currency rub tiền"),
+    (0x20BF, "BITCOIN SIGN", "money currency btc tiền"),
+    (0x00A1, "INVERTED EXCLAMATION MARK", ""),
+    (0x00BF, "INVERTED QUESTION MARK", ""),
+    (0x00A6, "BROKEN BAR", ""),
+    (0x00A7, "SECTION SIGN", "law điều"),
+    (0x00B6, "PILCROW SIGN", "paragraph đoạn"),
+    (0x00AC, "NOT SIGN", "math"),
+    (0x2116, "NUMERO SIGN", "number số"),
+    (0x2103, "DEGREE CELSIUS", "temperature nhiệt độ"),
+    (0x2109, "DEGREE FAHRENHEIT", "temperature nhiệt độ"),
+    (0x2713, "CHECK MARK", "tick done"),
+    (0x2717, "BALLOT X", "cross no"),
+    (0x2610, "BALLOT BOX", "checkbox ô"),
+    (0x2611, "BALLOT BOX WITH CHECK", "checkbox ô"),
+    (0x2605, "BLACK STAR", "sao"),
+    (0x2606, "WHITE STAR", "sao"),
+    (0x2660, "BLACK SPADE SUIT", "cards bích"),
+    (0x2663, "BLACK CLUB SUIT", "cards nhép"),
+    (0x2665, "BLACK HEART SUIT", "cards cơ tim"),
+    (0x2666, "BLACK DIAMOND SUIT", "cards rô"),
+    (0x25CF, "BLACK CIRCLE", "dot bullet chấm"),
+    (0x25CB, "WHITE CIRCLE", "circle"),
+    (0x25A0, "BLACK SQUARE", "square vuông"),
+    (0x25A1, "WHITE SQUARE", "square vuông"),
+    (0x25B2, "BLACK UP-POINTING TRIANGLE", "triangle tam giác"),
+    (0x25BC, "BLACK DOWN-POINTING TRIANGLE", "triangle tam giác"),
+    (0x25B6, "BLACK RIGHT-POINTING TRIANGLE", "play triangle tam giác"),
+    (0x25C0, "BLACK LEFT-POINTING TRIANGLE", "triangle tam giác"),
+    (0x2500, "BOX DRAWINGS LIGHT HORIZONTAL", "line kẻ"),
+    (0x2502, "BOX DRAWINGS LIGHT VERTICAL", "line kẻ"),
+    (0x250C, "BOX DRAWINGS LIGHT DOWN AND RIGHT", "corner kẻ"),
+    (0x2514, "BOX DRAWINGS LIGHT UP AND RIGHT", "corner tree kẻ"),
+    (0x251C, "BOX DRAWINGS LIGHT VERTICAL AND RIGHT", "tree kẻ"),
+    (0x2588, "FULL BLOCK", "block"),
+    (0x2591, "LIGHT SHADE", "shade"),
+    (0x2023, "TRIANGULAR BULLET", "bullet"),
+];
+
+/// Every character the name search knows: (char, NAME, keywords).
+fn name_index() -> &'static [(char, String, &'static str)] {
+    static IDX: OnceLock<Vec<(char, String, &'static str)>> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut v: Vec<(char, String, &'static str)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let ranges = [0x20u32..=0x7E, 0xA0..=0x24F, 0x300..=0x36F, 0x1E00..=0x1EFF];
+        let known = KNOWN.iter().map(|k| k.0);
+        for u in ranges.into_iter().flatten().chain(known) {
+            if let Some(c) = char::from_u32(u) {
+                if let Some(n) = name(c) {
+                    if seen.insert(c) {
+                        v.push((c, n, ""));
+                    }
+                }
+            }
+        }
+        for &(u, n, k) in NAMED {
+            if let Some(c) = char::from_u32(u) {
+                if seen.insert(c) {
+                    v.push((c, n.to_string(), k));
+                }
+            }
+        }
+        v
+    })
+}
+
+/// Characters whose name (or keywords) hold every word of `q`, best first: the exact name, then
+/// names starting with it, then whole-word matches, then the rest; at most `max`.
+pub fn search_names(q: &str, max: usize) -> Vec<(char, String)> {
+    let q = q.trim().to_lowercase();
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(u8, char, &String)> = Vec::new();
+    for (c, n, k) in name_index() {
+        let nl = n.to_lowercase();
+        let hay = format!("{nl} {k}");
+        if !terms.iter().all(|t| hay.contains(t)) {
+            continue;
+        }
+        let words: Vec<&str> = hay.split(|c: char| c == ' ' || c == '-').collect();
+        let rank = if nl == q {
+            0
+        } else if nl.starts_with(&q) {
+            1
+        } else if terms.iter().all(|t| words.contains(t)) {
+            2
+        } else {
+            3
+        };
+        hits.push((rank, *c, n));
+    }
+    hits.sort_by_key(|h| (h.0, h.1));
+    hits.into_iter().take(max).map(|(_, c, n)| (c, n.clone())).collect()
+}
+
 // ---- logic end ----
 
 // ---------- analysis ----------
@@ -1469,6 +2051,8 @@ enum Tab {
     Clean,
     Viet,
     Lookup,
+    Length,
+    Confuse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
@@ -1490,11 +2074,14 @@ struct Opts {
     vn: VnOut,
     /// Stripping accents also turns đ into d.
     dd: bool,
+    /// The "cut to a limit" tool of the length tab.
+    cut_limit: usize,
+    cut_unit: LenUnit,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { tab: Tab::Chars, filter: Filter::All, dedup: false, clean: CleanOpts::default(), vn: VnOut::Nfc, dd: true }
+        Opts { tab: Tab::Chars, filter: Filter::All, dedup: false, clean: CleanOpts::default(), vn: VnOut::Nfc, dd: true, cut_limit: 280, cut_unit: LenUnit::Graphemes }
     }
 }
 
@@ -1603,6 +2190,18 @@ pub struct State {
     lookup_res: Result<Vec<char>, String>,
     lookup_parsed: Option<String>,
     focus_lookup: bool,
+    /// The name search of the lookup tab, and its results for that text.
+    name_q: String,
+    name_res: Option<(String, Arc<Vec<(char, String)>>)>,
+    focus_name: bool,
+    /// Grapheme ranges of the analysed text (by analysis generation).
+    gr_cache: Option<(u64, Arc<(String, Vec<std::ops::Range<usize>>)>)>,
+    /// Only list visible characters made of several code points.
+    only_multi: bool,
+    /// Look-alike report and skeleton of the analysed text.
+    conf_cache: Option<(u64, Arc<(Vec<WordFlag>, String)>)>,
+    /// The text compared with the input on the look-alike tab.
+    cmp_b: String,
 }
 
 impl Default for State {
@@ -1628,6 +2227,13 @@ impl Default for State {
             lookup_res: Ok(Vec::new()),
             lookup_parsed: None,
             focus_lookup: false,
+            name_q: String::new(),
+            name_res: None,
+            focus_name: false,
+            gr_cache: None,
+            only_multi: false,
+            conf_cache: None,
+            cmp_b: String::new(),
         }
     }
 }
@@ -1685,7 +2291,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 let before = self.o.tab;
-                kit::seg(ui, p, &mut self.o.tab, &[(Tab::Chars, t("Ký tự")), (Tab::Clean, t("Làm sạch")), (Tab::Viet, t("Tiếng Việt")), (Tab::Lookup, t("Tra mã"))]);
+                kit::seg(ui, p, &mut self.o.tab, &[(Tab::Chars, t("Ký tự")), (Tab::Length, t("Độ dài")), (Tab::Confuse, t("Chữ giả")), (Tab::Clean, t("Làm sạch")), (Tab::Viet, t("Tiếng Việt")), (Tab::Lookup, t("Tra mã"))]);
                 if self.o.tab == Tab::Lookup && before != Tab::Lookup {
                     self.focus_lookup = true;
                 }
@@ -1727,6 +2333,12 @@ impl State {
                     Tab::Chars => self.chars_ui(ui, p),
                     Tab::Clean => {
                         egui::ScrollArea::vertical().id_salt("tb-uni-clean").auto_shrink([false, false]).show(ui, |ui| self.clean_ui(ui, p));
+                    }
+                    Tab::Length => {
+                        egui::ScrollArea::vertical().id_salt("tb-uni-length").auto_shrink([false, false]).show(ui, |ui| self.length_ui(ui, p));
+                    }
+                    Tab::Confuse => {
+                        egui::ScrollArea::vertical().id_salt("tb-uni-confuse").auto_shrink([false, false]).show(ui, |ui| self.confuse_ui(ui, p));
                     }
                     _ => {
                         egui::ScrollArea::vertical().id_salt("tb-uni-viet").auto_shrink([false, false]).show(ui, |ui| self.viet_ui(ui, p));
@@ -2113,12 +2725,16 @@ impl State {
             self.lookup_res = parse_lookup(&self.lookup);
             self.lookup_parsed = Some(self.lookup.clone());
         }
+        ui.add_space(6.0);
+        self.name_search_ui(ui, p);
         ui.add_space(10.0);
         let chars = match &self.lookup_res {
             Err(e) => {
                 notice(ui, p, "alert", e, kit::RED);
                 return;
             }
+            // Name results are on screen: no need for the lookup's help.
+            Ok(v) if v.is_empty() && !self.name_q.trim().is_empty() => return,
             Ok(v) if v.is_empty() => {
                 let mut pick = None;
                 kit::empty_state(ui, p, "search", t("Tra ký tự theo mã"), t("Gõ mã theo kiểu nào cũng được: U+, HTML, JavaScript, Rust, Python, CSS, URL, hoặc dán chính ký tự."), |ui| {
@@ -2188,6 +2804,345 @@ impl State {
         for (label, e) in rows {
             result_row(ui, p, label, &escape_all(&chars, e));
         }
+    }
+
+    /// The "search by name" field of the lookup tab and its results as a grid of tiles.
+    fn name_search_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.focus_name = true;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            crate::icons::show(ui, "search", 15.0, p.fg3);
+            let w = (ui.available_width() - 40.0).max(120.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.name_q)
+                    .id_salt("tb-uni-name-edit")
+                    .desired_width(w)
+                    .min_size(egui::vec2(0.0, 30.0))
+                    .hint_text(t("Tìm theo tên: heart, arrow, dong, e circumflex, tim, mũi tên…")),
+            );
+            let r = r.on_hover_text(t("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nBấm một ô kết quả: tra mã; chuột phải: sao chép"));
+            if std::mem::take(&mut self.focus_name) {
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.name_q.clear();
+            }
+            if !self.name_q.is_empty() && kit::btn(ui, p, "close", "").on_hover_text(t("Xoá")).clicked() {
+                self.name_q.clear();
+            }
+        });
+        let q = self.name_q.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        const MAX: usize = 240;
+        if self.name_res.as_ref().is_none_or(|r| r.0 != q) {
+            self.name_res = Some((q.clone(), Arc::new(search_names(&q, MAX + 1))));
+        }
+        let res = self.name_res.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        ui.add_space(6.0);
+        if res.is_empty() {
+            notice(ui, p, "info", &tf(format!("Không có ký tự nào tên chứa \"{q}\". Thử từ tiếng Anh như heart, arrow, check.")), p.fg2);
+            return;
+        }
+        let more = res.len() > MAX;
+        ui.label(RichText::new(if more { tf(format!("Hơn {MAX} kết quả, hiện {MAX} đầu")) } else { tf(format!("{} kết quả", res.len())) }).size(12.0).color(p.fg3));
+        let mut open: Option<char> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (c, n) in res.iter().take(MAX) {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                let (h, _) = kit::anim(ui, &resp);
+                ui.painter().rect(rect, 6.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                let s = match glyph(*c, None) {
+                    Glyph::Tag(s) => s,
+                    Glyph::Text(s) => s,
+                };
+                let size = if s.chars().count() > 2 { 10.5 } else { 22.0 };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(size), p.fg);
+                let resp = resp.on_hover_text(format!("{}  {n}", ucode(*c)));
+                if resp.clicked() {
+                    open = Some(*c);
+                }
+                if resp.secondary_clicked() {
+                    ctx.copy_text(c.to_string());
+                    kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {c}")));
+                }
+            }
+        });
+        if let Some(c) = open {
+            self.lookup = ucode(c);
+        }
+    }
+
+    // ----- lengths -----
+
+    fn length_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(a) = self.an.clone() else {
+            kit::loading(ui, p, t("Đang phân tích…"));
+            return;
+        };
+        if a.chars.is_empty() {
+            let mut sample = false;
+            kit::empty_state(ui, p, "hash", t("Chưa có văn bản"), t("Dán văn bản để xem vì sao độ dài khác nhau giữa ký tự hiển thị, điểm mã, UTF-16 và byte UTF-8."), |ui| {
+                sample = kit::btn(ui, p, "note", t("Dùng đoạn ví dụ")).clicked();
+            });
+            if sample {
+                self.set_input(SAMPLE.to_string());
+            }
+            return;
+        }
+        if self.gr_cache.as_ref().is_none_or(|c| c.0 != self.an_gen) {
+            let text: String = a.chars.iter().collect();
+            let spans = grapheme_spans(&text);
+            self.gr_cache = Some((self.an_gen, Arc::new((text, spans))));
+        }
+        let Some(gc) = self.gr_cache.as_ref().map(|c| c.1.clone()) else { return };
+        let (text, spans) = (&gc.0, &gc.1);
+        let s = &a.stats;
+        card(ui, p, t("Bốn cách đếm độ dài"), |ui| {
+            let rows: [(&str, usize, &str); 4] = [
+                (t("Ký tự hiển thị"), s.graphemes, t("Mắt người thấy; Swift String.count; giới hạn ký tự của mạng xã hội")),
+                (t("Điểm mã"), s.chars, t("Python len(), Rust chars().count(), Go utf8.RuneCountInString")),
+                (t("Đơn vị UTF-16"), s.utf16, t("JavaScript .length, Java / C# length, nhiều giới hạn API")),
+                (t("Byte UTF-8"), s.utf8, t("Kích thước tệp, Rust / Go len(), giới hạn byte của cơ sở dữ liệu")),
+            ];
+            egui::Grid::new("tb-uni-lens").num_columns(3).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
+                for (label, n, help) in rows {
+                    ui.label(RichText::new(label).size(12.5).color(p.fg2));
+                    ui.label(RichText::new(n.to_string()).monospace().size(15.0).strong());
+                    ui.add(egui::Label::new(RichText::new(help).size(11.5).color(p.fg3)).wrap());
+                    ui.end_row();
+                }
+            });
+            let multi = spans.iter().filter(|r| text[(*r).clone()].chars().count() > 1).count();
+            let astral = a.chars.iter().filter(|c| c.len_utf16() == 2).count();
+            if multi > 0 || astral > 0 {
+                ui.add_space(4.0);
+                ui.label(RichText::new(tf(format!("{multi} ký tự hiển thị ghép từ nhiều điểm mã · {astral} điểm mã cần cặp UTF-16 (emoji, chữ hiếm)"))).size(12.0).color(readable(AMBER, p)));
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, p, t("Cắt theo giới hạn"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.label(RichText::new(t("Tối đa")).size(12.0).color(p.fg2));
+                ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.o.cut_limit).range(0..=1_000_000).speed(1.0));
+                kit::seg(ui, p, &mut self.o.cut_unit, &[(LenUnit::Graphemes, t("ký tự hiển thị")), (LenUnit::Chars, t("điểm mã")), (LenUnit::Utf16, "UTF-16"), (LenUnit::Utf8, t("byte UTF-8"))]);
+            });
+            let cut = cut_to(text, self.o.cut_limit, self.o.cut_unit);
+            ui.add_space(4.0);
+            if !cut.cut {
+                notice(ui, p, "ok", t("Văn bản đã nằm trong giới hạn, không cần cắt."), kit::GREEN);
+                return;
+            }
+            if cut.naive_breaks {
+                notice(ui, p, "alert", t("Cắt thẳng ở đúng giới hạn sẽ làm vỡ một ký tự (tách dấu khỏi chữ, tách emoji ghép hoặc cắt giữa chuỗi byte). Bản dưới đây dừng trước ký tự đó."), AMBER);
+            } else {
+                notice(ui, p, "ok", t("Giới hạn rơi đúng ranh giới ký tự: cắt thẳng cũng an toàn."), kit::GREEN);
+            }
+            ui.add_space(4.0);
+            let safe = cut.safe;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tf(format!("{} ký tự hiển thị · {} điểm mã · {} UTF-16 · {} byte", grapheme_count(safe), safe.chars().count(), len_in(safe, LenUnit::Utf16), safe.len()))).size(12.0).color(p.fg3));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "copy", t("Sao chép bản cắt")).clicked() {
+                        ui.ctx().copy_text(safe.to_string());
+                        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép bản cắt"));
+                    }
+                });
+            });
+            let shown: String = safe.chars().take(PREVIEW_CHARS).collect();
+            egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap().selectable(true));
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, p, &tf(format!("Từng ký tự hiển thị ({})", spans.len())), |ui| {
+            ui.checkbox(&mut self.only_multi, t("Chỉ ký tự ghép từ nhiều điểm mã"));
+            ui.add_space(4.0);
+            let rows: Vec<(usize, std::ops::Range<usize>)> = spans.iter().cloned().enumerate().filter(|(_, r)| !self.only_multi || text[r.clone()].chars().count() > 1).collect();
+            if rows.is_empty() {
+                ui.label(RichText::new(t("Không có ký tự ghép nào: mỗi ký tự hiển thị là một điểm mã.")).size(12.0).color(kit::GREEN));
+                return;
+            }
+            let font = egui::FontId::new(11.5, crate::theme::semibold());
+            let w = ui.available_width();
+            let cols = [0.0, 48.0, 104.0, 170.0, 230.0];
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            for (x, h) in cols.iter().zip(["#", t("Ký tự"), t("Điểm mã"), "UTF-8", "UTF-16"]) {
+                ui.painter().text(egui::pos2(hr.left() + x + 6.0, hr.center().y), egui::Align2::LEFT_CENTER, h, font.clone(), p.fg2);
+            }
+            ui.painter().text(egui::pos2(hr.left() + 296.0, hr.center().y), egui::Align2::LEFT_CENTER, t("Mã"), font.clone(), p.fg2);
+            ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, p.border));
+            egui::ScrollArea::vertical().id_salt("tb-uni-graphemes").max_height(360.0).auto_shrink([false, true]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, r) in &rows[range] {
+                    let g = &text[r.clone()];
+                    let cps: Vec<char> = g.chars().collect();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let (h, _) = kit::anim(ui, &resp);
+                    if h > 0.0 {
+                        ui.painter().rect_filled(rect, 0.0, p.bg2.gamma_multiply(h));
+                    }
+                    if cps.len() > 1 {
+                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 0.0, AMBER);
+                    }
+                    let y = rect.center().y;
+                    let at = |x: f32| egui::pos2(rect.left() + x + 6.0, y);
+                    let painter = ui.painter();
+                    painter.text(at(cols[0]), egui::Align2::LEFT_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), p.fg3);
+                    let shown = if cps.len() == 1 {
+                        match glyph(cps[0], odd(None, cps[0], None)) {
+                            Glyph::Tag(s) | Glyph::Text(s) => s,
+                        }
+                    } else {
+                        g.to_string()
+                    };
+                    painter.text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(17.0), p.fg);
+                    let strong = |n: usize| if n > 1 { readable(AMBER, p) } else { p.fg2 };
+                    let mono = egui::FontId::monospace(12.5);
+                    painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, cps.len().to_string(), mono.clone(), strong(cps.len()));
+                    painter.text(at(cols[3]), egui::Align2::LEFT_CENTER, g.len().to_string(), mono.clone(), p.fg2);
+                    let u16n = len_in(g, LenUnit::Utf16);
+                    painter.text(at(cols[4]), egui::Align2::LEFT_CENTER, u16n.to_string(), mono.clone(), p.fg2);
+                    let codes = cps.iter().map(|&c| ucode(c)).collect::<Vec<_>>().join(" ");
+                    let shown = kit::elide(ui, &codes, (rect.width() - 300.0).max(20.0), 12.0);
+                    ui.painter().text(egui::pos2(rect.left() + 296.0, y), egui::Align2::LEFT_CENTER, shown, mono, p.fg);
+                    let tip = cps.iter().map(|&c| format!("{}  {}", ucode(c), name(c).unwrap_or_else(|| block(c).to_string()))).collect::<Vec<_>>().join("\n");
+                    if resp.on_hover_text(format!("{tip}\n\n{}", t("Bấm để sao chép ký tự này"))).clicked() {
+                        ui.ctx().copy_text(g.to_string());
+                        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép ký tự"));
+                    }
+                }
+            });
+        });
+    }
+
+    // ----- look-alikes -----
+
+    fn confuse_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(a) = self.an.clone() else {
+            kit::loading(ui, p, t("Đang phân tích…"));
+            return;
+        };
+        if a.chars.is_empty() {
+            let mut sample = false;
+            kit::empty_state(ui, p, "shield", t("Chưa có văn bản"), t("Dán tên miền, tên người dùng hay đoạn văn để tìm chữ giả Latin, từ trộn nhiều hệ chữ và ký tự ẩn."), |ui| {
+                sample = kit::btn(ui, p, "note", t("Dùng đoạn ví dụ")).clicked();
+            });
+            if sample {
+                self.set_input(SAMPLE.to_string());
+            }
+            return;
+        }
+        if self.conf_cache.as_ref().is_none_or(|c| c.0 != self.an_gen) {
+            let text: String = a.chars.iter().collect();
+            let flags = confusable_words(&text);
+            let sk = skeleton(&text);
+            self.conf_cache = Some((self.an_gen, Arc::new((flags, sk))));
+        }
+        let Some(cc) = self.conf_cache.as_ref().map(|c| c.1.clone()) else { return };
+        let (flags, sk) = (&cc.0, &cc.1);
+        if flags.is_empty() {
+            notice(ui, p, "ok", t("Không thấy chữ giả Latin, từ trộn nhiều hệ chữ hay ký tự ẩn trong từ."), kit::GREEN);
+        } else {
+            notice(ui, p, "alert", &tf(format!("{} từ đáng ngờ: có thể trông giống chữ khác (giả mạo tên miền, tên người dùng, mã nguồn).", flags.len())), AMBER);
+        }
+        ui.add_space(8.0);
+        if !flags.is_empty() {
+            card(ui, p, t("Từ đáng ngờ"), |ui| {
+                const MAX: usize = 100;
+                for f in flags.iter().take(MAX) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        let plain = egui::TextFormat { font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
+                        let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
+                        let hid = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: readable(AMBER, p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
+                        for c in f.word.chars() {
+                            if is_hidden(c) {
+                                job.append(&format!(" {} ", tag(c)), 0.0, hid.clone());
+                            } else if !c.is_ascii() && confusable_latin(c).is_some() {
+                                job.append(&c.to_string(), 0.0, bad.clone());
+                            } else {
+                                job.append(&c.to_string(), 0.0, plain.clone());
+                            }
+                        }
+                        ui.add(egui::Label::new(job).selectable(true));
+                        if f.scripts.len() > 1 {
+                            pill(ui, p, &f.scripts.join(" + "), kit::RED);
+                        }
+                        if f.hidden > 0 {
+                            pill(ui, p, &tf(format!("{} ký tự ẩn", f.hidden)), AMBER);
+                        }
+                        let fakes: Vec<String> = f.fakes.iter().map(|(c, l)| format!("{c} {} → {l}", ucode(*c))).collect();
+                        if !fakes.is_empty() {
+                            let shown = fakes.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+                            ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(fakes.join("\n"));
+                        }
+                        let looks = skeleton(&f.word);
+                        ui.label(RichText::new(tf(format!("đọc thành “{looks}”"))).size(12.0).color(p.fg2));
+                    });
+                }
+                if flags.len() > MAX {
+                    ui.label(RichText::new(tf(format!("… và {} từ nữa", flags.len() - MAX))).size(11.5).color(p.fg3));
+                }
+            });
+            ui.add_space(8.0);
+        }
+        card(ui, p, t("So sánh với một chuỗi khác"), |ui| {
+            ui.label(RichText::new(t("Văn bản ở trên được so với chuỗi này: giống hệt, trông giống nhưng khác mã, hay khác hẳn.")).size(12.0).color(p.fg3));
+            ui.add(egui::TextEdit::singleline(&mut self.cmp_b).id_salt("tb-uni-cmp").font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán chuỗi cần so, ví dụ paypal.com")));
+            if self.cmp_b.is_empty() {
+                return;
+            }
+            let text: String = a.chars.iter().collect();
+            ui.add_space(4.0);
+            match compare(&text, &self.cmp_b) {
+                Same::Identical => notice(ui, p, "ok", t("Giống hệt nhau, từng điểm mã."), kit::GREEN),
+                Same::Confusable => notice(ui, p, "alert", t("Trông giống nhau nhưng KHÁC mã: một bên có chữ giả hoặc ký tự ẩn."), kit::RED),
+                Same::Different => notice(ui, p, "info", t("Khác nhau thấy rõ."), p.fg2),
+            }
+            let diffs = char_diffs(&text, &self.cmp_b, 30);
+            if !diffs.is_empty() && diffs.len() < 30 {
+                ui.add_space(4.0);
+                egui::Grid::new("tb-uni-cmp-diff").striped(true).num_columns(3).spacing(egui::vec2(16.0, 4.0)).show(ui, |ui| {
+                    for h in [t("Vị trí"), t("Văn bản"), t("Chuỗi so")] {
+                        ui.label(RichText::new(h).size(12.0).color(p.fg3));
+                    }
+                    ui.end_row();
+                    let cell = |c: Option<char>| c.map(|c| format!("{}  {}", match glyph(c, odd(None, c, None)) { Glyph::Tag(s) | Glyph::Text(s) => s }, ucode(c))).unwrap_or_else(|| "—".into());
+                    for (i, x, y) in diffs {
+                        ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
+                        ui.label(RichText::new(cell(x)).monospace());
+                        ui.label(RichText::new(cell(y)).monospace());
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, p, t("Dạng khung (skeleton)"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Bỏ ký tự ẩn, đổi chữ giả về Latin, đọc I/1 là l, 0 là o, rn là m: hai chuỗi cùng khung là dễ nhầm.")).size(12.0).color(p.fg3));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        ui.ctx().copy_text(sk.clone());
+                        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
+                    }
+                });
+            });
+            let shown: String = sk.chars().take(PREVIEW_CHARS).collect();
+            ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap().selectable(true));
+        });
     }
 
     fn char_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: char) {
@@ -2863,5 +3818,123 @@ mod tests {
         let old: Opts = serde_json::from_str("{\"tab\":\"Lookup\"}").unwrap();
         assert_eq!(old.tab, Tab::Lookup);
         assert!(old.clean.invisible);
+        assert_eq!((old.cut_limit, old.cut_unit), (280, LenUnit::Graphemes));
+        let o = Opts { tab: Tab::Confuse, cut_limit: 5, cut_unit: LenUnit::Utf16, ..Opts::default() };
+        let back: Opts = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+    }
+
+    #[test]
+    fn grapheme_spans_match_the_count() {
+        for s in ["", "abc", "Tie\u{0302}\u{0301}ng", "👍🏽 🇻🇳🇺🇸", "👨\u{200D}👩\u{200D}👧!", "a\r\nb", SAMPLE, "e\u{301}\u{323}x"] {
+            let spans = grapheme_spans(s);
+            assert_eq!(spans.len(), grapheme_count(s), "{s:?}");
+            // The spans tile the text.
+            let mut at = 0;
+            for r in &spans {
+                assert_eq!(r.start, at);
+                at = r.end;
+            }
+            assert_eq!(at, s.len());
+        }
+        let s = "Tie\u{0302}\u{0301}ng";
+        let parts: Vec<&str> = grapheme_spans(s).into_iter().map(|r| &s[r]).collect();
+        assert_eq!(parts, vec!["T", "i", "e\u{0302}\u{0301}", "n", "g"]);
+    }
+
+    #[test]
+    fn lengths_and_cuts() {
+        let s = "a👍🏽é\u{301}"; // a, thumbs up + skin tone, e + acute (decomposed é is 'é' + extra acute here)
+        assert_eq!(len_in(s, LenUnit::Graphemes), 3);
+        assert_eq!(len_in(s, LenUnit::Chars), 5);
+        assert_eq!(len_in(s, LenUnit::Utf16), 7);
+        assert_eq!(len_in(s, LenUnit::Utf8), 1 + 8 + 2 + 2);
+        // Two UTF-16 units would split the thumbs up's surrogate pair: stop before it.
+        let c = cut_to(s, 2, LenUnit::Utf16);
+        assert_eq!((c.safe, c.cut, c.naive_breaks), ("a", true, true));
+        // Five units fit "a" + the whole emoji exactly.
+        let c = cut_to(s, 5, LenUnit::Utf16);
+        assert_eq!((c.safe, c.naive_breaks), ("a👍🏽", false));
+        let c = cut_to(s, 2, LenUnit::Graphemes);
+        assert_eq!((c.safe, c.naive_breaks), ("a👍🏽", false));
+        // Four code points would cut the acute off the é.
+        let c = cut_to(s, 4, LenUnit::Chars);
+        assert_eq!((c.safe, c.naive_breaks), ("a👍🏽", true));
+        let c = cut_to(s, 3, LenUnit::Utf8);
+        assert_eq!((c.safe, c.naive_breaks), ("a", true));
+        let c = cut_to(s, 100, LenUnit::Utf8);
+        assert_eq!((c.safe, c.cut, c.naive_breaks), (s, false, false));
+        assert_eq!(cut_to("", 0, LenUnit::Chars).safe, "");
+        assert_eq!(cut_to("abc", 0, LenUnit::Chars), Cut { safe: "", cut: true, naive_breaks: false });
+    }
+
+    #[test]
+    fn confusables() {
+        assert_eq!(confusable_latin('а'), Some('a'));
+        assert_eq!(confusable_latin('Ａ'), Some('A'));
+        assert_eq!(confusable_latin('𝐀'), Some('A'));
+        assert_eq!(confusable_latin('𝐚'), Some('a'));
+        assert_eq!(confusable_latin('𝟎'), Some('0'));
+        assert_eq!(confusable_latin('\u{212A}'), Some('K'));
+        assert_eq!(confusable_latin('a'), None);
+        assert_eq!(confusable_latin('ệ'), None);
+        assert_eq!(skeleton("pаypal"), skeleton("paypal"));
+        assert_eq!(skeleton("PAYPAL"), "paypal");
+        assert_eq!(skeleton("paypa1"), skeleton("paypal"));
+        assert_eq!(skeleton("rnicrosoft"), skeleton("microsoft"));
+        assert_eq!(skeleton("goo\u{200B}gle"), "google");
+        assert_eq!(skeleton("g0\u{043E}gle"), "google");
+        assert_ne!(skeleton("việt"), skeleton("viet"));
+        assert_eq!(compare("paypal", "paypal"), Same::Identical);
+        assert_eq!(compare("paypal", "pаypal"), Same::Confusable);
+        assert_eq!(compare("paypal", "ebay"), Same::Different);
+        assert_eq!(char_diffs("pаypal", "paypal", 10), vec![(1, Some('а'), Some('a'))]);
+        assert_eq!(char_diffs("ab", "abc", 10), vec![(2, None, Some('c'))]);
+        assert_eq!(scripts("Pаypal"), vec!["Latin", "Cyrillic"]);
+        assert_eq!(scripts("Tiếng Việt 123"), vec!["Latin"]);
+    }
+
+    #[test]
+    fn suspicious_words() {
+        let f = confusable_words("Login at pаypal.com or Пример and Tiếng Việt");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].word, "pаypal");
+        assert_eq!(f[0].scripts, vec!["Latin", "Cyrillic"]);
+        assert_eq!(f[0].fakes, vec![('а', 'a')]);
+        assert_eq!(f[0].at, 9);
+        // A word wholly of Latin look-alikes, next to Latin text.
+        let f = confusable_words("visit \u{0430}\u{0440}\u{0440}\u{04CF}\u{0435} now");
+        assert_eq!(f.len(), 1);
+        assert_eq!(skeleton(&f[0].word), "apple");
+        // Plain Russian alone, Japanese and Vietnamese are fine.
+        assert!(confusable_words("Пример текста").is_empty());
+        assert!(confusable_words("漢字とかな、カタカナ").is_empty());
+        assert!(confusable_words("Tiếng Việt có dấu").is_empty());
+        // A zero-width space inside a word.
+        let f = confusable_words("pass\u{200B}word ok");
+        assert_eq!((f.len(), f[0].hidden), (1, 1));
+        // Emoji sequences are not words.
+        assert!(confusable_words("👨\u{200D}👩\u{200D}👧 ❤\u{FE0F}").is_empty());
+    }
+
+    #[test]
+    fn name_search() {
+        let r = search_names("latin small letter a", 5);
+        assert_eq!(r.first().map(|x| x.0), Some('a'));
+        let r = search_names("e circumflex dot below", 10);
+        assert!(r.iter().any(|x| x.0 == 'ệ'), "{r:?}");
+        assert!(search_names("heart", 50).iter().any(|x| x.0 == '\u{2764}'));
+        assert!(search_names("tim", 50).iter().any(|x| x.0 == '\u{2764}'));
+        assert!(search_names("dong", 10).iter().any(|x| x.0 == '₫'));
+        assert!(search_names("zero width", 10).iter().any(|x| x.0 == '\u{200B}'));
+        assert!(search_names("", 10).is_empty());
+        assert!(search_names("qqqqzzzz", 10).is_empty());
+        assert_eq!(search_names("arrow", 3).len(), 3);
+        // Every named entry is a real, distinct character.
+        let mut seen = std::collections::HashSet::new();
+        for &(u, n, _) in NAMED {
+            assert!(char::from_u32(u).is_some(), "{u:X}");
+            assert!(seen.insert(u), "duplicate {u:X} {n}");
+        }
     }
 }
