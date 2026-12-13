@@ -8,6 +8,12 @@
 //! checklist, table, rule), the status bar counts words and reading time, and the document can be
 //! opened from and saved to .md files, exported as an HTML file or copied as HTML.
 //!
+//! Also: find and replace over the editor (Ctrl+F / Ctrl+H, match count, matches highlighted),
+//! "tidy table" that lines up the pipe table under the cursor (Ctrl+Shift+T), a recent files
+//! list, a print-friendly HTML export (right-click Export HTML) and a word goal shown as a
+//! progress bar in the status bar. A file that arrives from the Open dialog after the draft was
+//! edited in the meantime goes through the discard/save confirmation again.
+//!
 //! The draft (text, file path, view settings) is kept in native-tb-markdown.json, written by a
 //! background thread a moment after the last change, never while DEVSUITE_NATIVE_SHOT is set.
 //! File dialogs and file reads and writes run on worker threads.
@@ -443,13 +449,38 @@ pub fn html_body(text: &str) -> String {
 
 /// A complete, self-contained HTML page (light and dark styles) for `text`.
 pub fn html_document(text: &str, title: &str) -> String {
+    html_page(text, title, false)
+}
+
+/// `html_document`, or with `print` a print-friendly page: black on white whatever the system
+/// theme, serif body, page margins, link targets written after external links, code wrapped
+/// instead of cut off, and no page break inside code blocks or tables or right after a heading.
+pub fn html_page(text: &str, title: &str, print: bool) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>\n{}\n</style>\n</head>\n<body>\n<article class=\"markdown-body\">\n{}</article>\n</body>\n</html>\n",
         html_escape(title),
-        HTML_CSS,
+        if print { PRINT_CSS } else { HTML_CSS },
         html_body(text)
     )
 }
+
+const PRINT_CSS: &str = "@page{margin:18mm 16mm}
+body{margin:0;background:#fff;color:#000;font:11pt/1.55 Georgia,'Times New Roman',serif}
+.markdown-body{max-width:none;margin:0;padding:0}
+h1,h2,h3,h4,h5,h6{font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.25;margin:1.4em 0 .5em;break-after:avoid;page-break-after:avoid}
+h1,h2{border-bottom:1px solid #999;padding-bottom:.2em}
+a{color:#000;text-decoration:underline}
+a[href^='http']::after{content:' (' attr(href) ')';font-size:85%;color:#444;word-break:break-all}
+code,pre{font-family:Consolas,'Courier New',monospace;font-size:9.5pt}
+code{background:#f2f2f2;padding:0 .2em}
+pre{border:1px solid #bbb;padding:8pt;white-space:pre-wrap;overflow-wrap:anywhere;break-inside:avoid;page-break-inside:avoid}
+pre code{background:none;padding:0}
+blockquote{margin:0;padding:0 1em;border-left:3px solid #999;color:#333}
+table{border-collapse:collapse;margin:1em 0;break-inside:avoid;page-break-inside:avoid}
+thead{display:table-header-group}th,td{border:1px solid #999;padding:4pt 8pt}
+img{max-width:100%;break-inside:avoid}hr{border:0;border-top:1px solid #999}
+li.task-list-item,ul>li>input[type=checkbox]{list-style:none}
+p,li{orphans:3;widows:3}";
 
 const HTML_CSS: &str = "body{margin:0;background:#fff;color:#1f2328;font:16px/1.6 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
 .markdown-body{max-width:860px;margin:0 auto;padding:32px 24px 64px}
@@ -518,6 +549,274 @@ fn sample() -> String {
     )
 }
 
+// ------------------------------------------------------------------ find and replace
+
+/// Char ranges of every non-overlapping match of `query`, left to right. Without `case` letters
+/// compare by their lowercase (one char for one, so the ranges stay char ranges of `text`).
+pub fn find_all(text: &str, query: &str, case: bool) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return vec![];
+    }
+    let fold = |c: char| if case { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let hay: Vec<char> = text.chars().map(fold).collect();
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    let n = needle.len();
+    let mut out = vec![];
+    let mut i = 0;
+    while i + n <= hay.len() {
+        if hay[i..i + n] == needle[..] {
+            out.push((i, i + n));
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Byte ranges for char ranges of `text` (sorted ranges, one pass).
+fn char_ranges_to_bytes(text: &str, r: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if r.is_empty() {
+        return vec![];
+    }
+    let idx: Vec<usize> = text.char_indices().map(|(b, _)| b).chain(std::iter::once(text.len())).collect();
+    let at = |c: usize| idx[c.min(idx.len() - 1)];
+    r.iter().map(|&(a, b)| (at(a), at(b))).collect()
+}
+
+/// The match to go to from the selection `sel`: forward, the first one starting after the
+/// selected match (or at/after the cursor), wrapping to the first; backward, the last one
+/// starting before the selection, wrapping to the last.
+pub fn next_match(m: &[(usize, usize)], sel: (usize, usize), forward: bool) -> Option<usize> {
+    if m.is_empty() {
+        return None;
+    }
+    if forward {
+        let from = if m.contains(&sel) { sel.0 + 1 } else { sel.0 };
+        Some(m.iter().position(|r| r.0 >= from).unwrap_or(0))
+    } else {
+        Some(m.iter().rposition(|r| r.0 < sel.0).unwrap_or(m.len() - 1))
+    }
+}
+
+/// Replaces the selected match and selects the next one; with no match selected, only selects
+/// the next match. None when there is no match at all.
+pub fn replace_one(text: &str, sel: (usize, usize), query: &str, repl: &str, case: bool) -> Option<Edited> {
+    let m = find_all(text, query, case);
+    if m.contains(&sel) {
+        let (a, b) = (char_to_byte(text, sel.0), char_to_byte(text, sel.1));
+        let out = format!("{}{repl}{}", &text[..a], &text[b..]);
+        let after = sel.0 + repl.chars().count();
+        let m2 = find_all(&out, query, case);
+        let s = m2.iter().find(|r| r.0 >= after).or(m2.first()).copied().unwrap_or((after, after));
+        return Some(Edited { text: out, sel: s });
+    }
+    let i = next_match(&m, sel, true)?;
+    Some(Edited { text: text.to_string(), sel: m[i] })
+}
+
+/// Replaces every match; returns the new text and the number of replacements.
+pub fn replace_all(text: &str, query: &str, repl: &str, case: bool) -> (String, usize) {
+    let m = find_all(text, query, case);
+    if m.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (a, b) in char_ranges_to_bytes(text, &m) {
+        out.push_str(&text[last..a]);
+        out.push_str(repl);
+        last = b;
+    }
+    out.push_str(&text[last..]);
+    (out, m.len())
+}
+
+/// Gives the byte ranges `ranges` (sorted, non-overlapping) of the laid-out text a background:
+/// `cur_bg` for the one at index `current`, `bg` for the rest. Sections are split as needed.
+fn mark_ranges(job: &mut egui::text::LayoutJob, ranges: &[(usize, usize)], current: Option<usize>, bg: Color32, cur_bg: Color32) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(job.sections.len() + ranges.len() * 2);
+    let mut ri = 0;
+    for s in job.sections.drain(..) {
+        let (start, end) = (s.byte_range.start.0, s.byte_range.end.0);
+        let mut a = start;
+        if a >= end {
+            out.push(s);
+            continue;
+        }
+        while a < end {
+            while ri < ranges.len() && ranges[ri].1 <= a {
+                ri += 1;
+            }
+            let (to, fill) = match ranges.get(ri) {
+                Some(&(ra, rb)) if ra <= a => (rb.min(end), Some(if current == Some(ri) { cur_bg } else { bg })),
+                Some(&(ra, _)) => (ra.min(end), None),
+                None => (end, None),
+            };
+            let mut format = s.format.clone();
+            if let Some(c) = fill {
+                format.background = c;
+            }
+            out.push(egui::text::LayoutSection { leading_space: if a == start { s.leading_space } else { 0.0 }, byte_range: egui::text::ByteIndex(a)..egui::text::ByteIndex(to), format, ..s.clone() });
+            a = to;
+        }
+    }
+    job.sections = out;
+}
+
+// ------------------------------------------------------------------ table formatting
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// The cells of a table row: outer pipes dropped, cells trimmed, escaped pipes (`\|`) kept.
+fn split_row(line: &str) -> Vec<String> {
+    let s = line.trim();
+    let s = s.strip_prefix('|').unwrap_or(s);
+    let s = if s.ends_with('|') && !s.ends_with("\\|") { &s[..s.len() - 1] } else { s };
+    let mut cells = vec![];
+    let mut cur = String::new();
+    let mut esc = false;
+    for c in s.chars() {
+        if esc {
+            cur.push(c);
+            esc = false;
+        } else if c == '\\' {
+            cur.push(c);
+            esc = true;
+        } else if c == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn delim_align(cell: &str) -> Option<ColAlign> {
+    let c = cell.trim();
+    let mid = c.trim_start_matches(':').trim_end_matches(':');
+    if mid.is_empty() || !mid.chars().all(|x| x == '-') || c.len() - mid.len() > 2 {
+        return None;
+    }
+    Some(match (c.starts_with(':'), c.ends_with(':')) {
+        (true, true) => ColAlign::Center,
+        (true, false) => ColAlign::Left,
+        (false, true) => ColAlign::Right,
+        _ => ColAlign::None,
+    })
+}
+
+fn is_table_line(l: &str) -> bool {
+    l.trim_start().starts_with('|')
+}
+
+/// Lines up the pipe table under char `at`: every column padded to its widest cell, the
+/// delimiter row redrawn with its alignment (`:--`, `:-:`, `--:`), missing cells added. The
+/// cursor goes to the start of the first cell of the same row. None when the cursor is not in a
+/// table that has a delimiter row as its second line.
+pub fn format_table(text: &str, at: usize) -> Option<Edited> {
+    let b = char_to_byte(text, at);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let cur = text[..b].matches('\n').count();
+    if !is_table_line(lines.get(cur)?) {
+        return None;
+    }
+    let mut first = cur;
+    while first > 0 && is_table_line(lines[first - 1]) {
+        first -= 1;
+    }
+    let mut last = cur;
+    while last + 1 < lines.len() && is_table_line(lines[last + 1]) {
+        last += 1;
+    }
+    if last - first < 1 {
+        return None;
+    }
+    let rows: Vec<Vec<String>> = lines[first..=last].iter().map(|l| split_row(l)).collect();
+    let aligns: Vec<ColAlign> = rows[1].iter().map(|c| delim_align(c)).collect::<Option<_>>()?;
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(0).max(aligns.len());
+    let width = |s: &str| s.chars().count();
+    let mut w = vec![3usize; ncols];
+    for (i, r) in rows.iter().enumerate() {
+        if i == 1 {
+            continue;
+        }
+        for (c, cell) in r.iter().enumerate() {
+            w[c] = w[c].max(width(cell));
+        }
+    }
+    let indent = &lines[first][..lines[first].len() - lines[first].trim_start().len()];
+    let align_of = |c: usize| aligns.get(c).copied().unwrap_or(ColAlign::None);
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        let cells: Vec<String> = (0..ncols)
+            .map(|c| {
+                if i == 1 {
+                    let n = w[c];
+                    return match align_of(c) {
+                        ColAlign::None => "-".repeat(n),
+                        ColAlign::Left => format!(":{}", "-".repeat(n - 1)),
+                        ColAlign::Right => format!("{}:", "-".repeat(n - 1)),
+                        ColAlign::Center => format!(":{}:", "-".repeat(n - 2)),
+                    };
+                }
+                let s = r.get(c).map(String::as_str).unwrap_or("");
+                let pad = w[c] - width(s);
+                match align_of(c) {
+                    ColAlign::Right => format!("{}{s}", " ".repeat(pad)),
+                    ColAlign::Center => format!("{}{s}{}", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)),
+                    _ => format!("{s}{}", " ".repeat(pad)),
+                }
+            })
+            .collect();
+        out_rows.push(format!("{indent}| {} |", cells.join(" | ")));
+    }
+    let before: String = lines[..first].iter().map(|l| format!("{l}\n")).collect();
+    let after: String = lines[last + 1..].iter().map(|l| format!("\n{l}")).collect();
+    let block = out_rows.join("\n");
+    let row_at = before.len() + out_rows[..cur - first].iter().map(|r| r.len() + 1).sum::<usize>() + indent.len() + 2;
+    let out = format!("{before}{block}{after}");
+    Some(edited(out, row_at, row_at))
+}
+
+// ------------------------------------------------------------------ recent files, word goal
+
+const RECENT_MAX: usize = 10;
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    } else {
+        a == b
+    }
+}
+
+/// Puts `p` first in the recent list (once), keeping at most `RECENT_MAX` entries.
+fn push_recent(list: &mut Vec<PathBuf>, p: &Path) {
+    list.retain(|x| !same_path(x, p));
+    list.insert(0, p.to_path_buf());
+    list.truncate(RECENT_MAX);
+}
+
+/// Percent of the word goal reached (capped at 100); None without a goal.
+pub fn goal_pct(words: usize, goal: u32) -> Option<u32> {
+    if goal == 0 {
+        return None;
+    }
+    Some(((words as u64 * 100) / goal as u64).min(100) as u32)
+}
+
 // ------------------------------------------------------------------ persistence
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -540,11 +839,17 @@ struct Saved {
     toc: bool,
     sync: bool,
     split: f32,
+    /// Files opened or saved, newest first.
+    recent: Vec<PathBuf>,
+    /// Word goal for the document; 0 = none.
+    goal: u32,
+    /// Find: match case.
+    find_case: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { text: String::new(), path: None, clean: None, view: View::Split, toc: true, sync: true, split: 0.5 }
+        Saved { text: String::new(), path: None, clean: None, view: View::Split, toc: true, sync: true, split: 0.5, recent: vec![], goal: 0, find_case: false }
     }
 }
 
@@ -570,10 +875,40 @@ enum Msg {
     Cancelled,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Pending {
     New,
     Open,
+    /// A file from the recent list.
+    OpenPath(PathBuf),
+    /// Show the file that was read while the draft changed (`State::incoming`).
+    Loaded,
+}
+
+/// The find and replace bar over the editor.
+#[derive(Default)]
+struct Find {
+    open: bool,
+    replace: bool,
+    query: String,
+    repl: String,
+    case: bool,
+    /// Focus (and select) the query field next frame.
+    focus: bool,
+    /// Match char ranges for `key` (text gen, query, case).
+    matches: Vec<(usize, usize)>,
+    key: Option<(u64, String, bool)>,
+}
+
+impl Find {
+    fn refresh(&mut self, text: &str, gen: u64) {
+        let key = (gen, self.query.clone(), self.case);
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.matches = if self.open { find_all(text, &self.query, self.case) } else { vec![] };
+        self.key = Some(key);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -586,6 +921,8 @@ enum Fmt {
     Line(LineKind),
     Table,
     Rule,
+    /// Line up the pipe table under the cursor.
+    TidyTable,
 }
 
 pub struct State {
@@ -596,6 +933,11 @@ pub struct State {
     show_toc: bool,
     sync: bool,
     split: f32,
+    recent: Vec<PathBuf>,
+    goal: u32,
+    find: Find,
+    /// Height of the editor's visible area (for scrolling a match into view).
+    ed_view_h: f32,
     /// Bumped on every text change; caches compare against it.
     gen: u64,
     text_hash: u64,
@@ -628,6 +970,11 @@ pub struct State {
     confirm: Option<Pending>,
     /// New or Open to continue with once the save asked for by the confirmation succeeds.
     after_save: Option<Pending>,
+    /// A file read from disk that waits for the discard confirmation: the draft changed while
+    /// the file dialog was open.
+    incoming: Option<(PathBuf, String)>,
+    /// Hash of the draft the user agreed to replace when asking to open a file.
+    discard_ok: Option<u64>,
     // Draft saving.
     dirty_at: Option<f64>,
     store: PathBuf,
@@ -653,6 +1000,10 @@ impl State {
             show_toc: s.toc,
             sync: s.sync,
             split: s.split.clamp(0.2, 0.8),
+            recent: s.recent,
+            goal: s.goal,
+            find: Find { case: s.find_case, ..Default::default() },
+            ed_view_h: 0.0,
             gen: 1,
             text_hash,
             hash_gen: 1,
@@ -680,6 +1031,8 @@ impl State {
             busy: false,
             confirm: None,
             after_save: None,
+            incoming: None,
+            discard_ok: None,
             dirty_at: None,
             store,
         }
@@ -722,7 +1075,18 @@ impl State {
     }
 
     fn snapshot(&self) -> Saved {
-        Saved { text: self.text.clone(), path: self.path.clone(), clean: self.clean, view: self.view, toc: self.show_toc, sync: self.sync, split: self.split }
+        Saved {
+            text: self.text.clone(),
+            path: self.path.clone(),
+            clean: self.clean,
+            view: self.view,
+            toc: self.show_toc,
+            sync: self.sync,
+            split: self.split,
+            recent: self.recent.clone(),
+            goal: self.goal,
+            find_case: self.find.case,
+        }
     }
 
     /// Writes the draft on a worker thread once the edits have paused.
@@ -769,6 +1133,13 @@ impl State {
                 insert_block(text, sel, &table_template(&[c1, t("Cột 2"), t("Cột 3")]), c1)
             }
             Fmt::Rule => insert_block(text, sel, "---", ""),
+            Fmt::TidyTable => match format_table(text, sel.1) {
+                Some(e) => e,
+                None => {
+                    kit::toast(ctx, kit::Kind::Info, t("Đặt con trỏ trong một bảng Markdown (| … |) để căn bảng"));
+                    return;
+                }
+            },
         };
         self.apply(ctx, e, now);
     }
@@ -788,7 +1159,17 @@ impl State {
 
     fn run(&mut self, ctx: &egui::Context, what: Pending) {
         let now = ctx.input(|i| i.time);
+        if matches!(what, Pending::Open | Pending::OpenPath(_)) {
+            // The draft as it is now may be replaced; later edits (typed while the file dialog
+            // is open) are asked about again when the file arrives.
+            self.discard_ok = Some(self.hash());
+        }
         match what {
+            Pending::Loaded => {
+                if let Some((path, text)) = self.incoming.take() {
+                    self.load_opened(ctx, path, text, now);
+                }
+            }
             Pending::New => {
                 self.text.clear();
                 self.path = None;
@@ -819,6 +1200,16 @@ impl State {
                         None => Msg::Cancelled,
                     };
                     let _ = tx.send(msg);
+                    ctx.request_repaint();
+                });
+            }
+            Pending::OpenPath(p) => {
+                self.busy = true;
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let r = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string()));
+                    let _ = tx.send(Msg::Opened(p, r));
                     ctx.request_repaint();
                 });
             }
@@ -866,17 +1257,23 @@ impl State {
         }
     }
 
-    fn export_html(&mut self, ctx: &egui::Context) {
+    /// Saves the document as HTML; `print` makes the print-friendly page.
+    fn export_html(&mut self, ctx: &egui::Context, print: bool) {
         if self.busy {
             return;
         }
+        if self.text.trim().is_empty() {
+            kit::toast(ctx, kit::Kind::Info, t("Chưa có nội dung để xuất"));
+            return;
+        }
         self.busy = true;
-        let html = html_document(&self.text, &doc_title(&self.text, self.path.as_deref()));
-        let name = format!("{}.html", file_stem_for(&self.text, self.path.as_deref()));
+        let html = html_page(&self.text, &doc_title(&self.text, self.path.as_deref()), print);
+        let stem = file_stem_for(&self.text, self.path.as_deref());
+        let name = if print { format!("{stem}-print.html") } else { format!("{stem}.html") };
         let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let title = t("Xuất HTML").to_string();
+        let title = if print { t("Xuất HTML để in") } else { t("Xuất HTML") }.to_string();
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new().set_title(title).add_filter("HTML", &["html", "htm"]).set_file_name(name);
             if let Some(dir) = dir {
@@ -894,28 +1291,53 @@ impl State {
         });
     }
 
+    /// Shows a file read from disk as the document.
+    fn load_opened(&mut self, ctx: &egui::Context, path: PathBuf, text: String, now: f64) {
+        self.clean = Some(hash_of(&text));
+        self.text = text;
+        self.path = Some(path.clone());
+        push_recent(&mut self.recent, &path);
+        self.find.key = None;
+        self.sel = (0, 0);
+        self.force_ed = Some(0.0);
+        self.force_pv = Some(0.0);
+        self.changed(now);
+        let mut st = egui::TextEdit::load_state(ctx, Self::editor_id()).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+        st.store(ctx, Self::editor_id());
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {}", file_name(&path))));
+    }
+
     fn poll(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok(m) = self.rx.try_recv() {
             self.busy = false;
             match m {
-                Msg::Cancelled => self.after_save = None,
-                Msg::Opened(path, Ok(text)) => {
-                    self.clean = Some(hash_of(&text));
-                    self.text = text;
-                    self.path = Some(path.clone());
-                    self.sel = (0, 0);
-                    self.force_ed = Some(0.0);
-                    self.force_pv = Some(0.0);
-                    self.changed(now);
-                    let mut st = egui::TextEdit::load_state(ctx, Self::editor_id()).unwrap_or_default();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
-                    st.store(ctx, Self::editor_id());
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {}", file_name(&path))));
+                Msg::Cancelled => {
+                    self.after_save = None;
+                    self.discard_ok = None;
+                    self.incoming = None;
                 }
-                Msg::Opened(path, Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được {}: {e}", file_name(&path)))),
+                Msg::Opened(path, Ok(text)) => {
+                    let ok = self.discard_ok.take();
+                    if self.modified() && ok != Some(self.hash()) {
+                        self.incoming = Some((path, text));
+                        self.confirm = Some(Pending::Loaded);
+                    } else {
+                        self.load_opened(ctx, path, text, now);
+                    }
+                }
+                Msg::Opened(path, Err(e)) => {
+                    // A recent entry that cannot be read any more leaves the list.
+                    if !path.exists() {
+                        self.recent.retain(|x| !same_path(x, &path));
+                        self.dirty_at = Some(now);
+                    }
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được {}: {e}", file_name(&path))));
+                }
                 Msg::Saved(path, h, Ok(())) => {
                     self.path = Some(path.clone());
                     self.clean = Some(h);
+                    push_recent(&mut self.recent, &path);
                     self.dirty_at = Some(now);
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", file_name(&path))));
                     if let Some(next) = self.after_save.take() {
@@ -1066,11 +1488,27 @@ impl State {
         if ctx.input_mut(|i| i.consume_shortcut(&sc(cs, Key::C))) {
             self.copy_html(ctx);
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::F))) {
+            self.open_find(ctx, false, now);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::H))) {
+            self.open_find(ctx, true, now);
+        }
+        if self.find.open {
+            if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::SHIFT, Key::F3))) {
+                self.find_step(ctx, false);
+            } else if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::NONE, Key::F3))) {
+                self.find_step(ctx, true);
+            }
+        }
         let focused = ctx.memory(|m| m.has_focus(Self::editor_id()));
         if !focused {
             return;
         }
-        let keys: [(Modifiers, Key, Fmt); 7] = [
+        if self.find.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close_find();
+        }
+        let keys: [(Modifiers, Key, Fmt); 8] = [
             (Modifiers::COMMAND, Key::B, Fmt::Bold),
             (Modifiers::COMMAND, Key::I, Fmt::Italic),
             (Modifiers::COMMAND, Key::K, Fmt::Link),
@@ -1078,11 +1516,206 @@ impl State {
             (cs, Key::X, Fmt::Strike),
             (cs, Key::L, Fmt::Line(LineKind::Task)),
             (cs, Key::Num8, Fmt::Line(LineKind::Bullet)),
+            (cs, Key::T, Fmt::TidyTable),
         ];
         for (m, k, f) in keys {
             if ctx.input_mut(|i| i.consume_shortcut(&sc(m, k))) {
                 self.format(ctx, f, now);
             }
+        }
+    }
+
+    // ---------- find and replace ----------
+
+    fn open_find(&mut self, ctx: &egui::Context, replace: bool, now: f64) {
+        self.find.open = true;
+        self.find.replace = replace;
+        self.find.focus = true;
+        self.find.key = None;
+        // The selection (one line, not too long) becomes the query.
+        let (a, b) = self.sel;
+        if b > a && b - a <= 200 {
+            let (ba, bb) = (char_to_byte(&self.text, a), char_to_byte(&self.text, b));
+            let s = &self.text[ba..bb];
+            if !s.contains('\n') {
+                self.find.query = s.to_string();
+            }
+        }
+        if self.view == View::Preview {
+            self.view = View::Split;
+            self.dirty_at = Some(now);
+        }
+        ctx.request_repaint();
+    }
+
+    fn close_find(&mut self) {
+        self.find.open = false;
+        self.find.key = None;
+        self.find.matches.clear();
+    }
+
+    /// Puts the editor's selection on `sel` (without taking the focus) and scrolls it into view.
+    fn select_range(&mut self, ctx: &egui::Context, sel: (usize, usize)) {
+        self.sel = sel;
+        let id = Self::editor_id();
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(sel.0), egui::text::CCursor::new(sel.1))));
+        st.store(ctx, id);
+        if let Some(g) = &self.last_galley {
+            let y = g.pos_from_cursor(egui::text::CCursor::new(sel.0)).top() + 10.0;
+            if y < self.ed_off || y + 24.0 > self.ed_off + self.ed_view_h {
+                self.force_ed = Some((y - self.ed_view_h / 3.0).max(0.0));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn find_step(&mut self, ctx: &egui::Context, forward: bool) {
+        self.find.refresh(&self.text, self.gen);
+        if let Some(i) = next_match(&self.find.matches, self.sel, forward) {
+            let m = self.find.matches[i];
+            self.select_range(ctx, m);
+        }
+    }
+
+    fn replace_current(&mut self, ctx: &egui::Context, now: f64) {
+        let f = &self.find;
+        match replace_one(&self.text, self.sel, &f.query, &f.repl, f.case) {
+            Some(e) => {
+                if e.text != self.text {
+                    self.text = e.text;
+                    self.changed(now);
+                }
+                self.select_range(ctx, e.sel);
+            }
+            None => kit::toast(ctx, kit::Kind::Info, t("Không có kết quả")),
+        }
+    }
+
+    fn replace_every(&mut self, ctx: &egui::Context, now: f64) {
+        let (out, n) = replace_all(&self.text, &self.find.query, &self.find.repl, self.find.case);
+        if n == 0 {
+            kit::toast(ctx, kit::Kind::Info, t("Không có kết quả"));
+            return;
+        }
+        self.text = out;
+        let c = self.sel.0.min(self.text.chars().count());
+        self.select_range(ctx, (c, c));
+        self.changed(now);
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã thay {n} chỗ")));
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
+        #[derive(PartialEq)]
+        enum Act {
+            Next,
+            Prev,
+            Typed,
+            One,
+            All,
+            Close,
+        }
+        let mut act: Option<Act> = None;
+        self.find.refresh(&self.text, self.gen);
+        let n = self.find.matches.len();
+        let cur = self.find.matches.iter().position(|m| *m == self.sel);
+        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            let w = (ui.available_width() - 190.0).clamp(110.0, 320.0);
+            let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            ui.horizontal(|ui| {
+                let qid = egui::Id::NULL.with("tb-md-find-q");
+                let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.query).id(qid).hint_text(t("Tìm…")));
+                if self.find.focus {
+                    self.find.focus = false;
+                    r.request_focus();
+                    let mut st = egui::TextEdit::load_state(ctx, qid).unwrap_or_default();
+                    let len = self.find.query.chars().count();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                    st.store(ctx, qid);
+                }
+                if r.changed() {
+                    act = Some(Act::Typed);
+                }
+                if enter(ui, &r) {
+                    act = Some(if ui.input(|i| i.modifiers.shift) { Act::Prev } else { Act::Next });
+                    r.request_focus();
+                }
+                if escape(ui, &r) {
+                    act = Some(Act::Close);
+                }
+                let (txt, col) = if self.find.query.is_empty() {
+                    (String::new(), p.fg3)
+                } else if n == 0 {
+                    (t("Không có kết quả").to_string(), kit::RED)
+                } else if let Some(i) = cur {
+                    (format!("{}/{n}", i + 1), p.fg2)
+                } else {
+                    (tf(format!("{n} kết quả")).to_string(), p.fg2)
+                };
+                let (lr, _) = ui.allocate_exact_size(egui::vec2(96.0, 30.0), Sense::hover());
+                let shown = kit::elide(ui, &txt, lr.width() - 6.0, 11.5);
+                ui.painter().text(lr.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), col);
+                if kit::icon_btn(ui, p, "chevron-up", t("Kết quả trước (Shift+Enter, Shift+F3)")).clicked() {
+                    act = Some(Act::Prev);
+                }
+                if kit::icon_btn(ui, p, "chevron-down", t("Kết quả sau (Enter, F3)")).clicked() {
+                    act = Some(Act::Next);
+                }
+                if text_toggle(ui, p, "Aa", t("Phân biệt chữ hoa/thường"), self.find.case).clicked() {
+                    self.find.case = !self.find.case;
+                    self.dirty_at = Some(now);
+                    act = Some(Act::Typed);
+                }
+                if kit::icon_btn_on(ui, p, "swap", t("Thay thế (Ctrl+H)"), self.find.replace).clicked() {
+                    self.find.replace = !self.find.replace;
+                }
+                if text_toggle(ui, p, "✕", t("Đóng (Esc)"), false).clicked() {
+                    act = Some(Act::Close);
+                }
+            });
+            if self.find.replace {
+                ui.horizontal(|ui| {
+                    let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.repl).id(egui::Id::NULL.with("tb-md-find-r")).hint_text(t("Thay bằng…")));
+                    if enter(ui, &r) {
+                        act = Some(Act::One);
+                        r.request_focus();
+                    }
+                    if escape(ui, &r) {
+                        act = Some(Act::Close);
+                    }
+                    let can = n > 0;
+                    if ui.add_enabled(can, egui::Button::new(t("Thay")).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Thay kết quả đang chọn rồi sang kết quả sau (Enter)")).clicked() {
+                        act = Some(Act::One);
+                    }
+                    if ui.add_enabled(can, egui::Button::new(t("Thay tất cả")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                        act = Some(Act::All);
+                    }
+                });
+            }
+        });
+        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+        match act {
+            Some(Act::Next) => self.find_step(ctx, true),
+            Some(Act::Prev) => self.find_step(ctx, false),
+            Some(Act::Typed) => {
+                // Jump to the first match at or after the cursor as the query is typed.
+                self.find.refresh(&self.text, self.gen);
+                let at = (self.sel.0, self.sel.0);
+                if let Some(i) = next_match(&self.find.matches, at, true) {
+                    let m = self.find.matches[i];
+                    self.select_range(ctx, m);
+                }
+            }
+            Some(Act::One) => self.replace_current(ctx, now),
+            Some(Act::All) => self.replace_every(ctx, now),
+            Some(Act::Close) => {
+                self.close_find();
+                ctx.memory_mut(|m| m.request_focus(Self::editor_id()));
+            }
+            None => {}
         }
     }
 
@@ -1106,6 +1739,33 @@ impl State {
                 }
                 if kit::btn(ui, p, "folder", label(t("Mở"))).on_hover_text(t("Mở tệp .md (Ctrl+O)")).clicked() {
                     self.request(ctx, Pending::Open);
+                }
+                let rb = kit::icon_btn(ui, p, "history", t("Tệp gần đây"));
+                let mut pick: Option<PathBuf> = None;
+                let mut clear = false;
+                egui::Popup::menu(&rb).show(|ui| {
+                    ui.set_min_width(260.0);
+                    if self.recent.is_empty() {
+                        ui.label(RichText::new(t("Chưa có tệp gần đây")).color(p.fg3));
+                        return;
+                    }
+                    for r in &self.recent {
+                        let name = kit::elide(ui, &file_name(r), 320.0, 13.0);
+                        if ui.button(name).on_hover_text(r.to_string_lossy()).clicked() {
+                            pick = Some(r.clone());
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t("Xóa danh sách")).clicked() {
+                        clear = true;
+                    }
+                });
+                if clear {
+                    self.recent.clear();
+                    self.dirty_at = Some(now);
+                }
+                if let Some(r) = pick {
+                    self.request(ctx, Pending::OpenPath(r));
                 }
                 let save = kit::btn(ui, p, "save", label(t("Lưu"))).on_hover_text(t("Lưu (Ctrl+S); chuột phải: Lưu thành… (Ctrl+Shift+S)"));
                 if save.clicked() {
@@ -1138,15 +1798,43 @@ impl State {
                     self.sync = !self.sync;
                     self.dirty_at = Some(now);
                 }
+                let gb = kit::icon_btn_on(ui, p, "star", t("Mục tiêu số từ"), self.goal > 0);
+                egui::Popup::menu(&gb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_min_width(220.0);
+                    ui.label(RichText::new(t("Mục tiêu số từ")).family(crate::theme::semibold()));
+                    ui.add_space(4.0);
+                    let mut g = self.goal;
+                    ui.horizontal(|ui| {
+                        ui.add_sized([110.0, 30.0], egui::DragValue::new(&mut g).range(0..=1_000_000).speed(10.0).suffix(t(" từ")));
+                        if ui.add(egui::Button::new(t("Tắt")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                            g = 0;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for n in [300u32, 500, 1000, 2000] {
+                            if ui.add(egui::Button::new(n.to_string()).selected(g == n).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                g = n;
+                            }
+                        }
+                    });
+                    if g != self.goal {
+                        self.goal = g;
+                        self.dirty_at = Some(now);
+                    }
+                    ui.label(RichText::new(t("Tiến độ hiện ở thanh trạng thái; 0 = tắt.")).size(11.5).color(p.fg3));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     kit::icon_btn(ui, p, "keyboard", "").on_hover_text(shortcuts_help());
-                    if kit::btn(ui, p, "download", label(t("Xuất HTML"))).on_hover_text(t("Lưu thành tệp .html")).clicked() {
-                        if self.text.trim().is_empty() {
-                            kit::toast(ctx, kit::Kind::Info, t("Chưa có nội dung để xuất"));
-                        } else {
-                            self.export_html(ctx);
-                        }
+                    let ex = kit::btn(ui, p, "download", label(t("Xuất HTML"))).on_hover_text(t("Lưu thành tệp .html; chuột phải: bản để in"));
+                    if ex.clicked() {
+                        self.export_html(ctx, false);
                     }
+                    ex.context_menu(|ui| {
+                        if ui.button(t("Xuất HTML để in…")).on_hover_text(t("Nền trắng chữ đen, lề trang, hiện địa chỉ liên kết; mở bằng trình duyệt rồi in (Ctrl+P)")).clicked() {
+                            self.export_html(ctx, true);
+                            ui.close();
+                        }
+                    });
                     if kit::btn(ui, p, "copy", label(t("Sao chép HTML"))).on_hover_text(t("Sao chép HTML (Ctrl+Shift+C)")).clicked() {
                         self.copy_html(ctx);
                     }
@@ -1178,6 +1866,7 @@ impl State {
                 b(ui, "", "1.", t("Danh sách đánh số"), Fmt::Line(LineKind::Numbered));
                 b(ui, "check", "", t("Danh sách việc (Ctrl+Shift+L)"), Fmt::Line(LineKind::Task));
                 b(ui, "table", "", t("Chèn bảng"), Fmt::Table);
+                b(ui, "sliders", "", t("Căn thẳng bảng dưới con trỏ (Ctrl+Shift+T)"), Fmt::TidyTable);
                 b(ui, "minus", "", t("Đường kẻ ngang"), Fmt::Rule);
                 if let Some(f) = pick {
                     self.format(ctx, f, now);
@@ -1191,6 +1880,10 @@ impl State {
     fn editor_pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
         ui.spacing_mut().item_spacing.y = 0.0;
         self.format_bar(ui, p, ctx, now);
+        if self.find.open {
+            ui.add_space(1.0);
+            self.find_bar(ui, p, ctx, now);
+        }
         ui.add_space(1.0);
         let id = Self::editor_id();
         let font = egui::FontId::monospace(13.5);
@@ -1203,10 +1896,16 @@ impl State {
         let avail = ui.available_size();
         let hl = &mut self.hl;
         let cache = &mut self.galley;
+        let find = if self.find.open && !self.find.query.is_empty() { Some((self.find.query.clone(), self.find.case, self.sel)) } else { None };
+        let (mark_bg, mark_cur) = if dark {
+            (Color32::from_rgba_unmultiplied(0x4a, 0x90, 0xe2, 70), Color32::from_rgba_unmultiplied(0xf2, 0xb8, 0x2e, 120))
+        } else {
+            (Color32::from_rgba_unmultiplied(0x4a, 0x90, 0xe2, 55), Color32::from_rgba_unmultiplied(0xf2, 0xb8, 0x2e, 150))
+        };
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
             let s = buf.as_str();
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (s, dark, fg.to_array(), wrap.to_bits()).hash(&mut h);
+            (s, dark, fg.to_array(), wrap.to_bits(), &find).hash(&mut h);
             let key = h.finish();
             if let Some((k, g)) = cache.as_ref() {
                 if *k == key {
@@ -1215,6 +1914,12 @@ impl State {
             }
             let mut job = hl.get(s, crate::syntax::Lang::Markdown, dark, fg, &font);
             job.wrap.max_width = wrap;
+            if let Some((q, case, sel)) = &find {
+                // Matches of the text being laid out (it can be newer than the last refresh).
+                let m = find_all(s, q, *case);
+                let cur = m.iter().position(|r| r == sel);
+                mark_ranges(&mut job, &char_ranges_to_bytes(s, &m), cur, mark_bg, mark_cur);
+            }
             let g = ui.fonts_mut(|f| f.layout_job(job));
             *cache = Some((key, g.clone()));
             g
@@ -1246,6 +1951,7 @@ impl State {
         }
         self.ed_off = out.state.clamped_offset().y;
         self.ed_max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        self.ed_view_h = out.inner_rect.height();
         // Galley y at the top edge of the view.
         let top = out.inner_rect.top() - te.galley_pos.y;
         self.top_char = te.galley.cursor_from_pos(egui::vec2(0.0, top.max(0.0) + 4.0)).index.0;
@@ -1369,8 +2075,13 @@ impl State {
 
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.stats;
+        let pct = goal_pct(s.words, self.goal);
+        let words = match pct {
+            Some(pc) => tf(format!("{}/{} từ ({pc}%)", s.words, self.goal)).to_string(),
+            None => tf(format!("{} từ", s.words)).to_string(),
+        };
         let mut left = vec![
-            tf(format!("{} từ", s.words)).to_string(),
+            words,
             tf(format!("{} ký tự", s.chars)).to_string(),
             tf(format!("{} dòng", s.lines)).to_string(),
             if s.minutes == 0 { t("Đọc: 0 phút").to_string() } else { tf(format!("Đọc ~{} phút", s.minutes)).to_string() },
@@ -1382,10 +2093,17 @@ impl State {
         let state = if self.modified() { t("● Có thay đổi") } else { t("Đã lưu") };
         let right = if self.path.is_some() || !self.text.is_empty() { vec![name, state.to_string()] } else { vec![] };
         kit::status_bar(ui, p, &left, &right);
+        if let Some(pc) = pct {
+            // Goal progress: a 2 px bar along the top of the status bar.
+            let r = ui.min_rect();
+            let w = r.width() * pc as f32 / 100.0;
+            let bar = egui::Rect::from_min_size(r.left_top(), egui::vec2(w, 2.0));
+            ui.painter().rect_filled(bar, 0.0, if pc >= 100 { kit::GREEN } else { p.accent });
+        }
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
-        let Some(what) = self.confirm else { return };
+        let Some(what) = self.confirm.clone() else { return };
         let mut close = false;
         let mut go = false;
         let mut save_first = false;
@@ -1397,7 +2115,8 @@ impl State {
                 ui.add_space(6.0);
                 let msg = match what {
                     Pending::New => t("Tài liệu hiện tại có thay đổi chưa lưu. Tạo tài liệu mới sẽ bỏ chúng."),
-                    Pending::Open => t("Tài liệu hiện tại có thay đổi chưa lưu. Mở tệp khác sẽ bỏ chúng."),
+                    Pending::Open | Pending::OpenPath(_) => t("Tài liệu hiện tại có thay đổi chưa lưu. Mở tệp khác sẽ bỏ chúng."),
+                    Pending::Loaded => t("Tài liệu đã thay đổi trong lúc chọn tệp. Mở tệp đã chọn sẽ bỏ các thay đổi chưa lưu."),
                 };
                 ui.add(egui::Label::new(RichText::new(msg).color(p.fg2)).wrap());
                 ui.add_space(14.0);
@@ -1425,6 +2144,7 @@ impl State {
             self.save(ctx, false);
         } else if close || r.should_close() {
             self.confirm = None;
+            self.incoming = None;
         }
     }
 }
@@ -1445,6 +2165,20 @@ fn file_stem_for(text: &str, path: Option<&Path>) -> String {
     if clean.is_empty() { "tai-lieu".into() } else { clean }
 }
 
+/// A 24 px square toggle with a short text instead of an icon (like `kit::icon_btn_on`).
+fn text_toggle(ui: &mut egui::Ui, p: &Palette, text: &str, tip: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    if on {
+        ui.painter().rect_filled(rect, 6.0, kit::accent_bg(p));
+    } else if h > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h));
+    }
+    let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, h) };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), fg);
+    resp.on_hover_text(tip)
+}
+
 fn shortcuts_help() -> String {
     [
         t("Phím tắt"),
@@ -1455,6 +2189,8 @@ fn shortcuts_help() -> String {
         t("Ctrl+E: mã · Ctrl+K: liên kết"),
         t("Ctrl+Shift+X: gạch ngang"),
         t("Ctrl+Shift+8: danh sách · Ctrl+Shift+L: danh sách việc"),
+        t("Ctrl+F: tìm · Ctrl+H: thay thế · F3 / Shift+F3: kết quả sau / trước"),
+        t("Ctrl+Shift+T: căn thẳng bảng dưới con trỏ"),
         t("Kéo vạch giữa hai khung để đổi cỡ, nhấp đúp để đặt lại"),
     ]
     .join("\n")
@@ -1647,7 +2383,7 @@ mod tests {
 
     #[test]
     fn saved_round_trip_and_defaults() {
-        let s = Saved { text: "# x".into(), path: Some(PathBuf::from("a.md")), clean: Some(5), view: View::Preview, toc: false, sync: false, split: 0.3 };
+        let s = Saved { text: "# x".into(), path: Some(PathBuf::from("a.md")), clean: Some(5), view: View::Preview, toc: false, sync: false, split: 0.3, recent: vec![PathBuf::from("b.md")], goal: 500, find_case: true };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Saved>(&json).unwrap(), s);
         let d: Saved = serde_json::from_str("{}").unwrap();
@@ -1658,6 +2394,93 @@ mod tests {
         assert_eq!(load_saved(&path), s);
         assert_eq!(load_saved(&dir.join("missing.json")), Saved::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_all_counts_case_and_vietnamese() {
+        let t = "Việt việt VIỆT viet";
+        assert_eq!(find_all(t, "việt", false), vec![(0, 4), (5, 9), (10, 14)]);
+        assert_eq!(find_all(t, "việt", true), vec![(5, 9)]);
+        assert_eq!(find_all("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
+        assert!(find_all("abc", "", false).is_empty());
+        assert_eq!(char_ranges_to_bytes(t, &[(5, 9)]), vec![(t.find("việt").unwrap(), t.find(" VIỆT").unwrap())]);
+    }
+
+    #[test]
+    fn next_match_wraps_both_ways() {
+        let m = [(2, 4), (8, 10), (15, 17)];
+        assert_eq!(next_match(&m, (0, 0), true), Some(0));
+        assert_eq!(next_match(&m, (2, 4), true), Some(1));
+        assert_eq!(next_match(&m, (15, 17), true), Some(0));
+        assert_eq!(next_match(&m, (8, 10), false), Some(0));
+        assert_eq!(next_match(&m, (2, 4), false), Some(2));
+        assert_eq!(next_match(&[], (0, 0), true), None);
+    }
+
+    #[test]
+    fn replace_one_then_all() {
+        // Not on a match: only selects the next one.
+        let e = replace_one("cat dog cat", (0, 0), "cat", "fox", true).unwrap();
+        assert_eq!(e.text, "cat dog cat");
+        assert_eq!(e.sel, (0, 3));
+        let e = replace_one(&e.text, e.sel, "cat", "fox", true).unwrap();
+        assert_eq!(e.text, "fox dog cat");
+        assert_eq!(e.sel, (8, 11));
+        assert!(replace_one("abc", (0, 0), "z", "y", true).is_none());
+        assert_eq!(replace_all("Đá đá ĐÁ", "đá", "x", false), ("x x x".to_string(), 3));
+        assert_eq!(replace_all("abc", "z", "y", false), ("abc".to_string(), 0));
+    }
+
+    #[test]
+    fn mark_ranges_splits_sections() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append("hello world", 0.0, egui::TextFormat::default());
+        mark_ranges(&mut job, &[(0, 2), (6, 11)], Some(1), Color32::RED, Color32::BLUE);
+        let r: Vec<_> = job.sections.iter().map(|s| (s.byte_range.start.0..s.byte_range.end.0, s.format.background)).collect();
+        assert_eq!(r, vec![(0..2, Color32::RED), (2..6, Color32::TRANSPARENT), (6..11, Color32::BLUE)]);
+    }
+
+    #[test]
+    fn format_table_aligns_columns() {
+        let text = "intro\n\n|a|bb|\n|:-|-:|\n|long cell|1|\n| x |\n\nafter";
+        let at = text.find("long").unwrap();
+        let e = format_table(text, at).unwrap();
+        assert_eq!(e.text, "intro\n\n| a         |  bb |\n| :-------- | --: |\n| long cell |   1 |\n| x         |     |\n\nafter");
+        // The cursor stays on the same row, at its first cell.
+        assert_eq!(sel_text(&Edited { text: e.text.clone(), sel: (e.sel.0, e.sel.0 + 4) }), "long");
+        // Centered column and escaped pipes.
+        let c = format_table("| h | i |\n|:-:|---|\n| a \\| b | c |", 0).unwrap();
+        assert_eq!(c.text, "|   h    | i   |\n| :----: | --- |\n| a \\| b | c   |");
+        assert!(format_table("no table", 0).is_none());
+        assert!(format_table("| a |\n| b |", 0).is_none());
+    }
+
+    #[test]
+    fn recent_list_dedupes_and_caps() {
+        let mut v = vec![];
+        for i in 0..12 {
+            push_recent(&mut v, Path::new(&format!("f{i}.md")));
+        }
+        assert_eq!(v.len(), RECENT_MAX);
+        assert_eq!(v[0], PathBuf::from("f11.md"));
+        push_recent(&mut v, Path::new("f5.md"));
+        assert_eq!(v[0], PathBuf::from("f5.md"));
+        assert_eq!(v.iter().filter(|p| **p == PathBuf::from("f5.md")).count(), 1);
+    }
+
+    #[test]
+    fn goal_percent() {
+        assert_eq!(goal_pct(10, 0), None);
+        assert_eq!(goal_pct(250, 500), Some(50));
+        assert_eq!(goal_pct(900, 500), Some(100));
+    }
+
+    #[test]
+    fn print_page_uses_print_css() {
+        let d = html_page("# T\n\n[x](https://a.b)", "T", true);
+        assert!(d.contains("@page"));
+        assert!(!d.contains("prefers-color-scheme"));
+        assert!(html_page("# T", "T", false).contains("prefers-color-scheme"));
     }
 
     #[test]
