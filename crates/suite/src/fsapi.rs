@@ -124,6 +124,51 @@ fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, Option<std::io::Error>>
     Ok(buf)
 }
 
+/// Writes `bytes` to `path` without ever leaving it half written: a temporary file in the same
+/// folder is written and synced, then renamed over the target, so a crash, a full disk or a
+/// killed process leaves either the old file or the new one (the model is `save_file` in the
+/// native Code tool). A symbolic link is followed so the link itself stays; a read-only target is
+/// refused rather than replaced; the old file's permissions are kept. When no temporary file can
+/// be created next to the target (a folder the user may only write existing files in), it falls
+/// back to writing the file in place.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let other = |m: &str| std::io::Error::other(m.to_string());
+    if path.is_dir() {
+        return Err(other("is a folder"));
+    }
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if link { std::fs::canonicalize(path)? } else { path.to_path_buf() };
+    let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(other("not a file path")) };
+    if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let existing = std::fs::metadata(&target).ok();
+    if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        Ok(f) => f,
+        Err(_) => return std::fs::write(&target, bytes),
+    };
+    let res = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Some(m) = &existing {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 #[derive(Deserialize)]
 struct PathQ {
     path: String,
@@ -336,10 +381,7 @@ async fn write(Json(r): Json<WriteReq>) -> Response {
         if path.is_dir() {
             return err(StatusCode::BAD_REQUEST, "is a folder");
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::write(&path, bytes) {
+        match write_atomic(&path, &bytes) {
             Ok(()) => {
                 let m = std::fs::metadata(&path).ok();
                 Json(json!({ "ok": true, "mtime": m.as_ref().map(mtime) })).into_response()
@@ -591,7 +633,7 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
             }
             // Literal replacement unless regex mode (where $1 group references are allowed).
             let out = if r.regex { re.replace_all(&text, r.replacement.as_str()) } else { re.replace_all(&text, regex::NoExpand(&r.replacement)) };
-            if std::fs::write(&path, encode(&out, enc)).is_ok() {
+            if write_atomic(&path, &encode(&out, enc)).is_ok() {
                 files += 1;
                 count += n;
             } else {
@@ -746,6 +788,96 @@ mod tests {
         assert!(matches!(read_capped(&dir.join("missing"), 9), Err(Some(_))));
         assert!(readable_file(&dir).is_err(), "a folder is not a readable file");
         assert!(readable_file(&f).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("devsuite-fsapi-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Files in `dir` other than `keep`: a leftover temporary file would show up here.
+    fn others(dir: &Path, keep: &[&str]) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !keep.contains(&n.as_str())).collect()
+    }
+
+    fn set_read_only(f: &Path, on: bool) {
+        let mut perm = std::fs::metadata(f).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(on);
+        std::fs::set_permissions(f, perm).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_creates() {
+        let dir = temp_dir("atomic");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"old content that is longer").unwrap();
+        write_atomic(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        // A new file in a folder that does not exist yet.
+        let g = dir.join("sub").join("b.txt");
+        write_atomic(&g, "xin chào".as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "xin chào");
+        assert!(others(&dir, &["a.txt", "sub"]).is_empty(), "no temporary file left");
+        // A folder is refused and left alone.
+        assert!(write_atomic(&dir.join("sub"), b"x").is_err());
+        assert!(dir.join("sub").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_read_only() {
+        let dir = temp_dir("readonly");
+        let f = dir.join("ro.txt");
+        std::fs::write(&f, b"keep me").unwrap();
+        set_read_only(&f, true);
+        let e = write_atomic(&f, b"changed").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&f).unwrap(), b"keep me");
+        assert!(others(&dir, &["ro.txt"]).is_empty(), "no temporary file left");
+        set_read_only(&f, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_follows_links() {
+        let dir = temp_dir("link");
+        let real = dir.join("real.txt");
+        std::fs::write(&real, b"old").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_and_replace_handlers_are_atomic() {
+        let dir = temp_dir("handlers");
+        let f = dir.join("c.txt");
+        std::fs::write(&f, encode("alpha beta alpha", "utf-16le")).unwrap();
+        let path = f.to_string_lossy().into_owned();
+        let req = |q: &str, to: &str, p: &str| ReplaceReq { q: q.into(), replacement: to.into(), paths: vec![p.to_string()], regex: false, case: true, word: false };
+        let res = replace(Json(req("alpha", "gamma", &path))).await;
+        assert!(res.status().is_success());
+        assert_eq!(decode(&std::fs::read(&f).unwrap()), Some(("gamma beta gamma".to_string(), "utf-16le")), "encoding kept");
+        let res = write(Json(WriteReq { path: path.clone(), content: "done".into(), encoding: None })).await;
+        assert!(res.status().is_success());
+        assert_eq!(std::fs::read(&f).unwrap(), b"done");
+        assert!(others(&dir, &["c.txt"]).is_empty(), "no temporary file left");
+        // A read-only file is refused by both and keeps its content.
+        set_read_only(&f, true);
+        let res = write(Json(WriteReq { path: path.clone(), content: "lost".into(), encoding: None })).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = replace(Json(req("done", "lost", &path))).await;
+        assert!(res.status().is_success());
+        assert_eq!(std::fs::read(&f).unwrap(), b"done");
+        set_read_only(&f, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

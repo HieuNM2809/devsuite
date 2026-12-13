@@ -141,6 +141,18 @@ fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> 
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
+/// Reads the snippets file through [`crate::theme::load_or_keep`]: one that cannot be read or does
+/// not parse comes back `blocked` (copied to `<name>.bad-<ms>` when broken and `backup` is on)
+/// and is never written in this run. A file an editor saved with a BOM still parses.
+fn load_kept<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path, backup: bool) -> crate::theme::Kept<T> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Some(Ok(value)) = text.strip_prefix('\u{feff}').map(serde_json::from_str::<T>) {
+            return crate::theme::Kept { value, problem: None, blocked: false, copy: None };
+        }
+    }
+    crate::theme::load_or_keep(path, backup)
+}
+
 fn save_json<T: Serialize>(path: &std::path::Path, v: &T) {
     // A screenshot run never writes the user's settings.
     if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
@@ -316,11 +328,19 @@ pub struct Linux {
     cmd_meta: Option<CmdMeta>,
     /// The filter in the saved commands / history menu.
     snip_q: String,
+    /// native-linux-snippets.json could not be read or parsed at start: it is kept as it is and
+    /// never written in this run.
+    snips_blocked: bool,
 }
 
 impl Linux {
     pub fn new(ctx: &egui::Context) -> Self {
         let prefs: Prefs = load_json(&prefs_path());
+        let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
+        let snips: crate::theme::Kept<Snippets> = load_kept(&snippets_path(), !cfg!(test) && !shot);
+        if let Some(problem) = &snips.problem {
+            crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("{problem}. File này sẽ không bị ghi đè trong lần chạy này.")));
+        }
         Self {
             hosts: vec![],
             hosts_req: Some(backend::get(ctx, "/linux/hosts")),
@@ -371,7 +391,8 @@ impl Linux {
             act_req: Vec::new(),
             hist_clear_armed: false,
             docker_q: String::new(),
-            snips: load_json(&snippets_path()),
+            snips_blocked: snips.blocked,
+            snips: snips.value,
             snip_edit: None,
             hist_pos: None,
             draft: String::new(),
@@ -391,6 +412,9 @@ impl Linux {
     }
 
     fn save_snips(&self) {
+        if self.snips_blocked {
+            return;
+        }
         save_json(&snippets_path(), &self.snips);
     }
 
@@ -3141,6 +3165,32 @@ mod tests {
         assert_eq!(proc_cols(400.0, false), vec![Pid, Cpu, Cmd, Act]);
         assert_eq!(proc_cols(1000.0, true), vec![Pid, User, Time, Cmd, Act]);
         assert_eq!(proc_cols(400.0, true), vec![Pid, Cmd, Act]);
+    }
+
+    #[test]
+    fn broken_snippets_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("devsuite-linux-snips-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing: empty and free to write.
+        let k: crate::theme::Kept<Snippets> = load_kept(&dir.join("none.json"), true);
+        assert!(k.value.snippets.is_empty() && !k.blocked && k.problem.is_none());
+        // Good, with a BOM.
+        std::fs::write(dir.join("ok.json"), "\u{feff}{\"snippets\":[{\"name\":\"a\",\"cmd\":\"ls\"}]}").unwrap();
+        let k: crate::theme::Kept<Snippets> = load_kept(&dir.join("ok.json"), true);
+        assert_eq!((k.value.snippets.len(), k.blocked), (1, false));
+        // Unreadable (a folder in its place): blocked, nothing copied.
+        std::fs::create_dir_all(dir.join("locked.json")).unwrap();
+        let k: crate::theme::Kept<Snippets> = load_kept(&dir.join("locked.json"), true);
+        assert!(k.blocked && k.copy.is_none() && k.problem.is_some());
+        // Broken: blocked, copied aside, and the file itself is left alone.
+        let broken = "{\"snippets\":[{\"name\":\"a\"";
+        std::fs::write(dir.join("bad.json"), broken).unwrap();
+        let k: crate::theme::Kept<Snippets> = load_kept(&dir.join("bad.json"), true);
+        assert!(k.blocked && k.value.snippets.is_empty());
+        assert_eq!(std::fs::read_to_string(k.copy.expect("a copy")).unwrap(), broken);
+        assert_eq!(std::fs::read_to_string(dir.join("bad.json")).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
