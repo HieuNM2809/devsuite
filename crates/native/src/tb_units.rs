@@ -2,8 +2,10 @@
 //! length, mass, temperature, area, volume, speed, CSS, angle, pressure, energy, frequency), type
 //! a value in any unit and every other unit of the category follows live. A quick box reads
 //! free text like "5 GiB in MB", "72 F to C", "1.5h in min" or "5 GB at 100 Mbps" (download
-//! time). The last category, the value of each category and the settings are kept in
-//! native-tb-units.json (never written in a screenshot run).
+//! time). Conversions can be pinned to the top of the page, each with its own value; the quick box
+//! remembers what was typed (Ctrl+K focuses it). The last category, the value of each category,
+//! the pins, the history and the settings are kept in native-tb-units.json (never written in a
+//! screenshot run).
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -823,6 +825,85 @@ pub fn nice_units(cat: Cat, unit: usize, value: f64, css: &CssCtx) -> Vec<(usize
     out
 }
 
+/// Every unit of `cat` with the value `value` of `unit` converted into it, in list order (the
+/// "all units" table, also what "copy table" writes). Units that cannot hold it are left out.
+pub fn all_rows(cat: Cat, unit: usize, value: f64, css: &CssCtx) -> Vec<(usize, f64)> {
+    (0..cat.units().len()).map(|i| (i, convert(cat, unit, i, value, css))).filter(|(_, x)| x.is_finite()).collect()
+}
+
+/// The "all units" table as tab-separated text: value, symbol, name (one unit per line).
+pub fn rows_tsv(cat: Cat, rows: &[(usize, f64)], dp: usize, name: impl Fn(&'static str) -> String) -> String {
+    rows.iter().map(|&(i, x)| format!("{}\t{}\t{}", fmt_num(x, dp, Group::None), cat.units()[i].sym, name(cat.units()[i].name))).collect::<Vec<_>>().join("\n")
+}
+
+// ---- pinned conversions and the quick-box history ----
+
+/// The most conversions that can be pinned.
+pub const MAX_PINS: usize = 12;
+/// How many quick-box entries the history keeps.
+pub const MAX_HISTORY: usize = 10;
+
+/// A pinned conversion: always shown at the top, with its own value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    pub cat: Cat,
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
+}
+
+impl Pin {
+    /// The value converted, or None when the text is not a number.
+    pub fn result(&self, css: &CssCtx) -> Option<f64> {
+        parse_number(&self.text).map(|v| convert(self.cat, self.from, self.to, v, css)).filter(|x| x.is_finite())
+    }
+
+    fn same(&self, o: &Pin) -> bool {
+        self.cat == o.cat && self.from == o.from && self.to == o.to
+    }
+}
+
+/// Pins `pin` first unless the same conversion is already pinned (or it converts a unit into
+/// itself); at most `MAX_PINS` are kept. True when it was added.
+pub fn add_pin(pins: &mut Vec<Pin>, pin: Pin) -> bool {
+    if pin.from == pin.to || pins.iter().any(|p| p.same(&pin)) {
+        return false;
+    }
+    pins.insert(0, pin);
+    pins.truncate(MAX_PINS);
+    true
+}
+
+/// Puts `entry` first in the quick-box history (no repeats, at most `MAX_HISTORY`).
+pub fn push_history(list: &mut Vec<String>, entry: &str) {
+    let e = entry.trim();
+    if e.is_empty() {
+        return;
+    }
+    list.retain(|x| x != e);
+    list.insert(0, e.to_string());
+    list.truncate(MAX_HISTORY);
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct SavedPin {
+    cat: String,
+    from: String,
+    to: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn pin_to_saved(p: &Pin) -> SavedPin {
+    SavedPin { cat: p.cat.key().into(), from: p.cat.units()[p.from].sym.into(), to: p.cat.units()[p.to].sym.into(), value: p.text.clone() }
+}
+
+/// None when the category or a unit no longer exists.
+fn pin_from_saved(s: &SavedPin) -> Option<Pin> {
+    let cat = Cat::from_key(&s.cat)?;
+    Some(Pin { cat, from: cat.index_of(&s.from)?, to: cat.index_of(&s.to)?, text: s.value.clone() })
+}
+
 // ==== persistence (native-tb-units.json) ====
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -845,6 +926,10 @@ struct Saved {
     css: CssCtx,
     #[serde(default)]
     download: Option<SavedDownload>,
+    #[serde(default)]
+    pins: Vec<SavedPin>,
+    #[serde(default)]
+    history: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -861,7 +946,7 @@ fn default_dp() -> usize {
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { category: String::new(), values: BTreeMap::new(), precision: default_dp(), grouping: String::new(), css: CssCtx::default(), download: None }
+        Saved { category: String::new(), values: BTreeMap::new(), precision: default_dp(), grouping: String::new(), css: CssCtx::default(), download: None, pins: Vec::new(), history: Vec::new() }
     }
 }
 
@@ -932,6 +1017,12 @@ pub struct State {
     dirty: Option<Instant>,
     /// Focus this row's field next frame (after "open in table").
     focus_row: Option<usize>,
+    /// Pinned conversions, newest first.
+    pins: Vec<Pin>,
+    /// Quick-box entries used before, newest first.
+    history: Vec<String>,
+    /// Focus the quick box next frame (Ctrl+K).
+    focus_quick: bool,
 }
 
 impl Default for State {
@@ -970,6 +1061,9 @@ impl Default for State {
             dl_rate_unit,
             dirty: None,
             focus_row: None,
+            pins: saved.pins.iter().filter_map(pin_from_saved).take(MAX_PINS).collect(),
+            history: saved.history.iter().take(MAX_HISTORY).cloned().collect(),
+            focus_quick: false,
         }
     }
 }
@@ -1052,7 +1146,21 @@ impl State {
                 rate: self.dl_rate.clone(),
                 rate_unit: Cat::Rate.units()[self.dl_rate_unit].sym.to_string(),
             }),
+            pins: self.pins.iter().map(pin_to_saved).collect(),
+            history: self.history.clone(),
         });
+    }
+
+    /// Pins a conversion and says so.
+    fn pin(&mut self, ctx: &egui::Context, pin: Pin) {
+        let (cat, from, to) = (pin.cat, pin.from, pin.to);
+        let label = format!("{} → {}", cat.units()[from].sym, cat.units()[to].sym);
+        if add_pin(&mut self.pins, pin) {
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã ghim {label}")));
+            self.touch();
+        } else {
+            kit::toast(ctx, kit::Kind::Info, tf(format!("{label} đã được ghim")));
+        }
     }
 
     fn fmt(&self, x: f64) -> String {
@@ -1066,6 +1174,8 @@ impl State {
 
     /// Puts a quick-box result into the table (and the download card).
     fn apply_quick(&mut self, q: &Quick) {
+        let entry = self.quick.clone();
+        push_history(&mut self.history, &entry);
         match *q {
             Quick::Convert { cat, from, value, to, .. } => {
                 self.cat = cat;
@@ -1137,6 +1247,10 @@ impl State {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let result = quick(&self.quick, &self.css);
+        // Ctrl+K jumps to the quick box from anywhere on the page.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.focus_quick = true;
+        }
         kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1144,20 +1258,61 @@ impl State {
                 let w = (ui.available_width() * 0.45).clamp(200.0, 380.0);
                 let bad = matches!(result, Some(Err(_)));
                 let r = field(ui, p, "tbu-quick", &mut self.quick, w, t("Đổi nhanh: 5 GiB in MB · 72 F to C · 1.5h in min"), bad, false);
-                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps. Enter để mở trong bảng, Esc để xoá."));
+                if std::mem::take(&mut self.focus_quick) {
+                    r.request_focus();
+                }
+                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô"));
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.quick.clear();
                 }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let (enter, cmd) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command));
+                let enter = enter && r.lost_focus();
+                if !self.history.is_empty() {
+                    let h = kit::icon_btn(ui, p, "history", t("Phép đổi đã dùng"));
+                    let mut pick: Option<String> = None;
+                    let mut clear = false;
+                    egui::Popup::menu(&h).show(|ui| {
+                        ui.set_min_width(220.0);
+                        for e in &self.history {
+                            if ui.button(RichText::new(e).monospace()).clicked() {
+                                pick = Some(e.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(t("Xoá lịch sử")).clicked() {
+                            clear = true;
+                        }
+                    });
+                    if let Some(e) = pick {
+                        self.quick = e;
+                        self.focus_quick = true;
+                    }
+                    if clear {
+                        self.history.clear();
+                        self.touch();
+                    }
+                }
                 match &result {
                     Some(Ok(q)) => {
                         let (text, copy_text) = self.quick_text(q);
                         ui.label(RichText::new(&text).monospace().size(12.5).color(p.accent));
                         if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
+                            let entry = self.quick.clone();
+                            push_history(&mut self.history, &entry);
+                            self.touch();
                             copy(&ctx, copy_text);
                         }
+                        if let Quick::Convert { cat, from, to, value, .. } = *q {
+                            let pin = kit::icon_btn(ui, p, "pin", t("Ghim phép đổi này lên đầu trang (Ctrl+Enter)"));
+                            if pin.clicked() || (enter && cmd) {
+                                let entry = self.quick.clone();
+                                push_history(&mut self.history, &entry);
+                                let text = self.raw(value);
+                                self.pin(&ctx, Pin { cat, from, to, text });
+                            }
+                        }
                         let open = kit::btn(ui, p, "table", t("Mở trong bảng")).on_hover_text(t("Đưa giá trị này vào bảng đổi đơn vị (Enter)"));
-                        if open.clicked() || enter {
+                        if open.clicked() || (enter && !cmd) {
                             let q = q.clone();
                             self.apply_quick(&q);
                         }
@@ -1231,11 +1386,20 @@ impl State {
                     });
                     ui.add_space(10.0);
                 }
+                self.pins_ui(ui, p);
                 let cat = self.cat;
                 ui.horizontal(|ui| {
                     crate::icons::show(ui, cat.icon(), 18.0, p.accent);
                     ui.label(RichText::new(t(cat.name())).family(crate::theme::semibold()).size(16.0).color(p.fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let src = self.src.get(&cat).cloned();
+                        if let Some(v) = src.as_ref().and_then(|s| parse_number(&s.text).map(|v| (s.unit, v))) {
+                            if kit::btn(ui, p, "copy", t("Sao chép bảng")).on_hover_text(t("Sao chép giá trị ở mọi đơn vị (dạng TSV, dán được vào bảng tính)")).clicked() {
+                                let rows = all_rows(cat, v.0, v.1, &self.css);
+                                ui.ctx().copy_text(rows_tsv(cat, &rows, self.dp, |n| t(n).to_string()));
+                                kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", rows.len())));
+                            }
+                        }
                         if kit::btn(ui, p, "refresh", t("Đặt lại")).on_hover_text(t("Đưa loại này về giá trị mặc định")).clicked() {
                             let (sym, val) = cat.default_value();
                             self.src.insert(cat, Source { unit: cat.index_of(sym).unwrap_or(0), text: val.to_string() });
@@ -1299,6 +1463,7 @@ impl State {
         let base = src_value.map(|v| to_base(cat, src.unit, v, &self.css));
         let focus_row = self.focus_row.take();
         let mut new_src: Option<Source> = None;
+        let mut new_pin: Option<Pin> = None;
 
         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1318,7 +1483,7 @@ impl State {
                     let w = ui.available_width();
                     let name_w = (w * 0.34).clamp(72.0, 220.0);
                     let sym_w = 62.0;
-                    let field_w = (w - name_w - sym_w - 24.0 - sp * 3.0).max(60.0);
+                    let field_w = (w - name_w - sym_w - 48.0 - sp * 4.0).max(60.0);
                     let (nr, _) = ui.allocate_exact_size(vec2(name_w, 30.0), Sense::hover());
                     let name = t(un.name);
                     let shown = kit::elide(ui, name, name_w - 4.0, 13.0);
@@ -1338,6 +1503,14 @@ impl State {
                     }
                     let (sr, _) = ui.allocate_exact_size(vec2(sym_w, 30.0), Sense::hover());
                     ui.painter().text(egui::pos2(sr.left() + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, un.sym, egui::FontId::monospace(12.5), if is_src { p.accent } else { p.fg3 });
+                    if is_src {
+                        ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                    } else {
+                        let tip = tf(format!("Ghim phép đổi {} → {}", units[src.unit].sym, un.sym));
+                        if kit::icon_btn(ui, p, "pin", &tip).clicked() {
+                            new_pin = Some(Pin { cat, from: src.unit, to: i, text: src.text.clone() });
+                        }
+                    }
                     let tip = t("Sao chép số (Shift: kèm đơn vị)");
                     let c = kit::icon_btn(ui, p, "copy", tip);
                     if c.clicked() {
@@ -1366,6 +1539,98 @@ impl State {
         if let Some(s) = new_src {
             self.src.insert(cat, s);
             self.touch();
+        }
+        if let Some(pin) = new_pin {
+            let ctx = ui.ctx().clone();
+            self.pin(&ctx, pin);
+        }
+    }
+
+    /// The pinned conversions, each with its own value, above the category.
+    fn pins_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.pins.is_empty() {
+            return;
+        }
+        enum Act {
+            Swap(usize),
+            Open(usize),
+            Unpin(usize),
+            Up(usize),
+        }
+        let mut act: Option<Act> = None;
+        let mut changed = false;
+        let css = self.css;
+        let (dp, group) = (self.dp, self.group);
+        let title = tf(format!("Đã ghim ({})", self.pins.len()));
+        card(ui, p, &title, |ui| {
+            let n = self.pins.len();
+            for (k, pin) in self.pins.iter_mut().enumerate() {
+                let units = pin.cat.units();
+                let res = pin.result(&css);
+                let bad = !pin.text.trim().is_empty() && res.is_none();
+                ui.horizontal(|ui| {
+                    let r = field(ui, p, ("tbu-pin", k), &mut pin.text, 110.0, "0", bad, false);
+                    changed |= r.changed();
+                    ui.label(RichText::new(units[pin.from].sym).monospace().size(12.5).color(p.fg3));
+                    ui.label(RichText::new("=").color(p.fg3));
+                    let shown = res.map(|x| fmt_num(x, dp, group)).unwrap_or_else(|| "—".into());
+                    ui.add(egui::Label::new(RichText::new(&shown).monospace().size(13.0).color(p.accent)).selectable(true));
+                    ui.label(RichText::new(units[pin.to].sym).monospace().size(12.5).color(p.fg2));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::icon_btn(ui, p, "close", t("Bỏ ghim")).clicked() {
+                            act = Some(Act::Unpin(k));
+                        }
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
+                            if let Some(x) = res {
+                                copy(ui.ctx(), fmt_num(x, dp, Group::None));
+                            }
+                        }
+                        if kit::icon_btn(ui, p, "table", t("Mở trong bảng")).clicked() {
+                            act = Some(Act::Open(k));
+                        }
+                        if kit::icon_btn(ui, p, "swap", t("Đảo chiều")).clicked() {
+                            act = Some(Act::Swap(k));
+                        }
+                        if k > 0 && kit::icon_btn(ui, p, "arrow-up", t("Đưa lên trên")).clicked() {
+                            act = Some(Act::Up(k));
+                        }
+                        ui.label(RichText::new(t(pin.cat.name())).size(11.5).color(p.fg3));
+                    });
+                });
+                if k + 1 < n {
+                    ui.add_space(2.0);
+                }
+            }
+        });
+        if changed {
+            self.touch();
+        }
+        match act {
+            Some(Act::Swap(k)) => {
+                let pin = &mut self.pins[k];
+                let res = pin.result(&css);
+                std::mem::swap(&mut pin.from, &mut pin.to);
+                if let Some(x) = res {
+                    pin.text = fmt_num(x, dp, Group::None);
+                }
+                self.touch();
+            }
+            Some(Act::Open(k)) => {
+                let pin = self.pins[k].clone();
+                self.cat = pin.cat;
+                self.src.insert(pin.cat, Source { unit: pin.from, text: pin.text });
+                self.focus_row = Some(pin.to);
+                self.touch();
+            }
+            Some(Act::Unpin(k)) => {
+                self.pins.remove(k);
+                self.touch();
+            }
+            Some(Act::Up(k)) => {
+                self.pins.swap(k, k - 1);
+                self.touch();
+            }
+            None => {}
         }
     }
 
@@ -1741,5 +2006,80 @@ mod tests {
         let partial: Saved = serde_json::from_str("{\"category\":\"css\"}").unwrap();
         assert_eq!(partial.precision, 6);
         assert_eq!(partial.css, CssCtx::default());
+        assert!(partial.pins.is_empty() && partial.history.is_empty());
+    }
+
+    fn pin(cat: Cat, a: &str, b: &str, v: &str) -> Pin {
+        Pin { cat, from: idx(cat, a), to: idx(cat, b), text: v.into() }
+    }
+
+    #[test]
+    fn pins_dedupe_and_cap() {
+        let mut pins = Vec::new();
+        assert!(add_pin(&mut pins, pin(Cat::Data, "GiB", "MB", "5")));
+        // The same conversion again, whatever its value, is not pinned twice.
+        assert!(!add_pin(&mut pins, pin(Cat::Data, "GiB", "MB", "7")));
+        // The other direction is another conversion.
+        assert!(add_pin(&mut pins, pin(Cat::Data, "MB", "GiB", "5")));
+        // A unit into itself is not worth pinning.
+        assert!(!add_pin(&mut pins, pin(Cat::Data, "MB", "MB", "1")));
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].cat.units()[pins[0].from].sym, "MB");
+        let len = Cat::Length.units().len();
+        for a in 0..len {
+            for b in 0..len {
+                add_pin(&mut pins, Pin { cat: Cat::Length, from: a, to: b, text: "1".into() });
+            }
+        }
+        assert_eq!(pins.len(), MAX_PINS);
+    }
+
+    #[test]
+    fn pin_results_and_saving() {
+        let p = pin(Cat::Temp, "°F", "°C", "72");
+        assert!(close(p.result(&css()).unwrap(), 200.0 / 9.0));
+        assert_eq!(pin(Cat::Temp, "°F", "°C", "abc").result(&css()), None);
+        assert_eq!(pin(Cat::Temp, "°F", "°C", "").result(&css()), None);
+        let s = pin_to_saved(&p);
+        assert_eq!((s.cat.as_str(), s.from.as_str(), s.to.as_str(), s.value.as_str()), ("temp", "°F", "°C", "72"));
+        assert_eq!(pin_from_saved(&s), Some(p));
+        // A unit that no longer exists drops the pin instead of panicking.
+        assert_eq!(pin_from_saved(&SavedPin { cat: "temp".into(), from: "°X".into(), to: "°C".into(), value: "1".into() }), None);
+        assert_eq!(pin_from_saved(&SavedPin { cat: "nope".into(), from: "m".into(), to: "km".into(), value: "1".into() }), None);
+        let mut saved = Saved::default();
+        saved.pins.push(s);
+        saved.history.push("5 GiB in MB".into());
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.pins, saved.pins);
+        assert_eq!(back.history, saved.history);
+    }
+
+    #[test]
+    fn history_list() {
+        let mut h = Vec::new();
+        for i in 0..15 {
+            push_history(&mut h, &format!("{i} m in ft"));
+        }
+        push_history(&mut h, " 7 m in ft ");
+        push_history(&mut h, "   ");
+        assert_eq!(h.len(), MAX_HISTORY);
+        assert_eq!(h[0], "7 m in ft");
+        assert_eq!(h.iter().filter(|x| *x == "7 m in ft").count(), 1);
+    }
+
+    #[test]
+    fn all_units_table() {
+        let c = css();
+        let rows = all_rows(Cat::Data, idx(Cat::Data, "GiB"), 1.0, &c);
+        assert_eq!(rows.len(), Cat::Data.units().len());
+        let mib = rows.iter().find(|r| r.0 == idx(Cat::Data, "MiB")).unwrap();
+        assert!(close(mib.1, 1024.0));
+        let tsv = rows_tsv(Cat::Data, &rows, 6, |n| n.to_string());
+        assert_eq!(tsv.lines().count(), rows.len());
+        assert!(tsv.lines().any(|l| l == "1024\tMiB\tMebibyte"));
+        assert!(tsv.lines().any(|l| l == "1073741824\tB\tByte"));
+        // Temperatures convert with offsets, not factors.
+        let rows = all_rows(Cat::Temp, idx(Cat::Temp, "°C"), 100.0, &c);
+        assert!(rows.iter().any(|r| r.0 == idx(Cat::Temp, "°F") && close(r.1, 212.0)));
     }
 }

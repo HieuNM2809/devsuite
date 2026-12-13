@@ -1,8 +1,10 @@
 //! Toolbox page "Mạng": an IPv4 / IPv6 subnet calculator (network, broadcast, host range, masks,
 //! bits, contains-check, split, address class), a DNS lookup (A / AAAA through the system
 //! resolver), a TCP port check (only when asked, at most 1024 ports, 32 at a time) and this PC's
-//! network adapters. Lookups, checks and the adapter list run on worker threads; recent inputs are
-//! kept in native-tb-net.json.
+//! network adapters. Also, all local: merging networks / ranges into the fewest CIDR blocks (and
+//! the smallest supernet), a URL inspector (parts, IDN / Punycode, disguised IPs, user@host and
+//! homograph tricks) and an HTTP status code reference. Lookups, checks and the adapter list run
+//! on worker threads, only on an explicit click; recent inputs are kept in native-tb-net.json.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -527,6 +529,592 @@ pub fn service(port: u16) -> &'static str {
 
 const COMMON_PORTS: &str = "21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 1433, 3306, 3389, 5432, 5672, 6379, 8080, 8443, 9200, 27017";
 
+// ---------- merging networks ----------
+
+const MERGE_SAMPLE: &str = "10.0.0.0/25\n10.0.0.128/25\n10.0.1.0/24\n10.0.1.77\n192.168.1.10 - 192.168.1.20\n2001:db8::/33\n2001:db8:8000::/33";
+
+/// Links the URL tab offers as examples (each shows a different warning).
+const URL_EXAMPLES: [&str; 3] = ["https://paypal.com@203.0.113.7/login", "http://0x7f.1:8080/admin", "https://gооgle.com/"];
+
+/// The fewest CIDR blocks that cover exactly the addresses `start..=end` (both of one family).
+pub fn range_to_cidrs(start: u128, end: u128, v6: bool) -> Vec<Net> {
+    let w: u32 = if v6 { 128 } else { 32 };
+    let mut out = Vec::new();
+    if start > end {
+        return out;
+    }
+    let last_of = |cur: u128, b: u32| if b >= 128 { u128::MAX } else { cur + ((1u128 << b) - 1) };
+    let mut cur = start;
+    loop {
+        // The biggest block aligned at `cur` that does not run past `end`.
+        let mut b = if cur == 0 { w } else { cur.trailing_zeros().min(w) };
+        while last_of(cur, b) > end {
+            b -= 1;
+        }
+        let last = last_of(cur, b);
+        out.push(Net { addr: u128_to_ip(cur, v6), prefix: (w - b) as u8 });
+        if last >= end {
+            break;
+        }
+        cur = last + 1;
+    }
+    out
+}
+
+fn net_range(n: &Net) -> (u128, u128) {
+    (ip_to_u128(n.network()), ip_to_u128(n.last()))
+}
+
+/// Merges networks into the fewest CIDR blocks covering the same addresses: overlaps and
+/// repeats drop out, neighbours join ("10.0.0.0/25" + "10.0.0.128/25" = "10.0.0.0/24").
+/// IPv4 comes first, then IPv6, each sorted.
+pub fn merge_nets(nets: &[Net]) -> Vec<Net> {
+    let mut out = Vec::new();
+    for v6 in [false, true] {
+        let mut ranges: Vec<(u128, u128)> = nets.iter().filter(|n| n.v6() == v6).map(net_range).collect();
+        ranges.sort();
+        let mut merged: Vec<(u128, u128)> = Vec::new();
+        for (a, b) in ranges {
+            match merged.last_mut() {
+                // Overlapping or touching (b + 1 == a) ranges join.
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        for (a, b) in merged {
+            out.extend(range_to_cidrs(a, b, v6));
+        }
+    }
+    out
+}
+
+/// The smallest single network containing all of `nets` (one family only), or None.
+pub fn supernet(nets: &[Net]) -> Option<Net> {
+    let first = nets.first()?;
+    let v6 = first.v6();
+    if nets.iter().any(|n| n.v6() != v6) {
+        return None;
+    }
+    let lo = nets.iter().map(|n| net_range(n).0).min()?;
+    let hi = nets.iter().map(|n| net_range(n).1).max()?;
+    let w = if v6 { 128u32 } else { 32 };
+    let common = (lo ^ hi).leading_zeros().saturating_sub(128 - w).min(w);
+    let n = Net { addr: u128_to_ip(lo, v6), prefix: common as u8 };
+    Some(Net { addr: n.network(), prefix: n.prefix })
+}
+
+/// Reads a list of networks, one per line or separated by commas / semicolons: CIDR blocks,
+/// bare addresses, masks ("10.0.0.0 255.0.0.0") and ranges ("10.0.0.1 - 10.0.0.9", turned
+/// into blocks). Gives the networks and one error per line it could not read.
+pub fn parse_net_list(text: &str) -> (Vec<Net>, Vec<String>) {
+    let mut nets = Vec::new();
+    let mut errs = Vec::new();
+    for item in text.split(['\n', ',', ';']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        if let Some((a, b)) = item.split_once(" - ").or_else(|| item.split_once('–')).or_else(|| if item.contains('/') { None } else { item.split_once('-') }) {
+            match (parse_ip(a), parse_ip(b)) {
+                (Ok(x), Ok(y)) if x.is_ipv4() == y.is_ipv4() => {
+                    let (s, e) = (ip_to_u128(x), ip_to_u128(y));
+                    if s > e {
+                        errs.push(tf(format!("{item}: địa chỉ đầu lớn hơn địa chỉ cuối")));
+                    } else {
+                        nets.extend(range_to_cidrs(s, e, x.is_ipv6()));
+                    }
+                }
+                (Ok(_), Ok(_)) => errs.push(tf(format!("{item}: hai đầu khác họ địa chỉ (IPv4 / IPv6)"))),
+                (Err(e), _) | (_, Err(e)) => errs.push(format!("{item}: {e}")),
+            }
+            continue;
+        }
+        match parse_net(item) {
+            Ok(n) => nets.push(Net { addr: n.network(), prefix: n.prefix }),
+            Err(e) => errs.push(format!("{item}: {e}")),
+        }
+    }
+    (nets, errs)
+}
+
+/// How many addresses `nets` cover, per family (IPv4, IPv6); None when it passes u128.
+pub fn address_total(nets: &[Net], v6: bool) -> Option<u128> {
+    nets.iter().filter(|n| n.v6() == v6).try_fold(0u128, |acc, n| acc.checked_add(n.total()?))
+}
+
+// ---------- HTTP status codes ----------
+
+/// One HTTP status code: number, reason phrase, what it means (Vietnamese, through `t`).
+pub struct HttpStatus {
+    pub code: u16,
+    pub reason: &'static str,
+    pub desc: &'static str,
+}
+
+const fn hs(code: u16, reason: &'static str, desc: &'static str) -> HttpStatus {
+    HttpStatus { code, reason, desc }
+}
+
+pub static HTTP_STATUS: &[HttpStatus] = &[
+    hs(100, "Continue", "Máy chủ đã nhận phần đầu yêu cầu, client gửi tiếp phần thân"),
+    hs(101, "Switching Protocols", "Đổi giao thức theo yêu cầu Upgrade, ví dụ sang WebSocket"),
+    hs(103, "Early Hints", "Gợi ý sớm tài nguyên cần tải trước khi có phản hồi chính"),
+    hs(200, "OK", "Thành công"),
+    hs(201, "Created", "Đã tạo tài nguyên mới (thường kèm header Location)"),
+    hs(202, "Accepted", "Đã nhận yêu cầu, sẽ xử lý sau (bất đồng bộ)"),
+    hs(204, "No Content", "Thành công, không có nội dung trả về"),
+    hs(206, "Partial Content", "Trả về một phần nội dung theo header Range"),
+    hs(301, "Moved Permanently", "Chuyển hẳn sang URL khác; trình duyệt và máy tìm kiếm ghi nhớ"),
+    hs(302, "Found", "Chuyển tạm sang URL khác"),
+    hs(303, "See Other", "Xem kết quả ở URL khác bằng GET (sau khi gửi form)"),
+    hs(304, "Not Modified", "Nội dung không đổi, dùng bản trong bộ nhớ đệm"),
+    hs(307, "Temporary Redirect", "Chuyển tạm, giữ nguyên phương thức và thân yêu cầu"),
+    hs(308, "Permanent Redirect", "Chuyển hẳn, giữ nguyên phương thức và thân yêu cầu"),
+    hs(400, "Bad Request", "Yêu cầu sai cú pháp hoặc dữ liệu không hợp lệ"),
+    hs(401, "Unauthorized", "Chưa xác thực: thiếu hoặc sai thông tin đăng nhập / token"),
+    hs(402, "Payment Required", "Cần thanh toán (ít dùng)"),
+    hs(403, "Forbidden", "Đã biết bạn là ai nhưng không có quyền truy cập"),
+    hs(404, "Not Found", "Không tìm thấy tài nguyên"),
+    hs(405, "Method Not Allowed", "Phương thức HTTP không được phép cho URL này"),
+    hs(406, "Not Acceptable", "Không có định dạng nào khớp header Accept"),
+    hs(407, "Proxy Authentication Required", "Proxy yêu cầu xác thực"),
+    hs(408, "Request Timeout", "Client gửi yêu cầu quá chậm, máy chủ ngừng chờ"),
+    hs(409, "Conflict", "Xung đột với trạng thái hiện tại (trùng, sửa đồng thời)"),
+    hs(410, "Gone", "Tài nguyên đã bị xoá vĩnh viễn"),
+    hs(411, "Length Required", "Thiếu header Content-Length"),
+    hs(412, "Precondition Failed", "Điều kiện If-Match / If-Unmodified-Since không thoả"),
+    hs(413, "Content Too Large", "Thân yêu cầu quá lớn"),
+    hs(414, "URI Too Long", "URL quá dài"),
+    hs(415, "Unsupported Media Type", "Content-Type của thân yêu cầu không được hỗ trợ"),
+    hs(416, "Range Not Satisfiable", "Khoảng Range yêu cầu nằm ngoài nội dung"),
+    hs(417, "Expectation Failed", "Không đáp ứng được header Expect"),
+    hs(418, "I'm a teapot", "Ấm trà không pha cà phê (trò đùa RFC 2324)"),
+    hs(421, "Misdirected Request", "Yêu cầu gửi nhầm máy chủ (thường do dùng chung kết nối TLS)"),
+    hs(422, "Unprocessable Content", "Đúng cú pháp nhưng dữ liệu không hợp lệ (lỗi kiểm tra)"),
+    hs(423, "Locked", "Tài nguyên đang bị khoá (WebDAV)"),
+    hs(425, "Too Early", "Máy chủ không muốn xử lý yêu cầu có thể bị phát lại"),
+    hs(426, "Upgrade Required", "Phải đổi sang giao thức khác"),
+    hs(428, "Precondition Required", "Máy chủ yêu cầu gửi kèm điều kiện (If-Match)"),
+    hs(429, "Too Many Requests", "Gửi quá nhiều yêu cầu, bị giới hạn tốc độ (xem Retry-After)"),
+    hs(431, "Request Header Fields Too Large", "Header quá lớn (thường do cookie)"),
+    hs(451, "Unavailable For Legal Reasons", "Bị chặn vì lý do pháp lý"),
+    hs(499, "Client Closed Request", "Client đóng kết nối trước khi có phản hồi (nginx, không chuẩn)"),
+    hs(500, "Internal Server Error", "Lỗi trong máy chủ, xem log phía máy chủ"),
+    hs(501, "Not Implemented", "Máy chủ không hỗ trợ chức năng này"),
+    hs(502, "Bad Gateway", "Proxy / cổng nhận phản hồi lỗi từ máy chủ phía sau"),
+    hs(503, "Service Unavailable", "Máy chủ quá tải hoặc đang bảo trì (xem Retry-After)"),
+    hs(504, "Gateway Timeout", "Proxy / cổng chờ máy chủ phía sau quá lâu"),
+    hs(505, "HTTP Version Not Supported", "Phiên bản HTTP không được hỗ trợ"),
+    hs(507, "Insufficient Storage", "Máy chủ hết chỗ lưu (WebDAV)"),
+    hs(508, "Loop Detected", "Phát hiện vòng lặp khi xử lý (WebDAV)"),
+    hs(511, "Network Authentication Required", "Cần đăng nhập mạng (captive portal, Wi-Fi khách sạn)"),
+];
+
+/// The class of a status code, for the group headers.
+pub fn http_class(code: u16) -> &'static str {
+    match code / 100 {
+        1 => "1xx · Thông tin",
+        2 => "2xx · Thành công",
+        3 => "3xx · Chuyển hướng",
+        4 => "4xx · Lỗi phía client",
+        _ => "5xx · Lỗi phía máy chủ",
+    }
+}
+
+/// The status codes matching `q`: a code or its start ("40", "4xx"), or words found in the
+/// reason phrase or in the description as shown (`desc` translates it). Empty `q`: all.
+pub fn http_search(q: &str, desc: impl Fn(&'static str) -> String) -> Vec<&'static HttpStatus> {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return HTTP_STATUS.iter().collect();
+    }
+    let digits = q.trim_end_matches('x');
+    if !digits.is_empty() && digits.len() <= 3 && digits.chars().all(|c| c.is_ascii_digit()) {
+        return HTTP_STATUS.iter().filter(|s| s.code.to_string().starts_with(digits)).collect();
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    HTTP_STATUS
+        .iter()
+        .filter(|s| {
+            let hay = format!("{} {} {}", s.code, s.reason.to_lowercase(), desc(s.desc).to_lowercase());
+            terms.iter().all(|t| hay.contains(t))
+        })
+        .collect()
+}
+
+// ---------- URL and host checks (local only, no network) ----------
+
+/// How a URL check reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Ok,
+    Info,
+    Warn,
+    Bad,
+}
+
+/// A URL taken apart.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct UrlParts {
+    /// Lowercase, without "://"; empty when none was typed.
+    pub scheme: String,
+    pub user: String,
+    pub has_password: bool,
+    pub host: String,
+    pub port: Option<u16>,
+    pub path: String,
+    /// The query, decoded, in order.
+    pub query: Vec<(String, String)>,
+    pub fragment: String,
+}
+
+/// The port a scheme uses when none is written.
+pub fn default_port(scheme: &str) -> Option<u16> {
+    Some(match scheme {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        "ftp" => 21,
+        "ssh" | "sftp" => 22,
+        "smtp" => 25,
+        "ldap" => 389,
+        "ldaps" => 636,
+        "postgres" | "postgresql" => 5432,
+        "mysql" => 3306,
+        "redis" => 6379,
+        "rediss" => 6380,
+        "mongodb" => 27017,
+        "amqp" => 5672,
+        "amqps" => 5671,
+        _ => return None,
+    })
+}
+
+/// Decodes %XX escapes (and "+" as a space when `plus`); bad escapes stay as they are.
+pub fn percent_decode(s: &str, plus: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if plus && b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Takes a URL apart without touching the network. A missing scheme is allowed ("example.com/a").
+pub fn parse_url(input: &str) -> Result<UrlParts, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(t("Nhập một URL hoặc tên máy").to_string());
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(t("URL có ký tự điều khiển (xuống dòng, tab…)").to_string());
+    }
+    let mut u = UrlParts::default();
+    let mut rest = s;
+    if let Some(i) = rest.find("://") {
+        let sc = &rest[..i];
+        if sc.is_empty() || !sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !sc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return Err(tf(format!("'{sc}' không phải scheme hợp lệ")));
+        }
+        u.scheme = sc.to_ascii_lowercase();
+        rest = &rest[i + 3..];
+    }
+    if let Some(i) = rest.find('#') {
+        u.fragment = percent_decode(&rest[i + 1..], false);
+        rest = &rest[..i];
+    }
+    if let Some(i) = rest.find('?') {
+        for pair in rest[i + 1..].split('&').filter(|x| !x.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            u.query.push((percent_decode(k, true), percent_decode(v, true)));
+        }
+        rest = &rest[..i];
+    }
+    let (auth, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    u.path = path.to_string();
+    let mut hostport = auth;
+    if let Some((info, h)) = auth.rsplit_once('@') {
+        let (user, pass) = match info.split_once(':') {
+            Some((a, _)) => (a, true),
+            None => (info, false),
+        };
+        u.user = percent_decode(user, false);
+        u.has_password = pass;
+        hostport = h;
+    }
+    if let Some(r) = hostport.strip_prefix('[') {
+        let (h, tail) = r.split_once(']').ok_or_else(|| t("Thiếu dấu ] sau địa chỉ IPv6").to_string())?;
+        u.host = h.to_string();
+        if let Some(p) = tail.strip_prefix(':') {
+            u.port = Some(p.parse().map_err(|_| tf(format!("'{p}' không phải cổng hợp lệ")))?);
+        } else if !tail.is_empty() {
+            return Err(tf(format!("Thừa '{tail}' sau địa chỉ IPv6")));
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => {
+                u.host = h.to_string();
+                if !p.is_empty() {
+                    u.port = Some(p.parse().map_err(|_| tf(format!("'{p}' không phải cổng hợp lệ")))?);
+                }
+            }
+            Some(_) => u.host = hostport.to_string(),
+            None => u.host = hostport.to_string(),
+        }
+    }
+    u.host = percent_decode(&u.host, false).trim_end_matches('.').to_lowercase();
+    if u.host.is_empty() {
+        return Err(t("URL không có tên máy").to_string());
+    }
+    Ok(u)
+}
+
+/// Reads hosts written as one number or with hex / octal parts, as browsers and `inet_aton` do:
+/// "3232235777", "0x7f.1", "0177.0.0.1". None for a normal dotted address or a name.
+pub fn obfuscated_v4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|x| x.is_empty()) {
+        return None;
+    }
+    let num = |x: &str| -> Option<u64> {
+        let l = x.to_ascii_lowercase();
+        if let Some(h) = l.strip_prefix("0x") {
+            if h.is_empty() { Some(0) } else { u64::from_str_radix(h, 16).ok() }
+        } else if l.len() > 1 && l.starts_with('0') {
+            u64::from_str_radix(&l[1..], 8).ok()
+        } else {
+            l.parse().ok()
+        }
+    };
+    let v: Vec<u64> = parts.iter().map(|x| num(x)).collect::<Option<_>>()?;
+    let plain = parts.len() == 4 && parts.iter().all(|x| x == &"0" || !x.starts_with('0')) && v.iter().all(|&x| x <= 255);
+    if plain {
+        return None;
+    }
+    let n = v.len();
+    let mut out: u64 = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if i + 1 < n {
+            if x > 255 {
+                return None;
+            }
+            out = out << 8 | x;
+        } else {
+            let bits = 8 * (4 - (n - 1)) as u32;
+            if x >= 1u64 << bits {
+                return None;
+            }
+            out = out << bits | x;
+        }
+    }
+    Some(Ipv4Addr::from(out as u32))
+}
+
+/// Punycode (RFC 3492) of one label, without the "xn--" prefix.
+pub fn punycode_encode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    fn adapt(mut delta: u32, num: u32, first: bool) -> u32 {
+        delta = if first { delta / 700 } else { delta / 2 };
+        delta += delta / num;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (BASE - TMIN + 1) * delta / (delta + 38)
+    }
+    fn digit(d: u32) -> char {
+        (if d < 26 { b'a' + d as u8 } else { b'0' + (d - 26) as u8 }) as char
+    }
+    let input: Vec<u32> = label.chars().map(|c| c as u32).collect();
+    let mut out: String = label.chars().filter(|c| c.is_ascii()).collect();
+    let b = out.len() as u32;
+    let mut h = b;
+    if b > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    while (h as usize) < input.len() {
+        let m = *input.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?;
+        n = m;
+        for &c in &input {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let tk = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias };
+                    if q < tk {
+                        break;
+                    }
+                    out.push(digit(tk + (q - tk) % (BASE - tk)));
+                    q = (q - tk) / (BASE - tk);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, h + 1, h == b);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
+}
+
+/// The ASCII ("xn--") form of a host name: each non-ASCII label in Punycode.
+pub fn host_to_ascii(host: &str) -> Option<String> {
+    host.split('.')
+        .map(|l| if l.is_ascii() { Some(l.to_string()) } else { punycode_encode(l).map(|p| format!("xn--{p}")) })
+        .collect::<Option<Vec<_>>>()
+        .map(|v| v.join("."))
+}
+
+/// The writing system of a letter, for the mixed-script check (None for digits, signs…).
+fn script_of(c: char) -> Option<&'static str> {
+    if !c.is_alphabetic() {
+        return None;
+    }
+    Some(match c as u32 {
+        0x0000..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF => "Latin",
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => "Greek",
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => "Cyrillic",
+        0x0530..=0x058F => "Armenian",
+        0x0590..=0x05FF => "Hebrew",
+        0x0600..=0x06FF | 0x0750..=0x077F => "Arabic",
+        0x0E00..=0x0E7F => "Thai",
+        0x3040..=0x30FF => "Kana",
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF => "Han",
+        0xAC00..=0xD7AF | 0x1100..=0x11FF => "Hangul",
+        0xFF00..=0xFFEF => "Fullwidth",
+        _ => "Other",
+    })
+}
+
+/// The scripts of the letters in `s`, in order of first use.
+pub fn scripts(s: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for c in s.chars() {
+        if let Some(sc) = script_of(c) {
+            if !out.contains(&sc) {
+                out.push(sc);
+            }
+        }
+    }
+    out
+}
+
+/// What the local checks of a URL found, worst first.
+pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
+    let mut out: Vec<(Level, String)> = Vec::new();
+    let host = u.host.as_str();
+    if !u.user.is_empty() || u.has_password {
+        out.push((Level::Warn, tf(format!("Có phần \"{}@\" trước tên máy: trình duyệt sẽ tới {host}, không phải {}. Đây là mẹo hay gặp trong link lừa đảo.", u.user, u.user))));
+    }
+    if u.has_password {
+        out.push((Level::Bad, t("URL chứa mật khẩu (user:pass@): ai thấy link cũng thấy mật khẩu").to_string()));
+    }
+    match u.scheme.as_str() {
+        "" => out.push((Level::Info, t("Không có scheme: trình duyệt thường tự thêm https://").to_string())),
+        "http" | "ws" | "ftp" => out.push((Level::Warn, tf(format!("{}:// không mã hoá: dữ liệu đi trên mạng ở dạng đọc được", u.scheme)))),
+        "https" | "wss" => out.push((Level::Ok, t("Kết nối mã hoá (TLS)").to_string())),
+        "javascript" | "data" | "vbscript" | "file" => out.push((Level::Bad, tf(format!("Scheme {}: có thể chạy mã hoặc mở tệp cục bộ", u.scheme)))),
+        _ => {}
+    }
+    if let (Some(p), Some(d)) = (u.port, default_port(&u.scheme)) {
+        if p == d {
+            out.push((Level::Info, tf(format!("Cổng {p} là cổng mặc định của {}, có thể bỏ", u.scheme))));
+        } else {
+            out.push((Level::Info, tf(format!("Cổng không mặc định: {p} (mặc định {d})"))));
+        }
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let c = classify(ip);
+        let lvl = if c.is_public() { Level::Info } else { Level::Warn };
+        out.push((lvl, tf(format!("Tên máy là địa chỉ IP: {}", c.label()))));
+    } else if let Some(ip) = obfuscated_v4(host) {
+        out.push((Level::Bad, tf(format!("Địa chỉ IP viết ngụy trang: {host} chính là {ip} ({})", classify(IpAddr::V4(ip)).label()))));
+    } else {
+        if !host.is_ascii() {
+            let sc = scripts(host);
+            let ascii = host_to_ascii(host).unwrap_or_default();
+            if sc.len() > 1 {
+                out.push((Level::Bad, tf(format!("Tên miền trộn nhiều hệ chữ ({}): dấu hiệu giả mạo tên miền (homograph). Dạng thật: {ascii}", sc.join(" + ")))));
+            } else {
+                out.push((Level::Info, tf(format!("Tên miền quốc tế (IDN), dạng ASCII: {ascii}"))));
+            }
+        }
+        if host.split('.').any(|l| l.starts_with("xn--")) {
+            out.push((Level::Info, t("Có nhãn Punycode (xn--): tên miền quốc tế đã mã hoá, hãy xem nó hiển thị thành chữ gì").to_string()));
+        }
+        let ascii = host_to_ascii(host).unwrap_or_else(|| host.to_string());
+        if ascii.len() > 253 {
+            out.push((Level::Bad, tf(format!("Tên máy dài {} ký tự, tối đa 253", ascii.len()))));
+        }
+        for l in ascii.split('.') {
+            if l.is_empty() {
+                out.push((Level::Bad, t("Có nhãn rỗng (hai dấu chấm liền nhau)").to_string()));
+                break;
+            }
+            if l.len() > 63 {
+                out.push((Level::Bad, tf(format!("Nhãn \"{l}\" dài {} ký tự, tối đa 63", l.len()))));
+            }
+            if l.starts_with('-') || l.ends_with('-') {
+                out.push((Level::Bad, tf(format!("Nhãn \"{l}\" không được bắt đầu hay kết thúc bằng dấu -"))));
+            }
+            if let Some(bad) = l.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_')) {
+                out.push((Level::Bad, tf(format!("Ký tự \"{bad}\" không hợp lệ trong tên máy"))));
+                break;
+            }
+        }
+        let tld = ascii.rsplit('.').next().unwrap_or("");
+        if !ascii.contains('.') {
+            let lvl = if host == "localhost" { Level::Info } else { Level::Warn };
+            let msg = if host == "localhost" { t("localhost: chính máy này (loopback)") } else { t("Tên không có dấu chấm: chỉ phân giải được trong mạng nội bộ hoặc tệp hosts") };
+            out.push((lvl, msg.to_string()));
+        } else if tld.chars().all(|c| c.is_ascii_digit()) {
+            out.push((Level::Bad, tf(format!("Đuôi tên miền \"{tld}\" toàn chữ số"))));
+        } else {
+            match tld {
+                "local" => out.push((Level::Info, t(".local: tên mDNS trong mạng nội bộ (Bonjour, Avahi)").to_string())),
+                "localhost" => out.push((Level::Info, t(".localhost: luôn trỏ về chính máy này").to_string())),
+                "test" | "example" | "invalid" => out.push((Level::Info, tf(format!(".{tld}: đuôi dành riêng (RFC 2606), không tồn tại trên Internet")))),
+                "internal" | "lan" | "home" | "corp" => out.push((Level::Info, tf(format!(".{tld}: đuôi dùng trong mạng nội bộ")))),
+                _ => {}
+            }
+        }
+        let depth = ascii.split('.').count();
+        if depth >= 5 {
+            out.push((Level::Warn, tf(format!("{depth} cấp tên miền: link lừa đảo hay giấu tên thật ở cuối (…{})", ascii.rsplitn(3, '.').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(".")))));
+        }
+    }
+    if u.path.contains("//") || u.path.contains("/../") || u.path.ends_with("/..") {
+        out.push((Level::Warn, t("Đường dẫn có // hoặc ../").to_string()));
+    }
+    let rank = |l: Level| match l {
+        Level::Bad => 0,
+        Level::Warn => 1,
+        Level::Info => 2,
+        Level::Ok => 3,
+    };
+    out.sort_by_key(|x| rank(x.0));
+    out
+}
+
 // ---------- saved inputs ----------
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
@@ -536,6 +1124,9 @@ enum Tab {
     Dns,
     Port,
     Local,
+    Merge,
+    Url,
+    Http,
 }
 
 /// What the page keeps between runs (native-tb-net.json).
@@ -555,6 +1146,10 @@ struct Saved {
     recent_dns: Vec<String>,
     recent_port_hosts: Vec<String>,
     recent_ports: Vec<String>,
+    /// The list on the merge tab.
+    merge: String,
+    url: String,
+    http_q: String,
 }
 
 impl Default for Saved {
@@ -573,6 +1168,9 @@ impl Default for Saved {
             recent_dns: Vec::new(),
             recent_port_hosts: Vec::new(),
             recent_ports: Vec::new(),
+            merge: String::new(),
+            url: String::new(),
+            http_q: String::new(),
         }
     }
 }
@@ -1086,10 +1684,29 @@ impl State {
             ui.add_space(3.0);
             egui::ScrollArea::horizontal().id_salt("tb-net-tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let items = [(Tab::Cidr, t("IP / CIDR")), (Tab::Dns, t("Tra DNS")), (Tab::Port, t("Kiểm tra cổng")), (Tab::Local, t("Máy này"))];
+                    let items = [
+                        (Tab::Cidr, t("IP / CIDR")),
+                        (Tab::Merge, t("Gộp mạng")),
+                        (Tab::Dns, t("Tra DNS")),
+                        (Tab::Port, t("Kiểm tra cổng")),
+                        (Tab::Url, t("Soi URL")),
+                        (Tab::Http, t("Mã HTTP")),
+                        (Tab::Local, t("Máy này")),
+                    ];
                     if kit::seg(ui, p, &mut self.s.tab, &items) {
                         self.focus_once = true;
                     }
+                    // Ctrl+1…7 switch tabs while no text field has the focus.
+                    if !ctx.text_edit_focused() {
+                        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
+                        for (k, (tab, _)) in keys.iter().zip(items.iter()) {
+                            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *k)) {
+                                self.s.tab = *tab;
+                                self.focus_once = true;
+                            }
+                        }
+                    }
+                    crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+1…7: chuyển thẻ\nEnter trong ô nhập: chạy\nTra DNS và kiểm tra cổng chỉ chạy khi bạn bấm."));
                 });
             });
             ui.add_space(3.0);
@@ -1106,6 +1723,9 @@ impl State {
                     Tab::Dns => self.dns_ui(ui, p, &ctx),
                     Tab::Port => self.port_ui(ui, p, &ctx),
                     Tab::Local => self.local_ui(ui, p, &ctx),
+                    Tab::Merge => self.merge_ui(ui, p, &ctx),
+                    Tab::Url => self.url_ui(ui, p, &ctx),
+                    Tab::Http => self.http_ui(ui, p, &ctx),
                 }
             });
         });
@@ -1590,6 +2210,255 @@ impl State {
         });
     }
 
+    // ----- merge -----
+
+    fn merge_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                title(ui, t("Danh sách mạng"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.s.merge.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá danh sách")).clicked() {
+                        self.s.merge.clear();
+                    }
+                    if kit::btn(ui, p, "note", t("Ví dụ")).clicked() {
+                        self.s.merge = MERGE_SAMPLE.into();
+                    }
+                });
+            });
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut self.s.merge)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(6)
+                    .hint_text("10.0.0.0/25\n10.0.0.128/25\n192.168.1.10 - 192.168.1.20"),
+            );
+            if self.focus_once {
+                r.request_focus();
+            }
+            hint(ui, p, t("Mỗi dòng một mạng (hoặc cách nhau bởi dấu phẩy): CIDR, địa chỉ đơn, địa chỉ + mặt nạ, hoặc khoảng \"đầu - cuối\". Dòng bắt đầu bằng # bị bỏ qua."));
+        });
+        if self.s.merge.trim().is_empty() {
+            kit::empty_state(ui, p, "merge", t("Gộp và tóm tắt mạng"), t("Dán các dải IP để gộp thành ít khối CIDR nhất, hoặc đổi một khoảng địa chỉ thành CIDR."), |_| {});
+            return;
+        }
+        let (nets, errs) = parse_net_list(&self.s.merge);
+        if !errs.is_empty() {
+            card(ui, p, |ui| {
+                ui.label(RichText::new(tf(format!("{} dòng không đọc được", errs.len()))).color(red(p)));
+                for e in errs.iter().take(6) {
+                    ui.label(RichText::new(e).size(12.0).color(p.fg2));
+                }
+                if errs.len() > 6 {
+                    hint(ui, p, &tf(format!("… và {} dòng nữa", errs.len() - 6)));
+                }
+            });
+        }
+        if nets.is_empty() {
+            return;
+        }
+        let merged = merge_nets(&nets);
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                title(ui, t("Sau khi gộp"));
+                ui.label(RichText::new(tf(format!("{} khối → {} khối", nets.len(), merged.len()))).size(12.0).color(p.fg3));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
+                        copy(ctx, merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
+                    }
+                    if kit::btn(ui, p, "arrow-up", t("Thay danh sách")).on_hover_text(t("Thay danh sách ở trên bằng kết quả gộp")).clicked() {
+                        self.s.merge = merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n");
+                    }
+                });
+            });
+            egui::Grid::new("tb-net-merge").striped(true).num_columns(3).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                for h in [t("Mạng"), t("Số địa chỉ"), t("Dải")] {
+                    ui.label(RichText::new(h).size(12.0).color(p.fg3));
+                }
+                ui.end_row();
+                for n in merged.iter().take(MAX_SPLIT_ROWS) {
+                    let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
+                    if c.clicked() {
+                        copy(ctx, n.cidr());
+                    }
+                    ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
+                    ui.label(RichText::new(format!("{} – {}", n.network(), n.last())).monospace().color(p.fg2));
+                    ui.end_row();
+                }
+            });
+            if merged.len() > MAX_SPLIT_ROWS {
+                hint(ui, p, &tf(format!("Hiện {MAX_SPLIT_ROWS} khối đầu, còn {} khối nữa.", merged.len() - MAX_SPLIT_ROWS)));
+            }
+        });
+        card(ui, p, |ui| {
+            title(ui, t("Mạng nhỏ nhất chứa tất cả"));
+            for v6 in [false, true] {
+                let fam: Vec<Net> = merged.iter().copied().filter(|n| n.v6() == v6).collect();
+                let Some(sup) = supernet(&fam) else { continue };
+                let covered = address_total(&fam, v6);
+                kv(ui, p, if v6 { "IPv6" } else { "IPv4" }, &sup.cidr(), None);
+                if let (Some(all), Some(c)) = (sup.total(), covered) {
+                    if all > c {
+                        hint(ui, p, &tf(format!("Gồm thêm {} địa chỉ không có trong danh sách.", group_digits(all - c))));
+                    } else {
+                        hint(ui, p, t("Đúng bằng danh sách, không thừa địa chỉ nào."));
+                    }
+                }
+            }
+        });
+    }
+
+    // ----- URL -----
+
+    fn url_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        card(ui, p, |ui| {
+            title(ui, t("URL hoặc tên máy"));
+            let r = field(ui, &mut self.s.url, "https://user@example.com:8443/path?q=1#top", ui.available_width());
+            if self.focus_once {
+                r.request_focus();
+            }
+            hint(ui, p, t("Chỉ phân tích trên máy, không gửi gì ra mạng: scheme, tên máy, cổng, tham số, tên miền quốc tế (Punycode), IP viết ngụy trang, mẹo user@host."));
+        });
+        if self.s.url.trim().is_empty() {
+            kit::empty_state(ui, p, "link", t("Soi một URL"), t("Dán một đường link để xem nó thật sự trỏ tới đâu trước khi mở."), |ui| {
+                for ex in URL_EXAMPLES {
+                    if kit::btn(ui, p, "", ex).clicked() {
+                        self.s.url = ex.to_string();
+                    }
+                }
+            });
+            return;
+        }
+        let u = match parse_url(&self.s.url) {
+            Ok(u) => u,
+            Err(e) => {
+                ui.label(RichText::new(e).color(red(p)));
+                return;
+            }
+        };
+        let checks = url_checks(&u);
+        card(ui, p, |ui| {
+            title(ui, t("Kiểm tra"));
+            for (lvl, msg) in &checks {
+                ui.horizontal_top(|ui| {
+                    let (icon, col) = match lvl {
+                        Level::Ok => ("ok", green(p)),
+                        Level::Info => ("info", p.fg3),
+                        Level::Warn => ("alert", amber(p)),
+                        Level::Bad => ("alert", red(p)),
+                    };
+                    crate::icons::show(ui, icon, 15.0, col);
+                    ui.add(egui::Label::new(RichText::new(msg).color(if *lvl == Level::Info { p.fg2 } else { col })).wrap());
+                });
+            }
+        });
+        let mut go_dns = false;
+        let mut go_port = false;
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                title(ui, t("Các phần"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
+                    go_dns = kit::btn(ui, p, "search", t("Tra DNS")).on_hover_text(t("Phân giải tên máy này qua DNS (gửi truy vấn ra mạng)")).clicked();
+                });
+            });
+            if !u.scheme.is_empty() {
+                kv(ui, p, "Scheme", &u.scheme, None);
+            }
+            if !u.user.is_empty() {
+                kv(ui, p, t("Người dùng"), &u.user, Some(amber(p)));
+            }
+            kv(ui, p, t("Tên máy"), &u.host, None);
+            if !u.host.is_ascii() {
+                if let Some(a) = host_to_ascii(&u.host) {
+                    kv(ui, p, t("Dạng ASCII (Punycode)"), &a, None);
+                }
+            }
+            if let Some(ip) = obfuscated_v4(&u.host) {
+                kv(ui, p, t("IP thật"), &ip.to_string(), Some(red(p)));
+            }
+            let port = match (u.port, default_port(&u.scheme)) {
+                (Some(x), _) => x.to_string(),
+                (None, Some(d)) => tf(format!("{d} (mặc định)")),
+                (None, None) => "—".into(),
+            };
+            kv(ui, p, t("Cổng"), &port, None);
+            if !u.path.is_empty() {
+                kv(ui, p, t("Đường dẫn"), &percent_decode(&u.path, false), None);
+            }
+            for (k, v) in &u.query {
+                kv(ui, p, &format!("?{k}"), v, None);
+            }
+            if !u.fragment.is_empty() {
+                kv(ui, p, "#", &u.fragment, None);
+            }
+        });
+        let ascii = host_to_ascii(&u.host).unwrap_or_else(|| u.host.clone());
+        if go_dns {
+            self.s.dns_host = ascii.clone();
+            self.s.tab = Tab::Dns;
+            self.start_dns(ctx);
+        }
+        if go_port {
+            self.s.port_host = ascii;
+            if let Some(port) = u.port.or_else(|| default_port(&u.scheme)) {
+                self.s.ports = port.to_string();
+            }
+            self.s.tab = Tab::Port;
+            self.focus_once = true;
+        }
+    }
+
+    // ----- HTTP status codes -----
+
+    fn http_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "search", 15.0, p.fg3);
+            let w = (ui.available_width() - 40.0).max(120.0);
+            let r = field(ui, &mut self.s.http_q, t("404, 5xx, timeout, redirect, quyền…"), w);
+            if self.focus_once {
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.s.http_q.clear();
+            }
+            if !self.s.http_q.is_empty() && kit::btn(ui, p, "close", "").on_hover_text(t("Xoá (Esc)")).clicked() {
+                self.s.http_q.clear();
+            }
+        });
+        let list = http_search(&self.s.http_q, |d| t(d).to_string());
+        if list.is_empty() {
+            kit::empty_state(ui, p, "search", t("Không có mã nào khớp"), t("Thử số (404, 5xx) hoặc một từ trong tên hay mô tả."), |_| {});
+            return;
+        }
+        let mut class = 0;
+        for s in list {
+            if s.code / 100 != class {
+                class = s.code / 100;
+                ui.add_space(4.0);
+                ui.label(RichText::new(t(http_class(s.code))).family(crate::theme::semibold()).size(12.5).color(p.fg2));
+            }
+            let col = match class {
+                2 => green(p),
+                3 => p.accent,
+                4 => amber(p),
+                5 => red(p),
+                _ => p.fg2,
+            };
+            card(ui, p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.code.to_string()).monospace().size(15.0).strong().color(col));
+                    ui.label(RichText::new(s.reason).family(crate::theme::semibold()).size(13.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép mã và tên")).clicked() {
+                            copy(ctx, format!("{} {}", s.code, s.reason));
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(t(s.desc)).size(12.5).color(p.fg2)).wrap());
+            });
+        }
+    }
+
     // ----- this PC -----
 
     fn load_local(&mut self, ctx: &egui::Context) {
@@ -1942,5 +2811,156 @@ mod tests {
         drop(l);
         let st = probe(addr, Duration::from_secs(2)).0;
         assert!(st == PortState::Closed || st == PortState::Timeout, "{st:?}");
+    }
+
+    fn cidrs(v: &[Net]) -> Vec<String> {
+        v.iter().map(|n| n.cidr()).collect()
+    }
+
+    #[test]
+    fn ranges_to_cidrs() {
+        let r = |a: &str, b: &str| cidrs(&range_to_cidrs(ip_to_u128(ip(a)), ip_to_u128(ip(b)), ip(a).is_ipv6()));
+        assert_eq!(r("10.0.0.0", "10.0.0.255"), vec!["10.0.0.0/24"]);
+        assert_eq!(r("192.168.1.10", "192.168.1.20"), vec!["192.168.1.10/31", "192.168.1.12/30", "192.168.1.16/30", "192.168.1.20/32"]);
+        assert_eq!(r("10.0.0.1", "10.0.0.1"), vec!["10.0.0.1/32"]);
+        assert_eq!(r("0.0.0.0", "255.255.255.255"), vec!["0.0.0.0/0"]);
+        assert_eq!(r("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), vec!["::/0"]);
+        assert_eq!(r("2001:db8::", "2001:db8::3"), vec!["2001:db8::/126"]);
+        assert!(range_to_cidrs(5, 4, false).is_empty());
+    }
+
+    #[test]
+    fn merging() {
+        let m = |v: &[&str]| cidrs(&merge_nets(&v.iter().map(|s| n(s)).collect::<Vec<_>>()));
+        assert_eq!(m(&["10.0.0.0/25", "10.0.0.128/25"]), vec!["10.0.0.0/24"]);
+        assert_eq!(m(&["10.0.0.0/24", "10.0.0.0/16", "10.0.5.0/24"]), vec!["10.0.0.0/16"]);
+        assert_eq!(m(&["10.0.1.0/24", "10.0.0.0/24", "10.0.2.0/24"]), vec!["10.0.0.0/23", "10.0.2.0/24"]);
+        assert_eq!(m(&["10.0.0.5", "10.0.0.4"]), vec!["10.0.0.4/31"]);
+        // The families stay apart, IPv4 first.
+        assert_eq!(m(&["2001:db8::/33", "10.0.0.0/8", "2001:db8:8000::/33"]), vec!["10.0.0.0/8", "2001:db8::/32"]);
+        // Host bits are dropped first.
+        assert_eq!(m(&["10.0.0.77/24"]), vec!["10.0.0.0/24"]);
+        assert_eq!(m(&["0.0.0.0/1", "128.0.0.0/1"]), vec!["0.0.0.0/0"]);
+        assert!(merge_nets(&[]).is_empty());
+    }
+
+    #[test]
+    fn supernets() {
+        let s = |v: &[&str]| supernet(&v.iter().map(|s| n(s)).collect::<Vec<_>>()).map(|x| x.cidr());
+        assert_eq!(s(&["10.0.0.0/24", "10.0.3.0/24"]), Some("10.0.0.0/22".into()));
+        assert_eq!(s(&["192.168.1.7"]), Some("192.168.1.7/32".into()));
+        assert_eq!(s(&["10.0.0.0/8", "11.0.0.0/8"]), Some("10.0.0.0/7".into()));
+        assert_eq!(s(&["1.0.0.0/8", "200.0.0.0/8"]), Some("0.0.0.0/0".into()));
+        assert_eq!(s(&["2001:db8::/48", "2001:db8:1::/48"]), Some("2001:db8::/47".into()));
+        assert_eq!(s(&["10.0.0.0/8", "::1"]), None);
+        assert_eq!(s(&[]), None);
+        let v = [n("10.0.0.0/24"), n("10.0.1.0/25")];
+        assert_eq!(address_total(&v, false), Some(384));
+        assert_eq!(address_total(&[n("::/0")], true), None);
+    }
+
+    #[test]
+    fn net_lists() {
+        let (nets, errs) = parse_net_list("10.0.0.0/24, 10.0.1.5\n# note\n192.168.0.1 - 192.168.0.2\n\n10.0.0.0 255.255.0.0;bad\n10.0.0.9-10.0.0.1\n10.0.0.1 - ::1");
+        assert_eq!(cidrs(&nets), vec!["10.0.0.0/24", "10.0.1.5/32", "192.168.0.1/32", "192.168.0.2/32", "10.0.0.0/16"]);
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert!(errs[0].starts_with("bad"));
+        let (nets, errs) = parse_net_list("fe80::1 - fe80::2");
+        assert!(errs.is_empty());
+        assert_eq!(cidrs(&nets), vec!["fe80::1/128", "fe80::2/128"]);
+    }
+
+    #[test]
+    fn http_codes() {
+        let id = |d: &'static str| d.to_string();
+        assert_eq!(http_search("", id).len(), HTTP_STATUS.len());
+        assert_eq!(http_search("404", id).iter().map(|s| s.code).collect::<Vec<_>>(), vec![404]);
+        assert!(http_search("4xx", id).iter().all(|s| (400..500).contains(&s.code)));
+        assert!(http_search("50", id).iter().all(|s| (500..510).contains(&s.code)));
+        assert!(http_search("too many", id).iter().any(|s| s.code == 429));
+        assert!(http_search("TIMEOUT", id).iter().any(|s| s.code == 504));
+        assert!(http_search("zzzz", id).is_empty());
+        // Sorted, no repeats, every class has a header.
+        assert!(HTTP_STATUS.windows(2).all(|w| w[0].code < w[1].code));
+        assert_eq!(http_class(503), "5xx · Lỗi phía máy chủ");
+        assert_eq!(http_class(101), "1xx · Thông tin");
+    }
+
+    #[test]
+    fn urls_parse() {
+        let u = parse_url("HTTPS://User:pw@Example.COM:8443/a%20b/c?q=1+2&x=%C3%A9&flag#top").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!((u.user.as_str(), u.has_password), ("User", true));
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, Some(8443));
+        assert_eq!(u.path, "/a%20b/c");
+        assert_eq!(u.query, vec![("q".into(), "1 2".into()), ("x".into(), "é".into()), ("flag".into(), String::new())]);
+        assert_eq!(u.fragment, "top");
+        let u = parse_url("example.com/x").unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str()), ("", "example.com", "/x"));
+        let u = parse_url("http://[::1]:8080/").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("::1", Some(8080)));
+        assert_eq!(parse_url("http://[fe80::1]").unwrap().port, None);
+        assert!(parse_url("").is_err());
+        assert!(parse_url("http://").is_err());
+        assert!(parse_url("http://a.com:99999/").is_err());
+        assert!(parse_url("http://[::1/").is_err());
+        assert!(parse_url("1http://x").is_err());
+        assert_eq!(parse_url("Example.com.").unwrap().host, "example.com");
+        assert_eq!(percent_decode("%41%zz%4", false), "A%zz%4");
+        assert_eq!(default_port("wss"), Some(443));
+    }
+
+    #[test]
+    fn obfuscated_ips() {
+        assert_eq!(obfuscated_v4("3232235777"), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(obfuscated_v4("0x7f.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(obfuscated_v4("0177.0.0.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(obfuscated_v4("127.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(obfuscated_v4("10.0.0.1"), None);
+        assert_eq!(obfuscated_v4("0.0.0.0"), None);
+        assert_eq!(obfuscated_v4("example.com"), None);
+        assert_eq!(obfuscated_v4("1.2.3.4.5"), None);
+        assert_eq!(obfuscated_v4("99999999999"), None);
+        assert_eq!(obfuscated_v4("1.300"), Some(Ipv4Addr::new(1, 0, 1, 44)));
+        assert_eq!(obfuscated_v4("256.1.1.1"), None);
+    }
+
+    #[test]
+    fn punycode() {
+        assert_eq!(punycode_encode("bücher").as_deref(), Some("bcher-kva"));
+        assert_eq!(punycode_encode("münchen").as_deref(), Some("mnchen-3ya"));
+        assert_eq!(punycode_encode("abc").as_deref(), Some("abc-"));
+        assert_eq!(host_to_ascii("bücher.example").as_deref(), Some("xn--bcher-kva.example"));
+        assert_eq!(host_to_ascii("example.com").as_deref(), Some("example.com"));
+        assert_eq!(scripts("g\u{043e}\u{043e}gle"), vec!["Latin", "Cyrillic"]);
+        assert_eq!(scripts("bücher-1"), vec!["Latin"]);
+    }
+
+    #[test]
+    fn url_warnings() {
+        let lv = |s: &str| url_checks(&parse_url(s).unwrap());
+        let has = |s: &str, l: Level| lv(s).iter().any(|c| c.0 == l);
+        assert!(has("https://paypal.com@203.0.113.7/login", Level::Warn));
+        assert!(has("https://u:p@example.com/", Level::Bad));
+        assert!(has("http://0x7f.1:8080/", Level::Bad));
+        assert!(has("https://g\u{043e}\u{043e}gle.com/", Level::Bad));
+        assert!(has("https://bücher.example/", Level::Info));
+        assert!(has("https://-bad-.com/", Level::Bad));
+        assert!(has("https://a..com/", Level::Bad));
+        assert!(has("http://example.com/", Level::Warn));
+        // A plain https link has nothing worse than info, and checks come worst first.
+        let ok = lv("https://example.com/");
+        assert!(ok.iter().all(|c| c.0 == Level::Ok || c.0 == Level::Info), "{ok:?}");
+        let mixed = lv("http://u:p@a.b.c.d.example.com:81//x");
+        assert_eq!(mixed[0].0, Level::Bad);
+        let rank = |l: Level| match l {
+            Level::Bad => 0,
+            Level::Warn => 1,
+            Level::Info => 2,
+            Level::Ok => 3,
+        };
+        assert!(mixed.windows(2).all(|w| rank(w[0].0) <= rank(w[1].0)), "{mixed:?}");
+        assert!(mixed.iter().any(|c| c.0 == Level::Warn && c.1.contains("6")));
     }
 }
