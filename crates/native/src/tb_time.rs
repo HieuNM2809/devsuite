@@ -167,6 +167,11 @@ pub struct State {
     fmt_in: String,
     /// The meeting planner's day, in days from today (on the first city's clock).
     meet_day: i64,
+    /// The difference inputs were filled with today's start and now once (clearing both later
+    /// keeps them empty).
+    diff_init: bool,
+    /// The filter typed in an "add a city" menu.
+    city_filter: String,
 }
 
 impl Default for State {
@@ -195,6 +200,8 @@ impl Default for State {
             clock_at_input: false,
             fmt_in: "93784".into(),
             meet_day: 0,
+            diff_init: false,
+            city_filter: String::new(),
         }
     }
 }
@@ -321,6 +328,46 @@ fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
     })
     .response
     .on_hover_text(t("Múi giờ để đọc ngày giờ không có độ lệch và để hiển thị kết quả"));
+}
+
+/// The "add a city" button and its menu: a search field (name or offset, Enter adds the first
+/// match) over the cities not in `taken`. Returns the id of the city picked.
+fn city_picker(ui: &mut egui::Ui, p: &Palette, id: &str, filter: &mut String, taken: &[String], when: DateTime<Utc>, en: bool) -> Option<String> {
+    let pid = egui::Id::new(("tb-time-city-picker", id));
+    let was_open = egui::Popup::is_id_open(ui.ctx(), pid);
+    let resp = kit::btn(ui, p, "plus", t("Thêm thành phố…"));
+    if resp.clicked() && !was_open {
+        filter.clear();
+    }
+    let mut picked = None;
+    egui::Popup::from_toggle_button_response(&resp).id(pid).align(egui::RectAlign::BOTTOM_END).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(280.0);
+        let r = ui.add(egui::TextEdit::singleline(filter).hint_text(t("Tìm theo tên hoặc độ lệch (+7)…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+        if !was_open || !ui.memory(|m| m.focused().is_some()) {
+            r.request_focus();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let shown: Vec<(&City, i32)> = CITIES.iter().filter(|c| !taken.iter().any(|x| x == c.id)).map(|c| (c, city_offset(c, when).0)).filter(|(c, off)| city_matches(c, filter.as_str(), *off)).collect();
+        if enter {
+            picked = shown.first().map(|(c, _)| c.id.to_string());
+        }
+        ui.add_space(4.0);
+        if shown.is_empty() {
+            ui.label(RichText::new(t("Không có thành phố nào khớp.")).size(12.0).color(p.fg3));
+        }
+        egui::ScrollArea::vertical().id_salt(("tb-time-city-list", id)).max_height(300.0).show(ui, |ui| {
+            for (c, off) in &shown {
+                if ui.add_sized([ui.available_width(), 26.0], egui::Button::selectable(false, format!("{}  ·  {}", if en { c.en } else { c.vi }, offset_label(*off)))).clicked() {
+                    picked = Some(c.id.to_string());
+                }
+            }
+        });
+        ui.label(RichText::new(t("Enter: thêm thành phố đầu tiên · Esc: đóng")).size(11.0).color(p.fg3));
+    });
+    if picked.is_some() {
+        egui::Popup::close_id(ui.ctx(), pid);
+    }
+    picked
 }
 
 /// A whole-number field that is 30 px tall.
@@ -461,17 +508,11 @@ impl State {
         let base_date = in_zone(when, self.s.zone).date_naive();
         card(ui, p, |ui| {
             head(ui, p, t("Giờ thế giới"), |ui| {
-                let mut add = None;
-                egui::ComboBox::from_id_salt("tb-time-add-city").width(190.0).selected_text(t("Thêm thành phố…")).show_ui(ui, |ui| {
-                    for c in CITIES.iter().filter(|c| !self.s.clocks.iter().any(|x| x == c.id)) {
-                        let (off, _) = city_offset(c, when);
-                        if ui.selectable_label(false, format!("{}  ·  {}", if en { c.en } else { c.vi }, offset_label(off))).clicked() {
-                            add = Some(c.id.to_string());
-                        }
-                    }
-                });
-                if let Some(id) = add {
+                if let Some(id) = city_picker(ui, p, "clock", &mut self.city_filter, &self.s.clocks, when, en) {
                     self.s.clocks.push(id);
+                }
+                if !self.s.clocks.is_empty() && kit::icon_btn(ui, p, "copy", t("Chép giờ của mọi thành phố")).clicked() {
+                    copy(ui.ctx(), &clock_lines(&self.s.clocks, when, en).join("\n"));
                 }
                 ui.add_enabled_ui(typed.is_some(), |ui| {
                     kit::seg(ui, p, &mut self.clock_at_input, &[(false, t("Bây giờ")), (true, t("Thời điểm đã nhập"))]);
@@ -554,10 +595,11 @@ impl State {
         let hint = t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00");
         match self.diff_mode {
             DiffMode::Between => {
-                if self.diff_a.is_empty() && self.diff_b.is_empty() {
+                if !self.diff_init && self.diff_a.is_empty() && self.diff_b.is_empty() {
                     self.diff_a = in_zone(now, zone).format("%Y-%m-%d 00:00:00").to_string();
                     self.diff_b = now_text.clone();
                 }
+                self.diff_init = true;
                 let mut parsed = [None, None];
                 card(ui, p, |ui| {
                     for (i, (label, text)) in [(t("Từ"), &mut self.diff_a), (t("Đến"), &mut self.diff_b)].into_iter().enumerate() {
@@ -729,13 +771,7 @@ impl State {
             head(ui, p, t("Lên lịch họp"), |ui| {
                 let mut add = None;
                 ui.add_enabled_ui(self.s.meet.len() < MEET_MAX, |ui| {
-                    egui::ComboBox::from_id_salt("tb-time-meet-add").width(190.0).selected_text(t("Thêm thành phố…")).show_ui(ui, |ui| {
-                        for c in CITIES.iter().filter(|c| !self.s.meet.iter().any(|x| x == c.id)) {
-                            if ui.selectable_label(false, format!("{}  ·  {}", if en { c.en } else { c.vi }, offset_label(city_offset(c, now).0))).clicked() {
-                                add = Some(c.id.to_string());
-                            }
-                        }
-                    });
+                    add = city_picker(ui, p, "meet", &mut self.city_filter, &self.s.meet, now, en);
                 })
                 .response
                 .on_disabled_hover_text(t("Tối đa 4 thành phố"));
@@ -790,7 +826,9 @@ impl State {
         let runs = overlap_runs(&slots);
         card(ui, p, |ui| {
             head(ui, p, &tf(format!("Giờ làm việc {from}:00–{to}:00, thứ Hai–Sáu")), |_| {});
-            meet_strip(ui, p, en, &cities, &slots, now);
+            if let Some(text) = meet_strip(ui, p, en, &cities, &slots, now) {
+                copy(ui.ctx(), &text);
+            }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for (fill, text) in [(kit::GREEN, t("Giờ chung")), (kit::mix(p.bg3, kit::GREEN, 0.45), t("Giờ làm việc")), (p.bg3, t("Ngoài giờ")), (kit::RED, t("Bây giờ"))] {
@@ -1246,7 +1284,7 @@ fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Ve
         (t("Unix (nano giây)").to_string(), to_nanos(dt).to_string()),
         ("ISO 8601 (UTC)".to_string(), dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
         (format!("ISO 8601 ({})", zone_label(zone)), z.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
-        ("RFC 2822".to_string(), z.to_rfc2822()),
+        ("RFC 2822".to_string(), rfc2822(&z).unwrap_or_else(|| t("— (chỉ cho năm 0–9999)").to_string())),
         (tf(format!("Giờ theo {}", zone_label(zone))), human(&z, en)),
     ];
     if zone != Zone::Utc {
@@ -1254,7 +1292,29 @@ fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Ve
     }
     rows.push((t("Tương đối").to_string(), relative((dt - now).num_seconds(), en)));
     rows.push((t("Ngày trong năm · tuần ISO").to_string(), format!("{} · W{:02}", z.ordinal(), z.iso_week().week())));
+    let (excel, ticks, filetime) = (excel_serial(dt), dotnet_ticks(dt), windows_filetime(dt));
+    rows.push((t("Excel / OLE (số ngày)").to_string(), trim_float(excel, 6)));
+    if let Some(v) = ticks {
+        rows.push((".NET ticks".to_string(), v.to_string()));
+    }
+    if let Some(v) = filetime {
+        rows.push(("Windows FILETIME".to_string(), v.to_string()));
+    }
     rows
+}
+
+/// The world clock as text, one city a line: "Tokyo: 16:05 · Monday 2026-12-14 · UTC+09:00".
+pub fn clock_lines(ids: &[String], when: DateTime<Utc>, en: bool) -> Vec<String> {
+    ids.iter()
+        .filter_map(|id| city_by_id(id))
+        .filter_map(|c| {
+            let (off, dst) = city_offset(c, when);
+            let local = when.naive_utc().checked_add_signed(TimeDelta::minutes(off as i64))?;
+            let date = if en { local.format("%Y-%m-%d").to_string() } else { local.format("%d/%m/%Y").to_string() };
+            let dst = if dst { " DST" } else { "" };
+            Some(format!("{}: {} · {} {date} · {}{dst}", if en { c.en } else { c.vi }, local.format("%H:%M"), weekday_name(local.weekday(), en), offset_label(off)))
+        })
+        .collect()
 }
 
 /// The rows for a moment that was worked out (an addition).
@@ -1343,14 +1403,15 @@ fn span_rows(ms: i64, en: bool) -> Vec<(String, String)> {
 }
 
 /// The meeting planner's 24-hour strip: one row per city, one column per hour of the first city's
-/// day; shared hours in green, the hovered column with every city's time in a tooltip.
-fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots: &[MeetSlot], now: DateTime<Utc>) {
+/// day; shared hours in green, the hovered column with every city's time in a tooltip. A click on
+/// a column gives that hour in every city as text (to copy).
+fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots: &[MeetSlot], now: DateTime<Utc>) -> Option<String> {
     let w = ui.available_width();
     let name_w = (w * 0.22).clamp(80.0, 180.0);
     let cw = ((w - name_w) / 24.0).max(8.0);
     let (row_h, gap) = (26.0, 4.0);
     let rows = cities.len() + 1;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(name_w + cw * 24.0, rows as f32 * (row_h + gap)), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(name_w + cw * 24.0, rows as f32 * (row_h + gap)), egui::Sense::click());
     let painter = ui.painter_at(rect.expand(2.0));
     let col_x = |h: usize| rect.left() + name_w + h as f32 * cw;
     let hovered = resp.hover_pos().map(|pos| ((pos.x - rect.left() - name_w) / cw).floor()).filter(|c| (0.0..24.0).contains(c)).map(|c| c as usize);
@@ -1400,17 +1461,29 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
             painter.vline(x, egui::Rangef::new(rect.top() - 2.0, rect.bottom() - gap), Stroke::new(2.0, kit::RED));
         }
     }
-    if let Some(h) = hovered {
-        let s = &slots[h];
-        resp.on_hover_ui(|ui| {
-            for (c, cell) in cities.iter().zip(&s.cells) {
-                let date = if en { cell.local.format("%Y-%m-%d").to_string() } else { cell.local.format("%d/%m").to_string() };
-                let mark = if cell.work { format!(" · {}", t("trong giờ làm việc")) } else { String::new() };
-                ui.label(format!("{}: {} · {} {date}{mark}", if en { c.en } else { c.vi }, cell.local.format("%H:%M"), weekday_name(cell.local.weekday(), en)));
-            }
-            ui.label(RichText::new(format!("UTC {}", s.utc.format("%H:%M"))).size(11.5).weak());
-        });
+    let h = hovered?;
+    let s = slots.get(h)?;
+    let lines: Vec<String> = cities
+        .iter()
+        .zip(&s.cells)
+        .map(|(c, cell)| {
+            let date = if en { cell.local.format("%Y-%m-%d").to_string() } else { cell.local.format("%d/%m").to_string() };
+            format!("{}: {} · {} {date}", if en { c.en } else { c.vi }, cell.local.format("%H:%M"), weekday_name(cell.local.weekday(), en))
+        })
+        .collect();
+    let clicked = resp.clicked();
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    resp.on_hover_ui(|ui| {
+        for (l, cell) in lines.iter().zip(&s.cells) {
+            let mark = if cell.work { format!(" · {}", t("trong giờ làm việc")) } else { String::new() };
+            ui.label(format!("{l}{mark}"));
+        }
+        ui.label(RichText::new(format!("UTC {}", s.utc.format("%H:%M"))).size(11.5).weak());
+        ui.label(RichText::new(t("Bấm để chép giờ này của mọi thành phố")).size(11.5).weak());
+    });
+    clicked.then(|| lines.join("\n"))
 }
 
 // ======================================================================================
@@ -1544,6 +1617,28 @@ pub fn to_nanos(dt: DateTime<Utc>) -> i128 {
     dt.timestamp() as i128 * 1_000_000_000 + dt.timestamp_subsec_nanos() as i128
 }
 
+/// RFC 2822, which only has room for years 0 to 9999 (chrono panics outside them).
+pub fn rfc2822(d: &DateTime<FixedOffset>) -> Option<String> {
+    (0..=9999).contains(&d.year()).then(|| d.to_rfc2822())
+}
+
+/// The Excel / OLE Automation date: days since 1899-12-30, the time of day as the fraction.
+pub fn excel_serial(dt: DateTime<Utc>) -> f64 {
+    to_nanos(dt) as f64 / 86_400e9 + 25_569.0
+}
+
+/// .NET `DateTime.Ticks` (100 ns since 0001-01-01 UTC); None before year 1.
+pub fn dotnet_ticks(dt: DateTime<Utc>) -> Option<i64> {
+    let v = to_nanos(dt).div_euclid(100) + 621_355_968_000_000_000;
+    (v >= 0).then(|| i64::try_from(v).ok()).flatten()
+}
+
+/// Windows FILETIME (100 ns since 1601-01-01 UTC); None before 1601.
+pub fn windows_filetime(dt: DateTime<Utc>) -> Option<i64> {
+    let v = to_nanos(dt).div_euclid(100) + 116_444_736_000_000_000;
+    (v >= 0).then(|| i64::try_from(v).ok()).flatten()
+}
+
 /// A Unix number ("1700000000", "-86400", "1700000000123", "1700000000.25"), unit detected.
 fn parse_unix(s: &str) -> Option<(i128, Unit)> {
     let s: String = s.chars().filter(|c| *c != '_').collect();
@@ -1580,6 +1675,18 @@ const OFFSET_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z
 
 /// Reads a timestamp in any of the supported forms. Naive date / times are read in `zone`.
 pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
+    let r = parse_instant_any(input, now, zone)?;
+    if in_range(r.0) { Ok(r) } else { Err("range") }
+}
+
+/// Whether a moment is in years 1 to 9999 (UTC): the range every output here can show, and
+/// far enough from chrono's limits that moving it by a time zone cannot overflow.
+pub fn in_range(d: DateTime<Utc>) -> bool {
+    (1..=9999).contains(&d.year())
+}
+
+/// `parse_instant` without the year range check.
+fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
     let s = input.trim();
     if s.is_empty() {
         return Err("empty");
@@ -1639,8 +1746,8 @@ pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(Dat
 /// The message for a parse error.
 pub fn parse_error_text(e: &str, en: bool) -> &'static str {
     match (e, en) {
-        ("range", false) => "Số quá lớn: ngoài khoảng ngày giờ hợp lệ.",
-        ("range", true) => "Number too large: out of the valid date range.",
+        ("range", false) => "Ngoài khoảng hỗ trợ: chỉ đọc được năm 1 đến 9999.",
+        ("range", true) => "Out of range: only years 1 to 9999 are supported.",
         ("gap", false) => "Giờ này không tồn tại trong múi giờ đã chọn (đổi giờ mùa hè).",
         ("gap", true) => "This time does not exist in the chosen zone (daylight saving change).",
         (_, false) => "Không nhận dạng được. Dùng số Unix, ISO 8601 (2024-05-01T10:00:00Z), RFC 2822, 2024-05-01 10:00, 1 May 2024 hoặc tương đối (3 ngày trước, hôm qua, +2h).",
@@ -1880,7 +1987,7 @@ pub fn add_duration(t: DateTime<Utc>, terms: &[(i64, DurUnit)], zone: Zone, nega
         // Keep the offset the time had (fixed zones), or ask the local zone again.
         t = from_naive(moved, zone).or_else(|| from_naive(moved + TimeDelta::hours(1), zone))?;
     }
-    t.checked_add_signed(TimeDelta::try_milliseconds(ms)?)
+    t.checked_add_signed(TimeDelta::try_milliseconds(ms)?).filter(|d| in_range(*d))
 }
 
 // ---------- relative inputs ----------
@@ -1967,7 +2074,7 @@ const fn city(id: &'static str, vi: &'static str, en: &'static str, std: i32, ds
     City { id, vi, en, std, dst }
 }
 
-pub const CITIES: [City; 30] = [
+pub const CITIES: &[City] = &[
     city("hanoi", "Hà Nội / TP.HCM", "Hanoi / Ho Chi Minh City", 420, Dst::None),
     city("bangkok", "Bangkok", "Bangkok", 420, Dst::None),
     city("jakarta", "Jakarta", "Jakarta", 420, Dst::None),
@@ -1998,10 +2105,70 @@ pub const CITIES: [City; 30] = [
     city("chicago", "Chicago", "Chicago", -360, Dst::Us),
     city("denver", "Denver", "Denver", -420, Dst::Us),
     city("losangeles", "Los Angeles / San Francisco", "Los Angeles / San Francisco", -480, Dst::Us),
+    city("phnompenh", "Phnôm Pênh", "Phnom Penh", 420, Dst::None),
+    city("vientiane", "Viêng Chăn", "Vientiane", 420, Dst::None),
+    city("yangon", "Yangon", "Yangon", 390, Dst::None),
+    city("dhaka", "Dhaka", "Dhaka", 360, Dst::None),
+    city("kathmandu", "Kathmandu", "Kathmandu", 345, Dst::None),
+    city("karachi", "Karachi", "Karachi", 300, Dst::None),
+    city("tehran", "Tehran", "Tehran", 210, Dst::None),
+    city("riyadh", "Riyadh", "Riyadh", 180, Dst::None),
+    city("nairobi", "Nairobi", "Nairobi", 180, Dst::None),
+    city("johannesburg", "Johannesburg", "Johannesburg", 120, Dst::None),
+    city("lagos", "Lagos", "Lagos", 60, Dst::None),
+    city("perth", "Perth", "Perth", 480, Dst::None),
+    city("brisbane", "Brisbane", "Brisbane", 600, Dst::None),
+    city("athens", "Athens", "Athens", 120, Dst::Eu),
+    city("kyiv", "Kyiv", "Kyiv", 120, Dst::Eu),
+    city("stockholm", "Stockholm", "Stockholm", 60, Dst::Eu),
+    city("warsaw", "Warszawa", "Warsaw", 60, Dst::Eu),
+    city("zurich", "Zürich", "Zurich", 60, Dst::Eu),
+    city("rome", "Roma", "Rome", 60, Dst::Eu),
+    city("madrid", "Madrid", "Madrid", 60, Dst::Eu),
+    city("dublin", "Dublin", "Dublin", 0, Dst::Eu),
+    city("lisbon", "Lisboa", "Lisbon", 0, Dst::Eu),
+    city("buenosaires", "Buenos Aires", "Buenos Aires", -180, Dst::None),
+    city("bogota", "Bogotá", "Bogotá", -300, Dst::None),
+    city("mexicocity", "Thành phố Mexico", "Mexico City", -360, Dst::None),
+    city("phoenix", "Phoenix", "Phoenix", -420, Dst::None),
+    city("vancouver", "Vancouver", "Vancouver", -480, Dst::Us),
+    city("anchorage", "Anchorage", "Anchorage", -540, Dst::Us),
+    city("honolulu", "Honolulu", "Honolulu", -600, Dst::None),
 ];
 
 pub fn city_by_id(id: &str) -> Option<&'static City> {
     CITIES.iter().find(|c| c.id == id)
+}
+
+/// "+7", "-3:30", "+5:45": an offset as people type it.
+fn short_offset(min: i32) -> String {
+    let a = min.abs();
+    let sign = if min < 0 { '-' } else { '+' };
+    if a % 60 == 0 { format!("{sign}{}", a / 60) } else { format!("{sign}{}:{:02}", a / 60, a % 60) }
+}
+
+/// Whether a city matches what was typed in the city search: part of its Vietnamese or English
+/// name or id (case and Vietnamese marks ignored), or its UTC offset `off` ("+7", "utc+7",
+/// "UTC+05:30", "-5").
+pub fn city_matches(c: &City, query: &str, off: i32) -> bool {
+    let fold = |s: &str| s.chars().map(crate::palette::fold).collect::<String>();
+    let q = fold(query.trim());
+    if q.is_empty() {
+        return true;
+    }
+    if fold(c.vi).contains(&q) || fold(c.en).contains(&q) || c.id.contains(&q) {
+        return true;
+    }
+    let label = offset_label(off).to_lowercase();
+    if q.len() > 4 && label.starts_with(&q) {
+        return true;
+    }
+    let bare = q.trim_start_matches("utc").trim_start_matches("gmt").trim();
+    if !(bare.starts_with('+') || bare.starts_with('-')) {
+        return false;
+    }
+    let short = short_offset(off);
+    short == bare || short.starts_with(&format!("{bare}:")) || label.trim_start_matches("utc") == bare
 }
 
 /// The n-th (1-based) Sunday of a month.
@@ -2016,7 +2183,7 @@ fn last_sunday(y: i32, m: u32) -> Option<NaiveDate> {
 /// Whether daylight saving time is on at `t` for a city with standard offset `std` minutes.
 pub fn dst_on(rule: Dst, std: i32, t: DateTime<Utc>) -> bool {
     // Every transition is compared on the standard-time wall clock.
-    let wall = t.naive_utc() + TimeDelta::minutes(std as i64);
+    let Some(wall) = t.naive_utc().checked_add_signed(TimeDelta::minutes(std as i64)) else { return false };
     let y = wall.year();
     let at = |d: Option<NaiveDate>, h: u32| d.and_then(|d| d.and_hms_opt(h, 0, 0));
     let (start, end) = match rule {
@@ -3029,7 +3196,12 @@ pub fn parse_span_ms(s: &str) -> Option<(i64, bool)> {
                 2 => 60_000.0,
                 _ => 1000.0,
             };
-            ms = ms.checked_add((x * unit).round() as i64)?;
+            // `as i64` would saturate silently: a too-big clock is not read at all.
+            let v = (x * unit).round();
+            if v >= i64::MAX as f64 {
+                return None;
+            }
+            ms = ms.checked_add(v as i64)?;
         }
         return Some((ms * sg, false));
     }
@@ -3777,5 +3949,58 @@ mod tests {
         assert_eq!((s.work_from, s.work_to, s.meet.len()), (9, 18, 3));
         let back: Saved = serde_json::from_str(&serde_json::to_string(&Saved { page: Page::Meet, ..Saved::default() }).unwrap()).unwrap();
         assert_eq!(back.page, Page::Meet);
+    }
+
+    #[test]
+    fn other_epochs_and_far_years() {
+        let t = utc(2024, 1, 1, 12, 0, 0);
+        assert_eq!(trim_float(excel_serial(t), 6), "45292.5");
+        assert_eq!(dotnet_ticks(t), Some(638_397_072_000_000_000));
+        assert_eq!(windows_filetime(utc(1970, 1, 1, 0, 0, 0)), Some(116_444_736_000_000_000));
+        assert_eq!(windows_filetime(utc(1600, 12, 31, 23, 59, 59)), None);
+        assert_eq!(dotnet_ticks(utc(1, 1, 1, 0, 0, 0)), Some(0));
+        // RFC 2822 has no room for five-digit years (chrono would panic).
+        let far = from_nanos(1_000_000_000_000_000_000_000).unwrap();
+        assert!(far.year() > 9999);
+        assert_eq!(rfc2822(&far.fixed_offset()), None);
+        assert!(rfc2822(&t.fixed_offset()).is_some());
+        assert!(stamp_rows(far, now(), Zone::Utc, true).len() > 10);
+        // Years outside 1..=9999 are not read (the world clock overflowed near chrono's limit),
+        // and the helpers that shift by an offset do not panic there.
+        for s in ["+262142-12-31T23:59:59Z", "1000000000000000000000", "-99999999999999", "now + 9000y"] {
+            assert!(parse_instant(s, now(), Zone::Utc).is_err(), "{s}");
+        }
+        assert!(parse_instant("9999-12-31T23:59:59Z", now(), Zone::Utc).is_ok());
+        assert!(parse_instant("0001-01-01T00:00:00Z", now(), Zone::Utc).is_ok());
+        let max = DateTime::<Utc>::MAX_UTC;
+        assert!(!dst_on(Dst::Us, -300, max));
+        assert!(!dst_on(Dst::Eu, 120, max));
+        let _ = city_offset(city_by_id("auckland").unwrap(), max);
+        assert_eq!(clock_lines(&["auckland".to_string(), "losangeles".to_string()], max, true).len(), 1);
+        assert_eq!(add_duration(now(), &[(9000, DurUnit::Year)], Zone::Utc, false), None);
+        // A clock too long for i64 milliseconds is not read (it used to saturate).
+        assert_eq!(parse_span_ms("99999999999999999999:00:00"), None);
+    }
+
+    #[test]
+    fn cities_are_found_by_name_or_offset() {
+        let c = |id| city_by_id(id).unwrap();
+        assert!(city_matches(c("hanoi"), "ha noi", 420));
+        assert!(city_matches(c("hanoi"), "HÀ NỘI", 420));
+        assert!(city_matches(c("hanoi"), "ho chi", 420));
+        assert!(city_matches(c("tokyo"), "", 540));
+        assert!(city_matches(c("hanoi"), "+7", 420));
+        assert!(city_matches(c("hanoi"), "UTC+7", 420));
+        assert!(city_matches(c("hanoi"), "utc+07:00", 420));
+        assert!(!city_matches(c("hanoi"), "+1", 420));
+        assert!(!city_matches(c("hanoi"), "paris", 420));
+        assert!(city_matches(c("delhi"), "+5", 330));
+        assert!(city_matches(c("delhi"), "+5:30", 330));
+        assert!(city_matches(c("newyork"), "-5", -300));
+        assert!(!city_matches(c("newyork"), "+5", -300));
+        assert!(city_matches(c("mexicocity"), "mexico", -360));
+        assert_eq!(short_offset(-210), "-3:30");
+        let lines = clock_lines(&["tokyo".to_string(), "nowhere".to_string(), "london".to_string()], utc(2026, 7, 1, 23, 30, 0), true);
+        assert_eq!(lines, vec!["Tokyo: 08:30 · Thursday 2026-07-02 · UTC+09:00".to_string(), "London: 00:30 · Thursday 2026-07-02 · UTC+01:00 DST".to_string()]);
     }
 }

@@ -576,18 +576,29 @@ pub mod ops {
         CountDup,
         /// Word wrap at `LineOpts::width` columns.
         Wrap,
+        /// Runs of spaces and tabs inside a line become one space; the ends are trimmed.
+        Squeeze,
     }
 
-    /// The lines of a text, without their line breaks; whether it ended with a line break.
-    fn lines_of(s: &str) -> (Vec<&str>, bool) {
+    /// The lines of a text, without their line breaks; whether it ended with a line break; and
+    /// the line break it uses.
+    fn lines_of(s: &str) -> (Vec<&str>, bool, &'static str) {
         let end = s.ends_with('\n');
-        (s.lines().collect(), end)
+        (s.lines().collect(), end, eol_of(s))
     }
 
-    fn join(lines: Vec<String>, end: bool) -> String {
-        let mut out = lines.join("\n");
+    /// The line break of a text: `\r\n` when its first line break is one (Windows), else `\n`.
+    pub fn eol_of(s: &str) -> &'static str {
+        match s.find('\n') {
+            Some(i) if i > 0 && s.as_bytes()[i - 1] == b'\r' => "\r\n",
+            _ => "\n",
+        }
+    }
+
+    fn join(lines: Vec<String>, end: bool, eol: &str) -> String {
+        let mut out = lines.join(eol);
         if end && !out.is_empty() {
-            out.push('\n');
+            out.push_str(eol);
         }
         out
     }
@@ -657,7 +668,7 @@ pub mod ops {
     }
 
     pub fn line_tool(s: &str, op: Lines, o: &LineOpts) -> String {
-        let (lines, end) = lines_of(s);
+        let (lines, end, eol) = lines_of(s);
         let mut v: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         match op {
             Lines::Unique => {
@@ -696,11 +707,12 @@ pub mod ops {
             }
             Lines::RemoveEmpty => v.retain(|l| !l.trim().is_empty()),
             Lines::Trim => v = v.iter().map(|l| l.trim().to_string()).collect(),
+            Lines::Squeeze => v = v.iter().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect(),
             Lines::Affix => v = v.iter().map(|l| format!("{}{l}{}", o.prefix, o.suffix)).collect(),
             Lines::Number => v = number_lines(&v, o.start, o.num_fmt, o.num_zero, o.num_skip_empty),
             Lines::Shuffle => shuffle(&mut v, o.seed),
         }
-        join(v, end)
+        join(v, end, eol)
     }
 
     /// A small xorshift64* generator: enough for shuffling and lorem ipsum, and repeatable.
@@ -790,6 +802,29 @@ pub mod ops {
         }
     }
 
+    /// The text of a file: UTF-8 (a BOM dropped) or UTF-16 with a BOM; other bytes are read as
+    /// UTF-8 with the invalid ones replaced (true when that happened).
+    pub fn decode_text(b: &[u8]) -> (String, bool) {
+        if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            return decode_text(rest);
+        }
+        let utf16 = |rest: &[u8], le: bool| -> (String, bool) {
+            let units: Vec<u16> = rest.chunks(2).map(|c| if c.len() == 2 { if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) } } else { 0xFFFD }).collect();
+            let lossy = rest.len() % 2 == 1 || char::decode_utf16(units.iter().copied()).any(|r| r.is_err());
+            (char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect(), lossy)
+        };
+        if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+            return utf16(rest, true);
+        }
+        if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
+            return utf16(rest, false);
+        }
+        match std::str::from_utf8(b) {
+            Ok(s) => (s.to_string(), false),
+            Err(_) => (String::from_utf8_lossy(b).into_owned(), true),
+        }
+    }
+
     /// "45 giây", "3 phút", "1 phút 20 giây".
     pub fn duration_vi(secs: u64) -> String {
         match (secs / 60, secs % 60) {
@@ -862,10 +897,10 @@ pub mod ops {
             return Ok((s.to_string(), s.lines().count()));
         }
         let re = find_regex(f)?;
-        let (lines, end) = lines_of(s);
+        let (lines, end, eol) = lines_of(s);
         let v: Vec<String> = lines.into_iter().filter(|l| re.is_match(l) == keep).map(str::to_string).collect();
         let n = v.len();
-        Ok((join(v, end), n))
+        Ok((join(v, end, eol), n))
     }
 
     // ---------- more counts ----------
@@ -1677,7 +1712,26 @@ pub mod ops {
             assert_eq!(line_tool("ccc\na\nbb", Lines::ByLength, &lo()), "a\nbb\nccc");
             assert_eq!(line_tool("x10\nx9", Lines::Natural, &lo()), "x9\nx10");
             assert_eq!(line_tool("", Lines::SortAz, &lo()), "");
-            assert_eq!(line_tool("a\r\nb\r\n", Lines::Reverse, &lo()), "b\na\n");
+            // Windows line breaks stay Windows line breaks.
+            assert_eq!(line_tool("a\r\nb\r\n", Lines::Reverse, &lo()), "b\r\na\r\n");
+            assert_eq!(line_tool("b\r\na", Lines::SortAz, &lo()), "a\r\nb");
+            assert_eq!(line_tool("  a   b\t\tc  \n x ", Lines::Squeeze, &lo()), "a b c\nx");
+        }
+
+        #[test]
+        fn line_breaks_and_file_text() {
+            assert_eq!(eol_of("a\r\nb\nc"), "\r\n");
+            assert_eq!(eol_of("a\nb\r\n"), "\n");
+            assert_eq!(eol_of("\n"), "\n");
+            assert_eq!(eol_of("abc"), "\n");
+            let f = Find { find: "b", replace: "", regex: false, ignore_case: false, whole_word: false };
+            assert_eq!(filter_lines("a\r\nb\r\nc\r\n", &f, false).unwrap(), ("a\r\nc\r\n".to_string(), 2));
+            assert_eq!(decode_text(b"\xEF\xBB\xBFXin ch\xC3\xA0o"), ("Xin chào".to_string(), false));
+            assert_eq!(decode_text(b"\xFF\xFEa\x00\xE0\x00"), ("aà".to_string(), false));
+            assert_eq!(decode_text(b"\xFE\xFF\x00a\x00\xE0"), ("aà".to_string(), false));
+            assert_eq!(decode_text(b"a\xFFb"), ("a\u{FFFD}b".to_string(), true));
+            assert_eq!(decode_text(b"\xFF\xFEa\x00b"), ("a\u{FFFD}".to_string(), true));
+            assert_eq!(decode_text(b""), (String::new(), false));
         }
 
         #[test]
@@ -2158,7 +2212,15 @@ pub struct State {
     out_info: String,
     /// The second list of the list comparison (a change bumps `gen` too).
     list_b: String,
+    /// When the options first differed from the saved ones (saving waits a moment, so typing a
+    /// pattern does not write the file on every key).
+    save_at: Option<f64>,
+    /// The name of the file dropped into the input, while the input came from it.
+    file_name: Option<String>,
 }
+
+/// Files bigger than this are not loaded into the input.
+const MAX_FILE: u64 = 20 * 1024 * 1024;
 
 /// The counts the Stats tab adds to `ops::Stats`.
 #[derive(Clone, Default)]
@@ -2178,7 +2240,7 @@ fn extra_of(s: &str) -> Extra {
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new(), list_b: String::new() }
+        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new(), list_b: String::new(), save_at: None, file_name: None }
     }
 }
 
@@ -2191,6 +2253,52 @@ impl State {
     fn set_input(&mut self, s: String) {
         self.input = s;
         self.gen += 1;
+        self.file_name = None;
+    }
+
+    /// Saves the options once they have stayed changed for a moment.
+    fn persist(&mut self, ctx: &egui::Context) {
+        if self.opts == self.saved {
+            self.save_at = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let at = *self.save_at.get_or_insert(now);
+        if now - at >= 0.8 {
+            save_opts(&self.opts);
+            self.saved = self.opts.clone();
+            self.save_at = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(850));
+        }
+    }
+
+    /// A text file dropped on the page becomes the input (list A when comparing).
+    fn dropped_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_FILE {
+            kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} quá lớn ({} MB, tối đa 20 MB)", size / (1024 * 1024))));
+            return;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let (text, lossy) = ops::decode_text(&bytes);
+                if text.contains('\0') {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} không phải văn bản")));
+                    return;
+                }
+                self.set_input(text);
+                self.file_name = Some(name.clone());
+                if lossy {
+                    kit::toast(ctx, kit::Kind::Info, tf(format!("Đã mở {name}; một số byte không phải UTF-8 đã được thay bằng �")));
+                } else {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
+                }
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được {name}: {e}"))),
+        }
     }
 
     /// Recomputes the output when the input or an option changed: here for small inputs, on a
@@ -2214,7 +2322,9 @@ impl State {
             }
         }
         let key = (self.gen, self.opts.clone());
-        if self.done.as_ref() == Some(&key) || self.job.as_ref().is_some_and(|j| j.0 == key) {
+        // One worker at a time: while one runs (even for older text) the next run waits for it,
+        // so typing into a big text does not start a thread per key press. Its end repaints.
+        if self.done.as_ref() == Some(&key) || self.job.is_some() {
             return;
         }
         if self.opts.cat == Cat::Stats {
@@ -2249,20 +2359,27 @@ impl State {
         let r = ui.min_rect();
         ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
         self.refresh(&ctx);
-        if self.opts != self.saved {
-            save_opts(&self.opts);
-            self.saved = self.opts.clone();
-        }
+        self.persist(&ctx);
+        self.dropped_file(&ctx);
 
         let bar_h = 24.0;
         let avail = ui.available_size();
         let body = egui::vec2(avail.x, (avail.y - bar_h).max(120.0));
-        ui.allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                let size = ui.available_size();
-                self.panes(ui, p, size, narrow);
-            });
-        });
+        let body_rect = ui
+            .allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    let size = ui.available_size();
+                    self.panes(ui, p, size, narrow);
+                });
+            })
+            .response
+            .rect;
+        // A file dragged over the page: say what dropping it does.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = body_rect.shrink(6.0);
+            ui.painter().rect(r, 10.0, kit::accent_bg(p).gamma_multiply(0.92), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp văn bản để mở làm đầu vào"), egui::FontId::proportional(15.0), p.accent);
+        }
         self.status(ui, p);
     }
 
@@ -2302,6 +2419,7 @@ impl State {
         }
         let out = std::mem::take(&mut self.out.text);
         let old = std::mem::replace(&mut self.input, out);
+        self.file_name = None;
         self.gen += 1;
         self.out.text = old;
         self.out_info = count_line(&ops::stats(&self.out.text));
@@ -2391,6 +2509,7 @@ impl State {
             (L::Dedupe, t("Bỏ trùng")),
             (L::RemoveEmpty, t("Bỏ dòng trống")),
             (L::Trim, t("Cắt khoảng trắng")),
+            (L::Squeeze, t("Gộp khoảng trắng")),
             (L::Affix, t("Tiền tố/hậu tố")),
             (L::Number, t("Đánh số")),
             (L::Shuffle, t("Xáo trộn")),
@@ -2402,6 +2521,7 @@ impl State {
                 L::Unique => t("Chỉ giữ những dòng xuất hiện đúng một lần"),
                 L::CountDup => t("Mỗi dòng một lần kèm số lần xuất hiện, nhiều nhất trước"),
                 L::Wrap => t("Ngắt dòng dài ở N ký tự, giữ thụt đầu dòng"),
+                L::Squeeze => t("Nhiều dấu cách hoặc tab liền nhau thành một dấu cách; cắt hai đầu dòng"),
                 _ => "",
             };
             let r = chip(ui, p, l, self.opts.lines == v);
@@ -2617,6 +2737,7 @@ impl State {
             }
             if swap {
                 std::mem::swap(&mut self.input, &mut self.list_b);
+                self.file_name = None;
                 self.gen += 1;
             }
             if editor(ui, p, &mut self.list_b, true, t("Mỗi dòng một mục…")).changed() {
@@ -2630,7 +2751,13 @@ impl State {
         pane(ui, p, size, "tb-text-in", |ui| {
             let mut sample = false;
             let mut clear = false;
-            pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &count_line(&self.in_stats.1), |ui| {
+            let counts = count_line(&self.in_stats.1);
+            let info = match &self.file_name {
+                Some(n) if counts.is_empty() => n.clone(),
+                Some(n) => format!("{n} · {counts}"),
+                None => counts,
+            };
+            pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, |ui| {
                 clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào"))).inner.clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
             });
@@ -2640,7 +2767,7 @@ impl State {
             if sample {
                 self.set_input(SAMPLE.to_string());
             }
-            let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V)…"));
+            let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
