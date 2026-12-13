@@ -2,6 +2,7 @@
 //! files (JSON or YAML), a request history kept on disk and grouped by day, a line diff of two
 //! responses, request timing phases, and live WebSocket / Server-Sent Events sessions.
 
+use crate::i18n::{t as tr, tf};
 use eframe::egui;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -80,20 +81,20 @@ pub enum Imported {
 pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     let text = text.trim().trim_start_matches('\u{feff}');
     if text.is_empty() {
-        return Err("Nothing to import".into());
+        return Err(tr("Không có gì để nhập").into());
     }
     let j: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(je) => match yaml(text) {
             Ok(v) if v.is_object() => v,
-            _ => return Err(format!("Not JSON or YAML that Relay knows ({je})")),
+            _ => return Err(tf(format!("Không phải JSON hay YAML mà Relay đọc được ({je})"))),
         },
     };
     let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
     if j["info"].is_object() && j["item"].is_array() {
         let schema = j["info"]["schema"].as_str().unwrap_or("v2");
         if !schema.contains("v2") {
-            return Err("Only Postman Collection v2.0 / v2.1 can be imported".into());
+            return Err(tr("Chỉ nhập được Postman Collection v2.0 / v2.1").into());
         }
         let name = j["info"]["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(if stem.is_empty() { "Imported" } else { stem });
         let mut c = collection(name);
@@ -119,7 +120,7 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if j["openapi"].is_string() || j["swagger"].is_string() || j["openapi"].is_number() || j["swagger"].is_number() {
         return Ok(Imported::Collection(openapi(&j)));
     }
-    Err("Unrecognized file: expected a Postman collection or environment, or an OpenAPI / Swagger document".into())
+    Err(tr("Không nhận ra tệp: cần một collection hoặc môi trường Postman, hay một tài liệu OpenAPI / Swagger").into())
 }
 
 fn postman_auth(a: &Value) -> Value {
@@ -1541,10 +1542,38 @@ enum Cmd {
     Close,
 }
 
+/// The frame the API page was last drawn in (+1, 0 = never). Live sessions read it from their
+/// network tasks: messages only ask for a repaint while the page is on screen.
+static PAGE_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Called by the API page each time it draws.
+pub fn mark_page_drawn(frame: u64) {
+    PAGE_DRAWN.store(frame + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a page last drawn in frame `drawn` (+1) is still on screen at frame `now`: drawn in
+/// this frame or the one before (as the terminal's readers check).
+fn shown_lately(drawn: u64, now: u64) -> bool {
+    drawn != 0 && drawn + 2 >= now
+}
+
+/// Incoming messages kept waiting while the API page is hidden; beyond this they are counted
+/// and dropped (the log keeps 5000 lines anyway), so a chatty stream cannot grow memory.
+const HIDDEN_QUEUE: usize = 5000;
+
+/// Whether an event goes into the queue: everything while the page is shown; while hidden, the
+/// state changes always and incoming messages only up to `HIDDEN_QUEUE` waiting.
+fn keep_event(incoming: bool, shown: bool, waiting: usize) -> bool {
+    !incoming || shown || waiting < HIDDEN_QUEUE
+}
+
 pub struct Live {
     pub state: LiveState,
     pub sse: bool,
     pub log: Vec<Msg>,
+    /// Events sent but not yet taken by `poll`, and incoming messages dropped while hidden.
+    waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     rx: std::sync::mpsc::Receiver<Ev>,
     tx: Option<tokio::sync::mpsc::UnboundedSender<Cmd>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -1564,22 +1593,36 @@ impl Live {
         let (ctx2, url2, protos) = (ctx.clone(), url.to_string(), protocols.to_string());
         let sse = !(url.starts_with("ws://") || url.starts_with("wss://"));
         let (ctx_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (w2, d2) = (waiting.clone(), dropped.clone());
         let emit = move |e: Ev| {
+            use std::sync::atomic::Ordering;
+            let shown = shown_lately(PAGE_DRAWN.load(Ordering::Relaxed), ctx2.cumulative_frame_nr());
+            if !keep_event(matches!(e, Ev::In(..)), shown, w2.load(Ordering::Relaxed)) {
+                d2.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            w2.fetch_add(1, Ordering::Relaxed);
             let _ = etx.send(e);
-            ctx2.request_repaint();
+            // Only while the API page is on screen, and at most ~30 times a second: a busy
+            // stream in the background costs no frames (the page polls when it is shown again).
+            if shown {
+                ctx2.request_repaint_after(std::time::Duration::from_millis(33));
+            }
         };
         let task = crate::backend::spawn_task(async move {
             let emit2 = emit.clone();
             let inner = if sse { tokio::spawn(run_sse(url2, headers, emit)) } else { tokio::spawn(run_ws(url2, headers, protos, cmd_rx, emit)) };
             if let Err(e) = inner.await {
                 if e.is_panic() {
-                    emit2(Ev::Err("The connection task stopped unexpectedly (TLS setup?)".into()));
+                    emit2(Ev::Err(tr("Tác vụ kết nối dừng bất ngờ (lỗi thiết lập TLS?)").into()));
                     emit2(Ev::Closed(String::new()));
                 }
             }
         });
-        let mut l = Live { state: LiveState::Connecting, sse, log: vec![], rx, tx: Some(ctx_tx), task: Some(task) };
-        l.note(0, format!("Connecting to {url}"), "");
+        let mut l = Live { state: LiveState::Connecting, sse, log: vec![], waiting, dropped, rx, tx: Some(ctx_tx), task: Some(task) };
+        l.note(0, tf(format!("Đang kết nối tới {url}")), "");
         l
     }
 
@@ -1592,9 +1635,16 @@ impl Live {
 
     /// Takes the events that arrived; true if something changed.
     pub fn poll(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
         let mut any = false;
+        let skipped = self.dropped.swap(0, Ordering::Relaxed);
+        if skipped > 0 {
+            any = true;
+            self.note(0, tf(format!("Đã bỏ qua {skipped} tin nhắn khi trang API bị ẩn")), "");
+        }
         while let Ok(e) = self.rx.try_recv() {
             any = true;
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
             match e {
                 Ev::Open(info) => {
                     self.state = LiveState::Open;
@@ -1605,7 +1655,7 @@ impl Live {
                 Ev::Closed(why) => {
                     self.state = LiveState::Closed;
                     self.tx = None;
-                    self.note(0, if why.is_empty() { "Disconnected".into() } else { format!("Disconnected · {why}") }, "");
+                    self.note(0, if why.is_empty() { tr("Đã ngắt kết nối").into() } else { tf(format!("Đã ngắt kết nối · {why}")) }, "");
                 }
             }
         }
@@ -1632,7 +1682,7 @@ impl Live {
                 t.abort();
             }
             self.state = LiveState::Closed;
-            self.note(0, "Disconnected".into(), "");
+            self.note(0, tr("Đã ngắt kết nối").into(), "");
         }
     }
 
@@ -1668,13 +1718,13 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
             return;
         }
         Err(_) => {
-            emit(Ev::Err("Timed out after 20 s".into()));
+            emit(Ev::Err(tr("Hết thời gian chờ sau 20 s").into()));
             emit(Ev::Closed(String::new()));
             return;
         }
     };
     let proto = resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()).map(|p| format!(" · protocol {p}")).unwrap_or_default();
-    emit(Ev::Open(format!("Connected in {} ms{proto}", t0.elapsed().as_millis())));
+    emit(Ev::Open(tf(format!("Đã kết nối sau {} ms{proto}", t0.elapsed().as_millis()))));
     let (mut sink, mut read) = stream.split();
     let emit_w = emit.clone();
     let writer = tokio::spawn(async move {
@@ -1741,7 +1791,8 @@ async fn run_sse(url: String, headers: Vec<(String, String)>, emit: impl Fn(Ev) 
         emit(Ev::Closed(String::new()));
         return;
     }
-    emit(Ev::Open(format!("Connected in {} ms · {}{}", t0.elapsed().as_millis(), r.status(), if ct.contains("event-stream") { String::new() } else { format!(" · content-type is {ct}, not text/event-stream") })));
+    let warn = if ct.contains("event-stream") { String::new() } else { tf(format!(" · content-type là {ct}, không phải text/event-stream")) };
+    emit(Ev::Open(tf(format!("Đã kết nối sau {} ms · {}{warn}", t0.elapsed().as_millis(), r.status()))));
     let mut buf = String::new();
     let (mut event, mut data): (String, Vec<String>) = (String::new(), vec![]);
     loop {
@@ -2036,20 +2087,20 @@ pub fn error_url(raw: &str) -> Option<String> {
 
 /// A title and a plain hint for an error kind; `host` is the server name, `addr` its host:port.
 pub fn error_help(kind: ErrKind, host: &str, addr: &str, timeout_ms: u64) -> (&'static str, String) {
-    let h = if host.is_empty() { "The server" } else { host };
-    let a = if addr.is_empty() { "the server" } else { addr };
+    let h = if host.is_empty() { tr("Máy chủ") } else { host };
+    let a = if addr.is_empty() { tr("máy chủ") } else { addr };
     match kind {
-        ErrKind::Dns => ("Could not find the server", format!("{h} did not resolve to an address (DNS). Check the host name and the {{{{variables}}}} in the URL, and that you are on the right network or VPN.")),
-        ErrKind::Refused => ("Connection refused", format!("Nothing accepted the connection at {a}. Is the server running and listening on this port? Check the port, and http vs https.")),
-        ErrKind::Timeout => ("The request timed out", format!("No answer within {} s. The server may be slow or unreachable (firewall, VPN). The timeout can be raised in the Settings tab.", timeout_ms.div_ceil(1000))),
-        ErrKind::Tls => ("SSL / TLS error", format!("The secure connection to {a} failed: its certificate could not be verified (self-signed, expired or issued for another name), or the server does not speak TLS on this port. For a local or test server you can turn off certificate verification.")),
-        ErrKind::Url => ("Invalid URL", "The URL could not be read. It needs a scheme and a host, e.g. https://api.example.com/items. Check for {{variables}} that are not defined.".to_string()),
-        ErrKind::Header => ("Invalid header", "A header name or value has characters HTTP does not allow (a space or ':' in a name, a line break in a value). Check the Headers and Authorization tabs.".to_string()),
-        ErrKind::Reset => ("The connection was closed", format!("{h} closed the connection before answering. The server may have crashed or restarted, or it expects https where you used http (or the other way round).")),
-        ErrKind::Redirects => ("Too many redirects", "The server kept redirecting (more than 10 times). Turn off \"Automatically follow redirects\" in the Settings tab to see the first answer.".to_string()),
-        ErrKind::Network => ("Network unreachable", format!("There is no route to {h}. Check your network connection or VPN.")),
-        ErrKind::File => ("Could not read a body file", "A file picked for the body (binary or form-data) is missing or cannot be read. Pick it again in the Body tab.".to_string()),
-        ErrKind::Other => ("Could not send the request", "Check the URL, that the server is running, and the TLS settings (Settings tab).".to_string()),
+        ErrKind::Dns => (tr("Không tìm thấy máy chủ"), tf(format!("{h} không phân giải ra địa chỉ nào (DNS). Kiểm tra tên máy chủ và các {{{{biến}}}} trong URL, và bạn đang ở đúng mạng hoặc VPN."))),
+        ErrKind::Refused => (tr("Kết nối bị từ chối"), tf(format!("Không có gì nhận kết nối ở {a}. Máy chủ có đang chạy và nghe ở cổng này không? Kiểm tra cổng, và http hay https."))),
+        ErrKind::Timeout => (tr("Request hết thời gian chờ"), tf(format!("Không có trả lời trong {} s. Máy chủ có thể chậm hoặc không tới được (tường lửa, VPN). Có thể tăng thời gian chờ ở tab Cài đặt.", timeout_ms.div_ceil(1000)))),
+        ErrKind::Tls => (tr("Lỗi SSL / TLS"), tf(format!("Kết nối bảo mật tới {a} thất bại: không xác minh được chứng chỉ (tự ký, hết hạn hoặc cấp cho tên khác), hoặc máy chủ không dùng TLS ở cổng này. Với máy chủ cục bộ hay máy chủ thử, bạn có thể tắt kiểm tra chứng chỉ."))),
+        ErrKind::Url => (tr("URL không hợp lệ"), tr("Không đọc được URL. URL cần có scheme và host, vd. https://api.example.com/items. Kiểm tra các {{biến}} chưa được định nghĩa.").to_string()),
+        ErrKind::Header => (tr("Header không hợp lệ"), tr("Tên hoặc giá trị header có ký tự HTTP không cho phép (dấu cách hay ':' trong tên, xuống dòng trong giá trị). Kiểm tra tab Headers và Authorization.").to_string()),
+        ErrKind::Reset => (tr("Kết nối đã bị đóng"), tf(format!("{h} đóng kết nối trước khi trả lời. Máy chủ có thể đã sập hoặc khởi động lại, hoặc nó cần https mà bạn dùng http (hay ngược lại)."))),
+        ErrKind::Redirects => (tr("Quá nhiều lần chuyển hướng"), tr("Máy chủ cứ chuyển hướng (quá 10 lần). Tắt \"Tự động theo chuyển hướng\" ở tab Cài đặt để xem câu trả lời đầu tiên.").to_string()),
+        ErrKind::Network => (tr("Không tới được mạng"), tf(format!("Không có đường tới {h}. Kiểm tra kết nối mạng hoặc VPN."))),
+        ErrKind::File => (tr("Không đọc được tệp body"), tr("Tệp chọn cho body (binary hoặc form-data) không còn hoặc không đọc được. Hãy chọn lại ở tab Body.").to_string()),
+        ErrKind::Other => (tr("Không gửi được request"), tr("Kiểm tra URL, máy chủ có đang chạy, và cài đặt TLS (tab Cài đặt).").to_string()),
     }
 }
 
@@ -2332,14 +2383,14 @@ fn path_bracket(b: &[char], i: usize) -> Result<(Step, usize), String> {
             k += 1;
         }
         if k >= b.len() {
-            return Err("A quote is not closed".into());
+            return Err(tr("Có dấu nháy chưa đóng").into());
         }
         k += 1;
         while b.get(k) == Some(&' ') {
             k += 1;
         }
         if b.get(k) != Some(&']') {
-            return Err("Expected ] after the name".into());
+            return Err(tr("Cần ] sau tên").into());
         }
         return Ok((Step::Key(key), k + 1));
     }
@@ -2350,7 +2401,7 @@ fn path_bracket(b: &[char], i: usize) -> Result<(Step, usize), String> {
     } else if let Ok(n) = inner.parse::<i64>() {
         Step::Index(n)
     } else {
-        return Err(format!("[{inner}] is not supported: use [0], [-1], [*] or ['name']"));
+        return Err(tf(format!("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*] hoặc ['name']")));
     };
     Ok((step, close + 1))
 }
@@ -2373,13 +2424,13 @@ fn parse_path(path: &str) -> Result<Vec<Step>, String> {
                     match st {
                         Step::Key(k) => Step::Deep(Some(k)),
                         Step::All => Step::Deep(None),
-                        _ => return Err("Only a name or * can follow ..".into()),
+                        _ => return Err(tr("Sau .. chỉ được là tên hoặc *").into()),
                     }
                 } else {
                     let (name, ni) = path_name(&b, i);
                     i = ni;
                     match name.as_str() {
-                        "" => return Err("A name must follow ..".into()),
+                        "" => return Err(tr("Sau .. phải có tên").into()),
                         "*" => Step::Deep(None),
                         _ => Step::Deep(Some(name)),
                     }
@@ -2390,7 +2441,7 @@ fn parse_path(path: &str) -> Result<Vec<Step>, String> {
                 let (name, ni) = path_name(&b, i + 1);
                 i = ni;
                 steps.push(match name.as_str() {
-                    "" => return Err("A name must follow .".into()),
+                    "" => return Err(tr("Sau . phải có tên").into()),
                     "*" => Step::All,
                     _ => Step::Key(name),
                 });
@@ -2400,7 +2451,7 @@ fn parse_path(path: &str) -> Result<Vec<Step>, String> {
                 steps.push(st);
                 i = ni;
             }
-            c => return Err(format!("Unexpected '{c}'")),
+            c => return Err(tf(format!("Không mong đợi '{c}'"))),
         }
     }
     Ok(steps)
@@ -2688,9 +2739,9 @@ pub fn body_view_with(key: String, raw: &str, content_type: &str, filter: &str, 
             Ok((mut got, partial)) => {
                 let one = got.len() == 1 && !partial;
                 if got.is_empty() {
-                    v.note = Some(if partial { "Too large to show: filter deeper".into() } else { "No match".into() });
+                    v.note = Some(if partial { tr("Quá lớn để hiện: hãy lọc sâu hơn").into() } else { tr("Không khớp").into() });
                 } else if partial {
-                    v.note = Some(format!("Showing the first {} matches", got.len()));
+                    v.note = Some(tf(format!("Chỉ hiện {} kết quả đầu", got.len())));
                 }
                 let shown = if one { got.pop().unwrap_or(Value::Null) } else { Value::Array(got) };
                 // A single value from a plain path: its own path is the tree's root.
@@ -2793,7 +2844,7 @@ pub fn is_image(content_type: &str, bytes: &[u8]) -> bool {
 /// An image body decoded for display: the picture (at most 8000 px a side), its format name
 /// and its natural size.
 pub fn decode_image(bytes: &[u8]) -> Result<(egui::ColorImage, String, [u32; 2]), String> {
-    let fmt = image::guess_format(bytes).map_err(|_| "Not an image format DevSuite can show (PNG, JPEG, GIF, WebP, BMP, ICO)".to_string())?;
+    let fmt = image::guess_format(bytes).map_err(|_| tr("Không phải định dạng hình DevSuite hiển thị được (PNG, JPEG, GIF, WebP, BMP, ICO)").to_string())?;
     let img = image::load_from_memory_with_format(bytes, fmt).map_err(|e| e.to_string())?;
     let size = [img.width(), img.height()];
     let img = if size[0].max(size[1]) > 8000 { img.thumbnail(8000, 8000) } else { img };
@@ -3455,7 +3506,7 @@ mod tests {
         assert_eq!(f.base, None);
         let one = body_view("k".into(), raw, "", "a[1]");
         assert_eq!(one.base.as_deref(), Some("$.a[1]"));
-        assert_eq!(body_view("k".into(), raw, "", "$.zz").note.as_deref(), Some("No match"));
+        assert_eq!(body_view("k".into(), raw, "", "$.zz").note.as_deref(), Some("Không khớp"));
         assert!(body_view("k".into(), raw, "", "$[?(x)]").note.is_some());
         let x = body_view("k".into(), "<r><v>1</v></r>", "text/xml", "");
         assert!(!x.is_json);
@@ -3488,7 +3539,7 @@ mod tests {
         // The body view of a filter that matches too much says so and stays small.
         let raw = root.to_string();
         let v = body_view("k".into(), &raw, "application/json", "$..*");
-        assert!(v.note.as_deref().unwrap_or("").contains("first"), "{:?}", v.note);
+        assert!(v.note.as_deref().unwrap_or("").contains("kết quả đầu"), "{:?}", v.note);
         assert!(v.pretty.len() <= PRETTY_MAX + 40);
         // Pretty printing stops at the cap.
         let big = json!({ "s": "x".repeat(3_000_000) }).to_string();
@@ -3741,6 +3792,20 @@ paths:
         let d = diff_lines("a\nb\nc\nd", "a\nc\nx\nd");
         let s: Vec<String> = d.iter().map(|(o, l)| format!("{}{l}", match o { Op::Same => ' ', Op::Add => '+', Op::Del => '-' })).collect();
         assert_eq!(s, [" a", "-b", " c", "+x", " d"]);
+    }
+
+    #[test]
+    fn live_repaints_only_while_shown_and_caps_hidden_queue() {
+        // Drawn this frame or the one before: shown. Never drawn, or two frames ago: hidden.
+        assert!(!shown_lately(0, 0));
+        assert!(shown_lately(11, 10) && shown_lately(11, 12));
+        assert!(!shown_lately(11, 14));
+        // Shown: everything is kept, however many wait.
+        assert!(keep_event(true, true, HIDDEN_QUEUE * 3));
+        // Hidden: messages up to the cap, state changes always.
+        assert!(keep_event(true, false, HIDDEN_QUEUE - 1));
+        assert!(!keep_event(true, false, HIDDEN_QUEUE));
+        assert!(keep_event(false, false, HIDDEN_QUEUE * 3));
     }
 
     #[test]
