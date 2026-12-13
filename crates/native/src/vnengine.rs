@@ -474,8 +474,12 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
     if mark == Mark::Horn {
         // Telex: a lone w that became ư, typed again, is w ("ww" → "w").
         if o.method == Method::Telex && seen && e == w.ls.len() && e - s == 1 && w.ls[s].c == 'u' && w.ls[s].m == Mark::Horn && w.ls[s].w {
-            w.ls.pop();
+            // The w keeps the capital of the first key: "Ww" is "W" (as "Aaa" is "Aa").
+            let up = w.ls.pop().is_some_and(|l| l.up);
             lit(w, k);
+            if let Some(l) = w.ls.last_mut() {
+                l.up |= up;
+            }
             return Did::Undo;
         }
         // uo → ươ together; otherwise the last u, o or a (a takes a breve).
@@ -703,9 +707,106 @@ pub fn diff(old: &str, new: &str) -> Edit {
     Edit { back: a.len() - same, text: b[same..].iter().collect() }
 }
 
-/// Text conversions (for the converter in the tab).
+/// A combining mark (U+0300–U+036F): what decomposed text (macOS file names, some web pages)
+/// writes after the letter.
+fn is_combining(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+/// The shape a Vietnamese combining mark gives (circumflex, breve, horn).
+fn combining_shape(c: char) -> Option<Mark> {
+    match c {
+        '\u{302}' => Some(Mark::Hat),
+        '\u{306}' => Some(Mark::Breve),
+        '\u{31b}' => Some(Mark::Horn),
+        _ => None,
+    }
+}
+
+/// The tone (1–5) a combining mark gives; U+0340/U+0341 are the old tone forms of grave/acute.
+fn combining_tone(c: char) -> Option<u8> {
+    match c {
+        '\u{301}' | '\u{341}' => Some(1),
+        '\u{300}' | '\u{340}' => Some(2),
+        '\u{309}' => Some(3),
+        '\u{303}' => Some(4),
+        '\u{323}' => Some(5),
+        _ => None,
+    }
+}
+
+/// Decomposed Vietnamese → one character per letter ("Vie\u{302}\u{323}t" → "Việt"), the form
+/// every app searches and compares in. Marks in either order, on a plain or a half-built letter
+/// ("ê" + U+0301) are taken; anything else is left as it is.
+pub fn compose(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        let Some((b, mut m, mut t)) = split_letter(c).filter(|x| x.1 != Mark::Bar) else {
+            out.push(c);
+            continue;
+        };
+        let start = i;
+        while let Some(&n) = chars.get(i) {
+            if let Some(sh) = combining_shape(n).filter(|&sh| m == Mark::None && shape_fits(b, sh)) {
+                m = sh;
+            } else if let Some(tn) = combining_tone(n).filter(|_| t == 0) {
+                t = tn;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            out.push(c);
+            continue;
+        }
+        let v = toned(base(&L { c: b, up: false, m, w: false }), t);
+        if c.is_uppercase() {
+            out.extend(v.to_uppercase());
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Vietnamese letters → the plain letter and combining marks, in Unicode's canonical order (NFD):
+/// "Việt" → "Vie\u{323}\u{302}t". đ has no decomposition and stays.
+pub fn decompose(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for c in compose(s).chars() {
+        let Some((b, m, t)) = split_letter(c).filter(|x| x.1 != Mark::Bar && (x.1 != Mark::None || x.2 > 0)) else {
+            out.push(c);
+            continue;
+        };
+        out.push(if c.is_uppercase() { b.to_ascii_uppercase() } else { b });
+        let shape = match m {
+            Mark::Hat => Some('\u{302}'),
+            Mark::Breve => Some('\u{306}'),
+            Mark::Horn => Some('\u{31b}'),
+            _ => None,
+        };
+        let tone = (t > 0).then(|| ['\u{301}', '\u{300}', '\u{309}', '\u{303}', '\u{323}'][t as usize - 1]);
+        // Canonical order goes by combining class: horn 216, dot below 220, the others 230.
+        if tone == Some('\u{323}') && matches!(m, Mark::Hat | Mark::Breve) {
+            out.extend(tone);
+            out.extend(shape);
+        } else {
+            out.extend(shape);
+            out.extend(tone);
+        }
+    }
+    out
+}
+
+/// Text conversions (for the converter in the tab). Decomposed marks go too.
 pub fn strip_marks(s: &str) -> String {
     s.chars()
+        .filter(|&c| !is_combining(c))
         .map(|c| {
             let lower = c.to_lowercase().next().unwrap_or(c);
             let plain = match lower {
@@ -797,7 +898,8 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
             }
             continue;
         }
-        if !glued {
+        // A digit glues ("ko1", "vn2024" are names or codes, not abbreviations).
+        if !glued && !c.is_ascii_digit() {
             if let Some(text) = expand_word(ty.shown(), capped, &expand) {
                 for _ in 0..ty.shown().chars().count() {
                     out.pop();
@@ -866,7 +968,8 @@ fn split_letter(c: char) -> Option<(char, Mark, u8)> {
 /// Unicode Vietnamese → VIQR ("Việt" → "Vie^.t"). Marks that the reader would take for marks
 /// are kept with a backslash ("ba." → "ba\."), so `from_viqr` gives the same text back.
 pub fn to_viqr(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    // Decomposed letters first become whole ones (their marks would be lost otherwise).
+    let chars: Vec<char> = compose(s).chars().collect();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     // A tone was written in this word: the reader takes no second one.
     let mut toned_word = false;
@@ -2027,5 +2130,51 @@ mod tests {
         assert_eq!(simulate("vn. ko ", &on, |w| expand_abbrev(w, &l, false)), "Việt Nam. Không ");
         assert_eq!(expand_word("Xyz", true, |w| expand_abbrev(w, &l, false)), None);
         assert_eq!(expand_word("Vn", false, |w| expand_abbrev(w, &l, false)), None);
+    }
+
+    #[test]
+    fn w_typed_twice_keeps_the_capital() {
+        assert_eq!(t("Ww"), "W");
+        assert_eq!(t("WW"), "W");
+        assert_eq!(t("ww"), "w");
+        assert_eq!(t("Www"), "Www");
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("Wwindows"), "Windows");
+    }
+
+    #[test]
+    fn a_digit_does_not_expand_an_abbreviation() {
+        let l = abbrevs();
+        let ex = |w: &str| expand_abbrev(w, &l, true);
+        let o = Opts::default();
+        assert_eq!(simulate("ko1 vn2024 ", &o, ex), "ko1 vn2024 ");
+        assert_eq!(simulate("ko vn, ", &o, ex), "không Việt Nam, ");
+    }
+
+    #[test]
+    fn decomposed_text_is_composed_and_back() {
+        // NFD as macOS writes it: base letter, then marks by combining class.
+        let nfd = "Vie\u{323}\u{302}t Nam đe\u{323}p qua\u{301}, ngu\u{31b}o\u{31b}\u{300}i ăn: a\u{306}\u{301}c";
+        assert_eq!(compose(nfd), "Việt Nam đẹp quá, người ăn: ắc");
+        assert_eq!(decompose("Việt Nam đẹp quá, người ăn: ắc"), nfd.replace("ăn", "a\u{306}n"));
+        // Marks in the other order, on a half-built letter, and the old tone forms.
+        assert_eq!(compose("e\u{302}\u{323}"), "ệ");
+        assert_eq!(compose("ê\u{301}"), "ế");
+        assert_eq!(compose("A\u{341}"), "Á");
+        assert_eq!(compose("Ư\u{323}"), "Ự");
+        // Marks that are not Vietnamese stay as they are.
+        assert_eq!(compose("i\u{302}"), "i\u{302}");
+        assert_eq!(compose("n\u{303}"), "n\u{303}");
+        assert_eq!(compose("á\u{301}"), "á\u{301}");
+        assert_eq!(compose("\u{301}x"), "\u{301}x");
+        assert_eq!(decompose("abc đ"), "abc đ");
+        // Every syllable goes there and back.
+        for syl in SYLLABLES.split_whitespace() {
+            assert_eq!(compose(&decompose(syl)), syl, "{syl}");
+            let up = syl.to_uppercase();
+            assert_eq!(compose(&decompose(&up)), up, "{up}");
+        }
+        assert_eq!(strip_marks(nfd), "Viet Nam dep qua, nguoi an: ac");
+        assert_eq!(to_viqr("Vie\u{323}\u{302}t"), "Vie^.t");
     }
 }
