@@ -2,7 +2,9 @@
 //! the i / m / s / x / U flags as toggles, live highlighting of the matches in the test text
 //! (alternating colours, capture groups in their own colours), a match list with every group by
 //! number and name, Replace and Split modes, a panel that explains the pattern token by token, a
-//! cheat sheet, a small library of common patterns, and errors with their position.
+//! cheat sheet, a small library of common patterns, and errors with their position. Also: a
+//! line-by-line test (each line matches or not, "contains" or "whole line"), find-all snippets
+//! for JavaScript / Python / Go / Java / C# / PHP, and saved patterns (native-tb-regex.json).
 //!
 //! The `regex` crate matches in linear time, so there is no catastrophic backtracking to fear; the
 //! work still runs on a worker thread (debounced for big texts) and only the first `MAX_KEEP`
@@ -842,6 +844,270 @@ pub mod engine {
             (t("Thay thế"), vec![("$1", t("nội dung nhóm 1")), ("${tên}", t("nội dung nhóm có tên")), ("${1}a", t("nhóm 1 rồi chữ a")), ("$0", t("toàn bộ kết quả khớp")), ("$$", t("dấu $"))]),
         ]
     }
+
+    // ---------- line by line ----------
+
+    /// The pattern wrapped to match a whole line only. In x mode a newline ends a trailing
+    /// `# comment` before the closing parenthesis.
+    pub fn build_whole(pat: &str, f: Flags) -> Result<Regex, PatError> {
+        build(&format!("\\A(?:{}{})\\z", pat, if f.x { "\n" } else { "" }), f)
+    }
+
+    /// Tests every line of the text on its own (a final "\r" is not part of the line; the empty
+    /// piece after a final "\n" is not a line). The first `keep` lines as (start byte, end byte,
+    /// matched), the number of lines that match and the number of lines.
+    pub fn line_results(re: &Regex, text: &str, keep: usize) -> (Vec<(usize, usize, bool)>, usize, usize) {
+        let mut v = Vec::new();
+        let (mut hits, mut n) = (0, 0);
+        let mut start = 0;
+        for piece in text.split('\n') {
+            let a = start;
+            start += piece.len() + 1;
+            if a == text.len() && text.ends_with('\n') {
+                break;
+            }
+            let line = piece.strip_suffix('\r').unwrap_or(piece);
+            let ok = re.is_match(line);
+            if ok {
+                hits += 1;
+            }
+            if v.len() < keep {
+                v.push((a, a + line.len(), ok));
+            }
+            n += 1;
+        }
+        (v, hits, n)
+    }
+
+    // ---------- code in other languages ----------
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum CodeLang {
+        Js,
+        Python,
+        Go,
+        Java,
+        CSharp,
+        Php,
+    }
+
+    pub const CODE_LANGS: &[(CodeLang, &str)] = &[(CodeLang::Js, "JavaScript"), (CodeLang::Python, "Python"), (CodeLang::Go, "Go"), (CodeLang::Java, "Java"), (CodeLang::CSharp, "C#"), (CodeLang::Php, "PHP")];
+
+    /// Walks the pattern outside escapes and character classes, calling `f` with each char and
+    /// whether it is "free" (not escaped, not in a class); escapes come through as a pair.
+    fn walk(pat: &str, mut f: impl FnMut(&mut String, &str, bool)) -> String {
+        let mut out = String::with_capacity(pat.len() + 8);
+        let cs: Vec<(usize, char)> = pat.char_indices().collect();
+        let mut i = 0;
+        let mut depth = 0usize;
+        while i < cs.len() {
+            let (b, c) = cs[i];
+            let end = |k: usize| cs.get(k).map_or(pat.len(), |x| x.0);
+            if c == '\\' {
+                let e = end(i + 2);
+                f(&mut out, &pat[b..e], false);
+                i += 2;
+                continue;
+            }
+            if c == '[' {
+                // A "]" right after "[" or "[^" is a literal.
+                let mut j = i + 1;
+                if depth == 0 {
+                    if cs.get(j).is_some_and(|x| x.1 == '^') {
+                        j += 1;
+                    }
+                    if cs.get(j).is_some_and(|x| x.1 == ']') {
+                        j += 1;
+                    }
+                }
+                depth += 1;
+                f(&mut out, &pat[b..end(j)], false);
+                i = j;
+                continue;
+            }
+            if c == ']' && depth > 0 {
+                depth -= 1;
+                f(&mut out, "]", false);
+                i += 1;
+                continue;
+            }
+            f(&mut out, &pat[b..end(i + 1)], depth == 0);
+            i += 1;
+        }
+        out
+    }
+
+    /// `(?<name>` as `(?P<name>` (Python, Go); escapes and classes stay as they are.
+    pub fn p_names(pat: &str) -> String {
+        let mut pending = 0u8; // 1 after a free "(", 2 after "(?"
+        walk(pat, |out, s, free| {
+            if free && s == "<" && pending == 2 {
+                out.push_str("P<");
+            } else {
+                out.push_str(s);
+            }
+            pending = match (free, s, pending) {
+                (true, "(", _) => 1,
+                (true, "?", 1) => 2,
+                _ => 0,
+            };
+        })
+    }
+
+    /// For a /…/ literal: free "/" escaped, raw newlines as \n.
+    fn slashed(pat: &str) -> String {
+        walk(pat, |out, s, _| match s {
+            "/" => out.push_str("\\/"),
+            "\n" => out.push_str("\\n"),
+            "\r" => out.push_str("\\r"),
+            _ => out.push_str(s),
+        })
+    }
+
+    /// A double-quoted literal with C-like escapes (Java, Go fallback).
+    fn c_quoted(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// A Python raw string when one can hold the text, else a plain one.
+    fn py_quoted(s: &str) -> String {
+        let trailing = s.chars().rev().take_while(|c| *c == '\\').count();
+        let raw_ok = trailing % 2 == 0 && !s.contains(['\n', '\r']);
+        if raw_ok && !s.contains('"') {
+            format!("r\"{}\"", s)
+        } else if raw_ok && !s.contains('\'') {
+            format!("r'{}'", s)
+        } else {
+            c_quoted(s)
+        }
+    }
+
+    /// The flags a language cannot take, as letters.
+    fn missing(f: Flags, ok: &str) -> String {
+        f.letters().chars().filter(|c| !ok.contains(*c)).collect()
+    }
+
+    /// A short find-all snippet for the pattern in another language. The `regex` syntax is close
+    /// to theirs but not the same (e.g. `\z`, Unicode classes), so a note says so when a flag has
+    /// no equivalent there.
+    pub fn code_snippet(lang: CodeLang, pat: &str, f: Flags) -> String {
+        let (comment, ok) = match lang {
+            CodeLang::Python => ("#", "imsx"),
+            CodeLang::Go => ("//", "imsU"),
+            CodeLang::Js => ("//", "ims"),
+            CodeLang::Java | CodeLang::CSharp => ("//", "imsx"),
+            CodeLang::Php => ("//", "imsxU"),
+        };
+        let miss = missing(f, ok);
+        let name = CODE_LANGS.iter().find(|x| x.0 == lang).map_or("", |x| x.1);
+        let note = if miss.is_empty() { String::new() } else { format!("{} {}\n", comment, tf(format!("Lưu ý: {} không có cờ {}", name, miss))) };
+        let body = match lang {
+            CodeLang::Js => {
+                let mut fl = String::from("g");
+                fl.extend(f.letters().chars().filter(|c| "ims".contains(*c)));
+                if pat.contains("\\p") || pat.contains("\\P") {
+                    fl.push('u');
+                }
+                format!("const re = /{}/{};\nfor (const m of text.matchAll(re)) {{\n  console.log(m[0], m.index, m.groups);\n}}", slashed(pat), fl)
+            }
+            CodeLang::Python => {
+                let fl: Vec<&str> = [(f.i, "re.IGNORECASE"), (f.m, "re.MULTILINE"), (f.s, "re.DOTALL"), (f.x, "re.VERBOSE")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                let args = if fl.is_empty() { String::new() } else { format!(", {}", fl.join(" | ")) };
+                format!("import re\n\npattern = re.compile({}{})\nfor m in pattern.finditer(text):\n    print(m.group(0), m.start(), m.groupdict())", py_quoted(&p_names(pat)), args)
+            }
+            CodeLang::Go => {
+                let inline: String = f.letters().chars().filter(|c| "imsU".contains(*c)).collect();
+                let full = format!("{}{}", if inline.is_empty() { String::new() } else { format!("(?{})", inline) }, p_names(pat));
+                let lit = if full.contains('`') { c_quoted(&full) } else { format!("`{}`", full) };
+                format!("re := regexp.MustCompile({})\nfor _, m := range re.FindAllStringSubmatch(text, -1) {{\n\tfmt.Println(m)\n}}", lit)
+            }
+            CodeLang::Java => {
+                let mut fl: Vec<&str> = [(f.i, "Pattern.CASE_INSENSITIVE"), (f.i, "Pattern.UNICODE_CASE"), (f.m, "Pattern.MULTILINE"), (f.s, "Pattern.DOTALL"), (f.x, "Pattern.COMMENTS")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                fl.dedup();
+                let args = if fl.is_empty() { String::new() } else { format!(", {}", fl.join(" | ")) };
+                format!("Pattern p = Pattern.compile({}{});\nMatcher m = p.matcher(text);\nwhile (m.find()) {{\n    System.out.println(m.group() + \" @\" + m.start());\n}}", c_quoted(pat), args)
+            }
+            CodeLang::CSharp => {
+                let fl: Vec<&str> = [(f.i, "RegexOptions.IgnoreCase"), (f.m, "RegexOptions.Multiline"), (f.s, "RegexOptions.Singleline"), (f.x, "RegexOptions.IgnorePatternWhitespace")].iter().filter(|x| x.0).map(|x| x.1).collect();
+                let args = if fl.is_empty() { String::new() } else { format!(", {}", fl.join(" | ")) };
+                format!("var re = new Regex(@\"{}\"{});\nforeach (Match m in re.Matches(text))\n{{\n    Console.WriteLine($\"{{m.Value}} @{{m.Index}}\");\n}}", pat.replace('"', "\"\""), args)
+            }
+            CodeLang::Php => {
+                let mut fl: String = f.letters().chars().filter(|c| "imsxU".contains(*c)).collect();
+                fl.push('u');
+                let lit = format!("/{}/{}", slashed(pat), fl).replace('\\', "\\\\").replace('\'', "\\'");
+                format!("preg_match_all('{}', $text, $matches, PREG_SET_ORDER);\nprint_r($matches);", lit)
+            }
+        };
+        format!("{}{}\n", note, body)
+    }
+
+    // ---------- saved patterns ----------
+
+    /// A pattern the user kept (native-tb-regex.json).
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct SavedPat {
+        pub name: String,
+        pub pattern: String,
+        pub flags: String,
+        pub tpl: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct SavedFile {
+        pub patterns: Vec<SavedPat>,
+        pub whole_line: bool,
+    }
+
+    /// The most patterns kept.
+    pub const MAX_SAVED: usize = 200;
+
+    /// A default name for a pattern: its first 40 chars on one line.
+    pub fn default_name(pat: &str) -> String {
+        let one: String = pat.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > 40 {
+            format!("{}…", one.chars().take(40).collect::<String>())
+        } else {
+            one
+        }
+    }
+
+    /// Adds a pattern at the top; one with the same name (case-insensitive) is replaced. The list
+    /// is cut at `MAX_SAVED`. Returns true when it replaced one.
+    pub fn upsert(list: &mut Vec<SavedPat>, mut p: SavedPat) -> bool {
+        p.name = p.name.trim().to_string();
+        if p.name.is_empty() {
+            p.name = default_name(&p.pattern);
+        }
+        let old = list.iter().position(|x| x.name.to_lowercase() == p.name.to_lowercase());
+        if let Some(i) = old {
+            list.remove(i);
+        }
+        list.insert(0, p);
+        list.truncate(MAX_SAVED);
+        old.is_some()
+    }
+
+    pub fn saved_from_json(text: &str) -> SavedFile {
+        let mut s: SavedFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        s.patterns.retain(|p| !p.pattern.is_empty());
+        s.patterns.truncate(MAX_SAVED);
+        s
+    }
 }
 
 // ---------- the page ----------
@@ -858,8 +1124,21 @@ enum Mode {
 enum Side {
     #[default]
     Matches,
+    Lines,
     Explain,
 }
+
+/// Which lines the line-by-line list shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum LineShow {
+    #[default]
+    All,
+    Match,
+    NoMatch,
+}
+
+/// Lines kept for the line-by-line list.
+const MAX_LINES: usize = 20_000;
 
 struct Job {
     gen: u64,
@@ -868,6 +1147,8 @@ struct Job {
     text: String,
     tpl: String,
     mode: Mode,
+    /// Test line by line: None = no, Some(whole line).
+    lines: Option<bool>,
 }
 
 /// What the worker found for one set of inputs.
@@ -878,6 +1159,8 @@ struct Found {
     capped: bool,
     replaced: Option<(String, Vec<(usize, usize)>, usize)>,
     pieces: Option<(Vec<String>, usize)>,
+    /// Line by line: (whole line, lines kept, lines that match, lines).
+    lines: Option<(bool, Vec<(usize, usize, bool)>, usize, usize)>,
 }
 
 struct Done {
@@ -893,7 +1176,12 @@ fn work(j: Job) -> Done {
         let (hits, total, capped) = find_all(&re, &j.text, MAX_KEEP, MAX_COUNT);
         let replaced = (j.mode == Mode::Replace).then(|| replace_preview(&re, &j.text, &j.tpl, MAX_KEEP));
         let pieces = (j.mode == Mode::Split).then(|| split(&re, &j.text, MAX_KEEP));
-        Found { names, hits, total, capped, replaced, pieces }
+        let lines = j.lines.and_then(|whole| {
+            let r = if whole { build_whole(&j.pat, j.flags).ok()? } else { re.clone() };
+            let (v, hit, n) = line_results(&r, &j.text, MAX_LINES);
+            Some((whole, v, hit, n))
+        });
+        Found { names, hits, total, capped, replaced, pieces, lines }
     });
     Done { gen: j.gen, ms: t0.elapsed().as_secs_f64() * 1000.0, res }
 }
@@ -928,11 +1216,39 @@ pub struct State {
     reveal_text: bool,
     reveal_list: bool,
     hover_tok: Option<usize>,
+    // saved patterns and the line-by-line options (native-tb-regex.json)
+    saved: SavedFile,
+    save_name: String,
+    line_show: LineShow,
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-tb-regex.json")
+}
+
+fn load_saved() -> SavedFile {
+    std::fs::read_to_string(saved_path()).map(|t| saved_from_json(&t)).unwrap_or_default()
+}
+
+/// Writes the saved patterns on a worker thread (atomically); never in a screenshot run.
+fn store_saved(s: &SavedFile) {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(s) else { return };
+    std::thread::spawn(move || {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::theme::write_atomic(&saved_path(), &text);
+    });
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
+            saved: load_saved(),
+            save_name: String::new(),
+            line_show: LineShow::All,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -1064,7 +1380,8 @@ impl State {
             self.rows.clear();
             return;
         }
-        let job = Job { gen: self.gen, pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode };
+        let lines = (self.side == Side::Lines).then_some(self.saved.whole_line);
+        let job = Job { gen: self.gen, pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, lines };
         let tx = self.tx.clone().expect("channel");
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1234,7 +1551,8 @@ impl State {
                 }
                 egui::Popup::close_all(ui.ctx());
             }
-            let cheat = kit::btn(ui, p, "info", t("Tra cứu")).on_hover_text(t("Bảng cú pháp: bấm một mục để chèn vào mẫu"));
+            self.saved_menu(ui, p);
+            let cheat =kit::btn(ui, p, "info", t("Tra cứu")).on_hover_text(t("Bảng cú pháp: bấm một mục để chèn vào mẫu"));
             let mut ins = None;
             egui::Popup::from_toggle_button_response(&cheat).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_width(440.0);
@@ -1283,8 +1601,87 @@ impl State {
                         kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
                     }
                 }
+                ui.separator();
+                ui.label(RichText::new(t("Mã tìm tất cả trong ngôn ngữ khác")).size(11.5).color(p.fg3));
+                for (lang, name) in CODE_LANGS {
+                    if ui.button(*name).on_hover_text(t("Cú pháp regex mỗi ngôn ngữ hơi khác nhau: hãy thử lại mẫu ở đó")).clicked() {
+                        ui.ctx().copy_text(code_snippet(*lang, &self.pattern, self.flags));
+                        kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép mã {}", name)));
+                    }
+                }
             });
         });
+    }
+
+    /// The "Saved" button: save the current pattern under a name, load or delete saved ones.
+    fn saved_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let n = self.saved.patterns.len();
+        let label = if n == 0 { t("Đã lưu").to_string() } else { tf(format!("Đã lưu ({})", n)) };
+        let b = kit::btn(ui, p, "star", &label).on_hover_text(t("Mẫu bạn đã lưu"));
+        let mut load = None;
+        let mut del = None;
+        let mut save = false;
+        egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(t("Lưu mẫu hiện tại")).family(crate::theme::semibold()));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let can = !self.pattern.is_empty();
+                egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                    ui.set_height(30.0);
+                    let hint = if can { default_name(&self.pattern) } else { t("Nhập mẫu trước").to_string() };
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.save_name).frame(egui::Frame::NONE).hint_text(hint).desired_width(250.0));
+                    if can && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        save = true;
+                    }
+                });
+                ui.add_enabled_ui(can, |ui| {
+                    if ui.add_sized([90.0, 30.0], kit::primary(t("Lưu"), p)).clicked() {
+                        save = true;
+                    }
+                });
+            });
+            ui.label(RichText::new(t("Lưu cả cờ và chuỗi thay thế; trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
+            ui.add_space(6.0);
+            if self.saved.patterns.is_empty() {
+                ui.label(RichText::new(t("Chưa có mẫu nào được lưu.")).color(p.fg3));
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                for (k, sp) in self.saved.patterns.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 30.0;
+                        let r = ui.allocate_ui(Vec2::new(w, 42.0), |ui| lib_row(ui, p, &sp.name, &sp.pattern, &sp.flags)).inner;
+                        if r.clicked() {
+                            load = Some(k);
+                        }
+                        if kit::icon_btn(ui, p, "trash", t("Xoá mẫu đã lưu")).clicked() {
+                            del = Some(k);
+                        }
+                    });
+                }
+            });
+        });
+        if save {
+            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone() };
+            let replaced = upsert(&mut self.saved.patterns, sp);
+            self.save_name.clear();
+            store_saved(&self.saved);
+            kit::toast(ui.ctx(), kit::Kind::Ok, if replaced { t("Đã ghi đè mẫu cùng tên") } else { t("Đã lưu mẫu") });
+        }
+        if let Some(k) = load {
+            let sp = self.saved.patterns[k].clone();
+            self.set_pattern(&sp.pattern, &sp.flags);
+            if !sp.tpl.is_empty() {
+                self.tpl = sp.tpl;
+            }
+            egui::Popup::close_all(ui.ctx());
+        }
+        if let Some(k) = del {
+            let gone = self.saved.patterns.remove(k);
+            store_saved(&self.saved);
+            kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã xoá “{}”", gone.name)));
+        }
     }
 
     fn insert_in_pattern(&mut self, ctx: &egui::Context, s: &str) {
@@ -1691,12 +2088,19 @@ impl State {
             let label = tf(format!("Kết quả ({})", n));
             let mut side = self.side;
             ui.horizontal(|ui| {
-                kit::tabs(ui, p, &mut side, &[(Side::Matches, label.as_str()), (Side::Explain, t("Giải thích"))]);
+                kit::tabs(ui, p, &mut side, &[(Side::Matches, label.as_str()), (Side::Lines, t("Từng dòng")), (Side::Explain, t("Giải thích"))]);
             });
-            self.side = side;
+            if side != self.side {
+                let need = side == Side::Lines && self.found().is_some_and(|f| f.lines.is_none());
+                self.side = side;
+                if need {
+                    self.mark();
+                }
+            }
             ui.add_space(4.0);
             match self.side {
                 Side::Matches => self.match_list(ui, p),
+                Side::Lines => self.line_list(ui, p),
                 Side::Explain => self.explain_list(ui, p),
             }
         });
@@ -1837,6 +2241,95 @@ impl State {
         if let Some(k) = pick {
             self.select(k);
         }
+    }
+
+    /// Line by line: every line of the test text marked as matching or not (like grep), with a
+    /// "whole line" switch and copies of the lines that match / do not.
+    fn line_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.pattern.is_empty() {
+            ui.label(RichText::new(t("Chưa có mẫu.")).color(p.fg3));
+            return;
+        }
+        if self.error().is_some() {
+            ui.label(RichText::new(t("Sửa lỗi trong mẫu để xem kết quả.")).color(p.fg3));
+            return;
+        }
+        let mut whole = self.saved.whole_line;
+        let mut show = self.line_show;
+        let mut copy: Option<bool> = None;
+        let lines = self.found().and_then(|f| f.lines.clone());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            kit::seg(ui, p, &mut whole, &[(false, t("Chứa mẫu")), (true, t("Khớp cả dòng"))]);
+            kit::seg(ui, p, &mut show, &[(LineShow::All, t("Tất cả")), (LineShow::Match, "✓"), (LineShow::NoMatch, "✗")]);
+            if lines.is_some() {
+                if kit::icon_btn(ui, p, "check", t("Sao chép các dòng khớp")).clicked() {
+                    copy = Some(true);
+                }
+                if kit::icon_btn(ui, p, "minus", t("Sao chép các dòng không khớp")).clicked() {
+                    copy = Some(false);
+                }
+            }
+        });
+        if whole != self.saved.whole_line {
+            self.saved.whole_line = whole;
+            store_saved(&self.saved);
+            self.mark();
+        }
+        self.line_show = show;
+        let Some((was_whole, v, hit, n)) = lines else {
+            kit::skeleton(ui, p, 4);
+            return;
+        };
+        if was_whole != whole && !self.busy() {
+            self.mark();
+        }
+        let text = &self.text;
+        if let Some(want) = copy {
+            let s: Vec<&str> = v.iter().filter(|x| x.2 == want).filter_map(|x| text.get(x.0..x.1)).collect();
+            ui.ctx().copy_text(s.join("\n"));
+            kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", s.len())));
+        }
+        let mut info = tf(format!("{} / {} dòng khớp", hit, n));
+        if n > v.len() {
+            info.push_str(&tf(format!(" · hiển thị {} dòng đầu", v.len())));
+        }
+        ui.label(RichText::new(info).size(12.0).color(p.fg3));
+        let rows: Vec<usize> = (0..v.len())
+            .filter(|&i| match show {
+                LineShow::All => true,
+                LineShow::Match => v[i].2,
+                LineShow::NoMatch => !v[i].2,
+            })
+            .collect();
+        if rows.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(t("Không có dòng nào.")).color(p.fg3));
+            return;
+        }
+        let row_h = 22.0;
+        let digits = n.to_string().len().max(2) as f32;
+        egui::ScrollArea::vertical().id_salt("tbre-lines").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+            for i in range {
+                let (a, b, ok) = v[rows[i]];
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                let painter = ui.painter_at(rect);
+                let cy = rect.center().y;
+                let col = if ok { kit::GREEN } else { p.fg3 };
+                if ok {
+                    painter.rect_filled(rect, 4.0, kit::GREEN.gamma_multiply(if p.dark { 0.12 } else { 0.08 }));
+                }
+                painter.text(egui::pos2(rect.left() + 6.0, cy), egui::Align2::LEFT_CENTER, if ok { "✓" } else { "✗" }, egui::FontId::proportional(12.5), col);
+                let num_x = rect.left() + 22.0;
+                painter.text(egui::pos2(num_x + digits * 8.0, cy), egui::Align2::RIGHT_CENTER, (rows[i] + 1).to_string(), egui::FontId::monospace(11.5), p.fg3);
+                let x = num_x + digits * 8.0 + 10.0;
+                let line = text.get(a..b).unwrap_or("");
+                let shown: String = line.chars().take(400).collect();
+                let shown = if shown.is_empty() { t("(dòng trống)").to_string() } else { shown };
+                let shown = kit::elide_with(&shown, rect.right() - x - 4.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
+                painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, shown, mono(), if ok { p.fg } else { p.fg2 });
+            }
+        });
     }
 
     fn explain_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2363,5 +2856,75 @@ mod tests {
         assert_eq!(found, vec!["#1f2328", "#FFF", "#2f6fe480"]);
         let uuid = build(LIBRARY[6].1, Flags { i: true, ..Default::default() }).unwrap();
         assert_eq!(uuid.find_iter(LIBRARY[6].3).count(), 2);
+    }
+
+    #[test]
+    fn lines_contain_or_whole() {
+        let text = "abc\r\n123\nab1\n\n";
+        let (v, hit, n) = line_results(&re(r"\d"), text, 100);
+        assert_eq!(n, 4);
+        assert_eq!(hit, 2);
+        assert_eq!(v.iter().map(|x| (&text[x.0..x.1], x.2)).collect::<Vec<_>>(), vec![("abc", false), ("123", true), ("ab1", true), ("", false)]);
+        let whole = build_whole(r"\d+", Flags::default()).unwrap();
+        let (v, hit, _) = line_results(&whole, text, 100);
+        assert_eq!(hit, 1);
+        assert!(v[1].2 && !v[2].2);
+        // Alternation stays inside the wrapper; x-mode comments do not swallow it.
+        let alt = build_whole("a|123", Flags::default()).unwrap();
+        assert!(!alt.is_match("abc") && alt.is_match("123"));
+        let x = build_whole("\\d+ # digits", Flags { x: true, ..Default::default() }).unwrap();
+        assert!(x.is_match("42") && !x.is_match("4a"));
+        let (v, _, n) = line_results(&re("a"), "a\na\na", 2);
+        assert_eq!((v.len(), n), (2, 3));
+        assert_eq!(line_results(&re("a"), "", 10).2, 1);
+    }
+
+    #[test]
+    fn named_groups_for_python_and_go() {
+        assert_eq!(p_names(r"(?<y>\d{4})-(?<m>\d\d)"), r"(?P<y>\d{4})-(?P<m>\d\d)");
+        assert_eq!(p_names(r"\(?<x>[(?<]"), r"\(?<x>[(?<]");
+        assert_eq!(p_names(r"(?P<a>x)(?:y)(?i)"), r"(?P<a>x)(?:y)(?i)");
+        assert_eq!(p_names(r"[]](?<n>a)"), r"[]](?P<n>a)");
+    }
+
+    #[test]
+    fn code_snippets() {
+        let f = Flags { i: true, m: true, ..Default::default() };
+        let js = code_snippet(CodeLang::Js, r"a/b\/c", f);
+        assert!(js.contains(r"/a\/b\/c/gim"), "{}", js);
+        let py = code_snippet(CodeLang::Python, r#"(?<n>")\d"#, f);
+        assert!(py.contains(r#"re.compile(r'(?P<n>")\d', re.IGNORECASE | re.MULTILINE)"#), "{}", py);
+        assert!(code_snippet(CodeLang::Python, r"a\\", Flags::default()).contains(r"r'a\\'") || code_snippet(CodeLang::Python, r"a\\", Flags::default()).contains(r#"r"a\\""#));
+        assert!(code_snippet(CodeLang::Python, "a\\", Flags::default()).contains(r#""a\\""#));
+        let go = code_snippet(CodeLang::Go, r"(?<w>\w+)", Flags { u: true, ..f });
+        assert!(go.contains(r"regexp.MustCompile(`(?imU)(?P<w>\w+)`)"), "{}", go);
+        assert!(!go.contains("//"));
+        let java = code_snippet(CodeLang::Java, r#"\d+"x"#, Flags { i: true, ..Default::default() });
+        assert!(java.contains(r#"Pattern.compile("\\d+\"x", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE)"#), "{}", java);
+        let cs = code_snippet(CodeLang::CSharp, r#"\d"q""#, Flags { s: true, ..Default::default() });
+        assert!(cs.contains(r#"new Regex(@"\d""q""", RegexOptions.Singleline)"#), "{}", cs);
+        let php = code_snippet(CodeLang::Php, r"it's/\d", Flags { u: true, ..Default::default() });
+        assert!(php.contains(r"preg_match_all('/it\'s\\/\\d/Uu'"), "{}", php);
+        // Flags a language lacks get a note line.
+        let js_x = code_snippet(CodeLang::Js, "a", Flags { x: true, u: true, ..Default::default() });
+        assert!(js_x.starts_with("// ") && js_x.lines().next().unwrap().contains("xU"), "{}", js_x);
+        assert!(code_snippet(CodeLang::Js, r"\p{L}+", Flags::default()).contains("/gu;"));
+    }
+
+    #[test]
+    fn saved_patterns() {
+        let mut list = vec![];
+        assert!(!upsert(&mut list, SavedPat { name: "  ".into(), pattern: "a   b\nc".into(), ..Default::default() }));
+        assert_eq!(list[0].name, "a b c");
+        assert!(!upsert(&mut list, SavedPat { name: "Email".into(), pattern: "x".into(), ..Default::default() }));
+        assert!(upsert(&mut list, SavedPat { name: "email".into(), pattern: "y".into(), flags: "i".into(), tpl: "$1".into() }));
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].name.as_str(), list[0].pattern.as_str()), ("email", "y"));
+        assert!(default_name(&"x".repeat(50)).ends_with('…'));
+        let f = SavedFile { patterns: list.clone(), whole_line: true };
+        let back = saved_from_json(&serde_json::to_string(&f).unwrap());
+        assert_eq!(back, f);
+        assert_eq!(saved_from_json("\u{feff}{\"patterns\":[{\"name\":\"e\",\"pattern\":\"\"}]}"), SavedFile::default());
+        assert_eq!(saved_from_json("not json"), SavedFile::default());
     }
 }
