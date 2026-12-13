@@ -157,6 +157,8 @@ struct Doc {
     follow: bool,
     /// Editor groups showing this tab (bit 0: left, bit 1: right); 0 until placed.
     groups: u8,
+    /// "Save" in the close dialog: close the tab once the save has succeeded.
+    close_after_save: bool,
 }
 
 impl Doc {
@@ -186,6 +188,7 @@ impl Doc {
             extra: vec![],
             follow: false,
             groups: 0,
+            close_after_save: false,
         }
     }
     fn is_text(&self) -> bool {
@@ -225,13 +228,19 @@ enum Job {
     Save { id: u64, text: String },
     Gutter { id: u64 },
     Reload { id: u64 },
-    Search,
+    /// seq: the search it answers; an answer to an older one is dropped.
+    Search { seq: u64 },
     Replace,
     Top,
     Status,
     Diff { id: u64 },
     Show { id: u64 },
-    Commit,
+    /// The tabs whose text the commit writes first: (doc, text written).
+    Commit { saved: Vec<(u64, String)> },
+    /// Moved to the Recycle Bin (or failed).
+    Delete { path: PathBuf },
+    /// Discarded one file's changes (git checkout, or the Recycle Bin for a new file).
+    Discard { path: PathBuf, removed: bool },
     Branch,
     Files,
     Init,
@@ -244,6 +253,8 @@ enum Modal {
     Create { dir: PathBuf, is_dir: bool, name: String },
     Rename { path: PathBuf, name: String },
     Delete { path: PathBuf, dir: bool },
+    /// Source control: throw away one file's changes.
+    Discard { rel: String, full: PathBuf, kind: DiscardKind },
     CloseDirty { id: u64 },
     ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool> },
 }
@@ -463,11 +474,15 @@ pub struct Code {
     s_results: Vec<FileHits>,
     s_info: String,
     s_focus: bool,
+    /// The latest search sent; older answers are dropped.
+    s_seq: u64,
     // source control
     scm_top: Option<PathBuf>,
     scm_items: Vec<ScmItem>,
     scm_msg: String,
     scm_state: String,
+    /// A commit job is running: the button waits for it.
+    committing: bool,
     branch: String,
     // overlays
     quick: Option<Quick>,
@@ -512,6 +527,113 @@ fn same_path(a: &Path, b: &Path) -> bool {
 fn trims_on_save(lang: Lang, path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     !matches!(lang, Lang::Markdown | Lang::Diff) && !matches!(ext.as_str(), "md" | "markdown" | "diff" | "patch")
+}
+
+/// Whether an edit timer still leads to an auto save: the tab has unsaved changes and a file.
+fn autosave_pending(dirty: bool, has_path: bool) -> bool {
+    dirty && has_path
+}
+
+/// How "discard changes" undoes a file, from its git status letters (index x, work tree y).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiscardKind {
+    /// Tracked and changed or deleted: back to HEAD's copy.
+    Checkout,
+    /// Untracked: the file goes to the Recycle Bin.
+    Recycle,
+    /// Added to the index but not in HEAD: taken out of the index, then to the Recycle Bin.
+    Unadd,
+}
+
+/// None for what one click cannot undo safely: renames, copies and merge conflicts.
+fn discard_kind(x: char, y: char) -> Option<DiscardKind> {
+    match (x, y) {
+        ('?', _) => Some(DiscardKind::Recycle),
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') | ('R' | 'C', _) | ('!', _) => None,
+        ('A', _) => Some(DiscardKind::Unadd),
+        (' ' | 'M' | 'D' | 'T', ' ' | 'M' | 'D' | 'T') if (x, y) != (' ', ' ') => Some(DiscardKind::Checkout),
+        _ => None,
+    }
+}
+
+/// A new name typed in the rename box: None when it is fine, else why not.
+fn rename_problem(old: &Path, name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return Some(crate::i18n::t("Tên không hợp lệ"));
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Some(crate::i18n::t("Tên không được chứa / \\ : * ? \" < > |"));
+    }
+    let to = old.with_file_name(name);
+    // A change of case only is the same entry on Windows: allowed.
+    if to.exists() && !same_path(&to, old) {
+        return Some(crate::i18n::t("Đã có file hoặc thư mục trùng tên"));
+    }
+    None
+}
+
+/// The pFrom list for SHFileOperationW: each path ends with a NUL and the list with one more.
+/// Only full, plain paths: the shell ignores FOF_ALLOWUNDO for a relative path (it would delete
+/// it for good) and expands wildcards.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shell_list(paths: &[PathBuf]) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let ok = |s: &&str| {
+            let b = s.as_bytes();
+            let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+            let unc = s.len() > 2 && s.starts_with(r"\\");
+            (drive || unc) && !s.contains('/') && !s.contains(['*', '?', '\0']) && !s.starts_with(r"\\?\") && !s.split('\\').any(|c| c == "." || c == "..")
+        };
+        let s = p.to_str().filter(ok).ok_or_else(|| crate::i18n::tf(format!("Không chuyển được vào Thùng rác: đường dẫn không hợp lệ ({})", p.display())))?;
+        out.extend(s.encode_utf16());
+        out.push(0);
+    }
+    if out.is_empty() {
+        return Err(crate::i18n::t("Không có mục nào để chuyển vào Thùng rác.").into());
+    }
+    out.push(0);
+    Ok(out)
+}
+
+/// Moves paths to the Recycle Bin through the Windows shell, as Delete does in Explorer.
+/// When Windows cannot recycle an item, FOF_WANTNUKEWARNING makes it ask before deleting it for
+/// good, so this never deletes permanently on its own. Blocking: call it off the UI thread.
+#[cfg(windows)]
+fn recycle(paths: &[PathBuf]) -> Result<(), String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+    let from = shell_list(paths)?;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: windows::core::PCWSTR(from.as_ptr()),
+        // Our dialog already asked; the shell still warns before anything would be destroyed.
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0) as u16,
+        ..Default::default()
+    };
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        Err(crate::i18n::t("Đã dừng: có mục chưa được chuyển vào Thùng rác.").into())
+    } else if rc != 0 {
+        Err(crate::i18n::tf(format!("Windows không chuyển được vào Thùng rác (mã {rc:#x}).")))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn recycle(_paths: &[PathBuf]) -> Result<(), String> {
+    Err("The Recycle Bin is only on Windows".into())
+}
+
+/// How long until an edit timer that has run for elapsed is due (at least a few ms).
+fn autosave_wait(elapsed: Duration) -> Duration {
+    AUTO_SAVE_DELAY.saturating_sub(elapsed).max(Duration::from_millis(10))
 }
 
 /// The tab to show once `id` leaves `list`: the next one, else the previous one.
@@ -881,10 +1003,12 @@ impl Code {
             s_results: vec![],
             s_info: String::new(),
             s_focus: false,
+            s_seq: 0,
             scm_top: None,
             scm_items: vec![],
             scm_msg: String::new(),
             scm_state: String::new(),
+            committing: false,
             branch: String::new(),
             quick: None,
             files: None,
@@ -1461,6 +1585,8 @@ impl Code {
     // ------------------------------------------------------------------ search / scm
 
     fn run_search(&mut self, ctx: &egui::Context) {
+        // Whatever is still on its way answers an older query.
+        self.s_seq += 1;
         self.s_results.clear();
         if self.sq.is_empty() {
             self.s_info.clear();
@@ -1472,7 +1598,7 @@ impl Code {
         };
         self.s_info = crate::i18n::t("Đang tìm…").into();
         let url = format!("/fs/search?root={}&q={}&case={}&word={}&regex={}", enc(&root.to_string_lossy()), enc(&self.sq), self.s_case, self.s_word, self.s_re);
-        self.jobs.push((Job::Search, backend::get(ctx, &url)));
+        self.jobs.push((Job::Search { seq: self.s_seq }, backend::get(ctx, &url)));
     }
 
     /// The preview of "replace all", for the confirmation.
@@ -1499,6 +1625,9 @@ impl Code {
     }
 
     fn commit(&mut self, ctx: &egui::Context) {
+        if self.committing {
+            return;
+        }
         let msg = self.scm_msg.trim().to_string();
         if msg.is_empty() {
             self.toast(crate::i18n::t("Nhập commit message"), false);
@@ -1506,31 +1635,83 @@ impl Code {
         }
         let Some(top) = self.scm_top.clone() else { return };
         // Save first, then add + commit in one job.
-        let writes: Vec<(String, String, String)> = self
-            .docs
-            .iter()
-            .filter(|d| d.dirty && d.path.is_some() && d.is_text())
-            .map(|d| (d.path.as_ref().unwrap().to_string_lossy().into_owned(), if d.crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() }, d.encoding.clone()))
-            .collect();
-        for d in self.docs.iter_mut().filter(|d| d.dirty && d.path.is_some() && d.is_text()) {
-            d.saved = d.text.clone();
-            d.dirty = false;
-        }
+        // A tab counts as saved only once its write has gone through (see Job::Commit).
+        let dirty: Vec<&Doc> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && d.is_text() && !d.saving).collect();
+        let saved: Vec<(u64, String)> = dirty.iter().map(|d| (d.id, d.text.clone())).collect();
+        let writes: Vec<(String, String, String)> = dirty.iter().map(|d| (d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), if d.crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() }, d.encoding.clone())).collect();
         let p = backend::spawn(ctx, async move {
+            // `written`: how many of the files were saved before anything failed.
+            let mut written = 0;
+            let fail = |written: usize, e: String| Ok(json!({ "written": written, "error": e }));
             for (path, content, encoding) in writes {
-                backend_call("POST", "/fs/write", Some(json!({ "path": path, "content": content, "encoding": encoding }))).await?;
+                if let Err(e) = backend_call("POST", "/fs/write", Some(json!({ "path": path, "content": content, "encoding": encoding }))).await {
+                    return fail(written, crate::i18n::tf(format!("Lưu lỗi: {e}")));
+                }
+                written += 1;
             }
-            let a = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["add", "-A"] }))).await?;
+            let a = match backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["add", "-A"] }))).await {
+                Ok(a) => a,
+                Err(e) => return fail(written, e),
+            };
             if a["code"].as_i64() != Some(0) {
-                return Err(a["stderr"].as_str().unwrap_or("git add failed").to_string());
+                return fail(written, a["stderr"].as_str().unwrap_or("git add failed").to_string());
             }
-            let c = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["commit", "-F", "-"], "input": msg }))).await?;
+            let c = match backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["commit", "-F", "-"], "input": msg }))).await {
+                Ok(c) => c,
+                Err(e) => return fail(written, e),
+            };
             if c["code"].as_i64() != Some(0) {
-                return Err(format!("{}{}", c["stdout"].as_str().unwrap_or(""), c["stderr"].as_str().unwrap_or("")).trim().to_string());
+                return fail(written, format!("{}{}", c["stdout"].as_str().unwrap_or(""), c["stderr"].as_str().unwrap_or("")).trim().to_string());
             }
-            Ok(c)
+            Ok(json!({ "written": written, "error": null }))
         });
-        self.jobs.push((Job::Commit, p));
+        self.committing = true;
+        self.jobs.push((Job::Commit { saved }, p));
+    }
+
+    /// Throws away one file's changes in the background (asked first by Modal::Discard).
+    fn discard(&mut self, ctx: &egui::Context, rel: String, full: PathBuf, kind: DiscardKind) {
+        let Some(top) = self.scm_top.clone() else { return };
+        let path = full.clone();
+        let p = backend::spawn(ctx, async move {
+            if kind == DiscardKind::Unadd {
+                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["rm", "--cached", "-q", "--", rel.clone()] }))).await?;
+                if r["code"].as_i64() != Some(0) {
+                    return Err(r["stderr"].as_str().unwrap_or("git rm failed").trim().to_string());
+                }
+            }
+            if kind == DiscardKind::Checkout {
+                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["checkout", "HEAD", "--", rel] }))).await?;
+                if r["code"].as_i64() != Some(0) {
+                    return Err(r["stderr"].as_str().unwrap_or("git checkout failed").trim().to_string());
+                }
+                return Ok(Value::Null);
+            }
+            // A new file: to the Recycle Bin, so it can still be brought back.
+            if full.exists() {
+                tokio::task::spawn_blocking(move || recycle(&[full])).await.map_err(|e| e.to_string())??;
+            }
+            Ok(Value::Null)
+        });
+        self.jobs.push((Job::Discard { path, removed: kind != DiscardKind::Checkout }, p));
+    }
+
+    /// path left the disk (Recycle Bin): its saved tabs close; tabs with unsaved changes stay
+    /// open so their text can still be saved somewhere.
+    fn forget_removed(&mut self, ctx: &egui::Context, path: &Path) {
+        let gone: Vec<u64> = self.docs.iter().filter(|d| !d.dirty && d.path.as_ref().is_some_and(|p| p.starts_with(path))).map(|d| d.id).collect();
+        for id in gone {
+            self.close(id, true);
+        }
+        self.expanded.retain(|e| !e.starts_with(path));
+        if self.sel.as_ref().is_some_and(|s| s.starts_with(path)) {
+            self.sel = None;
+        }
+        self.refresh_tree();
+        if self.pane == Pane::Scm {
+            self.refresh_scm(ctx);
+        }
+        self.persist();
     }
 
     // ------------------------------------------------------------------ jobs
@@ -1594,14 +1775,22 @@ impl Code {
                 }
             }
             Job::Save { id, text } => {
-                let Some(d) = self.doc_mut(id) else { return };
+                let Some(d) = self.doc_mut(id) else {
+                    if let Err(e) = r {
+                        self.toast(crate::i18n::tf(format!("Lưu lỗi: {e}")), false);
+                    }
+                    return;
+                };
                 d.saving = false;
+                let close_now = std::mem::take(&mut d.close_after_save);
                 match r {
                     Ok(v) => {
                         d.saved = text;
                         d.dirty = d.text != d.saved;
                         d.preview = false;
                         d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                        // Typed again while it was saving: the tab stays, with its dot.
+                        let close_now = close_now && !d.dirty;
                         let path = d.path.clone();
                         if let Some(p) = path {
                             if let Some(parent) = p.parent() {
@@ -1611,6 +1800,9 @@ impl Code {
                         }
                         if self.pane == Pane::Scm {
                             self.refresh_scm(ctx);
+                        }
+                        if close_now {
+                            self.close(id, true);
                         }
                         self.persist();
                     }
@@ -1627,6 +1819,9 @@ impl Code {
                     }
                     self.save(ctx, id);
                     self.refresh_tree();
+                } else if let Some(d) = self.doc_mut(id) {
+                    // The dialog was cancelled: the tab stays open.
+                    d.close_after_save = false;
                 }
             }
             Job::Gutter { id } => {
@@ -1648,7 +1843,8 @@ impl Code {
                     }
                 }
             }
-            Job::Search => match r {
+            Job::Search { seq } if seq != self.s_seq => {}
+            Job::Search { .. } => match r {
                 Ok(v) => {
                     self.s_results = v["results"]
                         .as_array()
@@ -1673,7 +1869,9 @@ impl Code {
             Job::Replace => match r {
                 Ok(v) => {
                     let errs = v["errors"].as_array().map(|a| a.len()).unwrap_or(0);
-                    self.toast(format!("Replaced {} in {} files{}", v["count"], v["files"], if errs > 0 { format!(", {errs} failed") } else { String::new() }), errs == 0);
+                    let (count, files) = (v["count"].as_u64().unwrap_or(0), v["files"].as_u64().unwrap_or(0));
+                    let msg = if errs > 0 { crate::i18n::tf(format!("Đã thay {count} chỗ trong {files} file, {errs} file lỗi")) } else { crate::i18n::tf(format!("Đã thay {count} chỗ trong {files} file")) };
+                    self.toast(msg, errs == 0);
                     self.check_disk(ctx, true);
                     self.run_search(ctx);
                     if self.pane == Pane::Scm {
@@ -1695,6 +1893,15 @@ impl Code {
                 }
             },
             Job::Status => {
+                let r = match r {
+                    Ok(v) if v["code"].as_i64().is_some_and(|c| c != 0) => Err(v["stderr"].as_str().unwrap_or("git status failed").trim().to_string()),
+                    r => r,
+                };
+                if let Err(e) = &r {
+                    // Not left on "Loading…".
+                    self.scm_items.clear();
+                    self.scm_state = crate::i18n::tf(format!("Không đọc được trạng thái git: {e}"));
+                }
                 if let (Ok(v), Some(top)) = (r, self.scm_top.clone()) {
                     let out = v["stdout"].as_str().unwrap_or("");
                     let parts: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
@@ -1748,18 +1955,66 @@ impl Code {
                 }
                 c.key = 0;
             }
-            Job::Commit => match r {
+            Job::Commit { saved } => {
+                self.committing = false;
+                let (written, error) = match &r {
+                    Ok(v) => (v["written"].as_u64().unwrap_or(0) as usize, v["error"].as_str().map(str::to_string)),
+                    Err(e) => (0, Some(e.clone())),
+                };
+                // The files written before a failure are saved; the others keep their changes.
+                for (id, text) in saved.into_iter().take(written) {
+                    if let Some(d) = self.doc_mut(id) {
+                        d.saved = text;
+                        d.dirty = d.text != d.saved;
+                        d.preview = false;
+                        if let Some(m) = d.path.as_deref().and_then(mtime_ms) {
+                            d.mtime = m;
+                        }
+                    }
+                }
+                match error {
+                    None => {
+                        self.scm_msg.clear();
+                        self.toast(crate::i18n::t("Đã commit"), true);
+                    }
+                    Some(e) => self.toast(e, false),
+                }
+                self.refresh_scm(ctx);
+                let docs: Vec<(u64, PathBuf)> = self.docs.iter().filter(|d| d.is_text()).filter_map(|d| Some((d.id, d.path.clone()?))).collect();
+                for (id, p) in docs {
+                    self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                }
+            }
+            Job::Delete { path } => match r {
                 Ok(_) => {
-                    self.scm_msg.clear();
-                    self.toast(crate::i18n::t("Đã commit"), true);
-                    self.refresh_scm(ctx);
-                    let ids: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.is_text()).map(|d| d.id).collect();
-                    for id in ids {
-                        let p = self.doc_mut(id).and_then(|d| d.path.clone()).unwrap();
+                    self.toast(crate::i18n::tf(format!("Đã chuyển \"{}\" vào Thùng rác", file_name(&path))), true);
+                    self.forget_removed(ctx, &path);
+                }
+                Err(e) => {
+                    self.toast(e, false);
+                    self.refresh_tree();
+                }
+            },
+            Job::Discard { path, removed } => match r {
+                Ok(_) => {
+                    self.toast(crate::i18n::tf(format!("Đã huỷ thay đổi của \"{}\"", file_name(&path))), true);
+                    if removed {
+                        self.forget_removed(ctx, &path);
+                    } else {
+                        // Saved tabs of the file show HEAD's text again.
+                        self.check_disk(ctx, true);
+                        self.refresh_tree();
+                        self.refresh_scm(ctx);
+                    }
+                    let docs: Vec<(u64, PathBuf)> = self.docs.iter().filter(|d| d.is_text() && d.path.as_deref().is_some_and(|p| same_path(p, &path))).filter_map(|d| Some((d.id, d.path.clone()?))).collect();
+                    for (id, p) in docs {
                         self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
                     }
                 }
-                Err(e) => self.toast(e, false),
+                Err(e) => {
+                    self.toast(e, false);
+                    self.refresh_scm(ctx);
+                }
             },
             Job::Branch => {
                 if let Ok(v) = r {
@@ -2304,7 +2559,7 @@ impl Code {
                 let term = self.term.get_or_insert_with(|| Terminal::embedded(dir));
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
-                    ui.label(RichText::new("TERMINAL").size(11.0).family(crate::theme::semibold()).color(p.fg2));
+                    ui.label(RichText::new(crate::i18n::t("TERMINAL")).size(11.0).family(crate::theme::semibold()).color(p.fg2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(4.0);
                         if crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Ẩn panel (Ctrl+`)")).clicked() {
@@ -2362,6 +2617,11 @@ impl Code {
     fn timers(&mut self, ctx: &egui::Context) {
         // Auto save after a pause in typing.
         if self.auto_save == AutoSave::AfterDelay {
+            // An untitled tab cannot be auto saved and an undo back to the saved text leaves nothing
+            // to save: their timers would keep the window repainting four times a second for ever.
+            for d in self.docs.iter_mut().filter(|d| d.edited.is_some() && !autosave_pending(d.dirty, d.path.is_some())) {
+                d.edited = None;
+            }
             let due: Vec<u64> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && !d.saving && d.edited.is_some_and(|t| t.elapsed() >= AUTO_SAVE_DELAY)).map(|d| d.id).collect();
             for id in due {
                 if let Some(d) = self.doc_mut(id) {
@@ -2369,8 +2629,9 @@ impl Code {
                 }
                 self.save_ex(ctx, id, true);
             }
-            if self.docs.iter().any(|d| d.edited.is_some()) {
-                ctx.request_repaint_after(Duration::from_millis(250));
+            // Wake once when the next timer is due, not on a fixed poll.
+            if let Some(left) = self.docs.iter().filter_map(|d| d.edited).map(|t| autosave_wait(t.elapsed())).min() {
+                ctx.request_repaint_after(left);
             }
         }
         // On focus change: save when the window loses focus; re-read changed files when it gets it back.
@@ -2409,9 +2670,9 @@ impl Code {
 
     fn side_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
-            let scm = if self.scm_items.is_empty() { "Changes".to_string() } else { format!("Changes ({})", self.scm_items.len()) };
+            let scm = if self.scm_items.is_empty() { crate::i18n::t("Thay đổi").to_string() } else { crate::i18n::tf(format!("Thay đổi ({})", self.scm_items.len())) };
             let mut pane = self.pane;
-            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, "Explorer"), (Pane::Search, "Search"), (Pane::Scm, &scm), (Pane::Outline, "Outline")]) {
+            if crate::kit::seg_fill(ui, p, &mut pane, &[(Pane::Explorer, crate::i18n::t("Cây thư mục")), (Pane::Search, crate::i18n::t("Tìm kiếm")), (Pane::Scm, &scm), (Pane::Outline, crate::i18n::t("Dàn ý"))]) {
                 self.show_pane(ctx, pane);
             }
         });
@@ -2738,6 +2999,7 @@ impl Code {
     fn search_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let mut go = false;
         let mut replace = false;
+        let mut clear = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2769,10 +3031,32 @@ impl Code {
                     replace = true;
                 }
             });
-            if !self.s_info.is_empty() {
-                ui.label(RichText::new(&self.s_info).size(11.5).color(p.fg2));
+            if !self.s_info.is_empty() || !self.s_results.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.s_info).size(11.5).color(p.fg2));
+                    if !self.s_results.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::kit::icon_btn(ui, p, "close", crate::i18n::t("Xoá kết quả")).clicked() {
+                                clear = true;
+                            }
+                            let all_open = self.s_results.iter().all(|f| f.open);
+                            let (icon, tip) = if all_open { ("collapse", crate::i18n::t("Thu gọn tất cả")) } else { ("chevron-down", crate::i18n::t("Mở rộng tất cả")) };
+                            if crate::kit::icon_btn(ui, p, icon, tip).clicked() {
+                                for f in self.s_results.iter_mut() {
+                                    f.open = !all_open;
+                                }
+                            }
+                        });
+                    }
+                });
             }
         });
+        if clear {
+            // Also drops an answer still on its way.
+            self.s_seq += 1;
+            self.s_results.clear();
+            self.s_info.clear();
+        }
         if go {
             self.run_search(ctx);
         }
@@ -2802,6 +3086,21 @@ impl Code {
                 if resp.clicked() {
                     f.open = !f.open;
                 }
+                resp.context_menu(|ui| {
+                    if ui.button(crate::i18n::t("Mở file")).clicked() {
+                        open = Some((f.path.clone(), f.hits.first().map(|h| h.line).unwrap_or(1), 1, 0));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Copy đường dẫn")).clicked() {
+                        ui.ctx().copy_text(f.path.display().to_string());
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Copy đường dẫn tương đối")).clicked() {
+                        let rel = root.as_ref().and_then(|r| f.path.strip_prefix(r).ok()).map(|x| x.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| f.path.display().to_string());
+                        ui.ctx().copy_text(rel);
+                        ui.close();
+                    }
+                });
                 if !f.open {
                     continue;
                 }
@@ -2824,9 +3123,20 @@ impl Code {
                     let g = ui.painter().layout_job(job);
                     let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                     clip.galley(egui::pos2(rect.left() + 34.0, rect.center().y - g.size().y / 2.0), g, p.fg);
-                    if resp.on_hover_text(format!("{}: {}", h.line, h.text.trim())).clicked() {
+                    let resp = resp.on_hover_text(format!("{}: {}", h.line, h.text.trim()));
+                    if resp.clicked() {
                         open = Some((f.path.clone(), h.line, h.col, h.len));
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button(crate::i18n::t("Copy dòng")).clicked() {
+                            ui.ctx().copy_text(h.text.trim().to_string());
+                            ui.close();
+                        }
+                        if ui.button(crate::i18n::t("Copy đường dẫn:dòng")).clicked() {
+                            ui.ctx().copy_text(format!("{}:{}:{}", f.path.display(), h.line, h.col));
+                            ui.close();
+                        }
+                    });
                 }
             }
         });
@@ -2838,7 +3148,7 @@ impl Code {
     fn scm_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("SOURCE CONTROL").size(11.5).family(crate::theme::semibold()).color(p.fg2));
+            ui.label(RichText::new(crate::i18n::t("QUẢN LÝ MÃ NGUỒN")).size(11.5).family(crate::theme::semibold()).color(p.fg2));
             if !self.branch.is_empty() {
                 ui.label(RichText::new(format!("⑂ {}", self.branch)).size(11.5).color(p.fg3));
             }
@@ -2874,8 +3184,10 @@ impl Code {
                 commit = true;
             }
             ui.add_space(4.0);
-            let b = egui::Button::new(RichText::new(crate::i18n::t("✓ Commit tất cả")).color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 28.0));
-            if ui.add_enabled(!self.scm_items.is_empty(), b).clicked() {
+            let label = if self.committing { crate::i18n::t("Đang commit…") } else { crate::i18n::t("✓ Commit tất cả") };
+            let b = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 30.0));
+            let tip = crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)");
+            if ui.add_enabled(!self.scm_items.is_empty() && !self.committing, b).on_hover_text(tip).clicked() {
                 commit = true;
             }
         });
@@ -2888,6 +3200,7 @@ impl Code {
         }
         let mut open_diff = None;
         let mut open_file = None;
+        let mut discard: Option<Modal> = None;
         egui::ScrollArea::vertical().id_salt("code-scm").auto_shrink(false).show(ui, |ui| {
             for (i, it) in self.scm_items.iter().enumerate() {
                 let st = if it.x == '?' { 'U' } else if it.y != ' ' { it.y } else { it.x };
@@ -2927,9 +3240,26 @@ impl Code {
                         ctx.copy_text(it.full.display().to_string());
                         ui.close();
                     }
+                    if ui.button(crate::i18n::t("Copy đường dẫn tương đối")).clicked() {
+                        ctx.copy_text(it.rel.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    let kind = discard_kind(it.x, it.y);
+                    let r = ui.add_enabled(kind.is_some(), egui::Button::new(crate::i18n::t("Huỷ thay đổi…")));
+                    let r = if kind.is_none() { r.on_disabled_hover_text(crate::i18n::t("Đổi tên, copy hay xung đột merge: hãy dùng Git")) } else { r };
+                    if r.clicked() {
+                        if let Some(kind) = kind {
+                            discard = Some(Modal::Discard { rel: it.rel.clone(), full: it.full.clone(), kind });
+                        }
+                        ui.close();
+                    }
                 });
             }
         });
+        if let Some(m) = discard {
+            self.modal = Some(m);
+        }
         if let Some(i) = open_diff {
             self.open_diff(ctx, i);
         }
@@ -4295,7 +4625,8 @@ impl Code {
                     actions.push(Action::OpenInGit(r.clone()));
                 }
             }
-            if !self.jobs.is_empty() {
+            // A native file dialog waits on the user, not on work: no spinner (it repaints at 60 fps).
+            if self.jobs.iter().any(|(j, _)| !matches!(j, Job::PickFolder | Job::PickFile | Job::SaveAs { .. })) {
                 ui.add(egui::Spinner::new().size(11.0));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4619,15 +4950,34 @@ impl Code {
                     ui.add_space(8.0);
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                     r.request_focus();
-                    if enter && !name.trim().is_empty() {
+                    // Unchanged is not a problem to show; it just does nothing.
+                    let problem = if name.trim() == file_name(path) { None } else { rename_problem(path, name) };
+                    if let Some(why) = problem {
+                        ui.label(RichText::new(why).size(12.0).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                    }
+                    if enter && problem.is_none() && !name.trim().is_empty() {
                         result = Some(true);
                     }
                 }
                 Modal::Delete { path, dir } => {
                     ui.label(RichText::new(crate::i18n::t("Xoá")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
-                    ui.label(crate::i18n::tf(format!("Xoá vĩnh viễn \"{}\"{}?", file_name(path), if *dir { crate::i18n::t(" và toàn bộ nội dung") } else { "" })));
-                    ui.label(RichText::new(crate::i18n::t("Không thể hoàn tác.")).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                    ui.label(crate::i18n::tf(format!("Chuyển \"{}\"{} vào Thùng rác?", file_name(path), if *dir { crate::i18n::t(" và toàn bộ nội dung") } else { "" })));
+                    let dirty = self.docs.iter().any(|d| d.dirty && d.path.as_ref().is_some_and(|x| x.starts_with(&*path)));
+                    ui.label(RichText::new(crate::i18n::t("Có thể khôi phục từ Thùng rác của Windows.")).color(p.fg2));
+                    if dirty {
+                        ui.label(RichText::new(crate::i18n::t("Tab có thay đổi chưa lưu vẫn được giữ lại.")).color(p.fg2));
+                    }
+                }
+                Modal::Discard { rel, kind, .. } => {
+                    ui.label(RichText::new(crate::i18n::t("Huỷ thay đổi")).size(16.0).family(crate::theme::semibold()));
+                    ui.add_space(6.0);
+                    ui.label(crate::i18n::tf(format!("Huỷ mọi thay đổi của \"{rel}\"?")));
+                    let (note, warn) = match kind {
+                        DiscardKind::Checkout => (crate::i18n::t("File trở về bản ở HEAD. Không thể hoàn tác."), true),
+                        DiscardKind::Recycle | DiscardKind::Unadd => (crate::i18n::t("File mới này được chuyển vào Thùng rác."), false),
+                    };
+                    ui.label(RichText::new(note).color(if warn { Color32::from_rgb(0xe5, 0x53, 0x4b) } else { p.fg2 }));
                 }
                 Modal::CloseDirty { id } => {
                     let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
@@ -4702,12 +5052,14 @@ impl Code {
                     let (ok, danger) = match modal {
                         Modal::Create { .. } => (crate::i18n::t("Tạo"), false),
                         Modal::Rename { .. } => (crate::i18n::t("Đổi tên"), false),
-                        Modal::Delete { .. } => (crate::i18n::t("Xoá"), true),
+                        Modal::Delete { .. } => (crate::i18n::t("Chuyển vào Thùng rác"), true),
+                        Modal::Discard { .. } => (crate::i18n::t("Huỷ thay đổi"), true),
                         Modal::CloseDirty { .. } => (crate::i18n::t("Lưu"), false),
                         Modal::ReplaceAll { .. } => (crate::i18n::t("Thay tất cả"), true),
                     };
                     let can = match modal {
                         Modal::ReplaceAll { plan, on } => plan.as_ref().is_ok_and(|p| !replace_targets(p, on).is_empty()),
+                        Modal::Rename { path, name } => rename_problem(path, name).is_none(),
                         _ => true,
                     };
                     let fill = if danger { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.accent };
@@ -4755,24 +5107,38 @@ impl Code {
                 }
             }
             Modal::Rename { path, name } => {
-                let to = path.with_file_name(name.trim());
-                if to.exists() {
-                    self.toast(crate::i18n::t("Đã có file hoặc thư mục trùng tên"), false);
+                if name.trim() == file_name(&path) {
                     return;
                 }
+                if let Some(why) = rename_problem(&path, &name) {
+                    self.toast(why, false);
+                    return;
+                }
+                let to = path.with_file_name(name.trim());
                 match std::fs::rename(&path, &to) {
                     Ok(()) => {
                         for d in self.docs.iter_mut() {
                             if let Some(dp) = d.path.clone() {
                                 if let Ok(rest) = dp.strip_prefix(&path) {
                                     let np = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
-                                    d.name = file_name(&np);
+                                    // A new extension: the highlighting follows (diff views keep theirs).
+                                    if d.is_text() && np.extension() != dp.extension() {
+                                        d.lang = Lang::from_path(&np);
+                                        d.hl = syntax::Cache::default();
+                                    }
+                                    if !matches!(d.body, Body::Diff(_)) {
+                                        d.name = file_name(&np);
+                                    }
                                     d.path = Some(np);
                                 }
                             }
                         }
-                        if self.expanded.remove(&path) {
-                            self.expanded.insert(to.clone());
+                        // The folder's expanded children move with it.
+                        let moved: Vec<PathBuf> = self.expanded.iter().filter(|e| e.starts_with(&path)).cloned().collect();
+                        for e in moved {
+                            self.expanded.remove(&e);
+                            let rest = e.strip_prefix(&path).map(Path::to_path_buf).unwrap_or_default();
+                            self.expanded.insert(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) });
                         }
                         self.sel = Some(to);
                         self.refresh_tree();
@@ -4781,29 +5147,26 @@ impl Code {
                     Err(e) => self.toast(e.to_string(), false),
                 }
             }
-            Modal::Delete { path, dir } => {
-                let res = if dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-                match res {
-                    Ok(()) => {
-                        let gone: Vec<u64> = self.docs.iter().filter(|d| d.path.as_ref().is_some_and(|p| p.starts_with(&path))).map(|d| d.id).collect();
-                        for id in gone {
-                            self.close(id, true);
-                        }
-                        self.sel = None;
-                        self.refresh_tree();
-                    }
-                    Err(e) => self.toast(e.to_string(), false),
-                }
+            Modal::Delete { path, .. } => {
+                // To the Recycle Bin off the UI thread (a big folder takes a while); the tabs
+                // and the tree follow once it is done (Job::Delete).
+                let paths = vec![path.clone()];
+                let p = backend::spawn(ctx, async move {
+                    tokio::task::spawn_blocking(move || recycle(&paths)).await.map_err(|e| e.to_string())??;
+                    Ok(Value::Null)
+                });
+                self.jobs.push((Job::Delete { path }, p));
             }
+            Modal::Discard { rel, full, kind } => self.discard(ctx, rel, full, kind),
             Modal::CloseDirty { id } => {
                 if dont_save {
                     self.close(id, true);
                 } else {
-                    let has_path = self.docs.iter().find(|d| d.id == id).is_some_and(|d| d.path.is_some());
-                    self.save(ctx, id);
-                    if has_path {
-                        self.close(id, true);
+                    // Closed by the save's result: a failed save keeps the tab and its text.
+                    if let Some(d) = self.doc_mut(id) {
+                        d.close_after_save = true;
                     }
+                    self.save(ctx, id);
                 }
             }
             Modal::ReplaceAll { plan, on } => {
@@ -7228,5 +7591,68 @@ mod pass3_tests {
         // Narrow windows keep clear of the exit button, but never below 360 px when there is room.
         assert_eq!(zen_width(900.0, 14.0), 820.0);
         assert_eq!(zen_width(300.0, 14.0), 300.0);
+    }
+}
+
+#[cfg(test)]
+mod pass6_tests {
+    use super::*;
+
+    #[test]
+    fn discard_by_status() {
+        assert_eq!(discard_kind('?', '?'), Some(DiscardKind::Recycle));
+        assert_eq!(discard_kind(' ', 'M'), Some(DiscardKind::Checkout));
+        assert_eq!(discard_kind('M', ' '), Some(DiscardKind::Checkout));
+        assert_eq!(discard_kind('M', 'M'), Some(DiscardKind::Checkout));
+        assert_eq!(discard_kind(' ', 'D'), Some(DiscardKind::Checkout));
+        assert_eq!(discard_kind('D', ' '), Some(DiscardKind::Checkout));
+        assert_eq!(discard_kind('A', ' '), Some(DiscardKind::Unadd));
+        assert_eq!(discard_kind('A', 'M'), Some(DiscardKind::Unadd));
+        // Renames, copies and merge conflicts are left to Git.
+        for (x, y) in [('R', ' '), ('C', 'M'), ('U', 'U'), ('A', 'A'), ('D', 'D'), ('A', 'U'), (' ', ' ')] {
+            assert_eq!(discard_kind(x, y), None, "{x}{y}");
+        }
+    }
+
+    #[test]
+    fn rename_checks() {
+        let dir = std::env::temp_dir().join(format!("devsuite-code-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("readme.md");
+        let b = dir.join("other.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        assert!(rename_problem(&a, "notes.md").is_none());
+        assert!(rename_problem(&a, "  notes.md ").is_none());
+        assert!(rename_problem(&a, "").is_some());
+        assert!(rename_problem(&a, "..").is_some());
+        assert!(rename_problem(&a, "sub/notes.md").is_some());
+        assert!(rename_problem(&a, "sub\\notes.md").is_some());
+        assert!(rename_problem(&a, "a:b").is_some());
+        assert!(rename_problem(&a, "other.txt").is_some());
+        // Only the case changes: the same entry, allowed.
+        assert!(rename_problem(&a, "README.md").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recycle_list_takes_only_full_plain_paths() {
+        let list = shell_list(&[PathBuf::from(r"C:\work\a.txt"), PathBuf::from(r"\\server\share\b")]).unwrap();
+        let s = String::from_utf16(&list).unwrap();
+        assert_eq!(s, "C:\\work\\a.txt\0\\\\server\\share\\b\0\0");
+        for bad in [r"a.txt", r"C:\work\*.txt", r"C:\work\..\x", r"C:/work/a", r"\\?\C:\x", r"C:\"] {
+            assert!(shell_list(&[PathBuf::from(bad)]).is_err(), "{bad}");
+        }
+        assert!(shell_list(&[]).is_err());
+    }
+
+    #[test]
+    fn autosave_needs_changes_and_a_file() {
+        assert!(autosave_pending(true, true));
+        assert!(!autosave_pending(true, false));
+        assert!(!autosave_pending(false, true));
+        assert_eq!(autosave_wait(Duration::ZERO), AUTO_SAVE_DELAY);
+        assert_eq!(autosave_wait(Duration::from_millis(400)), AUTO_SAVE_DELAY - Duration::from_millis(400));
+        assert_eq!(autosave_wait(Duration::from_secs(5)), Duration::from_millis(10));
     }
 }
