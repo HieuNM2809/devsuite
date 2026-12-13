@@ -47,8 +47,11 @@ struct Saved {
     long_min: u32,
     /// Work sessions before a long break.
     cycles: u32,
-    /// Start the next Pomodoro phase by itself.
+    /// Start a Pomodoro break by itself when a work session ends.
     auto_next: bool,
+    /// Start the next work session by itself when a break ends; None (a file from before this
+    /// setting) follows `auto_next`, which used to cover both.
+    auto_work: Option<bool>,
     sound: bool,
     flash: bool,
     /// The day `today_done` counts (YYYY-MM-DD, local time).
@@ -111,7 +114,14 @@ const MAX_PRESETS: usize = 16;
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new() }
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new() }
+    }
+}
+
+impl Saved {
+    /// Whether a break that ends starts the next work session by itself.
+    fn auto_work(&self) -> bool {
+        self.auto_work.unwrap_or(self.auto_next)
     }
 }
 
@@ -377,6 +387,23 @@ fn short_len(d: Duration) -> String {
     out.join(" ")
 }
 
+/// The wall-clock time a timer with `rem` left ends: "14:35", with the date when not today.
+fn end_clock(now: chrono::NaiveDateTime, rem: Duration) -> String {
+    let end = now + chrono::Duration::milliseconds(rem.as_millis().min(i64::MAX as u128) as i64);
+    if end.date() == now.date() { end.format("%H:%M").to_string() } else { end.format("%H:%M %d/%m").to_string() }
+}
+
+/// How long until the stopwatch digits on screen change. On its own page it shows hundredths:
+/// 30 frames a second (10 while the window is in the background is plenty); elsewhere only its
+/// whole seconds show, so the next second.
+fn sw_wait(elapsed: Duration, on_page: bool, focused: bool) -> Duration {
+    if on_page {
+        Duration::from_millis(if focused { 33 } else { 100 })
+    } else {
+        Duration::from_secs(1) - Duration::from_nanos(u64::from(elapsed.subsec_nanos()))
+    }
+}
+
 /// How long until a countdown showing `rem` (rounded up) changes its digits.
 fn until_tick(rem: Duration) -> Duration {
     let n = rem.subsec_nanos();
@@ -458,6 +485,12 @@ fn after(phase: Phase, set_done: u32, cycles: u32) -> (Phase, u32) {
         Phase::Short => (Phase::Work, set_done),
         Phase::Long => (Phase::Work, 0),
     }
+}
+
+/// The phase after skipping `phase`: a skipped work session is not counted as done.
+fn skip_to(phase: Phase, set_done: u32, cycles: u32) -> (Phase, u32) {
+    let (next, done) = after(phase, set_done, cycles);
+    if phase == Phase::Work { (next, set_done.max(done.saturating_sub(1))) } else { (next, done) }
 }
 
 fn phase_len(s: &Saved, ph: Phase) -> Duration {
@@ -632,6 +665,16 @@ impl State {
         phase_len(&self.s, self.pomo.phase).saturating_sub(self.pomo.run.elapsed(now))
     }
 
+    /// Moves to the next Pomodoro phase without counting the current one (keeps running if it ran).
+    fn skip_phase(&mut self) {
+        let (next, done) = skip_to(self.pomo.phase, self.pomo.set_done, self.s.cycles);
+        let was = self.pomo.run.running();
+        self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
+        if was {
+            self.pomo.run.start(Instant::now());
+        }
+    }
+
     /// Ends what has reached its time and asks for a repaint at the next deadline. The host calls
     /// this every frame, whatever page is shown; `ui` calls it too, so calling both is fine.
     pub fn tick(&mut self, ctx: &egui::Context) {
@@ -653,7 +696,8 @@ impl State {
             }
             let (next, done) = after(ended, self.pomo.set_done, self.s.cycles);
             self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
-            if self.s.auto_next {
+            let auto = if next == Phase::Work { self.s.auto_work() } else { self.s.auto_next };
+            if auto {
                 self.pomo.run.start(now);
             }
             msgs.push(match ended {
@@ -723,6 +767,7 @@ impl State {
                     status_chip(ui, p, "history", &fmt_hms(ceil_secs(self.pomo_remaining(now))), t("Pomodoro đang chạy"));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
                     if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
                         self.s.flash = !self.s.flash;
                     }
@@ -761,14 +806,14 @@ impl State {
                 }
             });
         });
-        // Keep the shown digits moving, only while something runs.
+        // Keep the shown digits moving, only while something runs and only as often as they
+        // change. A minimised window shows nothing: `tick` still wakes it at each deadline.
         let now = Instant::now();
+        let (focused, minimized) = ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
         let mut next: Option<Duration> = None;
         let mut want = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
-        if self.s.page == Page::Stopwatch && self.sw.running() {
-            want(Duration::from_millis(33));
-        } else if self.sw.running() {
-            want(Duration::from_secs(1) - Duration::from_nanos(self.sw.elapsed(now).subsec_nanos() as u64));
+        if self.sw.running() {
+            want(sw_wait(self.sw.elapsed(now), self.s.page == Page::Stopwatch, focused));
         }
         for x in self.timers.iter().filter(|x| x.run.running()) {
             want(until_tick(x.remaining(now)));
@@ -776,7 +821,7 @@ impl State {
         if self.pomo.run.running() {
             want(until_tick(self.pomo_remaining(now)));
         }
-        if let Some(d) = next {
+        if let (Some(d), false) = (next, minimized) {
             ctx.request_repaint_after(d + Duration::from_millis(5));
         }
         self.persist(&ctx);
@@ -1009,6 +1054,14 @@ impl State {
                 if done > 0 && kit::btn(ui, p, "trash", t("Xoá cái đã xong")).clicked() {
                     self.timers.retain(|x| !x.done);
                 }
+                let now = Instant::now();
+                if self.running_timers() > 0 {
+                    if kit::btn(ui, p, "pause", t("Tạm dừng tất cả")).clicked() {
+                        self.timers.iter_mut().for_each(|x| x.run.pause(now));
+                    }
+                } else if self.timers.iter().any(|x| !x.done && !x.run.elapsed(now).is_zero()) && kit::btn(ui, p, "play", t("Tiếp tục tất cả")).on_hover_text(t("Chạy tiếp các hẹn giờ đang tạm dừng")).clicked() {
+                    self.timers.iter_mut().filter(|x| !x.done && !x.run.elapsed(now).is_zero()).for_each(|x| x.run.start(now));
+                }
             });
         });
         ui.add_space(6.0);
@@ -1072,6 +1125,9 @@ impl State {
                             }
                         });
                     });
+                    if x.run.running() {
+                        ui.label(RichText::new(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem)))).size(12.0).color(p.fg3));
+                    }
                     let frac = if x.total.is_zero() { 0.0 } else { 1.0 - rem.as_secs_f32() / x.total.as_secs_f32() };
                     progress(ui, p, frac, if x.done { p.accent } else if x.run.running() { p.accent } else { p.fg3 });
                 });
@@ -1089,8 +1145,14 @@ impl State {
     fn pomodoro_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
-        if !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
-            self.pomo.run.toggle(now);
+        if !ctx.text_edit_focused() {
+            let (sp, skip) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::S)));
+            if sp {
+                self.pomo.run.toggle(now);
+            }
+            if skip {
+                self.skip_phase();
+            }
         }
         roll_day(&mut self.s, &today_key());
         let len = phase_len(&self.s, self.pomo.phase);
@@ -1151,15 +1213,8 @@ impl State {
                 if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
                     self.pomo.run.toggle(Instant::now());
                 }
-                if kit::btn(ui, p, "arrow-right", t("Bỏ qua")).on_hover_text(t("Sang phần tiếp theo, không tính phiên này")).clicked() {
-                    let (next, done) = after(self.pomo.phase, self.pomo.set_done, self.s.cycles);
-                    // Skipping work does not count it as done.
-                    let done = if self.pomo.phase == Phase::Work { self.pomo.set_done.max(done.saturating_sub(1)) } else { done };
-                    let was = self.pomo.run.running();
-                    self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
-                    if was {
-                        self.pomo.run.start(Instant::now());
-                    }
+                if kit::btn(ui, p, "arrow-right", t("Bỏ qua")).on_hover_text(t("Sang phần tiếp theo, không tính phiên này (phím S)")).clicked() {
+                    self.skip_phase();
                 }
                 if ui.add_enabled_ui(!el.is_zero() || self.pomo.set_done > 0 || self.pomo.phase != Phase::Work, |ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).inner.on_hover_text(t("Về phiên tập trung đầu tiên")).clicked() {
                     self.pomo = Pomo::default();
@@ -1168,6 +1223,9 @@ impl State {
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(tf(format!("Hôm nay đã xong {} phiên tập trung", self.s.today_done))).color(p.fg2));
+                if self.pomo.run.running() {
+                    ui.label(RichText::new(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem)))).size(12.0).color(p.fg3));
+                }
             });
         });
         card(ui, p, |ui| {
@@ -1182,8 +1240,15 @@ impl State {
                 ui.label(RichText::new(t("Số phiên trước nghỉ dài")).color(p.fg2));
                 ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.s.cycles).range(1..=12).speed(0.1));
                 ui.end_row();
-                ui.label(RichText::new(t("Tự chạy phần tiếp theo")).color(p.fg2));
-                kit::seg(ui, p, &mut self.s.auto_next, &[(false, t("Tắt")), (true, t("Bật"))]);
+                ui.label(RichText::new(t("Tự chạy giờ nghỉ")).color(p.fg2));
+                // The two switches have the same labels: each in its own id scope.
+                ui.push_id("auto-break", |ui| kit::seg(ui, p, &mut self.s.auto_next, &[(false, t("Tắt")), (true, t("Bật"))]));
+                ui.end_row();
+                ui.label(RichText::new(t("Tự chạy phiên tập trung")).color(p.fg2));
+                let mut aw = self.s.auto_work();
+                if ui.push_id("auto-work", |ui| kit::seg(ui, p, &mut aw, &[(false, t("Tắt")), (true, t("Bật"))])).inner {
+                    self.s.auto_work = Some(aw);
+                }
                 ui.end_row();
             });
             if running {
@@ -1279,7 +1344,7 @@ impl State {
                     ui.painter().text(egui::pos2(cx, rect.top() + h + 3.0), egui::Align2::CENTER_TOP, d.format("%d/%m").to_string(), egui::FontId::proportional(10.0), if is_today { p.fg } else { p.fg3 });
                 }
                 let hit = egui::Rect::from_min_max(egui::pos2(cx - slot / 2.0, rect.top()), egui::pos2(cx + slot / 2.0, rect.bottom()));
-                ui.interact(hit, egui::Id::new(("tb-timer-day", i)), egui::Sense::hover()).on_hover_text(tf(format!("{}: {} phiên · {}", d.format("%d/%m/%Y"), st.sessions, fmt_mins(st.focus_min))));
+                ui.interact(hit, ui.scope_id().with(("tb-timer-day", i)), egui::Sense::hover()).on_hover_text(tf(format!("{}: {} phiên · {}", d.format("%d/%m/%Y"), st.sessions, fmt_mins(st.focus_min))));
             }
         });
     }
@@ -1635,6 +1700,45 @@ mod tests {
         let s = Saved { sound_kind: SoundKind::Question, ..Saved::default() };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.sound_kind, SoundKind::Question);
+    }
+
+    #[test]
+    fn end_clock_shows_time_and_date_past_midnight() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap().and_hms_opt(14, 10, 30).unwrap();
+        assert_eq!(end_clock(now, Duration::from_secs(25 * 60)), "14:35");
+        assert_eq!(end_clock(now, ZERO), "14:10");
+        assert_eq!(end_clock(now, Duration::from_secs(10 * 3600)), "00:10 14/12");
+    }
+
+    #[test]
+    fn stopwatch_repaints_only_as_fast_as_its_digits() {
+        let el = Duration::from_millis(5_250);
+        assert_eq!(sw_wait(el, true, true), Duration::from_millis(33));
+        assert_eq!(sw_wait(el, true, false), Duration::from_millis(100));
+        // Off its page only whole seconds show: wait for the next one.
+        assert_eq!(sw_wait(el, false, true), Duration::from_millis(750));
+        assert_eq!(sw_wait(Duration::from_secs(3), false, false), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn skipping_work_does_not_count_it() {
+        use Phase::*;
+        assert_eq!(skip_to(Work, 0, 4), (Short, 0));
+        assert_eq!(skip_to(Work, 2, 4), (Short, 2));
+        assert_eq!(skip_to(Work, 3, 4), (Long, 3));
+        assert_eq!(skip_to(Short, 2, 4), (Work, 2));
+        assert_eq!(skip_to(Long, 4, 4), (Work, 0));
+    }
+
+    #[test]
+    fn auto_start_work_follows_the_old_setting() {
+        let old: Saved = serde_json::from_str(r#"{"auto_next":true}"#).unwrap();
+        assert!(old.auto_next && old.auto_work());
+        let s = Saved { auto_next: true, auto_work: Some(false), ..Saved::default() };
+        assert!(!s.auto_work());
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.auto_work, Some(false));
+        assert!(!Saved::default().auto_work());
     }
 
     #[test]
