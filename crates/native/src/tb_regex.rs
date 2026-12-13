@@ -14,8 +14,8 @@ use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, text::CCursor, text::CCursorRange, text::LayoutJob, Color32, RichText, Sense, Stroke, TextFormat, Vec2};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 pub use engine::*;
 
@@ -1273,15 +1273,18 @@ struct Found {
     hits: Vec<Hit>,
     total: usize,
     capped: bool,
-    replaced: Option<(String, Vec<(usize, usize)>, usize)>,
-    pieces: Option<(Vec<String>, usize)>,
+    replaced: Option<Arc<Replaced>>,
+    pieces: Option<Arc<(Vec<String>, usize)>>,
     /// Line by line: (whole line, lines kept, lines that match, lines), or why the whole-line
     /// form of the pattern does not build.
     lines: Option<Result<LineRes, String>>,
 }
 
 /// Line-by-line results: (whole line, lines kept, lines that match, lines).
-type LineRes = (bool, Vec<(usize, usize, bool)>, usize, usize);
+type LineRes = (bool, Arc<Vec<(usize, usize, bool)>>, usize, usize);
+
+/// The Replace preview: the output, the spans of the inserted texts, the number of replacements.
+type Replaced = (String, Vec<(usize, usize)>, usize);
 
 struct Done {
     gen: u64,
@@ -1294,12 +1297,12 @@ fn work(j: Job) -> Done {
     let res = build(&j.pat, j.flags).map(|re| {
         let names = re.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
         let (hits, total, capped) = find_all(&re, &j.text, MAX_KEEP, MAX_COUNT);
-        let replaced = (j.mode == Mode::Replace).then(|| replace_preview(&re, &j.text, &j.tpl, MAX_KEEP));
-        let pieces = (j.mode == Mode::Split).then(|| split(&re, &j.text, MAX_KEEP));
+        let replaced = (j.mode == Mode::Replace).then(|| Arc::new(replace_preview(&re, &j.text, &j.tpl, MAX_KEEP)));
+        let pieces = (j.mode == Mode::Split).then(|| Arc::new(split(&re, &j.text, MAX_KEEP)));
         let lines = j.lines.map(|whole| {
             let r = if whole { build_whole(&j.pat, j.flags).map_err(|e| e.msg)? } else { re.clone() };
             let (v, hit, n) = line_results(&r, &j.text, MAX_LINES);
-            Ok((whole, v, hit, n))
+            Ok((whole, Arc::new(v), hit, n))
         });
         Found { names, hits, total, capped, replaced, pieces, lines }
     });
@@ -1323,6 +1326,8 @@ pub struct State {
     // worker
     gen: u64,
     dirty_at: Option<f64>,
+    /// A search is running on the worker thread.
+    in_flight: Arc<AtomicBool>,
     tx: Option<mpsc::Sender<Done>>,
     rx: Option<mpsc::Receiver<Done>>,
     done: Option<Done>,
@@ -1348,6 +1353,27 @@ pub struct State {
     case_res: Option<((u64, u64), Result<Vec<bool>, String>)>,
     /// The Explain tab shows the group tree instead of the token list.
     explain_tree: bool,
+    /// (version, characters, lines) of the test text.
+    counts: (u64, usize, usize),
+    /// The test text before it was cleared or replaced (one step of undo).
+    text_undo: Option<String>,
+    /// The coloured layouts of the test text and of the Replace output, kept while nothing they
+    /// show changes: ((results version, selection, dark), wrap width, layout).
+    text_gal: Option<(TextKey, f32, Arc<egui::Galley>)>,
+    rep_gal: Option<((u64, bool), f32, Arc<egui::Galley>)>,
+    /// The unit tests running on a worker: for which (version, tests version).
+    case_job: Option<((u64, u64), mpsc::Receiver<Result<Vec<bool>, String>>)>,
+}
+
+type TextKey = (u64, Option<usize>, bool);
+
+/// Marks the worker busy while alive: dropping it (also when the job panics) frees the worker.
+struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 fn saved_path() -> std::path::PathBuf {
@@ -1397,6 +1423,11 @@ impl Default for State {
             cases_ver: 0,
             case_res: None,
             explain_tree: false,
+            counts: (u64::MAX, 0, 1),
+            text_undo: None,
+            text_gal: None,
+            rep_gal: None,
+            case_job: None,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -1405,6 +1436,7 @@ impl Default for State {
             side: Side::Matches,
             gen: 0,
             dirty_at: None,
+            in_flight: Arc::new(AtomicBool::new(false)),
             tx: None,
             rx: None,
             done: None,
@@ -1522,18 +1554,29 @@ impl State {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait - (now - at)));
             return;
         }
-        self.dirty_at = None;
         if self.pattern.is_empty() {
+            self.dirty_at = None;
             self.done = None;
             self.rows.clear();
             return;
         }
+        // One search at a time: while one runs, newer edits wait (the finished job asks for a
+        // repaint, which starts the newest). Without this, typing over a big text started a
+        // thread, and a copy of the text, per keystroke, all running at once.
+        if self.in_flight.load(Ordering::SeqCst) {
+            return;
+        }
+        self.dirty_at = None;
+        self.in_flight.store(true, Ordering::SeqCst);
+        let flight = Busy(self.in_flight.clone());
         let lines = (self.side == Side::Lines).then_some(self.saved.whole_line);
         let job = Job { gen: self.gen, pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, lines };
         let tx = self.tx.clone().expect("channel");
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let d = work(job);
+            // Cleared before the result is read, and on a panic too (the guard drops).
+            drop(flight);
             let _ = tx.send(d);
             ctx.request_repaint();
         });
@@ -2033,11 +2076,11 @@ impl State {
             if f.total > f.hits.len() {
                 extra.push(tf(format!("hiển thị {} đầu tiên", f.hits.len())));
             }
-            if let Some((_, _, n)) = &f.replaced {
-                extra.push(tf(format!("số chỗ thay: {}", n)));
+            if let Some(rep) = &f.replaced {
+                extra.push(tf(format!("số chỗ thay: {}", rep.2)));
             }
-            if let Some((_, n)) = &f.pieces {
-                extra.push(tf(format!("số phần: {}", n)));
+            if let Some(pc) = &f.pieces {
+                extra.push(tf(format!("số phần: {}", pc.1)));
             }
             extra.push(format!("{:.1} ms", d.ms));
             ui.label(RichText::new(format!("· {}", extra.join(" · "))).size(12.0).color(p.fg3));
@@ -2101,14 +2144,21 @@ impl State {
         Self::panel_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_height((h - 18.0).max(60.0));
-            let n = self.text.chars().count();
-            let lines = self.text.lines().count().max(1);
+            if self.counts.0 != self.gen {
+                self.counts = (self.gen, self.text.chars().count(), self.text.lines().count().max(1));
+            }
+            let (n, lines) = (self.counts.1, self.counts.2);
             let info = tf(format!("{} ký tự · {} dòng", n, lines));
             let mut clear = false;
             let mut copy = false;
+            let mut undo = false;
+            let can_undo = self.text_undo.is_some();
             Self::panel_head(ui, p, t("Văn bản thử"), &info, |ui| {
-                if kit::icon_btn(ui, p, "trash", t("Xoá văn bản")).clicked() {
+                if kit::icon_btn(ui, p, "trash", t("Xoá văn bản (có thể hoàn tác)")).clicked() {
                     clear = true;
+                }
+                if can_undo && kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại văn bản trước đó")).clicked() {
+                    undo = true;
                 }
                 if kit::icon_btn(ui, p, "copy", t("Sao chép văn bản")).clicked() {
                     copy = true;
@@ -2123,10 +2173,17 @@ impl State {
                     }
                 }
             });
-            if clear {
-                self.text.clear();
+            if clear && !self.text.is_empty() {
+                self.text_undo = Some(std::mem::take(&mut self.text));
                 self.sel = None;
                 self.mark();
+            }
+            if undo {
+                if let Some(u) = self.text_undo.take() {
+                    self.text = u;
+                    self.sel = None;
+                    self.mark();
+                }
             }
             if copy {
                 ui.ctx().copy_text(self.text.clone());
@@ -2153,10 +2210,22 @@ impl State {
             };
             let sel = self.sel;
             let pp = *p;
+            // Colouring the whole text and laying it out again on every frame would make a big
+            // text sluggish even when nothing changes: the layout is kept until the text, the
+            // results, the selection, the theme or the width change.
+            let key = (self.done.as_ref().map_or(0, |d| d.gen), sel, p.dark);
+            let mut cache = self.text_gal.take();
             let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                if let Some((k, w, g)) = &cache {
+                    if *k == key && *w == wrap && g.text() == buf.as_str() {
+                        return g.clone();
+                    }
+                }
                 let mut job = text_job(buf.as_str(), hits, sel, &pp);
                 job.wrap.max_width = wrap;
-                ui.fonts_mut(|f| f.layout_job(job))
+                let g = ui.fonts_mut(|f| f.layout_job(job));
+                cache = Some((key, wrap, g.clone()));
+                g
             };
             let mut clicked_at = None;
             let mut changed = false;
@@ -2178,13 +2247,13 @@ impl State {
                     }
                     // Zero-width matches have no text to colour: draw a thin bar.
                     let mut shown = 0;
-                    let mut nchars = None;
+                    let nchars = n;
                     for h in hits.iter().filter(|h| h.start == h.end) {
                         if shown > 2000 {
                             break;
                         }
                         shown += 1;
-                        if h.cs > *nchars.get_or_insert_with(|| out.galley.text().chars().count()) {
+                        if h.cs > nchars {
                             continue;
                         }
                         let r = out.galley.pos_from_cursor(CCursor::new(h.cs)).translate(out.galley_pos.to_vec2());
@@ -2198,6 +2267,7 @@ impl State {
                     }
                 });
             });
+            self.text_gal = cache;
             // A click in the text selects the match under it.
             let clicked = clicked_at.and_then(|c| hits.iter().position(|h| h.cs <= c && c <= h.ce));
             if changed {
@@ -2218,31 +2288,55 @@ impl State {
             ui.set_height((h - 18.0).max(60.0));
             let rep = self.found().and_then(|f| f.replaced.clone());
             let mut copy = false;
+            let mut apply = false;
+            // Only results of the current text can replace it.
+            let current = !self.busy();
             Self::panel_head(ui, p, t("Kết quả thay thế"), "", |ui| {
                 if rep.is_some() && kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
                     copy = true;
                 }
+                if rep.is_some() && current && kit::icon_btn(ui, p, "check", t("Dùng kết quả làm văn bản thử (có thể hoàn tác)")).clicked() {
+                    apply = true;
+                }
             });
-            let Some((out, spans, _)) = rep else {
+            if let (true, Some(r)) = (apply, &rep) {
+                self.text_undo = Some(std::mem::replace(&mut self.text, r.0.clone()));
+                self.sel = None;
+                self.mark();
+                kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã thay {} chỗ trong văn bản thử", r.2)));
+                return;
+            }
+            let Some(rep) = rep else {
                 ui.label(RichText::new(t("Kết quả thay thế hiện ở đây.")).color(p.fg3));
                 return;
             };
+            let (out, spans) = (&rep.0, &rep.1);
             if copy {
                 ui.ctx().copy_text(out.clone());
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
             }
             let pp = *p;
+            let key = (self.done.as_ref().map_or(0, |d| d.gen), p.dark);
+            let mut cache = self.rep_gal.take();
             let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                let mut job = spans_job(buf.as_str(), &spans, &pp);
+                if let Some((k, w, g)) = &cache {
+                    if *k == key && *w == wrap && g.text() == buf.as_str() {
+                        return g.clone();
+                    }
+                }
+                let mut job = spans_job(buf.as_str(), spans, &pp);
                 job.wrap.max_width = wrap;
-                ui.fonts_mut(|f| f.layout_job(job))
+                let g = ui.fonts_mut(|f| f.layout_job(job));
+                cache = Some((key, wrap, g.clone()));
+                g
             };
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("tbre-rep-scroll").auto_shrink(false).show(ui, |ui| {
-                    let mut s: &str = &out;
+                    let mut s: &str = out;
                     ui.add(egui::TextEdit::multiline(&mut s).font(mono()).frame(egui::Frame::NONE).desired_width(f32::INFINITY).layouter(&mut lay));
                 });
             });
+            self.rep_gal = cache;
         });
     }
 
@@ -2253,7 +2347,7 @@ impl State {
             ui.set_height((h - 18.0).max(60.0));
             let pieces = self.found().and_then(|f| f.pieces.clone());
             let mut copy = None;
-            let info = pieces.as_ref().map_or(String::new(), |(_, n)| tf(format!("số phần: {}", n)));
+            let info = pieces.as_ref().map_or(String::new(), |pc| tf(format!("số phần: {}", pc.1)));
             Self::panel_head(ui, p, t("Các phần sau khi tách"), &info, |ui| {
                 if pieces.is_some() {
                     if kit::icon_btn(ui, p, "brackets", t("Sao chép dạng mảng JSON")).clicked() {
@@ -2264,12 +2358,13 @@ impl State {
                     }
                 }
             });
-            let Some((v, _)) = pieces else {
+            let Some(pc) = pieces else {
                 ui.label(RichText::new(t("Các phần tách được hiện ở đây.")).color(p.fg3));
                 return;
             };
+            let v = &pc.0;
             if let Some(json) = copy {
-                let s = if json { serde_json::to_string_pretty(&v).unwrap_or_default() } else { v.join("\n") };
+                let s = if json { serde_json::to_string_pretty(v).unwrap_or_default() } else { v.join("\n") };
                 ui.ctx().copy_text(s);
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
             }
@@ -2343,6 +2438,8 @@ impl State {
             ui.label(RichText::new(t("Sửa lỗi trong mẫu để xem kết quả.")).color(p.fg3));
             return;
         }
+        let reveal_list = std::mem::take(&mut self.reveal_list);
+        let cur_sel = self.sel;
         let Some(f) = self.found() else {
             kit::skeleton(ui, p, 4);
             return;
@@ -2355,10 +2452,10 @@ impl State {
             });
             return;
         }
-        let text = self.text.clone();
-        let names = f.names.clone();
-        let rows = self.rows.clone();
-        let hits = f.hits.clone();
+        let text = &self.text;
+        let names = &f.names;
+        let rows = &self.rows;
+        let hits = &f.hits;
         ui.horizontal(|ui| {
             if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Mỗi kết quả một dòng")).clicked() {
                 let all: Vec<&str> = hits.iter().filter_map(|h| text.get(h.start..h.end)).collect();
@@ -2386,8 +2483,8 @@ impl State {
         let row_h = 24.0;
         let mut pick = None;
         let mut sa = egui::ScrollArea::vertical().id_salt("tbre-matches").auto_shrink(false);
-        if std::mem::take(&mut self.reveal_list) {
-            if let Some(k) = self.sel {
+        if reveal_list {
+            if let Some(k) = cur_sel {
                 if let Some(i) = rows.iter().position(|r| matches!(r, Row::Hit(x) if *x == k)) {
                     let cur = ui.ctx().data(|d| d.get_temp::<f32>(wid("tbre-matches-off"))).unwrap_or(0.0);
                     let y = i as f32 * (row_h + ui.spacing().item_spacing.y);
@@ -2406,7 +2503,7 @@ impl State {
                     Row::Group(k, g) => (k, Some(g)),
                 };
                 let h = &hits[k];
-                let sel = self.sel == Some(k);
+                let sel = cur_sel == Some(k);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 let (hv, _) = kit::anim(ui, &resp);
                 if sel {
@@ -2439,7 +2536,7 @@ impl State {
                         value_x = rect.left() + 30.0 + lw.max(18.0) + 10.0;
                         match h.groups[g] {
                             Some((a, b)) => {
-                                let cs = char_at(&text, h.start, h.cs, a);
+                                let cs = char_at(text, h.start, h.cs, a);
                                 let ce = cs + get(a, b).chars().count();
                                 (get(a, b).to_string(), Some((cs, ce)), p.fg)
                             }
@@ -2524,6 +2621,7 @@ impl State {
             self.mark();
         }
         let text = &self.text;
+        let v = &v[..];
         if let Some(want) = copy {
             let s: Vec<&str> = v.iter().filter(|x| x.2 == want).filter_map(|x| text.get(x.0..x.1)).collect();
             ui.ctx().copy_text(s.join("\n"));
@@ -2579,9 +2677,26 @@ impl State {
             return;
         }
         let key = (self.gen, self.cases_ver);
-        if self.case_res.as_ref().is_none_or(|r| r.0 != key) {
-            self.case_res = Some((key, run_cases(&self.pattern, self.flags, self.cases_whole, &self.cases)));
+        match self.case_job.as_ref().map(|(k, rx)| (*k, rx.try_recv())) {
+            Some((k, Ok(r))) => {
+                self.case_res = Some((k, r));
+                self.case_job = None;
+            }
+            Some((_, Err(mpsc::TryRecvError::Disconnected))) => self.case_job = None,
+            _ => {}
         }
+        let running = self.case_job.is_some();
+        if self.case_res.as_ref().is_none_or(|r| r.0 != key) && self.case_job.as_ref().is_none_or(|j| j.0 != key) {
+            let (tx, rx) = mpsc::channel();
+            let (pat, flags, whole, cases, ctx) = (self.pattern.clone(), self.flags, self.cases_whole, self.cases.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(run_cases(&pat, flags, whole, &cases));
+                ctx.request_repaint();
+            });
+            self.case_job = Some((key, rx));
+        }
+        let stale = self.case_res.as_ref().is_none_or(|r| r.0 != key);
+        // Until the new results come, the last ones are shown (with a spinner).
         let res = self.case_res.as_ref().map(|r| r.1.clone()).unwrap_or(Ok(Vec::new()));
         let mut whole = self.cases_whole;
         let (mut add, mut from_text, mut clear) = (false, false, false);
@@ -2666,6 +2781,9 @@ impl State {
         let pass = self.cases.iter().zip(&results).filter(|(c, m)| c.expect == **m).count();
         let total = self.cases.len();
         ui.horizontal(|ui| {
+            if stale || running {
+                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+            }
             let ok = pass == total;
             crate::icons::show(ui, if ok { "ok" } else { "alert" }, 14.0, if ok { kit::GREEN } else { kit::RED });
             ui.label(RichText::new(tf(format!("{} / {} ca đạt", pass, total))).size(12.5).color(if ok { kit::GREEN } else { kit::RED }));
@@ -3478,5 +3596,23 @@ mod tests {
         assert!(!super::newest_write(&seq, &lock, c, || wrote.push(c)));
         assert!(super::newest_write(&seq, &lock, d, || wrote.push(d)));
         assert_eq!(wrote, vec![b, d]);
+    }
+
+    #[test]
+    fn busy_guard_frees_the_worker_even_on_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let flag = Arc::new(AtomicBool::new(true));
+        drop(super::Busy(flag.clone()));
+        assert!(!flag.load(Ordering::SeqCst));
+        flag.store(true, Ordering::SeqCst);
+        let g = super::Busy(flag.clone());
+        let r = std::thread::spawn(move || {
+            let _g = g;
+            panic!("job failed");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

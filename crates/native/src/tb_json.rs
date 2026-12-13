@@ -2,7 +2,8 @@
 //! jump to them), Format / Minify / Sort keys / Escape / Unescape / Repair ("almost JSON" such
 //! as JS object literals or Python dicts), a collapsible tree with path (JSONPath, JavaScript,
 //! Python) and value copy, a JSONPath-style query box, JSON ⇄ CSV, TypeScript / Rust (serde) /
-//! Go / JSON Schema generation, a diff against a second document and stats.
+//! Go / JSON Schema generation, a diff against a second document, JSON Schema validation, a
+//! search over keys and values in the tree and stats.
 //!
 //! The parser below is its own: it keeps keys in the order they were written (serde_json would
 //! sort them without `preserve_order`), keeps numbers as written (no precision loss) and reports
@@ -812,7 +813,12 @@ fn preview_into(out: &mut String, v: &Value, max: usize) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_str(out, k);
+                // A huge key is cut too: the preview is built every frame.
+                let mut cut = k.len().min(max);
+                while !k.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                write_str(out, &k[..cut]);
                 out.push_str(": ");
                 preview_into(out, x, max);
             }
@@ -923,6 +929,69 @@ pub fn flatten(root: &Value, open: &dyn Fn(&[u32]) -> bool, cap: usize) -> Vec<B
         }
     }
     rows
+}
+
+/// Whether `hay` contains `needle_lower` (already lower-cased), ignoring case.
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle_lower.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+/// The most nodes "search in tree" lists.
+pub const SEARCH_CAP: usize = 10_000;
+
+/// Nodes whose key or scalar value contains `needle` (case-insensitive; strings by their text,
+/// numbers as written, `true` / `false` / `null`), in document order, at most `cap`; true when
+/// the list stopped at the cap.
+pub fn search(root: &Value, needle: &str, cap: usize) -> (Vec<Vec<u32>>, bool) {
+    let n = needle.trim().to_lowercase();
+    let mut out = Vec::new();
+    if n.is_empty() {
+        return (out, false);
+    }
+    let scalar_hit = |v: &Value| match v {
+        Value::Str(s) => contains_ci(s, &n),
+        Value::Num(s) => contains_ci(s, &n),
+        Value::Bool(b) => contains_ci(if *b { "true" } else { "false" }, &n),
+        Value::Null => contains_ci("null", &n),
+        _ => false,
+    };
+    if scalar_hit(root) {
+        out.push(Vec::new());
+    }
+    // (container, its steps, next child)
+    let mut stack: Vec<(&Value, Vec<u32>, usize)> = vec![(root, Vec::new(), 0)];
+    while let Some((v, steps, next)) = stack.last_mut() {
+        let (child, key) = match v {
+            Value::Arr(a) if *next < a.len() => (&a[*next], None),
+            Value::Obj(o) if *next < o.len() => (&o[*next].1, Some(o[*next].0.as_str())),
+            _ => {
+                stack.pop();
+                continue;
+            }
+        };
+        let mut s = steps.clone();
+        s.push(*next as u32);
+        *next += 1;
+        if key.is_some_and(|k| contains_ci(k, &n)) || scalar_hit(child) {
+            if out.len() >= cap {
+                return (out, true);
+            }
+            out.push(s.clone());
+        }
+        if matches!(child, Value::Arr(_) | Value::Obj(_)) {
+            stack.push((child, s, 0));
+        }
+    }
+    (out, false)
+}
+
+/// The length in bytes of the longest line of `s`.
+pub fn longest_line(s: &str) -> usize {
+    s.split('\n').map(str::len).max().unwrap_or(0)
 }
 
 /// How a path is written for copying.
@@ -1130,7 +1199,7 @@ pub fn diff_report<'a>(items: impl Iterator<Item = &'a DiffItem>) -> String {
 /// leaves so they survive the round trip; a scalar root is returned as it is.
 pub fn flatten_keys(v: &Value) -> Value {
     fn walk(prefix: &mut String, v: &Value, out: &mut Vec<(String, Value)>) {
-        let mut step = |prefix: &mut String, k: &str, x: &Value, out: &mut Vec<(String, Value)>| {
+        let step = |prefix: &mut String, k: &str, x: &Value, out: &mut Vec<(String, Value)>| {
             let len = prefix.len();
             if len > 0 {
                 prefix.push('.');
@@ -2848,6 +2917,8 @@ use std::time::{Duration, Instant};
 
 /// Inputs above this are shown in a virtual read-only viewer instead of the editor.
 const LARGE: usize = 512 * 1024;
+/// A line longer than this sends the input to the viewer too.
+const LONG_LINE: usize = 64 * 1024;
 /// Outputs (CSV) above this are shown in the virtual viewer too.
 const OUT_LARGE: usize = 200 * 1024;
 /// The most rows the tree lists.
@@ -3075,6 +3146,10 @@ enum Act {
 }
 
 type Rows = Arc<Vec<Box<[u32]>>>;
+/// A node to copy the value of: its steps and the indent (None: minified).
+type CopyReq = (Vec<u32>, Option<Indent>);
+/// Search in the tree: the results in order, whether they stopped at the cap, the same as a set.
+type FindOut = (Arc<Vec<Vec<u32>>>, bool, Arc<HashSet<Vec<u32>>>);
 type QueryOut = Result<(Arc<Vec<Vec<u32>>>, bool), String>;
 
 struct Tree {
@@ -3152,6 +3227,22 @@ pub struct State {
     schema_gen: u64,
     schema_edited: Option<Instant>,
     schema_res: Bg<(u64, u64), SchemaOut>,
+    /// The schema box's coloured layout, kept while its text does not change.
+    schema_hl: Option<(String, bool, Arc<egui::Galley>)>,
+    /// "Generate from document": the schema text being made.
+    schema_make: Bg<u64, String>,
+    schema_confirm: bool,
+    /// A copy whose text is made on a worker (values of big documents): (text, toast).
+    copy_out: Bg<u64, (String, String)>,
+    /// A file being written: the message to show.
+    save_job: Bg<u64, Result<String, String>>,
+    /// The longest line of the input, by input version.
+    long_line: (u64, usize),
+    /// Search in the tree: the text, its results and which result is shown.
+    find: String,
+    find_res: Bg<(u64, String), FindOut>,
+    find_at: Option<usize>,
+    find_focus: bool,
 }
 
 impl Default for State {
@@ -3192,6 +3283,16 @@ impl Default for State {
             schema_gen: 0,
             schema_edited: None,
             schema_res: Bg::default(),
+            schema_hl: None,
+            schema_make: Bg::default(),
+            schema_confirm: false,
+            copy_out: Bg::default(),
+            save_job: Bg::default(),
+            long_line: (u64::MAX, 0),
+            find: String::new(),
+            find_res: Bg::default(),
+            find_at: None,
+            find_focus: false,
         }
     }
 }
@@ -3377,6 +3478,21 @@ impl State {
         !self.input.trim().is_empty() && self.cur().is_none()
     }
 
+    /// Whether the input goes to the read-only viewer: it is big, or it has a line so long (a
+    /// minified document) that laying it out and painting it each frame would stall the editor.
+    fn too_big(&mut self) -> bool {
+        if self.input.len() > LARGE {
+            return true;
+        }
+        if self.input.len() <= LONG_LINE {
+            return false;
+        }
+        if self.long_line.0 != self.gen {
+            self.long_line = (self.gen, longest_line(&self.input));
+        }
+        self.long_line.1 > LONG_LINE
+    }
+
     fn line_count(&mut self) -> usize {
         if self.line_count.0 != self.gen {
             self.line_count = (self.gen, self.input.bytes().filter(|b| *b == b'\n').count() + 1);
@@ -3426,6 +3542,27 @@ impl State {
                     Ok(s) => self.set_input(s, true),
                     Err(e) => kit::toast(ctx, kit::Kind::Error, e),
                 }
+            }
+        }
+        if self.copy_out.poll() {
+            if let Some((_, (text, what))) = self.copy_out.done.take() {
+                ctx.copy_text(text);
+                kit::toast(ctx, kit::Kind::Ok, what);
+            }
+        }
+        if self.save_job.poll() {
+            match self.save_job.done.take() {
+                Some((_, Ok(m))) => kit::toast(ctx, kit::Kind::Ok, m),
+                Some((_, Err(e))) => kit::toast(ctx, kit::Kind::Error, e),
+                None => {}
+            }
+        }
+        if self.schema_make.poll() {
+            if let Some((_, s)) = self.schema_make.done.take() {
+                self.schema_text = s;
+                self.schema_gen += 1;
+                self.schema_edited = None;
+                self.schema_hl = None;
             }
         }
         if !self.parse.has(&self.gen) {
@@ -3524,12 +3661,33 @@ impl State {
         });
     }
 
-    fn save_as(ctx: &egui::Context, text: &str, name: &str, ext: &str) {
+    /// Asks where to save, then writes on a worker thread, atomically (a failed write never
+    /// leaves a half-written file in place of the old one).
+    fn save_as(&mut self, ctx: &egui::Context, text: Arc<String>, name: &str, ext: &str) {
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu tệp")).set_file_name(name).add_filter(ext.to_uppercase(), &[ext]).save_file() else { return };
-        match std::fs::write(&path, text) {
-            Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
-            Err(e) => kit::toast(ctx, kit::Kind::Error, e.to_string()),
-        }
+        self.seq += 1;
+        self.save_job.start(ctx, self.seq, move || match crate::theme::write_atomic(&path, &text) {
+            Ok(()) => Ok(tf(format!("Đã lưu {}", path.display()))),
+            Err(e) => Err(tf(format!("Không lưu được: {}", e))),
+        });
+    }
+
+    /// Copies a node's value (as JSON with the indent, or minified when the indent is None).
+    fn copy_value(&mut self, ctx: &egui::Context, doc: &Arc<Value>, (steps, ind): CopyReq) {
+        let d = doc.clone();
+        self.copy_bg(ctx, t("Đã sao chép giá trị"), move || {
+            resolve(&d, &steps).map_or(String::new(), |v| match ind {
+                Some(i) => value_text(v, i),
+                None => to_text(v, Indent::Min),
+            })
+        });
+    }
+
+    /// Copies a text made on a worker thread (it may be big): the clipboard gets it when done.
+    fn copy_bg(&mut self, ctx: &egui::Context, what: &str, make: impl FnOnce() -> String + Send + 'static) {
+        self.seq += 1;
+        let what = what.to_string();
+        self.copy_out.start(ctx, self.seq, move || (make(), what));
     }
 
     fn persist(&mut self, ui: &egui::Ui) {
@@ -3558,17 +3716,28 @@ impl State {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         let m = egui::Modifiers::SHIFT | egui::Modifiers::ALT;
-        let key_act = ui.input_mut(|i| {
-            if i.consume_key(m, egui::Key::F) {
+        let (key_act, k_open, k_save, k_find) = ui.input_mut(|i| {
+            let a = if i.consume_key(m, egui::Key::F) {
                 Some(Act::Format)
             } else if i.consume_key(m, egui::Key::M) {
                 Some(Act::Minify)
             } else {
                 None
-            }
+            };
+            (a, i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         });
         if let Some(a) = key_act {
             self.run(&ctx, a);
+        }
+        if k_open {
+            self.open(&ctx, Dest::Editor);
+        }
+        if k_save && !self.input.trim().is_empty() {
+            self.save_as(&ctx, Arc::new(self.input.clone()), "data.json", "json");
+        }
+        if k_find {
+            self.s.view = View::Tree;
+            self.find_focus = true;
         }
         self.toolbar(ui, p);
 
@@ -3621,6 +3790,7 @@ impl State {
         let ctx = ui.ctx().clone();
         let mut act = None;
         let mut open = false;
+        let mut save = false;
         let has = !self.input.trim().is_empty();
         let busy = self.action.busy();
         let valid = self.cur().is_some_and(|c| c.doc.is_ok());
@@ -3665,8 +3835,8 @@ impl State {
                     open = true;
                 }
                 ui.add_enabled_ui(has, |ui| {
-                    if kit::btn(ui, p, "save", t("Lưu…")).clicked() {
-                        Self::save_as(&ctx, &self.input, "data.json", "json");
+                    if kit::btn(ui, p, "save", t("Lưu…")).on_hover_text(t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)")).clicked() {
+                        save = true;
                     }
                     if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                         copy(&ctx, self.input.clone(), t("Đã sao chép JSON"));
@@ -3685,9 +3855,10 @@ impl State {
                         self.bump(true);
                     }
                 }
-                if busy || self.open_file.busy() {
+                if busy || self.open_file.busy() || self.save_job.busy() || self.copy_out.busy() {
                     ui.add(egui::Spinner::new().size(16.0).color(p.accent));
                 }
+                kit::icon_btn(ui, p, "info", t("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị"));
             });
         });
         if let Some(a) = act {
@@ -3695,6 +3866,9 @@ impl State {
         }
         if open {
             self.open(&ctx, Dest::Editor);
+        }
+        if save {
+            self.save_as(&ctx, Arc::new(self.input.clone()), "data.json", "json");
         }
     }
 
@@ -3707,7 +3881,7 @@ impl State {
         let err_line = err.as_ref().map(|e| e.line);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ed).id_salt("tbj-ed").layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(ed);
-        if self.input.len() > LARGE && !self.force_edit {
+        if self.too_big() && !self.force_edit {
             self.big_ui(&mut child, p, err_line);
         } else {
             self.text_ui(&mut child, p, err_line);
@@ -3823,7 +3997,12 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 icons::show(ui, "info", 15.0, p.accent);
-                ui.label(RichText::new(tf(format!("Nội dung lớn ({}): chỉ xem để giữ mượt. Dán (Ctrl+V) vào đây để thay thế.", human_bytes(self.input.len())))).size(12.0).color(p.fg2));
+                let note = if self.input.len() > LARGE {
+                    tf(format!("Nội dung lớn ({}): chỉ xem để giữ mượt. Dán (Ctrl+V) vào đây để thay thế.", human_bytes(self.input.len())))
+                } else {
+                    tf(format!("Có dòng rất dài ({}): chỉ xem để giữ mượt. Bấm Định dạng để xuống dòng, hoặc dán (Ctrl+V) vào đây để thay thế.", human_bytes(self.long_line.1)))
+                };
+                ui.label(RichText::new(note).size(12.0).color(p.fg2));
                 if ui.add(egui::Label::new(RichText::new(t("Vẫn chỉnh sửa")).size(12.0).color(p.accent)).sense(Sense::click())).on_hover_text(t("Mở trong trình soạn thảo (có thể chậm)")).clicked() {
                     edit = true;
                 }
@@ -3835,7 +4014,9 @@ impl State {
         if resp.clicked() {
             resp.request_focus();
         }
-        if resp.has_focus() || resp.hovered() {
+        // Only a paste meant for the viewer: not one going into a text field (the query box,
+        // document B…) while the pointer happens to rest over the viewer.
+        if resp.has_focus() || (resp.hovered() && !ui.ctx().egui_wants_keyboard_input()) {
             let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
             if let Some(s) = pasted {
                 self.set_input(s, true);
@@ -3974,6 +4155,7 @@ impl State {
             self.tree.rows.start(&ctx, key, move || Arc::new(flatten(&d, &|s: &[u32]| (s.len() < auto) != tog.contains(s), TREE_CAP)));
         }
         let ind = self.s.indent;
+        let mut copy_req: Option<CopyReq> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if kit::btn(ui, p, "chevron-down", t("Mở tất cả")).clicked() {
@@ -3983,7 +4165,7 @@ impl State {
                 self.tree.set_all(false);
             }
             if let Some(sel) = self.tree.sel.clone() {
-                if let Some(v) = resolve(doc, &sel) {
+                if resolve(doc, &sel).is_some() {
                     let path = path_of(doc, &sel);
                     let pb = kit::btn(ui, p, "link", t("Đường dẫn")).on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python"));
                     egui::Popup::menu(&pb).show(|ui| {
@@ -3995,13 +4177,15 @@ impl State {
                         }
                     });
                     if kit::btn(ui, p, "copy", t("Giá trị")).clicked() {
-                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        copy_req = Some((sel.clone(), Some(ind)));
                     }
                     let room = ui.available_width().max(60.0);
                     ui.label(RichText::new(kit::elide(ui, &path, room, 12.5)).monospace().color(p.fg2)).on_hover_text(path);
                 }
             }
         });
+        ui.add_space(6.0);
+        let found = self.find_ui(ui, p, g);
         ui.add_space(6.0);
         let Some(rows) = self.tree.rows.get().cloned() else {
             kit::loading(ui, p, t("Đang dựng cây…"));
@@ -4053,9 +4237,7 @@ impl State {
                             }
                         }
                     } else if cp {
-                        if let Some(v) = resolve(doc, &rows[i]) {
-                            copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
-                        }
+                        copy_req = Some((rows[i].to_vec(), Some(ind)));
                     }
                 }
                 None => {}
@@ -4093,6 +4275,10 @@ impl State {
                     ui.painter().rect_filled(rect, 4.0, p.sel.gamma_multiply(if p.dark { 0.55 } else { 1.0 }));
                 } else if hovered {
                     ui.painter().rect_filled(rect, 4.0, p.bg2);
+                }
+                // A search result: a mark at the left edge.
+                if found.as_ref().is_some_and(|f| f.contains(&steps[..])) {
+                    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 4.0), Vec2::new(3.0, row_h - 8.0)), 1.5, p.accent);
                 }
                 let depth = steps.len();
                 let x0 = rect.left() + 6.0 + depth as f32 * 14.0;
@@ -4154,7 +4340,7 @@ impl State {
                         copy(&ctx, path_of(doc, steps), t("Đã sao chép đường dẫn"));
                     }
                     if row_icon(ui, p, b2, rid.with(2), "copy", t("Sao chép giá trị")) {
-                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        copy_req = Some((steps.to_vec(), Some(ind)));
                     }
                 }
                 let on_chev = resp.interact_pointer_pos().is_some_and(|pos| pos.x < x0 + 16.0);
@@ -4182,11 +4368,11 @@ impl State {
                     }
                     ui.separator();
                     if ui.button(t("Sao chép giá trị")).clicked() {
-                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        copy_req = Some((steps.to_vec(), Some(ind)));
                         ui.close();
                     }
                     if ui.button(t("Sao chép giá trị (rút gọn)")).clicked() {
-                        copy(&ctx, to_text(v, Indent::Min), t("Đã sao chép giá trị"));
+                        copy_req = Some((steps.to_vec(), None));
                         ui.close();
                     }
                     if depth > 0 {
@@ -4208,6 +4394,9 @@ impl State {
             }
         });
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("tbj-tree-off"), out.state.clamped_offset().y));
+        if let Some(req) = copy_req {
+            self.copy_value(&ctx, doc, req);
+        }
         if let Some(s) = pending_toggle {
             self.tree.toggle(&s);
         }
@@ -4218,6 +4407,87 @@ impl State {
         if !current {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+    }
+
+    /// The search box over the tree: finds keys and values on a worker thread, steps through
+    /// the results (Enter / Shift+Enter, ↑ ↓) revealing each one. Returns the current results,
+    /// for marking their rows.
+    fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, g: &Good) -> Option<Arc<HashSet<Vec<u32>>>> {
+        let ctx = ui.ctx().clone();
+        let q = self.find.trim().to_string();
+        let key = (g.gen, q.clone());
+        self.find_res.poll();
+        if !q.is_empty() && !self.find_res.has(&key) {
+            let (d, needle) = (g.doc.clone(), q.clone());
+            self.find_res.start(&ctx, key.clone(), move || {
+                let (v, cut) = search(&d, &needle, SEARCH_CAP);
+                let set: HashSet<Vec<u32>> = v.iter().cloned().collect();
+                (Arc::new(v), cut, Arc::new(set))
+            });
+            self.find_at = None;
+        }
+        let cur = if q.is_empty() { None } else { self.find_res.done.as_ref().filter(|d| d.0 == key).map(|d| d.1.clone()) };
+        let mut step: Option<i64> = None;
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                icons::show(ui, "search", 15.0, p.fg3);
+                let id = ui.make_persistent_id("tbj-find");
+                let w = (ui.available_width() - 150.0).max(80.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.find).id(id).frame(egui::Frame::NONE).hint_text(t("Tìm khoá hoặc giá trị… (Ctrl+F)")).desired_width(w));
+                if std::mem::take(&mut self.find_focus) {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    step = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
+                    r.request_focus();
+                }
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.find.clear();
+                }
+                if q.is_empty() {
+                    return;
+                }
+                match &cur {
+                    None => {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    }
+                    Some((v, cut, _)) => {
+                        let label = if v.is_empty() { t("Không thấy").to_string() } else { format!("{} / {}{}", self.find_at.map_or(0, |i| i + 1), group(v.len()), if *cut { "+" } else { "" }) };
+                        ui.label(RichText::new(label).size(12.0).color(if v.is_empty() { red(p) } else { p.fg2 }));
+                        if !v.is_empty() {
+                            if kit::icon_btn(ui, p, "chevron-up", t("Kết quả trước (Shift+Enter)")).clicked() {
+                                step = Some(-1);
+                            }
+                            if kit::icon_btn(ui, p, "chevron-down", t("Kết quả tiếp (Enter)")).clicked() {
+                                step = Some(1);
+                            }
+                        }
+                    }
+                }
+                if kit::icon_btn(ui, p, "x", t("Xoá ô tìm")).clicked() {
+                    self.find.clear();
+                }
+            });
+        });
+        let (v, _, set) = cur?;
+        if v.is_empty() {
+            return None;
+        }
+        // The first result is shown as soon as the results arrive (like a browser's find).
+        let at = match (self.find_at, step) {
+            (None, None) => Some(0),
+            (None, Some(d)) => Some(if d > 0 { 0 } else { v.len() - 1 }),
+            (Some(i), Some(d)) => Some((i as i64 + d).rem_euclid(v.len() as i64) as usize),
+            (Some(_), None) => None,
+        };
+        if let Some(i) = at {
+            self.find_at = Some(i);
+            let s = v[i].clone();
+            self.reveal(&s);
+        }
+        Some(set)
     }
 
     /// Selects a node in the tree, opening its ancestors, and shows the tree.
@@ -4288,6 +4558,8 @@ impl State {
         };
         let (hits, cut) = hits;
         let ind = self.s.indent;
+        let mut copy_req: Option<CopyReq> = None;
+        let mut copy_all: Option<bool> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mut n = tf(format!("{} kết quả", group(hits.len())));
@@ -4300,14 +4572,22 @@ impl State {
             }
             if !hits.is_empty() {
                 if kit::btn(ui, p, "copy", t("Sao chép giá trị")).on_hover_text(t("Mọi kết quả, dạng một mảng JSON")).clicked() {
-                    let arr = Value::Arr(hits.iter().filter_map(|s| resolve(doc, s).cloned()).collect());
-                    copy(&ctx, to_text(&arr, ind), t("Đã sao chép kết quả"));
+                    copy_all = Some(true);
                 }
                 if kit::btn(ui, p, "link", t("Sao chép đường dẫn")).clicked() {
-                    copy(&ctx, hits.iter().map(|s| path_of(doc, s)).collect::<Vec<_>>().join("\n"), t("Đã sao chép đường dẫn"));
+                    copy_all = Some(false);
                 }
             }
         });
+        // Every result's value or path: made on a worker (a big document gives a big text).
+        if let Some(values) = copy_all {
+            let (d, h) = (doc.clone(), hits.clone());
+            if values {
+                self.copy_bg(&ctx, t("Đã sao chép kết quả"), move || to_text(&Value::Arr(h.iter().filter_map(|s| resolve(&d, s).cloned()).collect()), ind));
+            } else {
+                self.copy_bg(&ctx, t("Đã sao chép đường dẫn"), move || h.iter().map(|s| path_of(&d, s)).collect::<Vec<_>>().join("\n"));
+            }
+        }
         ui.add_space(6.0);
         if hits.is_empty() {
             ui.label(RichText::new(t("Không có nút nào khớp.")).color(p.fg3));
@@ -4348,7 +4628,7 @@ impl State {
                         copy(&ctx, path.clone(), t("Đã sao chép đường dẫn"));
                     }
                     if row_icon(ui, p, b2, rid.with(2), "copy", t("Sao chép giá trị")) {
-                        copy(&ctx, value_text(v, ind), t("Đã sao chép giá trị"));
+                        copy_req = Some((steps.to_vec(), Some(ind)));
                     }
                 }
                 if resp.on_hover_text(t("Bấm để xem trong cây")).clicked() && !hovered_icon(ui, rect) {
@@ -4356,6 +4636,9 @@ impl State {
                 }
             }
         });
+        if let Some(req) = copy_req {
+            self.copy_value(&ctx, doc, req);
+        }
         if let Some(s) = reveal {
             self.reveal(&s);
         }
@@ -4396,20 +4679,25 @@ impl State {
                 }
             });
             ui.add_space(6.0);
-            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
-                let size = ui.available_size();
-                egui::ScrollArea::both().id_salt("tbj-csv-in").auto_shrink(false).max_height(size.y).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.csv_in)
-                            .font(egui::FontId::monospace(MONO))
-                            .code_editor()
-                            .frame(egui::Frame::NONE)
-                            .hint_text(t("Dán CSV vào đây (dòng đầu là tiêu đề cột)…"))
-                            .desired_width(f32::INFINITY)
-                            .min_size(Vec2::new(size.x - 8.0, size.y - 8.0)),
-                    );
+            // A big opened file is not put in a text box: laying it out would stall the page.
+            if self.csv_in.len() > LARGE {
+                kit::empty_state(ui, p, "table", RichText::new(tf(format!("CSV lớn ({})", human_bytes(self.csv_in.len())))).size(15.0).color(p.fg), t("Đã nạp tệp, không hiện để giữ mượt. Bấm “Chuyển sang JSON”."), |_| {});
+            } else {
+                egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+                    let size = ui.available_size();
+                    egui::ScrollArea::both().id_salt("tbj-csv-in").auto_shrink(false).max_height(size.y).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.csv_in)
+                                .font(egui::FontId::monospace(MONO))
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .hint_text(t("Dán CSV vào đây (dòng đầu là tiêu đề cột)…"))
+                                .desired_width(f32::INFINITY)
+                                .min_size(Vec2::new(size.x - 8.0, size.y - 8.0)),
+                        );
+                    });
                 });
-            });
+            }
             if convert {
                 self.run(&ctx, Act::FromCsv);
             }
@@ -4444,6 +4732,7 @@ impl State {
                 kit::empty_state(ui, p, "table", RichText::new(t("Không chuyển được sang CSV")).size(15.0).color(p.fg), &e, |_| {});
             }
             Ok((csv, rows, cols, starts)) => {
+                let mut save = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(tf(format!("{} dòng × {} cột", group(rows), group(cols)))).strong());
@@ -4454,9 +4743,12 @@ impl State {
                         copy(&ctx, csv.to_string(), t("Đã sao chép CSV"));
                     }
                     if kit::btn(ui, p, "save", t("Lưu .csv…")).clicked() {
-                        Self::save_as(&ctx, &csv, "data.csv", "csv");
+                        save = true;
                     }
                 });
+                if save {
+                    self.save_as(&ctx, csv.clone(), "data.csv", "csv");
+                }
                 ui.add_space(6.0);
                 out_view(ui, p, "tbj-csv-out", &csv, Some(&starts));
             }
@@ -4487,10 +4779,14 @@ impl State {
             kit::loading(ui, p, t("Đang sinh mã…"));
             return;
         };
+        let mut save = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if kit::btn(ui, p, "copy", t("Sao chép mã")).clicked() {
                 copy(&ctx, code.to_string(), t("Đã sao chép mã"));
+            }
+            if kit::btn(ui, p, "save", t("Lưu…")).clicked() {
+                save = true;
             }
             let note = match self.s.lang {
                 Lang::Rust => t("Cần serde (derive) và serde_json khi có kiểu Value."),
@@ -4500,6 +4796,15 @@ impl State {
             };
             ui.label(RichText::new(note).size(12.0).color(p.fg3));
         });
+        if save {
+            let (name, ext) = match self.s.lang {
+                Lang::TypeScript => ("types.ts", "ts"),
+                Lang::Rust => ("types.rs", "rs"),
+                Lang::Go => ("types.go", "go"),
+                Lang::Schema => ("schema.json", "json"),
+            };
+            self.save_as(&ctx, code.clone(), name, ext);
+        }
         ui.add_space(6.0);
         out_view(ui, p, "tbj-code-out", &code, None);
     }
@@ -4790,10 +5095,21 @@ impl State {
         } else {
             let mut changed = false;
             let pal = *p;
+            // The coloured layout is kept while the text is the same: colouring a big schema
+            // on every frame would make the page sluggish.
+            let mut hl = self.schema_hl.take();
             let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
-                let mut job = highlight(buf.as_str(), &pal);
+                let s = buf.as_str();
+                if let Some((txt, dark, g)) = &hl {
+                    if *dark == pal.dark && txt == s {
+                        return g.clone();
+                    }
+                }
+                let mut job = highlight(s, &pal);
                 job.wrap.max_width = f32::INFINITY;
-                ui.fonts_mut(|f| f.layout_job(job))
+                let g = ui.fonts_mut(|f| f.layout_job(job));
+                hl = Some((s.to_string(), pal.dark, g.clone()));
+                g
             };
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
                 let w = ui.available_width();
@@ -4811,6 +5127,7 @@ impl State {
                     changed = r.changed();
                 });
             });
+            self.schema_hl = hl;
             if changed {
                 self.schema_gen += 1;
                 self.schema_edited = Some(Instant::now());
@@ -4824,10 +5141,38 @@ impl State {
             self.schema_gen += 1;
             self.schema_edited = None;
         }
-        if gen_from_doc {
-            self.schema_text = codegen(&g.doc, Lang::Schema, self.s.root.trim());
-            self.schema_gen += 1;
-            self.schema_edited = None;
+        // Generating replaces the schema: ask first when there is one.
+        if gen_from_doc && !self.schema_text.trim().is_empty() {
+            self.schema_confirm = true;
+            gen_from_doc = false;
+        }
+        if self.schema_confirm {
+            let (mut yes, mut no) = (false, false);
+            egui::Frame::new().fill(p.accent.gamma_multiply(0.10)).stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t("Thay schema hiện tại bằng schema sinh từ tài liệu?")).size(12.5));
+                    if kit::btn(ui, p, "zap", t("Thay")).clicked() {
+                        yes = true;
+                    }
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                        no = true;
+                    }
+                });
+            });
+            if yes || no {
+                self.schema_confirm = false;
+            }
+            gen_from_doc = yes;
+        }
+        if gen_from_doc && !self.schema_make.busy() {
+            // Inferring the types walks the whole document: off the UI thread.
+            let (d, root) = (g.doc.clone(), self.s.root.trim().to_string());
+            self.seq += 1;
+            self.schema_make.start(&ctx, self.seq, move || codegen(&d, Lang::Schema, &root));
+        }
+        if self.schema_make.busy() {
+            kit::loading(ui, p, t("Đang sinh schema…"));
+            return;
         }
         ui.add_space(8.0);
         if self.schema_text.trim().is_empty() {
@@ -5417,5 +5762,38 @@ mod tests {
         assert!(!super::newest_write(&seq, &lock, c, || wrote.push(c)));
         assert!(super::newest_write(&seq, &lock, d, || wrote.push(d)));
         assert_eq!(wrote, vec![b, d]);
+    }
+
+    #[test]
+    fn searches_keys_and_values() {
+        let doc = p(r#"{"Name": "Ann", "tags": ["rust", "go"], "n": 12.5, "ok": true, "x": null, "deep": {"name": "Bob"}}"#);
+        let paths = |q: &str| search(&doc, q, SEARCH_CAP).0.iter().map(|s| path_of(&doc, s)).collect::<Vec<_>>();
+        // Keys and string values, ignoring case, in document order.
+        assert_eq!(paths("name"), vec!["$.Name", "$.deep.name"]);
+        assert_eq!(paths("ANN"), vec!["$.Name"]);
+        assert_eq!(paths("ust"), vec!["$.tags[0]"]);
+        // Numbers as written, literals by their word.
+        assert_eq!(paths("12.5"), vec!["$.n"]);
+        assert_eq!(paths("true"), vec!["$.ok"]);
+        assert_eq!(paths("null"), vec!["$.x"]);
+        assert!(paths("   ").is_empty());
+        assert!(paths("zzz").is_empty());
+        // Non-ASCII text, any case.
+        let vi = p(r#"{"city": "Hà Nội"}"#);
+        assert_eq!(search(&vi, "HÀ NỘI", 10).0.len(), 1);
+        // A scalar root matches itself; the cap stops the list.
+        assert_eq!(search(&p("\"abc\""), "b", 10).0, vec![Vec::<u32>::new()]);
+        let many = p("[1, 1, 1, 1, 1]");
+        assert_eq!(search(&many, "1", 3), (vec![vec![0], vec![1], vec![2]], true));
+        assert_eq!(search(&many, "1", 5).1, false);
+    }
+
+    #[test]
+    fn longest_lines_and_cut_previews() {
+        assert_eq!(longest_line(""), 0);
+        assert_eq!(longest_line("ab\ncdef\ng"), 4);
+        let key = "k".repeat(10_000);
+        let doc = Value::Obj(vec![(key, Value::Num("1".into()))]);
+        assert!(preview(&doc, 100).len() < 200);
     }
 }
