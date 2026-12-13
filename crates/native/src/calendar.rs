@@ -15,7 +15,10 @@
 //! Ctrl+0 zoom the page, from either side, and the zoom is remembered.
 //!
 //! The header also shows today with its Vietnamese lunar date; clicking it opens a month with the
-//! lunar days (computed here, no data needed), whose days open in Google Calendar. On the
+//! lunar days (computed here, no data needed), whose days open in Google Calendar. It marks days
+//! off, lunar festivals, mùng 1 and rằm (with a legend), shows each day's Can Chi in its tooltip,
+//! moves by keyboard (L opens it; arrows, PgUp/PgDn, Home, Enter) and has a solar ↔ lunar
+//! converter. On the
 //! Calendar page it switches views (day, week, month, schedule) and starts a new event, by URL.
 
 use crate::theme::Palette;
@@ -78,6 +81,9 @@ struct Live {
     shown: Cell<bool>,
     /// Hidden since the tab was left; freed after `FREE_AFTER`.
     left: Cell<Option<Instant>>,
+    /// (covered, toasts) at the last end of pass, and the repaints still owed after a change.
+    was: Cell<(bool, bool)>,
+    follow: Cell<u8>,
 }
 
 thread_local! {
@@ -363,8 +369,12 @@ fn leap_month_offset(a11: i64) -> i64 {
 fn solar_to_lunar(d: u32, m: u32, y: i32) -> Lunar {
     let day = jd_from_date(d as i32, m as i32, y);
     let k = ((day as f64 - 2415021.076998695) / 29.530588853).floor() as i64;
-    let mut start = new_moon_day(k + 1);
-    if start > day {
+    // The month holding `day`: the estimate `k` can be one month late near a new moon (May 2054
+    // gave day 0 without the loop).
+    let mut k = k + 1;
+    let mut start = new_moon_day(k);
+    while start > day {
+        k -= 1;
         start = new_moon_day(k);
     }
     let this11 = lunar_month11(y);
@@ -390,9 +400,148 @@ fn solar_to_lunar(d: u32, m: u32, y: i32) -> Lunar {
 
 /// "Bính Ngọ": the heavenly stem and earthly branch of a lunar year.
 fn can_chi(y: i32) -> String {
-    const CAN: [&str; 10] = ["Giáp", "Ất", "Bính", "Đinh", "Mậu", "Kỷ", "Canh", "Tân", "Nhâm", "Quý"];
-    const CHI: [&str; 12] = ["Tý", "Sửu", "Dần", "Mão", "Thìn", "Tỵ", "Ngọ", "Mùi", "Thân", "Dậu", "Tuất", "Hợi"];
     format!("{} {}", CAN[(y + 6).rem_euclid(10) as usize], CHI[(y + 8).rem_euclid(12) as usize])
+}
+
+const CAN: [&str; 10] = ["Giáp", "Ất", "Bính", "Đinh", "Mậu", "Kỷ", "Canh", "Tân", "Nhâm", "Quý"];
+const CHI: [&str; 12] = ["Tý", "Sửu", "Dần", "Mão", "Thìn", "Tỵ", "Ngọ", "Mùi", "Thân", "Dậu", "Tuất", "Hợi"];
+
+/// The stem and branch of a day, from its Julian day number.
+fn can_chi_day(jdn: i64) -> String {
+    format!("{} {}", CAN[(jdn + 9).rem_euclid(10) as usize], CHI[(jdn + 1).rem_euclid(12) as usize])
+}
+
+/// The stem and branch of a lunar month (a leap month takes those of the month it repeats).
+fn can_chi_month(month: u32, year: i32) -> String {
+    format!("{} {}", CAN[(year as i64 * 12 + month as i64 + 3).rem_euclid(10) as usize], CHI[(month as i64 + 1).rem_euclid(12) as usize])
+}
+
+/// "Ngày Giáp Thìn, tháng Bính Dần, năm Giáp Thìn".
+fn can_chi_text(date: NaiveDate, l: Lunar) -> String {
+    let (d, m, y) = (can_chi_day(jd_from_date(date.day() as i32, date.month() as i32, date.year())), can_chi_month(l.month, l.year), can_chi(l.year));
+    crate::i18n::tf(format!("Ngày {d}, tháng {m}, năm {y}"))
+}
+
+/// The Gregorian date of a Julian day number.
+fn date_from_jd(jd: i64) -> Option<NaiveDate> {
+    NaiveDate::from_num_days_from_ce_opt(i32::try_from(jd - 1_721_425).ok()?)
+}
+
+/// The Gregorian date of a Vietnamese lunar date; `None` when there is no such day (day 30 of a
+/// 29-day month, a leap flag on a month that is not repeated that year, out of range).
+fn lunar_to_solar(l: Lunar) -> Option<NaiveDate> {
+    if !(1..=12).contains(&l.month) || !(1..=30).contains(&l.day) || !(1801..=2199).contains(&l.year) {
+        return None;
+    }
+    let (a11, b11) = if l.month < 11 { (lunar_month11(l.year - 1), lunar_month11(l.year)) } else { (lunar_month11(l.year), lunar_month11(l.year + 1)) };
+    let k = ((a11 as f64 - 2415021.076998695) / 29.530588853 + 0.5).floor() as i64;
+    let mut off = (l.month as i64 - 11).rem_euclid(12);
+    if b11 - a11 > 365 {
+        let lo = leap_month_offset(a11);
+        if l.leap || off >= lo {
+            off += 1;
+        }
+    } else if l.leap {
+        return None;
+    }
+    let date = date_from_jd(new_moon_day(k + off) + l.day as i64 - 1)?;
+    // The round trip settles every edge (month lengths, which month is the leap one).
+    (solar_to_lunar(date.day(), date.month(), date.year()) == l).then_some(date)
+}
+
+/// The leap (repeated) month of lunar year `y`, if it has one.
+fn leap_month_of(y: i32) -> Option<u32> {
+    (1..=12).find(|&m| lunar_to_solar(Lunar { day: 1, month: m, year: y, leap: true }).is_some())
+}
+
+/// How a day is marked in the lunar month.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    /// A public holiday (a day off in Vietnam).
+    DayOff,
+    /// A lunar festival or a well-known observance.
+    Festival,
+    /// The first (mùng 1) or the full moon (rằm) of a lunar month.
+    Moon,
+}
+
+/// The holidays and festivals of a day, days off first. Names are Vietnamese (`i18n::t` them).
+fn marks(date: NaiveDate, l: Lunar) -> Vec<(Mark, &'static str)> {
+    let mut v = Vec::new();
+    match (date.day(), date.month()) {
+        (1, 1) => v.push((Mark::DayOff, "Tết Dương lịch")),
+        (30, 4) => v.push((Mark::DayOff, "Ngày Giải phóng miền Nam")),
+        (1, 5) => v.push((Mark::DayOff, "Quốc tế Lao động")),
+        (2, 9) => v.push((Mark::DayOff, "Quốc khánh")),
+        (8, 3) => v.push((Mark::Festival, "Quốc tế Phụ nữ")),
+        (1, 6) => v.push((Mark::Festival, "Quốc tế Thiếu nhi")),
+        (20, 10) => v.push((Mark::Festival, "Ngày Phụ nữ Việt Nam")),
+        (20, 11) => v.push((Mark::Festival, "Ngày Nhà giáo Việt Nam")),
+        (22, 12) => v.push((Mark::Festival, "Ngày thành lập Quân đội Nhân dân")),
+        _ => {}
+    }
+    if !l.leap {
+        match (l.day, l.month) {
+            (1, 1) => v.push((Mark::DayOff, "Tết Nguyên Đán (mùng 1)")),
+            (2, 1) => v.push((Mark::DayOff, "Tết Nguyên Đán (mùng 2)")),
+            (3, 1) => v.push((Mark::DayOff, "Tết Nguyên Đán (mùng 3)")),
+            (15, 1) => v.push((Mark::Festival, "Tết Nguyên Tiêu (Rằm tháng Giêng)")),
+            (3, 3) => v.push((Mark::Festival, "Tết Hàn thực")),
+            (10, 3) => v.push((Mark::DayOff, "Giỗ Tổ Hùng Vương")),
+            (15, 4) => v.push((Mark::Festival, "Lễ Phật Đản")),
+            (5, 5) => v.push((Mark::Festival, "Tết Đoan Ngọ")),
+            (15, 7) => v.push((Mark::Festival, "Lễ Vu Lan")),
+            (15, 8) => v.push((Mark::Festival, "Tết Trung Thu")),
+            (23, 12) => v.push((Mark::Festival, "Ông Công Ông Táo")),
+            (29 | 30, 12) => {
+                // New Year's Eve: the last day of month 12, 29 or 30.
+                if date.succ_opt().is_some_and(|n| solar_to_lunar(n.day(), n.month(), n.year()).day == 1) {
+                    v.push((Mark::DayOff, "Giao thừa"));
+                }
+            }
+            _ => {}
+        }
+    }
+    match l.day {
+        1 => v.push((Mark::Moon, "Mùng 1")),
+        15 => v.push((Mark::Moon, "Rằm")),
+        _ => {}
+    }
+    v.sort_by_key(|(m, _)| *m as u8);
+    v
+}
+
+/// A move of the selected day in the lunar month popup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Days(i64),
+    Months(i32),
+}
+
+/// `d` moved by `s`; a month move keeps the day, or the month's last day when it is shorter.
+fn step_date(d: NaiveDate, s: Step) -> NaiveDate {
+    match s {
+        Step::Days(n) => d.checked_add_signed(chrono::Duration::days(n)).unwrap_or(d),
+        Step::Months(n) => {
+            let (y, m) = shift_month((d.year(), d.month()), n);
+            NaiveDate::from_ymd_opt(y, m, d.day().min(days_in_month(y, m))).unwrap_or(d)
+        }
+    }
+}
+
+/// The "đổi ngày" converter in the lunar month popup.
+struct Conv {
+    open: bool,
+    /// Solar to lunar (else lunar to solar).
+    to_lunar: bool,
+    solar: (i32, u32, u32),
+    /// Day, month, year, leap.
+    lunar: (u32, u32, i32, bool),
+}
+
+/// The popup's id: global, so the header keys can open it and know when it is open.
+fn lunar_popup_id() -> egui::Id {
+    egui::Id::new("calendar-lunar")
 }
 
 /// "Âm lịch: ngày 5 tháng 11 năm Bính Ngọ".
@@ -441,6 +590,9 @@ pub struct Calendar {
     month: (i32, u32),
     /// Today and its lunar date, worked out once a day.
     today: Option<(NaiveDate, Lunar)>,
+    /// The day picked with the keyboard in the lunar month popup.
+    sel: Option<NaiveDate>,
+    conv: Conv,
 }
 
 impl Calendar {
@@ -465,6 +617,8 @@ impl Calendar {
             view: None,
             month: (2000, 1),
             today: None,
+            sel: None,
+            conv: Conv { open: false, to_lunar: true, solar: (2000, 1, 1), lunar: (1, 1, 2000, false) },
         }
     }
 
@@ -558,7 +712,7 @@ impl Calendar {
             crate::i18n::tf(format!("{wd} {d}/{m} · ÂL {ld}/{lm}"))
         };
         let resp = crate::kit::btn(ui, p, "calendar", &text);
-        let id = ui.make_persistent_id("calendar-lunar");
+        let id = lunar_popup_id();
         let was_open = egui::Popup::is_id_open(ui.ctx(), id);
         if !was_open {
             let mut t = egui::Tooltip::for_enabled(&resp);
@@ -566,10 +720,16 @@ impl Calendar {
             let _ = t.show(|ui| {
                 ui.label(solar_text(today));
                 ui.label(lunar_text(lunar));
+                ui.label(RichText::new(can_chi_text(today, lunar)).color(p.fg2));
+                for (_, name) in marks(today, lunar) {
+                    ui.label(RichText::new(crate::i18n::t(name)).color(p.accent));
+                }
+                ui.label(RichText::new(crate::i18n::t("Phím tắt: L")).size(11.5).color(p.fg3));
             });
         }
         if resp.clicked() && !was_open {
             self.month = (today.year(), today.month());
+            self.sel = None;
         }
         let mut picked = None;
         egui::Popup::from_toggle_button_response(&resp)
@@ -589,8 +749,8 @@ impl Calendar {
         const GAP: f32 = 2.0;
         let width = CELL.x * 7.0 + GAP * 6.0;
         ui.set_width(width);
+        let mut picked = self.month_keys(ui, today);
         let (y, m) = self.month;
-        let mut picked = None;
         ui.horizontal(|ui| {
             ui.set_width(width);
             if crate::kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Tháng trước")).clicked() {
@@ -614,7 +774,7 @@ impl Calendar {
             }
         }
         ui.add_space(4.0);
-        let sunday = crate::theme::readable(egui::Color32::from_rgb(0xe5, 0x48, 0x4d), p.bg2, p.fg, 3.0);
+        let (sunday, festival) = mark_colors(p);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for (i, wd) in WD_SHORT.iter().enumerate() {
@@ -623,7 +783,9 @@ impl Calendar {
             }
         });
         let cells = month_cells(y, m);
+        let spacing_y = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = GAP;
+        let sel = self.sel.filter(|s| (s.year(), s.month()) == (y, m));
         for week in cells.chunks(7) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
@@ -634,32 +796,223 @@ impl Calendar {
                     };
                     let (r, resp) = ui.allocate_exact_size(CELL, egui::Sense::click());
                     let l = solar_to_lunar(d, m, y);
-                    let is_today = (y, m, d) == (today.year(), today.month(), today.day());
+                    let date = NaiveDate::from_ymd_opt(y, m, d).unwrap_or(today);
+                    let ms = marks(date, l);
+                    let day_off = ms.iter().any(|(k, _)| *k == Mark::DayOff);
+                    let fest = ms.iter().any(|(k, _)| *k == Mark::Festival);
+                    let is_today = date == today;
                     if is_today {
                         ui.painter().rect(r, 6.0, crate::kit::accent_bg(p), egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(r, 6.0, p.bg3);
                     }
-                    let fg = if is_today { p.accent } else if i == 6 { sunday } else { p.fg };
+                    if sel == Some(date) {
+                        ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(2.0, if is_today { p.fg } else { p.accent }), egui::StrokeKind::Inside);
+                    }
+                    let fg = if is_today { p.accent } else if i == 6 || day_off { sunday } else { p.fg };
                     ui.painter().text(egui::pos2(r.center().x, r.top() + 13.0), egui::Align2::CENTER_CENTER, d.to_string(), egui::FontId::proportional(14.0), fg);
-                    // The first of a lunar month (or of the grid) shows its month too.
-                    let (lt, lc) = if l.day == 1 || d == 1 { (format!("{}/{}", l.day, l.month), if l.day == 1 { p.accent } else { p.fg3 }) } else { (l.day.to_string(), p.fg3) };
-                    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 9.0), egui::Align2::CENTER_CENTER, lt, egui::FontId::proportional(10.5), lc);
-                    let date = NaiveDate::from_ymd_opt(y, m, d).unwrap_or(today);
-                    let resp = resp.on_hover_text(format!("{}\n{}", solar_text(date), lunar_text(l)));
+                    // A holiday or festival: a dot in the corner.
+                    if day_off || fest {
+                        ui.painter().circle_filled(egui::pos2(r.right() - 6.0, r.top() + 6.0), 2.5, if day_off { sunday } else { festival });
+                    }
+                    // The first of a lunar month (or of the grid) shows its month too; mùng 1 and
+                    // rằm are in the accent.
+                    let moon = if l.day == 1 || l.day == 15 { p.accent } else { p.fg3 };
+                    let lt = if l.day == 1 || d == 1 { format!("{}/{}", l.day, l.month) } else { l.day.to_string() };
+                    ui.painter().text(egui::pos2(r.center().x, r.bottom() - 9.0), egui::Align2::CENTER_CENTER, lt, egui::FontId::proportional(10.5), moon);
+                    let resp = resp.on_hover_ui(|ui| {
+                        ui.label(RichText::new(solar_text(date)).strong());
+                        ui.label(lunar_text(l));
+                        ui.label(RichText::new(can_chi_text(date, l)).color(p.fg2));
+                        for (k, name) in &ms {
+                            ui.label(RichText::new(crate::i18n::t(name)).color(match k {
+                                Mark::DayOff => sunday,
+                                Mark::Festival => festival,
+                                Mark::Moon => p.accent,
+                            }));
+                        }
+                    });
                     if resp.clicked() {
                         picked = Some((y, m, d));
                     }
                 }
             });
         }
+        ui.spacing_mut().item_spacing.y = spacing_y;
         ui.add_space(6.0);
+        legend_ui(ui, p, sunday, festival);
+        ui.add_space(4.0);
         ui.separator();
+        let tl = self.today.map_or_else(|| solar_to_lunar(today.day(), today.month(), today.year()), |t| t.1);
         ui.label(RichText::new(solar_text(today)).strong().color(p.fg));
-        ui.label(RichText::new(lunar_text(self.today.map_or_else(|| solar_to_lunar(today.day(), today.month(), today.year()), |t| t.1))).color(p.fg2));
+        ui.label(RichText::new(lunar_text(tl)).color(p.fg2));
+        ui.label(RichText::new(can_chi_text(today, tl)).size(12.0).color(p.fg3));
+        ui.add_space(4.0);
+        let t = crate::kit::flat_btn(ui, p, if self.conv.open { "chevron-up" } else { "swap" }, crate::i18n::t("Đổi ngày âm ↔ dương"));
+        if t.clicked() {
+            self.conv.open = !self.conv.open;
+            if self.conv.open {
+                let d = self.sel.unwrap_or(today);
+                let l = solar_to_lunar(d.day(), d.month(), d.year());
+                self.conv.solar = (d.year(), d.month(), d.day());
+                self.conv.lunar = (l.day, l.month, l.year, l.leap);
+            }
+        }
+        if self.conv.open {
+            self.conv_ui(ui, p);
+        }
         ui.add_space(2.0);
-        ui.label(RichText::new(crate::i18n::t("Bấm một ngày để mở ngày đó trong Google Calendar.")).size(11.5).color(p.fg3));
+        ui.label(RichText::new(crate::i18n::t("Bấm một ngày (hoặc Enter) để mở ngày đó trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.")).size(11.5).color(p.fg3));
         picked
+    }
+
+    /// The popup's keys, while no text field or widget has the keyboard: arrows move the selected
+    /// day, PgUp/PgDn the month (with Shift the year), Home goes to today, Enter picks the day.
+    fn month_keys(&mut self, ui: &mut egui::Ui, today: NaiveDate) -> Option<(i32, u32, u32)> {
+        let ctx = ui.ctx().clone();
+        if ctx.text_edit_focused() || ctx.memory(|m| m.focused()).is_some() {
+            return None;
+        }
+        use egui::{Key, Modifiers as M};
+        #[derive(PartialEq)]
+        enum Act {
+            Step(Step),
+            Home,
+            Enter,
+        }
+        let act = ui.input_mut(|i| {
+            let keys = [
+                (M::NONE, Key::ArrowLeft, Act::Step(Step::Days(-1))),
+                (M::NONE, Key::ArrowRight, Act::Step(Step::Days(1))),
+                (M::NONE, Key::ArrowUp, Act::Step(Step::Days(-7))),
+                (M::NONE, Key::ArrowDown, Act::Step(Step::Days(7))),
+                (M::SHIFT, Key::PageUp, Act::Step(Step::Months(-12))),
+                (M::SHIFT, Key::PageDown, Act::Step(Step::Months(12))),
+                (M::NONE, Key::PageUp, Act::Step(Step::Months(-1))),
+                (M::NONE, Key::PageDown, Act::Step(Step::Months(1))),
+                (M::NONE, Key::Home, Act::Home),
+                (M::NONE, Key::Enter, Act::Enter),
+            ];
+            keys.into_iter().find(|(m, k, _)| i.consume_key(*m, *k)).map(|(_, _, a)| a)
+        })?;
+        let shown = |d: &NaiveDate| (d.year(), d.month()) == self.month;
+        // Where the keys start: the selected day if it is in the month shown, else today if it is,
+        // else the month's first day.
+        let base = self.sel.filter(shown).or_else(|| Some(today).filter(shown)).or_else(|| NaiveDate::from_ymd_opt(self.month.0, self.month.1, 1)).unwrap_or(today);
+        let had = self.sel.is_some_and(|s| shown(&s));
+        let next = match act {
+            Act::Home => today,
+            Act::Enter => return Some((base.year(), base.month(), base.day())),
+            // The first arrow press only shows where the selection is.
+            Act::Step(Step::Days(_)) if !had => base,
+            Act::Step(s) => step_date(base, s),
+        };
+        self.sel = Some(next);
+        self.month = (next.year(), next.month());
+        None
+    }
+
+    /// The "đổi ngày" converter: solar to lunar or back, with the Can Chi and the holidays.
+    fn conv_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.add_space(4.0);
+        let mut dir = self.conv.to_lunar;
+        if crate::kit::seg(ui, p, &mut dir, &[(true, crate::i18n::t("Dương → Âm")), (false, crate::i18n::t("Âm → Dương"))]) {
+            // The other side starts from this side's answer, when there is one.
+            if dir {
+                let (d, m, y, leap) = self.conv.lunar;
+                if let Some(s) = lunar_to_solar(Lunar { day: d, month: m, year: y, leap }) {
+                    self.conv.solar = (s.year(), s.month(), s.day());
+                }
+            } else {
+                let (y, m, d) = self.conv.solar;
+                if NaiveDate::from_ymd_opt(y, m, d).is_some() {
+                    let l = solar_to_lunar(d, m, y);
+                    self.conv.lunar = (l.day, l.month, l.year, l.leap);
+                }
+            }
+            self.conv.to_lunar = dir;
+        }
+        ui.add_space(4.0);
+        let num = |ui: &mut egui::Ui, w: f32, v: &mut u32, max: u32, tip: &str| {
+            ui.add_sized([w, 30.0], egui::DragValue::new(v).range(1..=max).speed(0.1)).on_hover_text(tip);
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let slash = |ui: &mut egui::Ui| ui.label(RichText::new("/").color(p.fg3));
+            if self.conv.to_lunar {
+                let (y, m, d) = &mut self.conv.solar;
+                num(ui, 44.0, d, 31, crate::i18n::t("Ngày"));
+                slash(ui);
+                num(ui, 44.0, m, 12, crate::i18n::t("Tháng"));
+                slash(ui);
+                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(1900..=2100).speed(0.2)).on_hover_text(crate::i18n::t("Năm"));
+            } else {
+                let (d, m, y, leap) = &mut self.conv.lunar;
+                num(ui, 44.0, d, 30, crate::i18n::t("Ngày âm"));
+                slash(ui);
+                num(ui, 44.0, m, 12, crate::i18n::t("Tháng âm"));
+                slash(ui);
+                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(1900..=2100).speed(0.2)).on_hover_text(crate::i18n::t("Năm âm lịch"));
+                ui.checkbox(leap, crate::i18n::t("Nhuận"));
+            }
+        });
+        // The answer: its text, the date it names, and why there is none.
+        let (date, lunar, err) = if self.conv.to_lunar {
+            let (y, m, d) = self.conv.solar;
+            match NaiveDate::from_ymd_opt(y, m, d) {
+                Some(s) => (Some(s), Some(solar_to_lunar(d, m, y)), None),
+                None => (None, None, Some(crate::i18n::tf(format!("Tháng {m}/{y} không có ngày {d}.")))),
+            }
+        } else {
+            let (d, m, y, leap) = self.conv.lunar;
+            let l = Lunar { day: d, month: m, year: y, leap };
+            match lunar_to_solar(l) {
+                Some(s) => (Some(s), Some(l), None),
+                None => {
+                    let why = if leap {
+                        match leap_month_of(y) {
+                            Some(n) => crate::i18n::tf(format!("Năm âm lịch {y} nhuận tháng {n}, không phải tháng {m}.")),
+                            None => crate::i18n::tf(format!("Năm âm lịch {y} không có tháng nhuận.")),
+                        }
+                    } else {
+                        crate::i18n::tf(format!("Tháng {m} âm lịch năm {y} chỉ có 29 ngày."))
+                    };
+                    (None, None, Some(why))
+                }
+            }
+        };
+        ui.add_space(2.0);
+        match (date, lunar) {
+            (Some(s), Some(l)) => {
+                let main = if self.conv.to_lunar { lunar_text(l) } else { crate::i18n::tf(format!("Dương lịch: {}", solar_text(s))) };
+                let sub = can_chi_text(s, l);
+                ui.label(RichText::new(&main).strong().color(p.fg));
+                ui.label(RichText::new(&sub).size(12.0).color(p.fg2));
+                let (sunday, festival) = mark_colors(p);
+                for (k, name) in marks(s, l) {
+                    ui.label(RichText::new(crate::i18n::t(name)).size(12.0).color(match k {
+                        Mark::DayOff => sunday,
+                        Mark::Festival => festival,
+                        Mark::Moon => p.accent,
+                    }));
+                }
+                ui.horizontal(|ui| {
+                    if crate::kit::flat_btn(ui, p, "calendar", crate::i18n::t("Xem trong lịch")).clicked() {
+                        self.month = (s.year(), s.month());
+                        self.sel = Some(s);
+                    }
+                    if crate::kit::flat_btn(ui, p, "copy", crate::i18n::t("Sao chép")).clicked() {
+                        let text = format!("{}\n{}\n{}", solar_text(s), lunar_text(l), sub);
+                        ui.ctx().copy_text(text);
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép ngày"));
+                    }
+                });
+            }
+            _ => {
+                let red = mark_colors(p).0;
+                ui.label(RichText::new(err.unwrap_or_default()).size(12.0).color(red));
+            }
+        }
     }
 
     fn build(&mut self, frame: &eframe::Frame, ctx: &egui::Context, rect: egui::Rect, phys: (i32, i32, u32, u32)) -> wry::Result<Rc<Live>> {
@@ -706,7 +1059,7 @@ impl Calendar {
         self.probe_at = None;
         self.probe.store(PENDING, Ordering::Relaxed);
         self.ready = false;
-        let live = Rc::new(Live { view, nav, rect: Cell::new(rect), phys: Cell::new(phys), drawn: Cell::new(0), ready: Cell::new(false), shown: Cell::new(false), left: Cell::new(None) });
+        let live = Rc::new(Live { view, nav, rect: Cell::new(rect), phys: Cell::new(phys), drawn: Cell::new(0), ready: Cell::new(false), shown: Cell::new(false), left: Cell::new(None), was: Cell::new((false, false)), follow: Cell::new(0) });
         LIVE.with(|l| *l.borrow_mut() = Rc::downgrade(&live));
         Ok(live)
     }
@@ -727,7 +1080,19 @@ impl Calendar {
         self.view = if cal && up { self.live.as_ref().and_then(|l| l.view.url().ok()).and_then(|u| view_of(&u)) } else { None };
         // While egui has the keyboard: Google Calendar's own letters, by URL.
         let mut to: Option<String> = None;
-        if cal && self.live.is_some() && self.error.is_none() && !ctx.text_edit_focused() {
+        // L opens (or closes) the lunar month; while it is open its keys are its own.
+        let lunar_open = egui::Popup::is_id_open(&ctx, lunar_popup_id());
+        if !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::L)) {
+            if lunar_open {
+                egui::Popup::close_id(&ctx, lunar_popup_id());
+            } else {
+                let now = self.today().0;
+                self.month = (now.year(), now.month());
+                self.sel = Some(now);
+                egui::Popup::open_id(&ctx, lunar_popup_id());
+            }
+        }
+        if cal && self.live.is_some() && self.error.is_none() && !ctx.text_edit_focused() && !lunar_open {
             let cur = self.view;
             to = ctx.input_mut(|i| {
                 use egui::{Key, Modifiers as M};
@@ -1078,10 +1443,24 @@ fn end_pass(ctx: &egui::Context) {
         }
         live.shown.set(show);
     }
-    if covered || toast.is_some() {
-        // Shown again (full size) once the overlay or the toasts are gone.
+    // Shown again (full size) once the overlay or the toasts are gone. No polling while something
+    // stays open (the notes panel can stay up for hours): a pass follows only a change, or input
+    // while covered, since `covered` still sees last pass's layers for one pass after one closes.
+    // Toasts repaint by themselves until they are gone.
+    let state = (covered, toast.is_some());
+    let input = covered && ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving());
+    let left = follow_ups(live.was.replace(state) != state, input, live.follow.get());
+    live.follow.set(left.saturating_sub(1));
+    if left > 0 {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
+}
+
+/// The passes still to run after this one so the webview catches an overlay closing: two after a
+/// change of the covered/toast state or input while covered (the pass that closes an overlay, then
+/// the one where it has left last pass's layers too), else what was left.
+fn follow_ups(changed: bool, input: bool, left: u8) -> u8 {
+    if changed || input { 2 } else { left }
 }
 
 /// An egui menu, dialog, panel or window over `rect`, this pass or the last. Tooltips and
@@ -1109,7 +1488,7 @@ fn keys_ui(ui: &mut egui::Ui, p: &Palette, cal: bool) {
         ui.add_space(2.0);
     };
     head(ui, crate::i18n::t("Khi DevSuite giữ bàn phím"));
-    let mut own = vec![("R · F5", crate::i18n::t("Tải lại"))];
+    let mut own = vec![("R · F5", crate::i18n::t("Tải lại")), ("L", crate::i18n::t("Mở lịch âm")), ("← ↑ → ↓ · Enter", crate::i18n::t("Lịch âm: chọn ngày, mở ngày đó")), ("PgUp · PgDn · Home", crate::i18n::t("Lịch âm: đổi tháng (Shift: năm), về hôm nay"))];
     if cal {
         own.extend([("D · W · M · A", crate::i18n::t("Xem theo ngày, tuần, tháng, lịch biểu")), ("T", crate::i18n::t("Về hôm nay")), ("N · C", crate::i18n::t("Tạo sự kiện mới"))]);
     }
@@ -1119,6 +1498,31 @@ fn keys_ui(ui: &mut egui::Ui, p: &Palette, cal: bool) {
     rows(ui, "calendar-keys-page", &[("Ctrl + = · − · 0", crate::i18n::t("Thu phóng trang")), ("Ctrl+1…9 · Ctrl+K · Ctrl+Tab · F1", crate::i18n::t("Phím tắt của ứng dụng"))]);
     ui.add_space(8.0);
     ui.label(RichText::new(crate::i18n::t("Bấm vào trang để gõ vào đó; khi ấy các phím tắt riêng của Google hoạt động.")).size(11.5).color(p.fg3));
+}
+
+/// The colours of days off (and Sundays) and of festivals, readable on the popup in both themes.
+fn mark_colors(p: &Palette) -> (egui::Color32, egui::Color32) {
+    let red = crate::theme::readable(egui::Color32::from_rgb(0xe5, 0x48, 0x4d), p.bg2, p.fg, 3.0);
+    let amber = crate::theme::readable(egui::Color32::from_rgb(0xf5, 0x9e, 0x0b), p.bg2, p.fg, 3.0);
+    (red, amber)
+}
+
+/// What the dots and colours of the lunar month mean.
+fn legend_ui(ui: &mut egui::Ui, p: &Palette, red: egui::Color32, amber: egui::Color32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+        let font = egui::FontId::proportional(11.5);
+        let dot = |ui: &mut egui::Ui, c: egui::Color32, text: &str| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.0, c);
+            ui.label(RichText::new(text).font(font.clone()).color(p.fg2));
+            ui.add_space(6.0);
+        };
+        dot(ui, red, crate::i18n::t("Nghỉ lễ"));
+        dot(ui, amber, crate::i18n::t("Lễ hội, kỷ niệm"));
+        ui.label(RichText::new("1 · 15").font(font.clone()).strong().color(p.accent));
+        ui.label(RichText::new(crate::i18n::t("Mùng 1, Rằm")).font(font).color(p.fg2));
+    });
 }
 
 /// A tooltip beside the button: one below it would fall under the webview.
@@ -1447,6 +1851,128 @@ mod tests {
         for v in [View::Day, View::Week, View::Month, View::Agenda] {
             assert_eq!(view_of(&view_url(v, Some((2026, 12, 13)))), Some(v));
         }
+    }
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn lun(day: u32, month: u32, year: i32, leap: bool) -> Lunar {
+        Lunar { day, month, year, leap }
+    }
+
+    #[test]
+    fn lunar_to_solar_known_days() {
+        assert_eq!(lunar_to_solar(lun(1, 1, 2024, false)), Some(ymd(2024, 2, 10)));
+        assert_eq!(lunar_to_solar(lun(1, 1, 2026, false)), Some(ymd(2026, 2, 17)));
+        assert_eq!(lunar_to_solar(lun(15, 8, 2025, false)), Some(ymd(2025, 10, 6))); // Trung Thu
+        assert_eq!(lunar_to_solar(lun(1, 2, 2023, true)), Some(ymd(2023, 3, 22)));
+        assert_eq!(lunar_to_solar(lun(1, 6, 2025, true)), Some(ymd(2025, 7, 25)));
+        assert_eq!(lunar_to_solar(lun(13, 11, 2025, false)), Some(ymd(2026, 1, 1)));
+        // No such day: a leap flag on a month that is not repeated, a 30th of a 29-day month.
+        assert_eq!(lunar_to_solar(lun(1, 3, 2023, true)), None);
+        assert_eq!(lunar_to_solar(lun(1, 1, 2026, true)), None);
+        assert_eq!(lunar_to_solar(lun(30, 2, 2023, true)), None); // leap 2/2023 has 29 days
+        assert_eq!(lunar_to_solar(lun(0, 1, 2026, false)), None);
+        assert_eq!(lunar_to_solar(lun(1, 13, 2026, false)), None);
+        assert_eq!(leap_month_of(2023), Some(2));
+        assert_eq!(leap_month_of(2025), Some(6));
+        assert_eq!(leap_month_of(2024), None);
+        assert_eq!(leap_month_of(2026), None);
+    }
+
+    #[test]
+    fn lunar_round_trip() {
+        // The month estimate was one late here (day 0).
+        assert_ne!(solar_to_lunar(7, 5, 2054).day, 0);
+        // Every day from 1990 to 2060: solar → lunar → solar gives the same day.
+        let mut d = ymd(1990, 1, 1);
+        while d.year() <= 2060 {
+            let l = solar_to_lunar(d.day(), d.month(), d.year());
+            assert_eq!(lunar_to_solar(l), Some(d), "{d}: {l:?}");
+            d = d.succ_opt().unwrap();
+        }
+        // And lunar → solar → lunar for every lunar day that exists in a few years.
+        for y in [2020, 2023, 2025, 2033] {
+            for m in 1..=12 {
+                for leap in [false, true] {
+                    for day in 1..=30 {
+                        let l = lun(day, m, y, leap);
+                        if let Some(s) = lunar_to_solar(l) {
+                            assert_eq!(solar_to_lunar(s.day(), s.month(), s.year()), l);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn can_chi_of_days_and_months() {
+        // Mùng 1 Tết Giáp Thìn: ngày Giáp Thìn, tháng Bính Dần.
+        let d = ymd(2024, 2, 10);
+        assert_eq!(can_chi_day(jd_from_date(10, 2, 2024)), "Giáp Thìn");
+        assert_eq!(can_chi_month(1, 2024), "Bính Dần");
+        assert_eq!(solar_to_lunar(d.day(), d.month(), d.year()).year, 2024);
+        // Mùng 1 Tết Ất Tỵ: ngày Mậu Tuất, tháng Mậu Dần.
+        assert_eq!(can_chi_day(jd_from_date(29, 1, 2025)), "Mậu Tuất");
+        assert_eq!(can_chi_month(1, 2025), "Mậu Dần");
+        // Mùng 1 Tết Bính Ngọ: tháng Canh Dần.
+        assert_eq!(can_chi_month(1, 2026), "Canh Dần");
+        // Consecutive days run through the 60.
+        assert_eq!(can_chi_day(jd_from_date(11, 2, 2024)), "Ất Tỵ");
+        assert_eq!(can_chi_day(jd_from_date(10, 2, 2024) + 60), "Giáp Thìn");
+    }
+
+    fn names(d: NaiveDate) -> Vec<(Mark, &'static str)> {
+        marks(d, solar_to_lunar(d.day(), d.month(), d.year()))
+    }
+
+    #[test]
+    fn holidays_and_festivals() {
+        assert_eq!(names(ymd(2026, 9, 2)), vec![(Mark::DayOff, "Quốc khánh")]);
+        assert!(names(ymd(2026, 2, 17)).contains(&(Mark::DayOff, "Tết Nguyên Đán (mùng 1)")));
+        assert!(names(ymd(2026, 2, 17)).contains(&(Mark::Moon, "Mùng 1")));
+        // Giao thừa: 29 tháng Chạp in 2025 (month 12 had 29 days).
+        assert!(names(ymd(2026, 2, 16)).contains(&(Mark::DayOff, "Giao thừa")));
+        assert!(!names(ymd(2026, 2, 15)).iter().any(|(_, n)| *n == "Giao thừa"));
+        assert!(names(ymd(2025, 10, 6)).contains(&(Mark::Festival, "Tết Trung Thu")));
+        assert_eq!(names(ymd(2025, 10, 6))[0].0, Mark::Festival);
+        let vu_lan = lunar_to_solar(lun(15, 7, 2026, false)).unwrap();
+        assert!(names(vu_lan).contains(&(Mark::Festival, "Lễ Vu Lan")));
+        let hung = lunar_to_solar(lun(10, 3, 2026, false)).unwrap();
+        assert_eq!(names(hung)[0], (Mark::DayOff, "Giỗ Tổ Hùng Vương"));
+        // Days off sort first; an ordinary day has nothing.
+        let tet_duong = names(ymd(2026, 1, 1));
+        assert_eq!(tet_duong[0], (Mark::DayOff, "Tết Dương lịch"));
+        assert_eq!(solar_to_lunar(13, 12, 2026).day, 5);
+        assert!(names(ymd(2026, 12, 13)).is_empty());
+        // Festivals are not repeated in a leap month: rằm of leap 6/2025 is only a rằm.
+        let leap_ram = lunar_to_solar(lun(15, 6, 2025, true)).unwrap();
+        assert_eq!(names(leap_ram), vec![(Mark::Moon, "Rằm")]);
+    }
+
+    #[test]
+    fn popup_key_steps() {
+        assert_eq!(step_date(ymd(2026, 12, 31), Step::Days(1)), ymd(2027, 1, 1));
+        assert_eq!(step_date(ymd(2026, 12, 3), Step::Days(-7)), ymd(2026, 11, 26));
+        assert_eq!(step_date(ymd(2026, 1, 31), Step::Months(1)), ymd(2026, 2, 28));
+        assert_eq!(step_date(ymd(2024, 2, 29), Step::Months(12)), ymd(2025, 2, 28));
+        assert_eq!(step_date(ymd(2026, 3, 15), Step::Months(-12)), ymd(2025, 3, 15));
+    }
+
+    #[test]
+    fn overlay_repaints_stop() {
+        // A change owes two passes; they run down; a steady overlay costs nothing.
+        let mut left = follow_ups(true, false, 0);
+        assert_eq!(left, 2);
+        left = follow_ups(false, false, left - 1);
+        assert_eq!(left, 1);
+        left = follow_ups(false, false, left - 1);
+        assert_eq!(left, 0);
+        assert_eq!(follow_ups(false, false, 0), 0);
+        // Input while covered (a click that may close the overlay) owes two again.
+        assert_eq!(follow_ups(false, true, 0), 2);
     }
 
     #[test]
