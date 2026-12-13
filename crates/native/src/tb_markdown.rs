@@ -14,6 +14,13 @@
 //! progress bar in the status bar. A file that arrives from the Open dialog after the draft was
 //! edited in the meantime goes through the discard/save confirmation again.
 //!
+//! Typing like Typora / Obsidian: Enter continues a list, task list or quote (an empty item ends
+//! it), Tab / Shift+Tab nest and un-nest list items, pasting a URL over selected text makes a
+//! link, the H button sets heading levels 1–6, task boxes in the preview can be clicked, links to
+//! other .md files open them, and files dropped on the page open (.md) or insert (images). The
+//! status bar counts the selection. A draft file that cannot be read is copied to `….json.bad`
+//! before it can be overwritten.
+//!
 //! The draft (text, file path, view settings) is kept in native-tb-markdown.json, written by a
 //! background thread a moment after the last change, never while DEVSUITE_NATIVE_SHOT is set.
 //! File dialogs and file reads and writes run on worker threads.
@@ -790,6 +797,221 @@ pub fn format_table(text: &str, at: usize) -> Option<Edited> {
     Some(edited(out, row_at, row_at))
 }
 
+// ------------------------------------------------------------------ typing helpers
+
+/// Whether byte `at` (a line start) is inside a fenced code block: an odd number of fence lines
+/// (``` or ~~~) comes before it.
+fn in_fence(text: &str, at: usize) -> bool {
+    text[..at].split('\n').filter(|l| {
+        let s = l.trim_start();
+        s.starts_with("```") || s.starts_with("~~~")
+    }).count()
+        % 2
+        == 1
+}
+
+/// Width of a bullet (`- `) or number (`12. `) marker at the start of `s`.
+fn marker_width(s: &str) -> Option<usize> {
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+        return Some(2);
+    }
+    let d = s.bytes().take_while(u8::is_ascii_digit).count();
+    (d > 0 && d <= 9 && (s[d..].starts_with(". ") || s[d..].starts_with(") "))).then_some(d + 2)
+}
+
+/// What Enter continues on a line: (length of the line's prefix, prefix of the next line, what
+/// is left of the line when the item is empty). Prefixes are quotes (`> `), list markers
+/// (`- `, `3. ` → `4. `) and task boxes (`- [x] ` → `- [ ] `). None for other lines.
+fn continuation(line: &str) -> Option<(usize, String, String)> {
+    let mut i = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut quoted = false;
+    while line[i..].starts_with('>') {
+        quoted = true;
+        i += 1;
+        if line[i..].starts_with(' ') {
+            i += 1;
+        }
+    }
+    let quote_end = i;
+    i += line[i..].len() - line[i..].trim_start_matches([' ', '\t']).len();
+    let rest = &line[i..];
+    let Some(w) = marker_width(rest) else {
+        return quoted.then(|| (quote_end, line[..quote_end].to_string(), String::new()));
+    };
+    let lead = &line[..i];
+    let next_marker = match rest.as_bytes()[0] {
+        b'-' | b'*' | b'+' => rest[..2].to_string(),
+        _ => {
+            let n: u64 = rest[..w - 2].parse().ok()?;
+            format!("{}{} ", n + 1, &rest[w - 2..w - 1])
+        }
+    };
+    let after = &rest[w..];
+    let task = ["[ ] ", "[x] ", "[X] "].iter().any(|m| after.starts_with(m)) || ["[ ]", "[x]", "[X]"].contains(&after);
+    let plen = i + w + if task { 4.min(after.len()) } else { 0 };
+    let next = format!("{lead}{next_marker}{}", if task { "[ ] " } else { "" });
+    Some((plen, next, if quoted { line[..quote_end].to_string() } else { String::new() }))
+}
+
+/// Enter in a list, task list or quote: a new item (numbers counted up, task unchecked) with
+/// the rest of the line moved into it; on an empty item the marker is removed instead (ending
+/// the list). None where a plain new line is right: a selection, the cursor inside the marker,
+/// a fenced code block, a line that is not a list or quote.
+pub fn enter_list(text: &str, sel: (usize, usize)) -> Option<Edited> {
+    if sel.0 != sel.1 {
+        return None;
+    }
+    let b = char_to_byte(text, sel.0);
+    let ls = text[..b].rfind('\n').map_or(0, |i| i + 1);
+    let le = text[b..].find('\n').map_or(text.len(), |i| b + i);
+    let line = &text[ls..le];
+    let (plen, next, keep) = continuation(line)?;
+    if b - ls < plen || in_fence(text, ls) {
+        return None;
+    }
+    if line[plen..].trim().is_empty() {
+        let out = format!("{}{keep}{}", &text[..ls], &text[le..]);
+        let at = ls + keep.len();
+        return Some(edited(out, at, at));
+    }
+    let out = format!("{}\n{next}{}", &text[..b], &text[b..]);
+    let at = b + 1 + next.len();
+    Some(edited(out, at, at))
+}
+
+/// Tab / Shift+Tab: indents or outdents the selected lines, a list item by its marker's width
+/// (so it nests under the item above), other lines by 4 spaces. Tab on one line that is not a
+/// list item gives None (a tab character is typed instead); Shift+Tab always gives an edit.
+pub fn indent_lines(text: &str, sel: (usize, usize), outdent: bool) -> Option<Edited> {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let block = &text[start..end];
+    let multi = block.contains('\n');
+    let unit = |l: &str| {
+        let s = l.trim_start_matches([' ', '\t']);
+        let s = s.strip_prefix("> ").unwrap_or(s);
+        marker_width(s).unwrap_or(4)
+    };
+    if !outdent && !multi && marker_width(block.trim_start_matches([' ', '\t'])).is_none() {
+        return None;
+    }
+    let mut first_delta: isize = 0;
+    let new: Vec<String> = block
+        .split('\n')
+        .enumerate()
+        .map(|(k, l)| {
+            let out = if outdent {
+                if let Some(r) = l.strip_prefix('\t') {
+                    r.to_string()
+                } else {
+                    let sp = l.len() - l.trim_start_matches(' ').len();
+                    l[sp.min(unit(l))..].to_string()
+                }
+            } else if multi && l.trim().is_empty() {
+                l.to_string()
+            } else {
+                format!("{}{l}", " ".repeat(unit(l)))
+            };
+            if k == 0 {
+                first_delta = out.len() as isize - l.len() as isize;
+            }
+            out
+        })
+        .collect();
+    let joined = new.join("\n");
+    let out = format!("{}{joined}{}", &text[..start], &text[end..]);
+    if multi {
+        return Some(edited(out, start, start + joined.len()));
+    }
+    let shift = |x: usize| ((x as isize + first_delta).max(start as isize)) as usize;
+    Some(edited(out, shift(a), shift(b)))
+}
+
+/// Pasting a URL over selected text (within one line) makes it a link: `[text](url)`.
+pub fn paste_link(text: &str, sel: (usize, usize), pasted: &str) -> Option<Edited> {
+    let url = pasted.trim();
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    if sel.0 == sel.1 || !web || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let label = &text[a..b];
+    if label.contains('\n') || label.contains("://") || label.trim().is_empty() {
+        return None;
+    }
+    let out = format!("{}[{label}]({url}){}", &text[..a], &text[b..]);
+    let at = a + label.len() + url.len() + 4;
+    Some(edited(out, at, at))
+}
+
+/// Makes the selected lines headings of `level` (1 to 6; 0 = plain text). Lines that are all
+/// headings of that level already go back to plain text.
+pub fn set_heading(text: &str, sel: (usize, usize), level: u8) -> Edited {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let block = &text[start..end];
+    let level_of = |l: &str| if has_prefix(l, LineKind::Heading) { l.trim_start().len() - l.trim_start().trim_start_matches('#').len() } else { 0 };
+    let non_blank = || block.split('\n').filter(|l| !l.trim().is_empty());
+    let level = if level > 0 && non_blank().count() > 0 && non_blank().all(|l| level_of(l) == level as usize) { 0 } else { level.min(6) };
+    let new: Vec<String> = block
+        .split('\n')
+        .map(|l| {
+            if l.trim().is_empty() && block.contains('\n') {
+                return l.to_string();
+            }
+            let plain = if level_of(l) > 0 { strip_prefix_kind(l, LineKind::Heading) } else { l.to_string() };
+            let plain = plain.trim_start();
+            if level == 0 { plain.to_string() } else { format!("{} {plain}", "#".repeat(level as usize)) }
+        })
+        .collect();
+    let joined = new.join("\n");
+    let out = format!("{}{joined}{}", &text[..start], &text[end..]);
+    if block.contains('\n') {
+        return edited(out, start, start + joined.len());
+    }
+    let at = start + joined.len();
+    edited(out, at, at)
+}
+
+/// Checks or unchecks task `n` (numbered as `preview::task_markers` numbers them). None when
+/// there is no such task.
+pub fn toggle_task(text: &str, n: usize) -> Option<String> {
+    let (r, done) = crate::preview::task_markers(text).into_iter().nth(n)?;
+    let open = r.start + text.get(r.clone())?.find('[')?;
+    let c = text.get(open + 1..open + 2)?;
+    if !matches!(c, " " | "x" | "X") {
+        return None;
+    }
+    Some(format!("{}{}{}", &text[..open + 1], if done { " " } else { "x" }, &text[open + 2..]))
+}
+
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
+
+fn is_image_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| IMAGE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+fn is_markdown_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ["md", "markdown", "mdx", "txt"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// `![name](path)` for a dropped image: relative to the document's folder when it is inside
+/// it, else absolute; `/` separators, and `<…>` around paths with spaces or brackets.
+pub fn image_markdown(img: &Path, doc_dir: Option<&Path>) -> String {
+    let alt = img.file_stem().map(|s| s.to_string_lossy().replace(['[', ']'], "")).unwrap_or_default();
+    let rel = doc_dir.and_then(|d| img.strip_prefix(d).ok()).unwrap_or(img);
+    let path = rel.to_string_lossy().replace('\\', "/");
+    let path = if path.contains([' ', '(', ')', '<', '>']) { format!("<{}>", path.replace(['<', '>'], "")) } else { path };
+    format!("![{alt}]({path})")
+}
+
+/// Inserts `s` at the selection (replacing it), the cursor after it.
+fn insert_text(text: &str, sel: (usize, usize), s: &str) -> Edited {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let out = format!("{}{s}{}", &text[..a], &text[b..]);
+    edited(out, a + s.len(), a + s.len())
+}
+
 // ------------------------------------------------------------------ recent files, word goal
 
 const RECENT_MAX: usize = 10;
@@ -861,8 +1083,25 @@ fn shot_mode() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
+/// The saved draft. A file that exists but cannot be read as a draft is copied to
+/// `….json.bad` first, so the next autosave does not lose the text in it for good.
 fn load_saved(path: &Path) -> Saved {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let Ok(bytes) = std::fs::read(path) else { return Saved::default() };
+    match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                let _ = std::fs::copy(path, bad_copy_path(path));
+            }
+            Saved::default()
+        }
+    }
+}
+
+fn bad_copy_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".bad");
+    PathBuf::from(s)
 }
 
 // ------------------------------------------------------------------ state
@@ -923,6 +1162,8 @@ enum Fmt {
     Rule,
     /// Line up the pipe table under the cursor.
     TidyTable,
+    /// Heading level 1 to 6; 0 = plain text.
+    Heading(u8),
 }
 
 pub struct State {
@@ -950,6 +1191,9 @@ pub struct State {
     sel: (usize, usize),
     lc: (usize, usize),
     lc_key: (u64, usize),
+    /// Words in the selection, for (text gen, selection).
+    sel_words: usize,
+    sel_key: (u64, (usize, usize)),
     images: crate::preview::Images,
     hl: crate::syntax::Cache,
     galley: Option<(u64, Arc<egui::Galley>)>,
@@ -1014,6 +1258,8 @@ impl State {
             sel: (0, 0),
             lc: (1, 1),
             lc_key: (u64::MAX, 0),
+            sel_words: 0,
+            sel_key: (u64::MAX, (0, 0)),
             images: Default::default(),
             hl: Default::default(),
             galley: None,
@@ -1133,6 +1379,7 @@ impl State {
                 insert_block(text, sel, &table_template(&[c1, t("Cột 2"), t("Cột 3")]), c1)
             }
             Fmt::Rule => insert_block(text, sel, "---", ""),
+            Fmt::Heading(l) => set_heading(text, sel, l),
             Fmt::TidyTable => match format_table(text, sel.1) {
                 Some(e) => e,
                 None => {
@@ -1439,9 +1686,41 @@ impl State {
         self.status(&mut su, p);
         ui.advance_cursor_after_rect(full);
 
+        self.drops(ui, p, &ctx, full, now);
         self.confirm_ui(&ctx, p);
         self.images.trim();
         self.autosave(&ctx, now);
+    }
+
+    /// Files dragged onto the page: a hint while they hover; dropped, a Markdown file is opened
+    /// and images are inserted at the cursor as `![name](path)`.
+    fn drops(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, full: egui::Rect, now: f64) {
+        let (hovering, dropped, pos) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(), i.pointer.latest_pos()));
+        let inside = pos.is_none_or(|q| full.contains(q));
+        if hovering && inside && self.confirm.is_none() {
+            let r = full.shrink(6.0);
+            ui.painter().rect_filled(r, 10.0, p.bg.gamma_multiply(0.92));
+            ui.painter().rect(r, 10.0, kit::accent_bg(p), Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp .md để mở, ảnh để chèn vào vị trí con trỏ"), egui::FontId::proportional(15.0), p.accent);
+        }
+        if dropped.is_empty() || !inside || self.confirm.is_some() {
+            return;
+        }
+        if let Some(md) = dropped.iter().find(|f| is_markdown_path(f)) {
+            self.request(ctx, Pending::OpenPath(md.clone()));
+            return;
+        }
+        let dir = self.path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
+        let imgs: Vec<String> = dropped.iter().filter(|f| is_image_path(f)).map(|f| image_markdown(f, dir.as_deref())).collect();
+        if imgs.is_empty() {
+            kit::toast(ctx, kit::Kind::Info, t("Chỉ thả được tệp .md hoặc ảnh"));
+            return;
+        }
+        let e = insert_text(&self.text, self.sel, &imgs.join("\n"));
+        self.apply(ctx, e, now);
+        if self.path.is_none() {
+            kit::toast(ctx, kit::Kind::Info, t("Ảnh được chèn bằng đường dẫn đầy đủ; lưu tài liệu trước để dùng đường dẫn tương đối"));
+        }
     }
 
     /// Follows one pane's scrolling in the other, by the share of the document scrolled past.
@@ -1507,6 +1786,32 @@ impl State {
         }
         if self.find.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.close_find();
+        }
+        // Enter continues lists and quotes, Tab / Shift+Tab nest list items: only when nothing
+        // else was typed this frame (the edit is made on the text as it is before the TextEdit
+        // sees the other keys) and no IME composition is going on.
+        let typing = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Ime(_))));
+        if !typing {
+            if ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) {
+                if let Some(e) = enter_list(&self.text, self.sel) {
+                    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                    self.apply(ctx, e, now);
+                }
+            }
+            let tab = ctx.input(|i| i.key_pressed(Key::Tab).then_some(i.modifiers));
+            if let Some(m) = tab.filter(|m| !m.command && !m.alt) {
+                if let Some(e) = indent_lines(&self.text, self.sel, m.shift) {
+                    ctx.input_mut(|i| i.consume_key(m, Key::Tab));
+                    if e.text != self.text {
+                        self.apply(ctx, e, now);
+                    }
+                }
+            }
+        }
+        let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
+        if let Some(e) = pasted.and_then(|s| paste_link(&self.text, self.sel, &s)) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+            self.apply(ctx, e, now);
         }
         let keys: [(Modifiers, Key, Fmt); 8] = [
             (Modifiers::COMMAND, Key::B, Fmt::Bold),
@@ -1849,12 +2154,25 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let mut pick: Option<Fmt> = None;
+                let hb = kit::btn(ui, p, "", "H").on_hover_text(t("Tiêu đề: chọn cấp 1–6 hoặc văn bản thường"));
+                egui::Popup::menu(&hb).show(|ui| {
+                    ui.set_min_width(180.0);
+                    for lv in 1..=6u8 {
+                        let size = [19.0, 17.0, 15.5, 14.5, 13.5, 13.0][lv as usize - 1];
+                        if ui.button(RichText::new(tf(format!("Tiêu đề {lv}"))).size(size).family(crate::theme::semibold())).clicked() {
+                            pick = Some(Fmt::Heading(lv));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t("Văn bản thường")).clicked() {
+                        pick = Some(Fmt::Heading(0));
+                    }
+                });
                 let mut b = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, f: Fmt| {
                     if kit::btn(ui, p, icon, label).on_hover_text(tip).clicked() {
                         pick = Some(f);
                     }
                 };
-                b(ui, "", "H", t("Tiêu đề (##)"), Fmt::Line(LineKind::Heading));
                 b(ui, "", "B", t("Đậm (Ctrl+B)"), Fmt::Bold);
                 b(ui, "", "I", t("Nghiêng (Ctrl+I)"), Fmt::Italic);
                 b(ui, "", "S", t("Gạch ngang (Ctrl+Shift+X)"), Fmt::Strike);
@@ -1988,14 +2306,26 @@ impl State {
         let out = sa.show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 18, bottom: 40 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                crate::preview::markdown(ui, text, &mut env);
+                crate::preview::markdown_tasks(ui, text, &mut env);
             });
         });
         self.pv_off = out.state.clamped_offset().y;
         self.pv_max = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        if let Some(crate::preview::Click::Link(url)) = env.click {
+        if let Some(crate::preview::Click::Task(n)) = env.click {
+            match toggle_task(&self.text, n) {
+                Some(t2) => {
+                    // Same length: the editor's selection stays valid.
+                    self.text = t2;
+                    self.changed(now);
+                }
+                None => kit::toast(ctx, kit::Kind::Info, t("Không tìm thấy việc này trong văn bản")),
+            }
+        } else if let Some(crate::preview::Click::Link(url)) = env.click {
             if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
                 ctx.open_url(egui::OpenUrl::new_tab(&url));
+            } else if is_markdown_path(Path::new(&url)) && Path::new(&url).is_file() {
+                // A link to another Markdown file opens it here (asking first about unsaved changes).
+                self.request(ctx, Pending::OpenPath(PathBuf::from(&url)));
             } else {
                 ctx.copy_text(url.clone());
                 kit::toast(ctx, kit::Kind::Info, tf(format!("Đã sao chép đường dẫn: {url}")));
@@ -2088,6 +2418,15 @@ impl State {
         ];
         if self.view != View::Preview {
             left.push(tf(format!("Dòng {}, cột {}", self.lc.0, self.lc.1)).to_string());
+            if self.sel.1 > self.sel.0 {
+                let key = (self.gen, self.sel);
+                if key != self.sel_key {
+                    let (a, b) = (char_to_byte(&self.text, self.sel.0), char_to_byte(&self.text, self.sel.1));
+                    self.sel_words = count_words(&self.text[a..b]);
+                    self.sel_key = key;
+                }
+                left.push(tf(format!("Đã chọn {} ký tự, {} từ", self.sel.1 - self.sel.0, self.sel_words)).to_string());
+            }
         }
         let name = self.path.as_deref().map(file_name).unwrap_or_else(|| t("Chưa lưu thành tệp").to_string());
         let state = if self.modified() { t("● Có thay đổi") } else { t("Đã lưu") };
@@ -2191,6 +2530,11 @@ fn shortcuts_help() -> String {
         t("Ctrl+Shift+8: danh sách · Ctrl+Shift+L: danh sách việc"),
         t("Ctrl+F: tìm · Ctrl+H: thay thế · F3 / Shift+F3: kết quả sau / trước"),
         t("Ctrl+Shift+T: căn thẳng bảng dưới con trỏ"),
+        t("Enter trong danh sách / trích dẫn: thêm mục mới; Enter ở mục trống: kết thúc danh sách"),
+        t("Tab / Shift+Tab: thụt vào / lùi ra các dòng đang chọn hoặc mục danh sách"),
+        t("Dán liên kết lên chữ đang chọn: tạo [chữ](liên kết)"),
+        t("Bấm ô việc trong khung xem để đánh dấu xong / chưa xong"),
+        t("Kéo thả tệp .md để mở, ảnh để chèn"),
         t("Kéo vạch giữa hai khung để đổi cỡ, nhấp đúp để đặt lại"),
     ]
     .join("\n")
@@ -2495,5 +2839,159 @@ mod tests {
         st.text.push('y');
         st.gen += 1;
         assert!(st.modified());
+    }
+
+    fn caret(text: &str, at: &str) -> (usize, usize) {
+        let c = text[..text.find(at).unwrap()].chars().count();
+        (c, c)
+    }
+
+    #[test]
+    fn enter_continues_lists_tasks_numbers_and_quotes() {
+        let e = enter_list("- a", (3, 3)).unwrap();
+        assert_eq!(e.text, "- a\n- ");
+        assert_eq!(e.sel, (6, 6));
+        let e = enter_list("  * [x] done", (12, 12)).unwrap();
+        assert_eq!(e.text, "  * [x] done\n  * [ ] ");
+        let e = enter_list("9. nine", (7, 7)).unwrap();
+        assert_eq!(e.text, "9. nine\n10. ");
+        let e = enter_list("1) x", (4, 4)).unwrap();
+        assert_eq!(e.text, "1) x\n2) ");
+        let e = enter_list("> quoted", (8, 8)).unwrap();
+        assert_eq!(e.text, "> quoted\n> ");
+        let e = enter_list("> - in quote", (12, 12)).unwrap();
+        assert_eq!(e.text, "> - in quote\n> - ");
+        // The rest of the line moves into the new item.
+        let e = enter_list("- ab", (3, 3)).unwrap();
+        assert_eq!(e.text, "- a\n- b");
+        assert_eq!(e.sel, (6, 6));
+        // Vietnamese text: char indices stay right.
+        let e = enter_list("- việc", (6, 6)).unwrap();
+        assert_eq!(e.text, "- việc\n- ");
+        assert_eq!(e.sel, (9, 9));
+    }
+
+    #[test]
+    fn enter_on_empty_item_ends_the_list() {
+        let e = enter_list("- a\n- ", (6, 6)).unwrap();
+        assert_eq!(e.text, "- a\n");
+        assert_eq!(e.sel, (4, 4));
+        let e = enter_list("- a\n- [ ] ", (10, 10)).unwrap();
+        assert_eq!(e.text, "- a\n");
+        let e = enter_list("> - ", (4, 4)).unwrap();
+        assert_eq!(e.text, "> ");
+        let e = enter_list("> ", (2, 2)).unwrap();
+        assert_eq!(e.text, "");
+    }
+
+    #[test]
+    fn enter_leaves_other_cases_alone() {
+        assert!(enter_list("plain", (5, 5)).is_none());
+        assert!(enter_list("- a", (1, 1)).is_none(), "cursor inside the marker");
+        assert!(enter_list("- a", (0, 3)).is_none(), "selection");
+        assert!(enter_list("```\n- a", (7, 7)).is_none(), "code block");
+        let closed = "```\nx\n```\n- a";
+        assert!(enter_list(closed, caret(closed, "x")).is_none(), "plain line in a block");
+        assert!(enter_list(closed, (13, 13)).is_some(), "after the block");
+        assert!(enter_list("**bold**", (8, 8)).is_none());
+        assert!(enter_list("-x", (2, 2)).is_none());
+    }
+
+    #[test]
+    fn tab_nests_list_items_and_shift_tab_outdents() {
+        let e = indent_lines("- a\n- b", (6, 6), false).unwrap();
+        assert_eq!(e.text, "- a\n  - b");
+        assert_eq!(e.sel, (8, 8));
+        let e = indent_lines("1. a\n2. b", (8, 8), false).unwrap();
+        assert_eq!(e.text, "1. a\n   2. b");
+        let e = indent_lines("- a\n  - b", (8, 8), true).unwrap();
+        assert_eq!(e.text, "- a\n- b");
+        assert_eq!(e.sel, (6, 6));
+        // A plain line: Tab types a tab (None), Shift+Tab still outdents.
+        assert!(indent_lines("plain", (2, 2), false).is_none());
+        let e = indent_lines("    plain", (6, 6), true).unwrap();
+        assert_eq!(e.text, "plain");
+        assert_eq!(e.sel, (2, 2));
+        let e = indent_lines("\tx", (1, 1), true).unwrap();
+        assert_eq!(e.text, "x");
+        // Several lines: each one, blank lines kept, the block selected.
+        let e = indent_lines("a\n\nb", (0, 4), false).unwrap();
+        assert_eq!(e.text, "    a\n\n    b");
+        assert_eq!(e.sel, (0, 12));
+        // Outdent never takes more than there is.
+        let e = indent_lines(" - a", (3, 3), true).unwrap();
+        assert_eq!(e.text, "- a");
+        assert_eq!(e.sel, (2, 2));
+    }
+
+    #[test]
+    fn pasting_a_url_over_a_selection_makes_a_link() {
+        let e = paste_link("see docs here", (4, 8), "https://x.y/z").unwrap();
+        assert_eq!(e.text, "see [docs](https://x.y/z) here");
+        assert_eq!(e.sel, (25, 25));
+        assert!(paste_link("see docs", (4, 4), "https://x.y").is_none(), "nothing selected");
+        assert!(paste_link("see docs", (4, 8), "not a url").is_none());
+        assert!(paste_link("see docs", (4, 8), "https://a b").is_none());
+        assert!(paste_link("a\nb", (0, 3), "https://x.y").is_none(), "several lines");
+        assert!(paste_link("https://old", (0, 11), "https://x.y").is_none(), "replacing a URL");
+        let e = paste_link("chữ", (0, 3), " https://x.y\n").unwrap();
+        assert_eq!(e.text, "[chữ](https://x.y)");
+    }
+
+    #[test]
+    fn heading_levels_set_and_toggle() {
+        let e = set_heading("Title", (2, 2), 1);
+        assert_eq!(e.text, "# Title");
+        assert_eq!(e.sel, (7, 7));
+        assert_eq!(set_heading("## Title", (0, 0), 3).text, "### Title");
+        assert_eq!(set_heading("### Title", (0, 0), 3).text, "Title");
+        assert_eq!(set_heading("## Title", (0, 0), 0).text, "Title");
+        assert_eq!(set_heading("#hashtag", (0, 0), 2).text, "## #hashtag");
+        let e = set_heading("a\n\nb", (0, 4), 2);
+        assert_eq!(e.text, "## a\n\n## b");
+        assert_eq!(set_heading("x", (0, 0), 9).text, "###### x");
+    }
+
+    #[test]
+    fn task_clicks_toggle_the_right_box() {
+        let t = "- [ ] one\n- [x] two\n\n```\n- [ ] code\n```\n* [X] three";
+        assert_eq!(toggle_task(t, 0).unwrap(), t.replacen("- [ ] one", "- [x] one", 1));
+        assert_eq!(toggle_task(t, 1).unwrap(), t.replacen("- [x] two", "- [ ] two", 1));
+        assert_eq!(toggle_task(t, 2).unwrap(), t.replacen("* [X] three", "* [ ] three", 1));
+        assert!(toggle_task(t, 3).is_none());
+        // Front matter and a BOM shift the offsets but not the numbering.
+        let fm = "\u{feff}---\ntitle: x\n---\n- [ ] a";
+        assert_eq!(toggle_task(fm, 0).unwrap(), "\u{feff}---\ntitle: x\n---\n- [x] a");
+        // Loose list items and nested ones count in source order.
+        let nested = "- [ ] a\n  - [ ] b\n\n- [ ] c";
+        assert_eq!(toggle_task(nested, 1).unwrap(), "- [ ] a\n  - [x] b\n\n- [ ] c");
+    }
+
+    #[test]
+    fn dropped_images_become_markdown() {
+        let dir = Path::new("/docs/notes");
+        assert_eq!(image_markdown(Path::new("/docs/notes/img/a.png"), Some(dir)), "![a](img/a.png)");
+        assert_eq!(image_markdown(Path::new("/pics/my pic.jpg"), Some(dir)), "![my pic](</pics/my pic.jpg>)");
+        assert_eq!(image_markdown(Path::new("/pics/[x].gif"), None), "![x](/pics/[x].gif)");
+        assert!(is_image_path(Path::new("a.PNG")) && !is_image_path(Path::new("a.md")));
+        assert!(is_markdown_path(Path::new("a.Markdown")) && !is_markdown_path(Path::new("a.png")));
+        let e = insert_text("ab", (1, 1), "![x](y)");
+        assert_eq!(e.text, "a![x](y)b");
+        assert_eq!(e.sel, (8, 8));
+    }
+
+    #[test]
+    fn unreadable_draft_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tbmd-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("native-tb-markdown.json");
+        std::fs::write(&f, "{\"text\": \"precious").unwrap();
+        assert_eq!(load_saved(&f), Saved::default());
+        assert_eq!(std::fs::read_to_string(bad_copy_path(&f)).unwrap(), "{\"text\": \"precious");
+        // A missing file is just the defaults, with no copy.
+        let g = dir.join("missing.json");
+        assert_eq!(load_saved(&g), Saved::default());
+        assert!(!bad_copy_path(&g).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
