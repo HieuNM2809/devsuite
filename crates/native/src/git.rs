@@ -304,6 +304,12 @@ fn shortcut_of(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<Sho
     })
 }
 
+/// Whether a shortcut may fire while a text field has keyboard focus: only Ctrl+F (search),
+/// so typing a commit message never stashes, pushes or opens dialogs.
+fn shortcut_while_typing(s: Shortcut) -> bool {
+    s == Shortcut::Search
+}
+
 /// Every key the Git tool answers to, for the shortcuts card: (keys, what they do).
 fn shortcut_help() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -1876,9 +1882,11 @@ fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
     if repo.prompt.is_some() || repo.drop_menu.is_some() || repo.merge.is_some() || egui::Popup::is_any_open(ctx) {
         return;
     }
+    // A focused text field keeps its keys (Ctrl+Shift+S while typing a commit message must not stash).
+    let typing = ctx.memory(|m| m.focused().is_some());
     let hit = ctx.input_mut(|i| {
         let found = i.events.iter().find_map(|e| match e {
-            egui::Event::Key { key, pressed: true, modifiers, .. } => shortcut_of(modifiers.command, modifiers.shift, modifiers.alt, *key).map(|s| (s, *modifiers, *key)),
+            egui::Event::Key { key, pressed: true, modifiers, .. } => shortcut_of(modifiers.command, modifiers.shift, modifiers.alt, *key).filter(|s| !typing || shortcut_while_typing(*s)).map(|s| (s, *modifiers, *key)),
             _ => None,
         });
         let (s, m, k) = found?;
@@ -1902,7 +1910,7 @@ fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
         // A command already running: `git` says so with a toast.
         Shortcut::Fetch => repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]),
         Shortcut::Pull => repo.git(ctx, "Pull", &["pull", "--ff-only"]),
-        Shortcut::Stash => repo.git(ctx, "Stash", &["stash", "push", "-u"]),
+        Shortcut::Stash if !busy => repo.prompt = Some(Prompt::confirm(crate::i18n::t("Cất mọi thay đổi đang làm (gồm cả file chưa track) vào stash?"), "Stash", &["stash", "push", "-u"])),
         Shortcut::Push if !busy => repo.confirm_push(),
         Shortcut::NewBranch if !busy => repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() })),
         Shortcut::NewTag if !busy => repo.prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() })),
@@ -4528,6 +4536,11 @@ mod tests {
         assert_eq!(shortcut_of(true, false, false, K::P), None);
         // The app's Ctrl+Shift+N stays the app's.
         assert_eq!(shortcut_of(true, true, false, K::N), None);
+        // While typing only Ctrl+F still works.
+        assert!(shortcut_while_typing(Shortcut::Search));
+        for s in [Shortcut::Fetch, Shortcut::Pull, Shortcut::Push, Shortcut::Stash, Shortcut::NewBranch, Shortcut::NewTag, Shortcut::Changes] {
+            assert!(!shortcut_while_typing(s), "{s:?}");
+        }
         // Every shortcut is listed on the card.
         let keys: Vec<&str> = shortcut_help().iter().map(|x| x.0).collect();
         for k in ["Ctrl+F", "Ctrl+Shift+F", "Ctrl+Shift+L", "Ctrl+Shift+P", "Ctrl+Shift+S", "Ctrl+B", "Ctrl+Shift+T", "Ctrl+Shift+U"] {

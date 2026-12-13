@@ -16,7 +16,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Samples: (name, Vietnamese text, English text); the menu shows the one for the UI language.
@@ -133,6 +133,46 @@ fn shot_mode() -> bool {
 fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-mermaid.json")
 }
+
+/// A delayed, newest-wins writer: many `put`s within the delay become one write of the latest
+/// text, done off the UI thread; `now` writes at once (on exit) and drops what was pending.
+struct LazyWrite {
+    pending: Mutex<Option<String>>,
+    /// Held while taking and writing, so writes land in the order their texts were taken.
+    order: Mutex<()>,
+}
+
+impl LazyWrite {
+    const fn new() -> Self {
+        Self { pending: Mutex::new(None), order: Mutex::new(()) }
+    }
+
+    /// Stores the newest text. True when nothing was pending: the caller starts a flush.
+    fn put(&self, text: String) -> bool {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let start = g.is_none();
+        *g = Some(text);
+        start
+    }
+
+    /// Writes the pending text, if any.
+    fn flush(&self, write: impl FnOnce(&str)) -> bool {
+        let _o = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let t = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        t.map(|t| write(&t)).is_some()
+    }
+
+    /// Writes `text` now; whatever was pending is older and is dropped.
+    fn now(&self, text: &str, write: impl FnOnce(&str)) {
+        let _o = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        write(text);
+    }
+}
+
+/// native-mermaid.json, written at most about once a second while typing.
+static SAVED_WRITE: LazyWrite = LazyWrite::new();
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 fn history_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-mermaid-history.json")
@@ -1203,10 +1243,35 @@ impl Mermaid {
         }
     }
 
+    /// Saves the state soon (debounced, on a worker thread): this runs on every keystroke.
     fn persist(&self) {
         if shot_mode() {
             return;
         }
+        let Some(t) = self.saved_json() else { return };
+        if SAVED_WRITE.put(t) {
+            std::thread::spawn(|| {
+                std::thread::sleep(SAVE_DELAY);
+                SAVED_WRITE.flush(|t| {
+                    let _ = crate::theme::write_atomic(&saved_path(), t);
+                });
+            });
+        }
+    }
+
+    /// Saves the state right away (exit, backup).
+    fn persist_now(&self) {
+        if shot_mode() {
+            return;
+        }
+        if let Some(t) = self.saved_json() {
+            SAVED_WRITE.now(&t, |t| {
+                let _ = crate::theme::write_atomic(&saved_path(), t);
+            });
+        }
+    }
+
+    fn saved_json(&self) -> Option<String> {
         let s = Saved {
             code: self.code.clone(),
             path: self.path.clone(),
@@ -1220,9 +1285,7 @@ impl Mermaid {
             split_v: Some(self.split_v),
             recent: self.recent.clone(),
         };
-        if let Ok(t) = serde_json::to_string(&s) {
-            let _ = crate::theme::write_atomic(&saved_path(), &t);
-        }
+        serde_json::to_string(&s).ok()
     }
 
     fn save_history(&self) {
@@ -1258,7 +1321,7 @@ impl Mermaid {
     }
 
     pub fn on_exit(&self) {
-        self.persist();
+        self.persist_now();
     }
 
     /// Starts drawing the current text (and pixels at `scale`) on a worker thread.
@@ -3563,5 +3626,24 @@ mod tests {
         let (ed, _, pv) = split_rects(avail, true, 0.5, true);
         assert_eq!(ed.width(), 0.0);
         assert_eq!(pv, avail);
+    }
+
+    #[test]
+    fn lazy_write_keeps_only_the_newest() {
+        let w = LazyWrite::new();
+        let mut out: Vec<String> = Vec::new();
+        // Three edits before the flush: one worker, one write of the last text.
+        assert!(w.put("a".into()));
+        assert!(!w.put("b".into()));
+        assert!(!w.put("c".into()));
+        assert!(w.flush(|t| out.push(t.to_string())));
+        assert!(!w.flush(|t| out.push(t.to_string())));
+        // Exit writes now and drops the older pending text.
+        assert!(w.put("d".into()));
+        w.now("e", |t| out.push(t.to_string()));
+        assert!(!w.flush(|t| out.push(t.to_string())));
+        assert_eq!(out, vec!["c", "e"]);
+        // After a flush the next edit starts a new worker.
+        assert!(w.put("f".into()));
     }
 }
