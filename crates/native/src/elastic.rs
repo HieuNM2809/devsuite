@@ -874,6 +874,179 @@ fn enter_indent(text: &str, a: usize, b: usize) -> (String, usize) {
     (out, a + cur)
 }
 
+// ---------- console editing (Kibana's Ctrl+I, Ctrl+/, Ctrl+↑/↓, copy as cURL) ----------
+
+/// JSON text laid out again without going through a map (serde_json would sort the keys): two
+/// space indents when `pretty`, else on one line; empty `{}` / `[]` stay closed. None when the
+/// text is not valid JSON.
+fn json_layout(s: &str, pretty: bool) -> Option<String> {
+    serde_json::from_str::<Value>(s).ok()?;
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let (mut in_str, mut esc) = (false, false);
+    let nl = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                let close = if c == '{' { '}' } else { ']' };
+                let j = (i..chars.len()).find(|&j| !chars[j].is_whitespace());
+                if j.is_some_and(|j| chars[j] == close) {
+                    out.push(c);
+                    out.push(close);
+                    i = j.map_or(i, |j| j + 1);
+                    continue;
+                }
+                out.push(c);
+                depth += 1;
+                if pretty {
+                    nl(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if pretty {
+                    nl(&mut out, depth);
+                }
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                if pretty {
+                    nl(&mut out, depth);
+                }
+            }
+            ':' => out.push_str(if pretty { ": " } else { ":" }),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// A request body formatted: one JSON value indented, or NDJSON (`_bulk`, `_msearch`) one
+/// compact value per line. None when it is neither.
+fn format_body(body: &str) -> Option<String> {
+    if let Some(s) = json_layout(body.trim(), true) {
+        return Some(s);
+    }
+    let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    lines.iter().map(|l| json_layout(l, false)).collect::<Option<Vec<_>>>().map(|v| v.join("\n"))
+}
+
+/// The console text with the body of request `r` formatted. None when there is no body, it is
+/// not JSON, or comment lines sit inside it (they would be lost).
+fn format_request(text: &str, r: &ConsoleReq) -> Option<String> {
+    if r.body.is_empty() || r.last <= r.first {
+        return None;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    if r.last >= lines.len() {
+        return None;
+    }
+    if lines[r.first + 1..=r.last].join("\n").trim() != r.body {
+        return None;
+    }
+    let body = format_body(&r.body)?;
+    let mut out: Vec<String> = lines[..=r.first].iter().map(|l| l.to_string()).collect();
+    out.extend(body.lines().map(str::to_string));
+    out.extend(lines[r.last + 1..].iter().map(|l| l.to_string()));
+    Some(out.join("\n"))
+}
+
+/// Comments lines `a..=b` out with `# ` (after their indent), or back in when every non-blank
+/// one already is a comment.
+fn toggle_comment(text: &str, a: usize, b: usize) -> String {
+    let (a, b) = (a.min(b), a.max(b));
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let b = b.min(lines.len().saturating_sub(1));
+    let all = lines[a.min(b)..=b].iter().filter(|l| !l.trim().is_empty()).all(|l| {
+        let t = l.trim_start();
+        t.starts_with('#') || t.starts_with("//")
+    });
+    for l in lines.iter_mut().take(b + 1).skip(a) {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let indent: String = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let rest = &l[indent.len()..];
+        *l = if all {
+            let un = rest.strip_prefix("//").or_else(|| rest.strip_prefix('#')).unwrap_or(rest);
+            format!("{indent}{}", un.strip_prefix(' ').unwrap_or(un))
+        } else {
+            format!("{indent}# {rest}")
+        };
+    }
+    lines.join("\n")
+}
+
+/// The lines Ctrl+/ acts on for the selection `s..e` (char indexes, `s <= e`): a selection
+/// ending at the very start of a line leaves that line out.
+fn comment_lines(text: &str, s: usize, e: usize) -> (usize, usize) {
+    let la = line_of(text, s);
+    let lb = line_of(text, e);
+    if e > s && lb > la && line_start(text, lb) == e { (la, lb - 1) } else { (la, lb) }
+}
+
+/// The char index of the end of a line (before its `\n`).
+fn line_end(text: &str, line: usize) -> usize {
+    line_start(text, line) + text.split('\n').nth(line).map_or(0, |l| l.chars().count())
+}
+
+/// The line of the request before (or after) the cursor's line, for Ctrl+↑ / Ctrl+↓.
+fn request_jump(reqs: &[ConsoleReq], line: usize, down: bool) -> Option<usize> {
+    if down {
+        reqs.iter().find(|r| r.first > line).map(|r| r.first)
+    } else {
+        reqs.iter().rev().find(|r| r.first < line).map(|r| r.first)
+    }
+}
+
+/// Console requests as cURL commands (`$ES_URL` stands for the cluster's address).
+fn curl_text(reqs: &[ConsoleReq]) -> String {
+    let q = |s: &str| s.replace('\'', "'\\''");
+    reqs.iter()
+        .map(|r| {
+            let head = if r.method == "HEAD" { format!("curl -I \"$ES_URL{}\"", r.path) } else { format!("curl -X {} \"$ES_URL{}\"", r.method, r.path) };
+            if r.body.is_empty() {
+                return head;
+            }
+            let nd = r.path.contains("_bulk") || r.path.contains("_msearch");
+            if nd {
+                // NDJSON needs its final newline.
+                format!("{head} -H 'Content-Type: application/x-ndjson' --data-binary '{}\n'", q(&r.body))
+            } else {
+                format!("{head} -H 'Content-Type: application/json' -d '{}'", q(&r.body))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Endpoints the request line completes to (cluster-wide).
 const ENDPOINTS: &[&str] = &[
     "/_search", "/_count", "/_cat/indices?v&s=index", "/_cat/health?v", "/_cat/nodes?v", "/_cat/shards?v", "/_cat/aliases?v", "/_cat/allocation?v", "/_cat/thread_pool?v", "/_cat/templates?v",
@@ -1034,6 +1207,10 @@ struct ConsoleRun {
     label: String,
     res: Option<Result<Value, String>>,
     ms: u128,
+    /// The answer as shown (`raw`) and as indented text, made once when it arrives rather
+    /// than on every frame (a 10 000-row answer is large).
+    shown: Value,
+    pretty: String,
 }
 
 /// The HTTP status of a successful answer, when the backend gives it: an `http_status` on the
@@ -2224,6 +2401,15 @@ fn json_root(ui: &mut egui::Ui, o: &TreeOpts, id: egui::Id, v: &Value, act: &mut
     }
 }
 
+impl Drop for EsView {
+    /// A console edit not saved yet (the tab closed within the save delay) is kept.
+    fn drop(&mut self) {
+        if self.r_dirty.take().is_some() {
+            console_save(&self.conn, &self.r_text);
+        }
+    }
+}
+
 impl EsView {
     pub fn new(ctx: &egui::Context, conn: &str) -> Self {
         let (r_text, r_hist, migrated) = console_load(conn);
@@ -2506,6 +2692,10 @@ impl EsView {
             self.r_req = None;
             if let Some(run) = self.r_runs.last_mut() {
                 run.ms = r.1.elapsed().as_millis();
+                if let Ok(v) = &r.0 {
+                    run.shown = raw(v);
+                    run.pretty = serde_json::to_string_pretty(&run.shown).unwrap_or_default();
+                }
                 run.res = Some(r.0);
             }
             if !self.console_next(ctx) {
@@ -2583,7 +2773,7 @@ impl EsView {
     fn console_next(&mut self, ctx: &egui::Context) -> bool {
         let Some(c) = self.r_queue.pop_front() else { return false };
         self.r_show = self.r_runs.len();
-        self.r_runs.push(ConsoleRun { label: format!("{} {}", c.method, c.path), res: None, ms: 0 });
+        self.r_runs.push(ConsoleRun { label: format!("{} {}", c.method, c.path), res: None, ms: 0, shown: Value::Null, pretty: String::new() });
         self.r_req = Some((es(ctx, &self.conn, &c.method, &c.path, Some(&c.body)), std::time::Instant::now()));
         true
     }
@@ -2597,6 +2787,16 @@ impl EsView {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) -> Option<EsAct> {
         self.poll(ctx);
+        // The console text is saved a moment after the last change, whichever view is shown
+        // (Discover's "open in console" edits it from another view).
+        if let Some(t) = self.r_dirty {
+            if t.elapsed().as_secs_f32() > 1.5 {
+                console_save(&self.conn, &self.r_text);
+                self.r_dirty = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(1600));
+            }
+        }
         if self.busy() || self.s_req.is_some() || self.r_req.is_some() || self.s_hist_req.is_some() || self.cmp_req.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -4110,7 +4310,20 @@ impl EsView {
         let id = egui::Id::NULL.with(("es-r-body", &self.conn));
         // Taken before the editor sees it, or the Enter would also add a line; only from the
         // console editor (Ctrl+Enter elsewhere belongs to that field, or to the other pane).
-        let mut send = ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let mut send = focused && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        // Kibana's editing keys: Ctrl+I formats, Ctrl+/ comments, Ctrl+↑/↓ jump between requests.
+        let (mut fmt, toggle, jump) = if focused {
+            ctx.input_mut(|i| {
+                let up = i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowUp);
+                let down = i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowDown);
+                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::I), i.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash), if up { Some(false) } else if down { Some(true) } else { None })
+            })
+        } else {
+            (false, false, None)
+        };
+        let mut curl = false;
+        let mut scroll_to: Option<usize> = None;
         let mut send_all = false;
         let reqs = console_requests(&self.r_text);
         let cur = request_at(&reqs, line_of(&self.r_text, self.r_cursor)).cloned();
@@ -4188,6 +4401,14 @@ impl EsView {
                     ui.close();
                 }
             });
+            kit::tb_sep(ui, p);
+            if kit::btn(ui, p, "braces", crate::i18n::t("Định dạng")).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
+                fmt = true;
+            }
+            if ui.add_enabled_ui(!chosen.is_empty(), |ui| kit::btn(ui, p, "terminal", "cURL")).inner.on_hover_text(crate::i18n::t("Sao chép các request được chọn dạng lệnh cURL ($ES_URL là địa chỉ cluster)")).clicked() {
+                curl = true;
+            }
+            kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt Console:\nCtrl+Enter — chạy request tại con trỏ / vùng chọn\nCtrl+I — định dạng body JSON\nCtrl+/ — bật / tắt chú thích các dòng\nCtrl+↑ / Ctrl+↓ — request trước / sau\nEnter — xuống dòng giữ thụt lề\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
             match chosen.as_slice() {
                 [] => {}
                 [c] => {
@@ -4222,6 +4443,63 @@ impl EsView {
             set_selection(ctx, id, a, b);
             self.r_dirty = Some(std::time::Instant::now());
         }
+        if fmt {
+            // From the last request up, so the lines of the ones above do not move.
+            let (mut text, mut done, mut bad) = (self.r_text.clone(), 0usize, 0usize);
+            for r in chosen.iter().rev().filter(|r| !r.body.is_empty()) {
+                match format_request(&text, r) {
+                    Some(t) => {
+                        text = t;
+                        done += 1;
+                    }
+                    None => bad += 1,
+                }
+            }
+            if done > 0 && text != self.r_text {
+                self.r_text = text;
+                let at = chosen.first().map_or(0, |r| line_start(&self.r_text, r.first));
+                self.r_cursor = at;
+                self.r_sel = (at, at);
+                set_cursor(ctx, id, at);
+                self.r_dirty = Some(std::time::Instant::now());
+            }
+            if bad > 0 {
+                kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không định dạng được {bad} request: body không phải JSON hợp lệ (hoặc có dòng chú thích bên trong)")));
+            } else if done == 0 {
+                kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Request không có body để định dạng."));
+            }
+        }
+        if toggle {
+            let (s, e) = (self.r_sel.0.min(self.r_sel.1), self.r_sel.0.max(self.r_sel.1));
+            let (la, lb) = comment_lines(&self.r_text, s, e);
+            let old_end = line_end(&self.r_text, la);
+            self.r_text = toggle_comment(&self.r_text, la, lb);
+            let (a, b) = (line_start(&self.r_text, la), line_end(&self.r_text, lb));
+            // A plain cursor stays where it was in its line's text (moved by the added / removed `# `).
+            let (a, b) = if s == e {
+                let c = (s + line_end(&self.r_text, la)).saturating_sub(old_end).max(a);
+                (c, c)
+            } else {
+                (a, b)
+            };
+            self.r_cursor = b;
+            self.r_sel = (a, b);
+            set_selection(ctx, id, a, b);
+            self.r_dirty = Some(std::time::Instant::now());
+        }
+        if let Some(down) = jump {
+            if let Some(l) = request_jump(&reqs, line_of(&self.r_text, self.r_cursor), down) {
+                let at = line_start(&self.r_text, l);
+                self.r_cursor = at;
+                self.r_sel = (at, at);
+                set_cursor(ctx, id, at);
+                scroll_to = Some(at);
+            }
+        }
+        if curl {
+            ctx.copy_text(curl_text(&chosen));
+            kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} request dạng cURL", chosen.len())));
+        }
         // Completion words: the DSL, plus the fields of the index named in the path.
         let index = cur.as_ref().map(|c| c.path.trim_start_matches('/').split(['/', '?']).next().unwrap_or("").to_string()).unwrap_or_default();
         let index = if index.starts_with('_') || index.is_empty() { String::new() } else { index };
@@ -4255,14 +4533,6 @@ impl EsView {
         if (send || send_all) && !running {
             self.console_start(ctx, if send_all { reqs.clone() } else { chosen.clone() }, false);
         }
-        if let Some(t) = self.r_dirty {
-            if t.elapsed().as_secs_f32() > 1.5 {
-                console_save(&self.conn, &self.r_text);
-                self.r_dirty = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(1600));
-            }
-        }
         ui.add_space(4.0);
         let avail = ui.available_size();
         let top_down = egui::Layout::top_down(egui::Align::Min);
@@ -4293,6 +4563,11 @@ impl EsView {
                             .min_size(egui::vec2(w, avail.y - 8.0))
                             .desired_width(w)
                             .show(ui);
+                        if let Some(at) = scroll_to {
+                            // Ctrl+↑/↓ brings the request it jumped to into view.
+                            let r = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
+                            ui.scroll_to_rect(r, Some(egui::Align::TOP));
+                        }
                         if let Some(cr) = out.cursor_range {
                             self.r_cursor = cr.primary.index.into();
                             self.r_sel = (cr.primary.index.into(), cr.secondary.index.into());
@@ -4342,7 +4617,7 @@ impl EsView {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép kết quả")).clicked() {
                     ui.ctx().copy_text(match r {
-                        Ok(v) => serde_json::to_string_pretty(&raw(v)).unwrap_or_default(),
+                        Ok(_) => run.pretty.clone(),
                         Err(e) => e.clone(),
                     });
                 }
@@ -4395,12 +4670,12 @@ impl EsView {
                     }
                     grid_ui(ui, p, rs, ("es-rest", "r"), &[], &mut GridOut::default(), None);
                 } else if self.r_tree {
-                    let val = raw(v);
                     egui::ScrollArea::vertical().id_salt("es-r-tree").auto_shrink(false).show(ui, |ui| {
-                        json_root(ui, &TreeOpts { p, open: 1, discover: false }, egui::Id::NULL.with(("es-r-tree", self.r_show)), &val, &mut None);
+                        json_root(ui, &TreeOpts { p, open: 1, discover: false }, egui::Id::NULL.with(("es-r-tree", self.r_show)), &run.shown, &mut None);
                     });
                 } else {
-                    let mut text = serde_json::to_string_pretty(&raw(v)).unwrap_or_default();
+                    // Read-only: a &str buffer can be selected and copied, not edited.
+                    let mut text = run.pretty.as_str();
                     egui::ScrollArea::both().id_salt("es-r-res").auto_shrink(false).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor());
                     });
@@ -5918,6 +6193,58 @@ mod tests {
         assert_eq!(cmp_value(Some(&cat), "health"), "green");
         assert_eq!(cmp_value(Some(&cat), "creation.date.string"), "2024-01-02 03:04");
         assert_eq!(cmp_value(None, "health"), "-");
+    }
+
+    #[test]
+    fn console_format_keeps_key_order() {
+        assert_eq!(json_layout(r#"{"b":1,"a":[1,2],"e":{}}"#, true).unwrap(), "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ],\n  \"e\": {}\n}");
+        assert_eq!(json_layout(r#"{ "a" : [ 1 , 2 ], "s": "x, {y}: [z]" }"#, false).unwrap(), r#"{"a":[1,2],"s":"x, {y}: [z]"}"#);
+        assert_eq!(json_layout(r#"{"q":"a \"b\" c"}"#, false).unwrap(), r#"{"q":"a \"b\" c"}"#);
+        assert_eq!(json_layout("{ ", true), None);
+        // NDJSON (_bulk): one compact value per line.
+        assert_eq!(format_body("{ \"index\": {} }\n\n{ \"x\": 1 }").unwrap(), "{\"index\":{}}\n{\"x\":1}");
+        assert_eq!(format_body("{ \"x\": "), None);
+        let t = "GET /a\n\nPOST /b\n{\"q\":1}\n\nGET /c";
+        let r = console_requests(t);
+        assert_eq!(format_request(t, &r[1]).unwrap(), "GET /a\n\nPOST /b\n{\n  \"q\": 1\n}\n\nGET /c");
+        assert_eq!(format_request(t, &r[0]), None);
+        // A comment inside the body would be lost: not formatted.
+        let t = "POST /b\n{\n# keep\n\"q\": 1 }";
+        assert_eq!(format_request(t, &console_requests(t)[0]), None);
+    }
+
+    #[test]
+    fn console_comment_toggle() {
+        let t = "GET /a\n  {\n\n  }";
+        let c = toggle_comment(t, 0, 3);
+        assert_eq!(c, "# GET /a\n  # {\n\n  # }");
+        assert_eq!(toggle_comment(&c, 3, 0), t);
+        assert_eq!(toggle_comment("// x\ny", 0, 0), "x\ny");
+        // A commented request line is no request any more.
+        assert!(console_requests(&c).is_empty());
+        assert_eq!(toggle_comment("a", 0, 9), "# a");
+        let t = "ab\ncd\nef";
+        assert_eq!(comment_lines(t, 0, 3), (0, 0));
+        assert_eq!(comment_lines(t, 0, 4), (0, 1));
+        assert_eq!(comment_lines(t, 4, 4), (1, 1));
+        assert_eq!((line_end(t, 0), line_end(t, 1), line_end(t, 2)), (2, 5, 8));
+    }
+
+    #[test]
+    fn console_jump_and_curl() {
+        let t = "GET /a\n\nGET /b\n{}\nGET /c";
+        let r = console_requests(t);
+        assert_eq!(request_jump(&r, 3, true), Some(4));
+        assert_eq!(request_jump(&r, 3, false), Some(2));
+        assert_eq!(request_jump(&r, 0, false), None);
+        assert_eq!(request_jump(&r, 4, true), None);
+        let t = "GET /a\nPOST /b\n{\"q\":\"it's\"}\nHEAD /x\nPOST /_bulk\n{\"index\":{}}\n{\"a\":1}";
+        let c = curl_text(&console_requests(t));
+        let parts: Vec<&str> = c.split("\n\n").collect();
+        assert_eq!(parts[0], "curl -X GET \"$ES_URL/a\"");
+        assert_eq!(parts[1], "curl -X POST \"$ES_URL/b\" -H 'Content-Type: application/json' -d '{\"q\":\"it'\''s\"}'");
+        assert_eq!(parts[2], "curl -I \"$ES_URL/x\"");
+        assert!(parts[3].starts_with("curl -X POST \"$ES_URL/_bulk\" -H 'Content-Type: application/x-ndjson' --data-binary '{\"index\":{}}\n{\"a\":1}\n'"));
     }
 
     #[test]
