@@ -325,7 +325,8 @@ fn bash_hook_file() -> Option<String> {
     let p = devsuite_server::default_data_dir().join("bash-integration.sh");
     let text = bash_hook_text();
     if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
-        std::fs::write(&p, text).ok()?;
+        // Atomic: a shell starting in another tab never reads a half-written rc file.
+        crate::theme::write_atomic(&p, &text).ok()?;
     }
     Some(p.to_string_lossy().replace('\\', "/"))
 }
@@ -740,14 +741,22 @@ impl Session {
     }
 
     fn paste(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let bracketed = self.parser.lock().unwrap().screen().bracketed_paste();
-        if bracketed {
-            self.send(b"\x1b[200~");
-        }
-        self.send(text.as_bytes());
-        if bracketed {
-            self.send(b"\x1b[201~");
+        self.send(&paste_payload(text, bracketed));
+    }
+
+    /// Closing this tab asks first (see close_needs_confirm).
+    fn busy(&self) -> bool {
+        let running = self.parser.lock().unwrap().callbacks().blocks.last().is_some_and(Block::running);
+        close_needs_confirm(self.profile.id, self.done.load(Ordering::SeqCst), running)
+    }
+
+    /// What runs in this tab, for the close confirmation: the command, else the session.
+    fn busy_what(&self) -> String {
+        let g = self.parser.lock().unwrap();
+        match g.callbacks().blocks.last().filter(|b| b.running()) {
+            Some(b) if !b.cmd.is_empty() => b.cmd.clone(),
+            _ => self.profile.name.clone(),
         }
     }
 
@@ -1125,6 +1134,20 @@ pub struct Terminal {
     prof_ed: Option<ProfileEditor>,
     /// The frame this terminal was last drawn in (+1, 0 = never), read by the pty readers.
     drawn: Arc<AtomicU64>,
+    /// Tabs waiting for the user's yes before they close (one of them is busy).
+    close_ask: Option<Vec<u64>>,
+    /// Tabs closed lately, newest last, for "Reopen closed tab".
+    closed: Vec<ClosedTab>,
+    /// A saved SSH connection waiting for "Xoá" to be pressed again: its index.
+    ssh_del_ask: Option<usize>,
+}
+
+/// A closed tab as it can be opened again.
+struct ClosedTab {
+    profile: Profile,
+    dir: PathBuf,
+    name: Option<String>,
+    color: Option<usize>,
 }
 
 /// A multi-line paste held back until the user confirms it.
@@ -1194,7 +1217,8 @@ fn ssh_config_hosts() -> Vec<String> {
         let mut it = l.splitn(2, |c: char| c.is_whitespace() || c == '=');
         if it.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
             for h in it.next().unwrap_or("").split_whitespace() {
-                if !h.contains(['*', '?', '!']) && !v.iter().any(|x| x == h) {
+                // A name starting with '-' would reach ssh as an option: never offered.
+                if !h.contains(['*', '?', '!']) && ssh_target_problem(h).is_none() && !v.iter().any(|x| x == h) {
                     v.push(h.to_string());
                 }
             }
@@ -1300,6 +1324,9 @@ impl Terminal {
             restored: false,
             prof_ed: std::env::var_os("DEVSUITE_NATIVE_TERM_PROFILES").map(|_| ProfileEditor::default()),
             drawn: Arc::new(AtomicU64::new(0)),
+            close_ask: None,
+            closed: vec![],
+            ssh_del_ask: None,
         }
     }
 
@@ -1332,7 +1359,20 @@ impl Terminal {
         }
         // Read, change that one thing, write: the Terminal tab and Code's panel each loaded
         // font and profile at their start and must not write them back over the other's change.
-        let mut s = read_saved().unwrap_or_else(|| Saved { font: self.font, profile: self.default_profile.clone(), ssh: vec![], colors: colors(), snippets: vec![], custom: vec![], paste_warn: true, restore: true, tabs: vec![], active_tab: 0 });
+        // No file, or one that does not parse: start from everything in memory (never from empty
+        // lists, which would wipe the SSH connections, snippets and profiles), and keep a copy of
+        // a broken file before it is replaced.
+        let path = saved_path();
+        let mut s = match std::fs::read_to_string(&path) {
+            Ok(t) => match serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+                    self.current_saved()
+                }
+            },
+            Err(_) => self.current_saved(),
+        };
         match what {
             Changed::Font => s.font = self.font,
             Changed::Profile => s.profile = self.default_profile.clone(),
@@ -1349,6 +1389,151 @@ impl Terminal {
         }
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
+        }
+    }
+
+    /// Every setting as this instance holds it now.
+    fn current_saved(&self) -> Saved {
+        Saved {
+            font: self.font,
+            profile: self.default_profile.clone(),
+            ssh: ssh_cell().lock().unwrap().clone(),
+            colors: colors(),
+            snippets: snippets_cell().lock().unwrap().clone(),
+            custom: custom_cell().lock().unwrap().clone(),
+            paste_warn: self.paste_warn,
+            restore: self.restore,
+            tabs: self.saved_tabs.clone(),
+            active_tab: self.saved_active,
+        }
+    }
+
+    /// Closes the tabs `ids`, asking first when one of them is busy (a running command, a live
+    /// SSH or AI session).
+    fn request_close(&mut self, ids: Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.tabs.iter().any(|t| ids.contains(&t.id) && t.busy()) {
+            self.close_ask = Some(ids);
+        } else {
+            self.close_ids(&ids);
+        }
+    }
+
+    /// Closes the tabs `ids` now; the active tab stays the same one when it is not closed.
+    /// Each is remembered for "Reopen closed tab".
+    fn close_ids(&mut self, ids: &[u64]) {
+        let order: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let active = active_after_close(&order, self.active, ids);
+        let mut kept = vec![];
+        for t in std::mem::take(&mut self.tabs) {
+            if ids.contains(&t.id) {
+                self.closed.push(ClosedTab { profile: t.profile.clone(), dir: t.cur_dir(), name: t.name.clone(), color: t.color });
+                if self.closed.len() > 10 {
+                    self.closed.remove(0);
+                }
+            } else {
+                kept.push(t);
+            }
+        }
+        self.tabs = kept;
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+        if self.rename.as_ref().is_some_and(|r| ids.contains(&r.0)) {
+            self.rename = None;
+        }
+        if self.tabs.is_empty() {
+            self.closed_all = true;
+        }
+        self.want_focus = true;
+    }
+
+    /// Opens the tab closed last again: its shell, folder, name and colour.
+    fn reopen_closed(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.closed.pop() else { return };
+        let dir = if c.dir.is_dir() { c.dir.clone() } else { Self::home() };
+        if self.spawn_profile(ctx, c.profile.clone(), dir) {
+            if let Some(t) = self.tabs.last_mut() {
+                t.name = c.name;
+                t.color = c.color;
+            }
+        } else {
+            self.closed.push(c);
+        }
+    }
+
+    /// Moves tab `i` one place left (`-1`) or right (1); the active tab stays the same one.
+    fn move_tab(&mut self, i: usize, step: i32) {
+        let j = i as i64 + step as i64;
+        if i >= self.tabs.len() || j < 0 || j as usize >= self.tabs.len() {
+            return;
+        }
+        let act = self.tabs.get(self.active).map(|t| t.id);
+        self.tabs.swap(i, j as usize);
+        if let Some(a) = act.and_then(|a| self.tabs.iter().position(|t| t.id == a)) {
+            self.active = a;
+        }
+    }
+
+    /// The close confirmation: which tabs are busy and with what.
+    fn close_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(ids) = self.close_ask.clone() else { return };
+        let busy: Vec<(String, String)> = self.tabs.iter().filter(|t| ids.contains(&t.id) && t.busy()).map(|t| (t.title(), t.busy_what())).collect();
+        let n = self.tabs.iter().filter(|t| ids.contains(&t.id)).count();
+        if n == 0 {
+            // The tabs went away meanwhile (their shell restarted, Code closed them): nothing to ask.
+            self.close_ask = None;
+            return;
+        }
+        let mut act = 0; // 1 close, 2 cancel
+        let r = egui::Modal::new(egui::Id::NULL.with("term-close-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 16.0, WARN_AMBER);
+                let title = if n > 1 { crate::i18n::tf(format!("Đóng {n} tab?")) } else { crate::i18n::t("Đóng tab?").to_string() };
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.label(RichText::new(crate::i18n::t("Những tab này vẫn đang chạy — đóng sẽ dừng lệnh hoặc ngắt phiên:")).size(12.0).color(p.fg3));
+            ui.add_space(8.0);
+            egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (title, what) in &busy {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).family(crate::theme::semibold()).color(p.fg));
+                            let w = ui.available_width();
+                            let what = crate::kit::elide(ui, what, w, 12.0);
+                            ui.label(RichText::new(what).monospace().size(12.0).color(p.fg2));
+                        });
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if crate::kit::danger_btn(ui, p, "x", crate::i18n::t("Đóng tab")).clicked() {
+                    act = 1;
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    act = 2;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(crate::i18n::t("Esc huỷ")).size(11.5).color(p.fg3));
+                });
+            });
+        });
+        if r.should_close() && act == 0 {
+            act = 2;
+        }
+        match act {
+            1 => {
+                self.close_ask = None;
+                self.close_ids(&ids);
+            }
+            2 => {
+                self.close_ask = None;
+                self.want_focus = true;
+            }
+            _ => {}
         }
     }
 
@@ -1377,6 +1562,11 @@ impl Terminal {
     /// Opens an ssh session in a new tab (from the Linux tool). The password, if any, is typed
     /// by the user in the terminal.
     pub fn open_ssh(&mut self, ctx: &egui::Context, title: String, args: Vec<String>) {
+        // The target (last argument) must never be read by ssh as an option.
+        if let Some(why) = args.last().and_then(|t| ssh_target_problem(t)) {
+            crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t(why));
+            return;
+        }
         let exe = on_path("ssh.exe").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| {
             PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\OpenSSH\ssh.exe").to_string_lossy().into_owned()
         });
@@ -1482,6 +1672,7 @@ impl Terminal {
         let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.toolbar(ui, p, &ctx);
         ui.spacing_mut().item_spacing.y = gap;
+        self.close_ui(&ctx, p);
         self.track_tabs();
         self.drops(ui, p, &ctx);
         if let Some(e) = &self.error {
@@ -1619,6 +1810,8 @@ impl Terminal {
         let mut open: Option<String> = None;
         let list = self.profile_list();
         let default_name = list.iter().find(|pr| pr.key == self.default_profile).map(|pr| pr.name.clone()).unwrap_or_default();
+        let mut reopen = false;
+        let last_closed = self.closed.last().map(|c| c.name.clone().unwrap_or_else(|| c.profile.name.clone()));
         let others: Vec<(String, String)> = list.iter().filter(|pr| pr.key != self.default_profile).map(|pr| (pr.key.clone(), pr.name.clone())).collect();
         crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Không có terminal nào đang mở")).size(16.0).family(crate::theme::semibold()).color(p.fg), crate::i18n::t("Mở một shell mới để bắt đầu (Ctrl+Shift+T)."), |ui| {
             if ui.add(crate::kit::primary(crate::i18n::tf(format!("Mở {default_name}")), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
@@ -1637,10 +1830,18 @@ impl Terminal {
                     }
                 });
             }
+            if let Some(last) = &last_closed {
+                ui.add_space(8.0);
+                if crate::kit::btn(ui, p, "history", &crate::i18n::tf(format!("Mở lại tab vừa đóng: {last}"))).clicked() {
+                    reopen = true;
+                }
+            }
         });
         if let Some(id) = open {
             let dir = self.embedded.clone().unwrap_or_else(Self::home);
             self.new_tab(ctx, &id, dir);
+        } else if reopen {
+            self.reopen_closed(ctx);
         }
     }
 
@@ -1664,7 +1865,7 @@ impl Terminal {
         let mut sent: Vec<Sent> = vec![];
         let mut held: Option<String> = None;
         let warn = self.paste_warn;
-        let modal = self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some();
+        let modal = self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() || self.close_ask.is_some();
         let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
         let broadcast = self.broadcast;
         let ctx = ctx.clone();
@@ -1853,13 +2054,15 @@ impl Terminal {
             }
             // Draw.
             let mut block_act = None;
+            let mut to_bottom = false;
             let done = t.done.load(Ordering::SeqCst);
             let sel = t.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
             {
                 let guard = t.parser.lock().unwrap();
                 let s = guard.screen();
                 draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, p.sel);
-                if let Some((f, re)) = self.find.as_ref().filter(|f| !f.hits.is_empty()).and_then(|f| Some((f, f.re.as_ref()?))) {
+                // The matches are the active tab's: never drawn over the other half of a split.
+                if let Some((f, re)) = self.find.as_ref().filter(|f| !f.hits.is_empty() && idx == self.active).and_then(|f| Some((f, f.re.as_ref()?))) {
                     // Highlight the matches on screen; the current line's stronger.
                     let first = line_of_top(s);
                     let (rows_n, cols_n) = s.size();
@@ -1899,13 +2102,20 @@ impl Terminal {
                     }
                 }
                 if s.scrollback() > 0 {
-                    let label = crate::i18n::tf(format!("↑ lùi {} dòng", s.scrollback()));
+                    // Scrolled back: a pill that says how far, and a click on it goes to the end.
+                    let label = crate::i18n::tf(format!("↑ lùi {} dòng · bấm để về cuối", s.scrollback()));
                     let at = egui::pos2(rect.right() - 16.0, rect.top() + 12.0);
                     let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), Color32::WHITE);
                     let r = egui::Rect::from_min_size(at - egui::vec2(galley.size().x + 16.0, 0.0), galley.size() + egui::vec2(16.0, 8.0));
-                    ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(170));
+                    let pr = ui.interact(r, egui::Id::NULL.with(("term-sb-pill", t.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Về cuối (Ctrl+Shift+End)"));
+                    ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(if pr.hovered() { 210 } else { 170 }));
                     ui.painter().galley(r.min + egui::vec2(8.0, 4.0), galley, Color32::WHITE);
+                    to_bottom = pr.clicked();
                 }
+            }
+            if to_bottom {
+                scroll_to_bottom(t);
+                resp.request_focus();
             }
             // Links: URLs and file paths (path:line:col) under the pointer; Ctrl+click opens.
             if let Some(h) = ui.input(|i| i.pointer.hover_pos()).filter(|h| area.contains(*h)) {
@@ -2117,7 +2327,14 @@ impl Terminal {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         /// Space under the tabs, which the active tab is drawn through.
         const STRIP_BOTTOM: i8 = 6;
-        let mut close = None;
+        // Tabs to close (ids): this one, the others, the ones to its right.
+        let mut close: Option<Vec<u64>> = None;
+        let mut moved: Option<(usize, i32)> = None;
+        let mut dup: Option<usize> = None;
+        let mut reopen = false;
+        let n_tabs = self.tabs.len();
+        let all_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let n_closed = self.closed.len();
         let mut new: Option<String> = None;
         let mut launch: Option<(&str, &str)> = None;
         let (mut ssh_open, mut ssh_edit, mut ssh_del) = (None::<(String, Vec<String>)>, None, None::<usize>);
@@ -2256,9 +2473,34 @@ impl Terminal {
                             self.export = Some(t.id);
                             ui.close();
                         }
+                        if ui.button(crate::i18n::t("Nhân bản tab")).clicked() {
+                            dup = Some(i);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(i > 0, egui::Button::new(crate::i18n::t("Chuyển sang trái"))).clicked() {
+                            moved = Some((i, -1));
+                            ui.close();
+                        }
+                        if ui.add_enabled(i + 1 < n_tabs, egui::Button::new(crate::i18n::t("Chuyển sang phải"))).clicked() {
+                            moved = Some((i, 1));
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button(crate::i18n::t("Đóng tab")).clicked() {
-                            close = Some(i);
+                            close = Some(vec![t.id]);
+                            ui.close();
+                        }
+                        if ui.add_enabled(n_tabs > 1, egui::Button::new(crate::i18n::t("Đóng các tab khác"))).clicked() {
+                            close = Some(all_ids.iter().copied().filter(|x| *x != t.id).collect());
+                            ui.close();
+                        }
+                        if ui.add_enabled(i + 1 < n_tabs, egui::Button::new(crate::i18n::t("Đóng các tab bên phải"))).clicked() {
+                            close = Some(all_ids[i + 1..].to_vec());
+                            ui.close();
+                        }
+                        if ui.add_enabled(n_closed > 0, egui::Button::new(crate::i18n::t("Mở lại tab vừa đóng"))).clicked() {
+                            reopen = true;
                             ui.close();
                         }
                     });
@@ -2267,7 +2509,7 @@ impl Terminal {
                         self.want_focus = true;
                     }
                     if b.middle_clicked() {
-                        close = Some(i);
+                        close = Some(vec![t.id]);
                     }
                     let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, rect.center().y), egui::vec2(18.0, 18.0));
                     let xb = ui.interact(xr, egui::Id::NULL.with(("term-close", t.id)), egui::Sense::click());
@@ -2281,7 +2523,7 @@ impl Terminal {
                         crate::icons::paint(ui, xr.shrink(2.0), "bell", 12.0, WARN_AMBER);
                     }
                     if xb.on_hover_text(crate::i18n::t("Đóng tab (Ctrl+Shift+W)")).clicked() {
-                        close = Some(i);
+                        close = Some(vec![t.id]);
                     }
                 }
                 ui.add_space(4.0);
@@ -2309,7 +2551,12 @@ impl Terminal {
                     for (i, h) in hosts.iter().enumerate() {
                         let b = ui.button(format!("{}  ·  {}", h.name, h.target));
                         if b.clicked() {
-                            ssh_open = Some((h.name.clone(), h.args()));
+                            if ssh_target_problem(&h.target).is_some() {
+                                // A target saved before the check: fix it first, never run it.
+                                ssh_edit = Some((Some(i), h.clone()));
+                            } else {
+                                ssh_open = Some((h.name.clone(), h.args()));
+                            }
                             ui.close();
                         }
                         b.context_menu(|ui| {
@@ -2317,9 +2564,15 @@ impl Terminal {
                                 ssh_edit = Some((Some(i), h.clone()));
                                 ui.close();
                             }
-                            if ui.button(crate::i18n::t("Xoá")).clicked() {
-                                ssh_del = Some(i);
-                                ui.close();
+                            // Deleting asks once more: the second press removes it.
+                            if self.ssh_del_ask == Some(i) {
+                                if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Bấm lần nữa để xoá")).clicked() {
+                                    ssh_del = Some(i);
+                                    self.ssh_del_ask = None;
+                                    ui.close();
+                                }
+                            } else if ui.button(crate::i18n::t("Xoá")).clicked() {
+                                self.ssh_del_ask = Some(i);
                             }
                         });
                     }
@@ -2360,7 +2613,7 @@ impl Terminal {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() {
-                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
+                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -2546,8 +2799,18 @@ impl Terminal {
             self.want_focus = true;
         }
         let close_key = self.embedded.is_none() && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::W));
-        if close_key && !self.tabs.is_empty() {
-            close = Some(self.active);
+        if close_key && self.close_ask.is_none() {
+            if let Some(t) = self.tabs.get(self.active) {
+                close = Some(vec![t.id]);
+            }
+        }
+        // Ctrl+Tab / Ctrl+Shift+Tab: the next / previous tab (taken before the shell sees a Tab).
+        if self.embedded.is_none() && self.tabs.len() > 1 && self.close_ask.is_none() {
+            let (back, fwd) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab), i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)));
+            if back || fwd {
+                self.active = cycle_tab(self.active, self.tabs.len(), if back { -1 } else { 1 });
+                self.want_focus = true;
+            }
         }
         let (shift_t, zoom_in, zoom_out, zoom_reset) = ui.input(|i| {
             let cs = i.modifiers.ctrl && i.modifiers.shift;
@@ -2566,12 +2829,25 @@ impl Terminal {
                 self.persist(Changed::Font);
             }
         }
-        if let Some(i) = close {
-            self.tabs.remove(i);
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
-            if self.tabs.is_empty() {
-                self.closed_all = true;
+        if let Some((i, step)) = moved {
+            self.move_tab(i, step);
+        }
+        if let Some(i) = dup {
+            // Same shell, same folder, same colour; the name stays with the original.
+            if let Some(t) = self.tabs.get(i) {
+                let (prof, dir, color) = (t.profile.clone(), t.cur_dir(), t.color);
+                if self.spawn_profile(ctx, prof, dir) {
+                    if let Some(n) = self.tabs.last_mut() {
+                        n.color = color;
+                    }
+                }
             }
+        }
+        if reopen {
+            self.reopen_closed(ctx);
+        }
+        if let Some(ids) = close {
+            self.request_close(ids);
         }
         if let Some((id, c)) = recolor {
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -2657,8 +2933,13 @@ impl Terminal {
             });
             ui.add_space(6.0);
             ui.label(RichText::new(crate::i18n::t("Mật khẩu (nếu có) bạn gõ trong terminal khi ssh hỏi — DevSuite không lưu mật khẩu.")).size(12.0).color(p.fg3));
+            let problem = ssh_target_problem(&h.target);
+            if let Some(why) = problem {
+                ui.add_space(4.0);
+                ui.label(RichText::new(crate::i18n::t(why)).size(12.0).color(FAIL_RED));
+            }
             ui.add_space(10.0);
-            let ok = !h.target.trim().is_empty();
+            let ok = !h.target.trim().is_empty() && problem.is_none();
             ui.horizontal(|ui| {
                 if ui.add_enabled(ok, egui::Button::new(RichText::new(crate::i18n::t("Lưu & kết nối")).color(Color32::WHITE)).fill(p.accent)).clicked() {
                     act = 2;
@@ -2714,7 +2995,7 @@ impl Terminal {
     /// Files dragged onto the Terminal tab: a folder opens a new tab there, a file's path is typed
     /// at the prompt, quoted for the shell (never run: no Enter).
     fn drops(&mut self, ui: &egui::Ui, p: &Palette, ctx: &egui::Context) {
-        if self.embedded.is_some() || self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() {
+        if self.embedded.is_some() || self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() || self.close_ask.is_some() {
             return;
         }
         let (hover, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()));
@@ -3689,6 +3970,61 @@ fn tab_name(text: &str) -> Option<String> {
     let t: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let t: String = t.chars().take(40).collect();
     (!t.is_empty()).then_some(t)
+}
+
+/// What a paste sends: line breaks as Enter (CR) and, inside bracketed-paste markers, no ESC at
+/// all, so pasted text cannot end the paste early ("ESC[201~") and run the rest as typed keys.
+fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return text.into_bytes();
+    }
+    let mut out = b"\x1b[200~".to_vec();
+    out.extend(text.bytes().filter(|&b| b != 0x1b));
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+/// Whether closing a tab asks first: a command is running in it, or it is a live SSH or AI
+/// session (closing ends the remote session or the agent's work).
+fn close_needs_confirm(profile_id: &str, done: bool, running: bool) -> bool {
+    !done && (running || matches!(profile_id, "ssh" | "agent"))
+}
+
+/// The active tab after closing the tabs `closed` (ids) out of `ids` (in order): the same tab
+/// when it stays open, else the one that took its place (the last one at the end).
+fn active_after_close(ids: &[u64], active: usize, closed: &[u64]) -> usize {
+    let left: Vec<u64> = ids.iter().copied().filter(|i| !closed.contains(i)).collect();
+    if left.is_empty() {
+        return 0;
+    }
+    if let Some(pos) = ids.get(active).and_then(|a| left.iter().position(|x| x == a)) {
+        return pos;
+    }
+    // The tabs before the active one that are still open: the next open tab sits right there.
+    let before = ids.iter().take(active).filter(|i| !closed.contains(i)).count();
+    before.min(left.len() - 1)
+}
+
+/// The tab index after Ctrl+Tab (`step` 1) or Ctrl+Shift+Tab (-1), wrapping around.
+fn cycle_tab(active: usize, len: usize, step: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (active as i64 + step as i64).rem_euclid(len as i64) as usize
+}
+
+/// What is wrong with an SSH target (user@host), if anything. A leading "-" would be read by
+/// ssh as an option (-oProxyCommand=… runs a local program), a space as a second argument.
+fn ssh_target_problem(target: &str) -> Option<&'static str> {
+    let t = target.trim();
+    if t.starts_with('-') {
+        Some("Máy không được bắt đầu bằng dấu -")
+    } else if t.chars().any(char::is_whitespace) {
+        Some("Máy không được chứa dấu cách")
+    } else {
+        None
+    }
 }
 
 /// A network path (\\host\… or //host/…) that is not a WSL distro's. Program output can name
@@ -4899,5 +5235,57 @@ mod tests {
         assert!(pulses(std::time::Duration::from_millis(500), true));
         assert!(!pulses(std::time::Duration::from_secs(4), true));
         assert!(!pulses(std::time::Duration::from_millis(500), false));
+    }
+
+    #[test]
+    fn paste_cannot_end_bracketed_mode_early() {
+        assert_eq!(paste_payload("a\r\nb\nc", false), b"a\rb\rc".to_vec());
+        // An ESC inside the paste is dropped: "ESC[201~" in the text cannot end the paste.
+        let out = paste_payload("x\x1b[201~rm -rf /\n", true);
+        assert!(out.starts_with(b"\x1b[200~") && out.ends_with(b"\x1b[201~"));
+        let inner = &out[6..out.len() - 6];
+        assert_eq!(inner, b"x[201~rm -rf /\r");
+        assert!(!inner.contains(&0x1b));
+    }
+
+    #[test]
+    fn closing_asks_only_when_busy() {
+        assert!(!close_needs_confirm("pwsh", false, false));
+        assert!(close_needs_confirm("pwsh", false, true));
+        assert!(close_needs_confirm("ssh", false, false) && close_needs_confirm("agent", false, false));
+        // An exited session never asks.
+        assert!(!close_needs_confirm("ssh", true, false) && !close_needs_confirm("pwsh", true, true));
+    }
+
+    #[test]
+    fn active_tab_after_closing() {
+        let ids = [1, 2, 3, 4];
+        // The active tab stays open: it stays active, at its new place.
+        assert_eq!(active_after_close(&ids, 2, &[1]), 1);
+        assert_eq!(active_after_close(&ids, 0, &[3, 4]), 0);
+        // The active one closes: the next tab takes its place, the last one at the end.
+        assert_eq!(active_after_close(&ids, 1, &[2]), 1);
+        assert_eq!(active_after_close(&ids, 3, &[4]), 2);
+        assert_eq!(active_after_close(&ids, 1, &[2, 3, 4]), 0);
+        assert_eq!(active_after_close(&ids, 0, &[1, 2, 3, 4]), 0);
+        // An out-of-range active index never panics.
+        assert_eq!(active_after_close(&ids, 9, &[1]), 2);
+    }
+
+    #[test]
+    fn tab_cycling_wraps() {
+        assert_eq!(cycle_tab(0, 3, 1), 1);
+        assert_eq!(cycle_tab(2, 3, 1), 0);
+        assert_eq!(cycle_tab(0, 3, -1), 2);
+        assert_eq!(cycle_tab(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn ssh_targets_never_read_as_options() {
+        assert!(ssh_target_problem("user@10.0.0.5").is_none());
+        assert!(ssh_target_problem("  web-1 ").is_none());
+        assert!(ssh_target_problem("-oProxyCommand=calc").is_some());
+        assert!(ssh_target_problem(" -p").is_some());
+        assert!(ssh_target_problem("user@host rm").is_some());
     }
 }
