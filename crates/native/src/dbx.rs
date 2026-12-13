@@ -45,8 +45,9 @@ pub fn set_env(conn: &str, env: &str) {
     } else {
         m.insert(conn.to_string(), env.to_string());
     }
+    // Atomic: a crash mid-write must not lose which connections are production.
     if let (true, Ok(t)) = (can_write(), serde_json::to_string_pretty(&*m)) {
-        let _ = std::fs::write(env_path(), t);
+        let _ = crate::theme::write_atomic(&env_path(), &t);
     }
 }
 
@@ -761,6 +762,77 @@ pub fn insert_snippet(text: &mut String, at: usize, to: usize, snippet: &str) ->
     let end = a + ins.chars().count() - usize::from(after);
     *text = chars[..a].iter().copied().chain(ins.chars()).chain(chars[b..].iter().copied()).collect();
     end
+}
+
+/// Ctrl+/ in the query editor: comments out with `-- ` the lines that the selection `[a, b)` (char
+/// indexes; a cursor when equal) touches, or uncomments them when every non-blank one already is.
+/// Returns the new text and the new selection: the cursor stays on its text, a selection covers
+/// the whole lines.
+pub fn toggle_comment(text: &str, a: usize, b: usize) -> (String, (usize, usize)) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let (a, b) = (a.min(b).min(n), a.max(b).min(n));
+    // Line starts (char indexes).
+    let mut starts = vec![0];
+    starts.extend(chars.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1));
+    let line_of = |k: usize| starts.iter().rposition(|s| *s <= k).unwrap_or(0);
+    let first = line_of(a);
+    // A selection ending at the start of a line does not take that line.
+    let last = if b > a && starts.contains(&b) && line_of(b) > first { line_of(b) - 1 } else { line_of(b) };
+    let line = |l: usize| -> &[char] {
+        let s = starts[l];
+        let e = starts.get(l + 1).map_or(n, |x| x - 1);
+        &chars[s..e]
+    };
+    let body = |l: &[char]| -> usize { l.iter().take_while(|c| **c == ' ' || **c == '\t').count() };
+    let commented = |l: &[char]| l[body(l)..].starts_with(&['-', '-']);
+    let lines: Vec<usize> = (first..=last).collect();
+    let filled: Vec<usize> = lines.iter().copied().filter(|l| line(*l).iter().any(|c| !c.is_whitespace())).collect();
+    let remove = !filled.is_empty() && filled.iter().all(|l| commented(line(*l)));
+    let mut out = String::with_capacity(text.len() + 3 * lines.len());
+    let mut cursor_shift: isize = 0;
+    let cur_line = line_of(a);
+    let mut new_first_start = 0;
+    let mut new_last_end = 0;
+    for l in 0..starts.len() {
+        let src = line(l);
+        if l == first {
+            new_first_start = out.chars().count();
+        }
+        if (first..=last).contains(&l) && (remove || !src.iter().all(|c| c.is_whitespace()) || lines.len() == 1) {
+            if remove {
+                let k = body(src);
+                if commented(src) {
+                    let drop = if src.get(k + 2) == Some(&' ') { 3 } else { 2 };
+                    out.extend(src[..k].iter());
+                    out.extend(src[k + drop..].iter());
+                    if l == cur_line {
+                        // The cursor inside the removed marker goes to where it was.
+                        let col = a - starts[l];
+                        cursor_shift = if col >= k + drop { -(drop as isize) } else if col > k { -((col - k) as isize) } else { 0 };
+                    }
+                } else {
+                    out.extend(src.iter());
+                }
+            } else {
+                out.push_str("-- ");
+                out.extend(src.iter());
+                if l == cur_line {
+                    cursor_shift = 3;
+                }
+            }
+        } else {
+            out.extend(src.iter());
+        }
+        if l == last {
+            new_last_end = out.chars().count();
+        }
+        if l + 1 < starts.len() {
+            out.push('\n');
+        }
+    }
+    let sel = if a == b { (((a as isize) + cursor_shift).max(0) as usize, ((a as isize) + cursor_shift).max(0) as usize) } else { (new_first_start, new_last_end) };
+    (out, sel)
 }
 
 /// A name for a saved query: its first 40 characters on one line.
@@ -1559,7 +1631,8 @@ pub fn diff(source: &[Value], target: &[Value]) -> Vec<Diff> {
 /// SQL that brings the target closer to the source: CREATE TABLE (from the source's DDL when
 /// Strata has it, else built from the columns), ADD COLUMN and type changes. Nothing is dropped.
 pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
-    let q = |s: &str| if engine == "mysql" || engine == "mariadb" { format!("`{s}`") } else { format!("\"{s}\"") };
+    // Names quoted (and their quote characters doubled) for the target engine.
+    let q = |s: &str| ident(engine, s);
     let mut out = String::new();
     for d in diffs {
         match d {
@@ -2482,6 +2555,38 @@ mod tests {
         // Odd entries are skipped; an empty database is none.
         let odd = serde_json::json!([{ "conn": "a" }, { "conn": "a", "sql": "x", "db": "" }, 5]);
         assert_eq!(buffers_parse(&odd, &["a".to_string()]), vec![Buffer { conn: "a".into(), db: None, title: String::new(), sql: "x".into() }]);
+    }
+
+    #[test]
+    fn comment_toggle() {
+        // A cursor: its line, and the cursor stays on its text.
+        assert_eq!(toggle_comment("select 1\nselect 2", 11, 11), ("select 1\n-- select 2".to_string(), (14, 14)));
+        assert_eq!(toggle_comment("select 1\n-- select 2", 14, 14), ("select 1\nselect 2".to_string(), (11, 11)));
+        // Cursor inside the removed marker: to the start of the text.
+        assert_eq!(toggle_comment("  --x", 3, 3), ("  x".to_string(), (2, 2)));
+        // A selection over lines; blank lines stay blank; the result selects the whole lines.
+        let (t, sel) = toggle_comment("a\n\nb\nc", 0, 4);
+        assert_eq!(t, "-- a\n\n-- b\nc");
+        assert_eq!(sel, (0, 10));
+        assert_eq!(toggle_comment(&t, 0, 10).0, "a\n\nb\nc");
+        // A selection ending at the start of a line does not take that line.
+        assert_eq!(toggle_comment("a\nb", 0, 2).0, "-- a\nb");
+        // Mixed: some lines not commented, so all are commented.
+        assert_eq!(toggle_comment("-- a\nb", 0, 6).0, "-- -- a\n-- b");
+        // Indented comments and `--` without a space come off too.
+        assert_eq!(toggle_comment("  -- a\n\t--b", 0, 11).0, "  a\n\tb");
+        // Empty text, past the end, Vietnamese text (char indexes).
+        assert_eq!(toggle_comment("", 0, 0), ("-- ".to_string(), (3, 3)));
+        assert_eq!(toggle_comment("Hà Nội", 99, 99).0, "-- Hà Nội");
+        assert_eq!(toggle_comment("x\nHà", 3, 3), ("x\n-- Hà".to_string(), (6, 6)));
+    }
+
+    #[test]
+    fn diff_sql_quotes_names() {
+        let src = vec![json!({"table":{"name":"a`b"},"columns":[{"name":"c\"d","data_type":"int"}]})];
+        let d = diff(&src, &[]);
+        assert!(diff_sql("mysql", &src, &d).contains("CREATE TABLE `a``b`"));
+        assert!(diff_sql("postgres", &src, &d).contains("\"c\"\"d\" int"));
     }
 
     #[test]
