@@ -640,6 +640,11 @@ impl Drop for Database {
 }
 
 impl Database {
+
+    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+
     pub fn new(ctx: &egui::Context) -> Self {
         Self {
             conns: vec![],

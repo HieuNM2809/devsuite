@@ -1342,3 +1342,83 @@ mod tests {
         assert!(calls <= 12, "{calls} measurements");
     }
 }
+
+/// What happened to a window from [`popup_window`] this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupEvent {
+    /// Still open.
+    Open,
+    /// The user clicked "back to the main window" (or pressed Ctrl+Alt+P in it).
+    Back,
+    /// The user closed the window (its close button or Alt+F4).
+    Closed,
+}
+
+/// A separate OS window for one piece of a tool (a Toolbox page, a query tab, a terminal tab…),
+/// with the same look as the whole-tool popouts: a 30 px bar with an icon, the title, a "keep on
+/// top" pin and a "back to the main window" button, then `add` fills the rest.
+///
+/// Call it every frame while the piece is popped out, from the tool's `popups` (which `main.rs`
+/// calls every frame even when the tool is hidden), never from inside the tool's normal `ui`.
+/// `key` must be unique and stable for that piece (e.g. `("db-tab", tab_id)`). The window's size,
+/// position and pin are remembered for the session under `key`. Screenshot runs open nothing.
+pub fn popup_window(ctx: &egui::Context, p: &Palette, key: impl std::hash::Hash + std::fmt::Debug, icon: &str, title: &str, mut add: impl FnMut(&mut egui::Ui)) -> PopupEvent {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return PopupEvent::Open;
+    }
+    let id = egui::ViewportId(egui::Id::new(("devsuite-popup", &key)));
+    let mem = egui::Id::new(("devsuite-popup-rect", id));
+    let pin_id = egui::Id::new(("devsuite-popup-pin", id));
+    let top = ctx.data(|d| d.get_temp::<bool>(pin_id)).unwrap_or(false);
+    let mut b = egui::ViewportBuilder::default()
+        .with_title(format!("{title} · DevSuite"))
+        .with_inner_size([760.0, 560.0])
+        .with_min_inner_size([360.0, 240.0])
+        .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
+    if let Some(r) = ctx.data(|d| d.get_temp::<egui::Rect>(mem)) {
+        b = b.with_position(r.min).with_inner_size(r.size());
+    }
+    let title = title.to_string();
+    let p = *p;
+    ctx.show_viewport_immediate(id, b, |ui, _class| {
+        let (closed, outer, inner, min) = ui.ctx().input(|i| (i.viewport().close_requested(), i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().minimized.unwrap_or(false)));
+        if let (Some(o), Some(n), false) = (outer, inner, min) {
+            if n.width() > 100.0 && n.height() > 100.0 {
+                ctx.data_mut(|d| d.insert_temp(mem, egui::Rect::from_min_size(o.min, n.size())));
+            }
+        }
+        let area = ui.max_rect();
+        ui.painter().rect_filled(area, 0.0, p.bg);
+        let head = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), 30.0));
+        ui.painter().rect_filled(head, 0.0, p.panel);
+        ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let mut ev = if closed { PopupEvent::Closed } else { PopupEvent::Open };
+        let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).id_salt(("popup-head", id)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        icons::show(&mut hu, icon, 15.0, p.accent);
+        let room = (hu.available_width() - 70.0).max(40.0);
+        hu.label(RichText::new(elide(&hu, &title, room, 12.5)).size(12.5).family(crate::theme::semibold()).color(p.fg)).on_hover_text(title.as_str());
+        hu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |hu| {
+            hu.spacing_mut().item_spacing.x = 2.0;
+            if icon_btn(hu, &p, "external", &crate::i18n::t("Đưa về cửa sổ chính (Ctrl+Alt+P)")).clicked() {
+                ev = PopupEvent::Back;
+            }
+            let pin_tip = if top { crate::i18n::t("Thôi giữ trên cùng") } else { crate::i18n::t("Luôn ở trên cùng") };
+            let pin = icon_btn(hu, &p, "pin", &pin_tip);
+            if top {
+                hu.painter().circle_filled(pin.rect.right_top() + egui::vec2(-5.0, 5.0), 2.5, p.accent);
+            }
+            if pin.clicked() {
+                ctx.data_mut(|d| d.insert_temp(pin_id, !top));
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::WindowLevel(if top { egui::WindowLevel::Normal } else { egui::WindowLevel::AlwaysOnTop }));
+            }
+        });
+        if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::P)) {
+            ev = PopupEvent::Back;
+        }
+        let body = egui::Rect::from_min_max(egui::pos2(area.min.x, head.bottom()), area.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("popup-body", id)).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(body);
+        add(&mut child);
+        ev
+    })
+}

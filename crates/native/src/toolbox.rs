@@ -256,6 +256,11 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
+
+    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+
     pub fn new() -> Self {
         let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
         let (saved, save_ok): (Saved, bool) = load_settings(&saved_path(), !shot);

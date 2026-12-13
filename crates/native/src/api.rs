@@ -321,6 +321,11 @@ fn blank_request(name: &str) -> Value {
 }
 
 impl Api {
+
+    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+
     pub fn new(ctx: &egui::Context) -> Self {
         let history = crate::apix::load_history();
         if let Some(m) = crate::apix::history_problem() {

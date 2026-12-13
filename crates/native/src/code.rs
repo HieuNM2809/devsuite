@@ -1129,6 +1129,11 @@ fn checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
 const IMG_EXT: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "avif", "tiff"];
 
 impl Code {
+
+    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+
     pub fn new(ctx: &egui::Context) -> Self {
         // The file holds the only copy of unsaved Untitled tabs: one that cannot be read is kept
         // aside (or, when that fails, never written over this run).

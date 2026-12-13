@@ -1326,6 +1326,11 @@ fn match_spans(line: &str, re: &regex::Regex) -> Vec<(usize, usize)> {
 }
 
 impl Terminal {
+
+    /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
+    /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
+    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+
     /// Takes the keyboard on the next frame (after moving to another window).
     pub fn focus(&mut self) {
         self.want_focus = true;
