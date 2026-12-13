@@ -2768,6 +2768,612 @@ pub fn json_to_qs(src: &str, plus: bool) -> Result<String, FmtError> {
     Ok(out)
 }
 
+// ==================== minify (SQL, JSON) ====================
+
+fn write_json_min(v: &J, out: &mut String) {
+    match v {
+        J::Arr(a) => {
+            out.push('[');
+            for (k, x) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                write_json_min(x, out);
+            }
+            out.push(']');
+        }
+        J::Obj(m) => {
+            out.push('{');
+            for (k, (key, x)) in m.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_str(key));
+                out.push(':');
+                write_json_min(x, out);
+            }
+            out.push('}');
+        }
+        other => write_json(other, "", 0, out),
+    }
+}
+
+/// JSON on one line, without any spaces outside strings.
+pub fn to_json_min(v: &J) -> String {
+    let mut out = String::new();
+    write_json_min(v, &mut out);
+    out.push('\n');
+    out
+}
+
+/// SQL on one line: comments dropped (except MySQL /*! */ and optimizer /*+ */ hints), one space
+/// between words, none around brackets, commas, dots and `::`. Keywords follow the case option.
+pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let toks = sql_tokens(&chars, o.dialect)?;
+    let mut out = String::new();
+    let mut prev: Option<&Tk> = None;
+    let cast = |k: &Tk| matches!(k, Tk::Op(s) if s == "::");
+    for (i, tk) in toks.iter().enumerate() {
+        let text = match &tk.k {
+            Tk::LineCom(_) => continue,
+            Tk::BlockCom(c) if !(c.starts_with("/*!") || c.starts_with("/*+")) => continue,
+            Tk::BlockCom(c) => c.clone(),
+            Tk::Word(w) => {
+                let kw = !matches!(prev, Some(Tk::Dot)) && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Dot)) && is_kw(&w.to_lowercase());
+                match (kw, o.case) {
+                    (true, KwCase::Upper) => w.to_uppercase(),
+                    (true, KwCase::Lower) => w.to_lowercase(),
+                    _ => w.clone(),
+                }
+            }
+            Tk::Lit(s) | Tk::Num(s) | Tk::Param(s) | Tk::Op(s) => s.clone(),
+            Tk::Open => "(".into(),
+            Tk::Close => ")".into(),
+            Tk::Comma => ",".into(),
+            Tk::Semi => ";".into(),
+            Tk::Dot => ".".into(),
+        };
+        if let Some(p) = prev {
+            let tight = matches!(p, Tk::Open | Tk::Dot | Tk::Comma | Tk::Semi)
+                || matches!(tk.k, Tk::Close | Tk::Comma | Tk::Semi | Tk::Dot)
+                || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)))
+                || cast(p)
+                || cast(&tk.k);
+            if !tight {
+                out.push(' ');
+            }
+        }
+        out.push_str(&text);
+        prev = Some(&tk.k);
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// ==================== TOML ====================
+
+/// Finds (or makes) the table at `path` under `m`; an array of tables means its last table.
+/// On failure: the key that is not a table.
+fn toml_table<'a>(m: &'a mut Vec<(String, J)>, path: &[String]) -> Result<&'a mut Vec<(String, J)>, String> {
+    let mut cur = m;
+    for k in path {
+        let idx = match cur.iter().position(|(x, _)| x == k) {
+            Some(i) => i,
+            None => {
+                cur.push((k.clone(), J::Obj(Vec::new())));
+                cur.len() - 1
+            }
+        };
+        cur = match &mut cur[idx].1 {
+            J::Obj(o) => o,
+            J::Arr(a) => match a.last_mut() {
+                Some(J::Obj(o)) => o,
+                _ => return Err(k.clone()),
+            },
+            _ => return Err(k.clone()),
+        };
+    }
+    Ok(cur)
+}
+
+struct Tp<'a> {
+    s: &'a [char],
+    i: usize,
+}
+
+impl Tp<'_> {
+    fn err(&self, at: usize, msg: impl Into<String>) -> FmtError {
+        FmtError::at(self.s, at, msg)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+
+    /// Spaces and tabs.
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.i += 1;
+        }
+    }
+
+    /// Whitespace, line breaks and comments (between lines, inside arrays).
+    fn blank(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\n' | '\r' | '\u{feff}') => self.i += 1,
+                Some('#') => {
+                    while self.peek().is_some_and(|c| c != '\n') {
+                        self.i += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// After a key / value pair or a header: an optional comment, then the end of the line.
+    fn end_line(&mut self) -> Result<(), FmtError> {
+        self.ws();
+        if self.peek() == Some('#') {
+            while self.peek().is_some_and(|c| c != '\n') {
+                self.i += 1;
+            }
+        }
+        if self.peek() == Some('\r') && self.s.get(self.i + 1) == Some(&'\n') {
+            self.i += 1;
+        }
+        match self.peek() {
+            None => Ok(()),
+            Some('\n') => {
+                self.i += 1;
+                Ok(())
+            }
+            Some(_) => Err(self.err(self.i, t("Cần xuống dòng sau giá trị"))),
+        }
+    }
+
+    fn simple_key(&mut self) -> Result<String, FmtError> {
+        match self.peek() {
+            Some('"') => self.string(false, true),
+            Some('\'') => self.string(false, false),
+            _ => {
+                let st = self.i;
+                while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                    self.i += 1;
+                }
+                if self.i == st {
+                    return Err(self.err(st, t("Cần tên khóa")));
+                }
+                Ok(s_of(self.s, st, self.i))
+            }
+        }
+    }
+
+    /// A dotted key: a.b."c d".
+    fn key(&mut self) -> Result<Vec<String>, FmtError> {
+        let mut path = Vec::new();
+        loop {
+            self.ws();
+            path.push(self.simple_key()?);
+            self.ws();
+            if self.peek() == Some('.') {
+                self.i += 1;
+                continue;
+            }
+            return Ok(path);
+        }
+    }
+
+    fn hex(&mut self, n: usize, st: usize) -> Result<char, FmtError> {
+        let h = s_of(self.s, self.i, self.i + n);
+        if h.chars().count() != n || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(self.err(st, tf(format!("Mã escape cần {n} chữ số hex"))));
+        }
+        self.i += n;
+        char::from_u32(u32::from_str_radix(&h, 16).unwrap_or(0xfffd)).ok_or_else(|| self.err(st, t("Mã Unicode không hợp lệ")))
+    }
+
+    /// A string at `i` (on its opening quote): basic ("…", escapes) or literal ('…').
+    fn string(&mut self, multi_ok: bool, basic: bool) -> Result<String, FmtError> {
+        let q = if basic { '"' } else { '\'' };
+        let st = self.i;
+        let triple: String = [q, q, q].iter().collect();
+        let multi = multi_ok && starts_at(self.s, self.i, &triple);
+        self.i += if multi { 3 } else { 1 };
+        if multi {
+            // A line break right after the opening quotes is not part of the string.
+            if self.peek() == Some('\r') && self.s.get(self.i + 1) == Some(&'\n') {
+                self.i += 2;
+            } else if self.peek() == Some('\n') {
+                self.i += 1;
+            }
+        }
+        let open_err = || if basic { t("Chuỗi chưa đóng dấu \"") } else { t("Chuỗi chưa đóng dấu '") };
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else { return Err(self.err(st, open_err())) };
+            if c == q {
+                if !multi {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                if starts_at(self.s, self.i, &triple) {
+                    // Up to two quotes right before the closing three belong to the string.
+                    let mut n = 0;
+                    while self.s.get(self.i + n) == Some(&q) && n < 5 {
+                        n += 1;
+                    }
+                    for _ in 3..n {
+                        out.push(q);
+                    }
+                    self.i += n;
+                    return Ok(out);
+                }
+                out.push(q);
+                self.i += 1;
+                continue;
+            }
+            if c == '\n' && !multi {
+                return Err(self.err(st, open_err()));
+            }
+            self.i += 1;
+            if c != '\\' || !basic {
+                out.push(c);
+                continue;
+            }
+            let at = self.i - 1;
+            let Some(e) = self.peek() else { return Err(self.err(st, open_err())) };
+            self.i += 1;
+            match e {
+                'b' => out.push('\u{8}'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'f' => out.push('\u{c}'),
+                'r' => out.push('\r'),
+                'e' => out.push('\u{1b}'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'x' => out.push(self.hex(2, at)?),
+                'u' => out.push(self.hex(4, at)?),
+                'U' => out.push(self.hex(8, at)?),
+                ' ' | '\t' | '\r' | '\n' if multi => {
+                    // A backslash at the end of a line joins it with the next one.
+                    self.i -= 1;
+                    let mut j = self.i;
+                    while matches!(self.s.get(j), Some(' ' | '\t')) {
+                        j += 1;
+                    }
+                    if !matches!(self.s.get(j), Some('\n' | '\r')) {
+                        return Err(self.err(at, t("Escape không hợp lệ \\ ")));
+                    }
+                    while matches!(self.s.get(j), Some(' ' | '\t' | '\n' | '\r')) {
+                        j += 1;
+                    }
+                    self.i = j;
+                }
+                _ => return Err(self.err(at, tf(format!("Escape không hợp lệ \\{e}")))),
+            }
+        }
+    }
+
+    /// A number, a date / time, inf or nan. Dates and times stay text.
+    fn scalar(&mut self) -> Result<J, FmtError> {
+        let st = self.i;
+        let stop = |c: char| c.is_whitespace() || matches!(c, ',' | ']' | '}' | '#');
+        while self.peek().is_some_and(|c| !stop(c)) {
+            self.i += 1;
+        }
+        let mut word = s_of(self.s, st, self.i);
+        let is_date = |w: &str| w.len() >= 10 && w.as_bytes()[4] == b'-' && w.as_bytes()[7] == b'-' && w[..4].bytes().all(|b| b.is_ascii_digit());
+        // "1979-05-27 07:32:00": a space may stand for the "T".
+        if is_date(&word) && word.len() == 10 && self.peek() == Some(' ') && self.s.get(self.i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+            while self.peek().is_some_and(|c| !stop(c)) {
+                self.i += 1;
+            }
+            word = s_of(self.s, st, self.i);
+        }
+        let is_time = |w: &str| w.len() >= 5 && w.as_bytes()[2] == b':' && w[..2].bytes().all(|b| b.is_ascii_digit());
+        if is_date(&word) || is_time(&word) {
+            if word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+' | ' ')) {
+                return Ok(J::Str(word));
+            }
+            return Err(self.err(st, t("Ngày giờ không hợp lệ")));
+        }
+        let bad = || self.err(st, tf(format!("Giá trị không hợp lệ '{word}'")));
+        let body = word.trim_start_matches(['+', '-']);
+        if matches!(body, "inf" | "nan") && word.len() - body.len() <= 1 {
+            // JSON has no infinity or NaN: kept as text.
+            return Ok(J::Str(word.clone()));
+        }
+        // Underscores only between digits.
+        let cs: Vec<char> = word.chars().collect();
+        for (k, &c) in cs.iter().enumerate() {
+            if c == '_' && !(k > 0 && cs[k - 1].is_ascii_alphanumeric() && cs.get(k + 1).is_some_and(|x| x.is_ascii_alphanumeric())) {
+                return Err(bad());
+            }
+        }
+        let clean: String = word.chars().filter(|&c| c != '_').collect();
+        for (pre, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+            if let Some(d) = clean.strip_prefix(pre) {
+                return u64::from_str_radix(d, radix).map(|n| J::Num(n.to_string())).map_err(|_| bad());
+            }
+        }
+        let neg = clean.starts_with('-');
+        let digits = clean.trim_start_matches(['+', '-']);
+        if clean.len() - digits.len() > 1 || digits.is_empty() || !digits.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        if digits.chars().all(|c| c.is_ascii_digit()) {
+            if digits.len() > 1 && digits.starts_with('0') {
+                return Err(self.err(st, t("Số nguyên không được bắt đầu bằng 0")));
+            }
+            return Ok(J::Num(if neg { format!("-{digits}") } else { digits.to_string() }));
+        }
+        // A float: digits on both sides of the dot, an optional exponent.
+        let (mant, exp) = match digits.find(['e', 'E']) {
+            Some(k) => (&digits[..k], Some(&digits[k + 1..])),
+            None => (digits, None),
+        };
+        let all_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        let mant_ok = match mant.split_once('.') {
+            Some((a, b)) => all_digits(a) && all_digits(b),
+            None => all_digits(mant),
+        };
+        let exp_ok = exp.is_none_or(|e| all_digits(e.trim_start_matches(['+', '-'])) && e.len() - e.trim_start_matches(['+', '-']).len() <= 1);
+        if !mant_ok || !exp_ok || (mant.len() > 1 && mant.starts_with('0') && !mant.starts_with("0.")) {
+            return Err(bad());
+        }
+        Ok(J::Num(if neg { format!("-{digits}") } else { digits.to_string() }))
+    }
+
+    fn value(&mut self, depth: usize) -> Result<J, FmtError> {
+        if depth > 512 {
+            return Err(self.err(self.i, t("TOML lồng quá sâu")));
+        }
+        let st = self.i;
+        match self.peek() {
+            None | Some('\n' | '\r' | '#') => Err(self.err(st, t("Thiếu giá trị sau '='"))),
+            Some('"') => Ok(J::Str(self.string(true, true)?)),
+            Some('\'') => Ok(J::Str(self.string(true, false)?)),
+            Some('t') if starts_at(self.s, st, "true") => {
+                self.i += 4;
+                Ok(J::Bool(true))
+            }
+            Some('f') if starts_at(self.s, st, "false") => {
+                self.i += 5;
+                Ok(J::Bool(false))
+            }
+            Some('[') => {
+                self.i += 1;
+                let mut a = Vec::new();
+                loop {
+                    self.blank();
+                    if self.peek() == Some(']') {
+                        self.i += 1;
+                        return Ok(J::Arr(a));
+                    }
+                    if self.peek().is_none() {
+                        return Err(self.err(st, t("Mảng chưa đóng ]")));
+                    }
+                    a.push(self.value(depth + 1)?);
+                    self.blank();
+                    match self.peek() {
+                        Some(',') => self.i += 1,
+                        Some(']') => {
+                            self.i += 1;
+                            return Ok(J::Arr(a));
+                        }
+                        _ => return Err(self.err(self.i, t("Cần ',' hoặc ']'"))),
+                    }
+                }
+            }
+            Some('{') => {
+                self.i += 1;
+                let mut m: Vec<(String, J)> = Vec::new();
+                self.blank();
+                if self.peek() == Some('}') {
+                    self.i += 1;
+                    return Ok(J::Obj(m));
+                }
+                loop {
+                    self.blank();
+                    let at = self.i;
+                    let path = self.key()?;
+                    self.toml_assign(&mut m, &path, at, depth)?;
+                    self.blank();
+                    match self.peek() {
+                        Some(',') => self.i += 1,
+                        Some('}') => {
+                            self.i += 1;
+                            return Ok(J::Obj(m));
+                        }
+                        _ => return Err(self.err(self.i, t("Cần ',' hoặc '}'"))),
+                    }
+                }
+            }
+            Some(_) => self.scalar(),
+        }
+    }
+
+    /// After a key: "= value", put into `table` (dotted keys make the tables between).
+    fn toml_assign(&mut self, table: &mut Vec<(String, J)>, path: &[String], at: usize, depth: usize) -> Result<(), FmtError> {
+        self.ws();
+        if self.peek() != Some('=') {
+            return Err(self.err(self.i, t("Thiếu dấu '=' sau tên khóa")));
+        }
+        self.i += 1;
+        self.ws();
+        let v = self.value(depth + 1)?;
+        let (last, parent) = path.split_last().expect("a key has a part");
+        let m = toml_table(table, parent).map_err(|k| self.err(at, tf(format!("Khóa \"{k}\" đã là một giá trị, không phải bảng"))))?;
+        if m.iter().any(|(x, _)| x == last) {
+            return Err(self.err(at, tf(format!("Khóa \"{last}\" bị trùng"))));
+        }
+        m.push((last.clone(), v));
+        Ok(())
+    }
+}
+
+/// Parses TOML (1.0, plus the 1.1 \e and \x escapes) into JSON values. Dates and times become
+/// strings, as do inf and nan.
+pub fn parse_toml(src: &str) -> Result<J, FmtError> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut p = Tp { s: &chars, i: 0 };
+    let mut root: Vec<(String, J)> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut headers: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    loop {
+        p.blank();
+        let Some(c) = p.peek() else { break };
+        let at = p.i;
+        if c == '[' {
+            let double = p.s.get(p.i + 1) == Some(&'[');
+            p.i += if double { 2 } else { 1 };
+            let path = p.key()?;
+            let close = if double { "]]" } else { "]" };
+            if !starts_at(p.s, p.i, close) {
+                return Err(p.err(p.i, tf(format!("Thiếu '{close}' đóng tên bảng"))));
+            }
+            p.i += close.len();
+            p.end_line()?;
+            if double {
+                let (last, parent) = path.split_last().expect("a key has a part");
+                let m = toml_table(&mut root, parent).map_err(|k| p.err(at, tf(format!("Khóa \"{k}\" đã là một giá trị, không phải bảng"))))?;
+                match m.iter_mut().find(|(x, _)| x == last) {
+                    Some((_, J::Arr(a))) => a.push(J::Obj(Vec::new())),
+                    Some(_) => return Err(p.err(at, tf(format!("Khóa \"{last}\" đã là một giá trị, không phải mảng bảng")))),
+                    None => m.push((last.clone(), J::Arr(vec![J::Obj(Vec::new())]))),
+                }
+                // A new table of the array: its sub-tables may be declared again.
+                headers.retain(|h| !h.starts_with(&path));
+            } else {
+                if !headers.insert(path.clone()) {
+                    return Err(p.err(at, tf(format!("Bảng [{}] được khai báo hai lần", path.join(".")))));
+                }
+                toml_table(&mut root, &path).map_err(|k| p.err(at, tf(format!("Khóa \"{k}\" đã là một giá trị, không phải bảng"))))?;
+            }
+            cur = path;
+        } else {
+            let path = p.key()?;
+            let full: Vec<String> = cur.iter().chain(path.iter()).cloned().collect();
+            p.toml_assign(&mut root, &full, at, 0)?;
+            p.end_line()?;
+        }
+    }
+    Ok(J::Obj(root))
+}
+
+fn toml_key(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        k.to_string()
+    } else {
+        json_str(k)
+    }
+}
+
+/// A list of tables, written as [[name]] blocks.
+fn toml_aot(v: &J) -> bool {
+    matches!(v, J::Arr(a) if !a.is_empty() && a.iter().all(|x| matches!(x, J::Obj(_))))
+}
+
+fn toml_inline(v: &J, key: &str, out: &mut String) -> Result<(), String> {
+    match v {
+        J::Null => return Err(key.to_string()),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(n) => out.push_str(n),
+        J::Str(s) => out.push_str(&json_str(s)),
+        J::Arr(a) => {
+            out.push('[');
+            for (k, x) in a.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                toml_inline(x, key, out)?;
+            }
+            out.push(']');
+        }
+        J::Obj(m) if m.is_empty() => out.push_str("{}"),
+        J::Obj(m) => {
+            out.push_str("{ ");
+            for (k, (name, x)) in m.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&toml_key(name));
+                out.push_str(" = ");
+                toml_inline(x, &format!("{key}.{name}"), out)?;
+            }
+            out.push_str(" }");
+        }
+    }
+    Ok(())
+}
+
+fn toml_body(path: &mut Vec<String>, m: &[(String, J)], out: &mut String) -> Result<(), String> {
+    let dotted = |path: &[String]| path.iter().map(|k| toml_key(k)).collect::<Vec<_>>().join(".");
+    for (k, v) in m {
+        if matches!(v, J::Obj(_)) || toml_aot(v) {
+            continue;
+        }
+        out.push_str(&toml_key(k));
+        out.push_str(" = ");
+        let mut full = path.clone();
+        full.push(k.clone());
+        toml_inline(v, &full.join("."), out)?;
+        out.push('\n');
+    }
+    for (k, v) in m {
+        path.push(k.clone());
+        match v {
+            J::Obj(sub) => {
+                // A table holding only tables needs no header of its own.
+                if sub.is_empty() || sub.iter().any(|(_, x)| !matches!(x, J::Obj(_)) && !toml_aot(x)) {
+                    out.push_str(&format!("\n[{}]\n", dotted(path)));
+                }
+                toml_body(path, sub, out)?;
+            }
+            J::Arr(a) if toml_aot(v) => {
+                for x in a {
+                    out.push_str(&format!("\n[[{}]]\n", dotted(path)));
+                    if let J::Obj(sub) = x {
+                        toml_body(path, sub, out)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+/// A JSON object as TOML: plain keys first, then [tables] and [[arrays of tables]].
+pub fn to_toml(v: &J) -> Result<String, String> {
+    let J::Obj(m) = v else { return Err(t("TOML cần một đối tượng { … } ở gốc").to_string()) };
+    let mut out = String::new();
+    toml_body(&mut Vec::new(), m, &mut out).map_err(|k| tf(format!("TOML không có null (khóa {k})")))?;
+    Ok(out.trim_start_matches('\n').to_string())
+}
+
+pub fn toml_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+    parse_toml(src).map(|v| to_json(&v, indent))
+}
+
+pub fn json_to_toml(src: &str) -> Result<String, FmtError> {
+    let v = parse_json(src)?;
+    to_toml(&v).map_err(|msg| FmtError { line: 1, col: 1, index: 0, msg })
+}
+
+/// Re-writes JSON on one line (for the converters' "minify" option).
+pub fn minify_json(src: &str) -> Result<String, FmtError> {
+    parse_json(src).map(|v| to_json_min(&v))
+}
+
 // ==================== the page's options ====================
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
@@ -2778,9 +3384,19 @@ pub enum Fmt {
     Css,
     Yaml,
     Query,
+    Toml,
 }
 
-/// A conversion's direction: A2B is YAML → JSON / query → JSON.
+impl Fmt {
+    pub const ALL: [Fmt; 6] = [Fmt::Sql, Fmt::Markup, Fmt::Css, Fmt::Yaml, Fmt::Query, Fmt::Toml];
+
+    /// The slot of the mode in per-mode settings.
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// A conversion's direction: A2B is YAML → JSON / query → JSON / TOML → JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize)]
 pub enum Dir {
     #[default]
@@ -2800,14 +3416,20 @@ pub struct Opts {
     pub fmt: Fmt,
     pub dialect: Dialect,
     pub case: KwCase,
-    pub indent: Indent,
+    /// The indentation of each mode (see `Fmt::idx`), kept apart so SQL can use 4 and YAML 2.
+    pub indents: [Indent; 6],
     pub one_col: bool,
+    /// SQL on one line.
+    pub sql_min: bool,
     pub markup: Markup,
     pub markup_min: bool,
     pub css_min: bool,
     pub yaml_dir: Dir,
     pub qs_dir: Dir,
     pub qs_plus: bool,
+    pub toml_dir: Dir,
+    /// JSON made by the converters on one line.
+    pub json_min: bool,
 }
 
 impl Default for Opts {
@@ -2816,16 +3438,63 @@ impl Default for Opts {
             fmt: Fmt::Sql,
             dialect: Dialect::MySql,
             case: KwCase::Upper,
-            indent: Indent::Two,
+            indents: [Indent::Two; 6],
             one_col: true,
+            sql_min: false,
             markup: Markup::Xml,
             markup_min: false,
             css_min: false,
             yaml_dir: Dir::A2B,
             qs_dir: Dir::A2B,
             qs_plus: true,
+            toml_dir: Dir::A2B,
+            json_min: false,
         }
     }
+}
+
+impl Opts {
+    /// The indentation of the current mode.
+    pub fn indent(&self) -> Indent {
+        self.indents[self.fmt.idx()]
+    }
+
+    fn indent_mut(&mut self) -> &mut Indent {
+        &mut self.indents[self.fmt.idx()]
+    }
+
+    /// The mode's output is JSON (a converter towards JSON).
+    pub fn json_out(&self) -> bool {
+        match self.fmt {
+            Fmt::Yaml => self.yaml_dir == Dir::A2B,
+            Fmt::Query => self.qs_dir == Dir::A2B,
+            Fmt::Toml => self.toml_dir == Dir::A2B,
+            _ => false,
+        }
+    }
+
+    /// The mode writes its output on one line (or as small as it can).
+    pub fn minified(&self) -> bool {
+        match self.fmt {
+            Fmt::Sql => self.sql_min,
+            Fmt::Markup => self.markup_min,
+            Fmt::Css => self.css_min,
+            _ => self.json_out() && self.json_min,
+        }
+    }
+}
+
+/// Reads the saved settings. Files from before the per-mode indentation had one `indent` for all
+/// modes: it becomes every mode's.
+pub fn parse_opts(text: &str) -> Option<Opts> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let mut o: Opts = serde_json::from_value(v.clone()).ok()?;
+    if v.get("indents").is_none() {
+        if let Some(old) = v.get("indent").and_then(|x| serde_json::from_value::<Indent>(x.clone()).ok()) {
+            o.indents = [old; 6];
+        }
+    }
+    Some(o)
 }
 
 /// Formats or converts `src` as the options say.
@@ -2833,22 +3502,31 @@ pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
     if src.trim().is_empty() {
         return Ok(String::new());
     }
+    let ind = o.indent();
+    let json = |r: Result<String, FmtError>| if o.json_min { r.and_then(|s| minify_json(&s)) } else { r };
     match o.fmt {
-        Fmt::Sql => format_sql(src, &SqlOpts { dialect: o.dialect, case: o.case, indent: o.indent, one_col: o.one_col }),
+        Fmt::Sql => {
+            let so = SqlOpts { dialect: o.dialect, case: o.case, indent: ind, one_col: o.one_col };
+            if o.sql_min { sql_minify(src, &so) } else { format_sql(src, &so) }
+        }
         Fmt::Markup => {
             let html = o.markup == Markup::Html;
-            if o.markup_min { markup_minify(src, html) } else { markup_pretty(src, html, o.indent) }
+            if o.markup_min { markup_minify(src, html) } else { markup_pretty(src, html, ind) }
         }
         Fmt::Css => {
-            if o.css_min { css_minify(src) } else { css_pretty(src, o.indent) }
+            if o.css_min { css_minify(src) } else { css_pretty(src, ind) }
         }
         Fmt::Yaml => match o.yaml_dir {
-            Dir::A2B => yaml_to_json(src, o.indent),
+            Dir::A2B => json(yaml_to_json(src, ind)),
             Dir::B2A => json_to_yaml(src),
         },
         Fmt::Query => match o.qs_dir {
-            Dir::A2B => qs_to_json(src, o.indent),
+            Dir::A2B => json(qs_to_json(src, ind)),
             Dir::B2A => json_to_qs(src, o.qs_plus),
+        },
+        Fmt::Toml => match o.toml_dir {
+            Dir::A2B => json(toml_to_json(src, ind)),
+            Dir::B2A => json_to_toml(src),
         },
     }
 }
@@ -2856,6 +3534,7 @@ pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
 /// The syntax colours of the input and the output.
 fn langs(o: &Opts) -> (syntax::Lang, syntax::Lang) {
     use syntax::Lang as L;
+    let pair = |d: Dir, a: L, b: L| if d == Dir::A2B { (a, b) } else { (b, a) };
     match o.fmt {
         Fmt::Sql => (L::Sql, L::Sql),
         Fmt::Markup => {
@@ -2863,15 +3542,60 @@ fn langs(o: &Opts) -> (syntax::Lang, syntax::Lang) {
             (l, l)
         }
         Fmt::Css => (L::Css, L::Css),
-        Fmt::Yaml => match o.yaml_dir {
-            Dir::A2B => (L::Yaml, L::Json),
-            Dir::B2A => (L::Json, L::Yaml),
-        },
-        Fmt::Query => match o.qs_dir {
-            Dir::A2B => (L::Plain, L::Json),
-            Dir::B2A => (L::Json, L::Plain),
-        },
+        Fmt::Yaml => pair(o.yaml_dir, L::Yaml, L::Json),
+        Fmt::Query => pair(o.qs_dir, L::Plain, L::Json),
+        Fmt::Toml => pair(o.toml_dir, L::Toml, L::Json),
     }
+}
+
+/// The file extension of the output (for "save").
+fn out_ext(o: &Opts) -> &'static str {
+    match o.fmt {
+        Fmt::Sql => "sql",
+        Fmt::Markup if o.markup == Markup::Html => "html",
+        Fmt::Markup => "xml",
+        Fmt::Css => "css",
+        Fmt::Yaml if o.yaml_dir == Dir::B2A => "yaml",
+        Fmt::Toml if o.toml_dir == Dir::B2A => "toml",
+        Fmt::Query if o.qs_dir == Dir::B2A => "txt",
+        _ => "json",
+    }
+}
+
+/// The options for a file opened from disk: the mode follows its extension; a .json file turns
+/// the current converter (or YAML if none) towards YAML / TOML / query. None: keep the mode.
+pub fn opts_for_ext(ext: &str, cur: &Opts) -> Option<Opts> {
+    let mut o = *cur;
+    match ext.to_ascii_lowercase().as_str() {
+        "sql" => o.fmt = Fmt::Sql,
+        "xml" | "svg" | "xsd" | "xsl" | "xslt" | "config" | "csproj" | "plist" => {
+            o.fmt = Fmt::Markup;
+            o.markup = Markup::Xml;
+        }
+        "html" | "htm" | "xhtml" => {
+            o.fmt = Fmt::Markup;
+            o.markup = Markup::Html;
+        }
+        "css" => o.fmt = Fmt::Css,
+        "yaml" | "yml" => {
+            o.fmt = Fmt::Yaml;
+            o.yaml_dir = Dir::A2B;
+        }
+        "toml" => {
+            o.fmt = Fmt::Toml;
+            o.toml_dir = Dir::A2B;
+        }
+        "json" => match o.fmt {
+            Fmt::Query => o.qs_dir = Dir::B2A,
+            Fmt::Toml => o.toml_dir = Dir::B2A,
+            _ => {
+                o.fmt = Fmt::Yaml;
+                o.yaml_dir = Dir::B2A;
+            }
+        },
+        _ => return None,
+    }
+    Some(o)
 }
 
 fn sample(o: &Opts) -> &'static str {
@@ -2884,6 +3608,8 @@ fn sample(o: &Opts) -> &'static str {
         Fmt::Yaml => "# Cấu hình dịch vụ\nname: devsuite\nversion: 1.2\nenabled: true\nports: [8080, 8443]\nservers:\n  - host: a.local\n    roles: [web, api]\n  - host: b.local\n    weight: 0.5\ndescription: |\n  Dòng một\n  Dòng hai\n",
         Fmt::Query if o.qs_dir == Dir::B2A => "{\"q\": \"rust lang\", \"page\": 2, \"tags\": [\"a\", \"b\"], \"filter\": {\"status\": \"open\"}}",
         Fmt::Query => "https://example.com/search?q=r%C3%BAst+lang&page=2&tags[]=a&tags[]=b&filter[status]=open&filter[owner]=me",
+        Fmt::Toml if o.toml_dir == Dir::B2A => "{\"title\":\"DevSuite\",\"version\":\"1.2.0\",\"owner\":{\"name\":\"Nguyễn Văn An\",\"since\":\"2024-05-01\"},\"database\":{\"ports\":[5432,5433],\"enabled\":true},\"servers\":[{\"name\":\"alpha\",\"ip\":\"10.0.0.1\"},{\"name\":\"beta\",\"ip\":\"10.0.0.2\",\"weight\":0.5}]}",
+        Fmt::Toml => "# Cấu hình ứng dụng\ntitle = \"DevSuite\"\nversion = \"1.2.0\"\n\n[owner]\nname = \"Nguyễn Văn An\"\nsince = 2024-05-01\n\n[database]\nports = [ 5432, 5433 ]\nmax_conn = 1_000\nenabled = true\ntimeout.read = 2.5\n\n[[servers]]\nname = \"alpha\"\nip = \"10.0.0.1\"\n\n[[servers]]\nname = \"beta\"\nip = '10.0.0.2'\nnote = \"\"\"\nDòng một\nDòng hai\"\"\"\n",
     }
 }
 
@@ -2917,6 +3643,39 @@ pub struct State {
     hl_in: syntax::Cache,
     hl_out: syntax::Cache,
     goto: Option<usize>,
+    /// The output pane shows the changes from the input instead of the output.
+    show_diff: bool,
+    /// The diff of the input and the current output, made when first shown.
+    diff: Option<(crate::tb_diff::engine::Diff, usize)>,
+    /// The name of the file last opened (a default for saving).
+    file_name: Option<String>,
+    files: Option<Receiver<FileMsg>>,
+}
+
+/// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
+enum FileMsg {
+    Opened(String, Result<String, String>),
+    Saved(Result<std::path::PathBuf, String>),
+}
+
+/// Files bigger than this are not opened (the formatters hold the text a few times over).
+const MAX_OPEN: u64 = 20 * 1024 * 1024;
+
+/// Reads a text file for the input: UTF-8 (a BOM is dropped), at most `MAX_OPEN` bytes.
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > MAX_OPEN {
+        return Err(tf(format!("Tệp quá lớn ({} MB, tối đa 20 MB)", len / (1024 * 1024))));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string())?;
+    Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+}
+
+/// The suggested name of the saved output: the opened file's name with the output's extension.
+fn save_name(opened: Option<&str>, ext: &str) -> String {
+    let stem = opened.and_then(|n| std::path::Path::new(n).file_stem()).and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("formatted");
+    format!("{stem}.{ext}")
 }
 
 fn saved_path() -> std::path::PathBuf {
@@ -2924,7 +3683,7 @@ fn saved_path() -> std::path::PathBuf {
 }
 
 fn load_opts() -> Opts {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Opts>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+    std::fs::read_to_string(saved_path()).ok().and_then(|t| parse_opts(&t)).unwrap_or_default()
 }
 
 fn save_opts(o: &Opts) {
@@ -2955,6 +3714,10 @@ impl Default for State {
             hl_in: Default::default(),
             hl_out: Default::default(),
             goto: None,
+            show_diff: false,
+            diff: None,
+            file_name: None,
+            files: None,
         }
     }
 }
@@ -3009,9 +3772,90 @@ impl State {
                 Ok(s) => {
                     self.output = s;
                     self.error = None;
+                    self.diff = None;
                 }
                 Err(e) => self.error = Some(e),
             }
+        }
+    }
+
+    /// Picks a file on a thread and reads it into the input.
+    fn open_file(&mut self, ctx: &egui::Context) {
+        if self.files.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.files = Some(rx);
+        let ctx = ctx.clone();
+        let title = t("Mở tệp để định dạng");
+        std::thread::spawn(move || {
+            let pick = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Code", &["sql", "xml", "html", "htm", "svg", "css", "yaml", "yml", "json", "toml", "txt"])
+                .add_filter("All files", &["*"])
+                .pick_file();
+            let msg = match pick {
+                Some(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    FileMsg::Opened(name, read_text(&path))
+                }
+                None => FileMsg::Opened(String::new(), Err(String::new())),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Saves the output through a save dialog on a thread.
+    fn save_file(&mut self, ctx: &egui::Context) {
+        if self.files.is_some() || self.output.is_empty() || self.error.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.files = Some(rx);
+        let ext = out_ext(&self.opts);
+        let name = save_name(self.file_name.as_deref(), ext);
+        let text = self.output.clone();
+        let ctx = ctx.clone();
+        let title = t("Lưu kết quả");
+        std::thread::spawn(move || {
+            let pick = rfd::FileDialog::new().set_title(title).set_file_name(&name).add_filter(ext.to_uppercase(), &[ext]).add_filter("All files", &["*"]).save_file();
+            let msg = match pick {
+                Some(path) => FileMsg::Saved(std::fs::write(&path, text).map(|_| path).map_err(|e| e.to_string())),
+                None => FileMsg::Saved(Err(String::new())),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_files(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.files else { return };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.files = None;
+                return;
+            }
+        };
+        self.files = None;
+        match msg {
+            FileMsg::Opened(name, Ok(text)) => {
+                let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if let Some(o) = opts_for_ext(ext, &self.opts) {
+                    self.opts = o;
+                }
+                self.input = text;
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
+                self.file_name = Some(name);
+            }
+            FileMsg::Opened(_, Err(e)) | FileMsg::Saved(Err(e)) => {
+                if !e.is_empty() {
+                    kit::toast(ctx, kit::Kind::Error, e);
+                }
+            }
+            FileMsg::Saved(Ok(path)) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu vào {}", path.display()))),
         }
     }
 
@@ -3055,17 +3899,37 @@ impl State {
         match self.opts.fmt {
             Fmt::Yaml => self.opts.yaml_dir = self.opts.yaml_dir.flip(),
             Fmt::Query => self.opts.qs_dir = self.opts.qs_dir.flip(),
+            Fmt::Toml => self.opts.toml_dir = self.opts.toml_dir.flip(),
             Fmt::Markup => self.opts.markup_min = !self.opts.markup_min,
             Fmt::Css => self.opts.css_min = !self.opts.css_min,
-            Fmt::Sql => {}
+            Fmt::Sql => self.opts.sql_min = !self.opts.sql_min,
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.poll();
-        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::C))) {
+        self.poll_files(&ctx);
+        let (copy, open, save, diff) = ctx.input_mut(|i| {
+            let sc = |m: egui::Modifiers, k: egui::Key| egui::KeyboardShortcut::new(m, k);
+            (
+                i.consume_shortcut(&sc(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
+                i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::O)),
+                i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::S)),
+                i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::D)),
+            )
+        });
+        if copy {
             self.copy_output(&ctx);
+        }
+        if open {
+            self.open_file(&ctx);
+        }
+        if save {
+            self.save_file(&ctx);
+        }
+        if diff {
+            self.show_diff = !self.show_diff;
         }
         self.toolbar(ui, p);
         self.panes(ui, p);
@@ -3077,31 +3941,50 @@ impl State {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 30.0;
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.horizontal_wrapped(|ui| {
                 let mut f = self.opts.fmt;
-                if kit::seg(ui, p, &mut f, &[(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")]) {
+                if kit::seg(ui, p, &mut f, &[(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")]) {
                     self.opts.fmt = f;
                 }
                 kit::tb_sep(ui, p);
                 let has_out = !self.output.is_empty() && self.error.is_none();
                 if kit::btn(ui, p, "snippet", t("Ví dụ")).on_hover_text(t("Nạp một đoạn mẫu cho chế độ này")).clicked() {
                     self.input = sample(&self.opts).to_string();
+                    self.file_name = None;
                 }
                 let swap_tip = match self.opts.fmt {
-                    Fmt::Yaml | Fmt::Query => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
-                    Fmt::Markup | Fmt::Css => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
-                    Fmt::Sql => t("Dùng kết quả làm đầu vào"),
+                    Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
+                    Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
                 };
                 if kit::btn(ui, p, "swap", t("Đảo")).on_hover_text(swap_tip).clicked() && has_out {
                     self.swap();
                 }
                 if kit::btn(ui, p, "x", t("Xóa")).on_hover_text(t("Xóa ô đầu vào")).clicked() {
                     self.input.clear();
+                    self.file_name = None;
                 }
+                kit::tb_sep(ui, p);
+                let busy = self.files.is_some();
+                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào; chế độ theo đuôi tệp (Ctrl+O)")).clicked() {
+                    self.open_file(&ctx);
+                }
+                if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).clicked() {
+                    self.save_file(&ctx);
+                }
+                kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
+                    ui.label(RichText::new(t("Phím tắt")).strong());
+                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt"))] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).monospace().color(p.accent));
+                            ui.label(what);
+                        });
+                    }
+                });
             });
             ui.horizontal_wrapped(|ui| self.options(ui, p));
         });
@@ -3109,8 +3992,17 @@ impl State {
     }
 
     fn indent_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        small(ui, p, t("Thụt lề"));
-        kit::seg(ui, p, &mut self.opts.indent, &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+        ui.label(RichText::new(t("Thụt lề")).size(12.0).color(p.fg2)).on_hover_text(t("Mỗi chế độ nhớ độ thụt lề riêng"));
+        kit::seg(ui, p, self.opts.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+    }
+
+    /// "Pretty / minified" for the JSON a converter makes, then the indentation when pretty.
+    fn json_out_opts(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        small(ui, p, "JSON");
+        kit::seg(ui, p, &mut self.opts.json_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+        if !self.opts.json_min {
+            self.indent_seg(ui, p);
+        }
     }
 
     fn options(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3120,8 +4012,13 @@ impl State {
                 kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::SqlServer, "SQL Server")]);
                 small(ui, p, t("Từ khóa"));
                 kit::seg(ui, p, &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
-                self.indent_seg(ui, p);
-                ui.checkbox(&mut self.opts.one_col, t("Mỗi cột một dòng"));
+                kit::seg(ui, p, &mut o.sql_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                if !self.opts.sql_min {
+                    self.indent_seg(ui, p);
+                    ui.checkbox(&mut self.opts.one_col, t("Mỗi cột một dòng"));
+                } else {
+                    small(ui, p, t("Một dòng, bỏ chú thích (giữ gợi ý /*! */ và /*+ */)"));
+                }
             }
             Fmt::Markup => {
                 kit::seg(ui, p, &mut o.markup, &[(Markup::Xml, "XML"), (Markup::Html, "HTML")]);
@@ -3139,14 +4036,23 @@ impl State {
             Fmt::Yaml => {
                 kit::seg(ui, p, &mut o.yaml_dir, &[(Dir::A2B, "YAML → JSON"), (Dir::B2A, "JSON → YAML")]);
                 if self.opts.yaml_dir == Dir::A2B {
-                    self.indent_seg(ui, p);
+                    self.json_out_opts(ui, p);
                 }
                 small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích"));
+            }
+            Fmt::Toml => {
+                kit::seg(ui, p, &mut o.toml_dir, &[(Dir::A2B, "TOML → JSON"), (Dir::B2A, "JSON → TOML")]);
+                if self.opts.toml_dir == Dir::A2B {
+                    self.json_out_opts(ui, p);
+                    small(ui, p, t("Ngày giờ, inf và nan thành chuỗi"));
+                } else {
+                    small(ui, p, t("JSON phải là đối tượng; TOML không có null"));
+                }
             }
             Fmt::Query => {
                 kit::seg(ui, p, &mut o.qs_dir, &[(Dir::A2B, "Query → JSON"), (Dir::B2A, "JSON → Query")]);
                 if self.opts.qs_dir == Dir::A2B {
-                    self.indent_seg(ui, p);
+                    self.json_out_opts(ui, p);
                     small(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
                 } else {
                     ui.checkbox(&mut self.opts.qs_plus, t("Khoảng trắng thành +"));
@@ -3193,8 +4099,13 @@ impl State {
     fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
         let lines = if self.input.is_empty() { 0 } else { self.input.lines().count().max(1) };
         let chars = self.input.chars().count();
+        let file = self.file_name.clone();
         let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
             ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự"))).size(11.5).color(p.fg3));
+            if let Some(name) = file {
+                let short = kit::elide(ui, &name, (ui.available_width() - 8.0).max(40.0), 11.5);
+                ui.label(RichText::new(short).size(11.5).color(p.fg2)).on_hover_text(name);
+            }
         });
         let ctx = ui.ctx().clone();
         let id = egui::Id::NULL.with(INPUT_ID);
@@ -3235,18 +4146,24 @@ impl State {
         let chars = self.output.chars().count();
         let (pending, ms) = (self.pending, self.ms);
         let mut copy = false;
-        let body = Self::pane_frame(ui, p, rect, t("Kết quả"), lang, |ui| {
+        let mut show_diff = self.show_diff;
+        let title = if show_diff { t("Khác biệt") } else { t("Kết quả") };
+        let body = Self::pane_frame(ui, p, rect, title, if show_diff { syntax::Lang::Diff } else { lang }, |ui| {
             ui.add_enabled_ui(ok, |ui| {
                 if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked() {
                     copy = true;
                 }
             });
+            if kit::icon_btn_on(ui, p, "diff", t("Xem khác biệt giữa đầu vào và kết quả (Ctrl+D)"), show_diff).clicked() {
+                show_diff = !show_diff;
+            }
             if pending {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
             } else if ok {
                 ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms"))).size(11.5).color(p.fg3));
             }
         });
+        self.show_diff = show_diff;
         if copy {
             self.copy_output(&ctx);
         }
@@ -3285,6 +4202,10 @@ impl State {
             inner.label(RichText::new(t("Kết quả lần trước:")).size(11.5).color(p.fg3));
         }
         let stale = self.error.is_some();
+        if self.show_diff && !stale {
+            self.diff_view(&mut inner, p);
+            return;
+        }
         let font = egui::FontId::monospace(12.5);
         let (dark, fg, dim) = (p.dark, p.fg, p.fg3);
         let cache = &mut self.hl_out;
@@ -3297,6 +4218,62 @@ impl State {
         let mut text = self.output.as_str();
         egui::ScrollArea::both().id_salt("tb-format-out").auto_shrink(false).show(&mut inner, |ui| {
             ui.add(egui::TextEdit::multiline(&mut text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(size - egui::vec2(12.0, 12.0)).layouter(&mut lay));
+        });
+    }
+
+    /// The input and the output as one unified diff: removed lines red, added lines green.
+    fn diff_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.diff.is_none() {
+            let d = crate::tb_diff::engine::diff_texts(&self.input, &self.output, Default::default());
+            let longest = d.left.iter().chain(d.right.iter()).map(|l| l.chars().count()).max().unwrap_or(0);
+            self.diff = Some((d, longest));
+        }
+        let Some((d, longest)) = &self.diff else { return };
+        if d.added == 0 && d.removed == 0 {
+            kit::empty_state(ui, p, "ok", RichText::new(t("Không có khác biệt")).size(14.0).strong().color(p.fg), t("Đầu vào đã đúng như kết quả định dạng."), |_| {});
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("+{}", d.added)).size(12.0).strong().color(crate::theme::readable(kit::GREEN, p.bg, p.fg, 4.5)));
+            ui.label(RichText::new(format!("−{}", d.removed)).size(12.0).strong().color(crate::theme::readable(kit::RED, p.bg, p.fg, 4.5)));
+            ui.label(RichText::new(tf(format!("{} thay đổi", d.ublocks.len()))).size(11.5).color(p.fg3));
+        });
+        ui.add_space(4.0);
+        let font = egui::FontId::monospace(12.5);
+        let row_h = 18.0;
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let nums = (d.left.len().max(d.right.len()).max(1) as f32).log10().floor() + 1.0;
+        let num_w = nums * char_w + 8.0;
+        let gutter = num_w * 2.0 + char_w * 2.0 + 6.0;
+        let width = (gutter + *longest as f32 * char_w + 12.0).max(ui.available_width());
+        let (add_bg, del_bg) = (kit::GREEN.gamma_multiply(if p.dark { 0.2 } else { 0.16 }), kit::RED.gamma_multiply(if p.dark { 0.2 } else { 0.14 }));
+        egui::ScrollArea::both().id_salt("tb-format-diff").auto_shrink(false).show_rows(ui, row_h, d.ulines.len(), |ui, range| {
+            for u in &d.ulines[range] {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
+                let painter = ui.painter();
+                let (bg, sign_c) = match u.sign {
+                    b'+' => (add_bg, kit::GREEN),
+                    b'-' => (del_bg, kit::RED),
+                    _ => (egui::Color32::TRANSPARENT, p.fg3),
+                };
+                if bg != egui::Color32::TRANSPARENT {
+                    painter.rect_filled(rect, 0.0, bg);
+                }
+                let y = rect.center().y;
+                let num = |n: Option<u32>| n.map(|n| (n + 1).to_string()).unwrap_or_default();
+                painter.text(egui::pos2(rect.left() + num_w - 4.0, y), egui::Align2::RIGHT_CENTER, num(u.l), font.clone(), p.fg3);
+                painter.text(egui::pos2(rect.left() + num_w * 2.0 - 4.0, y), egui::Align2::RIGHT_CENTER, num(u.r), font.clone(), p.fg3);
+                painter.text(egui::pos2(rect.left() + num_w * 2.0 + 2.0, y), egui::Align2::LEFT_CENTER, (u.sign as char).to_string(), font.clone(), sign_c);
+                let line = match (u.sign, u.l, u.r) {
+                    (b'+', _, Some(r)) => d.right.get(r as usize),
+                    (_, Some(l), _) => d.left.get(l as usize),
+                    (_, _, Some(r)) => d.right.get(r as usize),
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    painter.text(egui::pos2(rect.left() + gutter, y), egui::Align2::LEFT_CENTER, line.replace('\t', "    "), font.clone(), p.fg);
+                }
+            }
         });
     }
 }
@@ -3595,17 +4572,174 @@ mod tests {
         o.css_min = true;
         assert_eq!(run("a { color : red ; }", &o).unwrap(), "a{color:red}");
         // Every sample formats without an error.
-        for fmt in [Fmt::Sql, Fmt::Markup, Fmt::Css, Fmt::Yaml, Fmt::Query] {
+        for fmt in Fmt::ALL {
             for flip in [false, true] {
                 let mut o = Opts { fmt, ..Opts::default() };
                 if flip {
                     o.markup = Markup::Html;
                     o.yaml_dir = Dir::B2A;
                     o.qs_dir = Dir::B2A;
+                    o.toml_dir = Dir::B2A;
                 }
-                assert!(run(sample(&o), &o).is_ok(), "{fmt:?} {flip}");
+                assert!(run(sample(&o), &o).is_ok(), "{fmt:?} {flip}: {:?}", run(sample(&o), &o));
+                // And minified.
+                o.sql_min = true;
+                o.markup_min = true;
+                o.css_min = true;
+                o.json_min = true;
+                assert!(run(sample(&o), &o).is_ok(), "{fmt:?} {flip} min");
             }
         }
+    }
+
+    #[test]
+    fn toml_to_json_basics() {
+        let src = "# c\ntitle = \"T\" # trailing\nn = 1_000\nh = 0xff\nf = -2.5e3\nok = true\nd = 1979-05-27T07:32:00Z\nd2 = 1979-05-27 07:32:00\nt = 07:32:00\ninf = +inf\nlit = 'C:\\path'\nesc = \"a\\tb\\u00e9\"\narr = [\n  1, # one\n  2,\n]\ninl = { a = 1, b.c = \"x\" }\nsite.\"google.com\" = true\n";
+        let v = parse_toml(src).unwrap();
+        let J::Obj(m) = &v else { panic!() };
+        let get = |k: &str| m.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("title"), J::Str("T".into()));
+        assert_eq!(get("n"), J::Num("1000".into()));
+        assert_eq!(get("h"), J::Num("255".into()));
+        assert_eq!(get("f"), J::Num("-2.5e3".into()));
+        assert_eq!(get("ok"), J::Bool(true));
+        assert_eq!(get("d"), J::Str("1979-05-27T07:32:00Z".into()));
+        assert_eq!(get("d2"), J::Str("1979-05-27 07:32:00".into()));
+        assert_eq!(get("t"), J::Str("07:32:00".into()));
+        assert_eq!(get("inf"), J::Str("+inf".into()));
+        assert_eq!(get("lit"), J::Str("C:\\path".into()));
+        assert_eq!(get("esc"), J::Str("a\tbé".into()));
+        assert_eq!(get("arr"), J::Arr(vec![J::Num("1".into()), J::Num("2".into())]));
+        assert_eq!(get("inl"), J::Obj(vec![("a".into(), J::Num("1".into())), ("b".into(), J::Obj(vec![("c".into(), J::Str("x".into()))]))]));
+        assert_eq!(get("site"), J::Obj(vec![("google.com".into(), J::Bool(true))]));
+    }
+
+    #[test]
+    fn toml_tables_arrays_of_tables_and_multiline_strings() {
+        let src = "[a.b]\nx = 1\n[a]\ny = 2\n[[s]]\nn = \"p\"\n[s.sub]\nk = 1\n[[s]]\nn = \"q\"\n[s.sub]\nk = 2\n[m]\nbasic = \"\"\"\nl1\\\n   l2\"\"\"\nraw = '''\nx\\y'''\nq = \"\"\"say \"hi\\\"\"\"\"\n";
+        let out = toml_to_json(src, Indent::Two).unwrap();
+        let back = parse_json(&out).unwrap();
+        let want = parse_json(r#"{"a":{"b":{"x":1},"y":2},"s":[{"n":"p","sub":{"k":1}},{"n":"q","sub":{"k":2}}],"m":{"basic":"l1l2","raw":"x\\y","q":"say \"hi\""}}"#).unwrap();
+        assert_eq!(back, want);
+    }
+
+    #[test]
+    fn toml_errors_have_positions() {
+        let e = parse_toml("a = 1\na = 2\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 1));
+        assert!(e.msg.contains("a"));
+        let e = parse_toml("[t]\n[t]\n").unwrap_err();
+        assert_eq!(e.line, 2);
+        let e = parse_toml("x = \"open\n").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 5));
+        let e = parse_toml("x = 1 2\n").unwrap_err();
+        assert_eq!((e.line, e.col), (1, 7));
+        assert!(parse_toml("x = 012\n").is_err());
+        assert!(parse_toml("x = 1__0\n").is_err());
+        assert!(parse_toml("x = .5\n").is_err());
+        assert!(parse_toml("x =\n").is_err());
+        assert!(parse_toml("a = 1\n[a]\n").is_err());
+        assert!(parse_toml("x = [1, 2\n").is_err());
+        assert!(parse_toml(&format!("x = {}{}", "[".repeat(600), "]".repeat(600))).is_err());
+    }
+
+    #[test]
+    fn json_to_toml_and_back() {
+        let src = r#"{"name":"x y","n":-3,"f":1.5,"ok":false,"tags":["a",1],"empty":{},"db":{"host":"h","inner":{"p":1}},"only":{"deep":{"k":"v"}},"srv":[{"id":1,"meta":{"z":true}},{"id":2}],"mixed":[{"a":1},2],"weird key":"q\"\n"}"#;
+        let toml = json_to_toml(src).unwrap();
+        assert!(toml.starts_with("name = \"x y\"\n"), "{toml}");
+        assert!(toml.contains("\n[db]\nhost = \"h\"\n\n[db.inner]\np = 1\n"), "{toml}");
+        assert!(toml.contains("\n[only.deep]\n") && !toml.contains("[only]\n"), "{toml}");
+        assert!(toml.contains("\n[[srv]]\nid = 1\n\n[srv.meta]\nz = true\n\n[[srv]]\nid = 2\n"), "{toml}");
+        assert!(toml.contains("mixed = [{ a = 1 }, 2]"), "{toml}");
+        assert!(toml.contains("\"weird key\" = \"q\\\"\\n\""), "{toml}");
+        fn sorted(v: J) -> J {
+            match v {
+                J::Obj(mut m) => {
+                    m.sort_by(|a, b| a.0.cmp(&b.0));
+                    J::Obj(m.into_iter().map(|(k, x)| (k, sorted(x))).collect())
+                }
+                J::Arr(a) => J::Arr(a.into_iter().map(sorted).collect()),
+                x => x,
+            }
+        }
+        assert_eq!(sorted(parse_toml(&toml).unwrap()), sorted(parse_json(src).unwrap()));
+        // No null in TOML, and the root must be an object.
+        assert!(json_to_toml(r#"{"a":{"b":null}}"#).unwrap_err().msg.contains("a.b"));
+        assert!(json_to_toml("[1]").is_err());
+    }
+
+    #[test]
+    fn minify_sql_and_json() {
+        let o = SqlOpts { dialect: Dialect::Postgres, case: KwCase::Upper, indent: Indent::Two, one_col: true };
+        let out = sql_minify("-- note\nselect a.id , count( * ) /* c */ from t a\nwhere x::int in ( 1 , 2 ) and s = 'a  -- b';\n", &o).unwrap();
+        assert_eq!(out, "SELECT a.id,COUNT(*) FROM t a WHERE x::INT IN(1,2) AND s = 'a  -- b';\n");
+        let my = SqlOpts { dialect: Dialect::MySql, ..o };
+        assert_eq!(sql_minify("select /*+ INDEX(t i) */ 'a' 'b' from t", &my).unwrap(), "SELECT /*+ INDEX(t i) */ 'a' 'b' FROM t\n");
+        assert_eq!(sql_minify("select a - -1", &my).unwrap(), "SELECT a - - 1\n");
+        assert_eq!(minify_json("{ \"a\" : [ 1, { \"b\" : \"x y\" } ] }").unwrap(), "{\"a\":[1,{\"b\":\"x y\"}]}\n");
+        let mut opts = Opts { fmt: Fmt::Yaml, json_min: true, ..Opts::default() };
+        assert_eq!(run("a: [1, 2]\n", &opts).unwrap(), "{\"a\":[1,2]}\n");
+        opts.fmt = Fmt::Toml;
+        assert_eq!(run("a = 1\n[b]\nc = 'x'\n", &opts).unwrap(), "{\"a\":1,\"b\":{\"c\":\"x\"}}\n");
+        assert!(opts.minified() && opts.json_out());
+        opts.toml_dir = Dir::B2A;
+        assert!(!opts.minified());
+    }
+
+    #[test]
+    fn indentation_is_kept_per_mode_and_old_files_migrate() {
+        let mut o = Opts::default();
+        *o.indent_mut() = Indent::Four;
+        o.fmt = Fmt::Css;
+        assert_eq!(o.indent(), Indent::Two);
+        *o.indent_mut() = Indent::Tab;
+        o.fmt = Fmt::Sql;
+        assert_eq!(o.indent(), Indent::Four);
+        assert!(run("select a, b from t", &o).unwrap().contains("\n    a,"));
+        let text = serde_json::to_string(&o).unwrap();
+        assert_eq!(parse_opts(&text), Some(o));
+        // A file from before: one "indent" for every mode.
+        let old = parse_opts("{\"fmt\":\"Css\",\"indent\":\"Four\",\"css_min\":true}").unwrap();
+        assert_eq!(old.indents, [Indent::Four; 6]);
+        assert!(old.css_min && old.fmt == Fmt::Css);
+        assert_eq!(parse_opts("\u{feff}{}").unwrap(), Opts::default());
+        assert!(parse_opts("nope").is_none());
+    }
+
+    #[test]
+    fn opened_files_pick_the_mode_and_saved_names_follow() {
+        let cur = Opts::default();
+        assert_eq!(opts_for_ext("SQL", &cur).unwrap().fmt, Fmt::Sql);
+        let h = opts_for_ext("htm", &cur).unwrap();
+        assert_eq!((h.fmt, h.markup), (Fmt::Markup, Markup::Html));
+        let y = opts_for_ext("yml", &cur).unwrap();
+        assert_eq!((y.fmt, y.yaml_dir), (Fmt::Yaml, Dir::A2B));
+        let j = opts_for_ext("json", &cur).unwrap();
+        assert_eq!((j.fmt, j.yaml_dir), (Fmt::Yaml, Dir::B2A));
+        let tj = opts_for_ext("json", &Opts { fmt: Fmt::Toml, ..cur }).unwrap();
+        assert_eq!((tj.fmt, tj.toml_dir), (Fmt::Toml, Dir::B2A));
+        assert_eq!(opts_for_ext("toml", &cur).unwrap().fmt, Fmt::Toml);
+        assert!(opts_for_ext("txt", &cur).is_none());
+        assert_eq!(save_name(Some("query.sql"), "sql"), "query.sql");
+        assert_eq!(save_name(Some("Cargo.toml"), "json"), "Cargo.json");
+        assert_eq!(save_name(None, "css"), "formatted.css");
+        assert_eq!(out_ext(&Opts { fmt: Fmt::Toml, toml_dir: Dir::B2A, ..cur }), "toml");
+        assert_eq!(out_ext(&Opts { fmt: Fmt::Query, ..cur }), "json");
+    }
+
+    #[test]
+    fn read_text_drops_bom_and_refuses_binary() {
+        let dir = std::env::temp_dir().join(format!("tb-format-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.sql");
+        std::fs::write(&a, "\u{feff}select 1").unwrap();
+        assert_eq!(read_text(&a).unwrap(), "select 1");
+        let b = dir.join("b.bin");
+        std::fs::write(&b, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(read_text(&b).is_err());
+        assert!(read_text(&dir.join("missing.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn deep_nesting_is_an_error_not_a_stack_overflow() {
