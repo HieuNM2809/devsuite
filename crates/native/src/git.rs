@@ -199,6 +199,130 @@ fn rev_ok(r: &str) -> bool {
     let r = r.trim();
     !r.is_empty() && !r.starts_with('-') && !r.chars().any(char::is_whitespace)
 }
+
+/// The confirmation shown before pushing `branch`: where it goes and how many commits go with it.
+fn push_confirm_text(branch: &str, upstream: Option<&str>, ahead: u64, remote: &str) -> String {
+    match upstream {
+        Some(up) if ahead > 0 => crate::i18n::tf(format!("Push {} của {branch} lên {up}?", count_word(ahead as usize, "commit"))),
+        Some(up) => crate::i18n::tf(format!("Push {branch} lên {up}? Theo lần fetch cuối, không có commit mới để gửi.")),
+        None => crate::i18n::tf(format!("Push {branch} lên {remote} và đặt upstream? Branch sẽ xuất hiện trên remote cho mọi người.")),
+    }
+}
+
+/// A history filter split into its parts: `author:name` and `path:part/of/a/path` (or `file:`)
+/// narrow the list, the rest is matched against subject, author and SHA as before.
+#[derive(Debug, Default, PartialEq)]
+struct Query {
+    text: String,
+    author: Option<String>,
+    path: Option<String>,
+}
+
+fn parse_query(q: &str) -> Query {
+    let mut out = Query::default();
+    let mut rest: Vec<&str> = Vec::new();
+    for tok in q.split_whitespace() {
+        let lower = tok.to_lowercase();
+        let val = |n: usize| tok.get(n..).filter(|v| !v.is_empty()).map(str::to_string);
+        if let Some(v) = lower.starts_with("author:").then(|| val(7)).flatten() {
+            out.author = Some(v);
+        } else if let Some(v) = (lower.starts_with("path:") || lower.starts_with("file:")).then(|| val(5)).flatten() {
+            out.path = Some(v);
+        } else {
+            rest.push(tok);
+        }
+    }
+    out.text = rest.join(" ");
+    out
+}
+
+/// `git log` arguments that list the commits (on every branch) touching a path that contains
+/// `part`, case-insensitive. Glob characters in `part` are taken literally.
+fn path_args(part: &str, max: usize) -> Vec<String> {
+    let mut lit = String::new();
+    for c in part.trim().replace('\\', "/").trim_matches('/').chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            lit.push('\\');
+        }
+        lit.push(c);
+    }
+    vec!["log".into(), "--all".into(), "--format=%H".into(), format!("--max-count={max}"), "--".into(), format!(":(icase)*{lit}*")]
+}
+
+/// `git for-each-ref --format=%(refname:short)%09%(ahead-behind:HEAD)`: each ref's commits not
+/// in HEAD (ahead) and HEAD's commits not in it (behind).
+fn parse_ahead_behind(out: &str) -> std::collections::HashMap<String, (u64, u64)> {
+    out.lines()
+        .filter_map(|l| {
+            let (name, ab) = l.trim_end_matches('\r').split_once('\t')?;
+            let (a, b) = ab.trim().split_once(' ')?;
+            Some((name.to_string(), (a.parse().ok()?, b.parse().ok()?)))
+        })
+        .collect()
+}
+
+/// The hover line saying how a branch stands against the current one.
+fn ahead_behind_text(head: &str, ahead: u64, behind: u64) -> String {
+    match (ahead, behind) {
+        (0, 0) => crate::i18n::tf(format!("Trùng với {head}")),
+        (a, 0) => crate::i18n::tf(format!("Hơn {head} {a} commit")),
+        (0, b) => crate::i18n::tf(format!("Kém {head} {b} commit")),
+        (a, b) => crate::i18n::tf(format!("Hơn {head} {a} commit, kém {b} commit")),
+    }
+}
+
+/// The Git tool's own keyboard shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shortcut {
+    Search,
+    Fetch,
+    Pull,
+    Push,
+    Stash,
+    NewBranch,
+    NewTag,
+    Changes,
+}
+
+/// The shortcut for a key press, if any. Keys the app uses itself (Ctrl+Alt+…, Ctrl+digits,
+/// Ctrl+Shift+N, F1) are left alone.
+fn shortcut_of(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<Shortcut> {
+    use egui::Key as K;
+    if !ctrl || alt {
+        return None;
+    }
+    Some(match (shift, key) {
+        (false, K::F) => Shortcut::Search,
+        (true, K::F) => Shortcut::Fetch,
+        (true, K::L) => Shortcut::Pull,
+        (true, K::P) => Shortcut::Push,
+        (true, K::S) => Shortcut::Stash,
+        (false, K::B) => Shortcut::NewBranch,
+        (true, K::T) => Shortcut::NewTag,
+        (true, K::U) => Shortcut::Changes,
+        _ => return None,
+    })
+}
+
+/// Every key the Git tool answers to, for the shortcuts card: (keys, what they do).
+fn shortcut_help() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Ctrl+F", crate::i18n::t("Tìm commit (author:, path: để lọc theo tác giả, đường dẫn)")),
+        ("F5", crate::i18n::t("Làm mới")),
+        ("↑ ↓  PgUp PgDn  Home End", crate::i18n::t("Chọn commit trong đồ thị")),
+        ("Ctrl+Click", crate::i18n::t("So sánh commit được nhấp với commit đang chọn")),
+        ("Ctrl+Shift+U", crate::i18n::t("Thay đổi chưa commit")),
+        ("Ctrl+Enter", crate::i18n::t("Commit (khi đang gõ message)")),
+        ("Ctrl+Shift+F", "Fetch"),
+        ("Ctrl+Shift+L", crate::i18n::t("Pull (chỉ fast-forward)")),
+        ("Ctrl+Shift+P", crate::i18n::t("Push (hỏi trước)")),
+        ("Ctrl+Shift+S", "Stash"),
+        ("Ctrl+B", crate::i18n::t("Branch mới tại HEAD")),
+        ("Ctrl+Shift+T", crate::i18n::t("Tag mới tại HEAD")),
+        ("Esc", crate::i18n::t("Đóng khung xem / xoá ô tìm")),
+    ]
+}
+
 fn red() -> Color32 {
     Color32::from_rgb(0xcf, 0x22, 0x2e)
 }
@@ -306,6 +430,16 @@ struct Repo {
     /// The graph's last scroll offset and view height, to keep the row picked with ↑ / ↓ in view.
     graph_view: (f32, f32),
     graph_scroll: Option<f32>,
+    /// Why the last snapshot failed, while there is none to show.
+    snap_err: Option<String>,
+    /// The `path:` search: (path part, request) and the last result (path part, matching SHAs).
+    path_req: Option<(String, Pending)>,
+    path_hits: Option<(String, std::collections::HashSet<String>)>,
+    /// Each branch's commits ahead of / behind HEAD (`for-each-ref %(ahead-behind:HEAD)`).
+    ab_req: Option<Pending>,
+    ahead_behind: std::collections::HashMap<String, (u64, u64)>,
+    /// Ctrl+F: put the cursor in the history filter on the next frame.
+    focus_filter: bool,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -648,6 +782,12 @@ impl Repo {
             compare: None,
             graph_view: (0.0, 0.0),
             graph_scroll: None,
+            snap_err: None,
+            path_req: None,
+            path_hits: None,
+            ab_req: None,
+            ahead_behind: Default::default(),
+            focus_filter: false,
         };
         r.git_dir = git_dir(&r.path);
         r.refresh(ctx);
@@ -931,7 +1071,8 @@ impl Repo {
     /// rested a moment, when that search is on. One search at a time; a newer filter is searched
     /// after the running one returns.
     fn deep_search(&mut self, ctx: &egui::Context) {
-        let q = self.filter.trim().to_string();
+        self.path_search(ctx);
+        let q = parse_query(&self.filter).text;
         if !self.deep || q.chars().count() < 2 || self.deep_req.is_some() || self.deep_hits.as_ref().is_some_and(|(h, _)| *h == q) {
             return;
         }
@@ -942,6 +1083,42 @@ impl Repo {
         }
         let req = backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": grep_args(&q, 5000) }));
         self.deep_req = Some((q, req));
+    }
+
+    /// The `path:` part of the filter: the commits touching a matching path (`git log -- <path>`),
+    /// searched once the filter has rested, one search at a time like `deep_search`.
+    fn path_search(&mut self, ctx: &egui::Context) {
+        let Some(part) = parse_query(&self.filter).path else { return };
+        if self.path_req.is_some() || self.path_hits.as_ref().is_some_and(|(h, _)| *h == part) {
+            return;
+        }
+        let wait = 0.35 - (ctx.input(|i| i.time) - self.filter_at);
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        let req = backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": path_args(&part, 5000) }));
+        self.path_req = Some((part, req));
+    }
+
+    /// Asks before pushing the current branch: where to and how many commits.
+    fn confirm_push(&mut self) {
+        let st = self.snap.as_ref().map(|s| s["status"].clone()).unwrap_or(Value::Null);
+        let head = self.head_name();
+        let remote = self.remote();
+        let up = st["upstream"].as_str().map(str::to_string);
+        let text = push_confirm_text(&head, up.as_deref(), st["ahead"].as_u64().unwrap_or(0), &remote);
+        self.prompt = Some(match up {
+            Some(_) => Prompt::confirm(text, "Push", &["push"]),
+            None => Prompt::confirm(text, "Push", &["push", "-u", &remote, "HEAD"]),
+        });
+    }
+
+    /// Reads how far each branch is ahead of / behind HEAD. Older git (before 2.41) has no
+    /// `%(ahead-behind)`: then the hover text simply leaves it out.
+    fn load_ahead_behind(&mut self, ctx: &egui::Context) {
+        let args = ["for-each-ref", "--format=%(refname:short)%09%(ahead-behind:HEAD)", "refs/heads", "refs/remotes"];
+        self.ab_req = Some(backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": args })));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -961,13 +1138,39 @@ impl Repo {
             };
             self.deep_hits = Some((q, hits));
         }
+        let found = self.path_req.as_ref().and_then(|(q, p)| p.poll().map(|r| (q.clone(), r)));
+        if let Some((q, r)) = found {
+            self.path_req = None;
+            let hits = match r {
+                Ok(v) if v["code"].as_i64() == Some(0) => parse_shas(v["stdout"].as_str().unwrap_or("")),
+                Ok(v) => {
+                    self.output = Some((crate::i18n::tf(format!("Tìm theo đường dẫn lỗi: {}", v["stderr"].as_str().unwrap_or("").trim())), true));
+                    Default::default()
+                }
+                Err(e) => {
+                    self.output = Some((crate::i18n::tf(format!("Tìm theo đường dẫn lỗi: {e}")), true));
+                    Default::default()
+                }
+            };
+            self.path_hits = Some((q, hits));
+        }
+        if let Some(r) = self.ab_req.as_ref().and_then(Pending::poll) {
+            self.ab_req = None;
+            self.ahead_behind = r.ok().filter(|v| v["code"].as_i64() == Some(0)).map(|v| parse_ahead_behind(v["stdout"].as_str().unwrap_or(""))).unwrap_or_default();
+        }
         if let Some(r) = self.snap_req.as_ref().and_then(Pending::poll) {
             self.snap_req = None;
+            if let Err(e) = &r {
+                self.snap_err = Some(e.clone());
+            }
             match r {
                 Ok(v) => {
                     self.snap = Some(v);
+                    self.snap_err = None;
+                    self.load_ahead_behind(ctx);
                     // New commits may match: search again.
                     self.deep_hits = None;
+                    self.path_hits = None;
                     let first = self.snap.as_ref().and_then(|s| s["rows"][0]["sha"].as_str()).map(str::to_string);
                     // A stash shown in the details stays shown while it exists.
                     let still = self.selected.as_ref().is_some_and(|sel| self.snap.as_ref().and_then(|s| s["rows"].as_array()).is_some_and(|a| a.iter().any(|x| x["sha"] == sel.as_str())) || self.stash_of(sel).is_some());
@@ -1400,12 +1603,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 repo.git(ctx, "Pull", &["pull", "--ff-only"]);
             }
             if kit::tb_btn(ui, p, "push", "Push", !busy).on_hover_text(if has_upstream { crate::i18n::t("Push lên upstream") } else { crate::i18n::t("Push và đặt upstream") }).clicked() {
-                if has_upstream {
-                    repo.git(ctx, "Push", &["push"]);
-                } else {
-                    let r = repo.remote();
-                    repo.git(ctx, "Push", &["push", "-u", &r, "HEAD"]);
-                }
+                repo.confirm_push();
             }
             kit::tb_sep(ui, p);
             let stashes = repo.snap.as_ref().and_then(|s| s["refs"]["stashes"].as_array()).map_or(0, Vec::len);
@@ -1424,8 +1622,8 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             }
             let more = kit::tb_btn(ui, p, "chevron-down", crate::i18n::t("Thêm"), !busy);
             egui::Popup::menu(&more).show(|ui| {
-                if ui.button("Pull (rebase)").clicked() {
-                    repo.git(ctx, "Pull", &["pull", "--rebase"]);
+                if ui.button("Pull (rebase)…").clicked() {
+                    repo.prompt = Some(Prompt::confirm(crate::i18n::t("Pull rồi rebase các commit local chưa push lên branch remote? Các commit đó sẽ được viết lại (SHA mới)."), "Pull", &["pull", "--rebase"]));
                 }
                 if ui.button("Pull (merge)").clicked() {
                     repo.git(ctx, "Pull", &["pull", "--no-rebase"]);
@@ -1446,7 +1644,8 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 }
                 if ui.button(crate::i18n::t("Push tất cả tag")).clicked() {
                     let r = repo.remote();
-                    repo.git(ctx, "Push tags", &["push", &r, "--tags"]);
+                    let n = repo.snap.as_ref().and_then(|s| s["refs"]["tags"].as_array()).map_or(0, Vec::len);
+                    repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Push mọi tag ở máy này ({n}) lên {r}?")), "Push tags", &["push", &r, "--tags"]));
                 }
                 ui.separator();
                 if ui.button(crate::i18n::t("Sửa .gitignore")).clicked() {
@@ -1469,6 +1668,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 if kit::tb_btn(ui, p, "refresh", crate::i18n::t("Làm mới"), repo.snap_req.is_none()).on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
                     repo.refresh(ctx);
                 }
+                kit::tb_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt"), true).on_hover_ui(|ui| shortcuts_card(ui, p));
                 ui.add_space(6.0);
                 let (ahead, behind) = (st["ahead"].as_u64().unwrap_or(0), st["behind"].as_u64().unwrap_or(0));
                 let mut text = st["head"].as_str().or_else(|| st["oid"].as_str().map(short)).unwrap_or("…").to_string();
@@ -1495,6 +1695,14 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             icons::show(ui, "search", 14.0, p.fg3);
             let hint = if repo.deep { crate::i18n::t("Tìm trong tiêu đề, nội dung message, tác giả, SHA…") } else { crate::i18n::t("Lọc theo tiêu đề, tác giả, SHA…") };
             let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(hint).desired_width(320.0));
+            if std::mem::take(&mut repo.focus_filter) {
+                fr.request_focus();
+            }
+            // Esc in the box empties it.
+            if fr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                repo.filter.clear();
+            }
+            let fr = fr.on_hover_text(crate::i18n::t("Ctrl+F. Thêm author:tên để lọc theo tác giả, path:thư-mục/file để chỉ hiện commit sửa đường dẫn đó."));
             if fr.changed() {
                 repo.filter_at = ui.input(|i| i.time);
             }
@@ -1508,7 +1716,15 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 repo.filter_at = 0.0;
             }
             repo.deep_search(ctx);
-            let q = repo.filter.trim();
+            let query = parse_query(&repo.filter);
+            if let Some(part) = &query.path {
+                if repo.path_req.is_some() {
+                    ui.spinner();
+                } else if let Some((_, hits)) = repo.path_hits.as_ref().filter(|(h, _)| h == part) {
+                    ui.label(RichText::new(crate::i18n::tf(format!("{} commit sửa đường dẫn", hits.len()))).size(12.0).color(p.fg3)).on_hover_text(format!("path: {part}"));
+                }
+            }
+            let q = query.text.as_str();
             if repo.deep && q.chars().count() >= 2 {
                 if repo.deep_req.is_some() {
                     ui.spinner();
@@ -1572,9 +1788,22 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     });
     prompt_ui(ctx, p, repo);
     let Some(snap) = repo.snap.clone() else {
-        kit::loading(ui, p, crate::i18n::t("Đang đọc repository…"));
+        match repo.snap_err.clone().filter(|_| repo.snap_req.is_none()) {
+            // The repository could not be read (moved, deleted, not a repository any more).
+            Some(e) => {
+                let mut retry = false;
+                let title = RichText::new(crate::i18n::t("Không đọc được repository")).family(crate::theme::semibold()).size(15.0);
+                kit::empty_state(ui, p, "alert", title, &e, |ui| retry = kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked());
+                if retry {
+                    repo.snap_err = None;
+                    repo.refresh(ctx);
+                }
+            }
+            None => kit::loading(ui, p, crate::i18n::t("Đang đọc repository…")),
+        }
         return;
     };
+    shortcuts(ctx, repo);
 
     // Branches
     egui::Panel::left("git-refs").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
@@ -1641,6 +1870,59 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| graph_ui(ui, p, repo, &snap, ctx));
 }
 
+/// The Git tool's keyboard shortcuts (see `shortcut_of`). Not while a dialog, a menu or the
+/// three-way merge editor is open.
+fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
+    if repo.prompt.is_some() || repo.drop_menu.is_some() || repo.merge.is_some() || egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let hit = ctx.input_mut(|i| {
+        let found = i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => shortcut_of(modifiers.command, modifiers.shift, modifiers.alt, *key).map(|s| (s, *modifiers, *key)),
+            _ => None,
+        });
+        let (s, m, k) = found?;
+        i.consume_key(m, k);
+        Some(s)
+    });
+    let Some(s) = hit else { return };
+    let busy = repo.op_req.is_some();
+    match s {
+        Shortcut::Search => {
+            repo.focus_filter = true;
+            ctx.request_repaint();
+        }
+        Shortcut::Changes => {
+            repo.review = None;
+            repo.compare = None;
+            repo.view = None;
+            repo.select(ctx, "WIP");
+            repo.reveal("WIP");
+        }
+        // A command already running: `git` says so with a toast.
+        Shortcut::Fetch => repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]),
+        Shortcut::Pull => repo.git(ctx, "Pull", &["pull", "--ff-only"]),
+        Shortcut::Stash => repo.git(ctx, "Stash", &["stash", "push", "-u"]),
+        Shortcut::Push if !busy => repo.confirm_push(),
+        Shortcut::NewBranch if !busy => repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() })),
+        Shortcut::NewTag if !busy => repo.prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() })),
+        _ => {}
+    }
+}
+
+/// The card listing the shortcuts, shown on hover over the toolbar's keyboard button.
+fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(RichText::new(crate::i18n::t("Phím tắt")).family(crate::theme::semibold()));
+    ui.add_space(4.0);
+    egui::Grid::new("git-shortcuts").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+        for (keys, what) in shortcut_help() {
+            ui.label(RichText::new(keys).monospace().size(12.0).color(p.accent));
+            ui.label(RichText::new(what).size(12.5).color(p.fg2));
+            ui.end_row();
+        }
+    });
+}
+
 /// A sidebar ref row whose name, then the grey text after it, is cut with "…" at the panel
 /// edge; the full text (and `tip`) shows on hover.
 fn ref_row(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, extra: &str, strong: bool, sel: bool, tip: Option<String>) -> egui::Response {
@@ -1675,6 +1957,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     let mut compare: Option<(String, String)> = None;
     let mut cmp: Option<(String, String)> = None;
     let remote = repo.remote();
+    let head_name = repo.head_name();
     let remote_branches = remote_branch_names(snap);
     let n = |k: &str| refs[k].as_array().map_or(0, Vec::len);
     let changes = snap["status"]["unstaged"].as_array().map_or(0, Vec::len) + snap["status"]["staged"].as_array().map_or(0, Vec::len);
@@ -1714,7 +1997,13 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             } else {
                 [(ahead, '↑'), (behind, '↓')].iter().filter(|x| x.0 > 0).map(|(n, c)| format!("{c}{n}")).collect::<Vec<_>>().join(" ")
             };
-            let r = ref_row(ui, p, "branch", &name, &track, head, false, b["upstream"].as_str().filter(|u| !u.is_empty()).map(|up| format!("→ {up}")));
+            let up = b["upstream"].as_str().filter(|u| !u.is_empty()).map(|up| format!("→ {up}"));
+            let vs = if head { None } else { repo.ahead_behind.get(&name).map(|(a, bh)| ahead_behind_text(&head_name, *a, *bh)) };
+            let tip = match (up, vs) {
+                (Some(u), Some(v)) => Some(format!("{u}\n{v}")),
+                (u, v) => u.or(v),
+            };
+            let r = ref_row(ui, p, "branch", &name, &track, head, false, tip);
             if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
             }
@@ -1753,7 +2042,8 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     ui.close();
                 }
                 if ui.button(crate::i18n::tf(format!("Push lên {remote}"))).clicked() {
-                    action = Some(("Push".into(), vec!["push".into(), "-u".into(), remote.clone(), name.clone()]));
+                    let text = crate::i18n::tf(format!("Push branch {name} lên {remote} (và đặt upstream)?"));
+                    prompt = Some(Prompt::confirm(text, "Push", &["push", "-u", &remote, &name]));
                     ui.close();
                 }
                 let upstream = b["upstream"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
@@ -1794,7 +2084,8 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     if open {
         for b in refs["remotes"].as_array().cloned().unwrap_or_default() {
             let name = b["name"].as_str().unwrap_or("").to_string();
-            let r = ref_row(ui, p, "remote", &name, "", false, false, None);
+            let vs = repo.ahead_behind.get(&name).map(|(a, bh)| ahead_behind_text(&head_name, *a, *bh));
+            let r = ref_row(ui, p, "remote", &name, "", false, false, vs);
             if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
             }
@@ -1830,6 +2121,9 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
         prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
     }
     if open {
+        if n("tags") == 0 {
+            ui.label(RichText::new(crate::i18n::t("Chưa có tag. Ctrl+Shift+T tạo tag tại HEAD.")).size(11.5).color(p.fg3));
+        }
         for b in refs["tags"].as_array().cloned().unwrap_or_default() {
             let name = b["name"].as_str().unwrap_or("").to_string();
             let r = ref_row(ui, p, "tag", &name, "", false, false, None);
@@ -1838,7 +2132,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             }
             r.context_menu(|ui| {
                 if ui.button(crate::i18n::tf(format!("Push lên {remote}"))).clicked() {
-                    action = Some(("Push tag".into(), vec!["push".into(), remote.clone(), format!("refs/tags/{name}")]));
+                    prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Push tag {name} lên {remote}?")), "Push tag", &["push", &remote, &format!("refs/tags/{name}")]));
                     ui.close();
                 }
                 if ui.button("Checkout").clicked() {
@@ -1864,6 +2158,9 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     let stash_n = n("stashes");
     let (open, _) = kit::section(ui, p, "stashes", "Stashes", stash_n, false, None);
     if open {
+        if stash_n == 0 {
+            ui.label(RichText::new(crate::i18n::t("Chưa có stash. Ctrl+Shift+S cất thay đổi đang làm.")).size(11.5).color(p.fg3));
+        }
         for s in refs["stashes"].as_array().cloned().unwrap_or_default() {
             let reference = s["ref"].as_str().unwrap_or("").to_string();
             let sha = s["sha"].as_str().unwrap_or("").to_string();
@@ -1918,23 +2215,28 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
 
 fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &egui::Context) {
     let rows = snap["rows"].as_array().cloned().unwrap_or_default();
-    let f = repo.filter.trim().to_lowercase();
+    let query = parse_query(&repo.filter);
+    let f = query.text.to_lowercase();
+    let author = query.author.as_ref().map(|a| a.to_lowercase());
     // Commits whose whole message matched (`git log --grep`), when that search is on.
     let deep = repo.deep_hits.as_ref().filter(|(q, _)| repo.deep && q.to_lowercase() == f).map(|(_, h)| h);
+    // Commits touching the `path:` part; none yet while it is being searched.
+    let by_path = query.path.as_ref().map(|part| repo.path_hits.as_ref().filter(|(q, _)| q == part).map(|(_, h)| h));
     let idx: Vec<usize> = (0..rows.len())
         .filter(|&i| {
-            f.is_empty() || {
-                let r = &rows[i];
-                let sha = r["sha"].as_str().unwrap_or("");
-                r["subject"].as_str().unwrap_or("").to_lowercase().contains(&f) || r["author"].as_str().unwrap_or("").to_lowercase().contains(&f) || sha.starts_with(&f) || deep.is_some_and(|h| h.contains(sha))
-            }
+            let r = &rows[i];
+            let sha = r["sha"].as_str().unwrap_or("");
+            let text = f.is_empty() || r["subject"].as_str().unwrap_or("").to_lowercase().contains(&f) || r["author"].as_str().unwrap_or("").to_lowercase().contains(&f) || sha.starts_with(&f) || deep.is_some_and(|h| h.contains(sha));
+            let who = author.as_ref().is_none_or(|a| r["author"].as_str().unwrap_or("").to_lowercase().contains(a.as_str()));
+            let path = by_path.is_none_or(|h| h.is_some_and(|h| h.contains(sha)));
+            text && who && path
         })
         .collect();
+    let filtered = !f.is_empty() || query.author.is_some() || query.path.is_some();
     let lanes = snap["lanes"].as_u64().unwrap_or(1).max(1) as f32;
-    let graph_w = if f.is_empty() { (lanes * LANE_W + 10.0).min(220.0) } else { 0.0 };
+    let graph_w = if !filtered { (lanes * LANE_W + 10.0).min(220.0) } else { 0.0 };
     let by_sha = &snap["refs"]["bySha"];
     let mut click = None;
-    let mut action: Option<(String, Vec<String>)> = None;
     let mut prompt: Option<Prompt> = None;
     let mut undo = false;
     let head_oid = snap["status"]["oid"].as_str().unwrap_or("").to_string();
@@ -1958,10 +2260,14 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     }
     if idx.is_empty() {
         let title = |t: &str| RichText::new(t.to_string()).family(crate::theme::semibold()).size(15.0);
-        if !f.is_empty() {
+        if filtered {
             let searching = repo.deep && repo.deep_req.is_some();
             let help = if searching {
                 crate::i18n::t("Đang tìm trong nội dung message…")
+            } else if query.path.is_some() && repo.path_req.is_some() {
+                crate::i18n::t("Đang tìm commit sửa đường dẫn này…")
+            } else if query.path.is_some() || query.author.is_some() {
+                crate::i18n::t("Không commit nào đã tải khớp mọi điều kiện (author:, path: và phần chữ còn lại). Bấm Tải thêm để xem commit cũ hơn.")
             } else if repo.deep {
                 crate::i18n::t("Không commit nào đã tải có tiêu đề, nội dung, tác giả hay SHA chứa chuỗi này. Bấm Tải thêm để xem commit cũ hơn.")
             } else {
@@ -2186,16 +2492,17 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(crate::i18n::t("Checkout commit này (detached)")).clicked() {
-                        action = Some(("Checkout".into(), vec!["checkout".into(), sha_s.clone()]));
+                    let head = repo.head_name();
+                    if ui.button(crate::i18n::t("Checkout commit này (detached)…")).clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Checkout {} ở trạng thái detached HEAD? Commit tạo ra sau đó không thuộc branch nào cho tới khi bạn tạo branch.", short(&sha_s))), "Checkout", &["checkout", &sha_s]));
                         ui.close();
                     }
-                    if ui.button("Cherry-pick").clicked() {
-                        action = Some(("Cherry-pick".into(), vec!["cherry-pick".into(), sha_s.clone()]));
+                    if ui.button("Cherry-pick…").clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Cherry-pick {} \"{}\" vào {head}?", short(&sha_s), subj)), "Cherry-pick", &["cherry-pick", &sha_s]));
                         ui.close();
                     }
-                    if ui.button("Revert").clicked() {
-                        action = Some(("Revert".into(), vec!["revert".into(), "--no-edit".into(), sha_s.clone()]));
+                    if ui.button("Revert…").clicked() {
+                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Tạo commit đảo ngược {} \"{}\" trên {head}?", short(&sha_s), subj)), "Revert", &["revert", "--no-edit", &sha_s]));
                         ui.close();
                     }
                     ui.separator();
@@ -2274,10 +2581,6 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     if undo {
         repo.undo_commit(ctx);
     }
-    if let Some((label, args)) = action {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        repo.git(ctx, &label, &a);
-    }
 }
 
 /// The menu shown after dropping one commit on another (GitKraken-style).
@@ -2330,7 +2633,7 @@ fn drop_menu_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo, rows: &[Value
 fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(d) = repo.detail.clone() else {
         if repo.detail_req.is_some() {
-            ui.spinner();
+            kit::skeleton(ui, p, 6);
         }
         return;
     };
@@ -3104,7 +3407,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
     };
     let focus = repo.review.as_ref().and_then(|r| r.focus_line);
     if repo.diff_req.is_some() {
-        ui.spinner();
+        kit::skeleton(ui, p, 8);
         return;
     }
     let Some(d) = &repo.diff else { return };
@@ -4171,5 +4474,99 @@ mod tests {
         assert!(!patchable(&new_file));
         let conflict = json!({ "header": ["diff --cc f"], "head": "@@@ -1,1 -1,1 +1,5 @@@" });
         assert!(!patchable(&conflict));
+    }
+
+    #[test]
+    fn query_operators() {
+        assert_eq!(parse_query("  fix login "), Query { text: "fix login".into(), author: None, path: None });
+        assert_eq!(parse_query("author:Hieu fix Path:src/git.rs"), Query { text: "fix".into(), author: Some("Hieu".into()), path: Some("src/git.rs".into()) });
+        assert_eq!(parse_query("file:main.rs"), Query { text: String::new(), author: None, path: Some("main.rs".into()) });
+        // An operator with nothing after it is plain text.
+        assert_eq!(parse_query("author: x"), Query { text: "author: x".into(), author: None, path: None });
+        assert_eq!(parse_query("sửa path:thư-mục"), Query { text: "sửa".into(), author: None, path: Some("thư-mục".into()) });
+    }
+
+    #[test]
+    fn path_search_args() {
+        let a = path_args("src\\git.rs", 10);
+        assert_eq!(a, ["log", "--all", "--format=%H", "--max-count=10", "--", ":(icase)*src/git.rs*"]);
+        // Glob characters are literal.
+        assert_eq!(path_args("/a*b?[c]/", 5).last().unwrap(), ":(icase)*a\\*b\\?\\[c\\]*");
+    }
+
+    #[test]
+    fn ahead_behind_lines() {
+        let m = parse_ahead_behind("main\t0 0\nfeature/x\t3 1\r\norigin/main\t0 2\nbroken\n");
+        assert_eq!(m.len(), 3);
+        assert_eq!(m["feature/x"], (3, 1));
+        assert_eq!(m["origin/main"], (0, 2));
+        // Older git leaves the atom empty.
+        assert!(parse_ahead_behind("main\t\n").is_empty());
+        assert_eq!(ahead_behind_text("main", 0, 0), "Trùng với main");
+        assert_eq!(ahead_behind_text("main", 2, 0), "Hơn main 2 commit");
+        assert_eq!(ahead_behind_text("main", 0, 4), "Kém main 4 commit");
+        assert_eq!(ahead_behind_text("main", 2, 4), "Hơn main 2 commit, kém 4 commit");
+    }
+
+    #[test]
+    fn push_confirmation_says_where() {
+        assert_eq!(push_confirm_text("main", Some("origin/main"), 3, "origin"), "Push 3 commit của main lên origin/main?");
+        assert!(push_confirm_text("main", Some("origin/main"), 0, "origin").contains("không có commit mới"));
+        assert!(push_confirm_text("feat", None, 0, "origin").starts_with("Push feat lên origin và đặt upstream"));
+    }
+
+    #[test]
+    fn shortcut_keys() {
+        use egui::Key as K;
+        assert_eq!(shortcut_of(true, false, false, K::F), Some(Shortcut::Search));
+        assert_eq!(shortcut_of(true, true, false, K::F), Some(Shortcut::Fetch));
+        assert_eq!(shortcut_of(true, true, false, K::P), Some(Shortcut::Push));
+        assert_eq!(shortcut_of(true, false, false, K::B), Some(Shortcut::NewBranch));
+        // Without Ctrl, or with Alt (the app's own Ctrl+Alt+P / L), nothing.
+        assert_eq!(shortcut_of(false, false, false, K::F), None);
+        assert_eq!(shortcut_of(true, false, true, K::P), None);
+        assert_eq!(shortcut_of(true, false, false, K::P), None);
+        // The app's Ctrl+Shift+N stays the app's.
+        assert_eq!(shortcut_of(true, true, false, K::N), None);
+        // Every shortcut is listed on the card.
+        let keys: Vec<&str> = shortcut_help().iter().map(|x| x.0).collect();
+        for k in ["Ctrl+F", "Ctrl+Shift+F", "Ctrl+Shift+L", "Ctrl+Shift+P", "Ctrl+Shift+S", "Ctrl+B", "Ctrl+Shift+T", "Ctrl+Shift+U"] {
+            assert!(keys.contains(&k), "{k}");
+        }
+    }
+
+    /// The `path:` search and the ahead / behind read, run by real git on a throwaway repository.
+    #[test]
+    fn path_search_and_ahead_behind_in_a_temp_repo() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Src")).unwrap();
+        let dir = root.to_string_lossy().into_owned();
+        let git = |a: &[&str]| {
+            let args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            devsuite_server::git::run_git(&dir, &args, None).unwrap()
+        };
+        if git(&["init", "-q", "-b", "main"]).code != 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // No git on this machine.
+        }
+        let commit = |msg: &str| git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg]);
+        std::fs::write(root.join("Src").join("Main.rs"), "a").unwrap();
+        git(&["add", "-A"]);
+        commit("one");
+        std::fs::write(root.join("readme.md"), "b").unwrap();
+        git(&["add", "-A"]);
+        commit("two");
+        git(&["branch", "side", "HEAD~1"]);
+        let a: Vec<String> = path_args("src/main", 100);
+        let out = devsuite_server::git::run_git(&dir, &a, None).unwrap();
+        assert_eq!(parse_shas(&out.stdout).len(), 1, "{}", out.stderr);
+        let ab = git(&["for-each-ref", "--format=%(refname:short)%09%(ahead-behind:HEAD)", "refs/heads"]);
+        if ab.code == 0 {
+            let m = parse_ahead_behind(&ab.stdout);
+            assert_eq!(m.get("side"), Some(&(0, 1)));
+            assert_eq!(m.get("main"), Some(&(0, 0)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
