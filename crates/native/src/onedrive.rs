@@ -19,7 +19,27 @@ enum SortKey {
     State,
     Modified,
     Size,
+    /// By extension, then by name (folders first, as always).
+    Type,
 }
+
+/// The kind filter of the toolbar: which items of the folder (or the search) are shown.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Kind {
+    #[default]
+    All,
+    Folder,
+    Image,
+    Doc,
+    Media,
+    Archive,
+    Code,
+}
+
+const KINDS: [Kind; 7] = [Kind::All, Kind::Folder, Kind::Image, Kind::Doc, Kind::Media, Kind::Archive, Kind::Code];
+
+/// Subfolders listed at most in a breadcrumb dropdown.
+const CRUMB_MENU_MAX: usize = 300;
 
 /// Search results kept at most: the walk stops there.
 const MAX_FOUND: usize = 1000;
@@ -62,6 +82,9 @@ struct Reqs {
     search: bool,
     size: Option<Vec<PathBuf>>,
     stop_size: bool,
+    /// Several files opened at once (the selection bar).
+    open_many: Vec<Entry>,
+    clear_sel: bool,
 }
 
 /// A thumbnail: the file as it was (a changed file gets a new one) at a size in pixels.
@@ -259,6 +282,16 @@ pub struct OneDrive {
     /// The details panel's text preview and creation time, for the item last shown.
     text_cache: Option<(ThumbKey, Option<String>)>,
     created_cache: Option<(PathBuf, Option<u64>)>,
+    /// The kind filter (not saved; a new folder shows everything again).
+    kind: Kind,
+    /// The subfolders of the breadcrumb folder whose dropdown is open, read once per opening.
+    crumb_menu: Option<(PathBuf, Vec<(String, PathBuf)>)>,
+    /// Rename dialog: the name whose extension change the user was warned about (a second
+    /// Enter renames), and how many characters to select when the dialog opens.
+    rename_ext_ok: Option<String>,
+    naming_sel: Option<usize>,
+    /// Free / total bytes of the drive of the current OneDrive folder, read at most every 10 s.
+    disk_cache: Option<(PathBuf, std::time::Instant, Option<(u64, u64)>)>,
 }
 
 impl OneDrive {
@@ -302,6 +335,11 @@ impl OneDrive {
             sizes: HashMap::new(),
             text_cache: None,
             created_cache: None,
+            kind: Kind::All,
+            crumb_menu: None,
+            rename_ext_ok: None,
+            naming_sel: None,
+            disk_cache: None,
         };
         if let Some(c) = cwd {
             me.go(c);
@@ -355,6 +393,7 @@ impl OneDrive {
         }
         self.selected.clear();
         self.filter.clear();
+        self.kind = Kind::All;
         self.search = None;
         self.focus = None;
         self.anchor = None;
@@ -472,6 +511,22 @@ impl OneDrive {
         self.focus = Some(path);
     }
 
+    /// Opens the rename dialog for `path`, the name without its extension selected (as Explorer).
+    fn start_rename(&mut self, path: PathBuf, name: String) {
+        let dir = path.is_dir();
+        self.naming_sel = Some(stem_chars(&name, dir));
+        self.rename_ext_ok = None;
+        self.naming = Some((Some(path), name));
+    }
+
+    /// Opens the new-folder dialog, the suggested name selected.
+    fn start_new_folder(&mut self) {
+        let name: String = crate::i18n::t("Thư mục mới").into();
+        self.naming_sel = Some(name.chars().count());
+        self.rename_ext_ok = None;
+        self.naming = Some((None, name));
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
         let (page_bg, card_bg) = surfaces(p);
         ui.painter().rect_filled(ui.max_rect(), 0.0, page_bg);
@@ -554,8 +609,20 @@ impl OneDrive {
                 if crate::kit::btn(ui, p, "search", "").on_hover_text(crate::i18n::t("Tìm cả trong thư mục con (Enter)")).clicked() {
                     search_req = true;
                 }
+                // The kind filter: folders, pictures, documents…
+                let kind_txt = RichText::new(kind_label(self.kind)).color(if self.kind == Kind::All { p.fg2 } else { p.accent });
+                egui::ComboBox::from_id_salt("od-kind").selected_text(kind_txt).width(if roomy { 120.0 } else { 100.0 }).show_ui(ui, |ui| {
+                    for k in KINDS {
+                        if ui.selectable_label(self.kind == k, kind_label(k)).clicked() {
+                            self.kind = k;
+                            self.reveal = true;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(crate::i18n::t("Chỉ hiện một loại mục"));
                 if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới…")).clicked() {
-                    self.naming = Some((None, crate::i18n::t("Thư mục mới").into()));
+                    self.start_new_folder();
                 }
                 crate::kit::tb_sep(ui, p);
                 let mut v = self.view;
@@ -672,6 +739,7 @@ impl OneDrive {
             });
         }
         ui.add_space(4.0);
+        self.selection_bar(ui, p, &shown, &sizes, &mut rq);
 
         // Card with the list or the grid
         egui::Frame::new()
@@ -690,7 +758,18 @@ impl OneDrive {
                 }
                 if shown.is_empty() {
                     let title = |s: String| RichText::new(s).family(crate::theme::semibold()).size(15.0);
-                    if let Some(s) = &self.search {
+                    let kind_hides = self.kind != Kind::All && self.search.as_ref().is_none_or(|s| s.progress.done) && self.any_without_kind();
+                    if kind_hides {
+                        let mut all = false;
+                        crate::kit::empty_state(ui, p, "filter", title(crate::i18n::tf(format!("Không có mục loại “{}”.", kind_label(self.kind)))), crate::i18n::t("Bộ lọc loại đang ẩn các mục khác."), |ui| {
+                            if ui.add(crate::kit::primary(crate::i18n::t("Hiện mọi loại"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                all = true;
+                            }
+                        });
+                        if all {
+                            self.kind = Kind::All;
+                        }
+                    } else if let Some(s) = &self.search {
                         if s.progress.done {
                             crate::kit::empty_state(ui, p, "search", title(crate::i18n::tf(format!("Không tìm thấy “{}”", s.query.trim()))), crate::i18n::t("Đã tìm trong thư mục này và mọi thư mục con."), |_| {});
                         } else {
@@ -730,6 +809,13 @@ impl OneDrive {
         if let Some(e) = rq.open.take() {
             self.open(&e, actions);
         }
+        for e in std::mem::take(&mut rq.open_many) {
+            self.open(&e, actions);
+        }
+        if rq.clear_sel {
+            self.selected.clear();
+            self.anchor = None;
+        }
         if let Some(item) = rq.locate.take() {
             if let Some(dir) = item.parent() {
                 self.go(dir.to_path_buf());
@@ -740,10 +826,10 @@ impl OneDrive {
         if self.naming.is_none() && self.confirm_delete.is_none() && self.selected.len() == 1 && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
             let path = self.selected.iter().next().cloned().unwrap();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.naming = Some((Some(path), name));
+            self.start_rename(path, name);
         }
         if rq.new_folder {
-            self.naming = Some((None, crate::i18n::t("Thư mục mới").into()));
+            self.start_new_folder();
         }
         self.naming_ui(ui.ctx(), p);
         self.delete_ui(ui.ctx(), p);
@@ -821,14 +907,19 @@ impl OneDrive {
 
     /// The breadcrumb: the OneDrive folder, then the folders down to this one; the first ones
     /// fold into "…" when there is no room. Returns the folder clicked.
-    fn crumbs_ui(&self, ui: &mut egui::Ui, p: &Palette) -> Option<PathBuf> {
-        let c = self.cwd.as_ref()?;
-        let (name, root) = self.root_of(c)?;
+    /// Each "›" opens a dropdown of the folders in the folder before it, as in Explorer.
+    fn crumbs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<PathBuf> {
+        if !ui.ctx().any_popup_open() {
+            // Read again on the next opening (folders may have come or gone).
+            self.crumb_menu = None;
+        }
+        let c = self.cwd.clone()?;
+        let (name, root) = self.root_of(&c).cloned()?;
         let mut target = None;
-        if ui.link(RichText::new(name).color(p.fg2)).clicked() {
+        if ui.link(RichText::new(&name).color(p.fg2)).clicked() {
             target = Some(root.clone());
         }
-        let rel = c.strip_prefix(root).map(Path::to_path_buf).unwrap_or_default();
+        let rel = c.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_default();
         let mut acc = root.clone();
         let segs: Vec<(String, PathBuf)> = rel
             .components()
@@ -838,6 +929,8 @@ impl OneDrive {
             })
             .collect();
         let start = crumb_start(segs.len(), ui.available_width());
+        // The folder before segment `i` (the OneDrive folder for the first).
+        let parent_of = |i: usize| if i == 0 { root.clone() } else { segs[i - 1].1.clone() };
         if start > 0 {
             ui.label(RichText::new("›").color(p.fg3));
             let hidden = &segs[start - 1].1;
@@ -846,7 +939,7 @@ impl OneDrive {
             }
         }
         for (i, (n, path)) in segs.iter().enumerate().skip(start) {
-            ui.label(RichText::new("›").color(p.fg3));
+            self.crumb_sep(ui, p, &parent_of(i), Some(path), &mut target);
             let mut txt = RichText::new(n).color(p.fg);
             if i + 1 == segs.len() {
                 txt = txt.family(crate::theme::semibold());
@@ -855,7 +948,155 @@ impl OneDrive {
                 target = Some(path.clone());
             }
         }
+        // A last "›": the folders in this one.
+        self.crumb_sep(ui, p, &c, None, &mut target);
         target
+    }
+
+    /// A breadcrumb "›" that drops down the folders in `parent` (`current`: the one shown next,
+    /// ticked). Sets `target` to the folder picked.
+    fn crumb_sep(&mut self, ui: &mut egui::Ui, p: &Palette, parent: &Path, current: Option<&PathBuf>, target: &mut Option<PathBuf>) {
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
+            ui.visuals_mut().button_frame = false;
+            let r = ui.menu_button(RichText::new("›").color(p.fg3), |ui| {
+                let (kids, more) = self.crumb_children(parent);
+                if kids.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Không có thư mục con")).color(p.fg3));
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("od-crumb-menu").max_height(360.0).show(ui, |ui| {
+                    for (n, path) in kids {
+                        let on = current.is_some_and(|c| eq_ci(c, &path));
+                        if ui.selectable_label(on, format!("📁  {n}")).clicked() {
+                            *target = Some(path);
+                            ui.close();
+                        }
+                    }
+                    if more > 0 {
+                        ui.label(RichText::new(crate::i18n::tf(format!("… và {} mục khác", more))).color(p.fg3));
+                    }
+                });
+            });
+            r.response.on_hover_text(crate::i18n::t("Các thư mục trong thư mục này"));
+        });
+    }
+
+    /// The folders in `dir` for a breadcrumb dropdown (at most CRUMB_MENU_MAX, and how many more),
+    /// read once while the dropdown is open. Names and attributes only, nothing is downloaded.
+    fn crumb_children(&mut self, dir: &Path) -> (Vec<(String, PathBuf)>, usize) {
+        if self.crumb_menu.as_ref().is_none_or(|(d, _)| !eq_ci(d, dir)) {
+            let kids = od::list_dir(dir).map(|v| subfolders(&v)).unwrap_or_default();
+            self.crumb_menu = Some((dir.to_path_buf(), kids));
+        }
+        let all = self.crumb_menu.as_ref().map(|(_, k)| k.as_slice()).unwrap_or_default();
+        (all.iter().take(CRUMB_MENU_MAX).cloned().collect(), all.len().saturating_sub(CRUMB_MENU_MAX))
+    }
+
+    /// The bar shown while several items are selected: what can be done with all of them.
+    fn selection_bar(&mut self, ui: &mut egui::Ui, p: &Palette, shown: &[Entry], sizes: &HashMap<PathBuf, SizeSum>, rq: &mut Reqs) {
+        let picked: Vec<&Entry> = shown.iter().filter(|e| self.selected.contains(&e.path)).collect();
+        if picked.len() < 2 {
+            return;
+        }
+        let t = crate::i18n::t;
+        let paths: Vec<PathBuf> = picked.iter().map(|e| e.path.clone()).collect();
+        let files: Vec<Entry> = picked.iter().filter(|e| !e.dir).map(|e| (*e).clone()).collect();
+        let dirs: Vec<PathBuf> = picked.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
+        let bytes: u64 = picked.iter().map(|e| entry_bytes(e, sizes)).sum();
+        let cloud = picked.iter().filter(|e| e.state == "cloud").count();
+        egui::Frame::new()
+            .fill(crate::kit::accent_bg(p))
+            .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.45)))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .outer_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 6 })
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                ui.horizontal_wrapped(|ui| {
+                    if crate::kit::btn(ui, p, "x", "").on_hover_text(t("Bỏ chọn (Esc)")).clicked() {
+                        rq.clear_sel = true;
+                    }
+                    ui.label(RichText::new(crate::i18n::tf(format!("Đã chọn {} mục · {}", picked.len(), fmt_size(bytes)))).family(crate::theme::semibold()).color(p.fg));
+                    if cloud > 0 {
+                        ui.label(RichText::new(crate::i18n::tf(format!("· {} chỉ trên mạng", cloud))).size(12.0).color(p.fg3));
+                    }
+                    crate::kit::tb_sep(ui, p);
+                    if !files.is_empty() {
+                        let label = crate::i18n::tf(format!("Mở {} file", files.len().min(20)));
+                        let tip = if files.len() > 20 { t("Mở 20 file đầu; thư mục không được mở") } else { t("Mở các file đã chọn; thư mục không được mở") };
+                        if crate::kit::btn(ui, p, "external", &label).on_hover_text(tip).clicked() {
+                            rq.open_many = files.iter().take(20).cloned().collect();
+                        }
+                    }
+                    if crate::kit::btn(ui, p, "copy", t("Copy đường dẫn")).on_hover_text("Ctrl+Shift+C").clicked() {
+                        ui.ctx().copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
+                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã copy {} đường dẫn", paths.len())));
+                    }
+                    if crate::kit::btn(ui, p, "download", t("Giữ trên máy")).on_hover_text(t("Luôn giữ trên máy này")).clicked() {
+                        rq.pin = Some((paths.clone(), true));
+                    }
+                    if crate::kit::btn(ui, p, "cloud", t("Giải phóng")).on_hover_text(t("Giải phóng dung lượng")).clicked() {
+                        rq.pin = Some((paths.clone(), false));
+                    }
+                    if !dirs.is_empty() && crate::kit::btn(ui, p, "database", t("Tính dung lượng")).on_hover_text(t("Cộng kích thước mọi file trong thư mục, kể cả file chỉ trên mạng (không tải về)")).clicked() {
+                        rq.size = Some(dirs.clone());
+                    }
+                    if crate::kit::btn(ui, p, "trash", t("Thùng rác")).on_hover_text(t("Chuyển vào Thùng rác (Del), có hỏi trước")).clicked() {
+                        rq.del = Some(paths.clone());
+                    }
+                });
+            });
+    }
+
+    /// The details panel with nothing selected: what this folder holds, by sync state, and the
+    /// room left on the drive.
+    fn folder_summary_ui(&mut self, ui: &mut egui::Ui, p: &Palette, shown: &[Entry]) {
+        let t = crate::i18n::t;
+        let b = breakdown(shown);
+        let title = self.cwd.as_deref().map(name_of).unwrap_or_default();
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "folder", 18.0, Color32::from_rgb(0xe8, 0xa9, 0x3a));
+            ui.add(egui::Label::new(RichText::new(title).family(crate::theme::semibold()).size(15.0)).truncate());
+        });
+        ui.add_space(8.0);
+        let total = b.local + b.pinned + b.cloud;
+        // A bar split by sync state (files only; folder contents are not counted).
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), Sense::hover());
+        ui.painter().rect_filled(r, 5.0, p.bg3);
+        if total > 0 {
+            let mut x = r.left();
+            for (bytes, st) in [(b.pinned, "pinned"), (b.local, "local"), (b.cloud, "cloud")] {
+                let w = r.width() * share(bytes, total);
+                if w > 0.0 {
+                    let seg = egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(w, r.height()));
+                    ui.painter().with_clip_rect(r).rect_filled(seg, 0.0, badge(st, p.dark).1);
+                    x += w;
+                }
+            }
+        }
+        ui.add_space(8.0);
+        egui::Grid::new("od-folder-sum").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            field(ui, p, t("Nội dung"), crate::i18n::tf(format!("{} file · {} thư mục", b.files, b.dirs)));
+            field(ui, p, t("Trên máy này"), fmt_size(b.local + b.pinned));
+            field(ui, p, t("Luôn giữ"), fmt_size(b.pinned));
+            field(ui, p, t("Chỉ trên mạng"), fmt_size(b.cloud));
+            if let Some((free, all)) = self.disk_space() {
+                field(ui, p, t("Ổ đĩa còn trống"), crate::i18n::tf(format!("{} / {}", fmt_size(free), fmt_size(all))));
+            }
+        });
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(t("Chỉ tính các file đang hiện, không tính nội dung thư mục con.")).size(11.5).color(p.fg3)).wrap());
+    }
+
+    /// Free and total bytes of the drive holding the current folder, read at most every 10 s.
+    fn disk_space(&mut self) -> Option<(u64, u64)> {
+        let c = self.cwd.clone()?;
+        let fresh = self.disk_cache.as_ref().is_some_and(|(d, at, _)| eq_ci(d, &c) && at.elapsed() < std::time::Duration::from_secs(10));
+        if !fresh {
+            self.disk_cache = Some((c.clone(), std::time::Instant::now(), disk_free(&c)));
+        }
+        self.disk_cache.as_ref().and_then(|(_, _, v)| *v)
     }
 
     /// The list view: a table with sortable columns; the narrower the tab, the fewer columns.
@@ -892,7 +1133,16 @@ impl OneDrive {
         table
             .column(Column::exact(100.0))
             .header(32.0, |mut h| {
-                h.col(|_| {});
+                // The icon column sorts by type (extension).
+                h.col(|ui| {
+                    let on = self.sort.0 == SortKey::Type;
+                    let txt = if on { if self.sort.1 { "▲" } else { "▼" } } else { "◇" };
+                    let r = ui.add(egui::Label::new(RichText::new(txt).family(crate::theme::semibold()).color(if on { p.fg2 } else { p.fg3 })).sense(Sense::click()));
+                    if r.on_hover_text(crate::i18n::t("Sắp xếp theo loại")).clicked() {
+                        self.sort = (SortKey::Type, if on { !self.sort.1 } else { true });
+                        self.save();
+                    }
+                });
                 h.col(|ui| header(ui, self, crate::i18n::t("Tên"), SortKey::Name));
                 h.col(|ui| header(ui, self, if state_full { crate::i18n::t("Trạng thái") } else { "☁" }, SortKey::State));
                 if show_mod {
@@ -971,7 +1221,7 @@ impl OneDrive {
             ui.add_space(6.0);
             ui.label(RichText::new(crate::i18n::t("Sắp xếp")).size(12.0).color(p.fg3));
             let mut k = self.sort.0;
-            let keys = [(SortKey::Name, crate::i18n::t("Tên")), (SortKey::Modified, crate::i18n::t("Sửa đổi")), (SortKey::Size, crate::i18n::t("Kích thước")), (SortKey::State, crate::i18n::t("Trạng thái"))];
+            let keys = [(SortKey::Name, crate::i18n::t("Tên")), (SortKey::Modified, crate::i18n::t("Sửa đổi")), (SortKey::Size, crate::i18n::t("Kích thước")), (SortKey::Type, crate::i18n::t("Loại")), (SortKey::State, crate::i18n::t("Trạng thái"))];
             if crate::kit::seg(ui, p, &mut k, &keys) {
                 self.sort = (k, true);
                 self.save();
@@ -1099,6 +1349,10 @@ impl OneDrive {
             rq.open = Some(e.clone());
             ui.close();
         }
+        if !e.dir && ui.button(crate::i18n::t("Mở bằng…")).on_hover_text(crate::i18n::t("Chọn ứng dụng để mở file này (hộp thoại của Windows)")).clicked() {
+            open_with(e.path.clone());
+            ui.close();
+        }
         if searching && ui.button(crate::i18n::t("Mở thư mục chứa")).clicked() {
             rq.locate = Some(e.path.clone());
             ui.close();
@@ -1158,8 +1412,12 @@ impl OneDrive {
             ui.ctx().copy_text(sel.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
             ui.close();
         }
+        if ui.button(crate::i18n::t("Copy tên")).clicked() {
+            ui.ctx().copy_text(sel.iter().map(|x| name_of(x)).collect::<Vec<_>>().join("\r\n"));
+            ui.close();
+        }
         if ui.button(crate::i18n::t("Đổi tên…    F2")).clicked() {
-            self.naming = Some((Some(e.path.clone()), e.name.clone()));
+            self.start_rename(e.path.clone(), e.name.clone());
             ui.close();
         }
         if !e.dir && e.path.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_lowercase().as_str(), "md" | "markdown" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "mmd")) && ui.button(crate::i18n::t("Xem trước trong Code")).clicked() {
@@ -1211,11 +1469,12 @@ impl OneDrive {
         }
         let cur = self.focus.as_ref().and_then(|f| picked.iter().find(|e| &e.path == f)).or(picked.first()).map(|e| (*e).clone());
         let Some(e) = cur else {
-            ui.add_space(30.0);
+            self.folder_summary_ui(ui, p, shown);
+            ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                crate::icons::show(ui, "info", 28.0, p.fg3);
-                ui.add_space(6.0);
-                ui.label(RichText::new(t("Chọn một mục để xem chi tiết.")).color(p.fg2));
+                crate::icons::show(ui, "info", 22.0, p.fg3);
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("Chọn một mục để xem chi tiết.")).size(12.0).color(p.fg3));
             });
             return;
         };
@@ -1432,25 +1691,28 @@ impl OneDrive {
         }
     }
 
-    fn sorted_filtered(&self) -> Vec<Entry> {
+    /// The folder's items (or the search results) the filter text keeps, before the kind filter.
+    fn text_filtered(&self) -> impl Iterator<Item = &Entry> {
         // Search results are already matched; the folder is filtered by every word, marks ignored.
         let (src, w) = match &self.search {
             Some(s) => (&s.found, vec![]),
             None => (&self.items, words(&self.filter)),
         };
-        let mut v: Vec<Entry> = src.iter().filter(|e| w.is_empty() || matches_words(&fold(&e.name), &w)).cloned().collect();
+        src.iter().filter(move |e| w.is_empty() || matches_words(&fold(&e.name), &w))
+    }
+
+    /// Something would be shown without the kind filter.
+    fn any_without_kind(&self) -> bool {
+        self.text_filtered().next().is_some()
+    }
+
+    fn sorted_filtered(&self) -> Vec<Entry> {
+        let kind = self.kind;
+        let mut v: Vec<Entry> = self.text_filtered().filter(|e| kind_matches(kind, e)).cloned().collect();
         let (k, asc) = self.sort;
         // Folders sort by the size worked out for them, if any.
         let sizes = if k == SortKey::Size { self.size_snapshot() } else { HashMap::new() };
-        v.sort_by(|a, b| {
-            let o = match k {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SortKey::State => a.state.cmp(b.state),
-                SortKey::Modified => a.mtime.cmp(&b.mtime),
-                SortKey::Size => entry_bytes(a, &sizes).cmp(&entry_bytes(b, &sizes)),
-            };
-            b.dir.cmp(&a.dir).then(if asc { o } else { o.reverse() })
-        });
+        v.sort_by(|a, b| cmp_entries(a, b, k, asc, &sizes));
         v
     }
 
@@ -1636,9 +1898,9 @@ fn field(ui: &mut egui::Ui, p: &Palette, label: &str, value: String) {
 /// The toolbar for a tab `w` wide: (the "open elsewhere" buttons as icons only, those buttons on
 /// a second row).
 fn toolbar_mode(w: f32) -> (bool, bool) {
-    if w >= 1480.0 {
+    if w >= 1600.0 {
         (false, false)
-    } else if w >= 1160.0 {
+    } else if w >= 1240.0 {
         (true, false)
     } else {
         (false, true)
@@ -2272,21 +2534,40 @@ impl OneDrive {
 
     /// The rename / new-folder dialog.
     fn naming_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let sel = self.naming_sel.take();
+        let warned = self.rename_ext_ok.clone();
         let Some((target, name)) = self.naming.as_mut() else { return };
         let mut done = false;
         let mut cancel = false;
+        let edit_id = egui::Id::NULL.with("od-naming-edit");
+        if let Some(n) = sel {
+            // Opening: the name without its extension selected, as Explorer does.
+            let mut st = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            egui::TextEdit::store_state(ctx, edit_id, st);
+        }
         egui::Modal::new(egui::Id::NULL.with("od-naming"))
             .frame(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.label(RichText::new(if target.is_some() { crate::i18n::t("Đổi tên") } else { crate::i18n::t("Thư mục mới") }).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(name).id(edit_id).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 if !r.has_focus() && !r.lost_focus() {
                     r.request_focus();
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     done = true;
+                }
+                // What is wrong with the name, as it is typed; the extension warning once asked.
+                let trimmed = name.trim();
+                if let Some(problem) = name_problem(trimmed) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(problem).size(12.0).color(crate::kit::RED)).wrap());
+                } else if warned.as_deref() == Some(trimmed) {
+                    let old = target.as_deref().map(name_of).unwrap_or_default();
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Đổi phần mở rộng “{}” thành “{}”? File có thể không mở được nữa. Nhấn Đổi tên lần nữa để xác nhận.", ext_label(&old), ext_label(trimmed)))).size(12.0).color(warn_amber(p))).wrap());
                 }
                 ui.add_space(10.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2300,6 +2581,7 @@ impl OneDrive {
             });
         if cancel {
             self.naming = None;
+            self.rename_ext_ok = None;
             return;
         }
         if !done {
@@ -2307,12 +2589,26 @@ impl OneDrive {
         }
         let (target, name) = self.naming.take().unwrap();
         let name = name.trim().to_string();
-        let bad = name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']);
-        if bad {
-            crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Tên không hợp lệ: trống hoặc có một trong các ký tự \\ / : * ? \" < > |"));
+        if let Some(problem) = name_problem(&name) {
+            crate::kit::toast(ctx, crate::kit::Kind::Error, problem);
             self.naming = Some((target, name));
             return;
         }
+        if let Some(old) = &target {
+            let old_name = name_of(old);
+            if old_name == name {
+                // Nothing changed.
+                self.rename_ext_ok = None;
+                return;
+            }
+            // A file whose extension changes: asked once in the dialog, renamed on the second try.
+            if ext_changed(&old_name, &name, old.is_dir()) && self.rename_ext_ok.as_deref() != Some(name.as_str()) {
+                self.rename_ext_ok = Some(name.clone());
+                self.naming = Some((target, name));
+                return;
+            }
+        }
+        self.rename_ext_ok = None;
         let Some(cwd) = self.cwd.clone() else { return };
         let result = match &target {
             Some(old) => {
@@ -2344,6 +2640,188 @@ impl OneDrive {
             Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, e),
         }
     }
+}
+
+/// A warning colour (extension change), readable on light and dark pages.
+fn warn_amber(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(0xf0, 0xb4, 0x50) } else { Color32::from_rgb(0x9a, 0x5b, 0x00) }
+}
+
+/// The kind of an item, for the kind filter.
+fn kind_of(e: &Entry) -> Kind {
+    if e.dir {
+        return Kind::Folder;
+    }
+    let ext = ext_of(&e.path);
+    match ext.as_str() {
+        x if is_image_ext(x) => Kind::Image,
+        "svg" | "ico" | "heic" | "heif" | "tif" | "tiff" | "avif" | "psd" => Kind::Image,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "xlsm" | "csv" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf" | "txt" | "md" | "markdown" | "one" | "epub" => Kind::Doc,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "m4v" | "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "wma" => Kind::Media,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" | "iso" => Kind::Archive,
+        x if is_text_ext(x) => Kind::Code,
+        _ => Kind::All,
+    }
+}
+
+/// `e` is shown under kind filter `k` (`All` shows everything; files of no known kind only there).
+fn kind_matches(k: Kind, e: &Entry) -> bool {
+    k == Kind::All || kind_of(e) == k
+}
+
+fn kind_label(k: Kind) -> &'static str {
+    let t = crate::i18n::t;
+    match k {
+        Kind::All => t("Mọi loại"),
+        Kind::Folder => t("Thư mục"),
+        Kind::Image => t("Ảnh"),
+        Kind::Doc => t("Tài liệu"),
+        Kind::Media => t("Video, nhạc"),
+        Kind::Archive => t("File nén"),
+        Kind::Code => t("Mã, cấu hình"),
+    }
+}
+
+/// The list order: folders first, then by `k` (`asc` or not); ties by name for Type.
+fn cmp_entries(a: &Entry, b: &Entry, k: SortKey, asc: bool, sizes: &HashMap<PathBuf, SizeSum>) -> std::cmp::Ordering {
+    let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+    let o = match k {
+        SortKey::Name => name(),
+        SortKey::State => a.state.cmp(b.state),
+        SortKey::Modified => a.mtime.cmp(&b.mtime),
+        SortKey::Size => entry_bytes(a, sizes).cmp(&entry_bytes(b, sizes)),
+        SortKey::Type => {
+            let ty = |e: &Entry| if e.dir { String::new() } else { ext_of(&e.path) };
+            ty(a).cmp(&ty(b)).then_with(name)
+        }
+    };
+    b.dir.cmp(&a.dir).then(if asc { o } else { o.reverse() })
+}
+
+/// The folders among `items` as (name, path), sorted by name as the list does.
+fn subfolders(items: &[Entry]) -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = items.iter().filter(|e| e.dir).map(|e| (e.name.clone(), e.path.clone())).collect();
+    v.sort_by_key(|(n, _)| n.to_lowercase());
+    v
+}
+
+/// What a folder's listed items hold, by sync state (files only).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Breakdown {
+    files: u64,
+    dirs: u64,
+    local: u64,
+    pinned: u64,
+    cloud: u64,
+}
+
+fn breakdown(items: &[Entry]) -> Breakdown {
+    let mut b = Breakdown::default();
+    for e in items {
+        if e.dir {
+            b.dirs += 1;
+            continue;
+        }
+        b.files += 1;
+        match e.state {
+            "cloud" => b.cloud += e.size,
+            "pinned" => b.pinned += e.size,
+            _ => b.local += e.size,
+        }
+    }
+    b
+}
+
+/// `part` of `total` as 0..=1 (0 when total is 0).
+fn share(part: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { (part as f64 / total as f64).clamp(0.0, 1.0) as f32 }
+}
+
+/// Characters selected when renaming `name`: all but the extension of a file (".gitignore" and
+/// folders: all of it).
+fn stem_chars(name: &str, dir: bool) -> usize {
+    let n = name.chars().count();
+    if dir {
+        return n;
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[..i].chars().count(),
+        _ => n,
+    }
+}
+
+/// The extension of a file name, lower case ("" when none; ".gitignore" has none).
+fn name_ext(name: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[i + 1..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Renaming file `old` to `new` changes its extension (case does not count; folders never).
+fn ext_changed(old: &str, new: &str, dir: bool) -> bool {
+    !dir && name_ext(old) != name_ext(new)
+}
+
+/// An extension as shown in the warning: ".pdf", or "(không có)" when there is none.
+fn ext_label(name: &str) -> String {
+    let e = name_ext(name);
+    if e.is_empty() { crate::i18n::t("(không có)").to_string() } else { format!(".{e}") }
+}
+
+/// Why Windows would refuse `name` (already trimmed) as a file or folder name, if it would.
+fn name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.chars().any(|c| (c as u32) < 32) {
+        return Some(crate::i18n::t("Tên không hợp lệ: trống hoặc có một trong các ký tự \\ / : * ? \" < > |"));
+    }
+    if name == "." || name == ".." || name.ends_with('.') {
+        return Some(crate::i18n::t("Tên không được kết thúc bằng dấu chấm."));
+    }
+    if name.encode_utf16().count() > 255 {
+        return Some(crate::i18n::t("Tên quá dài (tối đa 255 ký tự)."));
+    }
+    // CON, PRN, AUX, NUL, COM1–9, LPT1–9, with or without an extension.
+    let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit() && base.as_bytes()[3] != b'0');
+    if reserved {
+        return Some(crate::i18n::t("Windows dành riêng tên này (CON, PRN, AUX, NUL, COM1…, LPT1…)."));
+    }
+    None
+}
+
+/// The Windows "Open with" dialog for file `path` (on its own thread: the dialog is modal).
+#[cfg(windows)]
+fn open_with(path: PathBuf) {
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO};
+        let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let info = OPENASINFO { pcszFile: windows::core::PCWSTR(wide.as_ptr()), pcszClass: windows::core::PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION };
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let _ = unsafe { SHOpenWithDialog(None, &info) };
+        if com {
+            unsafe { CoUninitialize() };
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn open_with(_path: PathBuf) {}
+
+/// Free and total bytes of the drive holding `path`.
+#[cfg(windows)]
+fn disk_free(path: &Path) -> Option<(u64, u64)> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let h = windows::core::HSTRING::from(path.as_os_str());
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(&h, Some(&mut free as *mut u64), Some(&mut total as *mut u64), None) }.ok()?;
+    (total > 0).then_some((free, total))
+}
+
+#[cfg(not(windows))]
+fn disk_free(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 /// Files the Code tab edits: known text / code / image-preview extensions, or a small file with
@@ -2651,7 +3129,9 @@ mod tests {
         assert_eq!(crumb_start(5, 100.0), 4);
         assert_eq!(crumb_start(0, 100.0), 0);
         assert_eq!(toolbar_mode(1600.0), (false, false));
-        assert_eq!(toolbar_mode(1200.0), (true, false));
+        assert_eq!(toolbar_mode(1599.0), (true, false));
+        assert_eq!(toolbar_mode(1300.0), (true, false));
+        assert_eq!(toolbar_mode(1200.0), (false, true));
         assert_eq!(toolbar_mode(800.0).1, true);
         let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0));
         let f = fit(egui::vec2(400.0, 100.0), r, 1.0);
@@ -2685,5 +3165,106 @@ mod tests {
         assert_eq!(fmt_size(1023), "1023 B");
         assert_eq!(fmt_size(1536), "1.5 KB");
         assert_eq!(fmt_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    fn ent(name: &str, dir: bool, size: u64, mtime: u64, state: &'static str) -> Entry {
+        Entry { name: name.into(), path: PathBuf::from(r"C:\od").join(name), dir, size, mtime, state }
+    }
+
+    #[test]
+    fn kinds_of_items() {
+        assert_eq!(kind_of(&ent("Docs", true, 0, 0, "local")), Kind::Folder);
+        assert_eq!(kind_of(&ent("a.JPG", false, 1, 0, "local")), Kind::Image);
+        assert_eq!(kind_of(&ent("icon.svg", false, 1, 0, "local")), Kind::Image);
+        assert_eq!(kind_of(&ent("Báo cáo.docx", false, 1, 0, "cloud")), Kind::Doc);
+        assert_eq!(kind_of(&ent("notes.md", false, 1, 0, "local")), Kind::Doc);
+        assert_eq!(kind_of(&ent("clip.MP4", false, 1, 0, "local")), Kind::Media);
+        assert_eq!(kind_of(&ent("x.tar.gz", false, 1, 0, "local")), Kind::Archive);
+        assert_eq!(kind_of(&ent("main.rs", false, 1, 0, "local")), Kind::Code);
+        assert_eq!(kind_of(&ent("blob.xyz", false, 1, 0, "local")), Kind::All);
+        // A folder named like a file is still a folder.
+        assert_eq!(kind_of(&ent("photos.jpg", true, 0, 0, "local")), Kind::Folder);
+        assert!(kind_matches(Kind::All, &ent("blob.xyz", false, 1, 0, "local")));
+        assert!(!kind_matches(Kind::Image, &ent("blob.xyz", false, 1, 0, "local")));
+        assert!(kind_matches(Kind::Code, &ent("a.toml", false, 1, 0, "local")));
+        assert_eq!(KINDS.len(), 7);
+        assert_eq!(KINDS[0], Kind::All);
+    }
+
+    #[test]
+    fn sort_by_type_keeps_folders_first_and_ties_by_name() {
+        let mut v = vec![ent("b.txt", false, 1, 0, "local"), ent("Zeta", true, 0, 0, "local"), ent("a.pdf", false, 1, 0, "local"), ent("c.TXT", false, 1, 0, "local"), ent("alpha", true, 0, 0, "local"), ent("README", false, 1, 0, "local")];
+        let none = HashMap::new();
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Type, true, &none));
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "Zeta", "README", "a.pdf", "b.txt", "c.TXT"]);
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Type, false, &none));
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Zeta", "alpha", "c.TXT", "b.txt", "a.pdf", "README"]);
+        // The other keys are unchanged: by size, folders still first.
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Name, true, &none));
+        assert_eq!(v[0].name, "alpha");
+        let t = serde_json::to_string(&Saved { sort: SortKey::Type, asc: true, view: View::List, details: false }).unwrap();
+        assert_eq!(serde_json::from_str::<Saved>(&t).unwrap().sort, SortKey::Type);
+    }
+
+    #[test]
+    fn subfolders_for_the_breadcrumb_menu() {
+        let items = vec![ent("b", true, 0, 0, "local"), ent("x.txt", false, 1, 0, "local"), ent("A", true, 0, 0, "cloud"), ent("c", true, 0, 0, "local")];
+        let s = subfolders(&items);
+        let names: Vec<&str> = s.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["A", "b", "c"]);
+        assert_eq!(s[0].1, PathBuf::from(r"C:\od\A"));
+        assert!(subfolders(&[]).is_empty());
+    }
+
+    #[test]
+    fn breakdown_by_state() {
+        let items = vec![ent("d", true, 0, 0, "local"), ent("a", false, 100, 0, "local"), ent("b", false, 50, 0, "pinned"), ent("c", false, 1000, 0, "cloud"), ent("e", false, 5, 0, "cloud")];
+        let b = breakdown(&items);
+        assert_eq!(b, Breakdown { files: 4, dirs: 1, local: 100, pinned: 50, cloud: 1005 });
+        assert_eq!(breakdown(&[]), Breakdown::default());
+        assert_eq!(share(0, 0), 0.0);
+        assert_eq!(share(1, 4), 0.25);
+        assert_eq!(share(9, 4), 1.0);
+    }
+
+    #[test]
+    fn rename_selects_the_stem_and_spots_extension_changes() {
+        assert_eq!(stem_chars("report.final.pdf", false), "report.final".len());
+        assert_eq!(stem_chars("Báo cáo.xlsx", false), 7);
+        assert_eq!(stem_chars(".gitignore", false), 10);
+        assert_eq!(stem_chars("README", false), 6);
+        assert_eq!(stem_chars("my.folder", true), 9);
+        assert!(ext_changed("a.pdf", "a.txt", false));
+        assert!(ext_changed("a.pdf", "a", false));
+        assert!(ext_changed("README", "README.md", false));
+        assert!(!ext_changed("a.pdf", "b.PDF", false));
+        assert!(!ext_changed("a.pdf", "b.pdf", false));
+        assert!(!ext_changed("v1.0", "v2.5", true));
+        assert!(!ext_changed(".env", ".envrc", false));
+        assert_eq!(ext_label("x.PDF"), ".pdf");
+        assert_eq!(name_ext(".gitignore"), "");
+    }
+
+    #[test]
+    fn names_windows_refuses() {
+        for ok in ["a.txt", "Báo cáo tháng 3", ".gitignore", "icon.txt", "COM0", "LPT", "console.log", "nul_file"] {
+            assert_eq!(name_problem(ok), None, "{ok}");
+        }
+        for bad in ["", "a/b", "a\\b", "x:y", "q?", "a*", "\"q\"", "<a>", "a|b", "tab\there", "a.", ".", "..", "CON", "con.txt", "Aux", "NUL.tar.gz", "COM1", "lpt9.doc", "PRN "] {
+            assert!(name_problem(bad).is_some(), "{bad}");
+        }
+        assert!(name_problem(&"a".repeat(256)).is_some());
+        assert!(name_problem(&"a".repeat(255)).is_none());
+    }
+
+    /// The pure helpers never touch the disk; this one only reads a temp folder's drive.
+    #[test]
+    fn disk_free_of_the_temp_drive() {
+        let dir = std::env::temp_dir();
+        if let Some((free, total)) = disk_free(&dir) {
+            assert!(total > 0 && free <= total);
+        }
     }
 }
