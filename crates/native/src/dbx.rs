@@ -1679,6 +1679,214 @@ pub fn script_ddl(ddl: &str) -> String {
     }
 }
 
+/// The WHERE part of an UPDATE / DELETE template: the key columns compared with NULL (matches no
+/// row until the user fills them in), or `1 = 0` when the table has no key.
+fn key_where(engine: &str, pk: &[String]) -> String {
+    if pk.is_empty() {
+        "WHERE 1 = 0;".to_string()
+    } else {
+        format!("WHERE {};", pk.iter().map(|c| format!("{} = NULL", ident(engine, c))).collect::<Vec<_>>().join("\n  AND "))
+    }
+}
+
+/// An UPDATE template: every column that is not a key set to NULL with its type in a comment,
+/// WHERE on the primary key. Text for the editor only; as written it changes no row.
+pub fn script_update(engine: &str, schema: Option<&str>, name: &str, cols: &[(String, String)], pk: &[String]) -> String {
+    let t = qualified(engine, schema, name);
+    let set: Vec<&(String, String)> = cols.iter().filter(|(c, _)| !pk.contains(c)).collect();
+    let set: Vec<&(String, String)> = if set.is_empty() { cols.iter().collect() } else { set };
+    if set.is_empty() {
+        return format!("UPDATE {t}\nSET ? = NULL\n{}\n", key_where(engine, pk));
+    }
+    let n = set.len();
+    let lines = set
+        .iter()
+        .enumerate()
+        .map(|(i, (c, ty))| {
+            let comma = if i + 1 < n { "," } else { "" };
+            let note = if ty.is_empty() { String::new() } else { format!(" -- {}", ty.replace('\n', " ")) };
+            format!("  {} = NULL{comma}{note}", ident(engine, c))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("UPDATE {t}\nSET\n{lines}\n{}\n", key_where(engine, pk))
+}
+
+/// A DELETE template with a WHERE on the primary key (as written it deletes no row).
+pub fn script_delete(engine: &str, schema: Option<&str>, name: &str, pk: &[String]) -> String {
+    format!("DELETE FROM {}\n{}\n", qualified(engine, schema, name), key_where(engine, pk))
+}
+
+/// `CREATE [UNIQUE] INDEX` for an index of Strata's `/describe` (`{name, columns, unique,
+/// primary, definition}`); a primary key as `ALTER TABLE … ADD PRIMARY KEY`. PostgreSQL's own
+/// definition is used when Strata has it.
+pub fn index_ddl(engine: &str, schema: Option<&str>, table: &str, idx: &Value) -> String {
+    if let Some(d) = idx["definition"].as_str().filter(|d| d.trim().to_uppercase().starts_with("CREATE")) {
+        return format!("{};", d.trim().trim_end_matches(';'));
+    }
+    let t = qualified(engine, schema, table);
+    let cols: Vec<String> = idx["columns"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|c| ident(engine, c)).collect();
+    let list = cols.join(", ");
+    if idx["primary"].as_bool().unwrap_or(false) {
+        return format!("ALTER TABLE {t} ADD PRIMARY KEY ({list});");
+    }
+    let unique = if idx["unique"].as_bool().unwrap_or(false) { "UNIQUE " } else { "" };
+    let name = idx["name"].as_str().unwrap_or("");
+    let name = if name.is_empty() { format!("idx_{table}_{}", idx["columns"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("_")) } else { name.to_string() };
+    format!("CREATE {unique}INDEX {} ON {t} ({list});", ident(engine, &name))
+}
+
+/// `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY … REFERENCES …` for a foreign key of `/describe`
+/// (`{name, columns, ref_schema, ref_table, ref_columns}`).
+pub fn fk_ddl(engine: &str, schema: Option<&str>, table: &str, fk: &Value) -> String {
+    let list = |k: &str| fk[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(|c| ident(engine, c)).collect::<Vec<_>>().join(", ");
+    let name = fk["name"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" CONSTRAINT {}", ident(engine, n))).unwrap_or_default();
+    let target = qualified(engine, fk["ref_schema"].as_str(), fk["ref_table"].as_str().unwrap_or(""));
+    format!("ALTER TABLE {}\n  ADD{name} FOREIGN KEY ({}) REFERENCES {target} ({});", qualified(engine, schema, table), list("columns"), list("ref_columns"))
+}
+
+/// A foreign key in a line: `a, b → other.x, y`.
+pub fn fk_text(fk: &Value) -> String {
+    let list = |k: &str| fk[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let target = match fk["ref_schema"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => format!("{s}.{}", fk["ref_table"].as_str().unwrap_or("")),
+        None => fk["ref_table"].as_str().unwrap_or("").to_string(),
+    };
+    format!("{} → {target} ({})", list("columns"), list("ref_columns"))
+}
+
+/// A column as in a CREATE TABLE: `name type [NOT NULL] [DEFAULT x]`.
+pub fn column_def(engine: &str, c: &Value) -> String {
+    let mut s = format!("{} {}", ident(engine, c["name"].as_str().unwrap_or("")), c["data_type"].as_str().unwrap_or(""));
+    if !c["nullable"].as_bool().unwrap_or(true) {
+        s.push_str(" NOT NULL");
+    }
+    if let Some(d) = c["default"].as_str().filter(|d| !d.is_empty()) {
+        s.push_str(&format!(" DEFAULT {d}"));
+    }
+    s.trim_end().to_string()
+}
+
+// ---------- selection statistics ----------
+
+/// What the grid footer shows for the selected cells: how many, how many not NULL, and over the
+/// numeric ones (numbers or text that reads as a number) their count, sum, min and max.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelStats {
+    pub cells: usize,
+    pub filled: usize,
+    pub nums: usize,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl SelStats {
+    pub fn avg(&self) -> Option<f64> {
+        (self.nums > 0).then(|| self.sum / self.nums as f64)
+    }
+}
+
+pub fn sel_stats<'a>(cells: impl IntoIterator<Item = &'a Value>) -> SelStats {
+    let mut s = SelStats { min: f64::INFINITY, max: f64::NEG_INFINITY, ..Default::default() };
+    for v in cells {
+        s.cells += 1;
+        let n = match v {
+            Value::Null => continue,
+            Value::Number(n) => n.as_f64(),
+            Value::String(t) => t.trim().parse::<f64>().ok().filter(|f| f.is_finite() && !t.trim().is_empty()),
+            _ => None,
+        };
+        s.filled += 1;
+        if let Some(f) = n {
+            s.nums += 1;
+            s.sum += f;
+            s.min = s.min.min(f);
+            s.max = s.max.max(f);
+        }
+    }
+    if s.nums == 0 {
+        s.min = 0.0;
+        s.max = 0.0;
+    }
+    s
+}
+
+/// A number for the footer: whole numbers without decimals, others with at most 4, thousands
+/// separated by spaces ("1 234 567.5").
+pub fn fmt_num(f: f64) -> String {
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    let raw = if f.fract() == 0.0 && f.abs() < 1e15 { format!("{f:.0}") } else { format!("{f:.4}").trim_end_matches('0').trim_end_matches('.').to_string() };
+    let (sign, body) = raw.strip_prefix('-').map_or(("", raw.as_str()), |b| ("-", b));
+    let (int, frac) = body.split_once('.').map_or((body, None), |(a, b)| (a, Some(b)));
+    let mut grouped = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(' ');
+        }
+        grouped.push(ch);
+    }
+    match frac {
+        Some(fr) => format!("{sign}{grouped}.{fr}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+// ---------- query editor buffers ----------
+
+/// An open query tab as kept between sessions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Buffer {
+    pub conn: String,
+    pub db: Option<String>,
+    pub title: String,
+    pub sql: String,
+}
+
+/// The buffers to keep: those with text, at most `max` (the last ones).
+pub fn buffers_json(list: &[Buffer], max: usize) -> Value {
+    let keep: Vec<&Buffer> = list.iter().filter(|b| !b.sql.trim().is_empty()).collect();
+    let from = keep.len().saturating_sub(max);
+    Value::Array(keep[from..].iter().map(|b| serde_json::json!({ "conn": b.conn, "db": b.db, "title": b.title, "sql": b.sql })).collect())
+}
+
+/// Buffers read back, those of connections in `known` only.
+pub fn buffers_parse(v: &Value, known: &[String]) -> Vec<Buffer> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let conn = b["conn"].as_str()?.to_string();
+            let sql = b["sql"].as_str()?.to_string();
+            (known.contains(&conn) && !sql.trim().is_empty()).then(|| Buffer { conn, db: b["db"].as_str().filter(|d| !d.is_empty()).map(str::to_string), title: b["title"].as_str().unwrap_or("").to_string(), sql })
+        })
+        .collect()
+}
+
+fn buffers_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-db-tabs.json")
+}
+
+/// The buffers saved last time (nothing while a test screenshot is taken).
+pub fn buffers_load(known: &[String]) -> Vec<Buffer> {
+    if !can_write() {
+        return vec![];
+    }
+    std::fs::read_to_string(buffers_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| buffers_parse(&v, known)).unwrap_or_default()
+}
+
+/// Writes the buffers to `native-db-tabs.json` (not while a test screenshot is taken).
+pub fn buffers_store(list: &[Buffer]) {
+    if !can_write() {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string_pretty(&buffers_json(list, 30)) {
+        let _ = crate::theme::write_atomic(&buffers_path(), &t);
+    }
+}
+
 // ---------- import ----------
 
 /// A file read for import: column names and rows of JSON values.
@@ -2202,6 +2410,78 @@ mod tests {
         assert_eq!(script_insert("mysql", None, "t", &[]), "INSERT INTO `t`\nVALUES ();\n");
         assert_eq!(script_ddl("  CREATE TABLE t (a int);; \n"), "CREATE TABLE t (a int);\n");
         assert_eq!(script_ddl("  "), "");
+    }
+
+    #[test]
+    fn update_delete_templates() {
+        let cols = vec![("id".to_string(), "int".to_string()), ("name".to_string(), "text".to_string()), ("city".to_string(), String::new())];
+        let pk = vec!["id".to_string()];
+        let up = script_update("mysql", None, "kh", &cols, &pk);
+        assert_eq!(up, "UPDATE `kh`\nSET\n  `name` = NULL, -- text\n  `city` = NULL\nWHERE `id` = NULL;\n");
+        // One statement with a WHERE: not flagged as risky, but a write (prod still asks).
+        assert_eq!(statements(&up, "mysql").len(), 1);
+        assert!(dangers(&up, "mysql").is_empty());
+        assert!(is_write(&up, "mysql"));
+        let del = script_delete("postgres", Some("app"), "kh", &["a".to_string(), "b".to_string()]);
+        assert_eq!(del, "DELETE FROM \"app\".\"kh\"\nWHERE \"a\" = NULL\n  AND \"b\" = NULL;\n");
+        assert!(dangers(&del, "postgres").is_empty());
+        // No key: a WHERE that matches nothing.
+        assert_eq!(script_delete("sqlite", None, "t", &[]), "DELETE FROM \"t\"\nWHERE 1 = 0;\n");
+        assert!(dangers(&script_delete("sqlite", None, "t", &[]), "sqlite").is_empty());
+        // Only key columns: they are set too.
+        assert!(script_update("sqlite", None, "t", &[("id".into(), "int".into())], &pk).contains("\"id\" = NULL -- int\nWHERE"));
+    }
+
+    #[test]
+    fn structure_ddl() {
+        let idx = serde_json::json!({ "name": "ix_city", "columns": ["city", "zip"], "unique": true, "primary": false });
+        assert_eq!(index_ddl("mysql", None, "kh", &idx), "CREATE UNIQUE INDEX `ix_city` ON `kh` (`city`, `zip`);");
+        let pk = serde_json::json!({ "name": "PRIMARY", "columns": ["id"], "unique": true, "primary": true });
+        assert_eq!(index_ddl("postgres", Some("app"), "kh", &pk), "ALTER TABLE \"app\".\"kh\" ADD PRIMARY KEY (\"id\");");
+        let pg = serde_json::json!({ "name": "i", "columns": ["a"], "unique": false, "primary": false, "definition": "CREATE INDEX i ON public.t USING btree (a)" });
+        assert_eq!(index_ddl("postgres", None, "t", &pg), "CREATE INDEX i ON public.t USING btree (a);");
+        let unnamed = serde_json::json!({ "columns": ["a", "b"] });
+        assert_eq!(index_ddl("sqlite", None, "t", &unnamed), "CREATE INDEX \"idx_t_a_b\" ON \"t\" (\"a\", \"b\");");
+        let fk = serde_json::json!({ "name": "fk_kh", "columns": ["kh_id"], "ref_schema": null, "ref_table": "kh", "ref_columns": ["id"] });
+        assert_eq!(fk_ddl("mysql", None, "orders", &fk), "ALTER TABLE `orders`\n  ADD CONSTRAINT `fk_kh` FOREIGN KEY (`kh_id`) REFERENCES `kh` (`id`);");
+        assert_eq!(fk_text(&fk), "kh_id → kh (id)");
+        let fk2 = serde_json::json!({ "name": "", "columns": ["a", "b"], "ref_schema": "s", "ref_table": "t", "ref_columns": ["x", "y"] });
+        assert_eq!(fk_text(&fk2), "a, b → s.t (x, y)");
+        assert!(fk_ddl("postgres", None, "o", &fk2).contains("ADD FOREIGN KEY (\"a\", \"b\") REFERENCES \"s\".\"t\" (\"x\", \"y\")"));
+        let c = serde_json::json!({ "name": "qty", "data_type": "int", "nullable": false, "default": "0" });
+        assert_eq!(column_def("mysql", &c), "`qty` int NOT NULL DEFAULT 0");
+        assert_eq!(column_def("sqlite", &serde_json::json!({ "name": "n", "data_type": "text", "nullable": true })), "\"n\" text");
+    }
+
+    #[test]
+    fn selection_stats() {
+        let cells = [serde_json::json!(1), serde_json::json!("2.5"), Value::Null, serde_json::json!("abc"), serde_json::json!(-4), serde_json::json!(true), serde_json::json!(" ")];
+        let s = sel_stats(cells.iter());
+        assert_eq!((s.cells, s.filled, s.nums), (7, 6, 3));
+        assert_eq!((s.sum, s.min, s.max), (-0.5, -4.0, 2.5));
+        assert!((s.avg().unwrap() + 0.5 / 3.0).abs() < 1e-9);
+        let none = sel_stats([Value::Null, serde_json::json!("x")].iter());
+        assert_eq!((none.nums, none.min, none.max, none.avg()), (0, 0.0, 0.0, None));
+        assert_eq!(fmt_num(1234567.0), "1 234 567");
+        assert_eq!(fmt_num(-1234.5), "-1 234.5");
+        assert_eq!(fmt_num(0.333333333), "0.3333");
+        assert_eq!(fmt_num(100.0), "100");
+        assert_eq!(fmt_num(0.0), "0");
+    }
+
+    #[test]
+    fn editor_buffers() {
+        let b = |conn: &str, sql: &str| Buffer { conn: conn.into(), db: Some("shop".into()), title: format!("T {conn}"), sql: sql.into() };
+        let list = vec![b("a", "select 1"), b("b", "  "), b("c", "select 3"), b("a", "select 4")];
+        let v = buffers_json(&list, 2);
+        // Empty ones are not kept; past the limit the oldest go.
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["sql"], "select 3");
+        let back = buffers_parse(&buffers_json(&list, 10), &["a".to_string()]);
+        assert_eq!(back, vec![b("a", "select 1"), b("a", "select 4")]);
+        // Odd entries are skipped; an empty database is none.
+        let odd = serde_json::json!([{ "conn": "a" }, { "conn": "a", "sql": "x", "db": "" }, 5]);
+        assert_eq!(buffers_parse(&odd, &["a".to_string()]), vec![Buffer { conn: "a".into(), db: None, title: String::new(), sql: "x".into() }]);
     }
 
     #[test]
