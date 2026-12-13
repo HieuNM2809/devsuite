@@ -1566,7 +1566,7 @@ impl Linux {
             // A command that can delete, stop or reboot something is shown in full and asked first.
             if let Some(what) = risky(&c) {
                 self.ask(Confirm {
-                    title: crate::i18n::t("Chạy lệnh có thể gây thay đổi lớn?"),
+                    title: crate::i18n::t("Chạy lệnh có thể gây thay đổi lớn?").to_string(),
                     detail: crate::i18n::tf(format!("Lệnh có \"{what}\": có thể xoá, dừng hoặc khởi động lại thứ gì đó trên server.")),
                     ok: crate::i18n::t("Chạy"),
                     cmd: c,

@@ -658,6 +658,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Luôn giữ trên máy này", "Always keep on this device"),
+            ("Giải phóng dung lượng", "Free up space"),
             ("Chỉ hiện một loại mục", "Show only one kind of item"),
             ("Không có mục loại “{}”.", "No items of kind “{}”."),
             ("Bộ lọc loại đang ẩn các mục khác.", "The kind filter is hiding the other items."),
