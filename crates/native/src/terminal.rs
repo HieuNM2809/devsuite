@@ -676,6 +676,9 @@ struct Session {
     name: Option<String>,
     /// A colour the user gave the tab (index into TAB_COLORS), drawn as a bar on top of it.
     color: Option<usize>,
+    /// The window this tab is popped out into (see Terminal::popups): its output repaints that
+    /// window. Read by the pty reader thread.
+    pop_vp: Arc<Mutex<Option<egui::ViewportId>>>,
 }
 
 impl Session {
@@ -730,8 +733,19 @@ impl Session {
         let cb = Cb { wsl: (profile.id == "wsl").then(String::new), nonce, no_c: profile.id == "cmd", ..Default::default() };
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(size.0), nz(size.1), 5000, cb)));
         let done = Arc::new(AtomicBool::new(false));
+        let pop_vp: Arc<Mutex<Option<egui::ViewportId>>> = Arc::new(Mutex::new(None));
         {
-            let (parser, done, ctx, writer, drawn) = (parser.clone(), done.clone(), ctx.clone(), writer.clone(), drawn.clone());
+            let (parser, done, ctx, writer, drawn, pop_vp) = (parser.clone(), done.clone(), ctx.clone(), writer.clone(), drawn.clone(), pop_vp.clone());
+            // Its own window when popped out (repainting it repaints the window it lives in),
+            // else the main one while the terminal is on screen.
+            let repaint = move |after: std::time::Duration| {
+                let pop = *pop_vp.lock().unwrap();
+                match repaint_target(pop, drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
+                    Repaint::Popup(vp) => ctx.request_repaint_after_for(after, vp),
+                    Repaint::Main => ctx.request_repaint_after(after),
+                    Repaint::No => {}
+                }
+            };
             std::thread::Builder::new()
                 .name("pty-read".into())
                 .spawn(move || {
@@ -752,20 +766,16 @@ impl Session {
                                 }
                                 // Only while the terminal is on screen, and at most ~30 times a
                                 // second: a busy program in a hidden tab costs no frames.
-                                if shown_lately(drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
-                                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                                }
+                                repaint(std::time::Duration::from_millis(33));
                             }
                         }
                     }
                     done.store(true, Ordering::SeqCst);
-                    if shown_lately(drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
-                        ctx.request_repaint();
-                    }
+                    repaint(std::time::Duration::ZERO);
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None })
+        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None, pop_vp })
     }
 
     fn send(&mut self, b: &[u8]) {
@@ -864,6 +874,37 @@ impl Session {
 /// this frame or the one before): its shells' output then asks for a repaint.
 fn shown_lately(drawn: u64, now: u64) -> bool {
     drawn != 0 && drawn + 2 >= now
+}
+
+/// Which window a tab's output repaints.
+#[derive(Debug, PartialEq)]
+enum Repaint {
+    /// The tab's own window (it is popped out): always, it is on screen.
+    Popup(egui::ViewportId),
+    /// The window the Terminal is drawn in.
+    Main,
+    /// Nothing: the terminal is not on screen.
+    No,
+}
+
+/// `pop`: the tab's own window, if it is popped out; `drawn` / `now`: see shown_lately.
+fn repaint_target(pop: Option<egui::ViewportId>, drawn: u64, now: u64) -> Repaint {
+    match pop {
+        Some(vp) => Repaint::Popup(vp),
+        None if shown_lately(drawn, now) => Repaint::Main,
+        None => Repaint::No,
+    }
+}
+
+/// The viewport kit::popup_window opens for a popped-out tab with key `key`, for the pty
+/// reader to repaint and the tab strip's chip to bring up.
+fn popup_vp(key: u64) -> egui::ViewportId {
+    crate::kit::popup_viewport_id(&popup_key(key))
+}
+
+/// The kit::popup_window key of a popped-out tab.
+fn popup_key(key: u64) -> (&'static str, u64) {
+    ("term-tab", key)
 }
 
 impl Drop for Session {
@@ -1191,6 +1232,23 @@ pub struct Terminal {
     closed: Vec<ClosedTab>,
     /// A saved SSH connection waiting for "Xoá" to be pressed again: its index.
     ssh_del_ask: Option<usize>,
+    /// Tabs popped out into their own windows (drawn by popups, not in the tab strip).
+    popped: Vec<PopTab>,
+    /// A popped-out tab is being drawn: pane and find_bar work on it (see popup_body).
+    in_popup: bool,
+    /// "Open in its own window" picked for this tab (by id), done after the tab strip.
+    pop_req: Option<u64>,
+}
+
+/// A tab in its own window. The session is the same one (its shell keeps running).
+struct PopTab {
+    /// The window's key: the tab's id when it was popped out (a restarted shell keeps the window).
+    key: u64,
+    tab: Session,
+    /// That window's own find bar.
+    find: Option<Find>,
+    /// Take the keyboard on the next frame.
+    want_focus: bool,
 }
 
 /// A closed tab as it can be opened again.
@@ -1329,7 +1387,141 @@ impl Terminal {
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
-    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+    /// Each popped-out tab gets a window with its terminal and find bar; "back" or closing the
+    /// window puts it back as a tab with its shell still running.
+    pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        if self.popped.is_empty() {
+            return;
+        }
+        let list = std::mem::take(&mut self.popped);
+        let (mut keep, mut back) = (Vec::with_capacity(list.len()), vec![]);
+        for pt in list {
+            let PopTab { key, tab, mut find, mut want_focus } = pt;
+            let title = tab.title();
+            let mut slot = Some(tab);
+            let ev = crate::kit::popup_window(ctx, p, popup_key(key), "terminal", &title, |ui| {
+                if let Some(t) = slot.take() {
+                    slot = Some(self.popup_body(ui, p, t, &mut find, &mut want_focus));
+                }
+            });
+            let Some(tab) = slot else { continue };
+            let pt = PopTab { key, tab, find, want_focus };
+            if ev == crate::kit::PopupEvent::Open {
+                keep.push(pt);
+            } else {
+                back.push(pt);
+            }
+        }
+        keep.append(&mut self.popped);
+        self.popped = keep;
+        for pt in back {
+            self.dock(pt);
+        }
+    }
+
+    /// One popped-out tab's window: the find bar and the terminal, drawn by the same code as in
+    /// the main window. The session sits at the end of `tabs` while it is drawn (with this
+    /// window's find and focus swapped in) and is handed back after.
+    fn popup_body(&mut self, ui: &mut egui::Ui, p: &Palette, t: Session, find: &mut Option<Find>, want_focus: &mut bool) -> Session {
+        let ctx = ui.ctx().clone();
+        let (main_active, main_closed_all) = (self.active, self.closed_all);
+        let main_find = std::mem::replace(&mut self.find, find.take());
+        let main_focus = std::mem::replace(&mut self.want_focus, std::mem::take(want_focus));
+        self.in_popup = true;
+        self.tabs.push(t);
+        let idx = self.tabs.len() - 1;
+        self.active = idx;
+        let id = self.tabs[idx].id;
+        {
+            // In view: no unseen mark or bell; a long command that finished while this window
+            // was in the background still says so.
+            let window_focused = ctx.input(|i| i.focused);
+            let mut g = self.tabs[idx].parser.lock().unwrap();
+            let cb = g.callbacks_mut();
+            if let Some((cmd, ok, d)) = cb.note.take() {
+                if !window_focused {
+                    let cmd: String = if cmd.chars().count() > 40 { cmd.chars().take(39).chain(['…']).collect() } else { cmd };
+                    let kind = if ok { crate::kit::Kind::Ok } else { crate::kit::Kind::Error };
+                    let what = if ok { crate::i18n::t("xong") } else { crate::i18n::t("lỗi") };
+                    crate::kit::toast(&ctx, kind, format!("{cmd} — {what} ({})", fmt_took(d)));
+                }
+            }
+            cb.unseen = None;
+            cb.bell = false;
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)) {
+            let f = self.find.get_or_insert_with(Find::default);
+            f.focus = true;
+            f.searched = None;
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.find_bar(ui, p);
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        let focus_now = std::mem::take(&mut self.want_focus);
+        let (restart, _) = self.pane(ui, p, &ctx, idx, rect, focus_now, None);
+        if self.export == Some(id) {
+            self.export = None;
+            export_tab(&ctx, &self.tabs[idx]);
+        }
+        if self.paste_ask.as_ref().is_some_and(|a| a.tab == id) {
+            // Shown in this window: the paste is for its terminal.
+            self.paste_ui(&ctx, p);
+        }
+        if restart {
+            let (prof, cwd) = (self.tabs[idx].profile.clone(), self.tabs[idx].cur_dir());
+            // Only a shell that started takes the exited one's place, in the same window.
+            if self.spawn_profile(&ctx, prof, cwd) {
+                if let Some(mut s) = self.tabs.pop() {
+                    let old = &self.tabs[idx];
+                    (s.name, s.color) = (old.name.clone(), old.color);
+                    *s.pop_vp.lock().unwrap() = *old.pop_vp.lock().unwrap();
+                    self.tabs[idx] = s;
+                }
+            }
+        }
+        let t = self.tabs.remove(idx);
+        *find = std::mem::replace(&mut self.find, main_find);
+        *want_focus = std::mem::replace(&mut self.want_focus, main_focus);
+        (self.active, self.closed_all) = (main_active, main_closed_all);
+        self.in_popup = false;
+        t
+    }
+
+    /// Moves tab `id` into its own window (its shell keeps running).
+    fn pop_out(&mut self, id: u64) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let order: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let active = active_after_close(&order, self.active, &[id]);
+        let t = self.tabs.remove(i);
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+        if self.rename.as_ref().is_some_and(|r| r.0 == id) {
+            self.rename = None;
+        }
+        if self.split.is_some_and(|(a, b, _)| a == id || b == id) {
+            self.split = None;
+        }
+        if let Some(ids) = self.close_ask.as_mut() {
+            ids.retain(|x| *x != id);
+        }
+        *t.pop_vp.lock().unwrap() = Some(popup_vp(id));
+        self.popped.push(PopTab { key: id, tab: t, find: None, want_focus: true });
+        self.want_focus = true;
+    }
+
+    /// Puts a popped-out tab back in the tab strip, as the active tab.
+    fn dock(&mut self, pt: PopTab) {
+        *pt.tab.pop_vp.lock().unwrap() = None;
+        self.tabs.push(pt.tab);
+        self.active = self.tabs.len() - 1;
+        self.closed_all = false;
+        self.want_focus = true;
+    }
+
+    /// A paste waiting for a yes is for a tab of the main window (not a popped-out one).
+    fn main_paste_ask(&self) -> bool {
+        self.paste_ask.as_ref().is_some_and(|a| !self.popped.iter().any(|q| q.tab.id == a.tab))
+    }
 
     /// Takes the keyboard on the next frame (after moving to another window).
     pub fn focus(&mut self) {
@@ -1383,6 +1575,9 @@ impl Terminal {
             close_ask: None,
             closed: vec![],
             ssh_del_ask: None,
+            popped: vec![],
+            in_popup: false,
+            pop_req: None,
         }
     }
 
@@ -1681,7 +1876,7 @@ impl Terminal {
             return;
         }
         let shell = |t: &&Session| !matches!(t.profile.id, "ssh" | "agent");
-        let now: Vec<SavedTab> = self.tabs.iter().filter(shell).map(|t| SavedTab { profile: t.profile.key.clone(), dir: t.cur_dir().to_string_lossy().into_owned(), name: t.name.clone(), color: t.color }).collect();
+        let now: Vec<SavedTab> = self.tabs.iter().chain(self.popped.iter().map(|q| &q.tab)).filter(shell).map(|t| SavedTab { profile: t.profile.key.clone(), dir: t.cur_dir().to_string_lossy().into_owned(), name: t.name.clone(), color: t.color }).collect();
         let active = self.tabs.iter().take(self.active + 1).filter(shell).count().saturating_sub(1);
         if now != self.saved_tabs || active != self.saved_active {
             self.saved_tabs = now;
@@ -1699,7 +1894,7 @@ impl Terminal {
             self.restored = true;
             self.restore_tabs(&ctx);
         }
-        if self.tabs.is_empty() && self.error.is_none() && !self.closed_all {
+        if self.tabs.is_empty() && self.popped.is_empty() && self.error.is_none() && !self.closed_all {
             let id = self.default_profile.clone();
             let dir = self.embedded.clone().unwrap_or_else(Self::home);
             self.new_tab(&ctx, &id, dir);
@@ -1831,7 +2026,9 @@ impl Terminal {
             }
         }
         self.snips_ui(&ctx, p);
-        self.paste_ui(&ctx, p);
+        if self.main_paste_ask() {
+            self.paste_ui(&ctx, p);
+        }
         if let Some(i) = focus_idx {
             self.active = i;
         }
@@ -1867,7 +2064,8 @@ impl Terminal {
         let mut reopen = false;
         let last_closed = self.closed.last().map(|c| c.name.clone().unwrap_or_else(|| c.profile.name.clone()));
         let others: Vec<(String, String)> = list.iter().filter(|pr| pr.key != self.default_profile).map(|pr| (pr.key.clone(), pr.name.clone())).collect();
-        crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Không có terminal nào đang mở")).size(16.0).family(crate::theme::semibold()).color(p.fg), crate::i18n::t("Mở một shell mới để bắt đầu (Ctrl+Shift+T)."), |ui| {
+        let title = if self.popped.is_empty() { crate::i18n::t("Không có terminal nào đang mở") } else { crate::i18n::t("Các tab đang mở trong cửa sổ riêng") };
+        crate::kit::empty_state(ui, p, "terminal", RichText::new(title).size(16.0).family(crate::theme::semibold()).color(p.fg), crate::i18n::t("Mở một shell mới để bắt đầu (Ctrl+Shift+T)."), |ui| {
             if ui.add(crate::kit::primary(crate::i18n::tf(format!("Mở {default_name}")), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                 open = Some(self.default_profile.clone());
             }
@@ -1919,7 +2117,14 @@ impl Terminal {
         let mut sent: Vec<Sent> = vec![];
         let mut held: Option<String> = None;
         let warn = self.paste_warn;
-        let modal = self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() || self.close_ask.is_some();
+        // A popped-out tab's window has only its own paste question; the main window's dialogs
+        // never take its keys (nor the other way round).
+        let in_popup = self.in_popup;
+        let modal = if in_popup {
+            self.paste_ask.as_ref().is_some_and(|a| a.tab == self.tabs[idx].id)
+        } else {
+            self.snips.is_some() || self.ssh_form.is_some() || self.main_paste_ask() || self.prof_ed.is_some() || self.close_ask.is_some()
+        };
         let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
         let broadcast = self.broadcast;
         let ctx = ctx.clone();
@@ -2020,15 +2225,18 @@ impl Terminal {
                     if item(ui, true, crate::i18n::t("Lưu output ra file…"), "") {
                         menu = Some(PaneMenu::Export);
                     }
-                    if item(ui, true, crate::i18n::t("Đoạn lệnh đã lưu…"), snip_keys) {
+                    // The snippet palette and the split live in the main window.
+                    if !in_popup && item(ui, true, crate::i18n::t("Đoạn lệnh đã lưu…"), snip_keys) {
                         menu = Some(PaneMenu::Snippets);
                     }
-                    ui.separator();
-                    if item(ui, true, crate::i18n::t("Chia dọc — cạnh nhau"), split_keys) {
-                        menu = Some(PaneMenu::Split(true));
-                    }
-                    if item(ui, true, crate::i18n::t("Chia ngang — trên dưới"), "") {
-                        menu = Some(PaneMenu::Split(false));
+                    if !in_popup {
+                        ui.separator();
+                        if item(ui, true, crate::i18n::t("Chia dọc — cạnh nhau"), split_keys) {
+                            menu = Some(PaneMenu::Split(true));
+                        }
+                        if item(ui, true, crate::i18n::t("Chia ngang — trên dưới"), "") {
+                            menu = Some(PaneMenu::Split(false));
+                        }
                     }
                     if split_on {
                         let label = if broadcast { crate::i18n::t("Tắt gửi phím tới cả hai khung") } else { crate::i18n::t("Gửi phím tới cả hai khung") };
@@ -2400,6 +2608,8 @@ impl Terminal {
         let mut recolor: Option<(u64, Option<usize>)> = None;
         let mut snips_toggle = false;
         let mut prof_open = false;
+        // A popped-out tab's chip: bring its window up / put it back here (by window key).
+        let (mut focus_pop, mut dock_pop) = (None::<u64>, None::<u64>);
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 10, top: 6, bottom: STRIP_BOTTOM }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2531,6 +2741,10 @@ impl Terminal {
                             dup = Some(i);
                             ui.close();
                         }
+                        if ui.button(crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
+                            self.pop_req = Some(t.id);
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.add_enabled(i > 0, egui::Button::new(crate::i18n::t("Chuyển sang trái"))).clicked() {
                             moved = Some((i, -1));
@@ -2579,6 +2793,25 @@ impl Terminal {
                     if xb.on_hover_text(crate::i18n::t("Đóng tab (Ctrl+Shift+W)")).clicked() {
                         close = Some(vec![t.id]);
                     }
+                }
+                // Tabs in their own windows: a chip each; a click brings that window up.
+                for q in &self.popped {
+                    let title = q.tab.title();
+                    let title: String = if title.chars().count() > 20 { title.chars().take(19).chain(['…']).collect() } else { title };
+                    let b = crate::kit::btn(ui, p, "external", &title).on_hover_text(crate::i18n::t("Đang mở trong cửa sổ riêng — bấm để chuyển tới"));
+                    if b.clicked() {
+                        focus_pop = Some(q.key);
+                    }
+                    b.context_menu(|ui| {
+                        if ui.button(crate::i18n::t("Chuyển tới cửa sổ")).clicked() {
+                            focus_pop = Some(q.key);
+                            ui.close();
+                        }
+                        if ui.button(crate::i18n::t("Đưa về cửa sổ chính")).clicked() {
+                            dock_pop = Some(q.key);
+                            ui.close();
+                        }
+                    });
                 }
                 ui.add_space(4.0);
                 if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Terminal mới (Ctrl+Shift+T)")).clicked() {
@@ -2950,6 +3183,18 @@ impl Terminal {
         }
         if prof_open {
             self.prof_ed = Some(ProfileEditor::default());
+        }
+        if let Some(id) = self.pop_req.take() {
+            self.pop_out(id);
+        }
+        if let Some(key) = focus_pop {
+            let vp = popup_vp(key);
+            ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
+        }
+        if let Some(i) = dock_pop.and_then(|k| self.popped.iter().position(|q| q.key == k)) {
+            let pt = self.popped.remove(i);
+            self.dock(pt);
         }
         self.ssh_form_ui(ctx, p);
         self.profiles_ui(ctx, p);
@@ -5403,5 +5648,19 @@ mod tests {
         assert!(ssh_target_problem("-oProxyCommand=calc").is_some());
         assert!(ssh_target_problem(" -p").is_some());
         assert!(ssh_target_problem("user@host rm").is_some());
+    }
+
+    #[test]
+    fn popped_out_tabs_repaint_their_own_window() {
+        let vp = popup_vp(7);
+        assert_eq!(vp, popup_vp(7));
+        assert_ne!(vp, popup_vp(8));
+        // Popped out: always its window, even when the main terminal is hidden.
+        assert_eq!(repaint_target(Some(vp), 0, 500), Repaint::Popup(vp));
+        assert_eq!(repaint_target(Some(vp), 500, 500), Repaint::Popup(vp));
+        // In the main window: only while the terminal is on screen.
+        assert_eq!(repaint_target(None, 500, 501), Repaint::Main);
+        assert_eq!(repaint_target(None, 100, 500), Repaint::No);
+        assert_eq!(repaint_target(None, 0, 1), Repaint::No);
     }
 }
