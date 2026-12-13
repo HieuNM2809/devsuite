@@ -4126,7 +4126,7 @@ impl State {
                 if ui.add_enabled_ui(has_out, |ui| kit::btn(ui, p, "swap", t("Đảo"))).inner.on_hover_text(swap_tip).clicked() {
                     self.swap();
                 }
-                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xóa"))).inner.on_hover_text(t("Xóa ô đầu vào (Ctrl+Z để hoàn tác)")).clicked() {
+                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xoá"))).inner.on_hover_text(t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)")).clicked() {
                     self.replace_input(String::new());
                     self.file_name = None;
                 }

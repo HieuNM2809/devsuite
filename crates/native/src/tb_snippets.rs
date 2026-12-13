@@ -576,14 +576,10 @@ fn load_from(path: &Path) -> Loaded {
     }
 }
 
-/// Copies a file that could not be loaded next to it: "….json.bad", or with a time stamp
-/// when an earlier copy is already there (it is never overwritten).
+/// Copies a file that could not be loaded next to it as "….json.bad-<date>-<time>"; an earlier
+/// copy is never overwritten. `None` when no copy could be made.
 fn back_up(path: &Path) -> Option<PathBuf> {
-    let mut bak = path.with_extension("json.bad");
-    if bak.exists() {
-        bak = path.with_extension(format!("json.bad-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    }
-    std::fs::copy(path, &bak).ok().map(|_| bak)
+    crate::tb_notes::copy_aside(path).ok().flatten()
 }
 
 /// Saves run on their own thread; a write that was overtaken by a newer one is dropped.
@@ -640,10 +636,10 @@ fn starters() -> Vec<Snippet> {
     let mut v = vec![
         mk(t("Hoàn tác commit cuối, giữ thay đổi"), Lang::Shell, &["git"], t("Bỏ commit gần nhất nhưng giữ nguyên các tệp đã sửa."), "git reset --soft HEAD~1"),
         mk(t("Tạo nhánh mới từ nhánh chính"), Lang::Shell, &["git", "branch"], t("Lấy bản mới nhất rồi tạo nhánh."), "git fetch origin\ngit switch -c ${branch:feature/new} origin/${base:main}"),
-        mk(t("Xóa các nhánh local đã merge"), Lang::PowerShell, &["git", "cleanup"], t("Xóa mọi nhánh local đã merge vào nhánh chính."), "git branch --merged ${base:main} | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\\*|^${base:main}$' } | ForEach-Object { git branch -d $_ }"),
+        mk(t("Xoá các nhánh local đã merge"), Lang::PowerShell, &["git", "cleanup"], t("Xoá mọi nhánh local đã merge vào nhánh chính."), "git branch --merged ${base:main} | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\\*|^${base:main}$' } | ForEach-Object { git branch -d $_ }"),
         mk(t("Chạy container với cổng và volume"), Lang::Shell, &["docker"], t("Chạy nền, tự khởi động lại, gắn thư mục hiện tại."), "docker run -d --name ${name:app} \\\n  -p ${port:8080}:${container_port:80} \\\n  -v \"$(pwd)\":/data \\\n  --restart unless-stopped \\\n  ${image:nginx:alpine}"),
         mk(t("Mở shell trong container"), Lang::Shell, &["docker", "debug"], "", "docker exec -it ${container} sh"),
-        mk(t("Dọn dẹp Docker"), Lang::Shell, &["docker", "cleanup"], t("Xóa container dừng, image treo, mạng và cache build không dùng."), "docker system prune -f\ndocker builder prune -f"),
+        mk(t("Dọn dẹp Docker"), Lang::Shell, &["docker", "cleanup"], t("Xoá container dừng, image treo, mạng và cache build không dùng."), "docker system prune -f\ndocker builder prune -f"),
         mk(t("Tìm bản ghi trùng lặp"), Lang::Sql, &["sql", "data"], t("Các giá trị xuất hiện nhiều hơn một lần."), "SELECT ${column}, COUNT(*) AS so_lan\nFROM ${table}\nGROUP BY ${column}\nHAVING COUNT(*) > 1\nORDER BY so_lan DESC;"),
         mk(t("Kích thước các bảng (PostgreSQL)"), Lang::Sql, &["sql", "postgres"], t("20 bảng lớn nhất, gồm cả index."), "SELECT relname AS table_name,\n       pg_size_pretty(pg_total_relation_size(relid)) AS total_size\nFROM pg_catalog.pg_statio_user_tables\nORDER BY pg_total_relation_size(relid) DESC\nLIMIT 20;"),
         mk(t("Phân trang"), Lang::Sql, &["sql"], "", "SELECT *\nFROM ${table}\nORDER BY ${order_by:id}\nLIMIT ${size:50} OFFSET ${offset:0};"),
@@ -916,21 +912,26 @@ impl State {
         self.fill = Some(FillForm { id, title: s.title.clone(), code: s.code.clone(), fields, focus: true });
     }
 
-    fn start_import(&mut self) {
+    /// The picker runs on its own thread, which repaints the page when it is done.
+    fn start_import(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.io = Some(rx);
         let title = t("Nhập đoạn mã");
         std::thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new().set_title(title).add_filter("JSON", &["json"]).add_filter("All files", &["*"]).pick_file() else {
                 let _ = tx.send(Io::Cancelled);
+                ctx.request_repaint();
                 return;
             };
             let r = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| from_json(&t));
             let _ = tx.send(Io::Imported(r));
+            ctx.request_repaint();
         });
     }
 
-    fn start_export(&mut self) {
+    fn start_export(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.io = Some(rx);
         let title = t("Xuất đoạn mã");
@@ -939,10 +940,12 @@ impl State {
         std::thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new().set_title(title).set_file_name("snippets.json").add_filter("JSON", &["json"]).save_file() else {
                 let _ = tx.send(Io::Cancelled);
+                ctx.request_repaint();
                 return;
             };
             let r = std::fs::write(&path, text).map(|_| (path, n)).map_err(|e| e.to_string());
             let _ = tx.send(Io::Exported(r));
+            ctx.request_repaint();
         });
     }
 
@@ -971,7 +974,8 @@ impl State {
                         Io::Cancelled => {}
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+                // The picker thread repaints when it sends its result.
+                Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => self.io = None,
             }
         }
@@ -1025,7 +1029,7 @@ impl State {
                 self.new_snippet(now);
             }
             if import && self.io.is_none() {
-                self.start_import();
+                self.start_import(ui.ctx());
             }
         } else if narrow {
             if self.narrow_editor && self.selected.is_some() {
@@ -1165,7 +1169,7 @@ impl State {
                 }
                 if clear_w > 0.0 {
                     let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), Vec2::splat(24.0));
-                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xóa tìm kiếm"))).clicked() {
+                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
                         self.query.clear();
                     }
                 }
@@ -1176,13 +1180,13 @@ impl State {
                 }
                 let r = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "import", lbl("Nhập"))).inner.on_hover_text(t("Nhập từ tệp JSON"));
                 if r.clicked() && !busy {
-                    self.start_import();
+                    self.start_import(ui.ctx());
                 }
                 let r = ui.add_enabled_ui(!busy && !self.snippets.is_empty(), |ui| kit::btn(ui, p, "export", lbl("Xuất"))).inner.on_hover_text(t("Xuất toàn bộ ra tệp JSON"));
                 if r.clicked() && !busy && !self.snippets.is_empty() {
-                    self.start_export();
+                    self.start_export(ui.ctx());
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nEsc trong ô tìm — xóa tìm kiếm\nNhấn đúp một dòng — sao chép\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nEsc trong ô tìm — xoá tìm kiếm\nNhấn đúp một dòng — sao chép\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật"));
             });
         });
     }
@@ -1375,7 +1379,7 @@ impl State {
                 }
                 changed |= r.changed();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xóa")).clicked();
+                    do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá")).clicked();
                     do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
                     let fav = self.snippets[i].favorite;
                     do_fav = kit::icon_btn_on(ui, p, "star", if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") }, fav).clicked();
@@ -1598,7 +1602,7 @@ impl State {
                     copy_raw = kit::btn(ui, p, "", t("Sao chép bản gốc")).clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         copy |= ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).clicked();
-                        cancel = kit::btn(ui, p, "", t("Hủy")).clicked();
+                        cancel = kit::btn(ui, p, "", t("Huỷ")).clicked();
                     });
                 });
             });
@@ -1640,14 +1644,13 @@ impl State {
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(340.0);
-                ui.label(RichText::new(t("Xóa đoạn mã?")).family(crate::theme::semibold()).size(15.0));
+                ui.label(RichText::new(t("Xoá đoạn mã?")).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
-                ui.label(RichText::new(tf(format!("\"{}\" sẽ bị xóa khỏi thư viện. Không thể hoàn tác.", title))).color(p.fg2));
+                ui.label(RichText::new(tf(format!("\"{}\" sẽ bị xoá khỏi thư viện. Không thể hoàn tác.", title))).color(p.fg2));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let del = egui::Button::new(RichText::new(t("Xóa")).color(egui::Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5);
-                    yes = ui.add_sized([90.0, 30.0], del).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    no = kit::btn(ui, p, "", t("Hủy")).clicked();
+                    yes = kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    no = kit::btn(ui, p, "", t("Huỷ")).clicked();
                 });
             });
         if resp.should_close() {
@@ -1906,7 +1909,7 @@ mod tests {
         }
         std::fs::write(&path, "{broken").unwrap();
         assert!(matches!(load_from(&path), Loaded::Bad(_, Some(_))));
-        assert!(path.with_extension("json.bad").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("native-tb-snippets.json.bad-")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1918,7 +1921,7 @@ mod tests {
         let path = dir.join("native-tb-snippets.json");
         std::fs::write(&path, "{broken").unwrap();
         let a = back_up(&path).unwrap();
-        assert_eq!(a, path.with_extension("json.bad"));
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("native-tb-snippets.json.bad-"));
         std::fs::write(&path, "{other").unwrap();
         let b = back_up(&path).unwrap();
         assert_ne!(a, b);
