@@ -548,6 +548,46 @@ pub mod engine {
         }
         out
     }
+
+    /// A patch of one change only (the unified lines `ub`, as in `Diff::ublocks`), like
+    /// `git add -p`: other changes nearby stay as they are in the left text (their removed lines
+    /// become context, their added lines are left out), so the patch applies to the left text.
+    pub fn unified_one(d: &Diff, a_name: &str, b_name: &str, ctx: usize, ub: Range<u32>) -> String {
+        let u = &d.ulines;
+        let (f, l) = (ub.start as usize, ub.end as usize);
+        if f >= l || l > u.len() || !u[f..l].iter().any(|x| x.change) {
+            return String::new();
+        }
+        let old = |k: usize| u[k].sign != b'+';
+        // Context before and after: lines of the left text only.
+        let mut before: Vec<usize> = (0..f).rev().filter(|&k| old(k)).take(ctx).collect();
+        before.reverse();
+        let after: Vec<usize> = (l..u.len()).filter(|&k| old(k)).take(ctx).collect();
+        let first = before.first().copied().unwrap_or(f);
+        let old_before = (0..first).filter(|&k| old(k)).count();
+        let oc = before.len() + after.len() + u[f..l].iter().filter(|x| x.sign == b'-').count();
+        let nc = before.len() + after.len() + u[f..l].iter().filter(|x| x.sign == b'+').count();
+        let os = if oc == 0 { old_before } else { old_before + 1 };
+        let ns = if nc == 0 { old_before } else { old_before + 1 };
+        let last_l = d.left.len().checked_sub(1).map(|x| x as u32);
+        let last_r = d.right.len().checked_sub(1).map(|x| x as u32);
+        let mut out = format!("--- {a_name}\n+++ {b_name}\n@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc));
+        let mut push = |sign: u8, k: usize| {
+            let line = u[k];
+            let text = if sign == b'+' { &d.right[line.r.unwrap_or(0) as usize] } else { &d.left[line.l.unwrap_or(0) as usize] };
+            out.push(sign as char);
+            out.push_str(text);
+            out.push('\n');
+            let eof = if sign == b'+' { line.r == last_r && !d.right_nl && after.is_empty() } else { line.l == last_l && !d.left_nl };
+            if eof {
+                out.push_str("\\ No newline at end of file\n");
+            }
+        };
+        before.iter().for_each(|&k| push(b' ', k));
+        (f..l).for_each(|k| push(u[k].sign, k));
+        after.iter().for_each(|&k| push(b' ', k));
+        out
+    }
 }
 
 // =============================================================================================
@@ -572,6 +612,8 @@ struct Side {
     starts: Vec<usize>,
     /// Edit a large text anyway (otherwise it shows as a read-only preview).
     force_edit: bool,
+    /// Typed into since it was opened / set (reloading would lose that).
+    edited: bool,
 }
 
 impl Side {
@@ -587,6 +629,7 @@ impl Side {
         self.name = name;
         self.path = path;
         self.force_edit = false;
+        self.edited = false;
         self.reindex();
     }
     fn lines(&self) -> usize {
@@ -677,6 +720,8 @@ pub struct State {
     paste_into: Option<(bool, f64)>,
     /// The editors' rects (file drop target).
     ed_rects: [Rect; 2],
+    /// Asking before a reload throws away edits.
+    confirm_reload: bool,
 }
 
 impl Default for State {
@@ -705,6 +750,7 @@ impl Default for State {
             intra: Default::default(),
             paste_into: None,
             ed_rects: [Rect::NOTHING; 2],
+            confirm_reload: false,
         }
     }
 }
@@ -856,6 +902,8 @@ impl State {
             let back = ctx.input(|i| i.modifiers.shift);
             self.go(if back { -1 } else { 1 });
         }
+        self.keys(&ctx);
+        self.reload_confirm_ui(&ctx, p);
 
         // The status bar first (bottom), then the body in the rest.
         let full = ui.available_rect_before_wrap();
@@ -891,7 +939,7 @@ impl State {
         }
         let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.chars, fold: self.fold };
         if let Ok(t) = serde_json::to_string(&s) {
-            let _ = std::fs::write(saved_path(), t);
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
     }
 
@@ -1067,6 +1115,104 @@ impl State {
         self.scroll_to = Some((starts[next] as f32 * ROW_H - self.view_h * 0.3).max(0.0));
     }
 
+    // ---------- shortcuts / reload / one-change patch ----------
+
+    /// Whether the shown comparison is up to date and has changes (patch buttons).
+    fn ready(&self) -> bool {
+        self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) && self.diff_gen == self.gen
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        if self.confirm_reload {
+            return;
+        }
+        let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if self.diff.is_some() && sc(Modifiers::ALT, Key::ArrowDown) {
+            self.go(1);
+        }
+        if self.diff.is_some() && sc(Modifiers::ALT, Key::ArrowUp) {
+            self.go(-1);
+        }
+        if self.ready() && sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
+            ctx.copy_text(self.patch());
+            kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép patch"));
+        }
+        if self.ready() && sc(Modifiers::COMMAND, Key::S) {
+            self.save_patch(ctx);
+        }
+        if sc(Modifiers::NONE, Key::F5) {
+            self.ask_reload(ctx);
+        }
+    }
+
+    /// The patch of the current change only.
+    fn patch_one(&self) -> Option<String> {
+        let d = self.diff.as_ref()?;
+        let ub = d.ublocks.get(self.cur?)?.clone();
+        let (a, b) = self.patch_names();
+        Some(engine::unified_one(d, &a, &b, CTX, ub)).filter(|s| !s.is_empty())
+    }
+
+    /// F5 / the reload button: reads the opened files again, after asking when one was edited.
+    fn ask_reload(&mut self, ctx: &egui::Context) {
+        if self.left.path.is_none() && self.right.path.is_none() {
+            kit::toast(ctx, kit::Kind::Info, t("Chưa mở tệp nào để tải lại"));
+        } else if (self.left.path.is_some() && self.left.edited) || (self.right.path.is_some() && self.right.edited) {
+            self.confirm_reload = true;
+        } else {
+            self.reload(ctx);
+        }
+    }
+
+    fn reload(&mut self, ctx: &egui::Context) {
+        let mut n = 0;
+        for right in [false, true] {
+            let Some(path) = self.side_mut(right).path.clone() else { continue };
+            match read_text(&path) {
+                Ok(text) => {
+                    let name = self.side_mut(right).name.clone();
+                    self.side_mut(right).set(text, name, Some(path));
+                    n += 1;
+                }
+                Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
+            }
+        }
+        if n > 0 {
+            self.touch();
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã tải lại {n} tệp")));
+        }
+    }
+
+    fn reload_confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.confirm_reload {
+            return;
+        }
+        let (mut yes, mut no) = (false, false);
+        let r = egui::Modal::new(egui::Id::NULL.with("tbdiff-reload"))
+            .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(360.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.label(RichText::new(t("Tải lại tệp từ đĩa?")).family(crate::theme::semibold()).size(15.0));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(t("Những gì bạn đã sửa trong ô nhập sẽ bị thay bằng nội dung tệp trên đĩa.")).color(p.fg2)).wrap());
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    yes = ui.add_sized([90.0, 30.0], kit::primary(t("Tải lại"), p)).clicked();
+                    no = kit::btn(ui, p, "", t("Hủy")).clicked();
+                });
+            });
+        if r.should_close() {
+            no = true;
+        }
+        if yes {
+            self.confirm_reload = false;
+            self.reload(ctx);
+        } else if no {
+            self.confirm_reload = false;
+        }
+    }
+
     // ---------- toolbar / status ----------
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1124,17 +1270,32 @@ impl State {
                 if kit::btn(ui, p, "swap", t("Đổi bên")).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
                     self.swap();
                 }
-                let ready = self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) && self.diff_gen == self.gen;
+                if self.left.path.is_some() || self.right.path.is_some() {
+                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Tải lại tệp từ đĩa (F5)")).clicked() {
+                        self.ask_reload(&ctx);
+                    }
+                }
+                let ready = self.ready();
                 let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "copy", t("Sao chép patch"))).inner;
-                if r.on_hover_text(t("Sao chép unified diff (định dạng patch)")).clicked() {
+                if r.on_hover_text(t("Sao chép unified diff (định dạng patch) — Ctrl+Shift+C")).clicked() {
                     let patch = self.patch();
                     ctx.copy_text(patch);
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
                 }
                 let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "save", "")).inner;
-                if r.on_hover_text(t("Lưu patch ra tệp…")).clicked() {
+                if r.on_hover_text(t("Lưu patch ra tệp… (Ctrl+S)")).clicked() {
                     self.save_patch(&ctx);
                 }
+                let one = ready && self.view != View::Input && self.cur.is_some();
+                let r = ui.add_enabled_ui(one, |ui| kit::btn(ui, p, "diff", "")).inner;
+                let tip = if one { t("Sao chép patch chỉ của thay đổi đang chọn") } else { t("Chọn một thay đổi (F7) để sao chép riêng patch của nó") };
+                if r.on_hover_text(tip).clicked() {
+                    if let Some(s) = self.patch_one() {
+                        ctx.copy_text(s);
+                        kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
+                    }
+                }
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nShift + lăn chuột — cuộn ngang"));
             });
         });
     }
@@ -1273,6 +1434,7 @@ impl State {
                         let r = ui.add(egui::TextEdit::multiline(&mut side.text).code_editor().frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
                         if r.changed() {
                             side.reindex();
+                            side.edited = true;
                             changed = true;
                         }
                     });
@@ -1780,6 +1942,28 @@ mod tests {
         assert_eq!(unified(&x, "a", "b", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n");
         let x = d("only\n", "");
         assert_eq!(unified(&x, "a", "b", 3), "--- a\n+++ b\n@@ -1 +0,0 @@\n-only\n");
+    }
+
+    #[test]
+    fn one_change_patch_keeps_other_changes_as_left_text() {
+        // Two changes two lines apart: the second one's patch leaves the first as it was.
+        let x = d("a\nb\nc\nd\ne\n", "A\nb\nc\nd\nE\n");
+        assert_eq!(x.ublocks.len(), 2);
+        let p = unified_one(&x, "a", "b", 3, x.ublocks[1].clone());
+        assert_eq!(p, "--- a\n+++ b\n@@ -2,4 +2,4 @@\n b\n c\n d\n-e\n+E\n");
+        let p = unified_one(&x, "a", "b", 3, x.ublocks[0].clone());
+        assert_eq!(p, "--- a\n+++ b\n@@ -1,4 +1,4 @@\n-a\n+A\n b\n c\n d\n");
+        // A pure insertion at the end, no newline on the right.
+        let x = d("k\n", "k\nnew");
+        let p = unified_one(&x, "a", "b", 3, x.ublocks[0].clone());
+        assert_eq!(p, "--- a\n+++ b\n@@ -1 +1,2 @@\n k\n+new\n\\ No newline at end of file\n");
+        // An insertion into an empty text; a bad range gives nothing.
+        let x = d("", "z\n");
+        assert_eq!(unified_one(&x, "a", "b", 3, x.ublocks[0].clone()), "--- a\n+++ b\n@@ -0,0 +1 @@\n+z\n");
+        assert_eq!(unified_one(&x, "a", "b", 3, 5..9), "");
+        // With no other change nearby it equals the whole patch.
+        let x = d("1\n2\n3\n", "1\nX\n3\n");
+        assert_eq!(unified_one(&x, "a", "b", 3, x.ublocks[0].clone()), unified(&x, "a", "b", 3));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Toolbox page "Ghi chú": quick Markdown notes and a todo list, kept in native-tb-notes.json.
 //!
-//! Notes: a list (pinned first, then the latest edit), search across titles and contents that
-//! ignores case and Vietnamese marks, a Markdown editor with a rendered view whose checkboxes can
-//! be ticked. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
+//! Notes: a list (pinned first, then the latest edit), search across titles, contents and tags
+//! that ignores case and Vietnamese marks ("#tag" and the tag chips filter by tag), a Markdown
+//! editor with a rendered view whose checkboxes can be ticked, and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
 //! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
 //! to "Thùng rác", where they can be restored or emptied for good (after a confirmation).
 //!
@@ -36,6 +36,8 @@ pub struct Note {
     pub pinned: bool,
     pub created: i64,
     pub updated: i64,
+    /// Without the leading '#'.
+    pub tags: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -181,19 +183,9 @@ pub fn load_from(path: &Path) -> Result<Option<Data>, String> {
     Ok(Some(d))
 }
 
-/// Writes `text` next to `path` under a unique temp name, then renames it over `path`.
+/// Writes `text` to a temp file next to `path`, then renames it over `path`.
 pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::theme::write_atomic(path, text).map_err(std::io::Error::other)
 }
 
 /// The writer thread: always writes the newest snapshot waiting in the queue.
@@ -245,15 +237,83 @@ pub fn fold(s: &str) -> String {
     s.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(crate::palette::fold).collect()
 }
 
-/// True when every word of `query` is somewhere in the title or the body.
+/// True when every word of `query` is somewhere in the title, the body or the tags. A word
+/// starting with '#' must be the start of one of the note's tags ("#vi" finds "#việc").
 pub fn note_matches(n: &Note, query: &str) -> bool {
     let q = fold(query);
     let words: Vec<&str> = q.split_whitespace().collect();
     if words.is_empty() {
         return true;
     }
-    let hay = fold(&format!("{}\n{}", n.title, n.body));
-    words.iter().all(|w| hay.contains(w))
+    let tags: Vec<String> = n.tags.iter().map(|t| fold(t)).collect();
+    let hay = fold(&format!("{}\n{}\n{}", n.title, n.body, n.tags.join(" ")));
+    words.iter().all(|w| match w.strip_prefix('#') {
+        Some(tag) if !tag.is_empty() => tags.iter().any(|t| t.starts_with(tag)),
+        _ => hay.contains(w),
+    })
+}
+
+/// A tag as stored: trimmed, without leading '#', inner whitespace made '-'.
+pub fn clean_tag(s: &str) -> String {
+    s.trim().trim_start_matches('#').split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// Adds the tags typed in `input` (split on ',' and spaces) that the note does not have yet
+/// (case-insensitive). Returns whether any was added.
+pub fn add_tags(tags: &mut Vec<String>, input: &str) -> bool {
+    let mut added = false;
+    for part in input.split([',', ' ']) {
+        let tg = clean_tag(part);
+        if !tg.is_empty() && !tags.iter().any(|x| x.to_lowercase() == tg.to_lowercase()) {
+            tags.push(tg);
+            added = true;
+        }
+    }
+    added
+}
+
+/// Every tag in use with how many notes carry it: most used first, then by name.
+pub fn tag_counts(notes: &[Note]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for tg in notes.iter().flat_map(|n| n.tags.iter()) {
+        match out.iter_mut().find(|x| x.0.to_lowercase() == tg.to_lowercase()) {
+            Some(x) => x.1 += 1,
+            None => out.push((tg.clone(), 1)),
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(fold(&a.0).cmp(&fold(&b.0))));
+    out
+}
+
+pub fn has_tag(n: &Note, tag: &str) -> bool {
+    n.tags.iter().any(|x| x.to_lowercase() == tag.to_lowercase())
+}
+
+/// A note as a Markdown file: the title as a heading, the tags, then the body.
+pub fn note_markdown(n: &Note) -> String {
+    let mut s = String::new();
+    if !n.title.trim().is_empty() {
+        s.push_str(&format!("# {}\n\n", n.title.trim()));
+    }
+    if !n.tags.is_empty() {
+        s.push_str(&n.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+        s.push_str("\n\n");
+    }
+    s.push_str(n.body.trim_end());
+    s.push('\n');
+    s
+}
+
+/// A file name for exporting a note: its title without characters Windows refuses, ".md".
+pub fn md_file_name(n: &Note) -> String {
+    let title = if n.title.trim().is_empty() && n.body.trim().is_empty() { String::new() } else { display_title(n) };
+    let clean: String = title.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect();
+    let mut name = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    name = name.trim_matches(['.', ' ']).chars().take(80).collect::<String>().trim_end_matches(['.', ' ']).to_string();
+    if name.is_empty() {
+        name = "ghi-chu".into();
+    }
+    format!("{name}.md")
 }
 
 /// A line of Markdown without its leading marks ("# ", "- [ ] ", "> ").
@@ -781,6 +841,15 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> e
     resp.on_hover_text(tip)
 }
 
+/// Asks where to save a note as Markdown and writes it there.
+fn export_note(ctx: &egui::Context, n: &Note) {
+    let Some(path) = rfd::FileDialog::new().set_title(t("Xuất ghi chú")).set_file_name(md_file_name(n)).add_filter("Markdown", &["md"]).save_file() else { return };
+    match std::fs::write(&path, note_markdown(n)) {
+        Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất ra {}", path.display()))),
+        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được: {}", e))),
+    }
+}
+
 // ------------------------------------------------------------------ state
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -802,6 +871,10 @@ pub struct State {
     sel: Option<u64>,
     rendered: bool,
     search: String,
+    /// Only notes with this tag are listed.
+    tag_filter: Option<String>,
+    /// The "+ thẻ" field of the open note.
+    tag_input: String,
     focus_search: bool,
     focus_title: bool,
     /// At narrow widths: the editor instead of the list.
@@ -832,6 +905,8 @@ impl Default for State {
             sel: None,
             rendered: false,
             search: String::new(),
+            tag_filter: None,
+            tag_input: String::new(),
             focus_search: false,
             focus_title: false,
             narrow_editor: false,
@@ -952,6 +1027,9 @@ impl State {
                 }
             }
         }
+        if self.sel != id {
+            self.tag_input.clear();
+        }
         self.sel = id;
         self.edit_task = None;
     }
@@ -1033,6 +1111,17 @@ impl State {
         if self.view == View::Notes && self.sel.is_some() && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E))) {
             self.rendered = !self.rendered;
         }
+        if self.view == View::Notes && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P))) {
+            if let Some(i) = self.note_idx(self.sel) {
+                self.data.notes[i].pinned ^= true;
+                self.touch(&ctx);
+            }
+        }
+        if self.view == View::Notes && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))) {
+            if let Some(i) = self.note_idx(self.sel) {
+                export_note(&ctx, &self.data.notes[i]);
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1049,6 +1138,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xóa tìm kiếm"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -1198,7 +1288,36 @@ impl State {
                 }
             }
         });
-        let order: Vec<u64> = self.sorted_notes().into_iter().filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search))).collect();
+        // Tag filter chips.
+        let tags = tag_counts(&self.data.notes);
+        if self.tag_filter.as_ref().is_some_and(|f| !tags.iter().any(|(t, _)| t.to_lowercase() == f.to_lowercase())) {
+            self.tag_filter = None;
+        }
+        if !tags.is_empty() {
+            egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 6 }).show(ui, |ui| {
+                ui.set_width(width - 16.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for (tg, n) in tags.iter().take(24) {
+                        let on = self.tag_filter.as_ref().is_some_and(|f| f.to_lowercase() == tg.to_lowercase());
+                        let fg = if on { p.accent } else { p.fg2 };
+                        let r = chip(ui, p, &format!("#{tg} {n}"), fg, if on { t("Bỏ lọc theo thẻ") } else { t("Chỉ hiện ghi chú có thẻ này") });
+                        if on {
+                            ui.painter().rect_stroke(r.rect, 11.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                        }
+                        if r.clicked() {
+                            self.tag_filter = if on { None } else { Some(tg.clone()) };
+                        }
+                    }
+                });
+            });
+        }
+        let tag_filter = self.tag_filter.clone();
+        let order: Vec<u64> = self
+            .sorted_notes()
+            .into_iter()
+            .filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search) && tag_filter.as_ref().is_none_or(|f| has_tag(&self.data.notes[i], f))))
+            .collect();
         if self.data.notes.is_empty() {
             let mut add = false;
             kit::empty_state(ui, p, "edit", t("Chưa có ghi chú"), t("Ghi lại ý tưởng, đoạn lệnh hay việc cần nhớ. Hỗ trợ Markdown."), |ui| {
@@ -1210,7 +1329,14 @@ impl State {
             return;
         }
         if order.is_empty() {
-            kit::empty_state(ui, p, "search", t("Không tìm thấy"), t("Không có ghi chú nào khớp. Tìm không phân biệt dấu: \"bao cao\" khớp \"Báo cáo\"."), |_| {});
+            let mut clear = false;
+            kit::empty_state(ui, p, "search", t("Không tìm thấy"), t("Không có ghi chú nào khớp. Tìm không phân biệt dấu: \"bao cao\" khớp \"Báo cáo\"."), |ui| {
+                clear = kit::btn(ui, p, "close", t("Bỏ lọc")).clicked();
+            });
+            if clear {
+                self.search.clear();
+                self.tag_filter = None;
+            }
             return;
         }
         let now = now_ms();
@@ -1233,7 +1359,7 @@ impl State {
                 let x = row.left() + 10.0;
                 let mut right = row.right() - 8.0;
                 if n.pinned {
-                    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 6.0, row.top() + 14.0), Vec2::splat(12.0)), "tag", 12.0, p.accent);
+                    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(right - 6.0, row.top() + 14.0), Vec2::splat(12.0)), "pin", 12.0, p.accent);
                     right -= 16.0;
                 }
                 let stamp = when(n.updated, now);
@@ -1242,7 +1368,14 @@ impl State {
                 let title = kit::elide(ui, &display_title(n), (right - sw - 8.0 - x).max(0.0), 13.0);
                 let tcol = if n.title.trim().is_empty() && n.body.trim().is_empty() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(x, row.top() + 14.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), tcol);
-                let sn = kit::elide(ui, &snippet(n), (row.right() - 8.0 - x).max(0.0), 12.0);
+                let mut sx = row.right() - 8.0;
+                if !n.tags.is_empty() {
+                    let tg = kit::elide(ui, &n.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "), ((row.width() - 20.0) * 0.45).max(0.0), 11.0);
+                    let tw = ui.fonts_mut(|f| f.layout_no_wrap(tg.clone(), egui::FontId::proportional(11.0), p.accent).size().x);
+                    ui.painter().text(egui::pos2(sx, row.top() + 33.0), egui::Align2::RIGHT_CENTER, tg, egui::FontId::proportional(11.0), p.accent);
+                    sx -= tw + 8.0;
+                }
+                let sn = kit::elide(ui, &snippet(n), (sx - x).max(0.0), 12.0);
                 ui.painter().text(egui::pos2(x, row.top() + 33.0), egui::Align2::LEFT_CENTER, sn, egui::FontId::proportional(12.0), p.fg2);
                 if resp.clicked() {
                     pick = Some(id);
@@ -1293,14 +1426,15 @@ impl State {
                     if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
                         delete = true;
                     }
+                    if kit::icon_btn(ui, p, "save", t("Xuất ra tệp .md… (Ctrl+Shift+S)")).clicked() {
+                        export_note(&ctx, &self.data.notes[idx]);
+                    }
                     if kit::icon_btn(ui, p, "copy", t("Chép nội dung Markdown")).clicked() {
-                        let n = &self.data.notes[idx];
-                        let text = if n.title.trim().is_empty() { n.body.clone() } else { format!("# {}\n\n{}", n.title.trim(), n.body) };
-                        ctx.copy_text(text);
+                        ctx.copy_text(note_markdown(&self.data.notes[idx]));
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã chép ghi chú"));
                     }
                     let pinned = self.data.notes[idx].pinned;
-                    if kit::icon_btn_on(ui, p, "tag", if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }, pinned).clicked() {
+                    if kit::icon_btn_on(ui, p, "pin", if pinned { t("Bỏ ghim (Ctrl+Shift+P)") } else { t("Ghim lên đầu (Ctrl+Shift+P)") }, pinned).clicked() {
                         self.data.notes[idx].pinned ^= true;
                         changed = true;
                     }
@@ -1336,6 +1470,36 @@ impl State {
             let n = &self.data.notes[idx];
             let now = now_ms();
             ui.label(RichText::new(tf(format!("Sửa lúc {} · tạo lúc {}", when(n.updated, now), when(n.created, now)))).size(11.0).color(p.fg3));
+            // Tags: chips with a × and a field to add more.
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let mut remove = None;
+                for (k, tg) in self.data.notes[idx].tags.iter().enumerate() {
+                    if chip(ui, p, &format!("#{tg}  ×"), p.accent, t("Bỏ thẻ")).clicked() {
+                        remove = Some(k);
+                    }
+                }
+                if let Some(k) = remove {
+                    self.data.notes[idx].tags.remove(k);
+                    changed = true;
+                }
+                let r = ui.add(egui::TextEdit::singleline(&mut self.tag_input).id(egui::Id::NULL.with("tb-notes-tag")).hint_text(t("+ thẻ")).desired_width(110.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter || self.tag_input.contains([',', ' ']) {
+                    if add_tags(&mut self.data.notes[idx].tags, &self.tag_input) {
+                        changed = true;
+                    }
+                    self.tag_input.clear();
+                    if enter {
+                        r.request_focus();
+                    }
+                }
+                if r.has_focus() && self.tag_input.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Backspace)) && self.data.notes[idx].tags.pop().is_some() {
+                    changed = true;
+                }
+                r.on_hover_text(t("Thêm thẻ: gõ rồi Enter, dấu phẩy hoặc khoảng trắng. Backspace khi trống để bỏ thẻ cuối."));
+            });
         });
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
@@ -1758,6 +1922,40 @@ mod tests {
     }
 
     #[test]
+    fn tags_clean_add_count_and_search() {
+        assert_eq!(clean_tag("  #Việc nhà "), "Việc-nhà");
+        let mut tags = vec!["git".to_string()];
+        assert!(add_tags(&mut tags, "#Docker, GIT  sql"));
+        assert_eq!(tags, vec!["git", "Docker", "sql"]);
+        assert!(!add_tags(&mut tags, " , # "));
+        let mut a = note("A", "x");
+        a.tags = vec!["việc".into(), "git".into()];
+        let mut b = note("B", "y");
+        b.tags = vec!["Git".into()];
+        assert_eq!(tag_counts(&[a.clone(), b.clone()]), vec![("git".to_string(), 2), ("việc".to_string(), 1)]);
+        assert!(has_tag(&b, "GIT") && !has_tag(&b, "viec"));
+        // "#vi" finds the tag "việc" (marks ignored, prefix); plain words search tags too.
+        assert!(note_matches(&a, "#vi"));
+        assert!(note_matches(&a, "#VIEC x"));
+        assert!(!note_matches(&b, "#viec"));
+        assert!(note_matches(&b, "git"));
+        assert!(note_matches(&b, ""));
+    }
+
+    #[test]
+    fn markdown_export_text_and_file_name() {
+        let mut n = note(" Kế hoạch ", "- [ ] a\n\n");
+        n.tags = vec!["việc".into(), "q4".into()];
+        assert_eq!(note_markdown(&n), "# Kế hoạch\n\n#việc #q4\n\n- [ ] a\n");
+        assert_eq!(note_markdown(&note("", "chỉ nội dung")), "chỉ nội dung\n");
+        assert_eq!(md_file_name(&n), "Kế hoạch.md");
+        assert_eq!(md_file_name(&note("a/b: c?*", "")), "a b c.md");
+        assert_eq!(md_file_name(&note("", "")), "ghi-chu.md");
+        assert_eq!(md_file_name(&note("...", "")), "ghi-chu.md");
+        assert_eq!(md_file_name(&note(&"x".repeat(200), "")).chars().count(), 83);
+    }
+
+    #[test]
     fn titles_fall_back_to_the_body() {
         assert_eq!(display_title(&note("  Hello ", "x")), "Hello");
         assert_eq!(display_title(&note("", "\n# Kế hoạch\nnội dung")), "Kế hoạch");
@@ -1773,7 +1971,7 @@ mod tests {
         let mut data = Data::default();
         data.fix_ids();
         let a = data.new_id();
-        data.notes.push(Note { id: a, title: "Tiếng Việt có dấu".into(), body: "- [x] xong\n`code`".into(), pinned: true, created: 1, updated: 2 });
+        data.notes.push(Note { id: a, title: "Tiếng Việt có dấu".into(), body: "- [x] xong\n`code`".into(), pinned: true, created: 1, updated: 2, tags: vec!["việc".into()] });
         let b = data.new_id();
         data.tasks.push(Task { id: b, text: "Việc".into(), due: Some("2026-12-24".into()), prio: Prio::High, done: false, created: 3 });
         let c = data.new_id();
