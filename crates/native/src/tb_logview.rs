@@ -234,8 +234,6 @@ struct Shared {
 
 /// The page counts as hidden when it has not drawn the file for this long.
 const HIDDEN_AFTER: Duration = Duration::from_secs(2);
-/// How long a worker sleeps while the page is hidden (unless woken earlier).
-const HIDDEN_POLL: Duration = Duration::from_secs(5);
 /// Polling a file that cannot be opened.
 const MISSING_POLL: Duration = Duration::from_secs(2);
 
@@ -248,15 +246,14 @@ impl Shared {
         self.seen.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed() >= HIDDEN_AFTER)
     }
 
-    /// The calling worker can be woken by `wake`.
-    fn register(&self) {
+    /// The calling worker can be woken by `wake` until the returned guard drops (when it ends).
+    fn register(self: &Arc<Self>) -> Registered {
+        let me = std::thread::current();
+        let id = me.id();
         if let Ok(mut g) = self.threads.lock() {
-            // The index worker comes first; old (ended) filter workers drop off the front.
-            if g.len() >= 16 {
-                g.remove(1);
-            }
-            g.push(std::thread::current());
+            g.push(me);
         }
+        Registered { sh: self.clone(), id }
     }
 
     fn wake(&self) {
@@ -277,12 +274,27 @@ impl Shared {
     }
 
     /// Waits before the next look at the file: `base` while the page shows it (or follows it),
-    /// else a long sleep the page cuts short when it shows the file again.
+    /// else parks until the page shows the file again, closes it or drops the job: a hidden page
+    /// costs no wake-ups at all. (A spurious wake-up only means one more look and park.)
     fn idle(&self, base: Duration) {
         if self.hidden() && !self.follow.load(Ordering::Relaxed) {
-            std::thread::park_timeout(HIDDEN_POLL);
+            std::thread::park();
         } else {
             std::thread::sleep(base);
+        }
+    }
+}
+
+/// A worker's place in `Shared::threads`; dropping it (the worker ended) takes it out.
+struct Registered {
+    sh: Arc<Shared>,
+    id: std::thread::ThreadId,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.sh.threads.lock() {
+            g.retain(|t| t.id() != self.id);
         }
     }
 }
@@ -313,7 +325,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
     let mut ix: Option<LineIndexer> = None;
     let mut buf = vec![0u8; CHUNK];
     let mut last_paint = Instant::now();
-    sh.register();
+    let _reg = sh.register();
     while !sh.stop.load(Ordering::Relaxed) {
         // A fresh handle on every round: a rotated log is a new file under the same name.
         let mut f = match File::open(&path) {
@@ -981,11 +993,16 @@ impl FilterOut {
 struct FilterJob {
     cancel: Arc<AtomicBool>,
     out: Arc<Mutex<FilterOut>>,
+    /// The worker, woken on drop so a parked one sees the cancel and ends.
+    thread: Option<std::thread::Thread>,
 }
 
 impl Drop for FilterJob {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(t) = &self.thread {
+            t.unpark();
+        }
     }
 }
 
@@ -996,7 +1013,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
     let mut file: Option<File> = None;
     let mut last_paint = Instant::now();
     let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
-    sh.register();
+    let _reg = sh.register();
     while !stopped() {
         // Take the offsets of a batch of complete lines under the lock, read them without it.
         let (enc, offs, tail, indexing) = {
@@ -1083,11 +1100,16 @@ struct HistOut {
 struct HistJob {
     cancel: Arc<AtomicBool>,
     out: Arc<Mutex<HistOut>>,
+    /// The worker, woken on drop so a parked one sees the cancel and ends.
+    thread: Option<std::thread::Thread>,
 }
 
 impl Drop for HistJob {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(t) = &self.thread {
+            t.unpark();
+        }
     }
 }
 
@@ -1100,7 +1122,7 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
     let (mut last_lv, mut last_ts): (Option<Level>, Option<Ts>) = (None, None);
     let mut last_paint = Instant::now();
     let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
-    sh.register();
+    let _reg = sh.register();
     while !stopped() {
         let (enc, offs, indexing) = {
             let ix = sh.index.read().unwrap();
@@ -1518,8 +1540,8 @@ impl Doc {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let out = Arc::new(Mutex::new(FilterOut { generation: u64::MAX, ..Default::default() }));
                 let (p2, s2, c2, o2, x2) = (self.path.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
-                let _ = std::thread::Builder::new().name("logview-filter".into()).spawn(move || filter_worker(p2, s2, m, c2, o2, x2));
-                self.job = Some(FilterJob { cancel, out });
+                let thread = std::thread::Builder::new().name("logview-filter".into()).spawn(move || filter_worker(p2, s2, m, c2, o2, x2)).ok().map(|h| h.thread().clone());
+                self.job = Some(FilterJob { cancel, out, thread });
                 self.reveal = self.sel.is_some();
                 None
             }
@@ -2315,8 +2337,8 @@ impl State {
             let cancel = Arc::new(AtomicBool::new(false));
             let out = Arc::new(Mutex::new(HistOut { generation: u64::MAX, ..Default::default() }));
             let (p2, s2, c2, o2, x2) = (doc.path.clone(), doc.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
-            let _ = std::thread::Builder::new().name("logview-hist".into()).spawn(move || hist_worker(p2, s2, c2, o2, x2));
-            doc.hist = Some(HistJob { cancel, out });
+            let thread = std::thread::Builder::new().name("logview-hist".into()).spawn(move || hist_worker(p2, s2, c2, o2, x2)).ok().map(|h| h.thread().clone());
+            doc.hist = Some(HistJob { cancel, out, thread });
         }
         let total = doc.shared.index.read().unwrap().lines();
         let out = doc.hist.as_ref().map(|h| h.out.clone()).unwrap();
@@ -3270,23 +3292,48 @@ mod tests {
         // A parked worker is woken when the page shows the file again.
         let sh = Arc::new(sh);
         let s2 = sh.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let th = std::thread::spawn(move || {
-            s2.register();
+            let _reg = s2.register();
             let t0 = Instant::now();
             s2.idle(POLL);
+            let _ = tx.send(());
             t0.elapsed()
         });
-        std::thread::sleep(Duration::from_millis(150));
+        // Hidden and not following: it parks with no timeout and stays asleep until woken.
+        assert!(rx.recv_timeout(Duration::from_millis(600)).is_err(), "a hidden worker must stay parked");
+        assert_eq!(sh.threads.lock().unwrap().len(), 1);
         sh.mark_seen();
         assert!(!sh.hidden());
         let slept = th.join().unwrap();
-        assert!(slept < HIDDEN_POLL, "woken early: {slept:?}");
+        assert!(slept >= Duration::from_millis(600) && slept < Duration::from_secs(30), "woken by the page: {slept:?}");
+        // The ended worker left the wake list.
+        assert!(sh.threads.lock().unwrap().is_empty());
         // Following keeps the short poll even when hidden.
         *sh.seen.lock().unwrap() = Some(Instant::now() - Duration::from_secs(10));
         sh.follow.store(true, Ordering::Relaxed);
         let t0 = Instant::now();
         sh.idle(Duration::from_millis(10));
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn dropping_a_job_wakes_its_parked_worker() {
+        let sh = Arc::new(Shared::new(true));
+        *sh.seen.lock().unwrap() = Some(Instant::now() - Duration::from_secs(10));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (s2, c2) = (sh.clone(), cancel.clone());
+        let h = std::thread::spawn(move || {
+            let _reg = s2.register();
+            while !c2.load(Ordering::Relaxed) {
+                s2.idle(POLL);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let job = HistJob { cancel, out: Arc::new(Mutex::new(HistOut::default())), thread: Some(h.thread().clone()) };
+        drop(job);
+        h.join().unwrap();
+        assert!(sh.threads.lock().unwrap().is_empty());
     }
 
     #[test]

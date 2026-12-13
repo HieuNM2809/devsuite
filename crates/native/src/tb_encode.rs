@@ -2277,7 +2277,7 @@ impl State {
                         s.as_str()
                     };
                     if shown.len() < s.len() {
-                        ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(AMBER));
+                        ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(kit::warn_text(p)));
                     }
                     egui::ScrollArea::vertical().id_salt("tb-enc-out").max_height(bh).show(ui, |ui| {
                         let mut ro = shown;
@@ -2558,7 +2558,7 @@ impl State {
                                 match fmt_ts(*secs) {
                                     Some((utc, local)) => {
                                         ui.label(RichText::new(utc).monospace()).on_hover_text(tf(format!("Giờ máy: {local} · {secs}")));
-                                        let c = if *k == "exp" && *secs <= now { kit::RED } else { p.fg3 };
+                                        let c = if *k == "exp" && *secs <= now { kit::bad_text(p) } else { p.fg3 };
                                         ui.label(RichText::new(rel(secs - now)).color(c));
                                     }
                                     None => {

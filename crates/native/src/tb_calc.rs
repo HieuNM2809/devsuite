@@ -2465,7 +2465,7 @@ const AMBER: Color32 = Color32::from_rgb(0xd0, 0x8a, 0x1c);
 /// "Clear all" and "Cancel" for a right-to-left header row: Some(true) clears, Some(false) cancels.
 fn confirm_clear(ui: &mut egui::Ui, p: &Palette) -> Option<bool> {
     let mut out = None;
-    if ui.add(egui::Button::new(RichText::new(t("Xoá hết")).color(Color32::WHITE)).fill(kit::RED).min_size(Vec2::new(0.0, CONTROL_H))).clicked() {
+    if kit::danger_btn(ui, p, "trash", t("Xoá hết")).clicked() {
         out = Some(true);
     }
     if kit::btn(ui, p, "", t("Huỷ")).clicked() {
@@ -2810,7 +2810,7 @@ impl State {
                     ui.horizontal(|ui| {
                         let ir = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover()).0;
                         crate::icons::paint(ui, ir, "alert", 16.0, kit::RED);
-                        ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::RED));
+                        ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)));
                     });
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(error_job(&self.input, e.pos, p)).wrap());
@@ -2886,7 +2886,7 @@ impl State {
                 caption(ui, p, t("Số thực: các hệ bên dưới dùng phần nguyên"));
             }
             if !engine::fits(i, bits, signed) {
-                ui.label(RichText::new(tf(format!("Không vừa {bits} bit {}: các hệ bên dưới đã cắt theo word", if signed { t("có dấu") } else { t("không dấu") }))).size(12.0).color(Color32::from_rgb(0xd0, 0x8a, 0x1c)));
+                ui.label(RichText::new(tf(format!("Không vừa {bits} bit {}: các hệ bên dưới đã cắt theo word", if signed { t("có dấu") } else { t("không dấu") }))).size(12.0).color(kit::warn_text(p)));
             }
         } else {
             caption(ui, p, t("Quá lớn để hiển thị theo bit"));
@@ -3305,7 +3305,7 @@ impl State {
                 }
             });
             if let Some(e) = &self.fl_err {
-                ui.label(RichText::new(e).color(kit::RED).size(12.5));
+                ui.label(RichText::new(e).color(kit::bad_text(p)).size(12.5));
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -3478,7 +3478,7 @@ impl State {
             Err(e) if e.kind == engine::ErrKind::Empty => {}
             Err(e) => {
                 ui.add_space(4.0);
-                ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::RED).size(12.5));
+                ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
                 ui.add(egui::Label::new(error_job(text, e.pos, p)).wrap());
             }
         }
@@ -3612,7 +3612,7 @@ impl State {
                     caption(ui, p, t("Nhập một số để đổi."));
                 }
                 Err(e) => {
-                    ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::RED).size(12.5));
+                    ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
                     ui.add(egui::Label::new(error_job(&self.base_in, e.pos, p)).wrap());
                 }
                 Ok((v, used)) => {
@@ -3675,7 +3675,7 @@ impl State {
                         Ok(v) => vals[k] = Some(v.as_f64()),
                         Err(e) if e.kind == engine::ErrKind::Empty => {}
                         Err(e) => {
-                            ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::RED).size(12.5));
+                            ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
                         }
                     }
                 });

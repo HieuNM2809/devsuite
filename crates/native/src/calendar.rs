@@ -681,6 +681,8 @@ pub struct Calendar {
     error: Option<String>,
     /// Screenshot run: the webview would not be in the picture, draw a placeholder instead.
     shot: bool,
+    /// The settings file could be read (or a broken one was kept aside): saving over it is safe.
+    save_ok: bool,
     /// The Calendar view on screen, read from the page's URL each pass.
     view: Option<View>,
     /// The month shown in the lunar calendar popup.
@@ -699,7 +701,8 @@ pub struct Calendar {
 impl Calendar {
     pub fn new() -> Self {
         let dir = devsuite_server::default_data_dir().join("native-webview");
-        let saved: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
+        let (saved, save_ok): (Saved, bool) = crate::toolbox::load_settings(&saved_path(), !shot);
         let page = PAGES.iter().position(|(l, _)| l.eq_ignore_ascii_case(&saved.page)).unwrap_or(0);
         Self {
             page,
@@ -714,7 +717,8 @@ impl Calendar {
             ready: false,
             armed: false,
             error: None,
-            shot: std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some(),
+            shot,
+            save_ok,
             view: None,
             month: (2000, 1),
             today: None,
@@ -751,7 +755,7 @@ impl Calendar {
     }
 
     fn save(&self) {
-        if self.shot {
+        if self.shot || !self.save_ok {
             return;
         }
         if let Ok(t) = serde_json::to_string_pretty(&Saved { page: PAGES[self.page].0.to_string(), zoom: self.zoom }) {
@@ -1321,7 +1325,7 @@ impl Calendar {
                 // Kept the width of the spinner, so the row does not shift while pages load.
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 if busy {
-                    ui.put(r, egui::Spinner::new().size(14.0).color(p.accent));
+                    ui.put(r, |ui: &mut egui::Ui| crate::kit::spinner(ui, 14.0, p.accent));
                 }
                 if cal && up && !signin && views {
                     let mut v = self.view;
