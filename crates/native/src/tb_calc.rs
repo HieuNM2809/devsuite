@@ -1,6 +1,9 @@
 //! Toolbox page: a programmer calculator. A hand-written expression parser (integers in i128 with
 //! overflow reported, floats in f64), the result live in DEC / HEX / BIN / OCT for a chosen word
 //! size, a clickable 64-bit grid, a history, and converters for data sizes, durations and bases.
+//! A line may carry data-size or time units ("5 MB + 300 KB", "2h + 45min in min"); results can be
+//! shown with a thousands separator and a fixed precision; a percentage tab does the usual
+//! "x % of y", change and ratio sums.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -55,6 +58,8 @@ pub mod engine {
         Domain(&'static str),
         BadAssign,
         Reserved(String),
+        /// Data sizes and durations in one expression.
+        UnitMix,
     }
 
     /// An error at a character position (0-based, in chars) of the input.
@@ -97,6 +102,7 @@ pub mod engine {
                 Domain(f) => tf(format!("Giá trị nằm ngoài miền xác định của {f}")),
                 BadAssign => t("Vế trái của '=' phải là một tên biến, vd. x = 5").into(),
                 Reserved(n) => tf(format!("'{n}' là tên dành sẵn, không gán được")),
+                UnitMix => t("Không trộn được dung lượng với thời gian trong một biểu thức").into(),
             }
         }
     }
@@ -105,7 +111,7 @@ pub mod engine {
         Err(CalcError { pos, kind })
     }
 
-    pub const FUNCS: &[&str] = &["sqrt", "abs", "min", "max", "round", "floor", "ceil", "log", "ln", "exp", "sin", "cos", "tan", "hypot", "gcd", "lcm"];
+    pub const FUNCS: &[&str] = &["sqrt", "abs", "min", "max", "round", "floor", "ceil", "log", "ln", "exp", "sin", "cos", "tan", "hypot", "gcd", "lcm", "pct", "pctof", "pctchg"];
 
     /// The functions with their call form and a short description (Vietnamese, shown via `t`).
     pub const FUNC_INFO: &[(&str, &str, &str)] = &[
@@ -125,6 +131,9 @@ pub mod engine {
         ("hypot", "hypot(a, b)", "Cạnh huyền: căn của a² + b²"),
         ("gcd", "gcd(a, b, …)", "Ước chung lớn nhất (số nguyên)"),
         ("lcm", "lcm(a, b, …)", "Bội chung nhỏ nhất (số nguyên)"),
+        ("pct", "pct(a, b)", "a là bao nhiêu phần trăm của b"),
+        ("pctof", "pctof(p, x)", "p phần trăm của x"),
+        ("pctchg", "pctchg(a, b)", "Thay đổi bao nhiêu phần trăm từ a đến b"),
     ];
 
     /// Names that are not variables: the constants and `ans`.
@@ -754,6 +763,17 @@ pub mod engine {
                     pos,
                 )
             }
+            "pct" | "pctof" | "pctchg" => {
+                want(2, 2)?;
+                let (a, b) = (args[0].as_f64(), args[1].as_f64());
+                match name {
+                    "pct" if b == 0.0 => err(pos, ErrKind::DivZero),
+                    "pct" => fin(a / b * 100.0, pos),
+                    "pctof" => fin(a * b / 100.0, pos),
+                    _ if a == 0.0 => err(pos, ErrKind::DivZero),
+                    _ => fin((b - a) / a.abs() * 100.0, pos),
+                }
+            }
             _ => err(pos, ErrKind::UnknownName(name.to_string())),
         }
     }
@@ -1040,6 +1060,373 @@ pub mod engine {
         out
     }
 
+    // ---------- units in an expression ----------
+
+    /// What a unit measures.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Dim {
+        Data,
+        Time,
+    }
+
+    /// The units of a calculator line: what they measure, whether IEC sizes (KiB…) were used, and
+    /// the unit asked for with `to` / `in` (an index into DATA or TIME).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct UnitInfo {
+        pub dim: Dim,
+        pub iec: bool,
+        pub target: Option<usize>,
+    }
+
+    impl UnitInfo {
+        pub fn table(&self) -> &'static [(&'static str, f64)] {
+            match self.dim {
+                Dim::Data => DATA,
+                Dim::Time => TIME,
+            }
+        }
+    }
+
+    /// A unit name: an exact DATA / TIME key, or a lower-case alias ("mb", "gib", "hours"…).
+    pub fn unit_of(name: &str) -> Option<(Dim, usize)> {
+        if let Some(i) = DATA.iter().position(|u| u.0 == name) {
+            return Some((Dim::Data, i));
+        }
+        if let Some(i) = TIME.iter().position(|u| u.0 == name) {
+            return Some((Dim::Time, i));
+        }
+        if name != name.to_lowercase() {
+            return None;
+        }
+        let data = match name {
+            "byte" | "bytes" => Some("B"),
+            "bits" => Some("bit"),
+            "kb" => Some("KB"),
+            "mb" => Some("MB"),
+            "gb" => Some("GB"),
+            "tb" => Some("TB"),
+            "pb" => Some("PB"),
+            "kib" => Some("KiB"),
+            "mib" => Some("MiB"),
+            "gib" => Some("GiB"),
+            "tib" => Some("TiB"),
+            "pib" => Some("PiB"),
+            "kbit" => Some("Kbit"),
+            "mbit" => Some("Mbit"),
+            "gbit" => Some("Gbit"),
+            _ => None,
+        };
+        if let Some(k) = data {
+            return DATA.iter().position(|u| u.0 == k).map(|i| (Dim::Data, i));
+        }
+        let time = match name {
+            "us" => Some("µs"),
+            "sec" | "secs" | "second" | "seconds" => Some("s"),
+            "mins" | "minute" | "minutes" => Some("min"),
+            "hr" | "hrs" | "hour" | "hours" => Some("h"),
+            "day" | "days" => Some("d"),
+            "w" | "week" | "weeks" => Some("wk"),
+            "yr" | "yrs" | "year" | "years" => Some("y"),
+            _ => None,
+        };
+        time.and_then(|k| TIME.iter().position(|u| u.0 == k)).map(|i| (Dim::Time, i))
+    }
+
+    /// A line with its units turned into plain arithmetic in base units (bytes, seconds):
+    /// `5 MB` becomes `(5 * 1000000.0)`. `map` gives, for each character of `expr`, its position
+    /// in the source, so errors still point at what the user typed.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct UnitExpr {
+        pub expr: String,
+        pub map: Vec<usize>,
+        pub end: usize,
+        pub info: UnitInfo,
+    }
+
+    fn ident_end(c: &[char], mut i: usize) -> usize {
+        while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+            i += 1;
+        }
+        i
+    }
+
+    /// Rewrites the units of `src`; None when it has none (and no `to` / `in` unit at the end).
+    pub fn unit_rewrite(src: &str) -> Result<Option<UnitExpr>, CalcError> {
+        let c: Vec<char> = src.chars().collect();
+        // "… to MB" / "… in min": the last two words, the second a unit.
+        let mut body_end = c.len();
+        let mut target: Option<(Dim, usize)> = None;
+        let words: Vec<(usize, usize)> = {
+            let mut w = Vec::new();
+            let mut i = 0;
+            while i < c.len() {
+                if c[i].is_alphabetic() || c[i] == '_' || c[i] == 'µ' {
+                    let e = ident_end(&c, i + 1);
+                    w.push((i, e));
+                    i = e;
+                } else {
+                    i += 1;
+                }
+            }
+            w
+        };
+        if let [.., (ks, ke), (us, ue)] = words[..] {
+            let kw: String = c[ks..ke].iter().collect::<String>().to_lowercase();
+            let between_ws = c[ke..us].iter().all(|x| x.is_whitespace()) && us > ke;
+            let tail_ws = c[ue..].iter().all(|x| x.is_whitespace());
+            let before_ok = ks > 0 && c[ks - 1].is_whitespace();
+            if (kw == "to" || kw == "in") && between_ws && tail_ws && before_ok {
+                let name: String = c[us..ue].iter().collect();
+                match unit_of(&name) {
+                    Some(u) => {
+                        target = Some(u);
+                        body_end = ks;
+                    }
+                    None => return err(us, ErrKind::UnknownName(name)),
+                }
+            }
+        }
+        let mut out: Vec<(char, usize)> = Vec::with_capacity(c.len() + 16);
+        let mut dim: Option<Dim> = target.map(|t| t.0);
+        let mut iec = target.is_some_and(|(d, i)| d == Dim::Data && DATA[i].0.contains('i'));
+        let mut found = false;
+        let push_str = |out: &mut Vec<(char, usize)>, s: &str, pos: usize| out.extend(s.chars().map(|ch| (ch, pos)));
+        // The unit right after position `j` (spaces allowed): its (start, end, dim, index).
+        let unit_after = |j: usize| -> Option<(usize, usize, Dim, usize)> {
+            let mut k = j;
+            while k < body_end && c[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= body_end || !(c[k].is_alphabetic() || c[k] == 'µ') {
+                return None;
+            }
+            let m = ident_end(&c, k + 1).min(body_end);
+            let name: String = c[k..m].iter().collect();
+            unit_of(&name).map(|(d, i)| (k, m, d, i))
+        };
+        let mut note = |d: Dim, i: usize, pos: usize| -> Result<(), CalcError> {
+            if dim.is_some_and(|x| x != d) {
+                return err(pos, ErrKind::UnitMix);
+            }
+            dim = Some(d);
+            if d == Dim::Data && DATA[i].0.contains('i') {
+                iec = true;
+            }
+            found = true;
+            Ok(())
+        };
+        let factor = |d: Dim, i: usize| format!("{:?}", if d == Dim::Data { DATA[i].1 } else { TIME[i].1 });
+        let mut i = 0;
+        while i < body_end {
+            let ch = c[i];
+            if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+                let start = i;
+                let mut j = i;
+                if ch == '0' && matches!(c.get(i + 1), Some('x' | 'X' | 'b' | 'B' | 'o' | 'O')) && c.get(i + 2).is_some_and(|d| d.is_ascii_alphanumeric() || *d == '_') {
+                    j = ident_end(&c, i + 2);
+                } else {
+                    while j < body_end && (c[j].is_ascii_digit() || c[j] == '_' || c[j] == '.') {
+                        j += 1;
+                    }
+                    if j < body_end && (c[j] == 'e' || c[j] == 'E') {
+                        let mut k = j + 1;
+                        if k < body_end && (c[k] == '+' || c[k] == '-') {
+                            k += 1;
+                        }
+                        if k < body_end && c[k].is_ascii_digit() {
+                            j = k;
+                            while j < body_end && (c[j].is_ascii_digit() || c[j] == '_') {
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                let j = j.min(body_end);
+                match unit_after(j) {
+                    Some((us, ue, d, ui)) => {
+                        note(d, ui, us)?;
+                        out.push(('(', start));
+                        out.extend((start..j).map(|p| (c[p], p)));
+                        push_str(&mut out, &format!(" * {})", factor(d, ui)), us);
+                        i = ue;
+                    }
+                    None => {
+                        out.extend((start..j).map(|p| (c[p], p)));
+                        i = j;
+                    }
+                }
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' {
+                let e = ident_end(&c, i + 1).min(body_end);
+                out.extend((i..e).map(|p| (c[p], p)));
+                i = e;
+                continue;
+            }
+            out.push((ch, i));
+            i += 1;
+            if ch == ')' {
+                if let Some((us, ue, d, ui)) = unit_after(i) {
+                    note(d, ui, us)?;
+                    push_str(&mut out, &format!(" * {}", factor(d, ui)), us);
+                    i = ue;
+                }
+            }
+        }
+        if !found && target.is_none() {
+            return Ok(None);
+        }
+        let dim = dim.unwrap_or(Dim::Data);
+        Ok(Some(UnitExpr {
+            expr: out.iter().map(|x| x.0).collect(),
+            map: out.iter().map(|x| x.1).collect(),
+            end: body_end,
+            info: UnitInfo { dim, iec, target: target.map(|t| t.1) },
+        }))
+    }
+
+    /// Like `run`, with units: also returns what the units measure. The value is in base units
+    /// (bytes, seconds).
+    pub fn run_units(src: &str, ans: Option<Val>, vars: &Vars) -> Result<(Option<String>, Val, Option<UnitInfo>), CalcError> {
+        let (name, off) = match split_assign(src)? {
+            Some((n, o)) => (Some(n), o),
+            None => (None, 0),
+        };
+        let rhs: String = src.chars().skip(off).collect();
+        let shift = |mut e: CalcError| {
+            e.pos += off;
+            e
+        };
+        match unit_rewrite(&rhs).map_err(shift)? {
+            None => eval_vars(&rhs, ans, vars).map(|v| (name, v, None)).map_err(shift),
+            Some(u) => {
+                if u.expr.trim().is_empty() {
+                    return Err(shift(CalcError { pos: 0, kind: ErrKind::Empty }));
+                }
+                let v = eval_vars(&u.expr, ans, vars).map_err(|mut e| {
+                    e.pos = u.map.get(e.pos).copied().unwrap_or(u.end);
+                    shift(e)
+                })?;
+                Ok((name, v, Some(u.info)))
+            }
+        }
+    }
+
+    /// A value in base units shown in the asked unit, or the best one: "5.3 MB", "2h 45m".
+    pub fn unit_text(base: f64, u: &UnitInfo) -> String {
+        match (u.target, u.dim) {
+            (Some(i), _) => format!("{} {}", fmt_float(base / u.table()[i].1), u.table()[i].0),
+            (None, Dim::Data) => human_bytes(base, u.iec),
+            (None, Dim::Time) => humanize(base),
+        }
+    }
+
+    /// The same value as an input line the calculator reads back exactly.
+    pub fn unit_input(base: f64, u: &UnitInfo) -> String {
+        match u.target {
+            Some(i) => format!("{} {}", fmt_float(base / u.table()[i].1), u.table()[i].0),
+            None => format!("{} {}", fmt_float(base), if u.dim == Dim::Data { "B" } else { "s" }),
+        }
+    }
+
+    // ---------- number display ----------
+
+    /// The thousands separator (and with it the decimal mark) of a shown result.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+    pub enum Sep {
+        #[default]
+        None,
+        /// 1,234.5
+        Comma,
+        /// 1.234,5
+        Dot,
+        /// 1 234.5
+        Space,
+    }
+
+    /// A value for reading: grouped by thousands and, for floats, with `dp` decimals (None:
+    /// the shortest form). Exponent forms are left alone.
+    pub fn format_num(v: Val, sep: Sep, dp: Option<usize>) -> String {
+        let s = match (v, dp) {
+            (Val::Int(i), _) => i.to_string(),
+            (Val::Float(f), Some(d)) if f.abs() < 1e16 => {
+                let r = format!("{f:.d$}");
+                // No "-0.00".
+                if r.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { r.trim_start_matches('-').to_string() } else { r }
+            }
+            (Val::Float(f), _) => fmt_float(f),
+        };
+        if sep == Sep::None || s.contains(['e', 'E', 'i', 'N']) {
+            return s;
+        }
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.as_str()),
+        };
+        let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+        let (g, mark) = match sep {
+            Sep::Comma => (',', '.'),
+            Sep::Dot => ('.', ','),
+            _ => (' ', '.'),
+        };
+        let mut out = String::with_capacity(s.len() + s.len() / 3);
+        if neg {
+            out.push('-');
+        }
+        for (k, ch) in int.chars().enumerate() {
+            if k > 0 && (int.len() - k) % 3 == 0 {
+                out.push(g);
+            }
+            out.push(ch);
+        }
+        if !frac.is_empty() {
+            out.push(mark);
+            out.push_str(frac);
+        }
+        out
+    }
+
+    // ---------- percentages and ratios ----------
+
+    /// `a : b` in lowest terms, when both have at most 6 decimals. None for 0 : 0 or non-finite.
+    pub fn simplify_ratio(a: f64, b: f64) -> Option<(i128, i128)> {
+        if !a.is_finite() || !b.is_finite() || (a == 0.0 && b == 0.0) {
+            return None;
+        }
+        let mut scale = 1.0;
+        for _ in 0..=6 {
+            let (x, y) = (a * scale, b * scale);
+            if (x - x.round()).abs() < 1e-9 && (y - y.round()).abs() < 1e-9 && x.abs() < 1e18 && y.abs() < 1e18 {
+                let (x, y) = (x.round() as i128, y.round() as i128);
+                let g = gcd(x.unsigned_abs(), y.unsigned_abs()).max(1) as i128;
+                return Some((x / g, y / g));
+            }
+            scale *= 10.0;
+        }
+        None
+    }
+
+    /// The usual percentage questions about two numbers: (label, answer); "—" when it divides by 0.
+    pub fn pct_rows(a: f64, b: f64) -> Vec<(&'static str, String)> {
+        let num = |x: f64| if x.is_finite() { fmt_float(x) } else { "—".to_string() };
+        let pc = |x: f64| if x.is_finite() { format!("{} %", fmt_float(x)) } else { "—".to_string() };
+        let change = if a == 0.0 { f64::NAN } else { (b - a) / a.abs() * 100.0 };
+        let change = if change.is_finite() && change > 0.0 { format!("+{}", pc(change)) } else { pc(change) };
+        let ratio = match simplify_ratio(a, b) {
+            Some((x, y)) => format!("{x} : {y}"),
+            None => "—".to_string(),
+        };
+        vec![
+            ("A là bao nhiêu % của B", pc(if b == 0.0 { f64::NAN } else { a / b * 100.0 })),
+            ("Thay đổi từ A đến B", change),
+            ("A % của B", num(a * b / 100.0)),
+            ("B tăng thêm A %", num(b * (1.0 + a / 100.0))),
+            ("B giảm đi A %", num(b * (1.0 - a / 100.0))),
+            ("Tỉ lệ A : B", ratio),
+            ("A ÷ B", num(if b == 0.0 { f64::NAN } else { a / b })),
+        ]
+    }
+
     // ---------- IEEE-754 ----------
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1259,6 +1646,81 @@ pub mod engine {
                 assert_eq!(val_load(&val_store(v)), Some(v));
             }
             assert_eq!(val_load("abc"), None);
+        }
+
+        #[test]
+        fn units_in_expressions() {
+            let vars = Vars::new();
+            let run = |s: &str| run_units(s, None, &vars);
+            let (_, v, u) = run("5 MB + 300 KB").unwrap();
+            assert_eq!(v.as_f64(), 5_300_000.0);
+            let u = u.unwrap();
+            assert_eq!((u.dim, u.iec, u.target), (Dim::Data, false, None));
+            assert_eq!(unit_text(v.as_f64(), &u), "5.3 MB");
+            let (_, v, u) = run("1GiB - 512MiB").unwrap();
+            assert_eq!(unit_text(v.as_f64(), &u.unwrap()), "512 MiB");
+            let (_, v, u) = run("2h + 45min in min").unwrap();
+            let u = u.unwrap();
+            assert_eq!(v.as_f64(), 9900.0);
+            assert_eq!(unit_text(v.as_f64(), &u), "165 min");
+            assert_eq!(unit_input(v.as_f64(), &u), "165 min");
+            assert_eq!(run_units(&unit_input(v.as_f64(), &u), None, &vars).unwrap().1.as_f64(), 9900.0);
+            let (_, v, u) = run("(1 + 2) GB / 4 to MB").unwrap();
+            assert_eq!(unit_text(v.as_f64(), &u.unwrap()), "750 MB");
+            assert_eq!(run("3 * 2 hours").unwrap().1.as_f64(), 21600.0);
+            assert_eq!(run("1.5e3 s").unwrap().1.as_f64(), 1500.0);
+            assert_eq!(run("0B + 1 KB").unwrap().1.as_f64(), 1000.0);
+            assert_eq!(run("3600 in h").unwrap().2.map(|u| u.target), Some(Some(TIME.iter().position(|t| t.0 == "h").unwrap())));
+            // Assignment keeps the bytes.
+            assert_eq!(run("size = 2 KiB"), Ok((Some("size".into()), Val::Float(2048.0), Some(UnitInfo { dim: Dim::Data, iec: true, target: None }))));
+            // No units: the plain calculator.
+            assert_eq!(run("0b101 + 1"), Ok((None, Val::Int(6), None)));
+            assert_eq!(run("1 << 4"), Ok((None, Val::Int(16), None)));
+            // Errors.
+            assert_eq!(run("5 MB + 2 s").unwrap_err(), CalcError { pos: 9, kind: ErrKind::UnitMix });
+            assert_eq!(run("5 MB to h").unwrap_err().kind, ErrKind::UnitMix);
+            assert_eq!(run("5 MB to parsecs").unwrap_err(), CalcError { pos: 8, kind: ErrKind::UnknownName("parsecs".into()) });
+            assert_eq!(run("5 MB + * 2").unwrap_err().pos, 7);
+            assert_eq!(run("x = 5 MB +").unwrap_err().pos, 10);
+            assert_eq!(unit_of("Mb"), None);
+            assert_eq!(unit_of("mb"), Some((Dim::Data, 3)));
+        }
+
+        #[test]
+        fn display_formats() {
+            assert_eq!(format_num(Val::Int(1234567), Sep::Comma, None), "1,234,567");
+            assert_eq!(format_num(Val::Int(-1234567), Sep::Dot, Some(2)), "-1.234.567");
+            assert_eq!(format_num(Val::Float(1234.5), Sep::Dot, Some(2)), "1.234,50");
+            assert_eq!(format_num(Val::Float(1234.5), Sep::Space, None), "1 234.5");
+            assert_eq!(format_num(Val::Float(0.1 + 0.2), Sep::None, None), "0.3");
+            assert_eq!(format_num(Val::Float(2.0 / 3.0), Sep::None, Some(4)), "0.6667");
+            assert_eq!(format_num(Val::Float(-0.001), Sep::Comma, Some(2)), "0.00");
+            assert_eq!(format_num(Val::Float(1e20), Sep::Comma, Some(2)), "1e20");
+            assert_eq!(format_num(Val::Int(999), Sep::Comma, None), "999");
+        }
+
+        #[test]
+        fn percentages_and_ratios() {
+            assert!(close(flt("pct(45, 60)"), 75.0));
+            assert!(close(flt("pctof(15, 200)"), 30.0));
+            assert!(close(flt("pctchg(80, 100)"), 25.0));
+            assert!(close(flt("pctchg(-50, -25)"), 50.0));
+            assert_eq!(e("pct(1, 0)").1, ErrKind::DivZero);
+            assert_eq!(e("pctchg(0, 5)").1, ErrKind::DivZero);
+            assert_eq!(simplify_ratio(45.0, 60.0), Some((3, 4)));
+            assert_eq!(simplify_ratio(1.5, 0.25), Some((6, 1)));
+            assert_eq!(simplify_ratio(-2.0, 4.0), Some((-1, 2)));
+            assert_eq!(simplify_ratio(0.0, 0.0), None);
+            assert_eq!(simplify_ratio(1.0 / 3.0, 1.0), None);
+            let rows = pct_rows(45.0, 60.0);
+            let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+            assert_eq!(get("A là bao nhiêu % của B"), "75 %");
+            assert_eq!(get("Thay đổi từ A đến B"), "+33.3333333333333 %");
+            assert_eq!(get("A % của B"), "27");
+            assert_eq!(get("B tăng thêm A %"), "87");
+            assert_eq!(get("B giảm đi A %"), "33");
+            assert_eq!(get("Tỉ lệ A : B"), "3 : 4");
+            assert_eq!(pct_rows(0.0, 0.0)[0].1, "—");
         }
 
         #[test]
@@ -1571,6 +2033,7 @@ enum Tab {
     Time,
     Base,
     Float,
+    Pct,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -1624,11 +2087,14 @@ struct Saved {
     vars: Vec<(String, String)>,
     funcs_open: bool,
     fl_single: bool,
+    /// How the result is shown: thousands separator, and decimals (-1: shortest form).
+    sep: engine::Sep,
+    dp: i8,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { tab: Tab::Calc, word: 64, signed: true, primary: Radix::Dec, history: Vec::new(), data_unit: 9, time_unit: 3, base_from: 10, base_to: 36, vars: Vec::new(), funcs_open: false, fl_single: false }
+        Saved { tab: Tab::Calc, word: 64, signed: true, primary: Radix::Dec, history: Vec::new(), data_unit: 9, time_unit: 3, base_from: 10, base_to: 36, vars: Vec::new(), funcs_open: false, fl_single: false, sep: engine::Sep::None, dp: -1 }
     }
 }
 
@@ -1675,6 +2141,11 @@ pub struct State {
     result: Option<Result<Val, CalcError>>,
     /// The variable the input assigns (`x = …`), when it does.
     assign: Option<String>,
+    /// The units of the input (`5 MB + 300 KB`), when it has some.
+    unit: Option<engine::UnitInfo>,
+    /// Percentage tab: the two numbers (expressions).
+    pct_a: String,
+    pct_b: String,
     vars: engine::Vars,
     vars_rev: u64,
     confirm: Option<Confirm>,
@@ -1703,6 +2174,9 @@ impl Default for State {
             evaluated: None,
             result: None,
             assign: None,
+            unit: None,
+            pct_a: "45".into(),
+            pct_b: "60".into(),
             vars: engine::Vars::new(),
             vars_rev: 0,
             confirm: None,
@@ -1781,8 +2255,9 @@ fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
             ("Enter", t("Tính và lưu vào lịch sử")),
             ("↑ / ↓", t("Gọi lại lịch sử trong ô nhập")),
             ("Esc", t("Xoá ô nhập")),
-            ("Alt+1 … 5", t("Chuyển thẻ")),
+            ("Alt+1 … 6", t("Chuyển thẻ")),
             ("x = 5", t("Gán biến, dùng lại bằng tên")),
+            ("5 MB to KiB", t("Tính với đơn vị dung lượng / thời gian; to / in để đổi đơn vị")),
         ] {
             ui.label(RichText::new(k).font(mono(12.0)).color(p.accent));
             ui.label(RichText::new(d).color(p.fg2));
@@ -1810,6 +2285,7 @@ impl State {
             self.s.time_unit = self.s.time_unit.min(engine::TIME.len() - 1);
             self.s.base_from = self.s.base_from.clamp(2, 36);
             self.s.base_to = self.s.base_to.clamp(2, 36);
+            self.s.dp = self.s.dp.clamp(-1, 12);
             self.vars = self.s.vars.iter().filter(|(n, _)| engine::valid_name(n) && !engine::is_reserved(n)).filter_map(|(n, v)| Some((n.clone(), engine::val_load(v)?))).collect();
             if self.s.fl_single {
                 self.set_float_bits(engine::float_to_bits(0.1, true));
@@ -1817,7 +2293,7 @@ impl State {
         }
         // Alt+1…5 switch the tabs (Ctrl+digits belong to the app's tool switcher).
         let alt_tab = ui.input_mut(|i| {
-            [(egui::Key::Num1, Tab::Calc), (egui::Key::Num2, Tab::Float), (egui::Key::Num3, Tab::Data), (egui::Key::Num4, Tab::Time), (egui::Key::Num5, Tab::Base)]
+            [(egui::Key::Num1, Tab::Calc), (egui::Key::Num2, Tab::Float), (egui::Key::Num3, Tab::Data), (egui::Key::Num4, Tab::Time), (egui::Key::Num5, Tab::Base), (egui::Key::Num6, Tab::Pct)]
                 .into_iter()
                 .find(|(k, _)| i.consume_key(egui::Modifiers::ALT, *k))
                 .map(|(_, t)| t)
@@ -1835,7 +2311,7 @@ impl State {
                     ui,
                     p,
                     &mut self.s.tab,
-                    &[(Tab::Calc, t("Máy tính")), (Tab::Float, "IEEE-754"), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số"))],
+                    &[(Tab::Calc, t("Máy tính")), (Tab::Float, "IEEE-754"), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số")), (Tab::Pct, t("Phần trăm"))],
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     kit::icon_btn(ui, p, "keyboard", t("Phím tắt")).on_hover_ui(|ui| shortcuts_card(ui, p));
@@ -1858,6 +2334,7 @@ impl State {
                     Tab::Time => self.time_ui(ui, p),
                     Tab::Base => self.base_ui(ui, p),
                     Tab::Float => self.float_ui(ui, p),
+                    Tab::Pct => self.pct_ui(ui, p),
                 }
             });
         });
@@ -1886,11 +2363,13 @@ impl State {
             return;
         }
         self.assign = None;
+        self.unit = None;
         self.result = if self.input.trim().is_empty() {
             None
         } else {
-            Some(engine::run(&self.input, self.ans, &self.vars).map(|(name, v)| {
+            Some(engine::run_units(&self.input, self.ans, &self.vars).map(|(name, v, unit)| {
                 self.assign = name;
+                self.unit = unit;
                 v
             }))
         };
@@ -1924,7 +2403,12 @@ impl State {
         self.evaluate();
         let Some(Ok(v)) = self.result.clone() else { return };
         let expr = self.input.trim().to_string();
-        let item = HistItem { expr: expr.clone(), result: engine::fmt_val(v) };
+        let unit = self.unit;
+        let shown = match &unit {
+            Some(u) => engine::unit_text(v.as_f64(), u),
+            None => engine::fmt_val(v),
+        };
+        let item = HistItem { expr: expr.clone(), result: shown };
         self.s.history.retain(|h| *h != item);
         self.s.history.insert(0, item);
         self.s.history.truncate(HISTORY_MAX);
@@ -1934,6 +2418,9 @@ impl State {
             self.vars.insert(name, v);
             self.vars_changed();
             self.input.clear();
+        } else if let Some(u) = unit {
+            // Keep the unit so the next step goes on in it.
+            self.input = engine::unit_input(v.as_f64(), &u);
         } else {
             self.input = match v {
                 Val::Int(i) => engine::literal(i, self.s.primary.n()),
@@ -2029,7 +2516,10 @@ impl State {
                 }
                 if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép kết quả")).clicked() {
                     if let Some(Ok(v)) = &self.result {
-                        copy(ui, &engine::fmt_val(*v));
+                        match &self.unit {
+                            Some(u) => copy(ui, &engine::unit_text(v.as_f64(), u)),
+                            None => copy(ui, &engine::fmt_val(*v)),
+                        }
                     }
                 }
                 if kit::btn(ui, p, "close", "").on_hover_text(t("Xoá (Esc)")).clicked() {
@@ -2071,7 +2561,7 @@ impl State {
                     caption(ui, p, t("Thử một ví dụ:"));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3"] {
+                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "pct(45, 60)"] {
                             if kit::btn(ui, p, "", ex).clicked() {
                                 self.input = ex.to_string();
                                 self.focus_input = true;
@@ -2096,7 +2586,11 @@ impl State {
     }
 
     fn values_ui(&mut self, ui: &mut egui::Ui, p: &Palette, v: Val) {
-        let main = engine::fmt_val(v);
+        let dp = usize::try_from(self.s.dp).ok();
+        let main = match &self.unit {
+            Some(u) => engine::unit_text(v.as_f64(), u),
+            None => engine::format_num(v, self.s.sep, dp),
+        };
         let mut inspect = false;
         ui.horizontal(|ui| {
             let lead = match &self.assign {
@@ -2119,6 +2613,33 @@ impl State {
         if inspect {
             self.open_float(v.as_f64());
         }
+        if let Some(u) = self.unit {
+            let b = v.as_f64();
+            let line = match u.dim {
+                engine::Dim::Data => format!("{} B  ·  {}  ·  {}", engine::format_num(Val::Float(b), self.s.sep, None), engine::human_bytes(b, true), engine::human_bytes(b, false)),
+                engine::Dim::Time => format!("{} s  ·  {}  ·  {}", engine::format_num(Val::Float(b), self.s.sep, None), engine::humanize(b), engine::iso8601(b)),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(line).font(mono(12.5)).color(p.fg2));
+            });
+            caption(ui, p, if u.dim == engine::Dim::Data { t("Các hệ bên dưới tính theo byte") } else { t("Các hệ bên dưới tính theo giây") });
+        }
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, p, t("Hiển thị"));
+            let mut sep = self.s.sep;
+            if kit::seg(ui, p, &mut sep, &[(engine::Sep::None, t("Không nhóm")), (engine::Sep::Comma, "1,234.5"), (engine::Sep::Dot, "1.234,5"), (engine::Sep::Space, "1 234.5")]) {
+                self.s.sep = sep;
+                self.dirty = true;
+            }
+            caption(ui, p, t("Số lẻ"));
+            let mut d = self.s.dp;
+            if kit::seg(ui, p, &mut d, &[(-1, t("Tự động")), (0, "0"), (2, "2"), (4, "4"), (8, "8")]) {
+                self.s.dp = d;
+                self.dirty = true;
+            }
+        })
+        .response
+        .on_hover_text(t("Chỉ đổi cách hiển thị kết quả; nút sao chép và lịch sử vẫn lấy giá trị đầy đủ"));
         if let Some(n) = &self.assign {
             let n = n.clone();
             caption(ui, p, &tf(format!("Nhấn Enter để lưu biến {n}")));
@@ -2898,6 +3419,45 @@ impl State {
     }
 }
 
+impl State {
+    // ---------- percentage tab ----------
+
+    fn pct_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(t("Phần trăm và tỉ lệ")).family(crate::theme::semibold()));
+            caption(ui, p, t("Nhập hai số A và B (có thể là biểu thức). Trong máy tính cũng có pct(a, b), pctof(p, x), pctchg(a, b)."));
+            ui.add_space(8.0);
+            let mut vals = [None, None];
+            for (k, (label, text)) in [("A", &mut self.pct_a), ("B", &mut self.pct_b)].into_iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).font(mono(14.0)).color(p.accent));
+                    ui.add(egui::TextEdit::singleline(text).id(egui::Id::NULL.with(("tb-calc-pct", k))).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER).hint_text(t("số hoặc biểu thức")));
+                    match engine::eval(text, None) {
+                        Ok(v) => vals[k] = Some(v.as_f64()),
+                        Err(e) if e.kind == engine::ErrKind::Empty => {}
+                        Err(e) => {
+                            ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::RED).size(12.5));
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if kit::btn(ui, p, "swap", t("Đổi A ↔ B")).clicked() {
+                    std::mem::swap(&mut self.pct_a, &mut self.pct_b);
+                }
+            });
+            ui.add_space(8.0);
+            let (Some(a), Some(b)) = (vals[0], vals[1]) else {
+                caption(ui, p, t("Nhập cả A và B để xem kết quả."));
+                return;
+            };
+            let rows: Vec<(String, String, bool)> = engine::pct_rows(a, b).into_iter().enumerate().map(|(i, (label, value))| (t(label).to_string(), value, i == 0)).collect();
+            Self::rows_ui(ui, p, "tb-calc-pct-rows", &rows);
+        });
+    }
+}
+
 #[cfg(test)]
 mod page_tests {
     use super::*;
@@ -2921,6 +3481,9 @@ mod page_tests {
         let s: Saved = serde_json::from_str(r#"{"word":32,"history":[{"expr":"1+1","result":"2"}]}"#).unwrap();
         assert_eq!(s.word, 32);
         assert!(s.vars.is_empty() && !s.fl_single && s.tab == Tab::Calc);
+        assert!(s.sep == engine::Sep::None && s.dp == -1);
+        let s: Saved = serde_json::from_str(r#"{"tab":"Pct","sep":"Dot","dp":2}"#).unwrap();
+        assert!(s.tab == Tab::Pct && s.sep == engine::Sep::Dot && s.dp == 2);
         let s: Saved = serde_json::from_str(r#"{"vars":[["x","5"],["y","0.5"]],"tab":"Float"}"#).unwrap();
         assert_eq!(s.vars.len(), 2);
         assert!(s.tab == Tab::Float);
