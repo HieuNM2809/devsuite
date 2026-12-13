@@ -1114,7 +1114,11 @@ pub mod engine {
     }
 
     pub fn saved_from_json(text: &str) -> SavedFile {
-        let mut s: SavedFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        tidy_saved(serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default())
+    }
+
+    /// Drops empty patterns and keeps the lists within their limits (a hand-edited file).
+    pub fn tidy_saved(mut s: SavedFile) -> SavedFile {
         s.patterns.retain(|p| !p.pattern.is_empty());
         s.patterns.truncate(MAX_SAVED);
         for p in &mut s.patterns {
@@ -1380,13 +1384,41 @@ fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-tb-regex.json")
 }
 
-fn load_saved() -> SavedFile {
-    std::fs::read_to_string(saved_path()).map(|t| saved_from_json(&t)).unwrap_or_default()
+// Settings are read with `theme::load_or_keep`: a file that cannot be read or parsed is kept (a
+// `.bad-<ms>` copy is made of a broken one), is never written in this run, and its problem is
+// shown once as a toast.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
+/// written. No copy is made in tests or screenshot runs.
+fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = k.problem {
+        LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    }
+    k.value
 }
 
-/// Writes the saved patterns on a worker thread (atomically); never in a screenshot run.
+/// Shows (once) what went wrong loading the settings.
+fn show_load_problems(ctx: &egui::Context) {
+    let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in list {
+        kit::toast(ctx, kit::Kind::Error, m);
+    }
+}
+
+/// Set while the saved-patterns file could not be read or parsed: it is not written in this run.
+static KEEP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn load_saved() -> SavedFile {
+    tidy_saved(load_kept(&saved_path(), &KEEP_SAVED))
+}
+
+/// Writes the saved patterns on a worker thread (atomically); never in a screenshot run, nor
+/// over a file that could not be read.
 fn store_saved(s: &SavedFile) {
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(Ordering::Relaxed) {
         return;
     }
     let Ok(text) = serde_json::to_string_pretty(s) else { return };
@@ -1636,6 +1668,7 @@ impl State {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        show_load_problems(&ctx);
         self.pump(&ctx);
         self.ensure_toks();
         self.keys(&ctx);

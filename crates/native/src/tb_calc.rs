@@ -2355,8 +2355,35 @@ fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-tb-calc.json")
 }
 
+// Settings are read with `theme::load_or_keep`: a file that cannot be read or parsed is kept (a
+// `.bad-<ms>` copy is made of a broken one), is never written in this run, and its problem is
+// shown once as a toast.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
+/// written. No copy is made in tests or screenshot runs.
+fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = k.problem {
+        LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    }
+    k.value
+}
+
+/// Shows (once) what went wrong loading the settings.
+fn show_load_problems(ctx: &egui::Context) {
+    let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in list {
+        kit::toast(ctx, kit::Kind::Error, m);
+    }
+}
+
+/// Set while native-tb-calc.json could not be read or parsed: it is not written in this run.
+static KEEP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+    load_kept(&saved_path(), &KEEP_SAVED)
 }
 
 pub struct State {
@@ -2505,6 +2532,7 @@ impl State {
             if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
                 self.s = load_saved();
             }
+            show_load_problems(ui.ctx());
             if !matches!(self.s.word, 8 | 16 | 32 | 64) {
                 self.s.word = 64;
             }
@@ -2574,7 +2602,7 @@ impl State {
 
     fn save(&self) {
         // A screenshot run never writes the user's settings.
-        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         // Saves run off the UI thread; a numbered ticket and one lock make sure an older save that
@@ -3712,6 +3740,34 @@ mod page_tests {
         assert_eq!(insert_name("2 + ", "x"), "2 + x");
         assert_eq!(hex_bits(0x3FF0_0000_0000_0000, false), "3FF0 0000 0000 0000");
         assert_eq!(hex_bits(0x3F80_0000, true), "3F80 0000");
+    }
+
+    #[test]
+    fn broken_settings_are_kept_and_not_written() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-calc-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native-tb-calc.json");
+        let keep = AtomicBool::new(false);
+        // Missing: defaults, writable, nothing to say.
+        let _ = std::fs::remove_file(&path);
+        let s: Saved = load_kept(&path, &keep);
+        assert_eq!(s.word, Saved::default().word);
+        assert!(!keep.load(Ordering::Relaxed));
+        // Broken: defaults, blocked, the problem queued once; no copy is made in tests.
+        std::fs::write(&path, "{\"word\": 32,").unwrap();
+        LOAD_PROBLEMS.lock().unwrap().clear();
+        let _: Saved = load_kept(&path, &keep);
+        assert!(keep.load(Ordering::Relaxed));
+        assert_eq!(LOAD_PROBLEMS.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"word\": 32,");
+        // Fixed: read again, writable again.
+        std::fs::write(&path, "{\"word\": 32}").unwrap();
+        let s: Saved = load_kept(&path, &keep);
+        assert_eq!(s.word, 32);
+        assert!(!keep.load(Ordering::Relaxed));
+        LOAD_PROBLEMS.lock().unwrap().clear();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

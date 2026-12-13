@@ -13,7 +13,7 @@ use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -386,7 +386,11 @@ pub fn to_json(s: &Saved) -> String {
 }
 
 pub fn from_json(text: &str) -> Result<Saved, String> {
-    let mut s: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map(tidy).map_err(|e| e.to_string())
+}
+
+/// Cleans a loaded file: favourites unique and non-empty, custom entries with code and unique keys.
+fn tidy(mut s: Saved) -> Saved {
     let mut seen = std::collections::HashSet::new();
     s.favorites.retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
     // A hand-edited file: no empty snippets, every key present and unique. A new key never takes
@@ -405,7 +409,7 @@ pub fn from_json(text: &str) -> Result<Saved, String> {
         custom.push(c);
     }
     s.custom = custom;
-    Ok(s)
+    s
 }
 
 fn valid_key(k: &str) -> bool {
@@ -418,12 +422,6 @@ fn data_path() -> PathBuf {
 
 fn shot() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
-}
-
-/// Where an unreadable data file is kept before the page saves over it.
-fn backup_path(path: &Path, seed: u64) -> PathBuf {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    path.with_file_name(format!("{stem}.bad-{seed}.json"))
 }
 
 /// Saves run on their own thread; a write overtaken by a newer one is dropped.
@@ -538,42 +536,25 @@ impl State {
         if shot() {
             return;
         }
-        let path = data_path();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                // The file is there but cannot be read (locked, not UTF-8…): never save over it.
-                self.save_blocked = true;
-                self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e)));
-                return;
-            }
-        };
-        match from_json(&text) {
-            Ok(s) => {
-                self.custom = s.custom;
-                let custom = &self.custom;
-                let (known, unknown): (Vec<String>, Vec<String>) = s.favorites.into_iter().partition(|f| find(f, custom).is_some());
-                self.favs = known;
-                self.unknown_favs = unknown;
-                self.pick = match s.sheet.as_str() {
-                    "fav" => Pick::Favorites,
-                    CUSTOM_ID => Pick::Custom,
-                    id => SHEETS.iter().position(|x| x.id == id).map_or(Pick::Sheet(0), Pick::Sheet),
-                };
-            }
-            Err(e) => {
-                // A damaged file: keep a copy before the next save replaces it, or never save.
-                let bak = backup_path(&path, now_seed());
-                match std::fs::copy(&path, &bak) {
-                    Ok(_) => self.pending_toast = Some(tf(format!("Tệp tra cứu bị hỏng ({}), đã giữ một bản sao: {}", e, bak.display()))),
-                    Err(_) => {
-                        self.save_blocked = true;
-                        self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e)));
-                    }
-                }
-            }
+        // A file that cannot be read (locked, not UTF-8…) or parsed is kept (a broken one is
+        // copied to `.bad-<ms>`) and never saved over in this run.
+        let k = crate::theme::load_or_keep::<Saved>(&data_path(), !cfg!(test));
+        self.save_blocked = k.blocked;
+        self.pending_toast = k.problem;
+        if k.blocked {
+            return;
         }
+        let s = tidy(k.value);
+        self.custom = s.custom;
+        let custom = &self.custom;
+        let (known, unknown): (Vec<String>, Vec<String>) = s.favorites.into_iter().partition(|f| find(f, custom).is_some());
+        self.favs = known;
+        self.unknown_favs = unknown;
+        self.pick = match s.sheet.as_str() {
+            "fav" => Pick::Favorites,
+            CUSTOM_ID => Pick::Custom,
+            id => SHEETS.iter().position(|x| x.id == id).map_or(Pick::Sheet(0), Pick::Sheet),
+        };
     }
 
     fn save(&self) {
@@ -2115,11 +2096,5 @@ mod tests {
         assert_eq!((mine[2].code.as_str(), mine[2].desc.as_str()), ("  ls -la", "list all"));
         assert!(mine.iter().filter(|c| c.key == mine[2].key).count() == 1);
         assert!(parse_import("not json").is_err());
-    }
-
-    #[test]
-    fn backup_sits_next_to_the_data_file() {
-        let p = Path::new("C:/data/native-tb-cheat.json");
-        assert_eq!(backup_path(p, 42), Path::new("C:/data/native-tb-cheat.bad-42.json"));
     }
 }

@@ -2030,11 +2030,35 @@ fn history_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-tb-qr-history.json")
 }
 
+// Settings are read with `theme::load_or_keep`: a file that cannot be read or parsed is kept (a
+// `.bad-<ms>` copy is made of a broken one), is never written in this run, and its problem is
+// shown once as a toast.
+static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
+/// written. No copy is made in tests or screenshot runs.
+fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = k.problem {
+        LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    }
+    k.value
+}
+
+/// Shows (once) what went wrong loading the settings.
+fn show_load_problems(ctx: &egui::Context) {
+    let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in list {
+        kit::toast(ctx, kit::Kind::Error, m);
+    }
+}
+
 fn load_history() -> Vec<HistoryItem> {
     if shot() {
         return Vec::new();
     }
-    let v: Vec<HistoryItem> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+    let v: Vec<HistoryItem> = load_kept(&history_path(), &KEEP_HISTORY);
     // Entries written by older versions lose their secrets too (the file is rewritten on the
     // next change).
     let mut v: Vec<HistoryItem> = v.into_iter().filter_map(|mut h| history_safe(&h.payload).map(|p| { h.payload = p; h })).collect();
@@ -2042,9 +2066,14 @@ fn load_history() -> Vec<HistoryItem> {
     v
 }
 
+/// Set while native-tb-qr-history.json could not be read or parsed: it is not written in this run.
+static KEEP_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The same for the settings file.
+static KEEP_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn save_history(list: &[HistoryItem]) {
     // A screenshot run never writes the user's data.
-    if shot() {
+    if shot() || KEEP_HISTORY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(list) {
@@ -2331,12 +2360,12 @@ fn load_settings() -> Settings {
     if shot() {
         return Settings::default();
     }
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Settings>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default().sane()
+    load_kept::<Settings>(&saved_path(), &KEEP_SETTINGS).sane()
 }
 
 fn save_settings(s: &Settings) {
     // A screenshot run never writes the user's settings.
-    if shot() {
+    if shot() || KEEP_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(s) {
@@ -2489,6 +2518,7 @@ impl State {
             self.s = load_settings();
             self.saved = self.s.clone();
             self.history = load_history();
+            show_load_problems(ui.ctx());
         }
         self.poll_saving(ui.ctx());
         self.poll_jobs(ui.ctx());
