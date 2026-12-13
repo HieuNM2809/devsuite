@@ -653,6 +653,116 @@ pub fn history_view(list: &[Value], conn: &str, all: bool, q: &str) -> Vec<Value
     out
 }
 
+/// What a run gave, for its history entry: (milliseconds, rows returned plus rows affected) of an
+/// `/execute` response.
+pub fn run_stats(resp: &Value) -> (u64, u64) {
+    let ms = resp["elapsed_ms"].as_f64().map_or(0, |f| f.max(0.0).round() as u64);
+    let rows = resp["results"].as_array().into_iter().flatten().map(|s| s["rows"].as_array().map_or(0, |r| r.len() as u64) + s["affected"].as_u64().unwrap_or(0)).sum();
+    (ms, rows)
+}
+
+/// Records how the last run of `sql` went on its history entry: its time and row count, or its
+/// error (first line, at most 200 characters). Returns false when `sql` is not in the history.
+pub fn history_result(list: &mut [Value], sql: &str, ms: u64, rows: u64, err: Option<&str>) -> bool {
+    let sql = sql.trim();
+    let Some(h) = list.iter_mut().rev().find(|h| h["sql"].as_str() == Some(sql)) else { return false };
+    let Some(o) = h.as_object_mut() else { return false };
+    o.insert("ms".into(), Value::from(ms));
+    match err {
+        Some(e) => {
+            o.remove("rows");
+            o.insert("err".into(), Value::String(e.lines().next().unwrap_or("").chars().take(200).collect()));
+        }
+        None => {
+            o.remove("err");
+            o.insert("rows".into(), Value::from(rows));
+        }
+    }
+    true
+}
+
+/// A duration for people: "850 ms", "1.2 s", "2 m 05 s".
+pub fn fmt_ms(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{ms} ms"),
+        1_000..=59_999 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => format!("{} m {:02} s", ms / 60_000, ms / 1000 % 60),
+    }
+}
+
+/// A row of a result as an object, column name → value (the row detail panel copies this).
+pub fn row_object(cols: &[String], row: &Value) -> Value {
+    let mut m = serde_json::Map::new();
+    for (i, c) in cols.iter().enumerate() {
+        m.insert(c.clone(), row.get(i).cloned().unwrap_or(Value::Null));
+    }
+    Value::Object(m)
+}
+
+/// Starting widths of the grid columns, from the longest of the name and the first `sample` cells
+/// (in characters, NULL counting as 4), at `char_w` points a character plus `pad`; between `min`
+/// and `max`.
+pub fn col_widths(cols: &[String], rows: &[Value], sample: usize, char_w: f32, pad: f32, (min, max): (f32, f32)) -> Vec<f32> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let cells = rows.iter().take(sample).map(|r| match r.get(i) {
+                None | Some(Value::Null) => 4,
+                Some(Value::String(s)) => s.lines().next().unwrap_or("").chars().count() + usize::from(s.contains('\n')) * 3,
+                Some(v) => v.to_string().chars().count(),
+            });
+            // The name gets room for a sort arrow.
+            let n = cells.max().unwrap_or(0).max(c.chars().count() + 3);
+            (n as f32 * char_w + pad).clamp(min, max)
+        })
+        .collect()
+}
+
+/// SQL templates of the editor's snippet menu: (Vietnamese label for `i18n::t`, text). The
+/// table-size query depends on the engine.
+pub fn snippets(engine: &str) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = vec![
+        ("SELECT 100 dòng đầu", "SELECT *\nFROM table_name\nLIMIT 100;".into()),
+        ("Đếm theo nhóm", "SELECT column_name, COUNT(*) AS n\nFROM table_name\nGROUP BY column_name\nORDER BY n DESC;".into()),
+        ("Tìm giá trị trùng", "SELECT column_name, COUNT(*) AS n\nFROM table_name\nGROUP BY column_name\nHAVING COUNT(*) > 1;".into()),
+        ("JOIN hai bảng", "SELECT a.*, b.*\nFROM table_a a\nJOIN table_b b ON b.a_id = a.id\nLIMIT 100;".into()),
+        ("CTE (WITH)", "WITH t AS (\n  SELECT *\n  FROM table_name\n)\nSELECT *\nFROM t;".into()),
+        ("INSERT", "INSERT INTO table_name (col1, col2)\nVALUES (value1, value2);".into()),
+        ("UPDATE có WHERE", "UPDATE table_name\nSET column_name = value\nWHERE id = 1;".into()),
+        ("DELETE có WHERE", "DELETE FROM table_name\nWHERE id = 1;".into()),
+    ];
+    let sizes = match engine {
+        "mysql" | "mariadb" => Some("SELECT table_name, table_rows,\n  ROUND((data_length + index_length) / 1024 / 1024, 2) AS size_mb\nFROM information_schema.tables\nWHERE table_schema = DATABASE()\nORDER BY size_mb DESC;"),
+        "postgres" => Some("SELECT relname AS table_name, n_live_tup AS table_rows,\n  pg_size_pretty(pg_total_relation_size(relid)) AS size\nFROM pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;"),
+        "sqlite" => Some("SELECT name, type\nFROM sqlite_master\nWHERE type IN ('table', 'view')\nORDER BY name;"),
+        _ => None,
+    };
+    if let Some(s) = sizes {
+        v.push(("Kích thước các bảng", s.into()));
+    }
+    v
+}
+
+/// Puts `snippet` into `text` at char `at` (replacing chars `at..to`, the selection), on lines
+/// of its own when the cursor is inside a line. Returns the char index after it.
+pub fn insert_snippet(text: &mut String, at: usize, to: usize, snippet: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let (a, b) = (at.min(chars.len()), to.min(chars.len()).max(at.min(chars.len())));
+    let before = a > 0 && chars[a - 1] != '\n';
+    let after = b < chars.len() && chars[b] != '\n';
+    let mut ins = String::new();
+    if before {
+        ins.push('\n');
+    }
+    ins.push_str(snippet);
+    if after {
+        ins.push('\n');
+    }
+    let end = a + ins.chars().count() - usize::from(after);
+    *text = chars[..a].iter().copied().chain(ins.chars()).chain(chars[b..].iter().copied()).collect();
+    end
+}
+
 /// A name for a saved query: its first 40 characters on one line.
 pub fn default_name(sql: &str) -> String {
     let one: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -702,9 +812,7 @@ pub fn with_saved<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
     let r = f(&mut l);
     if can_write() {
         if let Ok(t) = serde_json::to_string_pretty(&*l) {
-            let path = saved_path();
-            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
-            let _ = std::fs::write(path, t);
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
     }
     r
@@ -1970,6 +2078,70 @@ mod tests {
         history_pin(&mut p, "y");
         history_add(&mut p, "a", None, "z", "", 1);
         assert_eq!(sqls(&p), vec!["x", "y", "z"]);
+    }
+
+    #[test]
+    fn history_results() {
+        let resp = json!({ "elapsed_ms": 12.6, "results": [{ "columns": [{ "name": "a" }], "rows": [[1], [2]] }, { "columns": [], "rows": [], "affected": 5 }] });
+        assert_eq!(run_stats(&resp), (13, 7));
+        assert_eq!(run_stats(&json!({})), (0, 0));
+        let mut l = vec![];
+        history_add(&mut l, "a", None, "select 1", "", 10);
+        history_add(&mut l, "a", None, "select 2", "", 10);
+        assert!(history_result(&mut l, " select 1\n", 40, 1, None));
+        assert_eq!((l[0]["ms"].clone(), l[0]["rows"].clone()), (json!(40), json!(1)));
+        assert!(history_result(&mut l, "select 1", 7, 0, Some("syntax error\nat line 2")));
+        assert_eq!(l[0]["err"], json!("syntax error"));
+        assert!(l[0].get("rows").is_none());
+        assert!(history_result(&mut l, "select 1", 5, 3, None));
+        assert!(l[0].get("err").is_none());
+        assert!(!history_result(&mut l, "select 9", 1, 1, None));
+        // Running it again keeps the stats until the new result comes.
+        history_add(&mut l, "a", None, "select 1", "", 10);
+        assert_eq!(l[1]["sql"], json!("select 1"));
+        assert_eq!(fmt_ms(850), "850 ms");
+        assert_eq!(fmt_ms(1234), "1.2 s");
+        assert_eq!(fmt_ms(125_000), "2 m 05 s");
+    }
+
+    #[test]
+    fn grid_helpers() {
+        let cols = vec!["id".to_string(), "description".to_string()];
+        let row = json!([1, "x"]);
+        assert_eq!(row_object(&cols, &row), json!({ "id": 1, "description": "x" }));
+        assert_eq!(row_object(&cols, &json!([1])), json!({ "id": 1, "description": null }));
+        let rows = vec![json!([12345, null]), json!([1, "a much longer text value here"])];
+        let w = col_widths(&cols, &rows, 50, 7.0, 20.0, (60.0, 400.0));
+        // "id" + room for an arrow = 5 chars, as "12345": 55, so the minimum.
+        assert_eq!(w[0], 60.0);
+        assert_eq!(w[1], 29.0 * 7.0 + 20.0);
+        // Only the first row read: NULL (4) loses to the name (11 + 3).
+        let w = col_widths(&cols, &rows, 1, 7.0, 20.0, (60.0, 400.0));
+        assert_eq!(w[1], 14.0 * 7.0 + 20.0);
+        assert_eq!(col_widths(&cols, &[json!([1, "x".repeat(500)])], 10, 7.0, 20.0, (60.0, 200.0))[1], 200.0);
+    }
+
+    #[test]
+    fn snippet_insert() {
+        assert!(snippets("postgres").iter().any(|(_, s)| s.contains("pg_total_relation_size")));
+        assert!(snippets("mongodb").iter().all(|(_, s)| !s.contains("information_schema")));
+        let mut t = String::new();
+        assert_eq!(insert_snippet(&mut t, 0, 0, "SELECT 1;"), 9);
+        assert_eq!(t, "SELECT 1;");
+        // Inside a line: on lines of its own.
+        let mut t = "ab".to_string();
+        let end = insert_snippet(&mut t, 1, 1, "X");
+        assert_eq!(t, "a\nX\nb");
+        assert_eq!(end, 3);
+        // The selection is replaced.
+        let mut t = "héllo\nworld".to_string();
+        let end = insert_snippet(&mut t, 0, 5, "Y");
+        assert_eq!(t, "Y\nworld");
+        assert_eq!(end, 1);
+        // Past the end is clamped.
+        let mut t = "a\n".to_string();
+        assert_eq!(insert_snippet(&mut t, 99, 99, "Z"), 3);
+        assert_eq!(t, "a\nZ");
     }
 
     #[test]

@@ -140,6 +140,9 @@ struct QueryX {
     save_name: String,
     /// When the running statement was sent (egui time), for the elapsed time.
     started: Option<f64>,
+    /// The text of the last run as the history has it, and when it was sent (egui time), to note
+    /// its time and row count there.
+    hist: Option<(String, f64)>,
 }
 
 type ResultView = ((usize, Vec<(String, bool)>, String, u64), Value);
@@ -902,6 +905,10 @@ impl Database {
                                     *results = Some(b.results());
                                     *result_idx = b.sets.len().saturating_sub(1);
                                     if b.done() {
+                                        if let Some((q, _)) = x.hist.take() {
+                                            let (ms, rows) = crate::dbx::run_stats(&b.results());
+                                            history_record(&q, ms, rows, None);
+                                        }
                                         x.batch = None;
                                     } else {
                                         *req = batch_next(ctx, x);
@@ -909,6 +916,10 @@ impl Database {
                                 } else {
                                     if let Some((_, q)) = &x.ran {
                                         crate::dbx::tag_sets(&mut v, q);
+                                    }
+                                    if let Some((q, _)) = x.hist.take() {
+                                        let (ms, rows) = crate::dbx::run_stats(&v);
+                                        history_record(&q, ms, rows, None);
                                     }
                                     *results = Some(v);
                                     *result_idx = 0;
@@ -920,6 +931,10 @@ impl Database {
                                     if let Some((_, st)) = b.current() {
                                         x.failed = Some((b.next + 1, b.stmts.len(), st.clone()));
                                     }
+                                }
+                                if let Some((q, at)) = x.hist.take() {
+                                    let ms = ((ctx.input(|i| i.time) - at).max(0.0) * 1000.0).round() as u64;
+                                    history_record(&q, ms, 0, Some(&e));
                                 }
                                 // Mark where the error points, in editor coordinates.
                                 x.err_at = x.ran.as_ref().and_then(|(base, q)| crate::dbx::error_pos(q, &e).map(|k| base + k));
@@ -2537,11 +2552,55 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         if is_sql(&engine) && ui.add_enabled_ui(!sql.trim().is_empty(), |ui| kit::btn(ui, p, "brackets", crate::i18n::t("Định dạng"))).inner.on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
             *sql = crate::dbx::format_sql(sql);
         }
+        if is_sql(&engine) {
+            let b = kit::btn(ui, p, "snippet", crate::i18n::t("Mẫu")).on_hover_text(crate::i18n::t("Chèn một câu lệnh mẫu tại con trỏ (thay đoạn đang chọn)"));
+            egui::Popup::menu(&b).show(|ui| {
+                ui.set_min_width(220.0);
+                for (label, text) in crate::dbx::snippets(&engine) {
+                    let r = ui.button(crate::i18n::t(label)).on_hover_ui(|ui| {
+                        ui.label(RichText::new(&text).monospace().size(12.0));
+                    });
+                    if r.clicked() {
+                        let n = sql.chars().count();
+                        let (a, b) = egui::TextEdit::load_state(ctx, te_id).and_then(|s| s.cursor.char_range()).map_or((n, n), |r| {
+                            let (pa, sa): (usize, usize) = (r.primary.index.into(), r.secondary.index.into());
+                            (pa.min(sa), pa.max(sa))
+                        });
+                        let end = crate::dbx::insert_snippet(sql, a, b, &text);
+                        let mut st = egui::TextEdit::load_state(ctx, te_id).unwrap_or_default();
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+                        st.store(ctx, te_id);
+                        ctx.memory_mut(|m| m.request_focus(te_id));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| {
+            ui.label(RichText::new(crate::i18n::t("Phím tắt")).family(crate::theme::semibold()));
+            egui::Grid::new("db-keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                for (k, what) in [
+                    ("Ctrl+Enter", "Chạy câu lệnh tại con trỏ hoặc đoạn đang chọn"),
+                    ("Ctrl+Shift+Enter", "Chạy cả script"),
+                    ("Ctrl+E", "Kế hoạch thực thi"),
+                    ("Ctrl+Shift+F", "Định dạng SQL"),
+                    ("Tab / Enter", "Nhận gợi ý bảng, cột, từ khoá"),
+                    ("Ctrl+F", "Lọc dòng kết quả"),
+                    ("Ctrl+C / Ctrl+Shift+C", "Chép ô đã chọn / kèm tiêu đề"),
+                    ("Shift+Enter", "Xem giá trị của ô"),
+                    ("Ctrl+D", "Bật / tắt bảng chi tiết dòng"),
+                ] {
+                    ui.label(RichText::new(k).monospace().size(12.0).color(p.accent));
+                    ui.label(RichText::new(crate::i18n::t(what)).size(12.5).color(p.fg2));
+                    ui.end_row();
+                }
+            });
+        });
         kit::tb_sep(ui, p);
         let hist = kit::btn(ui, p, "history", crate::i18n::t("Lịch sử")).on_hover_text(crate::i18n::t("Truy vấn đã chạy: ghim ★ để giữ ở trên cùng"));
         // Clicks inside (the search box) keep it open.
         egui::Popup::menu(&hist).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_max_width(560.0);
+            ui.set_max_width(680.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut x.hist_q).hint_text(crate::i18n::t("Tìm trong lịch sử…")).desired_width(300.0));
                 ui.checkbox(&mut x.hist_all, crate::i18n::t("Mọi kết nối"));
@@ -2565,8 +2624,26 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         if star.on_hover_text(if pinned { crate::i18n::t("Bỏ ghim") } else { crate::i18n::t("Ghim lên đầu") }).clicked() {
                             pin = Some(q.to_string());
                         }
-                        let b = ui.add(egui::Button::new(RichText::new(format!("{short}{}", if one.chars().count() > 70 { "…" } else { "" })).monospace().size(12.0)).right_text(RichText::new(when).size(11.0).color(p.fg3)).frame(false).min_size(egui::vec2(ui.available_width(), 22.0)));
-                        if b.on_hover_text(q).clicked() {
+                        // How its last run went: time and rows, or that it failed.
+                        let err = h["err"].as_str();
+                        let mut meta = when.to_string();
+                        if let Some(ms) = h["ms"].as_u64() {
+                            meta.push_str(&format!(" · {}", crate::dbx::fmt_ms(ms)));
+                        }
+                        match (err, h["rows"].as_u64()) {
+                            (Some(_), _) => meta.push_str(&format!(" · {}", crate::i18n::t("lỗi"))),
+                            (None, Some(n)) => meta.push_str(&format!(" · {}", crate::i18n::tf(format!("{n} dòng")))),
+                            _ => {}
+                        }
+                        let b = ui.add(egui::Button::new(RichText::new(format!("{short}{}", if one.chars().count() > 70 { "…" } else { "" })).monospace().size(12.0)).right_text(RichText::new(meta).size(11.0).color(if err.is_some() { err_col(p) } else { p.fg3 })).frame(false).min_size(egui::vec2(ui.available_width(), 22.0)));
+                        let b = b.on_hover_ui(|ui| {
+                            ui.set_max_width(560.0);
+                            ui.label(RichText::new(short_sql(q)).monospace().size(12.0));
+                            if let Some(e) = err {
+                                ui.label(RichText::new(e).size(12.0).color(err_col(p)));
+                            }
+                        });
+                        if b.clicked() {
                             *sql = q.to_string();
                             if let Some(d) = h["db"].as_str() {
                                 *db = Some(d.to_string());
@@ -2776,6 +2853,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         };
         if !q.trim().is_empty() {
             history_push(&conn, db.as_deref(), &q);
+            x.hist = Some((q.clone(), ui.input(|i| i.time)));
             let path = format!("strata:/connections/{}/execute", enc(&conn));
             let body = json!({ "db": db, "query": q, "max_rows": 5000 });
             x.plan = None;
@@ -3060,6 +3138,9 @@ struct GridSel {
     view: Option<(usize, usize, String, bool)>,
     /// The viewer shows JSON as stored instead of indented.
     raw: bool,
+    /// The row detail panel (the cursor row as a form) is open, and its field filter.
+    form: bool,
+    form_q: String,
 }
 
 impl GridSel {
@@ -3184,7 +3265,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     let sel_id = egui::Id::NULL.with(("grid-sel", id));
     let mut s: GridSel = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or_default();
     if s.shape != (rows.len(), ncols) {
-        s = GridSel { shape: (rows.len(), ncols), ..Default::default() };
+        s = GridSel { shape: (rows.len(), ncols), form: s.form, form_q: std::mem::take(&mut s.form_q), ..Default::default() };
     }
     let last = (total.saturating_sub(1), ncols - 1);
     s.cur = (s.cur.0.min(last.0), s.cur.1.min(last.1));
@@ -3210,6 +3291,9 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         if edit.is_some() && s.on && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
             let (r0, r1, _, _) = s.bounds();
             del_rows = Some((r0, r1));
+        }
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
+            s.form = !s.form;
         }
         let (mv, extend, copy_key, edit_key, view_key, all, esc) = ui.input(|i| {
             use egui::Key;
@@ -3269,17 +3353,121 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             view_req = Some(s.cur);
         }
     }
+    // The row detail panel: the cursor row as a form (hidden while the grid is too narrow for it).
+    if s.form && ui.available_width() >= 620.0 {
+        egui::Panel::right(sel_id.with("form"))
+            .resizable(true)
+            .default_size(320.0)
+            .size_range(240.0..=560.0)
+            .frame(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(10))
+            .show(ui, |ui| {
+                let r = s.cur.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let title = if s.on && total > 0 { crate::i18n::tf(format!("Dòng {} / {}", r + 1, total)) } else { crate::i18n::t("Chi tiết dòng").to_string() };
+                    ui.label(RichText::new(title).family(crate::theme::semibold()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng bảng chi tiết (Ctrl+D)")).clicked() {
+                            s.form = false;
+                        }
+                        if s.on && total > 0 {
+                            if ui.add_enabled_ui(r < rows.len(), |ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép dòng dạng JSON (tên cột → giá trị)"))).inner.clicked() && r < rows.len() {
+                                let vals: Vec<Value> = (0..ncols).map(|c| shown_value(rows, edit.as_ref().map(|e| &*e.0), r, c)).collect();
+                                ui.ctx().copy_text(serde_json::to_string_pretty(&crate::dbx::row_object(&cols, &Value::Array(vals))).unwrap_or_default());
+                                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chép dòng"));
+                            }
+                            if ui.add_enabled_ui(r < last.0, |ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Dòng sau"))).inner.clicked() && r < last.0 {
+                                s.set((r + 1, s.cur.1), false);
+                                s.reveal = true;
+                            }
+                            if ui.add_enabled_ui(r > 0, |ui| kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Dòng trước"))).inner.clicked() && r > 0 {
+                                s.set((r - 1, s.cur.1), false);
+                                s.reveal = true;
+                            }
+                        }
+                    });
+                });
+                if !s.on || total == 0 {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::t("Chọn một ô để xem cả dòng ở đây")).color(p.fg3)));
+                    return;
+                }
+                ui.add(egui::TextEdit::singleline(&mut s.form_q).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
+                ui.add_space(4.0);
+                let q = s.form_q.trim().to_lowercase();
+                let r = s.cur.0;
+                let mut pick = None;
+                egui::ScrollArea::vertical().id_salt("form-fields").auto_shrink([false, false]).show(ui, |ui| {
+                    let mut any = false;
+                    for (ci, c) in cols.iter().enumerate().filter(|(_, c)| q.is_empty() || c.to_lowercase().contains(&q)) {
+                        any = true;
+                        let v = shown_value(rows, edit.as_ref().map(|e| &*e.0), r, ci);
+                        let cur = s.cur.1 == ci;
+                        egui::Frame::new().fill(if cur { kit::accent_bg(p) } else { Color32::TRANSPARENT }).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(c).family(crate::theme::semibold()).size(12.5).color(if cur { p.accent } else { p.fg2 }));
+                                if !types[ci].is_empty() {
+                                    ui.label(RichText::new(&types[ci]).size(11.0).color(p.fg3));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Chép giá trị")).clicked() {
+                                        ui.ctx().copy_text(cell_text(&v));
+                                    }
+                                });
+                            });
+                            let text = match &v {
+                                Value::Null => RichText::new("NULL").italics().color(p.fg3),
+                                Value::String(t) => RichText::new(if t.chars().count() > 2000 { t.chars().take(2000).chain(['…']).collect::<String>() } else { t.clone() }).monospace(),
+                                other => RichText::new(other.to_string()).monospace(),
+                            };
+                            let resp = ui.add(egui::Label::new(text).wrap().sense(egui::Sense::click())).on_hover_text(crate::i18n::t("Bấm: chọn ô · bấm đúp: xem / sửa giá trị"));
+                            if resp.clicked() {
+                                pick = Some((ci, false));
+                            }
+                            if resp.double_clicked() {
+                                pick = Some((ci, true));
+                            }
+                        });
+                    }
+                    if !any {
+                        ui.label(RichText::new(crate::i18n::t("Không có trường nào khớp")).color(p.fg3));
+                    }
+                });
+                if let Some((ci, open)) = pick {
+                    s.set((r, ci), false);
+                    s.reveal = true;
+                    focus = true;
+                    if open {
+                        view_req = Some((r, ci));
+                    }
+                }
+            });
+    }
+    // Columns start as wide as their content (first 50 rows); new columns, new widths.
+    let widths = crate::dbx::col_widths(&cols, rows, 50, 7.6, 26.0, (64.0, 360.0));
+    let cols_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cols.hash(&mut h);
+        h.finish()
+    };
     egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
-        let mut tb = TableBuilder::new(ui).id_salt(("grid", id)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
-        for _ in &cols {
-            tb = tb.column(Column::initial(150.0).at_least(40.0).clip(true));
+        let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
+        for w in &widths {
+            tb = tb.column(Column::initial(*w).at_least(40.0).clip(true));
         }
         if s.reveal && s.on {
             tb = tb.scroll_to_row(s.cur.0, None);
         }
         tb.header(26.0, |mut h| {
             h.col(|ui| {
-                ui.label(RichText::new("#").color(p.fg3));
+                // "#": opens the row detail panel.
+                let r = ui.add(egui::Label::new(RichText::new("#").color(if s.form { p.accent } else { p.fg3 })).sense(egui::Sense::click()));
+                if r.on_hover_text(crate::i18n::t("Bảng chi tiết dòng (Ctrl+D)")).clicked() {
+                    s.form = !s.form;
+                    focus = true;
+                }
             });
             for (ci, c) in cols.iter().enumerate() {
                 h.col(|ui| {
@@ -3533,6 +3721,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 view_req = Some((i, ci));
                                 ui.close();
                             }
+                            if ui.add(egui::Button::new(if s.form { crate::i18n::t("Ẩn chi tiết dòng") } else { crate::i18n::t("Chi tiết dòng") }).shortcut_text("Ctrl+D")).clicked() {
+                                if !s.form {
+                                    s.set((i, ci), false);
+                                }
+                                s.form = !s.form;
+                                focus = true;
+                                ui.close();
+                            }
                             if ins.is_none() && filterable {
                                 let col = cols[ci].clone();
                                 let quick = |op: usize, a: String| Cond { on: true, col: col.clone(), op, a, ..Default::default() };
@@ -3723,9 +3919,16 @@ fn history_save(list: &[Value]) {
     if !crate::dbx::can_write() {
         return;
     }
-    let path = history_path();
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let _ = std::fs::write(path, serde_json::to_string(list).unwrap_or_default());
+    let _ = crate::theme::write_atomic(&history_path(), &serde_json::to_string(list).unwrap_or_default());
+}
+
+/// Notes on the history entry of `sql` how its run went (time, rows or the error).
+fn history_record(sql: &str, ms: u64, rows: u64, err: Option<&str>) {
+    with_history(|l| {
+        if crate::dbx::history_result(l, sql, ms, rows, err) {
+            history_save(l);
+        }
+    });
 }
 
 fn history_list() -> Vec<Value> {
