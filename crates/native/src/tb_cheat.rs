@@ -3,7 +3,9 @@
 //! kubectl, SSH, Rust, Python, CSS flexbox / grid) plus the user's own entries ("Của tôi"). Each
 //! entry is a snippet and a one-line description. A search across every sheet ignores case and
 //! Vietnamese marks and highlights what matched; clicking an entry copies its snippet (with a
-//! toast); starred entries and the user's own entries are kept in native-tb-cheat.json.
+//! toast); starred entries and the user's own entries are kept in native-tb-cheat.json (a damaged
+//! file is copied aside before it is saved over). The user's entries export to / import from JSON,
+//! and any built-in entry can be copied into them to edit.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -104,24 +106,70 @@ pub fn find(id: &str, custom: &[Custom]) -> Option<(usize, usize)> {
 
 /// A key not used by any of the user's entries, from a seed (the time it was made).
 pub fn new_key(custom: &[Custom], seed: u64) -> String {
+    free_key(seed, |k| custom.iter().any(|c| c.key == k))
+}
+
+/// A key from a seed that `used` does not report.
+fn free_key(seed: u64, used: impl Fn(&str) -> bool) -> String {
     let base = format!("{seed:x}");
     let mut k = base.clone();
     let mut n = 2;
-    while custom.iter().any(|c| c.key == k) {
+    while used(&k) {
         k = format!("{base}-{n}");
         n += 1;
     }
     k
 }
 
+/// A snippet as it is stored: no blank lines around it, no trailing spaces at its end.
+fn norm_code(code: &str) -> String {
+    code.trim_matches(|c: char| c == '\n' || c == '\r').trim_end().to_string()
+}
+
+/// A description as it is stored: one line, single spaces.
+fn norm_desc(desc: &str) -> String {
+    desc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Adds the imported entries that are not there yet (same snippet and description); returns how
+/// many were added. Empty snippets are skipped.
+pub fn merge_custom(custom: &mut Vec<Custom>, incoming: Vec<Custom>, seed: u64) -> usize {
+    let mut added = 0;
+    for (i, c) in incoming.into_iter().enumerate() {
+        let (code, desc) = (norm_code(&c.code), norm_desc(&c.desc));
+        if code.trim().is_empty() || custom.iter().any(|x| x.code == code && x.desc == desc) {
+            continue;
+        }
+        if upsert(custom, None, &code, &desc, seed.wrapping_add(i as u64)).is_ok() {
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Reads an import file: an export of this page (or the page's own data file), or a bare list of
+/// entries.
+pub fn parse_import(text: &str) -> Result<Vec<Custom>, String> {
+    let text = text.trim_start_matches('\u{feff}');
+    if let Ok(v) = serde_json::from_str::<Vec<Custom>>(text) {
+        return Ok(v);
+    }
+    from_json(text).map(|s| s.custom)
+}
+
+/// The export file of the user's entries (the data file's shape, without the favourites).
+pub fn export_json(custom: &[Custom]) -> String {
+    to_json(&Saved { version: 2, favorites: Vec::new(), sheet: String::new(), custom: custom.to_vec() })
+}
+
 /// Adds an entry (`key` None) or changes one; returns its key. The snippet is trimmed and must not
 /// be empty; the description is put on one line.
 pub fn upsert(custom: &mut Vec<Custom>, key: Option<&str>, code: &str, desc: &str, seed: u64) -> Result<String, &'static str> {
-    let code = code.trim_matches(|c: char| c == '\n' || c == '\r').trim_end().to_string();
+    let code = norm_code(code);
     if code.trim().is_empty() {
         return Err("Đoạn mã đang trống");
     }
-    let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let desc = norm_desc(desc);
     match key.and_then(|k| custom.iter_mut().find(|c| c.key == k)) {
         Some(c) => {
             c.code = code;
@@ -341,21 +389,27 @@ pub fn from_json(text: &str) -> Result<Saved, String> {
     let mut s: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut seen = std::collections::HashSet::new();
     s.favorites.retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
-    // A hand-edited file: no empty snippets, every key present and unique.
+    // A hand-edited file: no empty snippets, every key present and unique. A new key never takes
+    // one a later entry already has (its star would move to the wrong entry).
+    let taken: std::collections::HashSet<String> = s.custom.iter().filter(|c| valid_key(&c.key)).map(|c| c.key.clone()).collect();
     let mut keys = std::collections::HashSet::new();
     let mut custom = Vec::new();
     for (i, mut c) in std::mem::take(&mut s.custom).into_iter().enumerate() {
         if c.code.trim().is_empty() {
             continue;
         }
-        if c.key.trim().is_empty() || c.key.contains(':') || keys.contains(&c.key) {
-            c.key = new_key(&custom, i as u64);
+        if !valid_key(&c.key) || keys.contains(&c.key) {
+            c.key = free_key(i as u64, |k| taken.contains(k) || keys.contains(k));
         }
         keys.insert(c.key.clone());
         custom.push(c);
     }
     s.custom = custom;
     Ok(s)
+}
+
+fn valid_key(k: &str) -> bool {
+    !k.trim().is_empty() && !k.contains(':')
 }
 
 fn data_path() -> PathBuf {
@@ -366,16 +420,10 @@ fn shot() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
-/// Writes next to the target and renames over it, so a crash never leaves half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+/// Where an unreadable data file is kept before the page saves over it.
+fn backup_path(path: &Path, seed: u64) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{stem}.bad-{seed}.json"))
 }
 
 /// Saves run on their own thread; a write overtaken by a newer one is dropped.
@@ -390,8 +438,8 @@ fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>
             return;
         }
         *last = seq;
-        if let Err(e) = write_atomic(&path, &text) {
-            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        if let Err(e) = crate::theme::write_atomic(&path, &text) {
+            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
         }
     });
 }
@@ -445,6 +493,8 @@ pub struct State {
     unknown_favs: Vec<String>,
     save_err: Arc<Mutex<Option<String>>>,
     pending_toast: Option<String>,
+    /// The data file exists but could not be read: saving would replace the user's entries.
+    save_blocked: bool,
 }
 
 impl Default for State {
@@ -468,6 +518,7 @@ impl Default for State {
             unknown_favs: Vec::new(),
             save_err: Arc::new(Mutex::new(None)),
             pending_toast: None,
+            save_blocked: false,
         }
     }
 }
@@ -487,10 +538,13 @@ impl State {
         if shot() {
             return;
         }
-        let text = match std::fs::read_to_string(data_path()) {
+        let path = data_path();
+        let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
+                // The file is there but cannot be read (locked, not UTF-8…): never save over it.
+                self.save_blocked = true;
                 self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e)));
                 return;
             }
@@ -508,12 +562,22 @@ impl State {
                     id => SHEETS.iter().position(|x| x.id == id).map_or(Pick::Sheet(0), Pick::Sheet),
                 };
             }
-            Err(e) => self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e))),
+            Err(e) => {
+                // A damaged file: keep a copy before the next save replaces it, or never save.
+                let bak = backup_path(&path, now_seed());
+                match std::fs::copy(&path, &bak) {
+                    Ok(_) => self.pending_toast = Some(tf(format!("Tệp tra cứu bị hỏng ({}), đã giữ một bản sao: {}", e, bak.display()))),
+                    Err(_) => {
+                        self.save_blocked = true;
+                        self.pending_toast = Some(tf(format!("Không đọc được danh sách yêu thích: {}", e)));
+                    }
+                }
+            }
         }
     }
 
     fn save(&self) {
-        if shot() {
+        if shot() || self.save_blocked {
             return;
         }
         let sheet = match self.pick {
@@ -621,6 +685,46 @@ impl State {
         }
     }
 
+    /// Opens the add form filled with an entry, to keep an edited copy under "Của tôi".
+    fn copy_to_mine(&mut self, si: usize, ei: usize) {
+        let Some(it) = item(&self.custom, si, ei) else { return };
+        let (code, desc) = (it.code.to_string(), it.desc);
+        self.start_new();
+        if let Some(ed) = &mut self.editor {
+            ed.code = code;
+            ed.desc = desc;
+        }
+    }
+
+    /// Saves the user's entries to a JSON file the user picks.
+    fn export_custom(&mut self, ctx: &egui::Context) {
+        let name = format!("devsuite-cheat-{}.json", chrono::Local::now().format("%Y%m%d"));
+        let Some(path) = rfd::FileDialog::new().set_title(t("Xuất mục riêng")).set_file_name(name).add_filter("JSON", &["json"]).save_file() else { return };
+        match crate::theme::write_atomic(&path, &export_json(&self.custom)) {
+            Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất {} mục riêng", self.custom.len()))),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được tệp: {}", e))),
+        }
+    }
+
+    /// Adds the entries of a JSON file (an export, or a list of {code, desc}); same ones are skipped.
+    fn import_custom(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().set_title(t("Nhập mục riêng")).add_filter("JSON", &["json"]).pick_file() else { return };
+        let read = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| parse_import(&text));
+        match read {
+            Ok(list) => {
+                let n = list.len();
+                let added = merge_custom(&mut self.custom, list, now_seed());
+                if added > 0 {
+                    self.custom_rev += 1;
+                    self.save();
+                }
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} mục mới ({} mục đã có hoặc trống bị bỏ qua)", added, n - added)));
+                self.open(Pick::Custom);
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được tệp nhập: {}", e))),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if !self.loaded {
             self.load();
@@ -721,6 +825,19 @@ impl State {
                 free && i.consume_key(egui::Modifiers::COMMAND, egui::Key::D),
             )
         });
+        // F2 edits and Delete deletes (after asking) the selected entry of the user's own; Delete
+        // only when no text box has the focus, so it never eats a key meant for the search box.
+        let (f2, del) = ctx.input_mut(|i| (free && i.consume_key(egui::Modifiers::NONE, egui::Key::F2), focused.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)));
+        if let Some(pos) = self.sel_pos().filter(|_| f2 || del) {
+            let (si, ei) = self.view[pos];
+            if si == custom_si() {
+                if f2 {
+                    self.start_edit(ei);
+                } else if let Some(c) = self.custom.get(ei) {
+                    self.confirm_del = Some(c.key.clone());
+                }
+            }
+        }
         if find {
             self.focus_search = true;
         }
@@ -927,9 +1044,17 @@ impl State {
                 if add.on_hover_text(t("Thêm một mục của riêng bạn (Ctrl+N)")).clicked() {
                     self.start_new();
                 }
+                if self.pick == Pick::Custom && !searching {
+                    if kit::icon_btn(ui, p, "import", t("Nhập mục riêng từ tệp JSON (mục đã có được bỏ qua)")).clicked() {
+                        self.import_custom(&ctx);
+                    }
+                    if !self.custom.is_empty() && kit::icon_btn(ui, p, "export", t("Xuất mục riêng ra tệp JSON")).clicked() {
+                        self.export_custom(&ctx);
+                    }
+                }
                 if !narrow {
                     ui.label(RichText::new(t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích")).size(11.5).color(p.fg3)).on_hover_text(t(
-                        "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nChuột phải mục riêng: sửa / xoá",
+                        "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nF2: sửa mục riêng · Delete: xoá mục riêng\nChuột phải một mục: thêm lựa chọn",
                     ));
                 }
             });
@@ -969,6 +1094,7 @@ impl State {
         let mut pick = None;
         let mut edit = None;
         let mut delete = None;
+        let mut mine = None;
         let show_sheet = searching || self.pick == Pick::Favorites;
         egui::ScrollArea::vertical().id_salt("tb-cheat-entries").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -999,23 +1125,30 @@ impl State {
                 if sel && scroll_to {
                     resp.scroll_to_me(None);
                 }
-                if it.custom {
-                    let key = self.custom.get(ei).map(|c| c.key.clone()).unwrap_or_default();
-                    resp.context_menu(|ui| {
-                        if ui.button(t("Sao chép")).clicked() {
-                            copy = Some((si, ei));
-                            ui.close();
-                        }
-                        if ui.button(t("Sửa")).clicked() {
+                let key = if it.custom { self.custom.get(ei).map(|c| c.key.clone()) } else { None };
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép")).clicked() {
+                        copy = Some((si, ei));
+                        ui.close();
+                    }
+                    if ui.button(if fav { t("Bỏ khỏi Yêu thích") } else { t("Thêm vào Yêu thích") }).clicked() {
+                        star = Some((si, ei));
+                        ui.close();
+                    }
+                    if let Some(key) = &key {
+                        if ui.button(t("Sửa (F2)")).clicked() {
                             edit = Some(ei);
                             ui.close();
                         }
-                        if ui.button(t("Xoá…")).clicked() {
+                        if ui.button(t("Xoá… (Delete)")).clicked() {
                             delete = Some(key.clone());
                             ui.close();
                         }
-                    });
-                }
+                    } else if ui.button(t("Chép vào \"Của tôi\" để sửa")).clicked() {
+                        mine = Some((si, ei));
+                        ui.close();
+                    }
+                });
             }
             ui.add_space(8.0);
         });
@@ -1033,6 +1166,9 @@ impl State {
         }
         if let Some(k) = delete {
             self.confirm_del = Some(k);
+        }
+        if let Some((si, ei)) = mine {
+            self.copy_to_mine(si, ei);
         }
     }
 }
@@ -1950,5 +2086,40 @@ mod tests {
         let c = vec![Custom { key: "a".into(), ..Default::default() }, Custom { key: "a-2".into(), ..Default::default() }];
         assert_eq!(new_key(&c, 10), "a-3");
         assert_eq!(new_key(&c, 11), "b");
+    }
+
+    #[test]
+    fn a_repaired_key_never_takes_a_later_entrys_key() {
+        // The first entry has no key; "0" (its seed) belongs to the second, starred one.
+        let json = r#"{"favorites":["custom:0"],"custom":[{"key":"","code":"a"},{"key":"0","code":"b"},{"key":"0","code":"c"}]}"#;
+        let s = from_json(json).unwrap();
+        let keys: Vec<&str> = s.custom.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys[1], "0");
+        assert_ne!(keys[0], "0");
+        assert!(keys[2] != "0" && keys[2] != keys[0]);
+        assert_eq!(find("custom:0", &s.custom), Some((custom_si(), 1)));
+    }
+
+    #[test]
+    fn import_reads_exports_and_bare_lists_and_skips_known_entries() {
+        let mut mine = own();
+        let exported = export_json(&mine);
+        let back = parse_import(&exported).unwrap();
+        assert_eq!(back, mine);
+        // Everything is there already.
+        assert_eq!(merge_custom(&mut mine, back, 1), 0);
+        let list = parse_import("\u{feff}[{\"code\":\"  ls -la \\n\",\"desc\":\" list  all \"},{\"code\":\"   \"},{\"code\":\"git log --author=me\"}]").unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(merge_custom(&mut mine, list, 100), 1);
+        assert_eq!(mine.len(), 3);
+        assert_eq!((mine[2].code.as_str(), mine[2].desc.as_str()), ("  ls -la", "list all"));
+        assert!(mine.iter().filter(|c| c.key == mine[2].key).count() == 1);
+        assert!(parse_import("not json").is_err());
+    }
+
+    #[test]
+    fn backup_sits_next_to_the_data_file() {
+        let p = Path::new("C:/data/native-tb-cheat.json");
+        assert_eq!(backup_path(p, 42), Path::new("C:/data/native-tb-cheat.bad-42.json"));
     }
 }
