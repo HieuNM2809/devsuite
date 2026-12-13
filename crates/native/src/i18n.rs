@@ -658,7 +658,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
-            ("Alt+↑ / Alt+↓: đổi loại đơn vị", "Alt+↑ / Alt+↓: change category")   [new last line of the existing quick-box tooltip; full new vi key below],
+            ("Alt+↑ / Alt+↓: đổi loại đơn vị", "Alt+↑ / Alt+↓: change category"),
             ("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị", "Type a conversion: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Download time: 5 GB at 100 Mbps.\n\nShortcuts:\nCtrl+K: go to the quick box\nEnter: open in the table\nCtrl+Enter: pin the conversion\nEsc: clear the box\nAlt+↑ / Alt+↓: change category"),
             ("Lạnh hơn độ không tuyệt đối (0 K = −273,15 °C = −459,67 °F): nhiệt độ này không tồn tại.", "Colder than absolute zero (0 K = −273.15 °C = −459.67 °F): this temperature cannot exist."),
             ("Phím tắt (khi không gõ trong ô nhập):\n↑ / ↓: chọn dòng\nHome / End: dòng đầu / dòng cuối\nEnter: tra mã ký tự đang chọn\nBấm đúp một dòng: tra mã\nChuột phải: sao chép mã, tên, UTF-8", "Shortcuts (while not typing in a field):\n↑ / ↓: select a row\nHome / End: first / last row\nEnter: look up the selected character\nDouble-click a row: look it up\nRight-click: copy code, name, UTF-8"),
