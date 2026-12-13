@@ -83,6 +83,8 @@ enum TabKind {
         name: String,
         view: TableView,
         page: u64,
+        /// Rows per page (one of `PAGE_SIZES`).
+        page_size: u64,
         filter: String,
         sort: Vec<(String, bool)>,
         data: Option<Value>,
@@ -320,10 +322,18 @@ fn quote_ident(engine: &str, name: &str) -> String {
     }
 }
 
-/// A literal: numbers as they are, everything else quoted.
+/// A plain decimal number as SQL reads it: digits with an optional sign, point and exponent, and
+/// finite. Not `nan` / `inf` / `infinity`, which Rust parses but SQL would read as a column name.
+fn is_plain_number(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')) && t.chars().any(|c| c.is_ascii_digit()) && t.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// A literal: numbers as they are, everything else quoted. A leading zero ("007", a code) stays
+/// text, as does anything that is not a plain number.
 fn quote_val(v: &str) -> String {
     let t = v.trim();
-    if !t.is_empty() && t.parse::<f64>().is_ok() && !t.starts_with('0') || t == "0" {
+    let unsigned = t.trim_start_matches(['+', '-']);
+    if is_plain_number(t) && (!unsigned.starts_with('0') || unsigned == "0" || unsigned.starts_with("0.")) {
         t.to_string()
     } else {
         format!("'{}'", v.replace('\'', "''"))
@@ -467,6 +477,9 @@ fn build_changes(rs: &Value, pk: &[String], e: &Edit) -> Vec<Value> {
     }
     out
 }
+
+/// Rows per page of a table's Data view.
+const PAGE_SIZES: [u64; 4] = [100, 200, 500, 1000];
 
 const EXPORTS: [(&str, &str, &str); 6] = [("CSV", "csv", "csv"), ("JSON", "json", "json"), ("SQL INSERT", "sql", "sql"), ("Excel", "xlsx", "xlsx"), ("Markdown", "md", "md"), ("TSV", "tsv", "tsv")];
 
@@ -670,6 +683,7 @@ impl Database {
                 name,
                 view: TableView::Data,
                 page: 0,
+                page_size: 200,
                 filter: String::new(),
                 sort: Vec::new(),
                 data: None,
@@ -2097,12 +2111,12 @@ fn table_ref(db: &str, schema: &Option<String>, name: &str) -> Value {
 
 fn load_data(ctx: &egui::Context, t: &mut Tab) {
     let conn = t.conn.clone();
-    if let TabKind::Table { db, schema, name, page, filter, sort, data_req, .. } = &mut t.kind {
+    if let TabKind::Table { db, schema, name, page, page_size, filter, sort, data_req, .. } = &mut t.kind {
         let sort: Vec<Value> = sort.iter().map(|(c, d)| json!({ "column": c, "desc": d })).collect::<Vec<_>>();
         *data_req = Some(backend::post(
             ctx,
             &format!("strata:/connections/{}/data", enc(&conn)),
-            json!({ "table": table_ref(db, schema, name), "page": page, "page_size": 200, "sort": sort, "filter": filter, "count": true }),
+            json!({ "table": table_ref(db, schema, name), "page": page, "page_size": page_size, "sort": sort, "filter": filter, "count": true }),
         ));
     }
     t.error = None;
@@ -2125,7 +2139,9 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let busy = t.job.is_some();
     let (edit, note, job, nav, guard) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav, &mut t.guard);
     let engine = t.engine.clone();
-    let TabKind::Table { db, schema, name, view, page, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return };
+    let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return };
+    // The page shown before this frame: a reload that would drop unsaved edits goes back to it.
+    let (page_before, size_before) = (*page, *page_size);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{db} › {name}")).family(crate::theme::semibold()).size(15.0));
         ui.add_space(10.0);
@@ -2432,7 +2448,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 reload = true;
             }
             let total = data.as_ref().and_then(|d| d["total"].as_u64());
-            let pages = total.map(|t| t.div_ceil(200).max(1));
+            let pages = total.map(|t| t.div_ceil((*page_size).max(1)).max(1));
             if let Some(d) = data.clone() {
                 let r = &d["result"];
                 let mut out = GridOut::default();
@@ -2498,6 +2514,24 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                             ui.label(RichText::new(crate::i18n::tf(format!("{t} bản ghi"))).size(12.0).color(p.fg2));
                             ui.add_space(10.0);
                         }
+                        // Rows per page, as TablePlus / HeidiSQL let you pick.
+                        let mut size = *page_size;
+                        egui::ComboBox::from_id_salt(("db-page-size", conn.as_str(), name.as_str()))
+                            .width(64.0)
+                            .selected_text(size.to_string())
+                            .show_ui(ui, |ui| {
+                                for n in PAGE_SIZES {
+                                    ui.selectable_value(&mut size, n, n.to_string());
+                                }
+                            })
+                            .response
+                            .on_hover_text(crate::i18n::t("Số dòng mỗi trang"));
+                        if size != *page_size {
+                            *page_size = size;
+                            *page = 0;
+                            reload = true;
+                        }
+                        ui.add_space(6.0);
                         let last = pages.map(|x| x - 1);
                         let can_next = pages.is_none_or(|x| *page + 1 < x);
                         if kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối")).clicked() && can_next {
@@ -2510,7 +2544,17 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                             *page += 1;
                             reload = true;
                         }
-                        ui.label(RichText::new(format!("{}{}", *page + 1, pages.map(|x| format!(" / {x}")).unwrap_or_default())).size(12.0));
+                        // Go to a page: click the number and type it (no drag, which would load every page passed).
+                        if let Some(x) = pages {
+                            ui.label(RichText::new(format!("/ {x}")).size(12.0));
+                        }
+                        let mut pg = *page + 1;
+                        ui.add(egui::DragValue::new(&mut pg).range(1..=pages.unwrap_or(u64::MAX).max(1)).speed(0.0).update_while_editing(false))
+                            .on_hover_text(crate::i18n::t("Bấm để nhập số trang cần tới"));
+                        if pg != *page + 1 {
+                            *page = pg.saturating_sub(1);
+                            reload = true;
+                        }
                         if kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước")).clicked() && *page > 0 {
                             *page -= 1;
                             reload = true;
@@ -2576,7 +2620,14 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             t.edit.preview = None;
         }
     }
-    if reload {
+    if reload && t.edit.count() > 0 {
+        // Paging, the page size or a refresh would throw the edits away: stay where we are.
+        if let TabKind::Table { page, page_size, .. } = &mut t.kind {
+            *page = page_before;
+            *page_size = size_before;
+        }
+        kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi chuyển trang hay làm mới"));
+    } else if reload {
         t.edit.clear();
         load_data(ctx, t);
     }
@@ -2828,6 +2879,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ("Ctrl+Shift+Enter", "Chạy cả script"),
                     ("Ctrl+E", "Kế hoạch thực thi"),
                     ("Ctrl+Shift+F", "Định dạng SQL"),
+                    ("Ctrl+/", "Bật / tắt chú thích -- cho các dòng"),
                     ("Tab / Enter", "Nhận gợi ý bảng, cột, từ khoá"),
                     ("Ctrl+F", "Lọc dòng kết quả"),
                     ("Ctrl+C / Ctrl+Shift+C", "Chép ô đã chọn / kèm tiêu đề"),
@@ -3039,6 +3091,18 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     }
     if te.has_focus() && ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) && is_sql(&engine) {
         *sql = crate::dbx::format_sql(sql);
+    }
+    // Ctrl+/: comment out (or back in) the lines the cursor or selection touches.
+    if te.has_focus() && is_sql(&engine) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash)) {
+        let n = sql.chars().count();
+        let (a, b) = egui::TextEdit::load_state(ctx, te_id).and_then(|s| s.cursor.char_range()).map_or((n, n), |r| (r.primary.index.into(), r.secondary.index.into()));
+        let (text, (na, nb)) = crate::dbx::toggle_comment(sql, a, b);
+        *sql = text;
+        x.err_at = None;
+        let mut st = egui::TextEdit::load_state(ctx, te_id).unwrap_or_default();
+        let range = if na == nb { egui::text::CCursorRange::one(egui::text::CCursor::new(na)) } else { egui::text::CCursorRange::two(egui::text::CCursor::new(na), egui::text::CCursor::new(nb)) };
+        st.cursor.set_char_range(Some(range));
+        st.store(ctx, te_id);
     }
     if te.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) && crate::dbx::explain_sql(&engine, "x").is_some() {
         explain = true;
@@ -4551,6 +4615,19 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_literals() {
+        // Numbers stay bare; codes with a leading zero, words Rust would parse as floats, and
+        // anything else are quoted.
+        for (v, want) in [("42", "42"), ("-3.5", "-3.5"), ("0", "0"), ("0.25", "0.25"), ("1e3", "1e3"), ("+7", "+7"), (" 12 ", "12")] {
+            assert_eq!(quote_val(v), want, "{v}");
+        }
+        for (v, want) in [("007", "'007'"), ("-007", "'-007'"), ("nan", "'nan'"), ("inf", "'inf'"), ("Infinity", "'Infinity'"), ("", "''"), ("e", "'e'"), ("1-2", "'1-2'"), ("O'Brien", "'O''Brien'")] {
+            assert_eq!(quote_val(v), want, "{v}");
+        }
+        assert!(PAGE_SIZES.contains(&200));
+    }
 
     #[test]
     fn column_selection() {
