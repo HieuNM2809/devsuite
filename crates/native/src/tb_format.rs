@@ -3598,6 +3598,103 @@ pub fn opts_for_ext(ext: &str, cur: &Opts) -> Option<Opts> {
     Some(o)
 }
 
+/// The words a SQL statement starts with.
+const SQL_START: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "WITH", "MERGE", "TRUNCATE", "REPLACE", "GRANT", "REVOKE", "EXPLAIN", "DECLARE", "BEGIN", "USE", "CALL", "EXEC", "EXECUTE", "SHOW", "DESCRIBE", "UPSERT", "VALUES",
+];
+
+/// Guesses the mode of a pasted or opened text (what a "detect" button sets): markup, JSON (the
+/// current converter, or YAML, turned towards JSON's other side), SQL, URL / query, CSS, TOML
+/// or YAML. Only the mode, the direction and XML / HTML change. None when it cannot tell.
+pub fn detect(src: &str, cur: &Opts) -> Option<Opts> {
+    let s = src.trim_start_matches('\u{feff}').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut o = *cur;
+    if s.starts_with('<') {
+        let head = s.chars().take(2000).collect::<String>().to_ascii_lowercase();
+        let html = head.starts_with("<!doctype html") || (!head.starts_with("<?xml") && ["<html", "<head", "<body", "<div", "<p>", "<p ", "<span", "<a ", "<ul", "<table", "<script", "<meta", "<br"].iter().any(|t| head.contains(t)));
+        o.fmt = Fmt::Markup;
+        o.markup = if html { Markup::Html } else { Markup::Xml };
+        return Some(o);
+    }
+    if (s.starts_with('{') || s.starts_with('[')) && parse_json(s).is_ok() {
+        return opts_for_ext("json", cur);
+    }
+    // multipart/form-data: "--boundary" then the part headers.
+    if s.starts_with("--") && s.lines().take(3).any(|l| l.to_ascii_lowercase().starts_with("content-disposition:")) {
+        o.fmt = Fmt::Query;
+        o.qs_dir = Dir::A2B;
+        return Some(o);
+    }
+    // The first line that is not blank or a comment.
+    let first = s.lines().map(str::trim).find(|l| !(l.is_empty() || l.starts_with('#') || l.starts_with("--") || l.starts_with("//") || l.starts_with("/*") || l.starts_with('*')))?;
+    let word = first.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+    let single = !s.contains('\n');
+    if SQL_START.contains(&word.as_str()) && !first.contains(": ") {
+        o.fmt = Fmt::Sql;
+        return Some(o);
+    }
+    let lf = first.to_ascii_lowercase();
+    if lf.starts_with("http://") || lf.starts_with("https://") || (single && first.starts_with('?')) {
+        o.fmt = Fmt::Query;
+        o.qs_dir = Dir::A2B;
+        return Some(o);
+    }
+    let css = |o: &mut Opts| {
+        o.fmt = Fmt::Css;
+        Some(*o)
+    };
+    if (first.starts_with('@') || first.starts_with(":root")) && s.contains('{') {
+        return css(&mut o);
+    }
+    // TOML: a [table] header, or key = value.
+    if (first.starts_with('[') && first.ends_with(']')) || first.split_once('=').is_some_and(|(k, v)| {
+        let k = k.trim();
+        !k.is_empty() && !v.trim().is_empty() && !(single && !first.contains(' ')) && k.chars().all(|c| c.is_alphanumeric() || "_-.\"' ".contains(c))
+    }) {
+        o.fmt = Fmt::Toml;
+        o.toml_dir = Dir::A2B;
+        return Some(o);
+    }
+    // YAML: a document marker, a list item or "key:" followed by a space or the line's end.
+    let yaml_key = first.find(':').is_some_and(|i| {
+        let (k, rest) = (&first[..i], &first[i + 1..]);
+        !k.trim().is_empty() && (rest.is_empty() || rest.starts_with(' ')) && !k.contains(['{', '(', ';', '=', '<'])
+    });
+    if first == "---" || first.starts_with("- ") || yaml_key {
+        o.fmt = Fmt::Yaml;
+        o.yaml_dir = Dir::A2B;
+        return Some(o);
+    }
+    if s.contains('{') && s.contains('}') {
+        return css(&mut o);
+    }
+    if first.contains('=') && !first.contains(' ') {
+        o.fmt = Fmt::Query;
+        o.qs_dir = Dir::A2B;
+        return Some(o);
+    }
+    None
+}
+
+/// The name of a mode as the toolbar shows it.
+fn fmt_name(o: &Opts) -> &'static str {
+    match o.fmt {
+        Fmt::Sql => "SQL",
+        Fmt::Markup if o.markup == Markup::Html => "HTML",
+        Fmt::Markup => "XML",
+        Fmt::Css => "CSS",
+        Fmt::Yaml if o.yaml_dir == Dir::B2A => "JSON → YAML",
+        Fmt::Yaml => "YAML → JSON",
+        Fmt::Toml if o.toml_dir == Dir::B2A => "JSON → TOML",
+        Fmt::Toml => "TOML → JSON",
+        Fmt::Query if o.qs_dir == Dir::B2A => "JSON → Query",
+        Fmt::Query => "Query → JSON",
+    }
+}
+
 fn sample(o: &Opts) -> &'static str {
     match o.fmt {
         Fmt::Sql => "-- Đơn hàng gần đây\nselect o.id, u.name as customer, sum(i.price * i.qty) as total from orders o inner join users u on u.id = o.user_id left join items i on i.order_id = o.id where o.status = 'paid' and o.created_at >= '2026-01-01' and u.id in (select user_id from vip where level > 2) group by o.id, u.name order by total desc limit 20;",
@@ -3650,6 +3747,9 @@ pub struct State {
     /// The name of the file last opened (a default for saving).
     file_name: Option<String>,
     files: Option<Receiver<FileMsg>>,
+    /// The input before the last time a button replaced it (sample, clear, open, swap):
+    /// "Hoàn tác" / Ctrl+Z puts it back.
+    undo_input: Option<String>,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -3718,6 +3818,7 @@ impl Default for State {
             diff: None,
             file_name: None,
             files: None,
+            undo_input: None,
         }
     }
 }
@@ -3779,8 +3880,8 @@ impl State {
         }
     }
 
-    /// Picks a file on a thread and reads it into the input.
-    fn open_file(&mut self, ctx: &egui::Context) {
+    /// Reads a file into the input on a thread: `path` (a dropped file), or one picked in a dialog.
+    fn open_file(&mut self, ctx: &egui::Context, path: Option<std::path::PathBuf>) {
         if self.files.is_some() {
             return;
         }
@@ -3789,11 +3890,13 @@ impl State {
         let ctx = ctx.clone();
         let title = t("Mở tệp để định dạng");
         std::thread::spawn(move || {
-            let pick = rfd::FileDialog::new()
-                .set_title(title)
-                .add_filter("Code", &["sql", "xml", "html", "htm", "svg", "css", "yaml", "yml", "json", "toml", "txt"])
-                .add_filter("All files", &["*"])
-                .pick_file();
+            let pick = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("Code", &["sql", "xml", "html", "htm", "svg", "css", "yaml", "yml", "json", "toml", "txt"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+            });
             let msg = match pick {
                 Some(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -3808,7 +3911,7 @@ impl State {
 
     /// Saves the output through a save dialog on a thread.
     fn save_file(&mut self, ctx: &egui::Context) {
-        if self.files.is_some() || self.output.is_empty() || self.error.is_some() {
+        if self.files.is_some() || !self.has_output() {
             return;
         }
         let (tx, rx) = channel();
@@ -3821,7 +3924,8 @@ impl State {
         std::thread::spawn(move || {
             let pick = rfd::FileDialog::new().set_title(title).set_file_name(&name).add_filter(ext.to_uppercase(), &[ext]).add_filter("All files", &["*"]).save_file();
             let msg = match pick {
-                Some(path) => FileMsg::Saved(std::fs::write(&path, text).map(|_| path).map_err(|e| e.to_string())),
+                // Through a temp file and a rename: a failed write never leaves half a file.
+                Some(path) => FileMsg::Saved(crate::theme::write_atomic(&path, &text).map(|_| path)),
                 None => FileMsg::Saved(Err(String::new())),
             };
             let _ = tx.send(msg);
@@ -3843,10 +3947,11 @@ impl State {
         match msg {
             FileMsg::Opened(name, Ok(text)) => {
                 let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
-                if let Some(o) = opts_for_ext(ext, &self.opts) {
+                // The mode follows the extension, or the content when the extension says nothing.
+                if let Some(o) = opts_for_ext(ext, &self.opts).or_else(|| detect(&text, &self.opts)) {
                     self.opts = o;
                 }
-                self.input = text;
+                self.replace_input(text);
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
                 self.file_name = Some(name);
             }
@@ -3883,19 +3988,58 @@ impl State {
     }
 
     fn copy_output(&self, ctx: &egui::Context) {
-        if self.output.is_empty() || self.error.is_some() {
+        if !self.has_output() {
             return;
         }
         ctx.copy_text(self.output.clone());
         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
     }
 
-    /// Output becomes input; a conversion also turns around.
-    fn swap(&mut self) {
-        if self.output.is_empty() || self.error.is_some() {
+    /// Whether the output is the finished result of the current input and options.
+    fn has_output(&self) -> bool {
+        !self.output.is_empty() && self.error.is_none() && !self.pending
+    }
+
+    /// Replaces the input by a button's doing, remembering the old one for "Hoàn tác".
+    fn replace_input(&mut self, text: String) {
+        if text == self.input {
             return;
         }
-        self.input = std::mem::take(&mut self.output);
+        let old = std::mem::replace(&mut self.input, text);
+        if !old.trim().is_empty() {
+            self.undo_input = Some(old);
+        }
+    }
+
+    /// Puts back the input from before the last replace; the current one can be put back in turn.
+    fn undo_input(&mut self, ctx: &egui::Context) {
+        let Some(old) = self.undo_input.take() else { return };
+        let cur = std::mem::replace(&mut self.input, old);
+        if !cur.trim().is_empty() {
+            self.undo_input = Some(cur);
+        }
+        kit::toast(ctx, kit::Kind::Info, t("Đã khôi phục đầu vào"));
+    }
+
+    /// Switches to the mode the input looks like.
+    fn detect_mode(&mut self, ctx: &egui::Context) {
+        match detect(&self.input, &self.opts) {
+            Some(o) if o == self.opts => kit::toast(ctx, kit::Kind::Info, tf(format!("Đầu vào đã đúng chế độ {}", fmt_name(&o)))),
+            Some(o) => {
+                self.opts = o;
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã chuyển sang {}", fmt_name(&o))));
+            }
+            None => kit::toast(ctx, kit::Kind::Info, t("Không nhận ra định dạng của đầu vào")),
+        }
+    }
+
+    /// Output becomes input; a conversion also turns around.
+    fn swap(&mut self) {
+        if !self.has_output() {
+            return;
+        }
+        let out = std::mem::take(&mut self.output);
+        self.replace_input(out);
         match self.opts.fmt {
             Fmt::Yaml => self.opts.yaml_dir = self.opts.yaml_dir.flip(),
             Fmt::Query => self.opts.qs_dir = self.opts.qs_dir.flip(),
@@ -3910,20 +4054,35 @@ impl State {
         let ctx = ui.ctx().clone();
         self.poll();
         self.poll_files(&ctx);
-        let (copy, open, save, diff) = ctx.input_mut(|i| {
+        // Ctrl+Z belongs to the text field while it has the keys (it keeps its own undo).
+        let can_undo = self.undo_input.is_some() && !ctx.egui_wants_keyboard_input();
+        let (copy, open, save, diff, find, undo) = ctx.input_mut(|i| {
             let sc = |m: egui::Modifiers, k: egui::Key| egui::KeyboardShortcut::new(m, k);
             (
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::O)),
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::S)),
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::D)),
+                i.consume_shortcut(&sc(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)),
+                can_undo && i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::Z)),
             )
         });
+        if undo {
+            self.undo_input(&ctx);
+        }
+        if find {
+            self.detect_mode(&ctx);
+        }
+        // A file dropped on the window opens in the input.
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()));
+        if let Some(path) = dropped {
+            self.open_file(&ctx, Some(path));
+        }
         if copy {
             self.copy_output(&ctx);
         }
         if open {
-            self.open_file(&ctx);
+            self.open_file(&ctx, None);
         }
         if save {
             self.save_file(&ctx);
@@ -3952,33 +4111,39 @@ impl State {
                     self.opts.fmt = f;
                 }
                 kit::tb_sep(ui, p);
-                let has_out = !self.output.is_empty() && self.error.is_none();
+                let has_out = self.has_output();
+                if ui.add_enabled_ui(!self.input.trim().is_empty(), |ui| kit::btn(ui, p, "search", t("Nhận dạng"))).inner.on_hover_text(t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)")).clicked() {
+                    self.detect_mode(&ctx);
+                }
                 if kit::btn(ui, p, "snippet", t("Ví dụ")).on_hover_text(t("Nạp một đoạn mẫu cho chế độ này")).clicked() {
-                    self.input = sample(&self.opts).to_string();
+                    self.replace_input(sample(&self.opts).to_string());
                     self.file_name = None;
                 }
                 let swap_tip = match self.opts.fmt {
                     Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
                     Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
                 };
-                if kit::btn(ui, p, "swap", t("Đảo")).on_hover_text(swap_tip).clicked() && has_out {
+                if ui.add_enabled_ui(has_out, |ui| kit::btn(ui, p, "swap", t("Đảo"))).inner.on_hover_text(swap_tip).clicked() {
                     self.swap();
                 }
-                if kit::btn(ui, p, "x", t("Xóa")).on_hover_text(t("Xóa ô đầu vào")).clicked() {
-                    self.input.clear();
+                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xóa"))).inner.on_hover_text(t("Xóa ô đầu vào (Ctrl+Z để hoàn tác)")).clicked() {
+                    self.replace_input(String::new());
                     self.file_name = None;
+                }
+                if self.undo_input.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục đầu vào trước lần thay gần nhất (Ctrl+Z)")).clicked() {
+                    self.undo_input(&ctx);
                 }
                 kit::tb_sep(ui, p);
                 let busy = self.files.is_some();
-                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào; chế độ theo đuôi tệp (Ctrl+O)")).clicked() {
-                    self.open_file(&ctx);
+                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)")).clicked() {
+                    self.open_file(&ctx, None);
                 }
                 if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).clicked() {
                     self.save_file(&ctx);
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt"))] {
+                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay"))] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
@@ -4080,6 +4245,11 @@ impl State {
         self.input_pane(&mut left, p, a, lin);
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::top_down(egui::Align::Min)));
         self.output_pane(&mut right, p, b, lout);
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("tb-format-drop")));
+            painter.rect(area, 8.0, p.bg.gamma_multiply(0.9), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            painter.text(area.center(), egui::Align2::CENTER_CENTER, t("Thả tệp để mở vào ô đầu vào"), egui::FontId::proportional(15.0), p.accent);
+        }
         ui.allocate_rect(full, egui::Sense::hover());
     }
 
@@ -4141,7 +4311,7 @@ impl State {
 
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
         let ctx = ui.ctx().clone();
-        let ok = self.error.is_none() && !self.output.is_empty();
+        let ok = self.has_output();
         let lines = self.output.lines().count();
         let chars = self.output.chars().count();
         let (pending, ms) = (self.pending, self.ms);
@@ -4176,7 +4346,7 @@ impl State {
                 }
             });
             if load {
-                self.input = sample(&self.opts).to_string();
+                self.replace_input(sample(&self.opts).to_string());
             }
             return;
         }
@@ -4761,5 +4931,63 @@ mod tests {
         let body = format!("--B\r\nContent-Disposition: form-data; name=\"a{}\"\r\n\r\nv\r\n--B--\r\n", "[x]".repeat(50_000));
         assert!(deep(qs_to_json(&body, Indent::Two)));
         assert!(qs_to_json(&format!("a{}=1", "[x]".repeat(150)), Indent::Two).is_ok());
+    }
+
+    #[test]
+    fn detect_picks_the_mode_from_the_content() {
+        let cur = Opts::default();
+        let mode = |src: &str| detect(src, &cur).map(|o| fmt_name(&o));
+        assert_eq!(mode("  select * from t"), Some("SQL"));
+        assert_eq!(mode("-- c
+WITH x AS (select 1) select * from x"), Some("SQL"));
+        assert_eq!(mode("<?xml version=\"1.0\"?><a/>"), Some("XML"));
+        assert_eq!(mode("<!DOCTYPE html><html></html>"), Some("HTML"));
+        assert_eq!(mode("<div><p>x</p></div>"), Some("HTML"));
+        assert_eq!(mode("<catalog><book/></catalog>"), Some("XML"));
+        assert_eq!(mode("{\"a\": 1}"), Some("JSON → YAML"));
+        assert_eq!(mode("[1, 2]"), Some("JSON → YAML"));
+        assert_eq!(mode("https://x.com/?a=1"), Some("Query → JSON"));
+        assert_eq!(mode("a=1&b=2"), Some("Query → JSON"));
+        assert_eq!(mode("?a=1"), Some("Query → JSON"));
+        assert_eq!(mode("--B
+Content-Disposition: form-data; name=\"a\"
+
+v
+--B--"), Some("Query → JSON"));
+        assert_eq!(mode("[owner]
+name = \"x\""), Some("TOML → JSON"));
+        assert_eq!(mode("# c
+title = \"T\"
+n = 1"), Some("TOML → JSON"));
+        assert_eq!(mode("name: x
+list:
+  - 1"), Some("YAML → JSON"));
+        assert_eq!(mode("---
+a: 1"), Some("YAML → JSON"));
+        assert_eq!(mode("- a
+- b"), Some("YAML → JSON"));
+        assert_eq!(mode("a:hover{color:red}"), Some("CSS"));
+        assert_eq!(mode(".card,
+.panel { padding: 0 }"), Some("CSS"));
+        assert_eq!(mode("@media (max-width: 600px){a{b:c}}"), Some("CSS"));
+        assert_eq!(mode(""), None);
+        assert_eq!(mode("just words"), None);
+        // A converter keeps its mode for JSON and turns towards it.
+        let q = Opts { fmt: Fmt::Toml, ..Opts::default() };
+        assert_eq!(detect("{\"a\":1}", &q).map(|o| (o.fmt, o.toml_dir)), Some((Fmt::Toml, Dir::B2A)));
+        // Every sample is detected as its own mode.
+        for fmt in Fmt::ALL {
+            for flip in [false, true] {
+                let mut o = Opts { fmt, ..Opts::default() };
+                if flip {
+                    o.markup = Markup::Html;
+                    o.yaml_dir = Dir::B2A;
+                    o.qs_dir = Dir::B2A;
+                    o.toml_dir = Dir::B2A;
+                }
+                let got = detect(sample(&o), &o).expect("detected");
+                assert_eq!(fmt_name(&got), fmt_name(&o), "{fmt:?} {flip}");
+            }
+        }
     }
 }
