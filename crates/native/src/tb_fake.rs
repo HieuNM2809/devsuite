@@ -3,7 +3,9 @@
 //! PostgreSQL / SQLite, Markdown table) and generates. Everything comes from a seeded RNG, so the
 //! same seed and columns give the same data again; each cell has its own stream, so editing one
 //! column leaves the others as they were. Generation runs on its own thread with progress and
-//! cancel; the first 50 rows show in a table. Column sets are kept in native-tb-fake.json.
+//! cancel; the first 50 rows show in a table. Column sets are kept in native-tb-fake.json and
+//! can be exported to / imported from a JSON file. Phones, addresses and companies follow a data
+//! locale: Vietnam, or the US (fictional 555-01xx numbers).
 
 use crate::i18n::{t, tf};
 use serde::{Deserialize, Serialize};
@@ -167,6 +169,27 @@ const LOREM_VI: &[&str] = &[
     "hót", "trong", "vườn", "hoa", "nở", "rộ", "mùa", "xuân", "thành", "phố", "đông", "vui", "ánh", "đèn", "lung", "linh", "chiều", "tà", "biển", "rộng", "sóng", "vỗ", "bờ", "cát", "mịn",
 ];
 
+/// US area codes for the en-US locale; the numbers use 555-0100…0199, kept for fiction.
+const US_AREAS: &[&str] = &["212", "206", "303", "312", "404", "415", "512", "617", "702", "720", "808", "917"];
+const US_STREETS: &[&str] = &["Main", "Oak", "Maple", "Cedar", "Elm", "Pine", "Washington", "Lake", "Hill", "Park", "Sunset", "Lincoln", "River", "Highland"];
+const US_SUFFIXES: &[&str] = &["St", "Ave", "Rd", "Blvd", "Ln", "Dr", "Way", "Ct"];
+/// City, state and the first three digits of its ZIP codes.
+const US_PLACES: &[(&str, &str, &str)] = &[
+    ("Springfield", "IL", "627"),
+    ("Austin", "TX", "787"),
+    ("Seattle", "WA", "981"),
+    ("Denver", "CO", "802"),
+    ("Portland", "OR", "972"),
+    ("Boston", "MA", "021"),
+    ("Columbus", "OH", "432"),
+    ("San Diego", "CA", "921"),
+    ("Atlanta", "GA", "303"),
+    ("Madison", "WI", "537"),
+];
+const US_CO_NAMES: &[&str] = &["Northwind", "Contoso", "Fabrikam", "Blue Ridge", "Silver Lake", "Redwood", "Summit", "Harbor", "Pinecrest", "Lakeside", "Evergreen", "Granite"];
+const US_CO_FIELDS: &[&str] = &["Software", "Logistics", "Foods", "Consulting", "Media", "Health", "Energy", "Design", "Systems", "Supply"];
+const US_CO_KINDS: &[&str] = &["Inc.", "LLC", "Corp.", "Group", "Co."];
+
 const URL_SECTIONS: &[&str] = &["san-pham", "tin-tuc", "blog", "danh-muc", "products", "docs", "users", "orders", "help", "events"];
 
 // ======================================================================================
@@ -235,6 +258,27 @@ impl Kind {
     /// Numbers are right-aligned in the preview and in Markdown.
     pub fn numeric(self) -> bool {
         matches!(self, Kind::Int | Kind::Decimal | Kind::Seq)
+    }
+}
+
+/// Where the people, phones, addresses and companies are from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Locale {
+    #[default]
+    Vi,
+    /// en-US: 555-01xx phone numbers, US cities and ZIP codes.
+    En,
+}
+
+impl Kind {
+    /// The label in the type picker for the data locale.
+    pub fn label_in(self, loc: Locale) -> &'static str {
+        match (self, loc) {
+            (Kind::PhoneVn, Locale::En) => t("Số điện thoại (Mỹ)"),
+            (Kind::AddressVn, Locale::En) => t("Địa chỉ (Mỹ)"),
+            _ => self.label(),
+        }
     }
 }
 
@@ -310,6 +354,11 @@ pub enum Gen {
     /// 0 full, 1 house number and street, 2 ward, 3 district, 4 province.
     Address(u8),
     Company,
+    /// en-US: 0 (212) 555-0147, 1 212-555-0147, 2 +1 212 555 0147.
+    PhoneUs(u8),
+    /// en-US: 0 full, 1 number and street, 2 city, 3 state, 4 ZIP code.
+    AddressUs(u8),
+    CompanyUs,
     Uuid,
     Int(i64, i64),
     /// Scaled bounds (value × 10^decimals) and the decimals.
@@ -366,6 +415,12 @@ pub fn enum_items(list: &str) -> Vec<String> {
 
 /// Checks one column's parameters and builds its generator. The error is for the user.
 pub fn compile_kind(c: &Column) -> Result<Gen, String> {
+    compile_kind_in(c, Locale::Vi)
+}
+
+/// compile_kind for a data locale: phones, addresses and companies follow it.
+pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
+    let en = loc == Locale::En;
     let range = |lo: Option<i64>, hi: Option<i64>| -> Result<(i64, i64), String> {
         let lo = lo.ok_or_else(|| t("Giá trị \"từ\" không hợp lệ").to_string())?;
         let hi = hi.ok_or_else(|| t("Giá trị \"đến\" không hợp lệ").to_string())?;
@@ -378,6 +433,9 @@ pub fn compile_kind(c: &Column) -> Result<Gen, String> {
         Kind::NameVi => Gen::NameVi(c.option.min(2)),
         Kind::NameEn => Gen::NameEn(c.option.min(2)),
         Kind::Email => Gen::Email { domain: c.option.min(2), unique: c.unique },
+        Kind::PhoneVn if en => Gen::PhoneUs(c.option.min(2)),
+        Kind::AddressVn if en => Gen::AddressUs(c.option.min(4)),
+        Kind::Company if en => Gen::CompanyUs,
         Kind::PhoneVn => Gen::Phone(c.option.min(2)),
         Kind::AddressVn => Gen::Address(c.option.min(4)),
         Kind::Company => Gen::Company,
@@ -442,6 +500,11 @@ pub struct Spec {
 
 /// Checks every column. On failure: (column index, message) for each problem.
 pub fn compile(cols: &[Column]) -> Result<Spec, Vec<(usize, String)>> {
+    compile_in(cols, Locale::Vi)
+}
+
+/// compile for a data locale.
+pub fn compile_in(cols: &[Column], loc: Locale) -> Result<Spec, Vec<(usize, String)>> {
     let mut errs = Vec::new();
     let mut gens = Vec::new();
     for (i, c) in cols.iter().enumerate() {
@@ -451,7 +514,7 @@ pub fn compile(cols: &[Column]) -> Result<Spec, Vec<(usize, String)>> {
         } else if cols[..i].iter().any(|o| o.name.trim().eq_ignore_ascii_case(name)) {
             errs.push((i, t("Tên cột bị trùng").to_string()));
         }
-        match compile_kind(c) {
+        match compile_kind_in(c, loc) {
             Ok(g) => gens.push(g),
             Err(e) => errs.push((i, e)),
         }
@@ -605,6 +668,32 @@ fn address(rng: &mut Rng, part: u8) -> String {
     }
 }
 
+fn phone_us(rng: &mut Rng, style: u8) -> String {
+    let area = rng.pick(US_AREAS);
+    let line = format!("01{}", digits(rng, 2));
+    match style {
+        1 => format!("{area}-555-{line}"),
+        2 => format!("+1 {area} 555 {line}"),
+        _ => format!("({area}) 555-{line}"),
+    }
+}
+
+fn address_us(rng: &mut Rng, part: u8) -> String {
+    let (city, state, zip3) = rng.pick(US_PLACES);
+    let zip = format!("{zip3}{}", digits(rng, 2));
+    let mut street = format!("{} {} {}", rng.range(1, 9999), rng.pick(US_STREETS), rng.pick(US_SUFFIXES));
+    if rng.chance(20) {
+        street.push_str(&format!(", Apt {}", rng.range(1, 40)));
+    }
+    match part {
+        1 => street,
+        2 => city.to_string(),
+        3 => state.to_string(),
+        4 => zip,
+        _ => format!("{street}, {city}, {state} {zip}"),
+    }
+}
+
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -690,6 +779,9 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
         Gen::Phone(s) => Val::Str(phone(rng, *s)),
         Gen::Address(part) => Val::Str(address(rng, *part)),
         Gen::Company => Val::Str(format!("{} {} {}", rng.pick(CO_KINDS), rng.pick(CO_FIELDS), rng.pick(CO_NAMES))),
+        Gen::PhoneUs(s) => Val::Str(phone_us(rng, *s)),
+        Gen::AddressUs(part) => Val::Str(address_us(rng, *part)),
+        Gen::CompanyUs => Val::Str(format!("{} {} {}", rng.pick(US_CO_NAMES), rng.pick(US_CO_FIELDS), rng.pick(US_CO_KINDS))),
         Gen::Uuid => Val::Str(uuid_v4(rng)),
         Gen::Int(lo, hi) => Val::Int(rng.range(*lo, *hi)),
         Gen::Decimal(lo, hi, d) => Val::Num(rng.range(*lo, *hi), *d),
@@ -1092,11 +1184,13 @@ pub struct Config {
     pub columns: Vec<Column>,
     pub rows: u32,
     pub out: OutOpts,
+    /// The data locale of phones, addresses and companies.
+    pub locale: Locale,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { columns: preset(0).1, rows: 100, out: OutOpts::default() }
+        Config { columns: preset(0).1, rows: 100, out: OutOpts::default(), locale: Locale::Vi }
     }
 }
 
@@ -1189,6 +1283,50 @@ pub fn preset(i: usize) -> (&'static str, Vec<Column>, &'static str) {
             "users",
         ),
     }
+}
+
+/// Column sets as a file to share: {"devsuite_fake_templates": 1, "sets": [...]}.
+pub fn templates_json(sets: &[NamedSet]) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({ "devsuite_fake_templates": 1, "sets": sets })).unwrap_or_default()
+}
+
+/// Reads column sets from a file: a templates file, a settings file (its "sets"), one set
+/// {"name", "columns"} or a list of sets. Sets without a name or columns are left out.
+pub fn parse_templates(text: &str) -> Result<Vec<NamedSet>, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('﻿')).map_err(|e| tf(format!("JSON không hợp lệ: {}", e)))?;
+    let list = match &v {
+        serde_json::Value::Object(m) if m.contains_key("sets") => m["sets"].clone(),
+        serde_json::Value::Object(_) => serde_json::Value::Array(vec![v.clone()]),
+        serde_json::Value::Array(_) => v.clone(),
+        _ => serde_json::Value::Null,
+    };
+    let sets: Vec<NamedSet> = match list {
+        serde_json::Value::Array(items) => items.into_iter().filter_map(|x| serde_json::from_value::<NamedSet>(x).ok()).collect(),
+        _ => Vec::new(),
+    };
+    let sets: Vec<NamedSet> = sets
+        .into_iter()
+        .filter(|s| !s.name.trim().is_empty() && !s.columns.is_empty())
+        .map(|mut s| {
+            s.name = s.name.trim().to_string();
+            for c in &mut s.columns {
+                c.nulls = c.nulls.min(100);
+            }
+            s
+        })
+        .collect();
+    if sets.is_empty() {
+        return Err(t("Tệp không có bộ cột nào").to_string());
+    }
+    Ok(sets)
+}
+
+/// Adds imported sets (a set with the same name is replaced); returns how many.
+pub fn merge_sets(sets: &mut Vec<NamedSet>, imported: &[NamedSet]) -> usize {
+    for s in imported {
+        upsert_set(sets, &s.name, &s.columns);
+    }
+    imported.len()
 }
 
 /// A name for a new column that is not taken yet ("column_3").
@@ -1341,7 +1479,22 @@ pub struct State {
     set_name: String,
     save_rx: Option<mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     focus_col: Option<usize>,
+    /// A column-set file being imported or exported on a thread.
+    tpl_rx: Option<mpsc::Receiver<TplMsg>>,
+    /// The saved set whose delete button was pressed once (a second press deletes it).
+    confirm_set: Option<usize>,
+    /// When "remove all columns" was pressed once (egui time); a second press within 4 s clears.
+    confirm_clear: Option<f64>,
 }
+
+/// What the column-set file threads report. An empty error means the dialog was cancelled.
+enum TplMsg {
+    Imported(Result<Vec<NamedSet>, String>),
+    Exported(Result<std::path::PathBuf, String>),
+}
+
+/// How long a "press again to confirm" stays armed, in seconds.
+const CONFIRM_SECS: f64 = 4.0;
 
 impl Default for State {
     fn default() -> Self {
@@ -1363,6 +1516,9 @@ impl Default for State {
             set_name: String::new(),
             save_rx: None,
             focus_col: None,
+            tpl_rx: None,
+            confirm_set: None,
+            confirm_clear: None,
         }
     }
 }
@@ -1408,7 +1564,7 @@ impl State {
 
     /// Starts a run with the current columns and seed (a running one is cancelled).
     fn start(&mut self, ctx: &egui::Context) {
-        let spec = match compile(&self.saved.current.columns) {
+        let spec = match compile_in(&self.saved.current.columns, self.saved.current.locale) {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -1473,7 +1629,7 @@ impl State {
             self.seen_at = now;
         }
         let pending = self.job.as_ref().map(|j| &j.key).unwrap_or(&self.out_key);
-        if *pending == key || self.saved.current.rows > AUTO_ROWS || compile(&self.saved.current.columns).is_err() {
+        if *pending == key || self.saved.current.rows > AUTO_ROWS || compile_in(&self.saved.current.columns, self.saved.current.locale).is_err() {
             return;
         }
         if now - self.seen_at >= 0.3 {
@@ -1546,6 +1702,80 @@ impl State {
         });
     }
 
+    /// Picks a column-set file on a thread and reads its sets.
+    fn import_templates(&mut self, ctx: &egui::Context) {
+        if self.tpl_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.tpl_rx = Some(rx);
+        let ctx = ctx.clone();
+        let title = t("Nhập bộ cột");
+        std::thread::spawn(move || {
+            let r = match rfd::FileDialog::new().set_title(title).add_filter("JSON", &["json"]).add_filter("All files", &["*"]).pick_file() {
+                None => Err(String::new()),
+                Some(path) => match std::fs::metadata(&path) {
+                    Ok(m) if m.len() > 8 * 1024 * 1024 => Err(t("Tệp quá lớn cho một bộ cột").to_string()),
+                    _ => std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| parse_templates(&text)),
+                },
+            };
+            let _ = tx.send(TplMsg::Imported(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Writes the saved sets (or, with none saved, the current columns) to a file.
+    fn export_templates(&mut self, ctx: &egui::Context) {
+        if self.tpl_rx.is_some() {
+            return;
+        }
+        let sets = if self.saved.sets.is_empty() {
+            let name = self.saved.current.out.table.trim();
+            vec![NamedSet { name: if name.is_empty() { "data".into() } else { name.to_string() }, columns: self.saved.current.columns.clone() }]
+        } else {
+            self.saved.sets.clone()
+        };
+        let text = templates_json(&sets);
+        let (tx, rx) = mpsc::channel();
+        self.tpl_rx = Some(rx);
+        let ctx = ctx.clone();
+        let title = t("Xuất bộ cột");
+        std::thread::spawn(move || {
+            let r = match rfd::FileDialog::new().set_title(title).set_file_name("fake-data-columns.json").add_filter("JSON", &["json"]).save_file() {
+                None => Err(String::new()),
+                Some(path) => std::fs::write(&path, text).map(|_| path).map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(TplMsg::Exported(r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_templates(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.tpl_rx else { return };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.tpl_rx = None;
+                return;
+            }
+        };
+        self.tpl_rx = None;
+        match msg {
+            TplMsg::Imported(Ok(sets)) => {
+                let n = merge_sets(&mut self.saved.sets, &sets);
+                self.confirm_set = None;
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} bộ cột", n)));
+            }
+            TplMsg::Exported(Ok(path)) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu vào {}", path.display()))),
+            TplMsg::Imported(Err(e)) | TplMsg::Exported(Err(e)) => {
+                if !e.is_empty() {
+                    kit::toast(ctx, kit::Kind::Error, e);
+                }
+            }
+        }
+    }
+
     fn load_columns(&mut self, cols: Vec<Column>, table: Option<&str>) {
         self.saved.current.columns = cols;
         if let Some(tb) = table {
@@ -1565,6 +1795,22 @@ impl State {
         self.poll(&ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
             self.start(&ctx);
+        }
+        let (save, copy) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
+            )
+        });
+        if save {
+            self.save_file(&ctx);
+        }
+        if copy {
+            self.copy(&ctx);
+        }
+        self.poll_templates(&ctx);
+        if self.confirm_clear.is_some_and(|at| now - at > CONFIRM_SECS) {
+            self.confirm_clear = None;
         }
         ui.spacing_mut().interact_size.y = 30.0;
         self.toolbar(ui, p);
@@ -1622,10 +1868,21 @@ impl State {
                     }
                     let mut remove = None;
                     let mut load = None;
+                    let armed = self.confirm_set;
+                    let mut arm = None;
                     for (i, s) in self.saved.sets.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            if kit::icon_btn(ui, p, "trash", t("Xóa bộ cột này")).clicked() {
-                                remove = Some(i);
+                            let on = armed == Some(i);
+                            let tip = if on { t("Bấm lần nữa để xóa bộ cột này") } else { t("Xóa bộ cột này") };
+                            if kit::icon_btn_on(ui, p, "trash", tip, on).clicked() {
+                                if on {
+                                    remove = Some(i);
+                                } else {
+                                    arm = Some(i);
+                                }
+                            }
+                            if on {
+                                ui.label(RichText::new(t("Bấm lần nữa để xóa")).size(11.5).color(err_color(p)));
                             }
                             let txt = format!("{}  ·  {}", s.name, tf(format!("{} cột", s.columns.len())));
                             if ui.add(egui::Button::new(txt).frame(false)).clicked() {
@@ -1638,7 +1895,11 @@ impl State {
                         self.load_columns(cols, None);
                         ui.close();
                     }
+                    if arm.is_some() {
+                        self.confirm_set = arm;
+                    }
                     if let Some(i) = remove {
+                        self.confirm_set = None;
                         let s = self.saved.sets.remove(i);
                         kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xóa bộ cột \"{}\"", s.name)));
                     }
@@ -1656,7 +1917,21 @@ impl State {
                             self.set_name.clear();
                         }
                     });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let busy = self.tpl_rx.is_some();
+                        if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "import", t("Nhập từ tệp…"))).inner.on_hover_text(t("Nhập bộ cột từ tệp JSON (bộ trùng tên được thay)")).clicked() {
+                            self.import_templates(ui.ctx());
+                        }
+                        let can = !busy && (!self.saved.sets.is_empty() || !self.saved.current.columns.is_empty());
+                        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "export", t("Xuất ra tệp…"))).inner.on_hover_text(t("Lưu các bộ cột (hoặc các cột hiện tại) ra tệp JSON để dùng ở máy khác")).clicked() {
+                            self.export_templates(ui.ctx());
+                        }
+                    });
                 });
+                kit::tb_sep(ui, p);
+                cap(ui, p, t("Vùng"));
+                kit::seg(ui, p, &mut self.saved.current.locale, &[(Locale::Vi, t("Việt Nam")), (Locale::En, t("Mỹ"))]);
                 kit::tb_sep(ui, p);
                 cap(ui, p, t("Số dòng"));
                 ui.add_sized([86.0, 30.0], egui::DragValue::new(&mut self.saved.current.rows).range(1..=MAX_ROWS).speed(10.0))
@@ -1672,11 +1947,20 @@ impl State {
                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Hạt ngẫu nhiên mới rồi tạo lại")).clicked() {
                     self.new_seed(&ctx);
                 }
-                let ok = compile(&self.saved.current.columns).is_ok();
+                let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
                 let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
                 if ui.add_enabled(ok, kit::primary(label, p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu")).clicked() {
                     self.start(&ctx);
                 }
+                kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
+                    ui.label(RichText::new(t("Phím tắt")).strong());
+                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép"))] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).monospace().color(p.accent));
+                            ui.label(what);
+                        });
+                    }
+                });
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -1724,7 +2008,7 @@ impl State {
             });
             return;
         }
-        let errors: Vec<(usize, String)> = compile(&self.saved.current.columns).err().unwrap_or_default();
+        let errors: Vec<(usize, String)> = compile_in(&self.saved.current.columns, self.saved.current.locale).err().unwrap_or_default();
         let seed = self.seed;
         egui::ScrollArea::vertical().id_salt("tb-fake-cols").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -1765,8 +2049,21 @@ impl State {
                         cols.push(Column::new(&name, Kind::NameVi));
                         self.focus_col = Some(cols.len() - 1);
                     }
-                    if kit::btn(ui, p, "trash", t("Xóa hết")).clicked() {
-                        self.saved.current.columns.clear();
+                    let now = ui.input(|i| i.time);
+                    let armed = self.confirm_clear.is_some();
+                    let label = if armed { t("Bấm lần nữa để xóa hết") } else { t("Xóa hết") };
+                    let r = kit::btn(ui, p, "trash", label);
+                    if armed {
+                        ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.5, err_color(p)), egui::StrokeKind::Inside);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONFIRM_SECS));
+                    }
+                    if r.on_hover_text(t("Xóa mọi cột (bấm hai lần)")).clicked() {
+                        if armed {
+                            self.saved.current.columns.clear();
+                            self.confirm_clear = None;
+                        } else {
+                            self.confirm_clear = Some(now);
+                        }
                     }
                 });
             });
@@ -1781,6 +2078,7 @@ impl State {
             self.focus_col = None;
         }
         let email_en = self.saved.current.columns.iter().find(|c| matches!(c.kind, Kind::NameVi | Kind::NameEn)).is_some_and(|c| c.kind == Kind::NameEn);
+        let loc = self.saved.current.locale;
         let c = &mut self.saved.current.columns[i];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1792,14 +2090,14 @@ impl State {
                 r.request_focus();
             }
             let before = c.kind;
-            egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(150.0).height(440.0).selected_text(c.kind.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(150.0).height(440.0).selected_text(c.kind.label_in(loc)).show_ui(ui, |ui| {
                 for (gi, (group, kinds)) in Kind::GROUPS.iter().enumerate() {
                     if gi > 0 {
                         ui.add_space(4.0);
                     }
                     ui.label(RichText::new(t(group)).size(11.0).color(p.fg3));
                     for k in *kinds {
-                        ui.selectable_value(&mut c.kind, *k, k.label());
+                        ui.selectable_value(&mut c.kind, *k, k.label_in(loc));
                     }
                 }
             });
@@ -1827,13 +2125,13 @@ impl State {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            params_ui(ui, p, c, i);
+            params_ui(ui, p, c, i, loc);
             cap(ui, p, t("Rỗng"));
             ui.add_sized([62.0, 30.0], egui::DragValue::new(&mut c.nulls).range(0..=100).suffix(" %")).on_hover_text(t("Tỉ lệ ô để trống (null)"));
         });
         if errs.is_empty() {
             // A live sample of the column, from the current seed.
-            if let Ok(g) = compile_kind(c) {
+            if let Ok(g) = compile_kind_in(c, loc) {
                 let mut rng = Rng::new(lane_seed(seed, 0, i as u64));
                 let mut pr = Rng::new(lane_seed(seed, 0, u64::MAX));
                 let who = person(&mut pr);
@@ -1905,7 +2203,7 @@ impl State {
             if self.job.is_some() {
                 kit::loading(ui, p, t("Đang tạo dữ liệu…"));
             } else {
-                let help = if compile(&self.saved.current.columns).is_err() { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") } else { t("Bấm Tạo dữ liệu (Ctrl+Enter) để xem kết quả.") };
+                let help = if compile_in(&self.saved.current.columns, self.saved.current.locale).is_err() { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") } else { t("Bấm Tạo dữ liệu (Ctrl+Enter) để xem kết quả.") };
                 kit::empty_state(ui, p, "table", RichText::new(t("Chưa có dữ liệu")).size(15.0).color(p.fg), help, |_| {});
             }
             return;
@@ -1929,7 +2227,8 @@ impl State {
 }
 
 /// The parameters of a column, by kind.
-fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize) {
+fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Locale) {
+    let en = loc == Locale::En;
     match c.kind {
         Kind::NameVi => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Họ và tên"), t("Chỉ tên"), t("Chỉ họ")], 110.0);
@@ -1941,8 +2240,14 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize) {
             combo(ui, ("tb-fake-o", i), &mut c.option, &["example.com", "example.org", t("Cả hai")], 120.0);
             ui.checkbox(&mut c.unique, t("Không trùng")).on_hover_text(t("Thêm số thứ tự dòng vào email để mọi email đều khác nhau"));
         }
+        Kind::PhoneVn if en => {
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["(212) 555-0147", "212-555-0147", "+1 212 555 0147"], 140.0);
+        }
         Kind::PhoneVn => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &["0912345678", "0912 345 678", "+84 912 345 678"], 140.0);
+        }
+        Kind::AddressVn if en => {
+            combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Đầy đủ"), t("Số nhà, đường"), t("Thành phố"), t("Bang"), t("Mã ZIP")], 140.0);
         }
         Kind::AddressVn => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Đầy đủ"), t("Số nhà, đường"), t("Phường / xã"), t("Quận / huyện"), t("Tỉnh / thành phố")], 140.0);
@@ -2003,6 +2308,7 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize) {
         }
         Kind::Company | Kind::Uuid | Kind::Url => {
             let help = match c.kind {
+                Kind::Company if en => t("Tên công ty kiểu Mỹ (hư cấu)"),
                 Kind::Company => t("Tên công ty Việt Nam"),
                 Kind::Uuid => t("UUID phiên bản 4"),
                 _ => t("Chỉ dùng tên miền example.com / .org / .net"),
@@ -2484,5 +2790,72 @@ mod tests {
         assert_eq!(g.rows, 20_000);
         let v: serde_json::Value = serde_json::from_str(&g.text).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 20_000);
+    }
+
+    #[test]
+    fn us_locale_phones_addresses_and_companies() {
+        let mut r = Rng::new(3);
+        for _ in 0..200 {
+            let a = phone_us(&mut r, 0);
+            assert!(a.len() == 14 && a.starts_with('(') && a[5..].starts_with(" 555-01"), "{a}");
+            let b = phone_us(&mut r, 1);
+            assert!(b.len() == 12 && b[3..].starts_with("-555-01"), "{b}");
+            let c = phone_us(&mut r, 2);
+            assert!(c.starts_with("+1 ") && c.contains(" 555 01"), "{c}");
+            // Full addresses end with the state and a ZIP of that city.
+            let full = address_us(&mut r, 0);
+            let (rest, zip) = full.rsplit_once(' ').unwrap();
+            assert!(zip.len() == 5 && zip.bytes().all(|b| b.is_ascii_digit()), "{full}");
+            assert!(US_PLACES.iter().any(|(city, st, z3)| rest.ends_with(&format!("{city}, {st}")) && zip.starts_with(z3)), "{full}");
+            let st = address_us(&mut r, 3);
+            assert!(US_PLACES.iter().any(|(_, s, _)| st == *s));
+            assert_eq!(address_us(&mut r, 4).len(), 5);
+        }
+        let cols = vec![Column::new("phone", Kind::PhoneVn), Column::new("addr", Kind::AddressVn), Column::new("co", Kind::Company), Column::new("n", Kind::Int)];
+        let vi = compile_in(&cols, Locale::Vi).unwrap();
+        let en = compile_in(&cols, Locale::En).unwrap();
+        assert_eq!(vi.gens[0], Gen::Phone(0));
+        assert_eq!(en.gens[..3], [Gen::PhoneUs(0), Gen::AddressUs(0), Gen::CompanyUs]);
+        // The other columns do not change with the locale, and a run is reproducible.
+        for row in 0..10 {
+            assert_eq!(row_values(&vi, 9, row)[3], row_values(&en, 9, row)[3]);
+            assert_eq!(row_values(&en, 9, row), row_values(&en, 9, row));
+        }
+        let Val::Str(co) = &row_values(&en, 1, 0)[2] else { panic!() };
+        assert!(US_CO_KINDS.iter().any(|k| co.ends_with(k)), "{co}");
+        assert_eq!(Kind::PhoneVn.label_in(Locale::Vi), Kind::PhoneVn.label());
+        assert_ne!(Kind::PhoneVn.label_in(Locale::En), Kind::PhoneVn.label());
+        assert_eq!(Kind::Int.label_in(Locale::En), Kind::Int.label());
+        // Settings from before the locale read as Vietnamese.
+        let old: Config = serde_json::from_str("{\"rows\": 5}").unwrap();
+        assert_eq!(old.locale, Locale::Vi);
+    }
+
+    #[test]
+    fn column_set_files_round_trip_and_merge() {
+        let sets = vec![NamedSet { name: "users".into(), columns: preset(0).1 }, NamedSet { name: "orders".into(), columns: preset(1).1 }];
+        let text = templates_json(&sets);
+        assert_eq!(parse_templates(&text).unwrap(), sets);
+        // One set, a list of sets, a settings file.
+        let one = serde_json::to_string(&sets[0]).unwrap();
+        assert_eq!(parse_templates(&one).unwrap(), vec![sets[0].clone()]);
+        let list = serde_json::to_string(&sets).unwrap();
+        assert_eq!(parse_templates(&list).unwrap().len(), 2);
+        let saved = Saved { sets: sets.clone(), ..Saved::default() };
+        assert_eq!(parse_templates(&format!("\u{feff}{}", serde_json::to_string(&saved).unwrap())).unwrap(), sets);
+        // Nameless or empty sets are left out; nothing usable is an error.
+        assert_eq!(parse_templates("[{\"name\":\" x \",\"columns\":[{\"name\":\"a\",\"kind\":\"uuid\",\"nulls\":250}]},{\"name\":\"\",\"columns\":[{}]},{\"name\":\"e\"}]").unwrap().len(), 1);
+        let x = &parse_templates("{\"name\":\" x \",\"columns\":[{\"name\":\"a\",\"kind\":\"uuid\",\"nulls\":250}]}").unwrap()[0];
+        assert_eq!((x.name.as_str(), x.columns[0].nulls, x.columns[0].kind), ("x", 100, Kind::Uuid));
+        assert!(parse_templates("[]").is_err());
+        assert!(parse_templates("42").is_err());
+        assert!(parse_templates("{oops").is_err());
+        // Merging replaces a set of the same name (any case) and adds the others.
+        let mut mine = vec![NamedSet { name: "USERS".into(), columns: vec![Column::new("id", Kind::Seq)] }, NamedSet { name: "keep".into(), columns: vec![Column::new("k", Kind::Int)] }];
+        assert_eq!(merge_sets(&mut mine, &sets), 2);
+        assert_eq!(mine.len(), 3);
+        assert_eq!(mine[0].columns, sets[0].columns);
+        assert_eq!(mine[1].name, "keep");
+        assert_eq!(mine[2].name, "orders");
     }
 }
