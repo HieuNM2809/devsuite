@@ -218,7 +218,8 @@ fn hex(c: &str) -> Option<[u8; 4]> {
     match c.len() {
         6 | 8 => Some([v(0)?, v(2)?, v(4)?, 255]),
         3 => {
-            let d = |i: usize| u8::from_str_radix(&c[i..i + 1].repeat(2), 16).ok();
+            // `get`, not `[i..i + 1]`: three bytes may be one multi-byte char plus one ("é1").
+            let d = |i: usize| u8::from_str_radix(&c.get(i..i + 1)?.repeat(2), 16).ok();
             Some([d(0)?, d(1)?, d(2)?, 255])
         }
         _ => None,
@@ -231,7 +232,9 @@ fn loose_json(s: &str) -> Option<Value> {
         return Some(v);
     }
     let fixed = s.replace('\'', "\"");
-    let re = regex::Regex::new(r#"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:"#).ok()?;
+    // Compiled once: the Config tab checks its text on every frame.
+    static BARE_KEY: OnceLock<regex::Regex> = OnceLock::new();
+    let re = BARE_KEY.get_or_init(|| regex::Regex::new(r#"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:"#).unwrap());
     serde_json::from_str(&re.replace_all(&fixed, "$1\"$2\":")).ok()
 }
 
@@ -984,6 +987,11 @@ fn error_line(e: &str) -> Option<usize> {
 const ZOOM_MIN: f32 = 0.1;
 const ZOOM_MAX: f32 = 4.0;
 
+/// One step of the zoom buttons and keys: ×1.2 in or out, within ZOOM_MIN..=ZOOM_MAX.
+fn zoom_step(z: f32, zoom_in: bool) -> f32 {
+    (if zoom_in { z * 1.2 } else { z / 1.2 }).clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
 /// The pan after zooming from `z0` to `z1` so that the diagram point under `at` stays put; the
 /// diagram's center is at `base + pan`.
 fn zoom_pan(pan: egui::Vec2, base: egui::Pos2, z0: f32, z1: f32, at: egui::Pos2) -> egui::Vec2 {
@@ -1212,6 +1220,57 @@ pub struct Mermaid {
     outline_cache: Option<(String, Vec<OutlineItem>)>,
     /// The outline row under the pointer: its shapes are outlined in the diagram.
     outline_hover: Option<usize>,
+    /// A question waiting for an answer (unsaved changes, clear history, file changed on disk).
+    confirm: Option<Confirm>,
+    /// The file's modified time when it was last opened or saved here (None: not known).
+    disk_mtime: Option<std::time::SystemTime>,
+}
+
+/// What replaces the text once the user agrees.
+enum Pending {
+    /// (text, starts an untitled diagram)
+    Code(String, bool),
+    Open(PathBuf),
+}
+
+/// The questions the editor asks before doing something that cannot be undone.
+enum Confirm {
+    /// The open file has unsaved changes and something would replace the text.
+    Replace(Pending),
+    /// Clear the unpinned versions.
+    ClearHistory,
+    /// Save over a file that changed on disk since it was opened or saved here.
+    Overwrite(PathBuf),
+}
+
+/// True when the file's time on disk is known to differ from the one seen at open/save.
+fn changed_on_disk(known: Option<std::time::SystemTime>, now: Option<std::time::SystemTime>) -> bool {
+    matches!((known, now), (Some(a), Some(b)) if a != b)
+}
+
+fn mtime(p: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Reads a saved-state file. One that exists but does not parse is copied to `<name>.bad-<ms>`
+/// (when `backup`) before the empty default is used, so the next save cannot wipe what it held;
+/// the copy's path comes back with the value.
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, backup: bool) -> (T, Option<PathBuf>) {
+    let Ok(text) = std::fs::read_to_string(path) else { return (T::default(), None) };
+    let body = text.trim_start_matches('\u{feff}');
+    if body.trim().is_empty() {
+        return (T::default(), None);
+    }
+    match serde_json::from_str(body) {
+        Ok(v) => (v, None),
+        Err(_) if backup => {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+            (T::default(), std::fs::copy(path, &bak).ok().map(|_| bak))
+        }
+        Err(_) => (T::default(), None),
+    }
 }
 
 /// An open completion list: the matches, the highlighted one, and the text it replaces
@@ -1232,10 +1291,12 @@ impl CompState {
 
 impl Mermaid {
     pub fn new() -> Self {
-        let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        let (s, bad_saved): (Saved, _) = load_json(&saved_path(), !shot_mode());
         let code = if s.code.trim().is_empty() { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
-        let history: Vec<Snap> = std::fs::read_to_string(history_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let (history, bad_hist): (Vec<Snap>, _) = load_json(&history_path(), !shot_mode());
+        // A broken file was copied aside: say where.
+        let status = bad_saved.or(bad_hist).map(|b| (crate::i18n::tf(format!("Không đọc được dữ liệu đã lưu, bản gốc giữ ở {}", b.display())), true));
         // Test switches: DEVSUITE_NATIVE_MERMAID_THEME / _SIDE.
         let theme = std::env::var("DEVSUITE_NATIVE_MERMAID_THEME").ok().or(s.theme).unwrap_or_else(|| "auto".into());
         let side = match std::env::var("DEVSUITE_NATIVE_MERMAID_SIDE").as_deref() {
@@ -1262,7 +1323,7 @@ impl Mermaid {
             zoom: 1.0,
             fit: true,
             look: None,
-            status: None,
+            status,
             status_at: None,
             dialog: None,
             pan: egui::Vec2::ZERO,
@@ -1287,6 +1348,8 @@ impl Mermaid {
             outline_q: String::new(),
             outline_cache: None,
             outline_hover: None,
+            confirm: None,
+            disk_mtime: None,
             render_ms: 0,
             force: false,
             hits: vec![],
@@ -1477,21 +1540,50 @@ impl Mermaid {
     /// Replaces the text with a sample (command palette); the old text goes into the history.
     pub fn use_template(&mut self, name: &str) {
         if let Some(x) = TEMPLATES.iter().find(|t| t.0 == name) {
-            self.set_code(tpl_text(x), true);
+            self.request(Pending::Code(tpl_text(x).to_string(), true));
         }
     }
 
-    /// Opens a .mmd file (from Code or OneDrive).
+    /// Opens a .mmd file (from Code or OneDrive); asks first when the open file has unsaved changes.
     pub fn open_file(&mut self, p: PathBuf) {
+        self.request(Pending::Open(p));
+    }
+
+    /// Replaces the text, after asking when the open file has unsaved changes.
+    fn request(&mut self, what: Pending) {
+        if self.dirty && self.path.is_some() {
+            self.confirm = Some(Confirm::Replace(what));
+        } else {
+            self.apply(what);
+        }
+    }
+
+    fn apply(&mut self, what: Pending) {
+        match what {
+            Pending::Code(c, as_new) => {
+                self.set_code(&c, as_new);
+                if as_new {
+                    self.disk_mtime = None;
+                }
+            }
+            Pending::Open(p) => self.load_file(p),
+        }
+    }
+
+    fn load_file(&mut self, p: PathBuf) {
         match std::fs::read_to_string(&p) {
             Ok(t) => {
                 self.set_code(&t, false);
                 push_recent(&mut self.recent, p.clone());
+                self.disk_mtime = mtime(&p);
                 self.path = Some(p);
                 self.dirty = false;
                 self.persist();
             }
-            Err(e) => self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true)),
+            Err(e) => {
+                self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true));
+                self.status_at = None;
+            }
         }
     }
 
@@ -1499,11 +1591,23 @@ impl Mermaid {
         self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "diagram".into())
     }
 
+    /// Saves to `p`; asks first when `p` is the open file and it changed on disk meanwhile.
     fn save_to(&mut self, p: PathBuf) {
-        match std::fs::write(&p, &self.code) {
+        if self.path.as_ref() == Some(&p) && changed_on_disk(self.disk_mtime, mtime(&p)) {
+            self.confirm = Some(Confirm::Overwrite(p));
+            return;
+        }
+        self.write_file(p);
+    }
+
+    /// Writes the text to `p` (whole or not at all: a temp file renamed over it).
+    fn write_file(&mut self, p: PathBuf) {
+        match crate::theme::write_atomic(&p, &self.code) {
             Ok(()) => {
                 self.status = Some((crate::i18n::tf(format!("Đã lưu {}", p.display())), false));
+                self.status_at = None;
                 push_recent(&mut self.recent, p.clone());
+                self.disk_mtime = mtime(&p);
                 self.path = Some(p);
                 self.dirty = false;
                 self.snapshot(false);
@@ -1550,10 +1654,11 @@ impl Mermaid {
         match kind {
             "open" => self.open_file(p),
             "svg" => {
-                self.status = Some(match std::fs::write(&p, self.export_svg()) {
+                self.status = Some(match crate::theme::write_atomic(&p, &self.export_svg()) {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
-                })
+                });
+                self.status_at = None;
             }
             "png" => {
                 let r = pixmap(&self.export_svg(), self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
@@ -1561,6 +1666,7 @@ impl Mermaid {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 });
+                self.status_at = None;
             }
             _ => self.save_to(p),
         }
@@ -1670,8 +1776,18 @@ impl Mermaid {
         let ppp = ctx.pixels_per_point();
         let dark = p.dark;
         let look = Look { dark, bg: [p.bg.r(), p.bg.g(), p.bg.b()], theme: self.theme.clone(), config: self.config.clone(), transparent: false };
-        // Results from the worker.
-        if let Some(j) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+        // Results from the worker. One that died without an answer (a panic in the layout or the
+        // rasterizer) must not leave "Đang vẽ…" up and zoom re-rendering blocked for good.
+        let got = match self.rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(j)) => Some(j),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.rx = None;
+                self.error = Some(t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string());
+                None
+            }
+            _ => None,
+        };
+        if let Some(j) = got {
             if j.seq == self.seq {
                 self.rx = None;
                 self.render_ms = j.ms;
@@ -1694,7 +1810,12 @@ impl Mermaid {
                 }
             }
         }
-        if let Some(r) = self.ai_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+        let ai = match self.ai_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(Err(t("AI dừng giữa chừng, không có kết quả").to_string())),
+            _ => None,
+        };
+        if let Some(r) = ai {
             self.ai_rx = None;
             match r {
                 Ok(code) => {
@@ -1714,11 +1835,16 @@ impl Mermaid {
         if self.ai_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        if let Some((kind, path)) = self.dialog.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.dialog = None;
-            if let Some(path) = path {
-                self.dialog_done(kind, path);
+        match self.dialog.as_ref().map(|r| r.try_recv()) {
+            Some(Ok((kind, path))) => {
+                self.dialog = None;
+                if let Some(path) = path {
+                    self.dialog_done(kind, path);
+                }
             }
+            // The dialog thread died: let the next Open/Save ask again.
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.dialog = None,
+            _ => {}
         }
         if self.look.as_ref() != Some(&look) {
             self.look = Some(look.clone());
@@ -1742,14 +1868,14 @@ impl Mermaid {
             self.tex_scale = (self.zoom * ppp).clamp(0.25, 4.0);
             self.render(&ctx, &look, self.tex_scale);
         }
-        if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+        if self.confirm.is_none() && ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
             match self.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.ask("save", format!("{}.mmd", self.base_name())),
             }
         }
         let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        let (save_as, export_png, outline_key, full) = ui.input_mut(|i| (i.consume_key(cs, egui::Key::S), i.consume_key(cs, egui::Key::E), i.consume_key(cs, egui::Key::O), i.consume_key(egui::Modifiers::NONE, egui::Key::F11)));
+        let (save_as, export_png, outline_key, full) = if self.confirm.is_some() { (false, false, false, false) } else { ui.input_mut(|i| (i.consume_key(cs, egui::Key::S), i.consume_key(cs, egui::Key::E), i.consume_key(cs, egui::Key::O), i.consume_key(egui::Modifiers::NONE, egui::Key::F11))) };
         if save_as {
             self.ask("save", format!("{}.mmd", self.base_name()));
         }
@@ -1806,6 +1932,7 @@ impl Mermaid {
         }
         self.preview_ui(ui, p, &ctx, pv_rect, ppp);
         self.ai_ui(&ctx, p);
+        self.confirm_ui(&ctx, p);
     }
 
     fn ai_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -1874,6 +2001,89 @@ impl Mermaid {
         }
     }
 
+    /// The open question as a modal: unsaved changes, clearing the history, a file changed on disk.
+    fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        #[derive(PartialEq)]
+        enum Answer {
+            Wait,
+            Yes,
+            Alt,
+            Cancel,
+        }
+        let Some(c) = self.confirm.as_ref() else { return };
+        let name = self.path.as_ref().and_then(|x| x.file_name()).map_or_else(|| "Untitled.mmd".to_string(), |s| s.to_string_lossy().into_owned());
+        let unpinned = self.history.iter().filter(|s| !s.pinned).count();
+        let (title, body) = match c {
+            Confirm::Replace(_) => (t("Có thay đổi chưa lưu"), crate::i18n::tf(format!("{name} có thay đổi chưa lưu. Nếu bỏ qua, nội dung hiện tại vẫn nằm trong Lịch sử."))),
+            Confirm::ClearHistory => (t("Xoá lịch sử?"), crate::i18n::tf(format!("Xoá {unpinned} phiên bản chưa ghim? Không hoàn tác được."))),
+            Confirm::Overwrite(_) => (t("File đã bị sửa bên ngoài"), crate::i18n::tf(format!("{name} đã thay đổi trên đĩa kể từ lần mở hoặc lưu trước. Ghi đè bằng nội dung đang soạn?"))),
+        };
+        let mut a = Answer::Wait;
+        let r = egui::Modal::new(egui::Id::NULL.with("mm-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            ui.add_space(6.0);
+            ui.label(RichText::new(body).size(13.0).color(p.fg2));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                match c {
+                    Confirm::Replace(_) => {
+                        if kit::primary_btn(ui, p, "save", t("Lưu rồi tiếp tục")).clicked() {
+                            a = Answer::Yes;
+                        }
+                        if kit::btn(ui, p, "", t("Bỏ thay đổi")).clicked() {
+                            a = Answer::Alt;
+                        }
+                    }
+                    Confirm::ClearHistory => {
+                        if kit::danger_btn(ui, p, "", t("Xoá")).clicked() {
+                            a = Answer::Yes;
+                        }
+                    }
+                    Confirm::Overwrite(_) => {
+                        if kit::danger_btn(ui, p, "", t("Ghi đè")).clicked() {
+                            a = Answer::Yes;
+                        }
+                        if kit::btn(ui, p, "", t("Mở lại từ đĩa")).on_hover_text(t("Bỏ nội dung đang soạn (vẫn nằm trong Lịch sử) và đọc lại file")).clicked() {
+                            a = Answer::Alt;
+                        }
+                    }
+                }
+                if kit::btn(ui, p, "", t("Huỷ")).on_hover_text("Esc").clicked() {
+                    a = Answer::Cancel;
+                }
+            });
+        });
+        if a == Answer::Wait {
+            if r.should_close() {
+                self.confirm = None;
+            }
+            return;
+        }
+        let Some(c) = self.confirm.take() else { return };
+        match (c, a) {
+            (Confirm::Replace(what), Answer::Yes) => {
+                if let Some(path) = self.path.clone() {
+                    self.save_to(path);
+                }
+                // Not saved (an error, or the file changed on disk and that is asked now): stop here.
+                if !self.dirty {
+                    self.apply(what);
+                }
+            }
+            (Confirm::Replace(what), Answer::Alt) => self.apply(what),
+            (Confirm::ClearHistory, Answer::Yes) => {
+                self.history.retain(|s| s.pinned);
+                self.save_history();
+                self.note(t("Đã xoá lịch sử (giữ bản đã ghim)"));
+            }
+            (Confirm::Overwrite(path), Answer::Yes) => self.write_file(path),
+            (Confirm::Overwrite(path), Answer::Alt) => self.load_file(path),
+            _ => {}
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1934,7 +2144,7 @@ impl Mermaid {
                 });
                 if let Some(c) = pick {
                     self.tpl_q.clear();
-                    self.set_code(c, true);
+                    self.request(Pending::Code(c.to_string(), true));
                 }
                 if kit::tb_btn(ui, p, "ai-claude", t("AI"), true).on_hover_text(t("Tạo hoặc sửa sơ đồ bằng Claude")).clicked() {
                     self.ai_open = true;
@@ -1970,7 +2180,7 @@ impl Mermaid {
                 }
                 kit::tb_sep(ui, p);
                 if kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
-                    self.set_code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }, true);
+                    self.request(Pending::Code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }.to_string(), true));
                 }
                 if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
@@ -2098,6 +2308,11 @@ impl Mermaid {
                         if ui.button(t("Copy Markdown")).on_hover_text("```mermaid … ```").clicked() {
                             ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
                             self.note(t("Đã copy Markdown"));
+                            ui.close();
+                        }
+                        if ui.button(t("Copy mã Mermaid")).clicked() {
+                            ctx.copy_text(self.code.clone());
+                            self.note(t("Đã copy mã"));
                             ui.close();
                         }
                         ui.separator();
@@ -2548,10 +2763,12 @@ impl Mermaid {
         if all {
             let (code, n) = replace_every(&self.code, &f.q, &f.with, f.case);
             if n > 0 {
+                // The text before goes into the history: Ctrl+Z does not undo this.
+                self.snapshot(false);
                 self.code = code;
                 f.cur = 0;
                 edited = true;
-                self.note(crate::i18n::tf(format!("Đã thay {n} chỗ")));
+                self.note(crate::i18n::tf(format!("Đã thay {n} chỗ (bản trước nằm trong Lịch sử)")));
             }
         }
         if edited {
@@ -2616,9 +2833,8 @@ impl Mermaid {
                     self.note(t("Đã lưu phiên bản"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.history.is_empty() && kit::btn(ui, p, "", t("Xoá hết (trừ đã ghim)")).clicked() {
-                        self.history.retain(|s| s.pinned);
-                        self.save_history();
+                    if self.history.iter().any(|s| !s.pinned) && kit::btn(ui, p, "", t("Xoá hết (trừ đã ghim)")).clicked() {
+                        self.confirm = Some(Confirm::ClearHistory);
                     }
                 });
             });
@@ -2772,6 +2988,28 @@ impl Mermaid {
             self.fit = true;
             self.pan = egui::Vec2::ZERO;
         }
+        // + / − / 0 (fit) / 1 (1:1) while no text box has the keyboard, like an image viewer.
+        if self.natural.x > 0.0 && self.confirm.is_none() && !self.ai_open && ctx.memory(|m| m.focused().is_none()) {
+            let none = egui::Modifiers::NONE;
+            let (zin, zout, fit, one) = ui.input_mut(|i| {
+                (i.consume_key(none, egui::Key::Plus) || i.consume_key(none, egui::Key::Equals), i.consume_key(none, egui::Key::Minus), i.consume_key(none, egui::Key::Num0), i.consume_key(none, egui::Key::Num1))
+            });
+            if zin || zout {
+                let z1 = zoom_step(self.zoom, zin);
+                self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
+                self.zoom = z1;
+                self.fit = false;
+            }
+            if fit {
+                self.fit = true;
+                self.pan = egui::Vec2::ZERO;
+            }
+            if one {
+                self.zoom = 1.0;
+                self.fit = false;
+                self.pan = egui::Vec2::ZERO;
+            }
+        }
         resp.context_menu(|ui| {
             let has = !self.svg.is_empty();
             if ui.add_enabled(has, egui::Button::new(t("Copy ảnh PNG"))).clicked() {
@@ -2800,7 +3038,8 @@ impl Mermaid {
         });
         // Keep the pixels sharp at the current zoom.
         let want = (self.zoom * ppp).clamp(0.25, 4.0);
-        if self.rx.is_none() && self.changed_at.is_none() && !(0.9..=1.12).contains(&(want / self.tex_scale)) {
+        // With auto render off, edits waiting for "Vẽ" must not keep the zoomed picture blurry.
+        if self.rx.is_none() && (self.changed_at.is_none() || self.manual) && !(0.9..=1.12).contains(&(want / self.tex_scale)) {
             self.reraster(ctx, want);
         }
         if let Some(tex) = &self.tex {
@@ -2855,14 +3094,14 @@ impl Mermaid {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let flat = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).frame(false).min_size(egui::vec2(28.0, 26.0));
                     if ui.add(flat("−")).on_hover_text(t("Thu nhỏ (Ctrl+lăn chuột)")).clicked() {
-                        let z1 = (self.zoom / 1.2).max(ZOOM_MIN);
+                        let z1 = zoom_step(self.zoom, false);
                         self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
                         self.zoom = z1;
                         self.fit = false;
                     }
                     ui.add_sized([46.0, 26.0], egui::Label::new(RichText::new(format!("{}%", (self.zoom * 100.0).round())).size(12.5).color(p.fg2)));
                     if ui.add(flat("+")).on_hover_text(t("Phóng to (Ctrl+lăn chuột)")).clicked() {
-                        let z1 = (self.zoom * 1.2).min(ZOOM_MAX);
+                        let z1 = zoom_step(self.zoom, true);
                         self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
                         self.zoom = z1;
                         self.fit = false;
@@ -2956,7 +3195,7 @@ impl Mermaid {
 fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
-    let rows: [(&str, &str); 12] = [
+    let rows: [(&str, &str); 14] = [
         ("Ctrl+Enter", t("Vẽ lại ngay")),
         ("Ctrl+S", t("Lưu")),
         ("Ctrl+Shift+S", t("Lưu thành")),
@@ -2967,6 +3206,8 @@ fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
         ("Ctrl+Shift+O", t("Dàn ý (bật/tắt)")),
         ("F11", t("Toàn màn hình (Esc để thoát)")),
         ("Ctrl+lăn chuột", t("Phóng to / thu nhỏ")),
+        ("+ / −", t("Phóng to / thu nhỏ (khi không gõ chữ)")),
+        ("0 / 1", t("Vừa khung / kích thước thật")),
         ("Nhấp đúp", t("Vừa khung")),
         ("Nhấp vào hình", t("Đến dòng của hình đó")),
     ];
@@ -4512,5 +4753,63 @@ mod tests {
             let at = r.min + pt.to_vec2() * zoom;
             assert!((at - center).length() < 1e-3, "{pt:?}");
         }
+    }
+
+    #[test]
+    fn hex_and_loose_json_take_odd_input() {
+        assert_eq!(hex("#abc"), Some([0xaa, 0xbb, 0xcc, 255]));
+        assert_eq!(hex("#1a2b3c"), Some([0x1a, 0x2b, 0x3c, 255]));
+        // Three bytes that are not three chars must not panic on a char boundary.
+        assert_eq!(hex("é1"), None);
+        assert_eq!(hex("#éa"), None);
+        assert_eq!(hex("#1é"), None);
+        assert_eq!(hex("#ééé"), None);
+        assert_eq!(hex("zzz"), None);
+        assert_eq!(loose_json("{theme: 'dark'}").and_then(|v| v["theme"].as_str().map(str::to_string)).as_deref(), Some("dark"));
+        assert!(loose_json("{theme: ").is_none());
+    }
+
+    #[test]
+    fn disk_change_is_only_seen_when_both_times_are_known() {
+        let a = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let b = std::time::UNIX_EPOCH + Duration::from_secs(200);
+        assert!(!changed_on_disk(Some(a), Some(a)));
+        assert!(changed_on_disk(Some(a), Some(b)));
+        assert!(!changed_on_disk(None, Some(b)));
+        assert!(!changed_on_disk(Some(a), None));
+    }
+
+    #[test]
+    fn zoom_steps_stay_in_range() {
+        assert!((zoom_step(1.0, true) - 1.2).abs() < 1e-6);
+        assert!((zoom_step(1.2, false) - 1.0).abs() < 1e-6);
+        assert_eq!(zoom_step(ZOOM_MAX, true), ZOOM_MAX);
+        assert_eq!(zoom_step(ZOOM_MIN, false), ZOOM_MIN);
+    }
+
+    #[test]
+    fn broken_saved_files_are_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("mm-load-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing and blank: the default, nothing copied.
+        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("none.json"), true);
+        assert!(v.is_empty() && bak.is_none());
+        std::fs::write(dir.join("blank.json"), "  \n").unwrap();
+        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("blank.json"), true);
+        assert!(v.is_empty() && bak.is_none());
+        // Good, with a BOM.
+        std::fs::write(dir.join("ok.json"), "\u{feff}[{\"at\":1,\"code\":\"pie\"}]").unwrap();
+        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("ok.json"), true);
+        assert_eq!((v.len(), bak), (1, None));
+        // Broken: copied aside with its bytes, unless backups are off.
+        std::fs::write(dir.join("bad.json"), "[{\"at\":1,\"code\":\"pi").unwrap();
+        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("bad.json"), false);
+        assert!(v.is_empty() && bak.is_none());
+        let (v, bak): (Vec<Snap>, _) = load_json(&dir.join("bad.json"), true);
+        assert!(v.is_empty());
+        let bak = bak.expect("a copy");
+        assert!(bak.file_name().unwrap().to_string_lossy().starts_with("bad.json.bad-"));
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "[{\"at\":1,\"code\":\"pi");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
