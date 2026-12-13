@@ -1016,7 +1016,7 @@ impl OneDrive {
                 pill(ui, txt, fg, bg);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
-                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V copy, cắt, dán · Ctrl+Shift+C copy đường dẫn · Ctrl+F lọc · gõ tên để nhảy tới"));
+                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V copy, cắt, dán · Ctrl+Shift+C copy đường dẫn · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
         });
         if let Some(path) = rq.goto.take() {
             let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
@@ -1527,6 +1527,8 @@ impl OneDrive {
             }
         });
         ui.add_space(6.0);
+        // Taken now: left set, it would repaint every frame while the grid is empty.
+        let reveal = std::mem::take(&mut self.reveal);
         if shown.is_empty() {
             self.cols = 1;
             return;
@@ -1540,7 +1542,7 @@ impl OneDrive {
         let searching = self.search.is_some();
         let base = self.cwd.clone().unwrap_or_default();
         let mut sa = egui::ScrollArea::vertical().id_salt("od-grid").auto_shrink(false).max_height(h);
-        if std::mem::take(&mut self.reveal) {
+        if reveal {
             if let Some(off) = focus_idx.and_then(|i| reveal_offset(i / cols, stride, TILE_H, self.grid_scroll, self.grid_view_h)) {
                 sa = sa.vertical_scroll_offset(off);
             }
@@ -2010,6 +2012,10 @@ impl OneDrive {
             } else if !self.selected.is_empty() {
                 self.selected.clear();
                 self.anchor = None;
+            } else if self.clip.as_ref().is_some_and(|c| c.cut) {
+                // As in Explorer: Esc ends a cut (the items are no longer dimmed).
+                self.clip = None;
+                crate::kit::toast(&ctx, crate::kit::Kind::Info, crate::i18n::t("Đã huỷ cắt"));
             } else {
                 self.filter.clear();
             }
@@ -2497,8 +2503,17 @@ fn fmt_time(secs: u64) -> String {
     }
 }
 
+/// The same path as Windows sees it: case ignored (Vietnamese letters too, as `inside` does),
+/// `/` as `\`, a trailing `\` ignored.
 fn eq_ci(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+        return true;
+    }
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
+        s.trim_end_matches('\\').to_string()
+    };
+    norm(a) == norm(b)
 }
 fn starts_with_ci(p: &Path, root: &Path) -> bool {
     p.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase())
@@ -2959,7 +2974,8 @@ impl OneDrive {
         let result = match &target {
             Some(old) => {
                 let new = old.with_file_name(&name);
-                if new.exists() && !new.to_string_lossy().eq_ignore_ascii_case(&old.to_string_lossy()) {
+                // A change of case only ("bao cao" to "Bao cao", "đ" to "Đ") is the same item.
+                if new.symlink_metadata().is_ok() && !eq_ci(&new, old) {
                     Err(crate::i18n::tf(format!("{name} đã tồn tại")))
                 } else {
                     std::fs::rename(old, &new).map_err(|e| e.to_string())
@@ -3582,10 +3598,15 @@ fn paste_sources(text: Option<&str>, clip: Option<&Clip>) -> Option<(Vec<PathBuf
             return Some((c.paths.clone(), c.cut));
         }
     }
-    if !lines.is_empty() && lines.iter().all(|l| full_path(l)) {
+    // Plain full paths only: "..\" or ".\" could name a pasted item's own folder under another
+    // spelling (copied onto itself, then the "original" recycled).
+    let plain = |l: &&str| full_path(l) && !l.split('\\').any(|c| c == "." || c == "..");
+    if !lines.is_empty() && lines.iter().all(plain) {
         return Some((lines.iter().map(PathBuf::from).collect(), false));
     }
-    clip.map(|c| (c.paths.clone(), c.cut))
+    // Something else was copied since: a copy still pastes, a cut is over (as in Explorer), so
+    // a later Ctrl+V of unrelated text never moves the cut items.
+    clip.filter(|c| !c.cut).map(|c| (c.paths.clone(), false))
 }
 
 /// The name of a copy pasted into its own folder: "a - Copy.txt", then "a - Copy (2).txt"…
@@ -3602,7 +3623,11 @@ fn copy_name(name: &str, dir: bool, n: usize) -> String {
 /// never goes into itself. `conflict`: something of that name is there already.
 fn plan_paste(srcs: &[PathBuf], dest: &Path, cut: bool, probe: &dyn Fn(&Path) -> Option<bool>) -> Result<Vec<PasteItem>, String> {
     let mut out: Vec<PasteItem> = Vec::new();
-    for s in srcs {
+    for (i, s) in srcs.iter().enumerate() {
+        // The same item twice (two spellings of one path): once.
+        if srcs[..i].iter().any(|x| eq_ci(x, s)) {
+            continue;
+        }
         if eq_ci(s, dest) || inside(dest, s) {
             return Err(crate::i18n::tf(format!("Không dán được “{}” vào chính nó.", name_of(s))));
         }
@@ -3618,6 +3643,11 @@ fn plan_paste(srcs: &[PathBuf], dest: &Path, cut: bool, probe: &dyn Fn(&Path) ->
         } else {
             dest.join(&name)
         };
+        // Two items of one name from different folders: overwriting would replace the first
+        // with the second (and a cut first is then gone for good).
+        if !same && out.iter().any(|i| eq_ci(&i.dst, &dst)) {
+            return Err(crate::i18n::tf(format!("Có hai mục cùng tên “{name}”: dán từng mục một.")));
+        }
         let conflict = !same && taken(&dst, &out);
         out.push(PasteItem { src: s.clone(), dst, conflict });
     }
@@ -3644,6 +3674,42 @@ fn part_path(dst: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Creates a new part file for `dst`: `part_path(dst)`, or a numbered one when a file of that
+/// name is there (a user's file, or one left by a crash), never truncating anything.
+fn create_part(dst: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let first = part_path(dst);
+    for n in 1..100 {
+        let p = if n == 1 {
+            first.clone()
+        } else {
+            let mut s = first.as_os_str().to_os_string();
+            s.push(n.to_string());
+            PathBuf::from(s)
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, name_of(&first)))
+}
+
+/// The real path of `p` (links, junctions and 8.3 names resolved), or of its folder joined
+/// with its name when `p` is not there yet.
+fn real_path(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok().or_else(|| Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?)))
+}
+
+/// `dst` is `src` itself or inside it under another spelling (a short name, a junction): a
+/// paste would copy a folder into itself forever, or (a cut) recycle what it just merged into.
+fn same_or_inside(src: &Path, dst: &Path) -> bool {
+    match (real_path(src), real_path(dst)) {
+        (Some(a), Some(b)) => eq_ci(&a, &b) || inside(&b, &a),
+        _ => false,
+    }
+}
+
 fn stopped_err() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Interrupted, crate::i18n::t("đã dừng"))
 }
@@ -3652,11 +3718,10 @@ fn stopped_err() -> std::io::Error {
 /// a stopped copy never leaves half a file in place of the old one), keeping its modified time.
 fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
     use std::io::{Read, Write};
-    let part = part_path(dst);
+    let mut r = std::fs::File::open(src)?;
+    let (part, mut w) = create_part(dst)?;
     let res = (|| {
-        let mut r = std::fs::File::open(src)?;
         let mtime = r.metadata().ok().and_then(|m| m.modified().ok());
-        let mut w = std::fs::File::create(&part)?;
         let mut buf = vec![0u8; COPY_CHUNK];
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -3679,7 +3744,7 @@ fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBoo
         std::fs::rename(&part, dst)
     })();
     if res.is_err() {
-        // Only the part file this copy wrote.
+        // Only the part file this copy created (never one that was there).
         let _ = std::fs::remove_file(&part);
     }
     res
@@ -3747,7 +3812,13 @@ fn run_paste(items: &[PasteItem], cut: bool, overwrite: bool, prog: &Mutex<Paste
         if let Ok(mut g) = prog.lock() {
             g.current = name_of(&it.src);
         }
-        let r = if cut { move_item(it, prog, cancel) } else { copy_tree(&it.src, &it.dst, prog, cancel) };
+        let r = if same_or_inside(&it.src, &it.dst) {
+            Err(std::io::Error::other(crate::i18n::t("không dán được vào chính nó")))
+        } else if cut {
+            move_item(it, prog, cancel)
+        } else {
+            copy_tree(&it.src, &it.dst, prog, cancel)
+        };
         if let Ok(mut g) = prog.lock() {
             match r {
                 Ok(()) => g.items_done += 1,
@@ -4670,8 +4741,13 @@ mod tests {
         assert_eq!(paste_sources(None, Some(&clip)), Some((clip.paths.clone(), true)));
         // Other full paths: copied (never moved).
         assert_eq!(paste_sources(Some("\"C:\\od\\z.png\"\r\n"), Some(&clip)), Some((vec![PathBuf::from(r"C:\od\z.png")], false)));
-        // Text that is not paths: back to the clip, or nothing.
-        assert_eq!(paste_sources(Some("hello"), Some(&clip)), Some((clip.paths.clone(), true)));
+        // Text that is not paths: something else was copied since. A cut is over (never moved
+        // by a later Ctrl+V), a copy still pastes.
+        assert_eq!(paste_sources(Some("hello"), Some(&clip)), None);
+        let copy = Clip { cut: false, ..clip.clone() };
+        assert_eq!(paste_sources(Some("hello"), Some(&copy)), Some((copy.paths.clone(), false)));
+        // ".." spellings are not taken as paths.
+        assert_eq!(paste_sources(Some(r"C:\od\x\..\a.txt"), None), None);
         assert_eq!(paste_sources(Some("hello"), None), None);
         assert_eq!(paste_sources(Some("rel\\x.txt"), None), None);
         assert_eq!(paste_sources(None, None), None);
@@ -4695,9 +4771,11 @@ mod tests {
         let v = plan_paste(&[od.join("a.txt"), od.join("new")], &od.join("Docs"), false, &probe).unwrap();
         assert_eq!(v.iter().map(|i| i.conflict).collect::<Vec<_>>(), [true, false]);
         assert_eq!(v[1].dst, od.join("Docs").join("new"));
-        // Two items of the same name from different folders: the second conflicts with the first.
-        let v = plan_paste(&[od.join("x").join("n.md"), od.join("y").join("n.md")], &od.join("Docs"), false, &probe).unwrap();
-        assert_eq!(v.iter().map(|i| i.conflict).collect::<Vec<_>>(), [false, true]);
+        // Two items of the same name from different folders: refused (one would replace the other).
+        assert!(plan_paste(&[od.join("x").join("n.md"), od.join("y").join("n.md")], &od.join("Docs"), true, &probe).is_err());
+        // The same item twice (another spelling): pasted once.
+        let v = plan_paste(&[od.join("new"), PathBuf::from(r"c:\OD\NEW\")], &od.join("Docs"), false, &probe).unwrap();
+        assert_eq!(v.len(), 1);
         // Never a folder into itself or under itself.
         assert!(plan_paste(&[od.join("Docs")], &od.join("Docs"), false, &probe).is_err());
         assert!(plan_paste(&[od.join("Docs")], &od.join("docs").join("Sub"), true, &probe).is_err());
@@ -4757,6 +4835,22 @@ mod tests {
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
         assert!(!part_path(&dst.join("a.txt")).exists());
+        // A part file of that name that was there already is kept, not truncated or removed.
+        std::fs::write(part_path(&dst.join("c.txt")), "mine").unwrap();
+        copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("c.txt")).unwrap(), "bbb");
+        assert_eq!(std::fs::read_to_string(part_path(&dst.join("c.txt"))).unwrap(), "mine");
+        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(part_path(&dst.join("c.txt"))).unwrap(), "mine");
+        // Into itself under another spelling (resolved on disk): refused, the source kept.
+        assert!(same_or_inside(&src.join("sub"), &src.join(".").join("sub").join("x")));
+        assert!(!same_or_inside(&src.join("sub"), &dst.join("sub")));
+        let it = PasteItem { src: dst.join("sub"), dst: dst.join(".").join("sub"), conflict: true };
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&[it], true, true, &prog, &AtomicBool::new(false));
+        assert_eq!(prog.lock().unwrap().errors.len(), 1);
+        assert!(dst.join("sub").join("b.txt").exists());
         // A file never replaces a folder.
         assert!(copy_tree(&dst.join("a.txt"), &dst.join("sub"), &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).is_err());
         let _ = std::fs::remove_dir_all(&d);
