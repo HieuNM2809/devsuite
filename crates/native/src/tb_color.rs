@@ -1,7 +1,8 @@
 //! Toolbox page "Màu sắc": a colour picker (HSV square, hue and alpha strips), an input that reads
 //! hex / rgb() / hsl() / hsv() / oklch() / CSS names, every format with a copy button, a WCAG
-//! contrast checker with the nearest passing colour, a palette generator, saved swatches
-//! (native-tb-color.json) and a screen eyedropper that only reads the one pixel under the cursor.
+//! contrast checker with the nearest passing colour, a palette generator, a colour-blindness
+//! simulation of a palette, a CSS gradient builder, saved swatches (native-tb-color.json) and a
+//! screen eyedropper that only reads the one pixel under the cursor.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -691,6 +692,187 @@ pub fn export_text(fmt: ExportFmt, name: &str, entries: &[(String, Rgba)]) -> St
     s
 }
 
+// ---- colour-vision deficiency simulation ----
+
+/// A kind of colour blindness, simulated at full strength.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cvd {
+    /// No red cones (about 1 % of men).
+    Protan,
+    /// No green cones (the most common, about 5 % of men).
+    Deutan,
+    /// No blue cones (rare).
+    Tritan,
+    /// No colour at all: only lightness is seen.
+    Achroma,
+}
+
+impl Cvd {
+    pub const ALL: [Cvd; 4] = [Cvd::Protan, Cvd::Deutan, Cvd::Tritan, Cvd::Achroma];
+}
+
+/// Machado, Oliveira and Fernandes (2009), severity 1.0, applied to linear RGB.
+const CVD_PROTAN: [[f64; 3]; 3] = [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]];
+const CVD_DEUTAN: [[f64; 3]; 3] = [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]];
+const CVD_TRITAN: [[f64; 3]; 3] = [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]];
+
+/// How `c` looks to someone with `kind` (alpha kept).
+pub fn simulate(c: Rgba, kind: Cvd) -> Rgba {
+    let (r, g, b) = (to_linear(c.r), to_linear(c.g), to_linear(c.b));
+    let m = match kind {
+        Cvd::Protan => CVD_PROTAN,
+        Cvd::Deutan => CVD_DEUTAN,
+        Cvd::Tritan => CVD_TRITAN,
+        Cvd::Achroma => {
+            let y = from_linear(clamp01(0.2126 * r + 0.7152 * g + 0.0722 * b));
+            return Rgba::new(y, y, y, c.a);
+        }
+    };
+    let ch = |row: [f64; 3]| from_linear(clamp01(row[0] * r + row[1] * g + row[2] * b));
+    Rgba::new(ch(m[0]), ch(m[1]), ch(m[2]), c.a)
+}
+
+/// The OKLab distance of two colours, ×100 (about 2 is just noticeable).
+pub fn delta_e(a: Rgba, b: Rgba) -> f64 {
+    let (l1, a1, b1) = rgb_to_oklab(a);
+    let (l2, a2, b2) = rgb_to_oklab(b);
+    ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt() * 100.0
+}
+
+/// Below this OKLab distance (×100) two swatches are hard to tell apart.
+pub const CONFUSABLE: f64 = 5.0;
+
+/// The pairs (i < j) of `colors` that normal vision tells apart but `kind` does not.
+pub fn confusable_pairs(colors: &[Rgba], kind: Cvd) -> Vec<(usize, usize)> {
+    let sim: Vec<Rgba> = colors.iter().map(|c| simulate(c.with_alpha(1.0), kind)).collect();
+    let mut out = Vec::new();
+    for i in 0..colors.len() {
+        for j in i + 1..colors.len() {
+            if delta_e(colors[i].with_alpha(1.0), colors[j].with_alpha(1.0)) >= CONFUSABLE && delta_e(sim[i], sim[j]) < CONFUSABLE {
+                out.push((i, j));
+            }
+        }
+    }
+    out
+}
+
+// ---- gradients ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GradKind {
+    #[default]
+    Linear,
+    Radial,
+    Conic,
+}
+
+/// A colour stop: the colour and where it sits, 0..=100 %.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stop {
+    pub color: Rgba,
+    pub pos: f64,
+}
+
+/// The stops ordered by position (ties keep their order).
+pub fn sorted_stops(stops: &[Stop]) -> Vec<Stop> {
+    let mut v = stops.to_vec();
+    v.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+/// The gradient's colour at `t` (0..=100 %), mixed in premultiplied sRGB as browsers do.
+pub fn grad_at(stops: &[Stop], t: f64) -> Rgba {
+    let s = sorted_stops(stops);
+    let (Some(first), Some(last)) = (s.first(), s.last()) else { return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
+    if t <= first.pos {
+        return first.color;
+    }
+    if t >= last.pos {
+        return last.color;
+    }
+    for w in s.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if t >= a.pos && t <= b.pos {
+            let span = b.pos - a.pos;
+            let k = if span <= 0.0 { 1.0 } else { (t - a.pos) / span };
+            let alpha = a.color.a + (b.color.a - a.color.a) * k;
+            if alpha <= 0.0 {
+                return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+            }
+            let ch = |x: f64, y: f64| (x * a.color.a + (y * b.color.a - x * a.color.a) * k) / alpha;
+            return Rgba::new(ch(a.color.r, b.color.r), ch(a.color.g, b.color.g), ch(a.color.b, b.color.b), alpha);
+        }
+    }
+    last.color
+}
+
+/// Where a point (x, y) of a w×h box falls along the gradient, 0..=100 %, as CSS draws it:
+/// linear along `angle` (0 = upward, clockwise), radial as a circle to the farthest corner,
+/// conic clockwise from `angle`.
+pub fn grad_t(kind: GradKind, angle: f64, w: f64, h: f64, x: f64, y: f64) -> f64 {
+    let (dx, dy) = (x - w / 2.0, y - h / 2.0);
+    match kind {
+        GradKind::Linear => {
+            let a = angle.to_radians();
+            let (sx, sy) = (a.sin(), -a.cos());
+            let len = (w * a.sin()).abs() + (h * a.cos()).abs();
+            if len <= 0.0 {
+                return 0.0;
+            }
+            ((dx * sx + dy * sy) / len + 0.5) * 100.0
+        }
+        GradKind::Radial => {
+            let r = (w * w + h * h).sqrt() / 2.0;
+            if r <= 0.0 { 0.0 } else { (dx * dx + dy * dy).sqrt() / r * 100.0 }
+        }
+        GradKind::Conic => norm_hue(dx.atan2(-dy).to_degrees() - angle) / 360.0 * 100.0,
+    }
+}
+
+/// The CSS function of a gradient ("linear-gradient(90deg, #ff0000 0%, …)").
+pub fn grad_css(kind: GradKind, angle: f64, stops: &[Stop]) -> String {
+    let list: Vec<String> = sorted_stops(stops).iter().map(|s| format!("{} {}%", hex_any(s.color), num(s.pos, 1))).collect();
+    let list = list.join(", ");
+    match kind {
+        GradKind::Linear => format!("linear-gradient({}deg, {list})", num(norm_hue(angle), 1)),
+        GradKind::Radial => format!("radial-gradient(circle, {list})"),
+        GradKind::Conic => format!("conic-gradient(from {}deg, {list})", num(norm_hue(angle), 1)),
+    }
+}
+
+/// A new stop in the middle of the widest gap, coloured as the gradient is there.
+pub fn new_stop(stops: &[Stop]) -> Stop {
+    let s = sorted_stops(stops);
+    let mut best = (0.0, 50.0);
+    // The ends count as gaps too (before the first and after the last stop).
+    let mut edges: Vec<f64> = vec![0.0];
+    edges.extend(s.iter().map(|x| x.pos));
+    edges.push(100.0);
+    for w in edges.windows(2) {
+        if w[1] - w[0] > best.0 {
+            best = (w[1] - w[0], (w[0] + w[1]) / 2.0);
+        }
+    }
+    let pos = (best.1 * 2.0).round() / 2.0;
+    Stop { color: grad_at(stops, pos).quantized(), pos }
+}
+
+/// The stops mirrored (0 % ↔ 100 %).
+pub fn reverse_stops(stops: &mut [Stop]) {
+    for s in stops.iter_mut() {
+        s.pos = 100.0 - s.pos;
+    }
+}
+
+/// The stops in position order, spaced evenly from 0 % to 100 %.
+pub fn spread_stops(stops: &mut Vec<Stop>) {
+    *stops = sorted_stops(stops);
+    let n = stops.len();
+    for (i, s) in stops.iter_mut().enumerate() {
+        s.pos = if n <= 1 { 0.0 } else { (i as f64 * 100.0 / (n - 1) as f64 * 10.0).round() / 10.0 };
+    }
+}
+
 // ==== model end ====
 
 // ---- persistence (native-tb-color.json) ----
@@ -719,6 +901,21 @@ struct Saved {
     export_name: Option<String>,
     #[serde(default)]
     export_fmt: Option<ExportFmt>,
+    #[serde(default)]
+    gradient: Option<SavedGradient>,
+}
+
+/// The gradient builder as saved: stops are (#rrggbbaa, position %).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct SavedGradient {
+    kind: GradKind,
+    angle: f64,
+    stops: Vec<(String, f64)>,
+}
+
+fn default_stops(c: Rgba) -> Vec<Stop> {
+    let s = scale(c);
+    vec![Stop { color: s[3].1, pos: 0.0 }, Stop { color: s[7].1, pos: 100.0 }]
 }
 
 fn saved_path() -> PathBuf {
@@ -867,6 +1064,21 @@ pub struct State {
     /// The name typed for "save as palette".
     pal_name: String,
     confirm: Option<Confirm>,
+    /// The colours shown in the colour-blindness card.
+    cvd_src: ExportSrc,
+    grad_kind: GradKind,
+    grad_angle: f64,
+    grad_stops: Vec<Stop>,
+    /// The selected stop (an index into `grad_stops`) and the one being dragged.
+    grad_sel: usize,
+    grad_drag: Option<usize>,
+    grad_hex: String,
+    /// The hex field of the selected stop had the focus last frame (then it is not overwritten).
+    grad_hex_edit: bool,
+    /// The preview texture and what it was drawn from.
+    grad_tex: Option<(u64, egui::TextureHandle)>,
+    /// The colours of the colour-blindness card and their hard-to-tell pairs, per kind.
+    cvd_cache: Option<(Vec<[u8; 4]>, Vec<Vec<(usize, usize)>>)>,
 }
 
 /// What the export card turns into code.
@@ -893,6 +1105,15 @@ impl Default for State {
         let swatches = saved.swatches.iter().filter_map(|s| parse(s)).take(MAX_SWATCHES).collect();
         let mut palettes = saved.palettes;
         palettes.truncate(MAX_PALETTES);
+        let (grad_kind, grad_angle, grad_stops) = match &saved.gradient {
+            Some(g) => {
+                let stops: Vec<Stop> = g.stops.iter().filter_map(|(c, p)| Some(Stop { color: parse(c)?, pos: p.clamp(0.0, 100.0) })).take(MAX_STOPS).collect();
+                let stops = if stops.len() >= 2 { stops } else { default_stops(color) };
+                (g.kind, if g.angle.is_finite() { norm_hue(g.angle) } else { 90.0 }, stops)
+            }
+            None => (GradKind::Linear, 90.0, default_stops(color)),
+        };
+        let grad_hex = grad_stops.first().map(|s| fmt_hex(s.color)).unwrap_or_default();
         State {
             hsva: Hsva::from_rgba(color, None),
             input: fmt_hex(color),
@@ -914,9 +1135,25 @@ impl Default for State {
             export_name: saved.export_name.unwrap_or_else(|| "primary".into()),
             pal_name: String::new(),
             confirm: None,
+            cvd_src: ExportSrc::Scale,
+            grad_kind,
+            grad_angle,
+            grad_stops,
+            grad_sel: 0,
+            grad_drag: None,
+            grad_hex,
+            grad_hex_edit: false,
+            grad_tex: None,
+            cvd_cache: None,
         }
     }
 }
+
+/// The most stops a gradient keeps.
+const MAX_STOPS: usize = 12;
+
+/// The warning colour (readable on light and dark cards).
+const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8a, 0x0b);
 
 fn c32(c: Rgba) -> Color32 {
     let [r, g, b, a] = c.to_u8();
@@ -1151,6 +1388,11 @@ impl State {
             palettes: self.palettes.clone(),
             export_name: Some(self.export_name.clone()),
             export_fmt: Some(self.export_fmt),
+            gradient: Some(SavedGradient {
+                kind: self.grad_kind,
+                angle: self.grad_angle,
+                stops: self.grad_stops.iter().map(|s| (fmt_hex8(s.color), s.pos)).collect(),
+            }),
         });
     }
 
@@ -1205,6 +1447,8 @@ impl State {
                             card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
                             card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
                             card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                            card(ui, p, t("Mô phỏng mù màu"), |ui| self.cvd_ui(ui, p));
+                            card(ui, p, t("Dải chuyển màu (gradient)"), |ui| self.gradient_ui(ui, p));
                             card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
                         });
                     });
@@ -1213,6 +1457,8 @@ impl State {
                     card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
                     card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
                     card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+                    card(ui, p, t("Mô phỏng mù màu"), |ui| self.cvd_ui(ui, p));
+                    card(ui, p, t("Dải chuyển màu (gradient)"), |ui| self.gradient_ui(ui, p));
                     card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
                     card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
                     card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
@@ -1610,12 +1856,364 @@ impl State {
         });
     }
 
+    // ---- colour-blindness simulation ----
+
+    fn cvd_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if let ExportSrc::Saved(i) = self.cvd_src {
+            if i >= self.palettes.len() {
+                self.cvd_src = ExportSrc::Scale;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(small(t("Màu"), p));
+            let mut src = self.cvd_src;
+            self.src_combo(ui, "tb-color-cvd-src", &mut src);
+            self.cvd_src = src;
+        });
+        let colors: Vec<Rgba> = self.entries_of(self.cvd_src).into_iter().map(|e| e.1).collect();
+        if colors.is_empty() {
+            ui.add_space(6.0);
+            ui.label(small(t("Nguồn này chưa có màu nào."), p));
+            return;
+        }
+        let key: Vec<[u8; 4]> = colors.iter().map(|c| c.to_u8()).collect();
+        if self.cvd_cache.as_ref().is_none_or(|c| c.0 != key) {
+            let pairs = Cvd::ALL.iter().map(|k| confusable_pairs(&colors, *k)).collect();
+            self.cvd_cache = Some((key, pairs));
+        }
+        let pairs = self.cvd_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        ui.add_space(6.0);
+        let rows: [(Option<Cvd>, &str, &str); 5] = [
+            (None, t("Bình thường"), ""),
+            (Some(Cvd::Protan), t("Mù đỏ (protanopia)"), t("Không thấy đỏ: khoảng 1% nam giới")),
+            (Some(Cvd::Deutan), t("Mù lục (deuteranopia)"), t("Không thấy lục: phổ biến nhất, khoảng 5% nam giới")),
+            (Some(Cvd::Tritan), t("Mù lam (tritanopia)"), t("Không thấy lam: rất hiếm")),
+            (Some(Cvd::Achroma), t("Mù màu hoàn toàn"), t("Chỉ thấy độ sáng tối")),
+        ];
+        let mut pick = None;
+        let label_w = if ui.available_width() > 420.0 { 150.0 } else { 104.0 };
+        for (k, (kind, label, tip)) in rows.into_iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let (lr, lresp) = ui.allocate_exact_size(vec2(label_w, 26.0), Sense::hover());
+                let shown_label = kit::elide(ui, label, label_w - 6.0, 12.0);
+                ui.painter().text(pos2(lr.left(), lr.center().y), egui::Align2::LEFT_CENTER, shown_label, egui::FontId::proportional(12.0), if kind.is_none() { p.fg } else { p.fg2 });
+                if !tip.is_empty() {
+                    lresp.on_hover_text(format!("{label}\n{tip}"));
+                }
+                let n = colors.len() as f32;
+                let w = ((ui.available_width() - (n - 1.0) * 2.0) / n).clamp(6.0, 40.0);
+                for (i, c) in colors.iter().enumerate() {
+                    let shown = kind.map_or(*c, |kd| simulate(*c, kd));
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    if shown.a < 1.0 {
+                        checker(ui, r, 6.0);
+                    }
+                    ui.painter().rect_filled(r, 3.0, c32(shown));
+                    let tip = if kind.is_some() { format!("{} · {} → {}", i + 1, fmt_hex(*c), fmt_hex(shown)) } else { format!("{} · {}", i + 1, fmt_hex(*c)) };
+                    if resp.on_hover_text(tip).clicked() {
+                        pick = Some(*c);
+                    }
+                }
+            });
+            if k > 0 {
+                let list = pairs.get(k - 1).cloned().unwrap_or_default();
+                if !list.is_empty() {
+                    let shown: Vec<String> = list.iter().take(6).map(|(a, b)| format!("{}–{}", a + 1, b + 1)).collect();
+                    let more = if list.len() > 6 { ", …" } else { "" };
+                    ui.horizontal(|ui| {
+                        ui.add_space(label_w);
+                        crate::icons::show(ui, "alert", 13.0, AMBER);
+                        ui.add(egui::Label::new(small(&tf(format!("{} cặp khó phân biệt: {}{more}", list.len(), shown.join(", "))), p)).wrap());
+                    });
+                }
+            }
+        }
+        ui.add_space(4.0);
+        if pairs.iter().all(|v| v.is_empty()) {
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "ok", 14.0, kit::GREEN);
+                ui.label(small(t("Mọi cặp màu vẫn phân biệt được với cả bốn kiểu mù màu"), p));
+            });
+        }
+        ui.add(egui::Label::new(small(t("Ô màu đánh số từ trái sang. Bấm một ô để chọn màu gốc. Mô phỏng theo Machado (2009), mức nặng nhất."), p)).wrap());
+        if let Some(c) = pick {
+            self.set_color(c);
+        }
+    }
+
+    // ---- gradient builder ----
+
+    /// The preview texture of the gradient at `size` points, drawn again only when it changed.
+    fn grad_texture(&mut self, ctx: &egui::Context, size: Vec2) -> egui::TextureId {
+        use std::hash::{Hash, Hasher};
+        let (tw, th) = ((size.x.round() as usize).clamp(2, 720), (size.y.round() as usize).clamp(2, 200));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.grad_kind as u8, self.grad_angle.to_bits(), tw, th).hash(&mut h);
+        for s in &self.grad_stops {
+            (s.color.to_u8(), s.pos.to_bits()).hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((k, tex)) = &self.grad_tex {
+            if *k == key {
+                return tex.id();
+            }
+        }
+        let (w, hh) = (size.x.max(1.0) as f64, size.y.max(1.0) as f64);
+        let mut px = Vec::with_capacity(tw * th * 4);
+        for y in 0..th {
+            for x in 0..tw {
+                let (fx, fy) = ((x as f64 + 0.5) * w / tw as f64, (y as f64 + 0.5) * hh / th as f64);
+                px.extend_from_slice(&grad_at(&self.grad_stops, grad_t(self.grad_kind, self.grad_angle, w, hh, fx, fy)).to_u8());
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([tw, th], &px);
+        match &mut self.grad_tex {
+            Some((k, tex)) => {
+                tex.set(img, egui::TextureOptions::LINEAR);
+                *k = key;
+                tex.id()
+            }
+            None => {
+                let tex = ctx.load_texture("tb-color-gradient", img, egui::TextureOptions::LINEAR);
+                let id = tex.id();
+                self.grad_tex = Some((key, tex));
+                id
+            }
+        }
+    }
+
+    fn gradient_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if self.grad_stops.len() < 2 {
+            self.grad_stops = default_stops(self.color());
+        }
+        self.grad_sel = self.grad_sel.min(self.grad_stops.len() - 1);
+        ui.horizontal_wrapped(|ui| {
+            let before = (self.grad_kind, self.grad_angle);
+            kit::seg(ui, p, &mut self.grad_kind, &[(GradKind::Linear, t("Tuyến tính")), (GradKind::Radial, t("Tròn")), (GradKind::Conic, t("Nón"))]);
+            if self.grad_kind != GradKind::Radial {
+                ui.add_space(6.0);
+                ui.label(small(t("Góc"), p));
+                ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut self.grad_angle).range(0.0..=360.0).speed(1.0).suffix("°"));
+                if kit::btn(ui, p, "refresh", "45°").on_hover_text(t("Xoay thêm 45°")).clicked() {
+                    self.grad_angle = norm_hue(self.grad_angle + 45.0);
+                }
+            }
+            if (self.grad_kind, self.grad_angle) != before {
+                self.touch();
+            }
+        });
+        ui.add_space(6.0);
+
+        // The preview.
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 96.0), Sense::hover());
+        checker(ui, rect, 8.0);
+        let tex = self.grad_texture(&ctx, rect.size());
+        ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+        ui.add_space(4.0);
+
+        // The stop bar: drag a stop to move it, click an empty spot to add one.
+        let (bar, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click_and_drag());
+        let inner = bar.shrink2(vec2(7.0, 0.0));
+        let x_of = |pos: f64| inner.left() + inner.width() * (pos / 100.0) as f32;
+        let pos_at = |x: f32| ((((x - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64) * 1000.0).round() / 10.0;
+        let track = Rect::from_min_max(pos2(inner.left(), bar.center().y - 4.0), pos2(inner.right(), bar.center().y + 4.0));
+        checker(ui, track, 4.0);
+        let samples: Vec<Color32> = (0..=40).map(|i| c32(grad_at(&self.grad_stops, i as f64 * 2.5))).collect();
+        ui.painter().add(egui::Shape::mesh(hgrad(track, &samples)));
+        ui.painter().rect_stroke(track, 2.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+        let hit = |x: f32, stops: &[Stop]| {
+            stops.iter().enumerate().map(|(i, s)| (i, (x_of(s.pos) - x).abs())).filter(|(_, d)| *d <= 8.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+        };
+        let mut changed = false;
+        if resp.drag_started() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                self.grad_drag = hit(pt.x, &self.grad_stops);
+                if let Some(i) = self.grad_drag {
+                    self.grad_sel = i;
+                }
+            }
+        }
+        if resp.dragged() {
+            if let (Some(i), Some(pt)) = (self.grad_drag, resp.interact_pointer_pos()) {
+                if let Some(s) = self.grad_stops.get_mut(i) {
+                    s.pos = pos_at(pt.x);
+                    changed = true;
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        }
+        if resp.drag_stopped() {
+            self.grad_drag = None;
+        }
+        if resp.clicked() {
+            if let Some(pt) = resp.interact_pointer_pos() {
+                match hit(pt.x, &self.grad_stops) {
+                    Some(i) => self.grad_sel = i,
+                    None if self.grad_stops.len() < MAX_STOPS => {
+                        let pos = pos_at(pt.x);
+                        self.grad_stops.push(Stop { color: grad_at(&self.grad_stops, pos).quantized(), pos });
+                        self.grad_sel = self.grad_stops.len() - 1;
+                        changed = true;
+                    }
+                    None => kit::toast(&ctx, kit::Kind::Info, tf(format!("Tối đa {MAX_STOPS} điểm màu"))),
+                }
+            }
+        }
+        // Keyboard on the focused bar: arrows move the selected stop, Delete removes it.
+        let (dx, dy) = arrow_steps(ui, &resp);
+        if dx + dy != 0.0 {
+            if let Some(s) = self.grad_stops.get_mut(self.grad_sel) {
+                s.pos = ((s.pos + (dx + dy) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+                changed = true;
+            }
+        }
+        let del = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete));
+        for (i, s) in self.grad_stops.iter().enumerate() {
+            let x = x_of(s.pos);
+            let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(11.0, 22.0));
+            let sel = i == self.grad_sel;
+            ui.painter().rect_filled(r.expand(1.0), 4.0, Color32::from_black_alpha(90));
+            ui.painter().rect(r, 3.5, c32(s.color.with_alpha(1.0)), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+            if sel {
+                ui.painter().rect_stroke(r.expand(2.5), 5.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+            }
+        }
+        focus_ring(ui, p, &resp, bar, 4.0);
+        resp.on_hover_text(t("Kéo điểm màu để dời; bấm chỗ trống để thêm điểm.\nKhi thanh đang được chọn: ←/→ dời điểm 1% (Shift: 10%), Delete xoá điểm."));
+
+        // The selected stop.
+        let i = self.grad_sel.min(self.grad_stops.len() - 1);
+        let stop = self.grad_stops[i];
+        if !self.grad_hex_edit && parse(&self.grad_hex).map(|c| c.to_u8()) != Some(stop.color.to_u8()) {
+            self.grad_hex = fmt_hex(stop.color);
+        }
+        let mut remove = del;
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(small(&tf(format!("Điểm {} / {}", i + 1, self.grad_stops.len())), p));
+            if swatch(ui, p, stop.color, 30.0).on_hover_text(t("Mở màu này trong bộ chọn")).clicked() {
+                self.set_color(stop.color);
+            }
+            let bad = !self.grad_hex.trim().is_empty() && parse(&self.grad_hex).is_none();
+            let r = field(ui, &mut self.grad_hex, 110.0, "#000000", bad);
+            self.grad_hex_edit = r.has_focus();
+            if r.changed() {
+                if let Some(c) = parse(&self.grad_hex) {
+                    self.grad_stops[i].color = c;
+                    changed = true;
+                }
+            }
+            let mut pos = stop.pos;
+            if ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut pos).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix("%")).on_hover_text(t("Vị trí")).changed() {
+                self.grad_stops[i].pos = pos;
+                changed = true;
+            }
+            if kit::btn(ui, p, "palette", "").on_hover_text(t("Dùng màu đang chọn cho điểm này")).clicked() {
+                self.grad_stops[i].color = self.color().quantized();
+                self.grad_hex = fmt_hex(self.grad_stops[i].color);
+                changed = true;
+            }
+            let can_remove = self.grad_stops.len() > 2;
+            ui.add_enabled_ui(can_remove, |ui| {
+                if kit::btn(ui, p, "trash", "").on_hover_text(if can_remove { t("Xoá điểm này (Delete)") } else { t("Cần ít nhất 2 điểm màu") }).clicked() {
+                    remove = true;
+                }
+            });
+        });
+        if remove && self.grad_stops.len() > 2 {
+            self.grad_stops.remove(i);
+            self.grad_sel = i.min(self.grad_stops.len() - 1);
+            changed = true;
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let full = self.grad_stops.len() >= MAX_STOPS;
+            ui.add_enabled_ui(!full, |ui| {
+                if kit::btn(ui, p, "plus", t("Thêm điểm")).on_hover_text(if full { tf(format!("Tối đa {MAX_STOPS} điểm màu")) } else { t("Thêm một điểm vào khoảng trống rộng nhất").to_string() }).clicked() {
+                    let s = new_stop(&self.grad_stops);
+                    self.grad_stops.push(s);
+                    self.grad_sel = self.grad_stops.len() - 1;
+                    changed = true;
+                }
+            });
+            if kit::btn(ui, p, "swap", t("Đảo chiều")).clicked() {
+                reverse_stops(&mut self.grad_stops);
+                changed = true;
+            }
+            if kit::btn(ui, p, "sliders", t("Rải đều")).on_hover_text(t("Xếp các điểm cách đều nhau từ 0% đến 100%")).clicked() {
+                let sel = self.grad_stops.get(self.grad_sel).copied();
+                spread_stops(&mut self.grad_stops);
+                self.grad_sel = sel.and_then(|s| self.grad_stops.iter().position(|x| x.color == s.color)).unwrap_or(0);
+                changed = true;
+            }
+            if kit::btn(ui, p, "color", t("Từ màu đang chọn")).on_hover_text(t("Ba điểm: sáng hơn, màu đang chọn, tối hơn")).clicked() {
+                let sc = scale(self.color());
+                self.grad_stops = vec![Stop { color: sc[2].1, pos: 0.0 }, Stop { color: sc[5].1, pos: 50.0 }, Stop { color: sc[8].1, pos: 100.0 }];
+                self.grad_sel = 0;
+                changed = true;
+            }
+        });
+        if changed {
+            self.touch();
+        }
+
+        // The CSS.
+        ui.add_space(6.0);
+        let css = grad_css(self.grad_kind, self.grad_angle, &self.grad_stops);
+        let line = format!("background: {css};");
+        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(&line).monospace().size(12.0).color(p.fg)).wrap().selectable(true));
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if kit::btn(ui, p, "copy", t("Sao chép CSS")).on_hover_text(t("Cả dòng background: …;")).clicked() {
+                copy(ui, line.clone());
+            }
+            if kit::btn(ui, p, "code", t("Chỉ giá trị")).on_hover_text(t("Chỉ hàm …-gradient(), để dùng ở nơi khác")).clicked() {
+                copy(ui, css.clone());
+            }
+        });
+    }
+
     // ---- export and saved palettes ----
 
     /// The (key, colour) pairs of the export source, and its label.
     fn export_entries(&self) -> Vec<(String, Rgba)> {
+        self.entries_of(self.export_src)
+    }
+
+    fn src_label(&self, src: ExportSrc) -> String {
+        match src {
+            ExportSrc::Scale => t("Thang 50–950").to_string(),
+            ExportSrc::Harmony(h) => harmony_label(h).to_string(),
+            ExportSrc::Swatches => t("Màu đã lưu").to_string(),
+            ExportSrc::Saved(i) => self.palettes.get(i).map(|p| p.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// A drop-down of the colour sources (scale, harmonies, swatches, saved palettes).
+    fn src_combo(&self, ui: &mut egui::Ui, id: &str, src: &mut ExportSrc) {
+        egui::ComboBox::from_id_salt(id).selected_text(self.src_label(*src)).width(170.0).show_ui(ui, |ui| {
+            ui.selectable_value(src, ExportSrc::Scale, t("Thang 50–950"));
+            for h in Harmony::ALL {
+                ui.selectable_value(src, ExportSrc::Harmony(h), harmony_label(h));
+            }
+            ui.selectable_value(src, ExportSrc::Swatches, t("Màu đã lưu"));
+            for (i, pal) in self.palettes.iter().enumerate() {
+                ui.selectable_value(src, ExportSrc::Saved(i), format!("▦ {}", pal.name));
+            }
+        });
+    }
+
+    fn entries_of(&self, src: ExportSrc) -> Vec<(String, Rgba)> {
         let numbered = |cs: Vec<Rgba>| cs.into_iter().enumerate().map(|(i, c)| ((i + 1).to_string(), c)).collect();
-        match self.export_src {
+        match src {
             ExportSrc::Scale => scale(self.color()).into_iter().map(|(k, c)| (k.to_string(), c)).collect(),
             ExportSrc::Harmony(h) => numbered(harmony(self.color(), h)),
             ExportSrc::Swatches => numbered(self.swatches.clone()),
@@ -1632,22 +2230,9 @@ impl State {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(small(t("Nguồn"), p));
-            let label = match self.export_src {
-                ExportSrc::Scale => t("Thang 50–950").to_string(),
-                ExportSrc::Harmony(h) => harmony_label(h).to_string(),
-                ExportSrc::Swatches => t("Màu đã lưu").to_string(),
-                ExportSrc::Saved(i) => self.palettes.get(i).map(|p| p.name.clone()).unwrap_or_default(),
-            };
-            egui::ComboBox::from_id_salt("tb-color-export-src").selected_text(label).width(170.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.export_src, ExportSrc::Scale, t("Thang 50–950"));
-                for h in Harmony::ALL {
-                    ui.selectable_value(&mut self.export_src, ExportSrc::Harmony(h), harmony_label(h));
-                }
-                ui.selectable_value(&mut self.export_src, ExportSrc::Swatches, t("Màu đã lưu"));
-                for (i, pal) in self.palettes.iter().enumerate() {
-                    ui.selectable_value(&mut self.export_src, ExportSrc::Saved(i), format!("▦ {}", pal.name));
-                }
-            });
+            let mut src = self.export_src;
+            self.src_combo(ui, "tb-color-export-src", &mut src);
+            self.export_src = src;
             ui.label(small(t("Tên"), p));
             let r = field(ui, &mut self.export_name, 120.0, "primary", false);
             if r.changed() {
@@ -1713,6 +2298,9 @@ impl State {
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: entries.iter().map(|(_, c)| fmt_hex8(*c)).collect() });
                 if let ExportSrc::Saved(i) = self.export_src {
                     self.export_src = ExportSrc::Saved(i + 1);
+                }
+                if let ExportSrc::Saved(i) = self.cvd_src {
+                    self.cvd_src = ExportSrc::Saved(i + 1);
                 }
                 self.pal_name.clear();
                 self.touch();
@@ -1803,11 +2391,13 @@ impl State {
                     Confirm::ClearSwatches => self.swatches.clear(),
                     Confirm::DeletePalette(i) => {
                         self.palettes.remove(i);
-                        self.export_src = match self.export_src {
+                        let shift = |s: ExportSrc| match s {
                             ExportSrc::Saved(j) if j == i => ExportSrc::Scale,
                             ExportSrc::Saved(j) if j > i => ExportSrc::Saved(j - 1),
                             other => other,
                         };
+                        self.export_src = shift(self.export_src);
+                        self.cvd_src = shift(self.cvd_src);
                     }
                 }
                 self.confirm = None;
@@ -2084,6 +2674,98 @@ mod tests {
         assert_eq!(back.palettes, s.palettes);
         assert_eq!(back.export_fmt, Some(ExportFmt::TailwindV4));
         let old: Saved = serde_json::from_str("{\"swatches\":[\"#000000ff\"]}").unwrap();
-        assert!(old.palettes.is_empty() && old.export_fmt.is_none());
+        assert!(old.palettes.is_empty() && old.export_fmt.is_none() && old.gradient.is_none());
+    }
+
+    #[test]
+    fn colour_blindness_simulation() {
+        // Greys, white and black look the same to everyone.
+        for kind in Cvd::ALL {
+            for g in [0u8, 77, 128, 200, 255] {
+                assert!(near_u8(simulate(rgb(g, g, g), kind), rgb(g, g, g), 1), "{kind:?} {g}");
+            }
+            assert_eq!(simulate(rgb(255, 0, 0).with_alpha(0.5), kind).a, 0.5);
+        }
+        // Full colour blindness keeps only the luminance.
+        let s = simulate(rgb(255, 0, 0), Cvd::Achroma);
+        assert!(s.r == s.g && s.g == s.b);
+        assert!(close(luminance(s), luminance(rgb(255, 0, 0)), 0.01));
+        // Protanopes see red much darker than deuteranopes do.
+        assert!(luminance(simulate(rgb(255, 0, 0), Cvd::Protan)) < luminance(simulate(rgb(255, 0, 0), Cvd::Deutan)));
+        // Red and green look alike without green cones.
+        assert!(delta_e(simulate(rgb(0xd0, 0x40, 0x30), Cvd::Deutan), simulate(rgb(0x70, 0x70, 0x20), Cvd::Deutan)) < delta_e(rgb(0xd0, 0x40, 0x30), rgb(0x70, 0x70, 0x20)) / 2.0);
+        assert!(close(delta_e(WHITE, WHITE), 0.0, 1e-9));
+        assert!(close(delta_e(BLACK, WHITE), 100.0, 0.1));
+    }
+
+    #[test]
+    fn confusable_pairs_are_found() {
+        // Two different hues of the same lightness merge into one grey.
+        let a = oklch_to_rgba(0.6, 0.12, 30.0, 1.0).quantized();
+        let b = oklch_to_rgba(0.6, 0.12, 200.0, 1.0).quantized();
+        let colors = [a, b, BLACK];
+        assert_eq!(confusable_pairs(&colors, Cvd::Achroma), vec![(0, 1)]);
+        // Colours that already look alike are not reported, nor a light / dark pair.
+        assert!(confusable_pairs(&[a, a], Cvd::Achroma).is_empty());
+        assert!(confusable_pairs(&[WHITE, BLACK], Cvd::Deutan).is_empty());
+        // A scale runs light to dark: every kind still tells its steps apart.
+        let s: Vec<Rgba> = scale(rgb(0x3b, 0x82, 0xf6)).into_iter().map(|x| x.1).step_by(2).collect();
+        for kind in Cvd::ALL {
+            assert!(confusable_pairs(&s, kind).is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn gradient_colours_and_positions() {
+        let stops = vec![Stop { color: rgb(255, 0, 0), pos: 100.0 }, Stop { color: rgb(0, 0, 255), pos: 0.0 }];
+        assert_eq!(grad_at(&stops, -5.0).to_u8(), [0, 0, 255, 255]);
+        assert_eq!(grad_at(&stops, 100.0).to_u8(), [255, 0, 0, 255]);
+        assert_eq!(grad_at(&stops, 50.0).to_u8(), [128, 0, 128, 255]);
+        // Premultiplied: fading to transparent keeps the colour, not a grey.
+        let fade = vec![Stop { color: rgb(255, 0, 0), pos: 0.0 }, Stop { color: rgb(0, 0, 255).with_alpha(0.0), pos: 100.0 }];
+        let m = grad_at(&fade, 50.0);
+        assert_eq!(m.to_u8(), [255, 0, 0, 128]);
+        assert!(grad_at(&[], 10.0).a == 0.0);
+        // Linear 90deg runs left to right; 180deg top to bottom; 0deg bottom to top.
+        assert!(close(grad_t(GradKind::Linear, 90.0, 200.0, 100.0, 0.0, 50.0), 0.0, 1e-9));
+        assert!(close(grad_t(GradKind::Linear, 90.0, 200.0, 100.0, 200.0, 50.0), 100.0, 1e-9));
+        assert!(close(grad_t(GradKind::Linear, 180.0, 200.0, 100.0, 100.0, 0.0), 0.0, 1e-9));
+        assert!(close(grad_t(GradKind::Linear, 0.0, 200.0, 100.0, 100.0, 0.0), 100.0, 1e-9));
+        // 45deg: corners land exactly on 0 % and 100 % (CSS's magic corners).
+        assert!(close(grad_t(GradKind::Linear, 45.0, 100.0, 100.0, 0.0, 100.0), 0.0, 1e-9));
+        assert!(close(grad_t(GradKind::Linear, 45.0, 100.0, 100.0, 100.0, 0.0), 100.0, 1e-9));
+        // Radial: centre 0 %, corners 100 %. Conic: clockwise from the top.
+        assert!(close(grad_t(GradKind::Radial, 0.0, 200.0, 100.0, 100.0, 50.0), 0.0, 1e-9));
+        assert!(close(grad_t(GradKind::Radial, 0.0, 200.0, 100.0, 0.0, 0.0), 100.0, 1e-9));
+        assert!(close(grad_t(GradKind::Conic, 0.0, 100.0, 100.0, 100.0, 50.0), 25.0, 1e-9));
+        assert!(close(grad_t(GradKind::Conic, 90.0, 100.0, 100.0, 100.0, 50.0), 0.0, 1e-9));
+    }
+
+    #[test]
+    fn gradient_css_and_edits() {
+        let mut stops = vec![Stop { color: rgb(255, 0, 0), pos: 100.0 }, Stop { color: rgb(0, 0, 255).with_alpha(0.5), pos: 0.0 }];
+        assert_eq!(grad_css(GradKind::Linear, 90.0, &stops), "linear-gradient(90deg, #0000ff80 0%, #ff0000 100%)");
+        assert_eq!(grad_css(GradKind::Radial, 10.0, &stops), "radial-gradient(circle, #0000ff80 0%, #ff0000 100%)");
+        assert_eq!(grad_css(GradKind::Conic, 360.0, &stops), "conic-gradient(from 0deg, #0000ff80 0%, #ff0000 100%)");
+        reverse_stops(&mut stops);
+        assert_eq!((stops[0].pos, stops[1].pos), (0.0, 100.0));
+        let s = new_stop(&stops);
+        assert_eq!(s.pos, 50.0);
+        stops.push(s);
+        stops.push(Stop { color: WHITE, pos: 10.0 });
+        spread_stops(&mut stops);
+        assert_eq!(stops.iter().map(|s| s.pos).collect::<Vec<_>>(), vec![0.0, 33.3, 66.7, 100.0]);
+        assert_eq!(stops[1].color, WHITE);
+        // A gap at an end is filled too.
+        let one_side = vec![Stop { color: BLACK, pos: 0.0 }, Stop { color: WHITE, pos: 20.0 }];
+        assert_eq!(new_stop(&one_side).pos, 60.0);
+    }
+
+    #[test]
+    fn saved_gradient_round_trips() {
+        let s = Saved { gradient: Some(SavedGradient { kind: GradKind::Conic, angle: 45.0, stops: vec![("#ff0000ff".into(), 0.0), ("#0000ff80".into(), 100.0)] }), ..Default::default() };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.gradient, s.gradient);
+        assert_eq!(default_stops(rgb(0x3b, 0x82, 0xf6)).len(), 2);
     }
 }
