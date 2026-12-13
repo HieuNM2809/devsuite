@@ -284,6 +284,8 @@ struct Cb {
     unseen: Option<bool>,
     /// A long command (10 s or more) just finished: (command, success, time), for a toast.
     note: Option<(String, bool, std::time::Duration)>,
+    /// The program rang the bell (BEL) and the tab was not looked at since.
+    bell: bool,
 }
 
 /// One command: its prompt, what was typed, its output and how it ended. Lines are absolute.
@@ -433,6 +435,14 @@ impl vt100::Callbacks for Cb {
         self.title = String::from_utf8_lossy(title).into_owned();
     }
 
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         match params {
             // 133 ; kind ; nonce [; argument]
@@ -504,6 +514,8 @@ struct Session {
     dir_ok: Mutex<Option<(PathBuf, bool)>>,
     /// A name the user gave the tab (double-click on it); shown instead of the shell's title.
     name: Option<String>,
+    /// A colour the user gave the tab (index into TAB_COLORS), drawn as a bar on top of it.
+    color: Option<usize>,
 }
 
 impl Session {
@@ -583,7 +595,7 @@ impl Session {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), name: None })
+        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), name: None, color: None })
     }
 
     fn send(&mut self, b: &[u8]) {
@@ -683,6 +695,100 @@ struct Saved {
     ssh: Vec<SshHost>,
     #[serde(default)]
     colors: Colors,
+    #[serde(default)]
+    snippets: Vec<Snippet>,
+}
+
+/// A saved command line, pasted at the prompt from the snippet palette (never run: the user
+/// presses Enter).
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+struct Snippet {
+    name: String,
+    text: String,
+}
+
+/// The snippets, one list for the Terminal tab and Code's panel.
+fn snippets_cell() -> &'static Mutex<Vec<Snippet>> {
+    static C: std::sync::OnceLock<Mutex<Vec<Snippet>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(read_saved().map(|s| s.snippets).unwrap_or_default()))
+}
+
+/// The snippets matching `query` (every word in the name or the text, any case), in order.
+fn filter_snippets(list: &[Snippet], query: &str) -> Vec<usize> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    list.iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let hay = format!("{}\n{}", s.name, s.text).to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// What a snippet types at the prompt: one line with no line break anywhere, so nothing runs
+/// until the user presses Enter.
+fn snippet_paste_text(text: &str) -> String {
+    let one: String = text.chars().map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+    one.trim().to_string()
+}
+
+/// Tab colours: (name, rgb).
+const TAB_COLORS: &[(&str, [u8; 3])] = &[
+    ("Đỏ", [0xe5, 0x48, 0x4d]),
+    ("Cam", [0xf0, 0x8c, 0x2e]),
+    ("Vàng", [0xd9, 0xb3, 0x1a]),
+    ("Xanh lá", [0x2e, 0xa0, 0x43]),
+    ("Xanh ngọc", [0x14, 0xb8, 0xa6]),
+    ("Xanh dương", [0x2f, 0x6f, 0xe4]),
+    ("Tím", [0x8b, 0x5c, 0xf6]),
+    ("Hồng", [0xdb, 0x4c, 0x9b]),
+];
+
+fn tab_rgb(i: usize) -> Option<Color32> {
+    TAB_COLORS.get(i).map(|(_, c)| Color32::from_rgb(c[0], c[1], c[2]))
+}
+
+/// Amber for the broadcast-input warning.
+const WARN_AMBER: Color32 = Color32::from_rgb(0xd9, 0x8a, 0x00);
+
+/// Broadcast input: the pane that also gets what is typed in pane `focused`, i.e. the other
+/// half of the split `focused` is in. None when broadcast is off or `focused` is not split.
+fn mirror_target(split: Option<(u64, u64, bool)>, focused: u64, on: bool) -> Option<u64> {
+    let (a, b, _) = split.filter(|_| on)?;
+    if a == focused {
+        Some(b)
+    } else if b == focused {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+/// The whole scrollback and screen as a text file: trailing spaces and blank lines off.
+fn export_text(lines: &[String]) -> String {
+    let mut out: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    let mut s = out.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// The suggested file name for an export: terminal-<tab title>-<date>-<time>.txt, with only
+/// characters Windows allows in a name.
+fn export_file_name(title: &str, stamp: &str) -> String {
+    let clean: String = title.chars().map(|c| if c.is_alphanumeric() || "-_. ".contains(c) { c } else { '-' }).collect();
+    let clean: String = clean.split(|c: char| c == ' ' || c == '-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    let clean: String = clean.trim_matches('.').chars().take(40).collect();
+    if clean.is_empty() { format!("terminal-{stamp}.txt") } else { format!("terminal-{clean}-{stamp}.txt") }
+}
+
+/// What a pane sent to its shell, so broadcast input can send the same to the other pane.
+enum Sent {
+    Bytes(Vec<u8>),
+    Paste(String),
 }
 
 /// The terminal's own colors: dark by default, whatever the app theme is.
@@ -765,6 +871,7 @@ enum Changed {
     Profile,
     Ssh,
     Colors,
+    Snippets,
 }
 
 fn saved_path() -> PathBuf {
@@ -808,6 +915,24 @@ pub struct Terminal {
     closed_all: bool,
     /// "Split" picked in a pane's right-click menu: side by side (true) or one above the other.
     menu_split: Option<bool>,
+    /// Broadcast input: what is typed in one half of the split goes to the other half too.
+    broadcast: bool,
+    /// The snippet palette (Ctrl+Shift+P), when open.
+    snips: Option<SnipPalette>,
+    /// "Save output to file" asked for this tab (by id), done after the frame's borrows end.
+    export: Option<u64>,
+}
+
+#[derive(Default)]
+struct SnipPalette {
+    query: String,
+    /// The highlighted row, an index into the filtered list.
+    cur: usize,
+    focus: bool,
+    /// The add / edit form: (index being edited, the snippet).
+    form: Option<(Option<usize>, Snippet)>,
+    /// A delete waiting for "Xoá" to be pressed again: the snippet's index.
+    confirm_del: Option<usize>,
 }
 
 /// The font size Ctrl+0 goes back to.
@@ -903,6 +1028,9 @@ impl Terminal {
             rename: None,
             closed_all: false,
             menu_split: None,
+            broadcast: false,
+            snips: std::env::var_os("DEVSUITE_NATIVE_TERM_SNIPPETS").map(|_| SnipPalette { focus: true, ..Default::default() }),
+            export: None,
         }
     }
 
@@ -933,15 +1061,16 @@ impl Terminal {
         }
         // Read, change that one thing, write: the Terminal tab and Code's panel each loaded
         // font and profile at their start and must not write them back over the other's change.
-        let mut s = read_saved().unwrap_or_else(|| Saved { font: self.font, profile: self.default_profile.clone(), ssh: vec![], colors: colors() });
+        let mut s = read_saved().unwrap_or_else(|| Saved { font: self.font, profile: self.default_profile.clone(), ssh: vec![], colors: colors(), snippets: vec![] });
         match what {
             Changed::Font => s.font = self.font,
             Changed::Profile => s.profile = self.default_profile.clone(),
             Changed::Ssh => s.ssh = ssh_cell().lock().unwrap().clone(),
             Changed::Colors => s.colors = colors(),
+            Changed::Snippets => s.snippets = snippets_cell().lock().unwrap().clone(),
         }
         if let Ok(t) = serde_json::to_string(&s) {
-            let _ = std::fs::write(saved_path(), t);
+            let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
     }
 
@@ -1012,6 +1141,7 @@ impl Terminal {
             }
             if i == self.active {
                 cb.unseen = None;
+                cb.bell = false;
             }
         }
         // Nothing between the tab strip and what follows: the active tab is a piece of the pane.
@@ -1036,10 +1166,10 @@ impl Terminal {
             f.focus = true;
             f.searched = None;
         }
+        if self.embedded.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::P)) {
+            self.toggle_snips();
+        }
         self.find_bar(ui, p);
-        let rect = ui.available_rect_before_wrap();
-        ui.allocate_rect(rect, egui::Sense::hover());
-        let want_focus = std::mem::take(&mut self.want_focus);
         if std::mem::take(&mut self.demo_split) {
             self.split_active(&ctx, true);
         }
@@ -1051,7 +1181,34 @@ impl Terminal {
                 self.split = None;
             }
         }
+        if self.split.is_none() {
+            self.broadcast = false;
+        }
         let pair = self.split.filter(|s| s.0 == act_id || s.1 == act_id).and_then(|s| Some((pos(&self.tabs, s.0)?, pos(&self.tabs, s.1)?, s.2)));
+        // Broadcast input on: a warning band over the panes the whole time.
+        if self.broadcast && pair.is_some() {
+            let mut off = false;
+            egui::Frame::new().fill(crate::kit::mix(p.panel, WARN_AMBER, 0.18)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, WARN_AMBER, 0.7))).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    crate::icons::show(ui, "alert", 14.0, WARN_AMBER);
+                    ui.label(RichText::new(crate::i18n::t("Đang gửi phím tới CẢ HAI khung — mọi lệnh gõ vào sẽ chạy ở cả hai shell.")).family(crate::theme::semibold()).color(p.fg));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::kit::btn(ui, p, "x", crate::i18n::t("Tắt gửi đồng thời")).clicked() {
+                            off = true;
+                        }
+                    });
+                });
+            });
+            if off {
+                self.broadcast = false;
+                self.want_focus = true;
+            }
+        }
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        let want_focus = std::mem::take(&mut self.want_focus);
+        let mirror_ids = |s: &Self, i: usize| mirror_target(s.split, s.tabs[i].id, s.broadcast && pair.is_some()).and_then(|id| pos(&s.tabs, id));
         let panes: Vec<(usize, egui::Rect)> = match pair {
             Some((ia, ib, side)) => {
                 let gap = 3.0;
@@ -1071,7 +1228,8 @@ impl Terminal {
         let cur = self.active;
         let (mut restart_idx, mut focus_idx) = (None, None);
         for (i, r) in panes {
-            let (rs, foc) = self.pane(ui, p, &ctx, i, r, want_focus && i == cur);
+            let mirror = mirror_ids(self, i);
+            let (rs, foc) = self.pane(ui, p, &ctx, i, r, want_focus && i == cur, mirror);
             if rs {
                 restart_idx = Some(i);
             }
@@ -1081,7 +1239,17 @@ impl Terminal {
             if split_on && i == cur {
                 ui.painter().hline(r.x_range(), r.top() + 1.0, egui::Stroke::new(2.0, p.accent));
             }
+            if mirror.is_some() {
+                // Broadcast: both panes framed in amber, so it is never on unnoticed.
+                ui.painter().rect_stroke(r.shrink(1.0), 0.0, egui::Stroke::new(2.0, WARN_AMBER.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+            }
         }
+        if let Some(id) = self.export.take() {
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                export_tab(&ctx, t);
+            }
+        }
+        self.snips_ui(&ctx, p);
         if let Some(i) = focus_idx {
             self.active = i;
         }
@@ -1152,7 +1320,13 @@ impl Terminal {
     }
 
     /// One terminal: its grid in `rect`, mouse and keys. Returns (restart asked, has focus).
-    fn pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, rect: egui::Rect, want_focus: bool) -> (bool, bool) {
+    /// `mirror`: broadcast input is on and this pane's keys also go to that tab.
+    #[allow(clippy::too_many_arguments)]
+    fn pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, rect: egui::Rect, want_focus: bool, mirror: Option<usize>) -> (bool, bool) {
+        let mut sent: Vec<Sent> = vec![];
+        let modal = self.snips.is_some() || self.ssh_form.is_some();
+        let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
+        let broadcast = self.broadcast;
         let ctx = ctx.clone();
         // The pane has its own colors: everything in it uses this palette.
         let tp = colors().palette(p);
@@ -1165,7 +1339,7 @@ impl Terminal {
         let area = rect.shrink2(pad);
         let rows = ((area.height() / rh).floor() as u16).max(2);
         let cols = ((area.width() / cw).floor() as u16).max(10);
-        {
+        let res = {
             let t = &mut self.tabs[idx];
             t.resize(rows, cols);
             let id = egui::Id::NULL.with(("term", t.id));
@@ -1223,6 +1397,7 @@ impl Terminal {
                 let has_sel = t.selected_text().is_some();
                 let has_last = last_output_block(t.parser.lock().unwrap().callbacks()).is_some();
                 let split_keys = if self.embedded.is_none() { "Alt+Shift+D" } else { "" };
+                let snip_keys = if self.embedded.is_none() { "Ctrl+Shift+P" } else { "" };
                 resp.context_menu(|ui| {
                     ui.set_min_width(230.0);
                     let item = |ui: &mut egui::Ui, on: bool, text: &str, keys: &str| {
@@ -1247,12 +1422,24 @@ impl Terminal {
                     if item(ui, true, crate::i18n::t("Xoá màn hình"), "") {
                         menu = Some(PaneMenu::Clear);
                     }
+                    if item(ui, true, crate::i18n::t("Lưu output ra file…"), "") {
+                        menu = Some(PaneMenu::Export);
+                    }
+                    if item(ui, true, crate::i18n::t("Đoạn lệnh đã lưu…"), snip_keys) {
+                        menu = Some(PaneMenu::Snippets);
+                    }
                     ui.separator();
                     if item(ui, true, crate::i18n::t("Chia dọc — cạnh nhau"), split_keys) {
                         menu = Some(PaneMenu::Split(true));
                     }
                     if item(ui, true, crate::i18n::t("Chia ngang — trên dưới"), "") {
                         menu = Some(PaneMenu::Split(false));
+                    }
+                    if split_on {
+                        let label = if broadcast { crate::i18n::t("Tắt gửi phím tới cả hai khung") } else { crate::i18n::t("Gửi phím tới cả hai khung") };
+                        if item(ui, true, label, "") {
+                            menu = Some(PaneMenu::Broadcast);
+                        }
                     }
                     if menu.is_some() {
                         ui.close();
@@ -1279,6 +1466,12 @@ impl Terminal {
                     self.want_focus = true;
                 }
                 Some(PaneMenu::Split(side)) => self.menu_split = Some(side),
+                Some(PaneMenu::Export) => self.export = Some(t.id),
+                Some(PaneMenu::Snippets) => self.snips = Some(SnipPalette { focus: true, ..Default::default() }),
+                Some(PaneMenu::Broadcast) => {
+                    self.broadcast = !self.broadcast;
+                    self.want_focus = true;
+                }
                 None => {}
             }
             // Wheel: scrollback, or arrow keys in full-screen apps (less, vim, htop).
@@ -1307,14 +1500,14 @@ impl Terminal {
                     }
                 }
             }
-            if focused {
+            if focused && !modal {
                 // Jump between commands: Ctrl+Shift+Up / Down.
                 for (k, up) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowDown, false)] {
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, k)) {
                         jump_block(t, up);
                     }
                 }
-                keyboard(ui, t, &ctx);
+                sent = keyboard(ui, t, &ctx);
             }
             // Draw.
             let mut block_act = None;
@@ -1437,7 +1630,26 @@ impl Terminal {
                 });
             }
             (restart, focused)
+        };
+        // Broadcast input: the same keys to the other half of the split.
+        if let Some(o) = mirror.filter(|&o| o != idx && o < self.tabs.len()) {
+            let other = &mut self.tabs[o];
+            if !other.done.load(Ordering::SeqCst) {
+                for s in sent {
+                    scroll_to_bottom(other);
+                    match s {
+                        Sent::Bytes(b) => {
+                            if b == b"\r" {
+                                enter_mark(other);
+                            }
+                            other.send(&b);
+                        }
+                        Sent::Paste(text) => other.paste(&text),
+                    }
+                }
+            }
         }
+        res
     }
 
     /// The find bar over the output: matching lines, previous/next (Enter, Shift+Enter), case.
@@ -1529,6 +1741,9 @@ impl Terminal {
         let mut hist_act: Option<BlockAct> = None;
         // A rename that ended: (tab id, the text typed).
         let mut rename_done: Option<(u64, String)> = None;
+        // A tab colour picked: (tab id, colour).
+        let mut recolor: Option<(u64, Option<usize>)> = None;
+        let mut snips_toggle = false;
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 10, top: 6, bottom: STRIP_BOTTOM }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1572,9 +1787,17 @@ impl Terminal {
                     } else if h > 0.0 {
                         ui.painter().rect_filled(rect, 7.0, p.bg3.gamma_multiply(h));
                     }
+                    if let Some(c) = t.color.and_then(tab_rgb) {
+                        // The tab's own colour: a bar along its top edge.
+                        let bar = egui::Rect::from_min_max(rect.min + egui::vec2(6.0, 0.0), egui::pos2(rect.right() - 6.0, rect.top() + 3.0));
+                        ui.painter().rect_filled(bar, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, if on { c } else { c.gamma_multiply(0.75) });
+                    }
                     let ic = egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::vec2(15.0, 15.0));
                     crate::icons::paint(ui, ic, icon, 15.0, if on || agent { tint } else { crate::kit::mix(p.fg3, tint, h) });
-                    let unseen = t.parser.lock().unwrap().callbacks().unseen;
+                    let (unseen, bell) = {
+                        let g = t.parser.lock().unwrap();
+                        (g.callbacks().unseen, g.callbacks().bell)
+                    };
                     if done {
                         ui.painter().circle_filled(egui::pos2(ic.right(), ic.bottom()), 3.0, p.fg3);
                     } else if let (false, Some(ok)) = (on, unseen) {
@@ -1601,8 +1824,12 @@ impl Terminal {
                         ui.painter().galley(egui::pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0), galley, tcol);
                     }
                     // Built only when the tooltip shows.
+                    let ring = bell && !on;
                     let b = b.on_hover_ui(|ui| {
                         ui.label(format!("{} — {}", t.profile.name, t.cur_dir().display()));
+                        if ring {
+                            ui.label(RichText::new(crate::i18n::t("Có chuông báo (BEL) từ tab này")).size(11.5).color(WARN_AMBER));
+                        }
                         ui.label(RichText::new(crate::i18n::t("Nhấp đúp để đổi tên")).size(11.5).color(p.fg3));
                     });
                     if b.double_clicked() {
@@ -1615,6 +1842,33 @@ impl Terminal {
                         }
                         if t.name.is_some() && ui.button(crate::i18n::t("Bỏ tên đặt")).clicked() {
                             rename_done = Some((t.id, String::new()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(crate::i18n::t("Màu tab")).size(11.5).color(p.fg3));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (k, (name, _)) in TAB_COLORS.iter().enumerate() {
+                                let c = tab_rgb(k).unwrap_or(p.accent);
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                                let picked = t.color == Some(k);
+                                ui.painter().circle_filled(r.center(), if resp.hovered() { 8.0 } else { 7.0 }, c);
+                                if picked {
+                                    ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.5, p.fg));
+                                }
+                                if resp.on_hover_text(crate::i18n::t(name)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    recolor = Some((t.id, Some(k)));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if t.color.is_some() && ui.button(crate::i18n::t("Bỏ màu tab")).clicked() {
+                            recolor = Some((t.id, None));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(crate::i18n::t("Lưu output ra file…")).clicked() {
+                            self.export = Some(t.id);
                             ui.close();
                         }
                         ui.separator();
@@ -1637,6 +1891,9 @@ impl Terminal {
                     }
                     if on || b.hovered() || xb.hovered() {
                         crate::icons::paint(ui, xr, "x", 12.0, if xb.hovered() { p.fg } else { p.fg3 });
+                    } else if ring {
+                        // A background tab rang the bell: a bell where the close button goes.
+                        crate::icons::paint(ui, xr.shrink(2.0), "bell", 12.0, WARN_AMBER);
                     }
                     if xb.on_hover_text(crate::i18n::t("Đóng tab (Ctrl+Shift+W)")).clicked() {
                         close = Some(i);
@@ -1697,7 +1954,7 @@ impl Terminal {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() {
-                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · nhấp đúp tab để đổi tên · chuột phải: menu"));
+                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -1790,7 +2047,21 @@ impl Terminal {
                                 split = Some(None);
                                 ui.close();
                             }
+                            if self.split.is_some() {
+                                ui.separator();
+                                let mut on = self.broadcast;
+                                if ui.checkbox(&mut on, crate::i18n::t("Gửi phím tới cả hai khung")).on_hover_text(crate::i18n::t("Mọi phím gõ trong khung này cũng được gửi sang khung kia. Cẩn thận: lệnh sẽ chạy ở cả hai shell.")).changed() {
+                                    self.broadcast = on;
+                                    self.want_focus = true;
+                                    ui.close();
+                                }
+                            }
                         });
+                    }
+                    let sn = chip_btn_on(ui, p, "snippet", "", self.snips.is_some());
+                    let tip = if self.embedded.is_none() { crate::i18n::t("Đoạn lệnh đã lưu (Ctrl+Shift+P) — dán vào dấu nhắc, không tự chạy") } else { crate::i18n::t("Đoạn lệnh đã lưu — dán vào dấu nhắc, không tự chạy") };
+                    if sn.on_hover_text(tip).clicked() {
+                        snips_toggle = true;
                     }
                     if let Some(t) = self.tabs.get_mut(self.active) {
                         if chip_btn(ui, p, "trash", crate::i18n::t("Xoá màn hình và lịch sử cuộn")).clicked() {
@@ -1895,6 +2166,14 @@ impl Terminal {
             if self.tabs.is_empty() {
                 self.closed_all = true;
             }
+        }
+        if let Some((id, c)) = recolor {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.color = c;
+            }
+        }
+        if snips_toggle {
+            self.toggle_snips();
         }
         if let Some((id, name)) = rename_done {
             self.rename = None;
@@ -2015,6 +2294,225 @@ impl Terminal {
         let p = Profile { id: "agent", name: label.to_string(), exe: shell, args: vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.to_string()] };
         self.spawn_profile(ctx, p, cwd);
     }
+
+    fn toggle_snips(&mut self) {
+        if self.snips.take().is_none() {
+            self.snips = Some(SnipPalette { focus: true, ..Default::default() });
+        } else {
+            self.want_focus = true;
+        }
+    }
+
+    /// The snippet palette: filter, pick with ↑ / ↓ and Enter (or a click), add / edit / delete.
+    /// A snippet is typed at the active tab's prompt as one line and never run.
+    fn snips_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(sp) = self.snips.as_mut() else { return };
+        let list = snippets_cell().lock().unwrap().clone();
+        let shown = filter_snippets(&list, &sp.query);
+        sp.cur = sp.cur.min(shown.len().saturating_sub(1));
+        let has_tab = !self.tabs.is_empty();
+        let (mut paste, mut close, mut save, mut delete) = (None::<usize>, false, None::<(Option<usize>, Snippet)>, None::<usize>);
+        let r = egui::Modal::new(egui::Id::NULL.with("term-snippets")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(16)).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "snippet", 16.0, p.accent);
+                ui.label(RichText::new(crate::i18n::t("Đoạn lệnh đã lưu")).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.label(RichText::new(crate::i18n::t("Dán vào dấu nhắc của tab đang mở dưới dạng một dòng — không tự nhấn Enter, bạn xem lại rồi tự chạy.")).size(12.0).color(p.fg3));
+            ui.add_space(8.0);
+            if let Some((idx, s)) = sp.form.as_mut() {
+                // Add / edit.
+                egui::Grid::new("term-snip-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label(crate::i18n::t("Tên"));
+                    let nr = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(crate::i18n::t("vd. Dọn build")).desired_width(420.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    if std::mem::take(&mut sp.focus) {
+                        nr.request_focus();
+                    }
+                    ui.end_row();
+                    ui.label(crate::i18n::t("Lệnh"));
+                    ui.add(egui::TextEdit::singleline(&mut s.text).font(egui::TextStyle::Monospace).hint_text("cargo clean && cargo build").desired_width(420.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    ui.end_row();
+                });
+                ui.add_space(10.0);
+                let ok = !snippet_paste_text(&s.text).is_empty();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ok, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0))).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        save = Some((*idx, s.clone()));
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        save = Some((Some(usize::MAX), Snippet::default()));
+                    }
+                });
+                return;
+            }
+            let qr = ui.add(egui::TextEdit::singleline(&mut sp.query).hint_text(crate::i18n::t("Lọc theo tên hoặc lệnh…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+            if std::mem::take(&mut sp.focus) {
+                qr.request_focus();
+            }
+            if qr.changed() {
+                sp.cur = 0;
+                sp.confirm_del = None;
+            }
+            let (up, down, enter) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
+            if up {
+                sp.cur = sp.cur.saturating_sub(1);
+            }
+            if down && sp.cur + 1 < shown.len() {
+                sp.cur += 1;
+            }
+            if enter && sp.confirm_del.is_none() && has_tab {
+                paste = shown.get(sp.cur).copied();
+            }
+            ui.add_space(6.0);
+            if list.is_empty() {
+                ui.add_space(14.0);
+                ui.vertical_centered(|ui| {
+                    crate::icons::show(ui, "snippet", 28.0, p.fg3);
+                    ui.label(RichText::new(crate::i18n::t("Chưa có đoạn lệnh nào")).family(crate::theme::semibold()).color(p.fg));
+                    ui.label(RichText::new(crate::i18n::t("Lưu các lệnh hay dùng để dán nhanh vào terminal.")).size(12.0).color(p.fg3));
+                });
+                ui.add_space(14.0);
+            } else if shown.is_empty() {
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::t("Không có đoạn lệnh khớp")).color(p.fg3)));
+                ui.add_space(10.0);
+            }
+            egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (row, &i) in shown.iter().enumerate() {
+                    let s = &list[i];
+                    if sp.confirm_del == Some(i) {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(34.0);
+                            ui.label(RichText::new(crate::i18n::tf(format!("Xoá đoạn lệnh «{}»?", s.name))).color(p.fg));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                                    sp.confirm_del = None;
+                                }
+                                if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá")).color(Color32::WHITE)).fill(FAIL_RED).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                                    delete = Some(i);
+                                }
+                            });
+                        });
+                        continue;
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+                    let on = row == sp.cur;
+                    if on {
+                        ui.painter().rect_filled(rect, 6.0, p.sel);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, p.bg3);
+                    }
+                    let tw = rect.width() - 80.0;
+                    let name = crate::kit::elide(ui, &s.name, tw, 13.5);
+                    ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 11.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+                    let mono = egui::FontId::monospace(11.5);
+                    let cmd = crate::kit::elide_with(&snippet_paste_text(&s.text), tw, |x| ui.fonts_mut(|g| g.layout_no_wrap(x.to_string(), mono.clone(), p.fg).size().x));
+                    ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, cmd, egui::FontId::monospace(11.5), p.fg2);
+                    // Edit / delete, at the right of the row.
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(rect.right() - 68.0, rect.top() + 5.0), rect.max - egui::vec2(4.0, 5.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                    let mut on_btn = false;
+                    if resp.hovered() || on || child.rect_contains_pointer(child.max_rect()) {
+                        let d = crate::kit::icon_btn(&mut child, p, "trash", crate::i18n::t("Xoá"));
+                        on_btn |= d.hovered();
+                        if d.clicked() {
+                            sp.confirm_del = Some(i);
+                        }
+                        let e = crate::kit::icon_btn(&mut child, p, "edit", crate::i18n::t("Sửa"));
+                        on_btn |= e.hovered();
+                        if e.clicked() {
+                            sp.form = Some((Some(i), s.clone()));
+                            sp.focus = true;
+                        }
+                    }
+                    let resp = resp.on_hover_text(if has_tab { crate::i18n::t("Bấm để dán vào dấu nhắc (không chạy)") } else { crate::i18n::t("Chưa có tab nào để dán") });
+                    if resp.clicked() && !on_btn && has_tab {
+                        paste = Some(i);
+                    }
+                    if on && (up || down) {
+                        resp.scroll_to_me(None);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm đoạn lệnh")).clicked() {
+                    // Start from the query when it looks like a command.
+                    let text = if shown.is_empty() { sp.query.trim().to_string() } else { String::new() };
+                    sp.form = Some((None, Snippet { name: String::new(), text }));
+                    sp.focus = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Đóng")).clicked() {
+                        close = true;
+                    }
+                    ui.label(RichText::new(crate::i18n::t("↑ / ↓ chọn · Enter dán · Esc đóng")).size(11.5).color(p.fg3));
+                });
+            });
+        });
+        let in_form = self.snips.as_ref().is_some_and(|s| s.form.is_some());
+        if r.should_close() && !in_form {
+            close = true;
+        }
+        if let Some((idx, mut s)) = save {
+            let sp = self.snips.as_mut().unwrap();
+            sp.form = None;
+            sp.focus = true;
+            if idx != Some(usize::MAX) {
+                s.text = snippet_paste_text(&s.text);
+                s.name = s.name.trim().to_string();
+                if s.name.is_empty() {
+                    s.name = s.text.chars().take(40).collect();
+                }
+                {
+                    let mut l = snippets_cell().lock().unwrap();
+                    match idx {
+                        Some(i) if i < l.len() => l[i] = s,
+                        _ => l.push(s),
+                    }
+                }
+                self.persist(Changed::Snippets);
+            }
+        }
+        if let Some(i) = delete {
+            {
+                let mut l = snippets_cell().lock().unwrap();
+                if i < l.len() {
+                    l.remove(i);
+                }
+            }
+            self.persist(Changed::Snippets);
+            if let Some(sp) = self.snips.as_mut() {
+                sp.confirm_del = None;
+            }
+        }
+        if let (Some(i), Some(t)) = (paste, self.tabs.get_mut(self.active)) {
+            if let Some(s) = list.get(i) {
+                scroll_to_bottom(t);
+                t.paste(&snippet_paste_text(&s.text));
+                crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã dán lệnh — nhấn Enter để chạy"));
+            }
+            close = true;
+        }
+        if close {
+            self.snips = None;
+            self.want_focus = true;
+        }
+    }
+}
+
+/// "Save output to file": the whole scrollback and screen of `t` to a file the user picks.
+fn export_tab(ctx: &egui::Context, t: &Session) {
+    let text = {
+        let mut g = t.parser.lock().unwrap();
+        export_text(&all_lines(&mut g))
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let start = t.cur_dir();
+    let Some(path) = rfd::FileDialog::new().set_directory(start).set_file_name(export_file_name(&t.title(), &stamp)).add_filter("Text", &["txt", "log"]).save_file() else { return };
+    match std::fs::write(&path, text) {
+        Ok(()) => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã lưu output vào {}", path.display()))),
+        Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Không lưu được file: {e}"))),
+    }
 }
 
 /// A brand colour lifted to a readable brightness for the dark theme (Codex's green and
@@ -2063,8 +2561,9 @@ fn agent_btn(ui: &mut egui::Ui, p: &Palette, label: &str, dot: Color32) -> egui:
     resp
 }
 
-/// Sends keyboard input to the shell.
-fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) {
+/// Sends keyboard input to the shell; returns what was sent (for broadcast input).
+fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) -> Vec<Sent> {
+    let mut out = vec![];
     let events = ui.input(|i| i.events.clone());
     let app = t.parser.lock().unwrap().screen().application_cursor();
     for e in events {
@@ -2073,19 +2572,27 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) {
                 t.sel = None;
                 scroll_to_bottom(t);
                 t.send(s.as_bytes());
+                out.push(Sent::Bytes(s.into_bytes()));
             }
             egui::Event::Paste(s) => {
                 scroll_to_bottom(t);
                 t.paste(&s);
+                out.push(Sent::Paste(s));
             }
             egui::Event::Copy => match t.selected_text() {
                 Some(s) => {
                     ctx.copy_text(s);
                     t.sel = None;
                 }
-                None => t.send(b"\x03"),
+                None => {
+                    t.send(b"\x03");
+                    out.push(Sent::Bytes(b"\x03".to_vec()));
+                }
             },
-            egui::Event::Cut => t.send(b"\x18"),
+            egui::Event::Cut => {
+                t.send(b"\x18");
+                out.push(Sent::Bytes(b"\x18".to_vec()));
+            }
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                 use egui::Key as K;
                 // Ctrl+Shift+C / V: always copy / paste.
@@ -2165,11 +2672,13 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context) {
                         enter_mark(t);
                     }
                     t.send(s.as_bytes());
+                    out.push(Sent::Bytes(s.into_bytes()));
                 }
             }
             _ => {}
         }
     }
+    out
 }
 
 /// A link found in the terminal text.
@@ -2264,6 +2773,9 @@ enum PaneMenu {
     Find,
     Clear,
     Split(bool),
+    Export,
+    Snippets,
+    Broadcast,
 }
 
 /// The last command that finished: its block index.
@@ -3326,6 +3838,77 @@ mod tests {
         assert_eq!(tab_name("   "), None);
         assert_eq!(tab_name(&"x".repeat(80)).map(|s| s.chars().count()), Some(40));
         assert_eq!(tab_name("Thử nghiệm ✓"), Some("Thử nghiệm ✓".into()));
+    }
+
+    #[test]
+    fn snippets_filter_and_never_carry_a_line_break() {
+        let list = vec![
+            Snippet { name: "Dọn build".into(), text: "cargo clean".into() },
+            Snippet { name: "Git log".into(), text: "git log --oneline -20".into() },
+            Snippet { name: "Docker".into(), text: "docker ps -a".into() },
+        ];
+        assert_eq!(filter_snippets(&list, ""), [0, 1, 2]);
+        assert_eq!(filter_snippets(&list, "  GIT "), [1]);
+        assert_eq!(filter_snippets(&list, "dọn cargo"), [0]);
+        assert_eq!(filter_snippets(&list, "ps -a"), [2]);
+        assert!(filter_snippets(&list, "nothing").is_empty());
+        // Pasted as one line with no Enter in it: nothing runs until the user presses Enter.
+        for t in ["ls\n", "a\r\nb\rc\nd", "x\u{2028}y\u{85}z", "\n\n  echo hi  \r\n"] {
+            let s = snippet_paste_text(t);
+            assert!(!s.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']), "{s:?}");
+            assert_eq!(s, s.trim());
+        }
+        assert_eq!(snippet_paste_text("a\r\nb"), "a  b");
+        assert_eq!(snippet_paste_text("\n"), "");
+        // An older settings file without snippets still loads.
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh"}"#).unwrap();
+        assert!(s.snippets.is_empty());
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","snippets":[{"name":"n","text":"t"}]}"#).unwrap();
+        assert_eq!(s.snippets, [Snippet { name: "n".into(), text: "t".into() }]);
+    }
+
+    #[test]
+    fn broadcast_goes_only_to_the_other_half_of_the_split() {
+        let sp = Some((3, 7, true));
+        assert_eq!(mirror_target(sp, 3, true), Some(7));
+        assert_eq!(mirror_target(sp, 7, true), Some(3));
+        assert_eq!(mirror_target(sp, 3, false), None);
+        assert_eq!(mirror_target(sp, 5, true), None);
+        assert_eq!(mirror_target(None, 3, true), None);
+    }
+
+    #[test]
+    fn scrollback_export() {
+        let lines: Vec<String> = ["PS C:\\> ls   ", "a.txt", "", "PS C:\\>", "", "   "].map(String::from).to_vec();
+        assert_eq!(export_text(&lines), "PS C:\\> ls\r\na.txt\r\n\r\nPS C:\\>\r\n");
+        assert_eq!(export_text(&[]), "\r\n");
+        assert_eq!(export_file_name("PowerShell 7", "20261213-101500"), "terminal-PowerShell-7-20261213-101500.txt");
+        assert_eq!(export_file_name("C:\\x\\a:b*?\"<>|", "s"), "terminal-C-x-a-b-s.txt");
+        assert_eq!(export_file_name("...", "s"), "terminal-s.txt");
+        assert_eq!(export_file_name("Thử nghiệm", "s"), "terminal-Thử-nghiệm-s.txt");
+        let long = export_file_name(&"x".repeat(100), "s");
+        assert!(long.len() < 60);
+        // The text of a parser, scrollback and all.
+        let mut p = parser();
+        for i in 0..30 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        let text = export_text(&all_lines(&mut p));
+        assert!(text.starts_with("line 0\r\n") && text.ends_with("line 29\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn the_bell_marks_the_tab() {
+        let mut p = parser();
+        p.process(b"hello");
+        assert!(!p.callbacks().bell);
+        p.process(b"\x07");
+        assert!(p.callbacks().bell);
+        // BEL that ends an OSC is not a bell.
+        let mut p = parser();
+        p.process(b"\x1b]0;title\x07");
+        assert!(!p.callbacks().bell);
+        assert!(TAB_COLORS.iter().enumerate().all(|(i, _)| tab_rgb(i).is_some()) && tab_rgb(TAB_COLORS.len()).is_none());
     }
 
     /// Random bytes and broken escape sequences, with resizes in between: the parser and
