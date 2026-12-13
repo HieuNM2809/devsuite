@@ -2074,16 +2074,8 @@ pub fn buffers_parse(v: &Value, known: &[String]) -> Vec<Buffer> {
         .collect()
 }
 
-fn buffers_path() -> std::path::PathBuf {
+pub(crate) fn buffers_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-db-tabs.json")
-}
-
-/// The buffers saved last time (nothing while a test screenshot is taken).
-pub fn buffers_load(known: &[String]) -> Vec<Buffer> {
-    if !can_write() {
-        return vec![];
-    }
-    std::fs::read_to_string(buffers_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| buffers_parse(&v, known)).unwrap_or_default()
 }
 
 /// Writes the buffers to `native-db-tabs.json` (not while a test screenshot is taken).

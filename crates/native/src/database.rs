@@ -4369,7 +4369,7 @@ fn show_load_problems(ctx: &egui::Context) {
 
 /// The query tabs of last time (same path as `dbx::buffers_store` writes).
 fn buffers_path() -> std::path::PathBuf {
-    devsuite_server::default_data_dir().join("native-db-tabs.json")
+    crate::dbx::buffers_path()
 }
 
 static HISTORY: std::sync::Mutex<Option<Vec<Value>>> = std::sync::Mutex::new(None);

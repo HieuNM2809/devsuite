@@ -884,10 +884,12 @@ pub(crate) fn load_or_keep<T: serde::de::DeserializeOwned + Default>(path: &std:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Kept { value: T::default(), problem: None, blocked: false, copy: None },
         Err(e) => return Kept { value: T::default(), problem: Some(tf(format!("Không đọc được {file}: {e}"))), blocked: true, copy: None },
     };
+    // Files saved by other editors may start with a UTF-8 byte-order mark, which serde rejects.
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
     if s.trim().is_empty() {
         return Kept { value: T::default(), problem: None, blocked: false, copy: None };
     }
-    match serde_json::from_str::<T>(&s) {
+    match serde_json::from_str::<T>(s) {
         Ok(value) => Kept { value, problem: None, blocked: false, copy: None },
         Err(e) => {
             let what = tf(format!("File cài đặt {file} bị hỏng ({e})"));
@@ -2195,6 +2197,10 @@ mod tests {
         std::fs::write(&path, r#"{"n": 7, "later": true}"#).unwrap();
         let k = load_or_keep::<Prefs>(&path, true);
         assert!(k.value.n == 7 && k.problem.is_none() && !k.blocked && k.copy.is_none());
+        // A byte-order mark from another editor is not damage.
+        std::fs::write(&path, "\u{feff}{\"n\": 8}").unwrap();
+        let k = load_or_keep::<Prefs>(&path, true);
+        assert!(k.value.n == 8 && k.problem.is_none() && !k.blocked && k.copy.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
