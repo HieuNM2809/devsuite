@@ -3,33 +3,45 @@
 
 **English** · [Tiếng Việt](README.vi.md)
 
-DevSuite is a Windows desktop app written in **Rust** (Tauri v2 + Axum) that puts ten developer tools in one window, plus a launcher for the Arke file explorer:
+DevSuite is a Windows desktop app written in **Rust** that puts a set of developer tools in one window. It comes in two front ends that share the same Rust backend (`devsuite-server`):
 
-| Sidebar | Works like | What it is |
-|---|---|---|
-| **Database** (Ctrl+1) | Navicat | Strata DB Studio (`navicat_fake`), linked in as a Rust library: MySQL, PostgreSQL, SQLite, SQL Server, MongoDB, Redis, **Elasticsearch / OpenSearch** and more |
-| **API** (Ctrl+2) | Postman | Relay (`fakepostman`), run as a child process. Opens signed in — no login screen |
-| **Code** (Ctrl+3) | Visual Studio Code | Monaco editor, Explorer, search & replace in files, Source Control, Markdown/image preview, git gutter, real terminal |
-| **Git** (Ctrl+4) | Fork + WebStorm diff | **Code review** of branches and working trees with a WebStorm-style side-by-side diff (F7 navigation, editable working tree, inline issues and comments), code analysis before commit, commit graph, file/hunk staging, blame, file history, branches, remotes, tags, stashes |
-| **Notepad** (Ctrl+5) | Windows 11 Notepad | Tabs, find/replace, go to line, encodings, CRLF/LF, session restore |
-| **Terminal** (Ctrl+6) | Windows Terminal | cmd, PowerShell, PowerShell 7, Git Bash and WSL tabs on a real ConPTY |
-| **Calendar** (Ctrl+7) | Google Calendar | The real Google Calendar in its own window, plus Google's embed view in the tab |
-| **Mermaid** (Ctrl+8) | Mermaid Live Editor | Diagram editor with live preview, templates for 11 diagram types, open/save `.mmd`, export SVG/PNG. Mermaid also renders in Markdown previews in Code |
-| **Linux** (Ctrl+9) | Linux admin panel | Manage servers over SSH: overview (CPU, memory, disks, network, ports, Docker), processes, systemd services, logs (journalctl / files), run commands with sudo, SSH terminal tabs |
-| **OneDrive** (Ctrl+0) | OneDrive in File Explorer | Browse your OneDrive folders with their Files On-Demand state, keep files on this device or free up space, open files in Code/Notepad/Mermaid, OneDrive on the web in its own window |
-| **Arke** | File Explorer | Launcher for [Arke](https://github.com/Koimsurai/Arke), a fast GPU-drawn file explorer written in Rust. Finds an installed copy or downloads the official portable exe from GitHub Releases (SHA-256 checked), opens folders from Code, Git and OneDrive in it. Arke runs in its own window |
+- **Native app** (`devsuite-native.exe`): drawn by Rust on the GPU with egui, no WebView. It has every tool below, including Toolbox and Gõ Việt.
+- **WebView app** (`devsuite.exe`, Tauri v2 + Axum + WebView2): the installer build. It has the first ten tools below.
+
+| Sidebar | Native app | WebView app | What it does |
+|---|---|---|---|
+| **Database** | Ctrl+1 | Ctrl+1 | Strata DB Studio (`navicat_fake`), linked in as a Rust library: MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis and **Elasticsearch / OpenSearch** (cluster view and REST console). Query tabs, editable result grids, auto reload, duplicate tables or databases, a guard before writes on production connections |
+| **API** | Ctrl+2 | Ctrl+2 | Relay (`fakepostman`), opened already signed in. Collections, environments, tests, history, cURL paste and import, code snippets, Postman v2.1 export |
+| **Code** | Ctrl+3 | Ctrl+3 | Editor with Explorer, quick open, search and replace in a folder, Source Control, split editors, go to symbol, Markdown and image preview, auto save, built-in terminal |
+| **Git** | Ctrl+4 | Ctrl+4 | **Code review** of branches and working trees with a side-by-side diff, code analysis before commit, commit graph, file and hunk staging, blame, file history, branches, remotes, tags, stashes, a 3-way merge editor |
+| **Terminal** | Ctrl+5 | Ctrl+5 | cmd, PowerShell, PowerShell 7, Git Bash and WSL tabs on a real ConPTY: split panes, command blocks, saved commands, SSH, one-click AI agent CLIs |
+| **Calendar** [*Lịch*] | Ctrl+6 | Ctrl+6 | Google Calendar, Tasks and Keep inside the tab; the native app adds the Vietnamese lunar date and almanac |
+| **Mermaid** | Ctrl+7 | Ctrl+7 | Diagram editor with live preview, templates, find and replace, open / save `.mmd`, SVG / PNG export |
+| **Linux** | Ctrl+8 | Ctrl+8 | Servers over SSH: overview (CPU, memory, disks, network, ports, Docker), processes, systemd services, logs, commands with sudo, SSH terminals |
+| **OneDrive** | Ctrl+9 | Ctrl+9 | Your OneDrive folders with their Files On-Demand state: keep on this device or free up space, open, rename, copy and move |
+| **Toolbox** [*Tiện ích*] | Ctrl+0 | – | 24 utility pages: JSON, calculator, formatter, fake data, hashes, units, time, text, Unicode, regex, text compare, Markdown, CSV table, system monitor, log viewer, environment variables, network, colours, images, QR codes, timers, cheat sheets, notes, snippets |
+| **Arke** | (sidebar) | Ctrl+0 | Launcher for [Arke](https://github.com/Koimsurai/Arke), a fast GPU-drawn file explorer written in Rust. Finds an installed copy or downloads the official portable exe from GitHub Releases (SHA-256 checked) and docks its window in the tab |
+| **Gõ Việt** | (sidebar) | – | A Vietnamese input method for every app: Telex and VNI, tone placement, spell check, abbreviations, a text converter |
+
+In the native app, Ctrl+1 … Ctrl+9 and Ctrl+0 follow the sidebar order, which you can change by dragging; the table shows the default order. Ctrl+K opens the command palette, F1 lists every shortcut, and any tool except Calendar and Arke can move into its own window (Ctrl+Alt+P).
+
+**Appearance:** white by default; the moon button picks a background (White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite) or Auto, which follows Windows.
 
 The tools call each other: open a file from Git in Code, open the repository of a Code folder in Git, open a terminal at a repository, and so on.
 
 - **User guide:** [docs/user-guide.en.md](docs/user-guide.en.md) · [Hướng dẫn sử dụng](docs/user-guide.vi.md)
+- **Changelog:** [docs/CHANGELOG.md](docs/CHANGELOG.md) · [Nhật ký thay đổi](docs/CHANGELOG.vi.md)
+- **Native app internals:** [docs/native-ui.md](docs/native-ui.md)
 
 ## Install
 
-Download `DevSuite-<version>-setup.exe` and run it. It installs for the current user (no administrator rights) into `%LOCALAPPDATA%\Programs\DevSuite`, adds Start menu (and optionally Desktop) shortcuts and an entry in *Settings → Apps* to uninstall it. The installer is in English or Vietnamese.
+Download `DevSuite-<version>-setup.exe` and run it. It installs the WebView app for the current user (no administrator rights) into `%LOCALAPPDATA%\Programs\DevSuite`, adds Start menu (and optionally Desktop) shortcuts and an entry in *Settings → Apps* to uninstall it. The installer is in English or Vietnamese.
 
 Requirements: Windows 10/11 x64, Microsoft Edge WebView2 Runtime (built into Windows 11; the installer offers the download if it is missing), and **Git for Windows** on `PATH` for the Git tool.
 
 A portable zip (`dist\DevSuite.zip`) is also produced by the build: unzip anywhere and run `devsuite.exe`.
+
+The native app is not in the installer yet: build it from source (below).
 
 ## Architecture
 
@@ -37,7 +49,7 @@ A portable zip (`dist\DevSuite.zip`) is also produced by the build: unzip anywhe
 devsuite.exe (Tauri, WebView2)
  └─ DevSuite server (Axum on 127.0.0.1:<random port>, random token on every /api call)
      ├─ /                   web UI (web/public, embedded in the binary with rust-embed)
-     ├─ /api/fs/*           read/write/search/replace files (Code, Notepad)
+     ├─ /api/fs/*           read/write/search/replace files (Code)
      ├─ /api/git/snapshot   status + refs + log + commit-graph layout in one call (Rust)
      ├─ /api/git/review     code review: range stats, changed files, automatic checks (Rust)
      ├─ /api/git/diff|commit|blame|history|gutter|show   parsed in Rust
@@ -45,17 +57,21 @@ devsuite.exe (Tauri, WebView2)
      ├─ /api/term           WebSocket ↔ ConPTY terminal
      ├─ /api/linux/*        SSH (russh): hosts, overview, exec, WebSocket ↔ remote PTY
      ├─ /api/onedrive/*     OneDrive folders, Files On-Demand state, pin / free up space
-     ├─ /api/arke/*         find / download (SHA-256 checked) / launch Arke
+     ├─ /api/arke/*         find / download (SHA-256 checked) / launch / dock Arke
      ├─ Strata server (navicat_fake) on its own port, same process
      └─ relay-server.exe (fakepostman) as a child process, killed with DevSuite (Job Object)
+
+devsuite-native.exe (egui, OpenGL)
+ └─ the same DevSuite and Strata routers in-process, called directly (no HTTP, no socket)
 ```
 
-All heavy work — parsing git output, laying out the commit graph, splitting diffs into hunks, blame, review checks, searching files, Markdown — runs in Rust. Independent git commands of one request run in parallel threads. The browser side only draws.
+All heavy work — parsing git output, laying out the commit graph, splitting diffs into hunks, blame, review checks, searching files, Markdown — runs in Rust. Independent git commands of one request run in parallel threads. The UI side only draws.
 
 | Crate | Role |
 |---|---|
 | `crates/suite` (`devsuite-server`) | Server library + `devsuite-web` binary (runs the suite in your browser) |
-| `crates/desktop` (`devsuite`) | Tauri desktop app: native open/save dialogs, extra windows (Google Calendar, OneDrive web) |
+| `crates/desktop` (`devsuite`) | Tauri desktop app: native open/save dialogs, child webviews for Google Calendar/Tasks/Keep, Arke docking, extra windows (OneDrive web) |
+| `crates/native` (`devsuite-native`) | Native egui app: every tool drawn in Rust, plus Toolbox and Gõ Việt (see [docs/native-ui.md](docs/native-ui.md)) |
 | `crates/relay` (`relay-server`) | Builds Relay's server straight from `..\fakepostman\server-rs\src` |
 
 Relay's UI (`fakepostman\public`) and sample data (`fakepostman\seed`) are embedded at build time and extracted to `%APPDATA%\DevSuite\relay`. On first start DevSuite creates its own Relay account (`devsuite`, random password in `%APPDATA%\DevSuite\relay\devsuite-account.json`) and signs the API tab in automatically. Database connections are shared with the standalone Strata app.
@@ -71,6 +87,8 @@ git clone https://github.com/HieuNM2809/relay-api-client.git ..\fakepostman
 
 Strata's UI (`navicat_fake\web\dist`) must be built first (`npm run build` in `navicat_fake\web`).
 
+WebView app:
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1                       # release build
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Debug                # debug build
@@ -81,21 +99,33 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\d
 
 `-Installer` uses NSIS 3 (`makensis`): set `NSIS_HOME`, put `makensis` on `PATH`, or let the script look in `%LOCALAPPDATA%\DevSuite-build\tools\nsis-3.11`. The installer script is `installer\devsuite.nsi`.
 
-`scripts\vendor.ps1` downloads Monaco Editor, xterm.js and Mermaid into `web\public\vendor` (runs automatically when missing). Rust unit tests: `cargo test -p devsuite-server`.
+`scripts\vendor.ps1` downloads the editor, terminal and Mermaid scripts the web UI uses into `web\public\vendor` (runs automatically when missing).
+
+Native app:
+
+```powershell
+cargo build --release -p devsuite-native
+```
+
+The release build needs about 3 GB of free space in the target folder.
+
+Rust unit tests: `cargo test -p devsuite-server` and `cargo test -p devsuite-native`.
 
 ## Run
 
-- Desktop: `devsuite.exe` (`relay-server.exe` and `WebView2Loader.dll` must be in the same folder).
+- Native app: `devsuite-native.exe` (the API tool needs `relay-server.exe` in the same folder; the Calendar tool needs the WebView2 runtime).
+- WebView app: `devsuite.exe` (`relay-server.exe` and `WebView2Loader.dll` must be in the same folder).
 - Browser: `devsuite-web.exe [--port 5180] [--no-open] [--no-token]`, then open the printed address (it contains the access token).
 
 ## Security notes
 
-- The server listens only on 127.0.0.1 and every API call needs the random token.
+- The server listens only on 127.0.0.1 and every API call needs the random token. The native app calls the backend in-process and opens no port for it.
 - SSH passwords are encrypted with Windows DPAPI (only your Windows account can decrypt them). Host keys are pinned on first connect (`%APPDATA%\DevSuite\linux\known_hosts.json`); a changed key is refused.
 - Markdown is rendered without raw HTML; Mermaid runs with `securityLevel: "strict"`.
+- The native app can lock with Windows Hello (Ctrl+Alt+L), never writes over a settings file it cannot read, and masks secrets in the API history file and in error messages.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
 
-Arke is a separate program by Koimsurai under AGPL-3.0. DevSuite does not include its code; it downloads the official release on request and starts it as its own process.
+Arke is a separate program by Koimsurai under AGPL-3.0. DevSuite does not include its code; it downloads the official release on request and starts it as its own process. When docked in the tab, DevSuite only places Arke's window inside its own.

@@ -12,6 +12,8 @@ DevSuite puts ten developer tools in one window, plus a launcher for the Arke fi
 | Ctrl+4 | Git | Ctrl+9 | OneDrive |
 | Ctrl+5 | Terminal | Ctrl+0 | Arke |
 
+In the native app the numbers follow the sidebar order, which you can change by dragging. By default Ctrl+0 opens **Toolbox** [*Tiện ích*], and Arke and Gõ Việt have no number.
+
 The Notepad tab is gone: Code does its job (see section 3). Drafts you had in Notepad were moved into Code as unsaved tabs the first time this version started.
 
 **Appearance:** DevSuite starts with a white background. Click the moon button at the bottom of the sidebar to pick a background: White, Paper (warm), Mist (soft blue), Mint, Rose, Dark, Midnight (navy), Graphite (black), or **Auto** to follow Windows' light/dark setting.
