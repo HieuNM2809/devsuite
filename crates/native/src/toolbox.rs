@@ -149,6 +149,9 @@ struct Saved {
     /// Recently opened page ids, newest first.
     #[serde(default)]
     recent: Vec<String>,
+    /// Pages open in their own windows, reopened on the next start.
+    #[serde(default)]
+    popped: Vec<String>,
 }
 
 fn saved_path() -> std::path::PathBuf {
@@ -226,6 +229,27 @@ fn nav_order(filter: &str) -> Vec<Page> {
     Group::ALL.iter().flat_map(|g| Page::ALL.iter().copied().filter(move |pg| pg.group() == *g && pg.matches(filter))).collect()
 }
 
+/// Adds `pg` to the popped-out pages; gives whether it was not there yet.
+fn pop_out(popped: &mut Vec<Page>, pg: Page) -> bool {
+    if popped.contains(&pg) {
+        return false;
+    }
+    popped.push(pg);
+    true
+}
+
+/// Takes `pg` back from the popped-out pages; gives whether it was there.
+fn pop_in(popped: &mut Vec<Page>, pg: Page) -> bool {
+    let n = popped.len();
+    popped.retain(|x| *x != pg);
+    popped.len() != n
+}
+
+/// The stable key of a page's own window (see kit::popup_window).
+fn popup_key(pg: Page) -> (&'static str, &'static str) {
+    ("toolbox-page", pg.id())
+}
+
 /// The search cursor moved by `delta` among `n` matches, wrapping.
 fn move_cursor(cur: usize, n: usize, delta: isize) -> usize {
     if n == 0 {
@@ -253,17 +277,71 @@ pub struct Toolbox {
     peek: bool,
     /// The settings file could be read (or was kept aside): saving over it is safe.
     save_ok: bool,
+    /// Pages shown in their own windows (by `popups`), in the order they were popped out. The
+    /// page state stays in `pages`: the window draws the same instance, never a copy.
+    popped: Vec<Page>,
 }
 
 impl Toolbox {
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
-    pub fn popups(&mut self, _ctx: &egui::Context, _p: &crate::theme::Palette) {}
+    pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        if self.popped.is_empty() {
+            return;
+        }
+        let mut back = None;
+        for pg in self.popped.clone() {
+            let pages = &mut self.pages;
+            let ev = kit::popup_window(ctx, p, popup_key(pg), pg.icon(), pg.name(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+                    ui.push_id(pg.id(), |ui| pages.ui(pg, ui, p));
+                });
+            });
+            match ev {
+                kit::PopupEvent::Open => {}
+                kit::PopupEvent::Back => back = Some((pg, true)),
+                kit::PopupEvent::Closed => back = Some((pg, false)),
+            }
+        }
+        if let Some((pg, show)) = back {
+            self.pop_in(pg);
+            if show {
+                self.select(pg);
+            }
+        }
+    }
+
+    /// Shows `pg` in its own window from the next frame.
+    fn pop_out(&mut self, pg: Page) {
+        if pop_out(&mut self.popped, pg) {
+            self.save();
+        }
+    }
+
+    /// Puts `pg` back into the main Toolbox area.
+    fn pop_in(&mut self, pg: Page) {
+        if pop_in(&mut self.popped, pg) {
+            self.save();
+        }
+    }
+
+    /// Brings the window of a popped-out page to the front.
+    #[allow(deprecated)] // Id::new, to match the id kit::popup_window makes.
+    fn focus_popup(ctx: &egui::Context, pg: Page) {
+        // The same viewport id kit::popup_window makes from the key.
+        let id = egui::ViewportId(egui::Id::new(("devsuite-popup", &popup_key(pg))));
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+    }
 
     pub fn new() -> Self {
         let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
-        let (saved, save_ok): (Saved, bool) = load_settings(&saved_path(), !shot);
+        let (mut saved, save_ok): (Saved, bool) = load_settings(&saved_path(), !shot);
+        if shot {
+            // Screenshot runs open no extra windows.
+            saved.popped.clear();
+        }
         // Screenshot runs can pick the page.
         let env_page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s));
         let mut tb = Self::from_saved(saved, env_page);
@@ -286,12 +364,13 @@ impl Toolbox {
             search_focus: false,
             peek: false,
             save_ok: true,
+            popped: pages_from_ids(&saved.popped, Page::ALL.len()),
         }
     }
 
     fn to_saved(&self) -> Saved {
         let ids = |v: &[Page]| v.iter().map(|p| p.id().to_string()).collect();
-        Saved { page: self.page.map(|p| p.id().to_string()), folded: self.folded, pinned: ids(&self.pinned), recent: ids(&self.recent) }
+        Saved { page: self.page.map(|p| p.id().to_string()), folded: self.folded, pinned: ids(&self.pinned), recent: ids(&self.recent), popped: ids(&self.popped) }
     }
 
     fn save(&self) {
@@ -367,7 +446,8 @@ impl Toolbox {
         }
 
         let page = self.page;
-        let (mut fold_click, mut home_click) = (false, false);
+        let (mut fold_click, mut home_click, mut pop_click) = (false, false, false);
+        let popped_now = page.is_some_and(|pg| self.popped.contains(&pg));
         kit::app_header(ui, p, "zap", t("Tiện ích"), ACCENT, |ui| {
             ui.label(RichText::new("›").size(15.0).color(p.fg3));
             match page {
@@ -392,6 +472,9 @@ impl Toolbox {
                 if page.is_some() && kit::btn(ui, p, "home", "").on_hover_text(t("Tất cả tiện ích")).clicked() {
                     home_click = true;
                 }
+                if page.is_some() && !popped_now && kit::btn(ui, p, "external", "").on_hover_text(t("Mở trong cửa sổ riêng")).clicked() {
+                    pop_click = true;
+                }
             });
         });
         if fold_click {
@@ -402,6 +485,9 @@ impl Toolbox {
         if home_click {
             self.go_home();
         }
+        if let (true, Some(pg)) = (pop_click, page) {
+            self.pop_out(pg);
+        }
 
         let icons_only = (self.folded || ui.available_width() < FOLD_BELOW) && !self.peek;
         let w = if icons_only { LIST_ICONS_W } else { LIST_W };
@@ -411,6 +497,7 @@ impl Toolbox {
             .frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 8, right: 8, top: 10, bottom: 8 }))
             .show(ui, |ui| self.list_ui(ui, p, icons_only));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.page {
+            Some(page) if self.popped.contains(&page) => self.popped_ui(ui, p, page),
             Some(page) => {
                 ui.push_id(page.id(), |ui| self.pages.ui(page, ui, p));
             }
@@ -418,18 +505,77 @@ impl Toolbox {
         });
     }
 
-    /// The right-click menu of a page in the list or the overview: pin or unpin it.
+    /// The placeholder for the open page while it is shown in its own window.
+    fn popped_ui(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page) {
+        let (mut show, mut back) = (false, false);
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.28).max(20.0));
+            egui::Frame::new()
+                .fill(p.bg2)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(24, 18))
+                .show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                        ui.painter().rect_filled(r, 10.0, kit::mix(p.bg2, ACCENT, if p.dark { 0.24 } else { 0.14 }));
+                        crate::icons::paint(ui, r, pg.icon(), 22.0, ACCENT);
+                        ui.add_space(10.0);
+                        let page = pg.name();
+                        ui.label(RichText::new(crate::i18n::tf(format!("{page} đang mở trong cửa sổ riêng"))).size(13.5).strong().color(p.fg));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            show = kit::primary_btn(ui, p, "external", t("Hiện cửa sổ")).clicked();
+                            back = kit::btn(ui, p, "home", t("Đưa về đây")).clicked();
+                        });
+                    });
+                });
+        });
+        if show {
+            Self::focus_popup(ui.ctx(), pg);
+        }
+        if back {
+            self.pop_in(pg);
+        }
+    }
+
+    /// The right-click menu of a page in the list or the overview: pin or unpin it, open it in
+    /// its own window, or show / bring back its window.
     fn pin_menu(&mut self, resp: &egui::Response, pg: Page) {
         let pinned = self.pinned.contains(&pg);
-        let mut toggle = false;
+        let popped = self.popped.contains(&pg);
+        let (mut toggle, mut out, mut show, mut back) = (false, false, false, false);
         resp.context_menu(|ui| {
             if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
                 toggle = true;
                 ui.close();
             }
+            if popped {
+                if ui.button(t("Hiện cửa sổ")).clicked() {
+                    show = true;
+                    ui.close();
+                }
+                if ui.button(t("Đưa về đây")).clicked() {
+                    back = true;
+                    ui.close();
+                }
+            } else if ui.button(t("Mở trong cửa sổ riêng")).clicked() {
+                out = true;
+                ui.close();
+            }
         });
         if toggle {
             self.toggle_pin(pg);
+        }
+        if out {
+            self.pop_out(pg);
+        }
+        if show {
+            Self::focus_popup(&resp.ctx, pg);
+        }
+        if back {
+            self.pop_in(pg);
         }
     }
 
@@ -899,6 +1045,41 @@ mod tests {
         assert_eq!(back.pinned, vec!["qr", "json"]);
         assert_eq!(back.recent, vec!["diff", "time"]);
         assert_eq!(back.page, None);
+    }
+
+    #[test]
+    fn pop_out_and_in_keep_one_entry_per_page() {
+        let mut v = Vec::new();
+        assert!(pop_out(&mut v, Page::Json));
+        assert!(!pop_out(&mut v, Page::Json));
+        assert!(pop_out(&mut v, Page::Qr));
+        assert_eq!(v, vec![Page::Json, Page::Qr]);
+        assert!(pop_in(&mut v, Page::Json));
+        assert!(!pop_in(&mut v, Page::Json));
+        assert_eq!(v, vec![Page::Qr]);
+    }
+
+    #[test]
+    fn popped_pages_round_trip_and_drop_unknown_ids() {
+        let s: Saved = serde_json::from_str(r#"{"page":"qr","popped":["json","gone","json","timer"]}"#).unwrap();
+        let mut tb = Toolbox::from_saved(s, None);
+        assert_eq!(tb.popped, vec![Page::Json, Page::Timer]);
+        assert_eq!(tb.to_saved().popped, vec!["json", "timer"]);
+        tb.pop_in(Page::Json);
+        tb.pop_out(Page::Qr);
+        assert_eq!(tb.to_saved().popped, vec!["timer", "qr"]);
+        // Older files without the field: nothing popped out.
+        let tb = Toolbox::from_saved(serde_json::from_str(r#"{"page":"qr"}"#).unwrap(), None);
+        assert!(tb.popped.is_empty());
+    }
+
+    #[test]
+    fn popup_keys_are_unique() {
+        for (i, a) in Page::ALL.iter().enumerate() {
+            for b in &Page::ALL[i + 1..] {
+                assert_ne!(popup_key(*a), popup_key(*b));
+            }
+        }
     }
 
     #[test]
