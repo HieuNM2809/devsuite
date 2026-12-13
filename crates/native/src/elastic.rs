@@ -192,6 +192,18 @@ pub struct EsView {
     shards_req: Option<Pending>,
     explain: Option<(ShardRow, Option<Result<Value, String>>)>,
     explain_req: Option<Pending>,
+    /// Discover's query builder: open, its rows, and whether any row (OR) or every row (AND) must match.
+    s_qb_open: bool,
+    s_qb_rows: Vec<QbRow>,
+    s_qb_any: bool,
+    /// Saved searches of this connection, the name typed to save one, a delete awaiting its second click.
+    s_saved: Vec<SavedSearch>,
+    s_save_name: String,
+    s_saved_del: Option<usize>,
+    /// Overview auto refresh: the interval (0 off), the last reload and when the health last came in.
+    auto_secs: u64,
+    auto_last: std::time::Instant,
+    health_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 /// Sends one console request (`METHOD /path` and an optional JSON body).
@@ -1563,6 +1575,257 @@ fn page_csv(docs: &[Value], cols: &[String]) -> String {
     out
 }
 
+// ---------- query builder ----------
+
+/// The operator of a query builder row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum QbOp {
+    Is,
+    IsNot,
+    Match,
+    OneOf,
+    Exists,
+    Missing,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Between,
+    Prefix,
+    Wildcard,
+}
+
+const QB_OPS: [QbOp; 13] = [QbOp::Is, QbOp::IsNot, QbOp::Match, QbOp::OneOf, QbOp::Exists, QbOp::Missing, QbOp::Gt, QbOp::Gte, QbOp::Lt, QbOp::Lte, QbOp::Between, QbOp::Prefix, QbOp::Wildcard];
+
+impl QbOp {
+    fn label(self) -> &'static str {
+        let t = crate::i18n::t;
+        match self {
+            QbOp::Is => t("là"),
+            QbOp::IsNot => t("không là"),
+            QbOp::Match => t("chứa (match)"),
+            QbOp::OneOf => t("là một trong"),
+            QbOp::Exists => t("có giá trị"),
+            QbOp::Missing => t("không có giá trị"),
+            QbOp::Gt => ">",
+            QbOp::Gte => "≥",
+            QbOp::Lt => "<",
+            QbOp::Lte => "≤",
+            QbOp::Between => t("trong khoảng"),
+            QbOp::Prefix => t("bắt đầu bằng"),
+            QbOp::Wildcard => t("khớp mẫu (* ?)"),
+        }
+    }
+
+    /// How many values the operator takes.
+    fn arity(self) -> usize {
+        match self {
+            QbOp::Exists | QbOp::Missing => 0,
+            QbOp::Between => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// One condition of the query builder: field, operator and value(s).
+#[derive(Clone, Debug, PartialEq)]
+struct QbRow {
+    field: String,
+    op: QbOp,
+    value: String,
+    /// The upper bound of "between".
+    value2: String,
+}
+
+impl Default for QbRow {
+    fn default() -> Self {
+        QbRow { field: String::new(), op: QbOp::Is, value: String::new(), value2: String::new() }
+    }
+}
+
+/// A value typed for a field of type `ty`: a number for numeric fields, true / false for
+/// booleans, text for the rest (dates keep their text: `2024-01-01`, `now-1d`).
+fn qb_value(s: &str, ty: &str) -> Result<Value, String> {
+    let s = s.trim();
+    match type_tag(ty) {
+        "#" => s
+            .parse::<i64>()
+            .ok()
+            .map(Value::from)
+            .or_else(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number))
+            .ok_or_else(|| crate::i18n::tf(format!("\"{s}\" không phải số"))),
+        "b" => match s.to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(crate::i18n::tf(format!("\"{s}\" không phải true / false"))),
+        },
+        _ => Ok(Value::String(s.to_string())),
+    }
+}
+
+/// `{ key: value }`.
+fn obj1(key: &str, v: Value) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(key.to_string(), v);
+    Value::Object(m)
+}
+
+/// One builder row as a query clause and whether it is negated (must_not); None for a row
+/// without a field. Exact matches on a text field go to its keyword multi-field when it has one.
+fn qb_clause(r: &QbRow, fields: &[MapField]) -> Result<Option<(Value, bool)>, String> {
+    let f = r.field.trim();
+    if f.is_empty() {
+        return Ok(None);
+    }
+    let ty = fields.iter().find(|x| x.path == f).map(|x| x.ty.clone()).unwrap_or_default();
+    let (exact, exact_ty) = sort_field(fields, f);
+    let text_only = exact_ty == "text";
+    let need = |s: &str| -> Result<String, String> {
+        let s = s.trim();
+        if s.is_empty() { Err(crate::i18n::tf(format!("{f}: thiếu giá trị"))) } else { Ok(s.to_string()) }
+    };
+    let clause = match r.op {
+        QbOp::Is | QbOp::IsNot => {
+            let v = qb_value(&need(&r.value)?, &ty)?;
+            if text_only { obj1("match_phrase", obj1(f, v)) } else { obj1("term", obj1(&exact, v)) }
+        }
+        QbOp::Match => obj1("match", obj1(f, Value::String(need(&r.value)?))),
+        QbOp::OneOf => {
+            let vals = need(&r.value)?.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| qb_value(s, &ty)).collect::<Result<Vec<_>, _>>()?;
+            if text_only {
+                json!({ "bool": { "should": vals.into_iter().map(|v| obj1("match_phrase", obj1(f, v))).collect::<Vec<_>>(), "minimum_should_match": 1 } })
+            } else {
+                obj1("terms", obj1(&exact, Value::Array(vals)))
+            }
+        }
+        QbOp::Exists | QbOp::Missing => json!({ "exists": { "field": f } }),
+        QbOp::Gt | QbOp::Gte | QbOp::Lt | QbOp::Lte => {
+            let k = match r.op {
+                QbOp::Gt => "gt",
+                QbOp::Gte => "gte",
+                QbOp::Lt => "lt",
+                _ => "lte",
+            };
+            obj1("range", obj1(f, obj1(k, qb_value(&need(&r.value)?, &ty)?)))
+        }
+        QbOp::Between => obj1("range", obj1(f, json!({ "gte": qb_value(&need(&r.value)?, &ty)?, "lte": qb_value(&need(&r.value2)?, &ty)? }))),
+        QbOp::Prefix => obj1("prefix", obj1(&exact, Value::String(need(&r.value)?))),
+        QbOp::Wildcard => obj1("wildcard", obj1(&exact, Value::String(need(&r.value)?))),
+    };
+    Ok(Some((clause, matches!(r.op, QbOp::IsNot | QbOp::Missing))))
+}
+
+/// The query of the builder's rows: every condition (AND: a bool must / must_not) or any of them
+/// (OR: a bool should with at least one match). No condition: match_all.
+fn qb_query(rows: &[QbRow], any: bool, fields: &[MapField]) -> Result<Value, String> {
+    let mut pos = vec![];
+    let mut neg = vec![];
+    for r in rows {
+        if let Some((c, n)) = qb_clause(r, fields)? {
+            if n { neg.push(c) } else { pos.push(c) }
+        }
+    }
+    if pos.is_empty() && neg.is_empty() {
+        return Ok(json!({ "match_all": {} }));
+    }
+    if neg.is_empty() && pos.len() == 1 {
+        return Ok(pos.remove(0));
+    }
+    let mut b = serde_json::Map::new();
+    if any {
+        let should: Vec<Value> = pos.into_iter().chain(neg.into_iter().map(|c| json!({ "bool": { "must_not": [c] } }))).collect();
+        b.insert("should".into(), Value::Array(should));
+        b.insert("minimum_should_match".into(), json!(1));
+    } else {
+        if !pos.is_empty() {
+            b.insert("must".into(), Value::Array(pos));
+        }
+        if !neg.is_empty() {
+            b.insert("must_not".into(), Value::Array(neg));
+        }
+    }
+    Ok(obj1("bool", Value::Object(b)))
+}
+
+// ---------- saved searches ----------
+
+/// A Discover search kept by name, per connection.
+#[derive(Clone, Debug, PartialEq)]
+struct SavedSearch {
+    name: String,
+    index: String,
+    query: String,
+    /// The time range as date math (`now-1h`; empty: all time).
+    since: String,
+    cols: Vec<String>,
+}
+
+fn saved_path() -> std::path::PathBuf {
+    devsuite_server::default_data_dir().join("native-es-searches.json")
+}
+
+fn saved_parse(v: &Value) -> Vec<SavedSearch> {
+    let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| SavedSearch { name: s(x, "name"), index: s(x, "index"), query: s(x, "query"), since: s(x, "since"), cols: x["cols"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() })
+        .filter(|x| !x.name.trim().is_empty())
+        .collect()
+}
+
+fn saved_json(list: &[SavedSearch]) -> Value {
+    Value::Array(list.iter().map(|x| json!({ "name": x.name, "index": x.index, "query": x.query, "since": x.since, "cols": x.cols })).collect())
+}
+
+/// Saves a search: one with the same name (case and spaces aside) is replaced in place.
+fn saved_upsert(list: &mut Vec<SavedSearch>, mut s: SavedSearch) {
+    s.name = s.name.trim().to_string();
+    let key = s.name.to_lowercase();
+    match list.iter_mut().find(|x| x.name.trim().to_lowercase() == key) {
+        Some(x) => *x = s,
+        None => list.push(s),
+    }
+}
+
+/// The index of a `RANGES` entry from its date math (all time when unknown).
+fn range_index(since: &str) -> usize {
+    RANGES.iter().position(|r| r.1 == since).unwrap_or(0)
+}
+
+fn saved_load(conn: &str) -> Vec<SavedSearch> {
+    let v: Value = std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    saved_parse(&v[conn])
+}
+
+/// Writes one connection's saved searches (never in screenshot runs).
+fn saved_save(conn: &str, list: &[SavedSearch]) -> Result<(), String> {
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return Ok(());
+    }
+    let path = saved_path();
+    let existing = std::fs::read_to_string(&path).ok();
+    let (out, ok) = conn_merge(existing.as_deref(), conn, saved_json(list));
+    if !ok {
+        // A damaged file is kept aside, not overwritten.
+        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    }
+    crate::theme::write_atomic(&path, &out)
+}
+
+// ---------- auto refresh ----------
+
+/// The `_cat/nodes` columns of the overview and the node list.
+const NODES_PATH: &str = "/_cat/nodes?h=name,ip,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.used_percent,version,uptime&full_id=false";
+
+/// The overview's auto refresh intervals: (seconds, label); 0 is off.
+const AUTO_REFRESH: &[(u64, &str)] = &[(0, "Tắt"), (5, "5 giây"), (10, "10 giây"), (30, "30 giây"), (60, "1 phút"), (300, "5 phút")];
+
+/// Whether the overview reloads now: on, nothing loading, and the interval passed.
+fn auto_due(elapsed: std::time::Duration, secs: u64, busy: bool) -> bool {
+    secs > 0 && !busy && elapsed >= std::time::Duration::from_secs(secs)
+}
+
 // ---------- JSON tree ----------
 
 /// What a right-click in Discover's document tree asks for.
@@ -1786,6 +2049,15 @@ impl EsView {
             shards_req: None,
             explain: None,
             explain_req: None,
+            s_qb_open: false,
+            s_qb_rows: vec![QbRow::default()],
+            s_qb_any: false,
+            s_saved: saved_load(conn),
+            s_save_name: String::new(),
+            s_saved_del: None,
+            auto_secs: 0,
+            auto_last: std::time::Instant::now(),
+            health_at: None,
         };
         v.reload(ctx);
         v
@@ -1820,12 +2092,26 @@ impl EsView {
         self.info_req = Some(es(ctx, &c, "GET", "/", None));
         self.health_req = Some(es(ctx, &c, "GET", "/_cluster/health", None));
         self.stats_req = Some(es(ctx, &c, "GET", "/_cluster/stats", None));
-        self.nodes_req = Some(es(ctx, &c, "GET", "/_cat/nodes?h=name,ip,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.used_percent,version,uptime&full_id=false", None));
+        self.nodes_req = Some(es(ctx, &c, "GET", NODES_PATH, None));
         self.reload_indices(ctx);
         self.shards = None;
         self.shards_req = None;
         // Mappings may have changed: Discover reloads its fields on the next search.
         self.s_fields_for = None;
+        self.auto_last = std::time::Instant::now();
+    }
+
+    /// The overview's auto refresh: health, stats and nodes again (read-only GETs), and the
+    /// shards that are not started once the health is back.
+    fn refresh_live(&mut self, ctx: &egui::Context) {
+        let c = self.conn.clone();
+        self.health_req = Some(es(ctx, &c, "GET", "/_cluster/health", None));
+        self.stats_req = Some(es(ctx, &c, "GET", "/_cluster/stats", None));
+        self.nodes_req = Some(es(ctx, &c, "GET", NODES_PATH, None));
+        if self.shards_req.is_none() {
+            self.shards = None;
+        }
+        self.auto_last = std::time::Instant::now();
     }
 
     fn reload_indices(&mut self, ctx: &egui::Context) {
@@ -1845,7 +2131,16 @@ impl EsView {
             }
         };
         take(&mut self.info_req, &mut self.info, &mut self.note);
-        take(&mut self.health_req, &mut self.health, &mut self.note);
+        if let Some(r) = self.health_req.as_ref().and_then(Pending::poll) {
+            self.health_req = None;
+            match r {
+                Ok(v) => {
+                    self.health = Some(raw(&v));
+                    self.health_at = Some(chrono::Local::now());
+                }
+                Err(e) => self.note = Some((e, true)),
+            }
+        }
         take(&mut self.stats_req, &mut self.stats, &mut self.note);
         take(&mut self.nodes_req, &mut self.nodes, &mut self.note);
         take(&mut self.indices_req, &mut self.indices, &mut self.note);
@@ -2026,6 +2321,19 @@ impl EsView {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut act = None;
+        // Auto refresh of the overview and the node list (only while one of them is shown).
+        let live = matches!(self.view, View::Cluster | View::Nodes);
+        if live && self.auto_secs > 0 {
+            if auto_due(self.auto_last.elapsed(), self.auto_secs, self.busy()) {
+                self.refresh_live(ctx);
+            }
+            let left = std::time::Duration::from_secs(self.auto_secs).saturating_sub(self.auto_last.elapsed());
+            ctx.request_repaint_after(left.max(std::time::Duration::from_millis(250)));
+        }
+        // Ctrl+B opens / closes Discover's query builder.
+        if self.view == View::Search && self.modal.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
+            self.s_qb_open = !self.s_qb_open;
+        }
         // Header: cluster name, health, version, then the views.
         let cluster = self.info.as_ref().and_then(|i| i["cluster_name"].as_str()).or_else(|| self.health.as_ref().and_then(|h| h["cluster_name"].as_str())).unwrap_or("Elasticsearch").to_string();
         ui.horizontal(|ui| {
@@ -2044,6 +2352,22 @@ impl EsView {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
                     self.reload(ctx);
+                }
+                if live {
+                    let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.auto_secs).map_or("", |a| a.1);
+                    let r = egui::ComboBox::from_id_salt("es-auto").width(96.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
+                        for &(secs, label) in AUTO_REFRESH {
+                            if ui.selectable_label(self.auto_secs == secs, crate::i18n::t(label)).clicked() {
+                                self.auto_secs = secs;
+                                self.auto_last = std::time::Instant::now();
+                            }
+                        }
+                    });
+                    r.response.on_hover_text(crate::i18n::t("Tự làm mới sức khoẻ, thống kê và node (chỉ đọc, chỉ khi đang xem Tổng quan hoặc Node)"));
+                    crate::icons::show(ui, "timer", 14.0, if self.auto_secs > 0 { p.accent } else { p.fg3 });
+                    if let Some(at) = self.health_at {
+                        ui.label(RichText::new(crate::i18n::tf(format!("Cập nhật {}", at.format("%H:%M:%S")))).size(11.5).color(p.fg3));
+                    }
                 }
                 if self.busy() {
                     ui.spinner();
@@ -2639,8 +2963,14 @@ impl EsView {
                     }
                 });
             });
-            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 210.0));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 280.0));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            if kit::icon_btn_on(ui, p, "sliders", crate::i18n::t("Bộ dựng truy vấn: trường / toán tử / giá trị → truy vấn bool (Ctrl+B)"), self.s_qb_open).clicked() {
+                self.s_qb_open = !self.s_qb_open;
+            }
+            if self.saved_menu(ui, p) {
                 go = true;
             }
             ui.label(RichText::new(crate::i18n::t("cỡ")).color(p.fg3));
@@ -2649,6 +2979,9 @@ impl EsView {
                 go = true;
             }
         });
+        if self.s_qb_open && self.builder_ui(ui, p) {
+            go = true;
+        }
         if go {
             self.s_from = 0;
             self.search(ctx);
@@ -2778,6 +3111,228 @@ impl EsView {
                 ui.allocate_ui_with_layout(egui::vec2(dw, avail.y), top_down, |ui| self.doc_ui(ui, p, ctx, i));
             }
         });
+    }
+
+    /// The saved searches menu: save the current search under a name, open or delete one. True
+    /// when a saved search was opened (it runs).
+    fn saved_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        let t = crate::i18n::t;
+        let tip = if self.s_saved.is_empty() { t("Tìm kiếm đã lưu").to_string() } else { crate::i18n::tf(format!("Tìm kiếm đã lưu ({})", self.s_saved.len())) };
+        let b = kit::icon_btn_on(ui, p, "star", &tip, !self.s_saved.is_empty());
+        let mut open: Option<usize> = None;
+        let mut changed = false;
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(320.0);
+            ui.label(RichText::new(t("TÌM KIẾM ĐÃ LƯU")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_save_name)).hint_text(t("Tên cho tìm kiếm này…")).desired_width(210.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let name = self.s_save_name.trim().to_string();
+                let exists = self.s_saved.iter().any(|s| s.name.to_lowercase() == name.to_lowercase());
+                let label = if exists { t("Ghi đè") } else { t("Lưu") };
+                let b = ui.add_enabled(!name.is_empty(), kit::primary(label, p).min_size(egui::vec2(0.0, 30.0)));
+                let b = b.on_hover_text(t("Lưu index, truy vấn, khoảng thời gian và các cột hiện tại"));
+                if !name.is_empty() && (b.clicked() || enter) {
+                    let since = RANGES.get(self.s_range).map_or("", |r| r.1).to_string();
+                    saved_upsert(&mut self.s_saved, SavedSearch { name: name.clone(), index: self.s_index.trim().to_string(), query: self.s_query.clone(), since, cols: self.s_cols.clone() });
+                    self.s_save_name.clear();
+                    changed = true;
+                }
+            });
+            ui.separator();
+            if self.s_saved.is_empty() {
+                ui.label(RichText::new(t("Chưa có tìm kiếm nào được lưu.")).color(p.fg3));
+                return;
+            }
+            let mut del: Option<usize> = None;
+            egui::ScrollArea::vertical().id_salt("es-saved").max_height(320.0).show(ui, |ui| {
+                for (k, s) in self.s_saved.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let idx = if s.index.is_empty() { t("Mọi index").to_string() } else { s.index.clone() };
+                        let detail = format!("{idx}\n{}", if s.query.trim().is_empty() { "*" } else { s.query.as_str() });
+                        let w = ui.available_width() - 70.0;
+                        let r = ui.add_sized([w.max(120.0), 26.0], egui::Button::new(RichText::new(&s.name).family(crate::theme::semibold())).frame(false));
+                        if r.on_hover_text(detail).clicked() {
+                            open = Some(k);
+                            ui.close();
+                        }
+                        ui.label(RichText::new(kit::elide(ui, &idx, 60.0, 11.0)).size(11.0).color(p.fg3));
+                        if self.s_saved_del == Some(k) {
+                            if ui.add(egui::Button::new(RichText::new(t("Xoá?")).size(11.5).color(Color32::WHITE)).fill(health_color(p, "red"))).clicked() {
+                                del = Some(k);
+                            }
+                        } else if kit::icon_btn(ui, p, "trash", t("Xoá (nhấp lần nữa để xác nhận)")).clicked() {
+                            self.s_saved_del = Some(k);
+                        }
+                    });
+                }
+            });
+            if let Some(k) = del {
+                self.s_saved.remove(k);
+                self.s_saved_del = None;
+                changed = true;
+            }
+        });
+        if changed {
+            match saved_save(&self.conn, &self.s_saved) {
+                Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã lưu danh sách tìm kiếm")),
+                Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
+            }
+        }
+        if let Some(k) = open {
+            let s = self.s_saved[k].clone();
+            self.s_index = s.index;
+            self.s_query = s.query;
+            self.s_range = range_index(&s.since);
+            self.s_cols = s.cols;
+            self.s_saved_del = None;
+            return true;
+        }
+        false
+    }
+
+    /// The query builder: rows of field / operator / value, the bool query they make shown before
+    /// it is used. True when "apply" was clicked (the query box got the query: search).
+    fn builder_ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        let t = crate::i18n::t;
+        let fields: Vec<(String, String)> = self.s_fields.iter().filter(|f| !matches!(f.ty.as_str(), "object" | "nested")).map(|f| (f.path.clone(), f.ty.clone())).collect();
+        let query = qb_query(&self.s_qb_rows, self.s_qb_any, &self.s_fields);
+        let mut apply = false;
+        let mut to_console = false;
+        let mut remove: Option<usize> = None;
+        ui.add_space(4.0);
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("BỘ DỰNG TRUY VẤN")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                kit::seg(ui, p, &mut self.s_qb_any, &[(false, t("Khớp tất cả (AND)")), (true, t("Khớp bất kỳ (OR)"))]);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "x", t("Đóng (Ctrl+B)")).clicked() {
+                        self.s_qb_open = false;
+                    }
+                    if kit::icon_btn(ui, p, "refresh", t("Xoá mọi điều kiện")).clicked() {
+                        self.s_qb_rows = vec![QbRow::default()];
+                    }
+                });
+            });
+            if fields.is_empty() {
+                ui.label(RichText::new(t("Chưa có danh sách trường: tìm một lần để nạp mapping của index (vẫn gõ tên trường được).")).size(12.0).color(p.fg3));
+            }
+            ui.add_space(4.0);
+            let n = self.s_qb_rows.len();
+            for (k, row) in self.s_qb_rows.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(field(egui::TextEdit::singleline(&mut row.field)).id_salt(("es-qb-f", k)).hint_text(t("trường")).font(egui::TextStyle::Monospace).desired_width(190.0));
+                    let b = kit::icon_btn(ui, p, "chevron-down", t("Chọn trường"));
+                    egui::Popup::menu(&b).show(|ui| {
+                        ui.set_min_width(260.0);
+                        let f = row.field.trim().to_lowercase();
+                        egui::ScrollArea::vertical().id_salt(("es-qb-fl", k)).max_height(320.0).show(ui, |ui| {
+                            let list: Vec<&(String, String)> = fields.iter().filter(|(n, _)| f.is_empty() || n.to_lowercase().contains(&f) || fields.iter().any(|x| x.0 == row.field)).collect();
+                            if list.is_empty() {
+                                ui.label(RichText::new(t("Không có trường nào khớp.")).color(p.fg3));
+                            }
+                            for (name, ty) in list {
+                                let tc = type_color(ty, p);
+                                if ui.selectable_label(row.field == *name, RichText::new(format!("{name}  ·  {ty}")).monospace().size(12.0).color(if row.field == *name { p.accent } else { tc })).clicked() {
+                                    row.field = name.clone();
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    egui::ComboBox::from_id_salt(("es-qb-op", k)).width(140.0).selected_text(row.op.label()).show_ui(ui, |ui| {
+                        for op in QB_OPS {
+                            ui.selectable_value(&mut row.op, op, op.label());
+                        }
+                    });
+                    let ty = fields.iter().find(|x| x.0 == row.field.trim()).map(|x| x.1.as_str()).unwrap_or("");
+                    let date = matches!(ty, "date" | "date_nanos");
+                    match row.op.arity() {
+                        0 => {}
+                        2 => {
+                            ui.add(field(egui::TextEdit::singleline(&mut row.value)).id_salt(("es-qb-v", k)).hint_text(if date { "now-7d" } else { t("từ") }).font(egui::TextStyle::Monospace).desired_width(120.0));
+                            ui.label(RichText::new("–").color(p.fg3));
+                            ui.add(field(egui::TextEdit::singleline(&mut row.value2)).id_salt(("es-qb-v2", k)).hint_text(if date { "now" } else { t("đến") }).font(egui::TextStyle::Monospace).desired_width(120.0));
+                        }
+                        _ => {
+                            let hint = match row.op {
+                                QbOp::OneOf => t("a, b, c"),
+                                QbOp::Wildcard => "abc*",
+                                _ if date => "2024-01-31 / now-1d",
+                                _ => t("giá trị"),
+                            };
+                            let r = ui.add(field(egui::TextEdit::singleline(&mut row.value)).id_salt(("es-qb-v", k)).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(260.0));
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                apply = true;
+                            }
+                        }
+                    }
+                    if !ty.is_empty() {
+                        kit::badge(ui, p, ty);
+                    }
+                    if n > 1 && kit::icon_btn(ui, p, "trash", t("Bỏ điều kiện")).clicked() {
+                        remove = Some(k);
+                    }
+                });
+            }
+            if kit::btn(ui, p, "plus", t("Điều kiện")).clicked() {
+                self.s_qb_rows.push(QbRow::default());
+            }
+            ui.add_space(6.0);
+            match &query {
+                Ok(q) => {
+                    ui.label(RichText::new(t("Truy vấn sẽ gửi:")).size(12.0).color(p.fg2));
+                    let text = serde_json::to_string_pretty(q).unwrap_or_default();
+                    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical().id_salt("es-qb-json").max_height(160.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.fg)).selectable(true));
+                        });
+                    });
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).size(12.0).color(health_color(p, "red")));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(query.is_ok(), kit::primary(t("Áp dụng & tìm"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Đặt truy vấn này vào ô tìm kiếm rồi tìm (Enter trong ô giá trị)")).clicked() {
+                    apply = true;
+                }
+                if let Ok(q) = &query {
+                    if kit::btn(ui, p, "copy", t("Sao chép JSON")).clicked() {
+                        ui.ctx().copy_text(serde_json::to_string_pretty(&json!({ "query": q })).unwrap_or_default());
+                        kit::toast(ui.ctx(), kit::Kind::Info, t("Đã sao chép"));
+                    }
+                    if kit::btn(ui, p, "terminal", t("Mở trong Console")).on_hover_text(t("Thêm request _search này vào cuối Console (chưa chạy)")).clicked() {
+                        to_console = true;
+                    }
+                }
+            });
+        });
+        if let Some(k) = remove {
+            self.s_qb_rows.remove(k);
+        }
+        let Ok(q) = query else { return false };
+        if to_console {
+            let idx = if self.s_index.trim().is_empty() { "_search".to_string() } else { format!("{}/_search", self.s_index.trim()) };
+            let body = serde_json::to_string_pretty(&json!({ "query": q, "size": 20 })).unwrap_or_default();
+            if !self.r_text.ends_with('\n') {
+                self.r_text.push('\n');
+            }
+            self.r_text.push_str(&format!("\nGET /{idx}\n{body}\n"));
+            self.r_dirty = Some(std::time::Instant::now());
+            self.view = View::Rest;
+            return false;
+        }
+        if apply {
+            self.s_query = serde_json::to_string(&q).unwrap_or_default();
+            return true;
+        }
+        false
     }
 
     /// The fields that can be columns: the mapped ones, then those only seen in the documents.
@@ -3038,6 +3593,13 @@ impl EsView {
                 }
                 if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép JSON")).clicked() {
                     ui.ctx().copy_text(serde_json::to_string_pretty(&src).unwrap_or_default());
+                    kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép"));
+                }
+                if let Some(ix) = &edit_in {
+                    if kit::icon_btn(ui, p, "terminal", crate::i18n::t("Sao chép request GET của document (dán vào Console)")).clicked() {
+                        ui.ctx().copy_text(format!("GET /{ix}/_doc/{}", enc(&id)));
+                        kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép"));
+                    }
                 }
                 // Saving by id needs the one index the document is in.
                 match &edit_in {
@@ -3722,6 +4284,8 @@ impl EsView {
         // Another modal that replaces this one (settings → their editor).
         let mut next: Option<Modal> = None;
         let mut console_go: Option<Vec<ConsoleReq>> = None;
+        // A mapping field sent to Discover's query builder: (index, field).
+        let mut to_builder: Option<(String, String)> = None;
         let r = egui::Modal::new(egui::Id::NULL.with("es-modal")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             match &mut m {
                 Modal::Json { title, text } => {
@@ -3847,7 +4411,30 @@ impl EsView {
                                     let name = if f.is_empty() { r.path.rsplit('.').next().unwrap_or(&r.path) } else { r.path.as_str() };
                                     ui.horizontal(|ui| {
                                         ui.add_space(if f.is_empty() { r.depth as f32 * 16.0 } else { 0.0 });
-                                        ui.label(RichText::new(name).monospace().color(if r.multi { p.fg2 } else { p.fg })).on_hover_text(r.path.as_str());
+                                        let tc = type_color(&r.ty, p);
+                                        egui::Frame::new().fill(tc.gamma_multiply(0.14)).corner_radius(4).inner_margin(egui::Margin::symmetric(3, 0)).show(ui, |ui| {
+                                            ui.label(RichText::new(type_tag(&r.ty)).monospace().size(10.5).color(tc));
+                                        });
+                                        let lr = ui.add(egui::Label::new(RichText::new(name).monospace().color(if r.multi { p.fg2 } else { p.fg })).sense(egui::Sense::click()));
+                                        let lr = lr.on_hover_text(crate::i18n::tf(format!("{}\nNhấp: sao chép đường dẫn · chuột phải: thêm", r.path)));
+                                        if lr.clicked() {
+                                            ui.ctx().copy_text(r.path.clone());
+                                            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {}", r.path)));
+                                        }
+                                        lr.context_menu(|ui| {
+                                            if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
+                                                ui.ctx().copy_text(r.path.clone());
+                                                ui.close();
+                                            }
+                                            if !r.ty.is_empty() && ui.button(crate::i18n::t("Sao chép kiểu")).clicked() {
+                                                ui.ctx().copy_text(r.ty.clone());
+                                                ui.close();
+                                            }
+                                            if !matches!(r.ty.as_str(), "object" | "nested") && ui.button(crate::i18n::t("Dùng trong bộ dựng truy vấn")).clicked() {
+                                                to_builder = Some((index.clone(), r.path.clone()));
+                                                ui.close();
+                                            }
+                                        });
                                     });
                                     ui.label(RichText::new(&r.ty).monospace().size(12.0).color(type_color(&r.ty, p)));
                                     ui.label(RichText::new(&r.extra).size(11.5).color(p.fg3));
@@ -4072,6 +4659,20 @@ impl EsView {
         }
         if let Some(reqs) = console_go {
             self.console_start(ctx, reqs, true);
+        }
+        if let Some((ix, f)) = to_builder {
+            self.s_qb_open = true;
+            match self.s_qb_rows.last_mut().filter(|r| r.field.trim().is_empty()) {
+                Some(r) => r.field = f,
+                None => self.s_qb_rows.push(QbRow { field: f, ..Default::default() }),
+            }
+            self.view = View::Search;
+            if self.s_index.trim() != ix {
+                self.s_index = ix;
+                self.s_from = 0;
+                self.search(ctx);
+            }
+            close = true;
         }
         if let Some(n) = next {
             self.modal = Some(n);
@@ -4544,5 +5145,111 @@ mod tests {
         assert!(mapping_fetch_due("users", &names, &tried, idle));
         // Without a loaded index list nothing is fetched.
         assert!(!mapping_fetch_due("users", &[], &tried, idle));
+    }
+
+    fn qb_fields() -> Vec<MapField> {
+        mapping_tree(&json!({
+            "title": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+            "body": { "type": "text" },
+            "status": { "type": "keyword" },
+            "price": { "type": "double" },
+            "count": { "type": "long" },
+            "active": { "type": "boolean" },
+            "@timestamp": { "type": "date" }
+        }))
+    }
+
+    fn row(field: &str, op: QbOp, v: &str, v2: &str) -> QbRow {
+        QbRow { field: field.into(), op, value: v.into(), value2: v2.into() }
+    }
+
+    #[test]
+    fn query_builder_values_and_clauses() {
+        assert_eq!(qb_value("42", "long"), Ok(json!(42)));
+        assert_eq!(qb_value(" 1.5 ", "double"), Ok(json!(1.5)));
+        assert!(qb_value("abc", "integer").is_err());
+        assert_eq!(qb_value("TRUE", "boolean"), Ok(json!(true)));
+        assert!(qb_value("yes", "boolean").is_err());
+        assert_eq!(qb_value("now-1d", "date"), Ok(json!("now-1d")));
+        let f = qb_fields();
+        // Exact matches on a text field use its keyword multi-field; without one, match_phrase.
+        assert_eq!(qb_clause(&row("title", QbOp::Is, "Hello", ""), &f), Ok(Some((json!({ "term": { "title.keyword": "Hello" } }), false))));
+        assert_eq!(qb_clause(&row("body", QbOp::IsNot, "x y", ""), &f), Ok(Some((json!({ "match_phrase": { "body": "x y" } }), true))));
+        assert_eq!(qb_clause(&row("status", QbOp::OneOf, "a, b,,c", ""), &f), Ok(Some((json!({ "terms": { "status": ["a", "b", "c"] } }), false))));
+        assert_eq!(qb_clause(&row("count", QbOp::OneOf, "1,2", ""), &f), Ok(Some((json!({ "terms": { "count": [1, 2] } }), false))));
+        assert_eq!(qb_clause(&row("price", QbOp::Gte, "10", ""), &f), Ok(Some((json!({ "range": { "price": { "gte": 10 } } }), false))));
+        assert_eq!(qb_clause(&row("@timestamp", QbOp::Between, "now-7d", "now", ), &f), Ok(Some((json!({ "range": { "@timestamp": { "gte": "now-7d", "lte": "now" } } }), false))));
+        assert_eq!(qb_clause(&row("active", QbOp::Missing, "", ""), &f), Ok(Some((json!({ "exists": { "field": "active" } }), true))));
+        assert_eq!(qb_clause(&row("body", QbOp::Match, "error", ""), &f), Ok(Some((json!({ "match": { "body": "error" } }), false))));
+        assert_eq!(qb_clause(&row("title", QbOp::Prefix, "He", ""), &f), Ok(Some((json!({ "prefix": { "title.keyword": "He" } }), false))));
+        // Unknown fields (no mapping loaded) are used as typed, values as text.
+        assert_eq!(qb_clause(&row("x.y", QbOp::Is, "7", ""), &[]), Ok(Some((json!({ "term": { "x.y": "7" } }), false))));
+        // Empty rows are skipped; missing values and bad numbers are errors.
+        assert_eq!(qb_clause(&row(" ", QbOp::Is, "a", ""), &f), Ok(None));
+        assert!(qb_clause(&row("status", QbOp::Is, " ", ""), &f).is_err());
+        assert!(qb_clause(&row("price", QbOp::Between, "1", ""), &f).is_err());
+        assert!(qb_clause(&row("price", QbOp::Lt, "cheap", ""), &f).is_err());
+    }
+
+    #[test]
+    fn query_builder_combines_rows() {
+        let f = qb_fields();
+        assert_eq!(qb_query(&[QbRow::default()], false, &f), Ok(json!({ "match_all": {} })));
+        // One positive condition stays bare.
+        assert_eq!(qb_query(&[row("status", QbOp::Is, "a", "")], false, &f), Ok(json!({ "term": { "status": "a" } })));
+        let rows = [row("status", QbOp::Is, "a", ""), row("price", QbOp::Lt, "5", ""), row("active", QbOp::IsNot, "false", "")];
+        assert_eq!(
+            qb_query(&rows, false, &f),
+            Ok(json!({ "bool": { "must": [ { "term": { "status": "a" } }, { "range": { "price": { "lt": 5 } } } ], "must_not": [ { "term": { "active": false } } ] } }))
+        );
+        assert_eq!(
+            qb_query(&rows, true, &f),
+            Ok(json!({ "bool": { "should": [ { "term": { "status": "a" } }, { "range": { "price": { "lt": 5 } } }, { "bool": { "must_not": [ { "term": { "active": false } } ] } } ], "minimum_should_match": 1 } }))
+        );
+        // A lone negative still needs the bool.
+        assert_eq!(qb_query(&[row("status", QbOp::Missing, "", "")], false, &f), Ok(json!({ "bool": { "must_not": [ { "exists": { "field": "status" } } ] } })));
+        assert!(qb_query(&[row("price", QbOp::Gt, "", "")], false, &f).is_err());
+        // The query goes into Discover's box as a query object, not a full body.
+        let q = qb_query(&rows, false, &f).unwrap();
+        let body = search_body(&q.to_string(), None, None, None, 0, 20).unwrap();
+        assert_eq!(body["query"], q);
+    }
+
+    #[test]
+    fn saved_searches_round_trip() {
+        let mut list = vec![];
+        let s = |name: &str, q: &str| SavedSearch { name: name.into(), index: "logs-*".into(), query: q.into(), since: "now-1h".into(), cols: vec!["message".into()] };
+        saved_upsert(&mut list, s(" Errors ", "level:error"));
+        saved_upsert(&mut list, s("Slow", "took:>1000"));
+        // The same name (case and spaces aside) replaces in place.
+        saved_upsert(&mut list, s("errors", "level:(error OR fatal)"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "errors");
+        assert_eq!(list[0].query, "level:(error OR fatal)");
+        assert_eq!(saved_parse(&saved_json(&list)), list);
+        // Entries without a name are dropped, missing keys are empty.
+        assert_eq!(saved_parse(&json!([{ "name": "" }, { "name": "a" }])), vec![SavedSearch { name: "a".into(), index: String::new(), query: String::new(), since: String::new(), cols: vec![] }]);
+        assert!(saved_parse(&Value::Null).is_empty());
+        assert_eq!(range_index("now-1h"), 2);
+        assert_eq!(range_index(""), 0);
+        assert_eq!(range_index("now-3w"), 0);
+        // Saved per connection next to the other connections' entries.
+        let (out, ok) = conn_merge(Some(r#"{"other":[{"name":"x"}]}"#), "c1", saved_json(&list));
+        assert!(ok);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(saved_parse(&v["c1"]), list);
+        assert_eq!(saved_parse(&v["other"]).len(), 1);
+    }
+
+    #[test]
+    fn auto_refresh_timing() {
+        use std::time::Duration;
+        assert!(!auto_due(Duration::from_secs(999), 0, false));
+        assert!(!auto_due(Duration::from_secs(4), 5, false));
+        assert!(auto_due(Duration::from_secs(5), 5, false));
+        // Never while something is still loading.
+        assert!(!auto_due(Duration::from_secs(60), 5, true));
+        assert_eq!(AUTO_REFRESH[0].0, 0);
+        assert!(AUTO_REFRESH.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }
