@@ -1171,8 +1171,8 @@ pub struct Mermaid {
     zoom: f32,
     fit: bool,
     look: Option<Look>,
+    /// A message for the app's toast (true: an error), handed to `kit::toast` at the end of `ui`.
     status: Option<(String, bool)>,
-    status_at: Option<Instant>,
     dialog: Option<Receiver<(&'static str, Option<PathBuf>)>>,
     pan: egui::Vec2,
     theme: String,
@@ -1324,7 +1324,6 @@ impl Mermaid {
             fit: true,
             look: None,
             status,
-            status_at: None,
             dialog: None,
             pan: egui::Vec2::ZERO,
             theme,
@@ -1582,7 +1581,6 @@ impl Mermaid {
             }
             Err(e) => {
                 self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true));
-                self.status_at = None;
             }
         }
     }
@@ -1605,7 +1603,6 @@ impl Mermaid {
         match crate::theme::write_atomic(&p, &self.code) {
             Ok(()) => {
                 self.status = Some((crate::i18n::tf(format!("Đã lưu {}", p.display())), false));
-                self.status_at = None;
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
                 self.path = Some(p);
@@ -1645,7 +1642,6 @@ impl Mermaid {
             }
             Err(e) => {
                 self.status = Some((e, true));
-                self.status_at = None;
             }
         }
     }
@@ -1658,7 +1654,6 @@ impl Mermaid {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 });
-                self.status_at = None;
             }
             "png" => {
                 let r = pixmap(&self.export_svg(), self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
@@ -1666,7 +1661,6 @@ impl Mermaid {
                     Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 });
-                self.status_at = None;
             }
             _ => self.save_to(p),
         }
@@ -1691,7 +1685,6 @@ impl Mermaid {
 
     fn note(&mut self, m: impl Into<String>) {
         self.status = Some((m.into(), false));
-        self.status_at = None;
     }
 
     /// Puts a palette snippet on its own line after the editor's cursor (the end without one),
@@ -1828,7 +1821,6 @@ impl Mermaid {
                 }
                 Err(e) => {
                     self.status = Some((e, true));
-                    self.status_at = None;
                 }
             }
         }
@@ -1933,6 +1925,9 @@ impl Mermaid {
         self.preview_ui(ui, p, &ctx, pv_rect, ppp);
         self.ai_ui(&ctx, p);
         self.confirm_ui(&ctx, p);
+        if let Some((m, err)) = self.status.take() {
+            crate::kit::toast(&ctx, if err { crate::kit::Kind::Error } else { crate::kit::Kind::Ok }, m);
+        }
     }
 
     fn ai_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2098,7 +2093,7 @@ impl Mermaid {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if self.dirty {
-                            ui.label(RichText::new("●").size(9.0).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+                            ui.label(RichText::new("●").size(9.0).color(crate::kit::warn_text(p)));
                         }
                         ui.label(RichText::new(title).size(12.5).color(p.fg2));
                     });
@@ -2256,7 +2251,7 @@ impl Mermaid {
                         self.force = true;
                     }
                     if pending {
-                        ui.label(RichText::new("●").size(10.0).color(Color32::from_rgb(0xd2, 0x99, 0x22))).on_hover_text(t("Có thay đổi chưa vẽ"));
+                        ui.label(RichText::new("●").size(10.0).color(crate::kit::warn_text(p))).on_hover_text(t("Có thay đổi chưa vẽ"));
                     }
                 }
                 let right_side = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
@@ -3169,24 +3164,6 @@ impl Mermaid {
             if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() && !jumped {
                 self.error_open = !self.error_open;
             }
-        }
-
-        // Status toast, bottom left, gone after 4 s.
-        if let Some((m, err)) = self.status.clone() {
-            let at = *self.status_at.get_or_insert_with(Instant::now);
-            if at.elapsed().as_secs_f32() > 4.0 {
-                self.status = None;
-                self.status_at = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(250));
-                let r = egui::Rect::from_min_size(pv_rect.left_bottom() + egui::vec2(14.0, -52.0), egui::vec2((pv_rect.width() - 300.0).max(160.0), 38.0));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                egui::Frame::new().fill(if err { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.fg }).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
-                    ui.label(RichText::new(m).size(12.5).color(if err { Color32::WHITE } else { p.bg }));
-                });
-            }
-        } else {
-            self.status_at = None;
         }
     }
 }
