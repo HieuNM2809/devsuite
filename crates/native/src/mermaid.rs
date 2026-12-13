@@ -838,29 +838,64 @@ fn ai_extract(answer: &str) -> Result<String, String> {
     Ok(code)
 }
 
+/// The first `name` program on `path` (a PATH value): only absolute entries are searched, so
+/// the working directory (or a relative entry) never supplies the program. On Windows the
+/// extensions are tried in the order exe, cmd, bat.
+fn find_on_path(name: &str, path: &std::ffi::OsStr, is_file: impl Fn(&std::path::Path) -> bool) -> Option<PathBuf> {
+    let names: Vec<String> = if cfg!(windows) { ["exe", "cmd", "bat"].iter().map(|e| format!("{name}.{e}")).collect() } else { vec![name.to_string()] };
+    std::env::split_paths(path).filter(|d| !d.as_os_str().is_empty() && d.is_absolute()).find_map(|d| names.iter().map(|n| d.join(n)).find(|f| is_file(f)))
+}
+
+/// A new, empty folder for one CLI run (created here, so nothing can be planted in it first).
+fn private_run_dir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    for n in 0..16u32 {
+        let d = base.join(format!("devsuite-mermaid-ai-{}-{stamp}-{n}", std::process::id()));
+        match std::fs::create_dir(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp folder"))
+}
+
 /// Asks Claude: first the Claude Code CLI (the user's own sign-in), else ANTHROPIC_API_KEY.
+/// The CLI is found on PATH by full path (never in the working directory) and runs in a fresh
+/// private folder, not %TEMP% itself.
 fn ai_run(prompt: &str) -> Result<String, String> {
     use std::io::Write;
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "claude"]);
-        c
-    } else {
-        std::process::Command::new("claude")
+    let exe = std::env::var_os("PATH").and_then(|p| find_on_path("claude", &p, |f| f.is_file()));
+    let run_dir = private_run_dir();
+    let spawned = match (&exe, &run_dir) {
+        (None, _) => Err(t("không tìm thấy claude trên PATH").to_string()),
+        (_, Err(e)) => Err(e.to_string()),
+        (Some(exe), Ok(dir)) => {
+            // A .cmd / .bat is run by the standard library through cmd.exe with the full, quoted
+            // path and escaped arguments.
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["-p", "--model", "sonnet", "--output-format", "text"]).current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.spawn().map_err(|e| e.to_string())
+        }
     };
-    cmd.args(["-p", "--model", "sonnet", "--output-format", "text"]).current_dir(std::env::temp_dir()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let cli = match cmd.spawn() {
+    let cli = match spawned {
         Ok(mut ch) => {
             if let Some(mut i) = ch.stdin.take() {
                 let _ = i.write_all(prompt.as_bytes());
             }
             match ch.wait_with_output() {
-                Ok(o) if o.status.success() && !o.stdout.is_empty() => return ai_extract(&String::from_utf8_lossy(&o.stdout)),
+                Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+                    if let Ok(d) = &run_dir {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                    return ai_extract(&String::from_utf8_lossy(&o.stdout));
+                }
                 Ok(o) => {
                     let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
                     if e.is_empty() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { e }
@@ -868,8 +903,11 @@ fn ai_run(prompt: &str) -> Result<String, String> {
                 Err(e) => e.to_string(),
             }
         }
-        Err(e) => e.to_string(),
+        Err(e) => e,
     };
+    if let Ok(d) = &run_dir {
+        let _ = std::fs::remove_dir_all(d);
+    }
     let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else {
         return Err(format!("{} {}", t("Không gọi được Claude CLI:"), cli.lines().next().unwrap_or("")));
     };
@@ -4424,6 +4462,36 @@ mod tests {
                 assert!(!s.contains("${") && a <= b && b <= s.chars().count(), "{name}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn cli_is_found_only_on_absolute_path_entries() {
+        let (abs, other) = if cfg!(windows) { ("C:\\tools", "C:\\bin") } else { ("/opt/tools", "/usr/bin") };
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let have = |f: &std::path::Path| {
+            let s = f.to_string_lossy().replace('\\', "/");
+            // A planted script in the working dir ("." and "" entries) and the real one.
+            s.starts_with("./") || s.starts_with("claude") || s.ends_with("tools/claude.cmd") || s.ends_with("tools/claude")
+        };
+        let path = std::ffi::OsString::from(format!(".{sep}{sep}relative{sep}{other}{sep}{abs}"));
+        let found = find_on_path("claude", &path, have).expect("found");
+        assert!(found.is_absolute() && found.starts_with(abs), "{found:?}");
+        if cfg!(windows) {
+            assert_eq!(found.extension().and_then(|e| e.to_str()), Some("cmd"));
+        }
+        assert_eq!(find_on_path("claude", std::ffi::OsStr::new(&format!(".{sep}relative")), |_| true), None);
+        assert_eq!(find_on_path("claude", std::ffi::OsStr::new(""), |_| true), None);
+    }
+
+    #[test]
+    fn private_run_dir_is_new_and_empty() {
+        let a = private_run_dir().unwrap();
+        let b = private_run_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && std::fs::read_dir(&a).unwrap().next().is_none());
+        assert_ne!(a, std::env::temp_dir());
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
     }
 
     #[test]
