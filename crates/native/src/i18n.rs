@@ -658,6 +658,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chép lệnh", "Copy command"),
             ("Gõ Việt", "Vietnamese"),
             ("+ Thêm", "+ Add"),
+            ("Cất mọi thay đổi đang làm (gồm cả file chưa track) vào stash?", "Stash all current changes (including untracked files)?"),
+            ("Không dựng được mẫu khớp cả dòng: {}", "Could not build the whole-line pattern: {}"),
             ("Bỏ ghim (Ctrl+Shift+P)", "Unpin (Ctrl+Shift+P)"),
             ("Ghim lên đầu (Ctrl+Shift+P)", "Pin to top (Ctrl+Shift+P)"),
             ("Bỏ lọc theo thẻ", "Clear tag filter"),
