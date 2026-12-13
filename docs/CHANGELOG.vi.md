@@ -2,6 +2,101 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 6 và các bản sửa sau kiểm tra
+
+Các thay đổi sau bản build ghi ở mục kế tiếp. Số phiên bản chưa được nâng.
+
+### Bản native: mọi công cụ
+- **File cài đặt không bao giờ bị xoá trắng.** Nếu `native.json` không đọc được hoặc hỏng, nó được chép sang `native.json.bad-<thời gian>`, không có gì ghi đè lên nó, và một băng đỏ cho chọn **Đọc lại** hoặc **Ghi đè**. Quy tắc này nay áp dụng cho cài đặt của Git, Code, OneDrive, Mermaid, Lịch, Tiện ích và từng trang của nó, dấu môi trường production và truy vấn đã lưu của Database, và kết nối Elasticsearch. File hỏng được để riêng thành `.bad-<thời gian>`; file đang bị khoá hoặc không đọc được thì lần chạy đó không ghi vào.
+- **Mọi lần lưu đều nguyên khối:** ghi vào file tạm có tên riêng, đẩy xuống đĩa, rồi đổi tên. Mất điện hay đầy đĩa thì vẫn còn file cũ hoặc file mới, không bao giờ còn nửa file. Nếu phần mềm diệt virus hoặc OneDrive đang giữ file, việc đổi tên được thử lại một lúc.
+- **Sao lưu:** biến có vẻ là bí mật trong profile Terminal không được đưa vào bản sao lưu OneDrive (khi khôi phục sẽ lấy từ máy này); file lớn hơn 64 MB được bỏ qua để bản sao lưu luôn khôi phục được; khởi động lại sau khi khôi phục chờ ứng dụng đóng hẳn.
+- **Ít tốn CPU khi rảnh:** vòng quay chờ, khung chờ, thông báo và màn hình khoá không còn vẽ lại cửa sổ liên tục, và phần lớn việc tự làm mới tạm dừng khi cửa sổ thu nhỏ.
+- **Màu trạng thái dễ đọc:** chữ xanh, hổ phách và đỏ giữ độ tương phản 4.5:1 trong mọi giao diện. Nút cao 30 px, và các xác nhận xoá dùng chung một kiểu nút đỏ.
+- **Lệnh gọi backend không còn treo:** lỗi bất ngờ trong lệnh chạy nền thành thông báo lỗi thay vì "đang tải" mãi, lệnh gọi có giới hạn thời gian, và thông báo lỗi che mật khẩu và token.
+- Chính tả trên giao diện thống nhất: *Xoá*, *Huỷ*, *Sao chép*, *Làm mới*.
+
+### Bản native: command palette, bảng phím tắt và thông báo
+- **Palette:** gõ `>` ở đầu để chỉ tìm lệnh và cài đặt. Ctrl+Shift+C chép đường dẫn (hoặc tên) của mục đang chọn. Bỏ một mục gần đây bằng Delete hoặc dấu ×. Rê chuột lên dòng cuối để xem mọi phím của palette.
+- **Bảng F1:** thêm nhóm cho palette, Linux và Elasticsearch, thêm phím cho API và Lịch. Esc xoá ô lọc trước rồi mới đóng.
+- **Thông báo:** lọc theo loại (tất cả, lỗi, thành công, thông tin) và theo chữ, sao chép tất cả, sao chép từng cái. **Xoá hết** phải bấm hai lần. Thông báo của ngày trước hiện cả ngày.
+
+### Bản native: Terminal
+- **Mới:** đóng tab đang chạy lệnh, hoặc phiên SSH hay AI đang mở, sẽ hỏi trước. **Mở lại tab vừa đóng** (menu tab, hoặc nút trên trang trống). Menu tab: nhân bản, chuyển sang trái / phải, đóng các tab khác, đóng các tab bên phải. Ctrl+Tab / Ctrl+Shift+Tab chuyển tab. Khi cuộn lên, một nhãn cho biết đang cách cuối bao nhiêu dòng; bấm vào hoặc nhấn Ctrl+Shift+End để về cuối.
+- **Sửa (bảo mật):** văn bản dán vào không còn kết thúc bracketed paste sớm để chạy phần còn lại như phím gõ. Đích SSH được kiểm tra (không bắt đầu bằng `-`, không có dấu cách). Các shell có sẵn chạy từ đường dẫn hệ thống đầy đủ, và thư mục tương đối trong `PATH` bị bỏ qua. Tên file kéo thả có dấu nháy được đặt trong nháy an toàn cho PowerShell. Tab mới và agent mở tại thư mục do hook shell của DevSuite báo, nên output của chương trình không chọn được thư mục đó.
+- **Sửa:** `native-terminal.json` bị hỏng không còn bị thay bằng cài đặt mặc định.
+
+### Bản native: Code
+- **Mới:** **Huỷ thay đổi…** từng file trong Source Control (file đã theo dõi về lại HEAD; file mới vào Thùng rác). Khung tìm kiếm xoá được kết quả, thu gọn / mở hết, và chép đường dẫn, `đường-dẫn:dòng:cột` và dòng. **Copy đường dẫn tương đối** trong menu Source Control. Nút commit hiện *Đang commit…*.
+- **Sửa (mất dữ liệu):** commit lỗi hoặc lưu lỗi từ hộp thoại đóng tab không còn làm mất phần sửa. **Xoá** trong Explorer đưa vào Thùng rác, chạy nền, và giữ tab chưa lưu. Khi lưu, thuộc tính và quyền của file được giữ.
+- **Sửa:** lần tìm cũ chạy chậm không còn đè kết quả mới; `git status` lỗi thì hiện lỗi thay vì "Đang tải…"; đổi tên chỉ khác hoa thường đã được, tên không hợp lệ có giải thích; hẹn giờ tự lưu không còn giữ cửa sổ bận.
+
+### Bản native: Git
+- **Mới:** tự làm mới khi cửa sổ được chọn lại. Trình gộp: **Alt+1 … Alt+4** chọn ours / theirs / cả hai / cả hai (theirs trước), **Ctrl+S** lưu, nút chép ở mỗi bên, **Bỏ chọn hết**, và thẻ phím tắt.
+- **Sửa (bảo mật):** đường dẫn submodule không an toàn (tuyệt đối, UNC, `..`) bị bỏ qua. Tên branch, tag, đổi tên và remote được kiểm tra theo quy tắc của git, tên bắt đầu bằng `-` bị từ chối, và clone đặt `--` trước URL.
+- **Sửa (mất dữ liệu):** viết lại lịch sử kiểm tra lại repository ngay trước khi chạy, và **Huỷ, quay về <branch>…** giữ phần sửa chưa stage. Trình gộp ghi cả file hoặc không ghi gì, hỏi lại nếu file bị sửa ở nơi khác, giữ phần base của khối xung đột chưa đóng và giữ kiểu xuống dòng của file. **Thêm vào .gitignore** giữ bảng mã và kiểu xuống dòng của file.
+- **Sửa:** đóng tab sẽ hỏi khi lệnh đang chạy hoặc trình gộp có phần chưa lưu; đóng tab bên trái không còn chuyển sang repository khác; F5 không còn chồng nhiều lần làm mới.
+
+### Bản native: Database và Elasticsearch
+- **Database, mới:** số dòng mỗi trang (100 / 200 / 500 / 1000), gõ số trang để nhảy tới, **Ctrl+/** bật tắt chú thích trong ô soạn truy vấn.
+- **Database, sửa:** đổi trang hoặc làm mới không còn bỏ mất ô đang sửa chưa lưu. Giá trị lọc như `nan` hay `-007` được đặt trong nháy. Xoá truy vấn đã lưu có hỏi lại. Nội dung ô soạn truy vấn được ghi xuống đĩa khi thoát.
+- **Database, sửa (an toàn):** thêm nhiều câu lệnh được tính là lệnh ghi cho chốt chặn production (EXEC, DO, COPY, LOAD, `SELECT … INTO`, `EXPLAIN ANALYZE`, VACUUM…). Nếu file dấu production bị hỏng, mọi kết nối đều hỏi trước khi ghi. `DEVSUITE_NATIVE_DB_ENV` không bao giờ hạ nhãn một kết nối production.
+- **Elasticsearch, mới:** trong console, **Ctrl+I** định dạng body, **Ctrl+/** chú thích dòng, **Ctrl+↑ / Ctrl+↓** nhảy giữa các request, **cURL** chép các request đang chọn thành lệnh `curl`, và nút bàn phím liệt kê phím của console.
+- **Elasticsearch, sửa:** phần sửa console từ view khác, hoặc ngay trước khi đóng, đều được lưu. Kết quả lớn không còn dựng lại mỗi khung hình. File kết nối không đọc được thì không bao giờ bị ghi đè. Tự làm mới tạm dừng khi thu nhỏ.
+
+### Bản native: API
+- **Mới:** xuất collection hoặc thư mục ra Postman v2.1 (chuột phải). Auth OAuth 2.0 được giữ khi nhập. Test và capture nhận JSONPath đầy đủ (`$..id`, `items[*].n`, `items[-1]`). Ô tìm thanh bên khớp cả method, ẩn thư mục không có kết quả, Esc để xoá. **Sao chép URL** trong menu request. Enter để lưu trong Lưu thành.
+- **Mới:** giao diện API nay bằng tiếng Việt, màu method và status dễ đọc trong mọi giao diện.
+- **Sửa (bảo mật):** `native-api-history.json` che mật khẩu trong URL, tham số query bí mật, param, trường form, key JSON bí mật và phản hồi token OAuth.
+- **Sửa:** hai lần lưu cùng lúc không còn đè nhau; response mới không còn hiện body cũ; nhập `CURL` và `curl.exe` được, lệnh sai không để lại tab trống; kiểm tra `200` với `200.0` nhất quán; đường dẫn JSON sai thì báo lỗi. Luồng WebSocket / SSE trực tiếp ngừng vẽ lại cửa sổ khi trang đang ẩn.
+
+### Bản native: Linux, OneDrive, Mermaid, Lịch
+- **Linux, mới:** Ctrl+1 … Ctrl+6 chuyển tab, nút bàn phím liệt kê phím tắt, Ctrl+Enter / Esc trong form server, ô lọc Docker (Ctrl+F) và nút chép ID cho mỗi container.
+- **Linux, sửa:** user và host được kiểm tra trước khi mở cửa sổ SSH (không chèn được lệnh hay tuỳ chọn). Nhiều thao tác đã xác nhận chạy cùng lúc được. Cổng ngoài 1–65535 bị từ chối. Xoá lệnh đã lưu hoặc xoá lịch sử phải bấm hai lần. Esc xoá mọi ô lọc.
+- **OneDrive, mới:** Esc huỷ lệnh cắt đang chờ.
+- **OneDrive, sửa (mất dữ liệu):** chép văn bản khác sẽ kết thúc lệnh cắt, nên Ctrl+V sau đó không còn di chuyển file đã cắt. Hai nguồn trùng tên bị từ chối. File `*.devsuite-part` có sẵn không bao giờ bị ghi đè. Không còn dán được thư mục vào chính nó qua tên ngắn, junction hay `.\`.
+- **Mermaid, mới:** + / − thu phóng, 0 vừa khung, 1 kích thước thật (khi không gõ trong ô chữ). **Copy mã Mermaid** trong menu Chia sẻ.
+- **Mermaid, sửa (mất dữ liệu):** Mới, Mở, File gần đây, Mẫu và mở từ Code hay OneDrive đều hỏi trước khi bỏ phần chưa lưu; lưu đè file đã đổi trên đĩa sẽ hỏi; Xoá lịch sử hỏi lại; Thay tất cả giữ văn bản cũ trong Lịch sử. Trình vẽ chết không còn để "Đang vẽ…" mãi, và màu sai không còn làm nó lỗi.
+- **Lịch, mới:** bảng âm lịch thành lịch vạn niên: ngày đang chọn có *tiết khí*, *giờ hoàng đạo* và ngày lễ, kèm nút chép, cùng danh sách **Sắp tới** đếm ngược tới các ngày lễ kế tiếp.
+- **Lịch, sửa:** vuốt touchpad chỉ lật một tháng mỗi lần; chỉ đi trong khoảng 1900–2100; bấm một ngày sẽ mở trình duyệt khi khung nhúng bị lỗi.
+
+### Bản native: Gõ Việt
+- **Mới:** phần chuyển đổi có **Tổ hợp → dựng sẵn** và **Dựng sẵn → tổ hợp** (NFD ⇄ NFC), **Hoàn tác** một bước và nút Xoá.
+- **Sửa:** phím do chương trình khác gõ (trình quản lý mật khẩu, bàn phím từ xa hoặc bàn phím ảo) kết thúc từ đang gõ, nên hook không bao giờ xoá chữ nó không gõ. Chữ số không còn bung từ tắt (`ko1` vẫn là `ko1`). `Ww` giữ chữ hoa (`Wwindows` → `Windows`). Văn bản có dấu tách rời được chuyển đổi đúng.
+
+### Bản native: tô màu cú pháp trong Code
+- Thêm vai trò màu: ký tự thoát trong chuỗi, regex, selector và giá trị CSS, dòng tiền xử lý C / C++ / C#, biến và nhãn Batch.
+- Khoảng 70 đuôi và tên file nữa được gán cho bộ tô màu gần nhất (Zig, Elixir, Julia, Perl, shader, ERB, Jinja, Sass…).
+- Sửa: chú thích ngay sau số, here-string của Bash, `url(//…)` trong CSS, dấu tách chữ số của C++, `.5` và `-1px`.
+
+### Bản native: các trang Tiện ích
+- **JSON:** tìm trong cây (Ctrl+F, Enter / Shift+Enter, Esc), Ctrl+O / Ctrl+S, **Lưu…** cho code đã sinh. Sửa treo khi dòng quá dài, CSV lớn và khi chép dữ liệu lớn; lưu nguyên khối và không chạy trên luồng giao diện; trình xem lớn không còn giành phần dán của ô khác.
+- **Regex:** dùng kết quả Thay làm văn bản thử mới (có hoàn tác). Mỗi lúc chỉ chạy một lần tìm; Xoá hoàn tác được.
+- **Máy tính lập trình:** `n!`, `fact`, `ncr`, `npr`, `cbrt`, `log2`, `trunc`, `sign`, `asin` / `acos` / `atan` / `atan2`, `deg`, `rad`, `popcnt`, `rol` / `ror` và nút RoL / RoR. Sửa `-0` trong tab IEEE-754.
+- **Mã hoá & Hash:** SHA-384, CRC-32 và dòng SRI (`sha384-…`); ô so sánh nhận chuỗi SRI. Thả file vào sẽ chuyển sang hash file.
+- **Định dạng mã:** **Nhận dạng** (Ctrl+Shift+F) chọn chế độ theo nội dung, **Hoàn tác** (Ctrl+Z) lấy lại đầu vào sau Ví dụ, Xoá, Đảo hoặc Mở, kéo thả file vào.
+- **Dữ liệu mẫu:** cột **Mẫu ký tự** (`#` chữ số, `@` chữ thường, `^` chữ hoa, `*` chữ hoặc số, ví dụ `ORD-####-^^`) và Ctrl+Z sau khi xoá cột hay nạp mẫu. Giá trị như `007` giữ số 0.
+- **Đổi đơn vị:** Alt+↑ / Alt+↓ chuyển loại; cảnh báo khi dưới độ không tuyệt đối.
+- **Thời gian:** ô tìm thành phố (theo tên hoặc múi giờ như `+7`), thêm 30 thành phố, chép đồng hồ thế giới, bấm một giờ trong bảng hẹn họp để chép giờ đó cho mọi thành phố, thêm dòng ngày Excel / tick .NET / FILETIME. Năm quá xa không còn làm trang lỗi.
+- **Xử lý văn bản:** công cụ dòng **Gộp khoảng trắng** và thả file văn bản vào để nạp. Kiểu xuống dòng Windows được giữ.
+- **Unicode:** tooltip phím tắt; phần sửa khi văn bản lớn đang được phân tích không còn bị mất.
+- **Mạng:** đọc đúng link `mailto:`, `tel:`, `javascript:` và `file:`; danh sách gộp có hoàn tác.
+- **So sánh văn bản:** chép một thay đổi sang trái hoặc phải (Alt+← / Alt+→) và lưu lại file đã sửa. Mở được file UTF-16.
+- **Markdown:** Enter nối tiếp danh sách, trích dẫn và việc cần làm; Tab / Shift+Tab lùi vào / ra mục danh sách; nút **H** chọn cấp tiêu đề; bấm được ô tick trong xem trước; dán URL lên chữ đang chọn tạo liên kết; thả file `.md` để mở hoặc ảnh để chèn liên kết; liên kết tới file `.md` trong xem trước mở file đó. Sửa vòng tải lại ảnh, và bản nháp được giữ an toàn khi thoát và khi file của nó bị hỏng.
+- **Bảng CSV:** lưu lại vào file (Ctrl+S, Ctrl+Shift+S lưu thành; giữ dấu phân cách, kiểu xuống dòng và BOM), chọn vùng (Shift+mũi tên, kéo chuột, Ctrl+A) để chép, cắt, xoá và xem tổng / trung bình, làm lại (Ctrl+Y), tìm và thay (Ctrl+H), Ctrl+mũi tên tới mép bảng. Sửa: ô trống khi dán làm lệch dòng, và xuất file làm mất dấu "chưa lưu".
+- **Ghi chú:** đổi tên ghi chú sẽ sửa các liên kết `[[...]]` tới nó; xoá vĩnh viễn từng mục trong thùng rác; đếm từ. Lưu lỗi được thử lại và ghi khi đóng.
+- **Đoạn mã:** yêu thích (chip lọc ★, Ctrl+Shift+S). Thư viện không đọc được sẽ hiện **Thử lại** / **Bắt đầu thư viện mới** và không bao giờ bị ghi đè.
+- **Hẹn giờ:** Pomodoro bấm **S** để bỏ qua phiên, tự chạy riêng cho giờ nghỉ và giờ làm, *Xong lúc HH:MM* cho hẹn giờ đang chạy, tạm dừng / tiếp tục tất cả đếm ngược.
+- **Tra cứu nhanh:** chuột phải vào mục để chép, gắn sao hoặc chép mục có sẵn vào sheet của bạn; F2 sửa và Delete xoá mục của bạn; nhập và xuất mục của bạn dạng JSON.
+- **Giám sát hệ thống:** tab **Khởi động** chỉ đọc (Run, RunOnce và thư mục Startup; Ctrl+F, Ctrl+C, F5).
+- **Xem file log:** khoảng thời gian (**Từ thời điểm…** / **Đến…**) và biểu đồ số dòng theo mức log; bấm một cột để lọc theo khoảng đó.
+- **Biến môi trường:** PATH hệ thống (chỉ đọc), **Xuất .env…** và **Nhập .env…** có xem lại khác biệt. Biến có thể đổi cách chương trình khởi chạy (`NODE_OPTIONS`, `LD_PRELOAD`, `GIT_SSH`…) mặc định không tick, có cảnh báo. Bản sao lưu chỉ gồm các dòng sắp ghi.
+- **Màu sắc:** **Nhập từ văn bản…** tìm mọi mã màu trong CSS, SCSS, Tailwind hoặc JSON được dán vào. Ctrl+V dán màu, Ctrl+Shift+C chép mã hex, Ctrl+Shift+S lưu màu.
+- **Ảnh:** làm lại (Ctrl+Y / Ctrl+Shift+Z), Ctrl+Shift+C chép ảnh, tab hàng loạt liệt kê file lỗi. Bộ nhớ hoàn tác có giới hạn, lưu nguyên khối, SVG rất lớn được thu nhỏ khi mở.
+- **Mã QR:** **Copy mã SVG**. Mật khẩu Wi-Fi và mã một lần (`otpauth://`) không bao giờ được giữ trong lịch sử.
+
+### Đã kiểm tra những gì
+Mọi thay đổi đều đã được biên dịch thử trên nhánh này, và phần logic mới có unit test. Chưa thay đổi giao diện nào trong mục này được thử trên ứng dụng đang chạy.
+
 ## Chưa phát hành (sau 0.2.0)
 
 Đã build thành `dist\DevSuite-0.2.0-setup.exe`. Số phiên bản chưa được nâng.

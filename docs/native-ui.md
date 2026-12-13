@@ -23,7 +23,7 @@ that window costs about 315 MB while the tab is open.
 | `main.rs` | Window, sidebar (Ctrl+1..0), animated tool switch, split view, popout windows (one egui viewport per popped-out tool), appearance presets, test switches |
 | `theme.rs` | The 8 presets shared with the WebView app, widget style (13 px text, 26 px controls, 5 px corners, as in `web/public/css/app.css`), fonts (Segoe UI, Consolas) |
 | `icons.rs` | The WebView app's line icons (24×24 SVG paths, stroke 1.75), rasterised once per size by resvg and tinted per use |
-| `kit.rs` | Shared widgets in the WebView app's style: toolbar buttons (icon over label), icon buttons, list sections with a count and an add button, tree rows, primary buttons, empty states, toasts |
+| `kit.rs` | Shared widgets in the WebView app's style: toolbar buttons (icon over label), icon buttons, list sections with a count and an add button, tree rows, 30 px buttons (`btn`, `primary_btn`, `danger_btn`), themed status text colours, `spinner`, loading cards, empty states, toasts. See [Shared helpers](#shared-helpers) |
 | `palette.rs` | The app-wide command palette (Ctrl+K) |
 | `preview.rs` | Code's Markdown and image preview |
 | `backend.rs` | The DevSuite router and the Strata router run in-process on a 2-thread tokio runtime. `get`/`post`/`spawn` return `Pending`, which the UI polls each frame |
@@ -39,7 +39,22 @@ WebView app's in `%APPDATA%\DevSuite`: `native.json`, `native-git.json`, `native
 `native-themes.json` (custom themes), `native-elastic-history.json` (Elasticsearch console
 history, per connection), `native-toolbox.json` (Toolbox: last page, folded list) and one
 `native-tb-<name>.json` per Toolbox page that has settings (for example `native-tb-notes.json`,
-`native-tb-snippets.json`, `native-tb-timer.json`, `native-tb-markdown.json`, `native-tb-regex.json`, `native-tb-color.json`). Tools also keep `native-linux.json` (pinned servers), `native-onedrive.json`, `native-calendar.json`, `native-sysmon.json`, `native-es-searches.json` (saved Elasticsearch searches) and `native-api-history.json`. These files are written with `theme::write_atomic`: a temporary file, then a rename.
+`native-tb-snippets.json`, `native-tb-timer.json`, `native-tb-markdown.json`, `native-tb-regex.json`, `native-tb-color.json`). Tools also keep `native-linux.json` (pinned servers), `native-onedrive.json`, `native-calendar.json`, `native-sysmon.json`, `native-es-searches.json` (saved Elasticsearch searches) and `native-api-history.json`. These files are written with `theme::write_atomic` (a temporary file, then a rename), and a file that cannot be read or parsed is never written over: see [Shared helpers](#shared-helpers).
+
+## Shared helpers
+
+Tool code uses these instead of its own versions:
+
+| Helper | What it is for |
+| --- | --- |
+| `kit::ok_text(p)`, `kit::warn_text(p)`, `kit::bad_text(p)` | Green, amber and red for status **text** and thin marks. Each is the base colour pushed (with `theme::readable`) to 4.5:1 contrast on `p.bg` in the current theme. The fixed `kit::GREEN`, `kit::RED` and `kit::AMBER` are only for fills, icons and strokes; plain amber is about 2.5:1 on light themes. |
+| `kit::btn(ui, p, icon, label)` | A normal outlined 30 px button with an optional icon (empty label for an icon-only square). |
+| `kit::primary_btn` / `kit::danger_btn(ui, p, icon, label)` | Painted 30 px accent and red buttons: the main action of a view, and destructive confirmations (delete, overwrite, force). `kit::primary(text, p)`, an `egui::Button`, also has a 30 px minimum height. |
+| `kit::spinner(ui, size, color)` | A small ring of 8 dots that steps 10 times a second. Use it instead of `egui::Spinner` or `ui.spinner()`, which repaint the whole app every frame. It holds still (one repaint a second) while the window is unfocused and stops while it is minimised. `kit::loading` and the skeleton shimmer follow the same rules. In a fixed rect: `ui.put(rect, \|ui: &mut egui::Ui\| kit::spinner(ui, size, color))`. |
+| `theme::write_atomic(path, data)` | Every settings or document save. It writes a temp file next to the target with a name of its own (`.<name>.tmp-<pid>-<counter>`, created new), so two threads saving the same file never share one; flushes it to disk; then renames it over the target through `theme::replace_file`, which retries for about 0.3 s while Windows reports the target busy (antivirus, OneDrive, an editor). A path without a file name is refused. `tb_image::write_bytes_atomic` is the byte version, and `code::save_file` replaces documents with `ReplaceFileW` so their attributes and ACL are kept. |
+| `theme::load_or_keep::<T>(path, backup) -> Kept<T>` | Reading a JSON settings file without ever losing it. Missing or blank: `T::default()`. Parses: the value. Cannot be read (locked, no access): defaults and `blocked`, no copy. Does not parse: defaults, `blocked`, and with `backup` a copy at `<name>.bad-<ms>`. `Kept` has `value`, `problem` (translated text for a toast or banner), `blocked` and `copy`. A tool writes only while not `blocked`, shows `problem`, and offers *reload* (call again with `backup: copy.is_none()`) or *overwrite* (clear `blocked`; the copy stays). Give `T` `#[serde(default)]` on every field so files from older or newer builds still parse, and pass `backup: false` in tests and screenshot runs. `toolbox::load_settings` (Toolbox pages, Calendar) and `code::load_settings` (Code, Git) follow the same rules; `tb_notes::copy_aside` makes numbered `.bad-<time>` copies that never overwrite an earlier one. |
+
+Nothing is written, copied or relaunched in a screenshot run (`DEVSUITE_NATIVE_SHOT`).
 
 ## Look and motion
 
@@ -112,7 +127,7 @@ drawn with `show_viewport_immediate`, so it shares the tool's state with the mai
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, templates, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
 | Code | done (core) | Explorer (new file/folder, rename F2, delete, copy path, open in Terminal/Git/Arke), tabs (preview tab, dirty dot, middle-click close, close others/all), editor with line numbers, syntax colors, current line, git change bars, Tab/Shift+Tab indent, auto-indent on Enter, Ctrl+/ comment, word wrap (Alt+Z), font size; find/replace in the file (Ctrl+F/H, case/word/regex), go to line (Ctrl+G), search and replace in the folder (Ctrl+Shift+F/H; replace all first shows a preview per file with checkboxes), two editor groups (`Ctrl+\`, drag a tab between groups, Ctrl+Alt+arrows move it), go to symbol (Ctrl+Shift+O: Rust, JS/TS, Python, Go, C#, Java/Kotlin, Markdown headings), side-by-side changes against git HEAD that follow unsaved edits, quick open (Ctrl+P), command palette (Ctrl+Shift+P), Source Control (changes, diff tab, commit all, init), terminal panel (Ctrl+`), status bar (branch, position, indent, encoding, CRLF/LF, language), auto save (off / after delay / on focus change), encodings kept on save, files changed on disk reloaded, session and unsaved drafts restored |
 | Terminal | done (core) | Shells in ConPTY (portable-pty) parsed by vt100 and drawn by egui: PowerShell 7, Windows PowerShell, cmd, Git Bash, WSL; tabs with the shell's title, default shell, 256 colors and true color, wide characters, scrollback (5000 lines, wheel or Shift+PageUp/Down), select with the mouse (double-click selects a word), Ctrl+C copies a selection or interrupts, Ctrl+V / right-click paste, bracketed paste, font size (Ctrl+= / Ctrl+- / Ctrl+0 resets), rename a tab (double-click it or use its menu), right-click menu in a pane (copy, paste, select all, copy the last command's output, find, clear, split), an empty state with open buttons after the last tab closes, clear, restart after exit, "Open terminal here" from OneDrive, own colors (dark by default on any app theme; presets, follow the app, or custom background and text) |
-| Toolbox | done | 23 utility pages behind one searchable list, see [Toolbox](#toolbox) below |
+| Toolbox | done | 24 utility pages behind one searchable list, see [Toolbox](#toolbox) below |
 | Gõ Việt | done | Vietnamese input method for every app: Telex and VNI, modern or classic tone place, spell check that keeps English words, undo by typing a mark twice, Ctrl+Shift or Alt+Z to switch, V/E tray icon with a menu, excluded apps, on/off remembered per app, abbreviations, try box, text converter (Telex / VNI keys to marks, Unicode ⇄ VIQR), engine simulator, Telex / VNI / VIQR key card, abbreviations that can follow capitals (Vn → Việt Nam, VN → VIỆT NAM) |
 
 Every tool now has a native tab. The lists below are what the WebView app still does better.
@@ -122,7 +137,7 @@ Every tool now has a native tab. The lists below are what the WebView app still 
 This list compares the native tools with the WebView app (`web/public/js/views`), Strata and Relay.
 Until these exist natively, use the WebView app for them.
 
-### Code (compared with Monaco in the WebView app)
+### Code (compared with the WebView app's editor)
 
 - IntelliSense (no language server yet), error markers, format document, sticky scroll, bracket
   pair colors, code folding.
@@ -152,7 +167,7 @@ failed) and a rule above it. Hovering a block shows its exit code and time with 
 output and Run again. Failed commands keep a red "✗ code" tag. Ctrl+Shift+Up / Down jumps between
 commands. The history button lists the tab's commands. A tab whose command finished while it was in
 the background gets a green or red dot, and a command that ran 10 s or more shows a toast when it
-finishes out of view. New tabs and splits open in the folder the shell reports (OSC 9;9 / OSC 7).
+finishes out of view. New tabs, splits, agents and restored tabs open in the folder reported by DevSuite's own hooks (`OSC 133;P;<nonce>;Cwd=<path>`, with a per-session nonce), so program output cannot choose it. OSC 9;9 and OSC 7 are still read, but only for display (tab tooltip, link resolution, the save-output dialog's folder).
 WSL has no hook yet.
 
 Links are underlined under the pointer: Ctrl+click opens a URL in the browser, or a file path
@@ -263,6 +278,7 @@ five groups; each page's state is made the first time it is shown and kept while
 | | Kiểm tra Regex (`tb_regex`) | Live matches and groups, Replace and Split modes, a token-by-token explanation, cheat sheet and common patterns; line-by-line tab (contains / whole line, copy matching or non-matching lines), find-all code for JavaScript / Python / Go / Java / C# / PHP, saved patterns in `native-tb-regex.json`; F3 / Shift+F3 next / previous match, Alt+I / M / S / X / U toggle flags |
 | | So sánh văn bản (`tb_diff`) | Two texts or files side by side or unified, word or character highlights, ignore whitespace / case / blank lines, minimap, copy or save a patch, or the patch of one change only; reload files from disk (F5); F7 / Shift+F7 or Alt+↓ / Alt+↑ next / previous change, Ctrl+Shift+C copy patch, Ctrl+S save patch |
 | | Markdown (`tb_markdown`) | Editor with Markdown colours and a format bar (Ctrl+B / I / E / K, Ctrl+Shift+X / 8 / L), live preview through `preview::markdown` with synced scroll and a draggable split, contents panel that moves both panes, word / character / line counts and reading time; open / save `.md` (Ctrl+O, Ctrl+S, Ctrl+Shift+S) and export HTML on worker threads, copy HTML (Ctrl+Shift+C); draft kept in `native-tb-markdown.json` |
+| | Bảng CSV (`tb_table`) | Open, edit and filter CSV / TSV, convert to JSON, SQL, Markdown or HTML; save back to the file on a worker thread with an atomic write, keeping delimiter, line endings and BOM (Ctrl+S, Ctrl+Shift+S); block selection with copy / cut / clear and sum / average; undo and redo (Ctrl+Y); find and replace in the shown rows (Ctrl+H) |
 | Hệ thống | Giám sát hệ thống (`tb_sysmon`) | CPU and memory with sparklines, disks, process list (Ctrl+F filters), listening ports with their process, End process after a confirmation (refuses critical processes and DevSuite); per-core CPU bars, network and disk throughput sparklines, process tree (← / → fold), sort / view / tab kept in `native-sysmon.json` |
 | | Xem file log (`tb_logview`) | Read-only viewer for logs of any size (UTF-8 or UTF-16), follows growth like `tail -f`, text or regex filter with level toggles; Ctrl+O open, Ctrl+F filter, Ctrl+G go to line, F3 / Shift+F3 next / previous match; several files as tabs (Ctrl+W, Ctrl+Tab), bookmarks per file (Ctrl+F2, F2 / Shift+F2), saved highlight rules (regex → colour), export the shown lines (Ctrl+Shift+S) |
 | | Biến môi trường (`tb_env`) | Variables with where they come from (user, machine, process), secrets masked, PATH checks (missing, repeated, shadowed), "which", installed tools with their versions; copy variables as PowerShell / cmd / bash; user PATH editor on a draft (reorder with Alt+↑ / ↓, add, drop repeated and missing folders) that writes HKCU only after a reviewed diff and a confirmation, backs up the old value first, and never writes in screenshot runs or tests; Ctrl+F search, F5 refresh |
@@ -273,7 +289,7 @@ five groups; each page's state is made the first time it is shown and kept while
 | Ghi chép | Hẹn giờ (`tb_timer`) | Stopwatch with laps (Space start / stop, L lap, R reset), labelled countdowns, Pomodoro; timers keep running and ring with a toast while another tool is in front |
 | | Tra cứu nhanh (`tb_cheat`) | Built-in sheets (Git, Docker, shell, PowerShell, SQL, regex, HTTP, Vim, Markdown, cron, kubectl, SSH); search without marks (Ctrl+F), click to copy, Ctrl+D stars an entry |
 | | Ghi chú (`tb_notes`) | Markdown notes (pinned first, search, tickable checkboxes) and a todo list with due dates, priorities and filters; deleted items go to a trash first; tags (`#tag` search), export a note to `.md`; Ctrl+N new note, Ctrl+E edit / view, Ctrl+Shift+P pin, Ctrl+Shift+S export |
-| | Đoạn mã (`tb_snippets`) | Snippet library with language and tag filters, `${name}` / `${name:default}` placeholders filled before copying, VS Code `${1:text}` tab stops, nested folders, language colour dots, JSON import / export; Ctrl+N new, Ctrl+Enter copy |
+| | Đoạn mã (`tb_snippets`) | Snippet library with language and tag filters, `${name}` / `${name:default}` placeholders filled before copying, numbered `${1:text}` tab stops, nested folders, language colour dots, JSON import / export; Ctrl+N new, Ctrl+Enter copy |
 
 ## Security and backup
 
@@ -287,7 +303,13 @@ five groups; each page's state is made the first time it is shown and kept while
   passwords) to `OneDrive\DevSuite Backup\<computer>\<date>`, by hand or once a day on exit; the
   newest 20 per computer are kept. Restore applies a backup on the next start (DevSuite restarts),
   keeps the replaced files in `%APPDATA%\DevSuite\before-restore`, and only adds DB connections
-  this PC does not have.
+  this PC does not have. Terminal profile variables that look secret are written to the backup as
+  `# NAME=<not backed up>`; a restore takes them from this PC's current file when it has them.
+  Files over 64 MB are left out, so every backup can be restored. The relaunch after a restore
+  happens only after the app has closed.
+- Error text from backend calls is scrubbed of passwords in connection URLs, `password=` /
+  `secret` / `*_token` values and `Bearer` / `Basic` credentials. The API history file masks
+  secrets before it is written.
 
 ## Testing without a visible window
 
