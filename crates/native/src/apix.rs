@@ -2539,6 +2539,244 @@ pub fn html_to_text(html: &str) -> String {
     text.trim().to_string()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Environment variables: secrets and duplicates.
+
+/// A variable name that looks like it holds a secret (token, password, key…), masked on screen.
+pub fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    if k.contains("author") && !k.contains("authorization") {
+        return false;
+    }
+    ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key", "private", "credential", "auth", "session", "signature", "cookie", "bearer", "jwt"].iter().any(|w| k.contains(w))
+}
+
+/// Names used by more than one enabled row (each once, in first-seen order).
+pub fn duplicate_keys(rows: &Value) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut dup: Vec<String> = vec![];
+    for r in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let k = r["key"].as_str().unwrap_or("").trim();
+        if k.is_empty() || r["enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        if !seen.insert(k) && !dup.iter().any(|d| d == k) {
+            dup.push(k.to_string());
+        }
+    }
+    dup
+}
+
+/// The enabled variables as `.env` lines (values with spaces, quotes or # are double-quoted).
+pub fn dotenv_text(rows: &Value) -> String {
+    let mut out = String::new();
+    for r in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let k = r["key"].as_str().unwrap_or("").trim();
+        if k.is_empty() || r["enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        let v = text_of(&r["value"]);
+        let v = if v.is_empty() || !v.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '\\')) {
+            v
+        } else {
+            format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+        };
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response times of a run: min, average, 95th percentile, max.
+
+#[derive(Debug, PartialEq)]
+pub struct Stats {
+    pub min: u64,
+    pub avg: u64,
+    pub p95: u64,
+    pub max: u64,
+}
+
+pub fn time_stats(ms: &[u64]) -> Option<Stats> {
+    if ms.is_empty() {
+        return None;
+    }
+    let mut v = ms.to_vec();
+    v.sort_unstable();
+    let n = v.len();
+    let p95 = v[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
+    Some(Stats { min: v[0], avg: (v.iter().sum::<u64>() as f64 / n as f64).round() as u64, p95, max: v[n - 1] })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cookie jar: the cookies set by every response kept in the history.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JarCookie {
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+    pub value: String,
+    pub expires: String,
+    pub http_only: bool,
+    pub secure: bool,
+    /// Set without a Domain attribute: sent to that exact host only, not its subdomains.
+    pub host_only: bool,
+    /// When it was last set (Unix ms).
+    pub at: i64,
+}
+
+fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = auth.rsplit_once('@').map_or(auth, |x| x.1);
+    let host = if host.starts_with('[') { host.split_once(']').map_or(host, |x| x.0).trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
+    host.to_ascii_lowercase()
+}
+
+/// One `Set-Cookie` value read against the host that sent it. None when it deletes the cookie
+/// (Max-Age 0 or less) or has no name.
+fn set_cookie(s: &str, host: &str, at: i64) -> (Option<JarCookie>, (String, String, String)) {
+    let mut parts = s.split(';').map(str::trim);
+    let (name, value) = parts.next().and_then(|kv| kv.split_once('=')).unwrap_or((s.trim(), ""));
+    let mut c = JarCookie { domain: host.to_string(), path: "/".into(), name: name.trim().to_string(), value: value.trim().to_string(), expires: String::new(), http_only: false, secure: false, host_only: true, at };
+    let mut gone = false;
+    for a in parts {
+        let (k, v) = a.split_once('=').unwrap_or((a, ""));
+        match k.trim().to_ascii_lowercase().as_str() {
+            "domain" if !v.trim().is_empty() => {
+                c.domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                c.host_only = false;
+            }
+            "path" if !v.trim().is_empty() => c.path = v.trim().to_string(),
+            "expires" => {
+                if c.expires.is_empty() {
+                    c.expires = v.trim().to_string();
+                }
+            }
+            "max-age" => {
+                let n: i64 = v.trim().parse().unwrap_or(1);
+                gone = n <= 0;
+                c.expires = format!("{n} s");
+            }
+            "httponly" => c.http_only = true,
+            "secure" => c.secure = true,
+            _ => {}
+        }
+    }
+    let key = (c.domain.clone(), c.path.clone(), c.name.clone());
+    (Some(c).filter(|c| !gone && !c.name.is_empty()), key)
+}
+
+/// The cookies the history's responses set, oldest first: a later Set-Cookie for the same
+/// domain, path and name replaces the earlier one, and Max-Age=0 removes it. Sorted by domain
+/// and name.
+pub fn cookie_jar(hist: &[Hist]) -> Vec<JarCookie> {
+    let mut jar: Vec<JarCookie> = vec![];
+    for h in hist {
+        let Some(r) = &h.resp else { continue };
+        let url = r["url"].as_str().filter(|u| !u.is_empty()).or(h.req["url"].as_str()).unwrap_or("");
+        let host = url_host(url);
+        for hd in r["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            if !hd[0].as_str().unwrap_or("").eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let (c, key) = set_cookie(hd[1].as_str().unwrap_or(""), &host, h.at);
+            jar.retain(|x| (&x.domain, &x.path, &x.name) != (&key.0, &key.1, &key.2));
+            if let Some(c) = c {
+                jar.push(c);
+            }
+        }
+    }
+    jar.sort_by(|a, b| (&a.domain, &a.name, &a.path).cmp(&(&b.domain, &b.name, &b.path)));
+    jar
+}
+
+/// Whether a cookie for `domain` goes to `host` (the same name or a subdomain of it).
+pub fn domain_match(host: &str, domain: &str) -> bool {
+    let (h, d) = (host.to_ascii_lowercase(), domain.to_ascii_lowercase());
+    !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
+}
+
+/// Whether the cookie goes with a request to `host`.
+pub fn sent_to(c: &JarCookie, host: &str) -> bool {
+    if c.host_only {
+        c.domain.eq_ignore_ascii_case(host)
+    } else {
+        domain_match(host, &c.domain)
+    }
+}
+
+/// A `Cookie:` header value with the jar's cookies for the URL's host.
+pub fn jar_header(jar: &[JarCookie], url: &str) -> String {
+    let host = url_host(url);
+    jar.iter().filter(|c| sent_to(c, &host)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ")
+}
+
+pub fn host_of(url: &str) -> String {
+    url_host(url)
+}
+
+#[cfg(test)]
+mod jar_tests {
+    use super::*;
+
+    fn hist(at: i64, url: &str, cookies: &[&str]) -> Hist {
+        let headers: Vec<Value> = cookies.iter().map(|c| json!(["Set-Cookie", c])).chain([json!(["Content-Type", "text/plain"])]).collect();
+        Hist { at, req: json!({ "url": url }), status: "200".into(), ms: 5, resp: Some(json!({ "url": url, "headers": headers })) }
+    }
+
+    #[test]
+    fn jar_keeps_the_latest_and_drops_deleted() {
+        let h = vec![
+            hist(1, "https://api.test/login", &["sid=one; Path=/; HttpOnly", "theme=dark"]),
+            hist(2, "https://user:pw@API.test:8443/x", &["sid=two; Path=/; Secure; HttpOnly"]),
+            hist(3, "https://shop.test/", &["cart=3; Domain=.shop.test; Max-Age=60", "theme=light"]),
+            hist(4, "https://api.test/logout", &["theme=; Max-Age=0"]),
+            Hist { at: 5, req: json!({ "url": "https://none.test" }), status: "Error".into(), ms: 0, resp: None },
+        ];
+        let jar = cookie_jar(&h);
+        let names: Vec<(&str, &str, &str)> = jar.iter().map(|c| (c.domain.as_str(), c.name.as_str(), c.value.as_str())).collect();
+        assert_eq!(names, vec![("api.test", "sid", "two"), ("shop.test", "cart", "3"), ("shop.test", "theme", "light")]);
+        assert!(jar[0].secure && jar[0].http_only && jar[0].at == 2);
+        assert_eq!(jar[1].expires, "60 s");
+        assert_eq!(jar_header(&jar, "https://www.shop.test/a"), "cart=3");
+        assert_eq!(jar_header(&jar, "https://shop.test/a"), "cart=3; theme=light");
+        assert!(jar[2].host_only && !jar[1].host_only);
+        assert_eq!(jar_header(&jar, "http://api.test"), "sid=two");
+        assert_eq!(jar_header(&jar, "http://other.test"), "");
+        assert!(domain_match("a.b.test", "b.test") && !domain_match("xb.test", "b.test"));
+        assert_eq!(host_of("http://[::1]:80/a"), "::1");
+        assert_eq!(host_of("localhost:3000/x"), "localhost");
+    }
+
+    #[test]
+    fn env_secrets_duplicates_and_dotenv() {
+        assert!(is_secret_key("API_TOKEN") && is_secret_key("dbPassword") && is_secret_key("Authorization") && is_secret_key("client_secret"));
+        assert!(!is_secret_key("baseUrl") && !is_secret_key("author") && !is_secret_key("userId"));
+        let rows = json!([
+            { "key": "base", "value": "https://a.test", "enabled": true },
+            { "key": "token", "value": "x y", "enabled": true },
+            { "key": "base", "value": "b", "enabled": true },
+            { "key": "token", "value": "z", "enabled": false },
+            { "key": " base ", "value": "c" },
+            { "key": "", "value": "empty" },
+            { "key": "q", "value": "say \"hi\"" },
+        ]);
+        assert_eq!(duplicate_keys(&rows), vec!["base".to_string()]);
+        assert_eq!(dotenv_text(&rows), "base=https://a.test\ntoken=\"x y\"\nbase=b\nbase=c\nq=\"say \\\"hi\\\"\"\n");
+        assert!(duplicate_keys(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn time_stats_of_a_run() {
+        assert_eq!(time_stats(&[]), None);
+        assert_eq!(time_stats(&[30, 10, 20]), Some(Stats { min: 10, avg: 20, p95: 30, max: 30 }));
+        let many: Vec<u64> = (1..=100).collect();
+        assert_eq!(time_stats(&many).unwrap().p95, 95);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
