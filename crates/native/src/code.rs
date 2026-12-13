@@ -54,8 +54,11 @@ impl AutoSave {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Draft {
+    #[serde(default)]
     path: Option<PathBuf>,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     text: String,
 }
 
@@ -74,9 +77,9 @@ struct Saved {
     wrap: bool,
     #[serde(default = "yes")]
     minimap: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     auto_save: AutoSave,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pane: Pane,
     #[serde(default)]
     side: Option<bool>,
@@ -98,8 +101,176 @@ fn yes() -> bool {
     true
 }
 
+/// A field whose value this build does not know (a pane or mode added by a newer one) takes its
+/// default instead of making the whole saved file unreadable.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
+}
+
 fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-code.json")
+}
+
+// ------------------------------------------------------------------ settings and file saves that never lose data
+
+/// A settings file read back: its value, a message for the user when the file could not be used,
+/// and whether writing it is refused (a save would replace data that was never read or kept).
+pub(crate) struct Loaded<T> {
+    pub value: T,
+    pub error: Option<String>,
+    pub blocked: bool,
+}
+
+/// The JSON of a settings file: `Ok(None)` when blank, an error when it is not UTF-8 or not valid.
+fn parse_settings<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Option<T>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text).map(Some).map_err(|e| e.to_string())
+}
+
+/// Copies `path` to `<name>.bad-<ms>` next to it; returns the copy's path.
+fn keep_aside(path: &Path) -> Result<PathBuf, String> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
+    Ok(bak)
+}
+
+/// Reads a JSON settings file. A missing or blank file is the default. One that does not parse is
+/// copied to `<name>.bad-<ms>` first, and writing it is refused if that copy fails. One that cannot
+/// be read at all (locked by OneDrive or an antivirus, no access) blocks writing too: a save would
+/// replace data that was never seen.
+pub(crate) fn load_settings<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
+    use crate::i18n::tf;
+    let blocked = |what: String| Loaded { value: T::default(), error: Some(tf(format!("{what}. Sẽ không ghi vào file này cho tới khi mở lại DevSuite"))), blocked: true };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded { value: T::default(), error: None, blocked: false },
+        Err(e) => return blocked(tf(format!("Không đọc được {}: {}", path.display(), e))),
+    };
+    match parse_settings(&bytes) {
+        Ok(v) => Loaded { value: v.unwrap_or_default(), error: None, blocked: false },
+        Err(e) => match keep_aside(path) {
+            Ok(bak) => Loaded { value: T::default(), error: Some(tf(format!("Không đọc được dữ liệu đã lưu, bản gốc giữ ở {}", bak.display()))), blocked: false },
+            Err(c) => {
+                let what = tf(format!("Không đọc được {}: {}", path.display(), e));
+                blocked(tf(format!("{what}. Không tạo được bản sao: {c}")))
+            }
+        },
+    }
+}
+
+/// Windows-1252 bytes 0x80..=0x9F (the WHATWG table, which `/fs/read` decodes with).
+const CP1252_HIGH: [u16; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, //
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+];
+
+/// `text` in the encoding the file was read with (the names `/fs/read` gives), byte for byte what
+/// the backend's `/fs/write` would write: a character Windows-1252 lacks becomes `&#n;`, as there.
+fn encode_text(text: &str, encoding: &str) -> Vec<u8> {
+    match encoding {
+        "utf-8-bom" => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
+        "utf-16le" => [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        "utf-16be" => [0xFE, 0xFF].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect(),
+        "windows-1252" => {
+            let mut out = Vec::with_capacity(text.len());
+            for c in text.chars() {
+                let u = c as u32;
+                match u {
+                    0..=0x7F | 0xA0..=0xFF => out.push(u as u8),
+                    _ => match CP1252_HIGH.iter().position(|&x| x as u32 == u) {
+                        Some(i) => out.push(0x80 + i as u8),
+                        None => out.extend_from_slice(format!("&#{u};").as_bytes()),
+                    },
+                }
+            }
+            out
+        }
+        _ => text.as_bytes().to_vec(),
+    }
+}
+
+/// Saves a user's file whole or not at all: the bytes go to a temp file in the same folder, are
+/// flushed to disk, and then replace the file in one step, so a crash, power cut or full disk never
+/// leaves it truncated. On Windows `ReplaceFileW` keeps the file's attributes, ACL, creation time
+/// and streams; a link is followed and its target is written. Only when no temp file can be made
+/// in the folder (it allows editing files but not creating them) is the file written in place.
+pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let other = |m: &str| std::io::Error::other(m.to_string());
+    if path.is_dir() {
+        return Err(other("is a folder"));
+    }
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if link { std::fs::canonicalize(path)? } else { path.to_path_buf() };
+    let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(other("not a file path")) };
+    if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let existing = std::fs::metadata(&target).ok();
+    if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        Ok(f) => f,
+        Err(_) => return std::fs::write(&target, bytes),
+    };
+    let res = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        match &existing {
+            Some(m) => replace_keeping(&tmp, &target, m),
+            None => crate::theme::replace_file(&tmp, &target),
+        }
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Puts `tmp` in place of the existing file `target`, keeping what describes the file.
+#[cfg(windows)]
+fn replace_keeping(tmp: &Path, target: &Path, _old: &std::fs::Metadata) -> std::io::Result<()> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS};
+    let (to, from) = (HSTRING::from(target), HSTRING::from(tmp));
+    let mut wait = 10;
+    loop {
+        // SAFETY: both strings are valid NUL-terminated paths that outlive the call; no backup name.
+        let r = unsafe { ReplaceFileW(&to, &from, PCWSTR::null(), REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, None, None) };
+        match r {
+            Ok(()) => return Ok(()),
+            // Sharing (32) or lock (33) violation, access denied (5): a scanner or editor holds it.
+            Err(e) if matches!(e.code().0 as u32 & 0xFFFF, 5 | 32 | 33) && wait <= 160 => {
+                std::thread::sleep(Duration::from_millis(wait));
+                wait *= 2;
+            }
+            // Anything else (a file system without ReplaceFile): a plain rename is still atomic.
+            Err(_) => return crate::theme::replace_file(tmp, target),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_keeping(tmp: &Path, target: &Path, old: &std::fs::Metadata) -> std::io::Result<()> {
+    let _ = std::fs::set_permissions(tmp, old.permissions());
+    crate::theme::replace_file(tmp, target)
+}
+
+/// Encodes and saves an editor's text (see `save_file`); returns the new modified time.
+fn write_text(path: &Path, text: &str, encoding: &str) -> Result<Value, String> {
+    save_file(path, &encode_text(text, encoding)).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "mtime": mtime_ms(path) }))
 }
 
 enum Body {
@@ -959,7 +1130,13 @@ const IMG_EXT: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "
 
 impl Code {
     pub fn new(ctx: &egui::Context) -> Self {
-        let s: Saved = std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+        // The file holds the only copy of unsaved Untitled tabs: one that cannot be read is kept
+        // aside (or, when that fails, never written over this run).
+        let loaded = load_settings::<Saved>(&saved_path());
+        if let Some(e) = &loaded.error {
+            crate::kit::toast(ctx, crate::kit::Kind::Error, e.clone());
+        }
+        let s = loaded.value;
         let open_env = std::env::var_os("DEVSUITE_NATIVE_CODE_OPEN").map(PathBuf::from);
         let mut c = Code {
             root: None,
@@ -1019,7 +1196,7 @@ impl Code {
             persist_at: None,
             last_poll: Instant::now(),
             window_focused: true,
-            no_persist: open_env.is_some(),
+            no_persist: open_env.is_some() || loaded.blocked,
         };
         if let Some(p) = open_env {
             if p.is_dir() {
@@ -1355,7 +1532,9 @@ impl Code {
         d.saving = true;
         let text = d.text.clone();
         let content = if d.crlf { text.replace('\n', "\r\n") } else { text.clone() };
-        let p = backend::post(ctx, "/fs/write", json!({ "path": path, "content": content, "encoding": d.encoding }));
+        // Written by the UI itself, whole or not at all (the backend's /fs/write writes in place).
+        let encoding = d.encoding.clone();
+        let p = backend::spawn(ctx, async move { tokio::task::spawn_blocking(move || write_text(&path, &content, &encoding)).await.map_err(|e| e.to_string())? });
         self.jobs.push((Job::Save { id, text }, p));
     }
 
@@ -1644,7 +1823,8 @@ impl Code {
             let mut written = 0;
             let fail = |written: usize, e: String| Ok(json!({ "written": written, "error": e }));
             for (path, content, encoding) in writes {
-                if let Err(e) = backend_call("POST", "/fs/write", Some(json!({ "path": path, "content": content, "encoding": encoding }))).await {
+                let w = tokio::task::spawn_blocking(move || write_text(Path::new(&path), &content, &encoding)).await.map_err(|e| e.to_string()).and_then(|r| r);
+                if let Err(e) = w {
                     return fail(written, crate::i18n::tf(format!("Lưu lỗi: {e}")));
                 }
                 written += 1;
@@ -2605,8 +2785,8 @@ impl Code {
                 let r = ctx.content_rect();
                 egui::Area::new(egui::Id::NULL.with("code-toast")).order(egui::Order::Tooltip).fixed_pos(egui::pos2(r.right() - 24.0, r.bottom() - 46.0)).pivot(egui::Align2::RIGHT_BOTTOM).show(&ctx, |ui| {
                     ui.multiply_opacity(alpha);
-                    egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if *ok { p.border } else { Color32::from_rgb(0xcf, 0x22, 0x2e) })).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                        ui.label(RichText::new(msg.as_str()).color(if *ok { p.fg } else { Color32::from_rgb(0xcf, 0x22, 0x2e) }));
+                    egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if *ok { p.border } else { crate::kit::RED })).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 8)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
+                        ui.label(RichText::new(msg.as_str()).color(if *ok { p.fg } else { crate::kit::bad_text(p) }));
                     });
                 });
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -2714,7 +2894,7 @@ impl Code {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.add_sized(egui::vec2(w, 26.0), egui::TextEdit::singleline(&mut self.outline_q).hint_text(crate::i18n::t("Lọc symbol…")));
+                ui.add_sized(egui::vec2(w, 30.0), egui::TextEdit::singleline(&mut self.outline_q).hint_text(crate::i18n::t("Lọc symbol…")));
             });
         });
         if syms.is_empty() {
@@ -2882,7 +3062,7 @@ impl Code {
                     file_icon(ui, egui::pos2(x0 + 18.0, cy), &e.name, None);
                 }
                 let is_dirty = dirty.iter().any(|d| same_path(d, &e.path));
-                let color = if is_dirty { Color32::from_rgb(0xd2, 0x99, 0x22) } else { p.fg };
+                let color = if is_dirty { crate::kit::warn_text(p) } else { p.fg };
                 // Cut with an ellipsis at the panel edge (before the dirty dot); the full name on hover.
                 let shown = crate::kit::elide(ui, &e.name, rect.right() - (x0 + 30.0) - if is_dirty { 22.0 } else { 8.0 }, 13.0);
                 painter.text(egui::pos2(x0 + 30.0, cy), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.0), color);
@@ -3185,9 +3365,9 @@ impl Code {
             }
             ui.add_space(4.0);
             let label = if self.committing { crate::i18n::t("Đang commit…") } else { crate::i18n::t("✓ Commit tất cả") };
-            let b = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(p.accent).corner_radius(6).min_size(egui::vec2(ui.available_width(), 30.0));
             let tip = crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)");
-            if ui.add_enabled(!self.scm_items.is_empty() && !self.committing, b).on_hover_text(tip).clicked() {
+            let can = !self.scm_items.is_empty() && !self.committing;
+            if ui.add_enabled_ui(can, |ui| crate::kit::primary_btn(ui, p, "", label)).inner.on_hover_text(tip).clicked() {
                 commit = true;
             }
         });
@@ -3205,9 +3385,9 @@ impl Code {
             for (i, it) in self.scm_items.iter().enumerate() {
                 let st = if it.x == '?' { 'U' } else if it.y != ' ' { it.y } else { it.x };
                 let color = match st {
-                    'M' => Color32::from_rgb(0xd2, 0x99, 0x22),
-                    'A' | 'U' => Color32::from_rgb(0x3f, 0xb9, 0x50),
-                    'D' => Color32::from_rgb(0xe5, 0x53, 0x4b),
+                    'M' => crate::kit::warn_text(p),
+                    'A' | 'U' => crate::kit::ok_text(p),
+                    'D' => crate::kit::bad_text(p),
                     'R' => Color32::from_rgb(0xa3, 0x71, 0xf7),
                     _ => p.fg2,
                 };
@@ -3795,7 +3975,7 @@ impl Code {
         checkerboard(ui, rect, p);
         match self.images.get(ui.ctx(), key, move || crate::preview::load_image(&pc)) {
             None => {
-                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0)), egui::Spinner::new());
+                ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0))), |ui| crate::kit::spinner(ui, 40.0, p.fg3));
             }
             Some(Ok((tex, size))) => {
                 let room = rect.shrink(24.0);
@@ -3841,7 +4021,7 @@ impl Code {
                             ui.label(RichText::new(e).color(p.fg2));
                         }
                         None => {
-                            ui.spinner();
+                            crate::kit::spinner(ui, 16.0, p.fg3);
                         }
                     }
                 } else if lang == Lang::Mermaid {
@@ -3972,8 +4152,8 @@ impl Code {
                 if n_changes == 0 {
                     ui.label(RichText::new(crate::i18n::t("Không có khác biệt")).size(12.0).color(p.fg3));
                 } else {
-                    ui.label(RichText::new(format!("−{dels}")).size(12.0).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
-                    ui.label(RichText::new(format!("+{adds}")).size(12.0).color(Color32::from_rgb(0x3f, 0xb9, 0x50)));
+                    ui.label(RichText::new(format!("−{dels}")).size(12.0).color(crate::kit::bad_text(p)));
+                    ui.label(RichText::new(format!("+{adds}")).size(12.0).color(crate::kit::ok_text(p)));
                 }
             });
         });
@@ -4529,11 +4709,11 @@ impl Code {
                         }
                     }
                     let info = if let Some(e) = &f.error {
-                        RichText::new(if e.len() > 12 { "bad regex" } else { e }).color(Color32::from_rgb(0xe5, 0x53, 0x4b))
+                        RichText::new(if e.len() > 12 { "bad regex" } else { e }).color(crate::kit::bad_text(p))
                     } else if f.q.is_empty() {
                         RichText::new("").color(p.fg3)
                     } else if f.matches.is_empty() {
-                        RichText::new(crate::i18n::t("Không có kết quả")).color(Color32::from_rgb(0xe5, 0x53, 0x4b))
+                        RichText::new(crate::i18n::t("Không có kết quả")).color(crate::kit::bad_text(p))
                     } else {
                         RichText::new(format!("{} / {}", f.cur + 1, f.matches.len())).color(p.fg2)
                     };
@@ -4627,7 +4807,7 @@ impl Code {
             }
             // A native file dialog waits on the user, not on work: no spinner (it repaints at 60 fps).
             if self.jobs.iter().any(|(j, _)| !matches!(j, Job::PickFolder | Job::PickFile | Job::SaveAs { .. })) {
-                ui.add(egui::Spinner::new().size(11.0));
+                crate::kit::spinner(ui, 11.0, p.fg3);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::kit::icon_btn_on(ui, p, "terminal", crate::i18n::t("Bật/tắt Terminal (Ctrl+`)"), self.panel).clicked() {
@@ -4953,7 +5133,7 @@ impl Code {
                     // Unchanged is not a problem to show; it just does nothing.
                     let problem = if name.trim() == file_name(path) { None } else { rename_problem(path, name) };
                     if let Some(why) = problem {
-                        ui.label(RichText::new(why).size(12.0).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                        ui.label(RichText::new(why).size(12.0).color(crate::kit::bad_text(p)));
                     }
                     if enter && problem.is_none() && !name.trim().is_empty() {
                         result = Some(true);
@@ -4977,7 +5157,7 @@ impl Code {
                         DiscardKind::Checkout => (crate::i18n::t("File trở về bản ở HEAD. Không thể hoàn tác."), true),
                         DiscardKind::Recycle | DiscardKind::Unadd => (crate::i18n::t("File mới này được chuyển vào Thùng rác."), false),
                     };
-                    ui.label(RichText::new(note).color(if warn { Color32::from_rgb(0xe5, 0x53, 0x4b) } else { p.fg2 }));
+                    ui.label(RichText::new(note).color(if warn { crate::kit::bad_text(p) } else { p.fg2 }));
                 }
                 Modal::CloseDirty { id } => {
                     let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
@@ -4991,7 +5171,7 @@ impl Code {
                     ui.add_space(6.0);
                     match plan {
                         Err(e) => {
-                            ui.label(RichText::new(e.as_str()).color(Color32::from_rgb(0xe5, 0x53, 0x4b)));
+                            ui.label(RichText::new(e.as_str()).color(crate::kit::bad_text(p)));
                         }
                         Ok(plan) => {
                             let (n, files) = plan.iter().zip(on.iter()).filter(|(f, on)| **on && !f.dirty).fold((0, 0), |(n, k), (f, _)| (n + f.count, k + 1));
@@ -5016,7 +5196,7 @@ impl Code {
                                                 ui.add_space(4.0);
                                                 ui.label(RichText::new(f.count.to_string()).size(11.5).color(p.fg2));
                                                 if f.dirty {
-                                                    ui.label(RichText::new(crate::i18n::t("chưa lưu: bỏ qua")).size(11.5).color(Color32::from_rgb(0xd2, 0x99, 0x22)));
+                                                    ui.label(RichText::new(crate::i18n::t("chưa lưu: bỏ qua")).size(11.5).color(crate::kit::warn_text(p)));
                                                 }
                                             });
                                         });
@@ -5062,15 +5242,15 @@ impl Code {
                         Modal::Rename { path, name } => rename_problem(path, name).is_none(),
                         _ => true,
                     };
-                    let fill = if danger { Color32::from_rgb(0xcf, 0x22, 0x2e) } else { p.accent };
-                    if ui.add_enabled(can, egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(fill).corner_radius(6).min_size(egui::vec2(86.0, 30.0))).clicked() {
+                    let go = ui.add_enabled_ui(can, |ui| if danger { crate::kit::danger_btn(ui, p, "", ok) } else { crate::kit::primary_btn(ui, p, "", ok) }).inner;
+                    if go.clicked() {
                         result = Some(true);
                     }
-                    if matches!(modal, Modal::CloseDirty { .. }) && ui.add(egui::Button::new(crate::i18n::t("Không lưu")).corner_radius(6).min_size(egui::vec2(86.0, 30.0))).clicked() {
+                    if matches!(modal, Modal::CloseDirty { .. }) && crate::kit::btn(ui, p, "", crate::i18n::t("Không lưu")).clicked() {
                         dont_save = true;
                         result = Some(true);
                     }
-                    if ui.add(egui::Button::new(crate::i18n::t("Huỷ")).corner_radius(6).min_size(egui::vec2(76.0, 30.0))).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                         result = Some(false);
                     }
                 });
@@ -7657,5 +7837,88 @@ mod pass6_tests {
         assert_eq!(autosave_wait(Duration::ZERO), AUTO_SAVE_DELAY);
         assert_eq!(autosave_wait(Duration::from_millis(400)), AUTO_SAVE_DELAY - Duration::from_millis(400));
         assert_eq!(autosave_wait(Duration::from_secs(5)), Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod safe_file_tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("devsuite-code-safe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn settings_parse() {
+        assert!(matches!(parse_settings::<Saved>(b""), Ok(None)));
+        assert!(matches!(parse_settings::<Saved>(b" \r\n"), Ok(None)));
+        assert!(parse_settings::<Saved>(b"{\"tabs\": [").is_err());
+        assert!(parse_settings::<Saved>(&[0x7B, 0xFF, 0x7D]).is_err(), "not UTF-8 is broken, not empty");
+        let s: Saved = parse_settings("\u{feff}{\"drafts\":[{\"text\":\"keep me\"}],\"pane\":\"Timeline\",\"auto_save\":\"Later\"}".as_bytes()).unwrap().unwrap();
+        assert_eq!(s.drafts.len(), 1);
+        assert_eq!(s.drafts[0].text, "keep me");
+        assert!(s.drafts[0].path.is_none() && s.drafts[0].name.is_empty());
+        assert!(s.pane == Pane::Explorer && s.auto_save == AutoSave::AfterDelay, "unknown names from a newer build fall back");
+    }
+
+    #[test]
+    fn broken_settings_are_kept_aside() {
+        let d = temp("load");
+        let f = d.join("native-code.json");
+        let l = load_settings::<Saved>(&f);
+        assert!(l.error.is_none() && !l.blocked, "a missing file is just empty");
+        std::fs::write(&f, "{\"drafts\":[{\"name\":\"Untitled-1\",\"text\":\"only copy").unwrap();
+        let l = load_settings::<Saved>(&f);
+        assert!(l.error.is_some() && !l.blocked && l.value.drafts.is_empty());
+        let baks: Vec<PathBuf> = std::fs::read_dir(&d).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.to_string_lossy().contains(".bad-")).collect();
+        assert_eq!(baks.len(), 1);
+        assert!(std::fs::read_to_string(&baks[0]).unwrap().contains("only copy"));
+        // A folder in its place cannot be read: writing is refused.
+        let g = d.join("dir.json");
+        std::fs::create_dir_all(&g).unwrap();
+        let l = load_settings::<Saved>(&g);
+        assert!(l.blocked && l.error.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn encodings_match_the_backend() {
+        assert_eq!(encode_text("aé", "utf-8"), "aé".as_bytes());
+        assert_eq!(encode_text("a", "utf-8-bom"), [0xEF, 0xBB, 0xBF, b'a']);
+        assert_eq!(encode_text("a€", "utf-16le"), [0xFF, 0xFE, b'a', 0, 0xAC, 0x20]);
+        assert_eq!(encode_text("a€", "utf-16be"), [0xFE, 0xFF, 0, b'a', 0x20, 0xAC]);
+        assert_eq!(encode_text("aé€\u{81}Ÿ", "windows-1252"), [b'a', 0xE9, 0x80, 0x81, 0x9F]);
+        assert_eq!(encode_text("ơ", "windows-1252"), b"&#417;");
+        assert_eq!(encode_text("x", "anything"), b"x");
+    }
+
+    #[test]
+    fn saves_whole_files() {
+        let d = temp("save");
+        let f = d.join("sub").join("a.txt");
+        save_file(&f, b"one").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"one");
+        save_file(&f, b"two, longer").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two, longer");
+        save_file(&f, b"").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"");
+        let left: Vec<_> = std::fs::read_dir(f.parent().unwrap()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(left.is_empty(), "no temp file is left behind");
+        assert!(save_file(f.parent().unwrap(), b"x").is_err(), "a folder is not a file");
+        let mut perm = std::fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&f, perm.clone()).unwrap();
+        assert!(save_file(&f, b"three").is_err(), "a read-only file stays as it is");
+        assert_eq!(std::fs::read(&f).unwrap(), b"");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&f, perm).unwrap();
+        let v = write_text(&f, "a\r\nb", "utf-8-bom").unwrap();
+        assert!(v["mtime"].as_u64().is_some());
+        assert_eq!(std::fs::read(&f).unwrap(), [0xEF, 0xBB, 0xBF, b'a', b'\r', b'\n', b'b']);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
