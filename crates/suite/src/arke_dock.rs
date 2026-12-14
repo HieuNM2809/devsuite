@@ -241,7 +241,10 @@ mod imp {
         let me = unsafe { GetCurrentProcessId() };
         let parent = window_of(&|p| p == me).ok_or("DevSuite window not found")?;
         let mut child = Some(run_arke(exe, folder)?);
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
+        // When the started arke.exe handed the folder to an Arke that was already running.
+        let mut handed_off: Option<Instant> = None;
+        let mut recovered = false;
         let hwnd = loop {
             let pid = child.as_ref().map(|c| c.id());
             // DevSuite's own Arke first; else the window of the Arke that was already running.
@@ -254,6 +257,20 @@ mod imp {
                     if !st.success() {
                         return Err(format!("Arke exited when started ({st})"));
                     }
+                    handed_off = Some(Instant::now());
+                }
+            }
+            // The running Arke took the hand-off but shows no window: it lost its window when the
+            // window it was docked in went away (DevSuite crashed or was ended) and now swallows
+            // every start. End it (it has nothing on screen to lose) and start a fresh Arke.
+            if !recovered && handed_off.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) {
+                recovered = true;
+                let stale = stale_arke();
+                if !stale.is_empty() {
+                    end_all(&stale);
+                    child = Some(run_arke(exe, folder)?);
+                    t0 = Instant::now();
+                    handed_off = None;
                 }
             }
             if t0.elapsed() > Duration::from_secs(20) {
@@ -327,6 +344,95 @@ mod imp {
         }
     }
 
+    /// Running arke.exe processes as (pid, parent pid).
+    fn arke_processes() -> Vec<(u32, u32)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut e) != 0;
+            while ok {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("arke.exe") {
+                    out.push((e.th32ProcessID, e.th32ParentProcessID));
+                }
+                ok = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    /// Seconds since the process started, if it can be read.
+    fn age_secs(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        unsafe {
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return None;
+            }
+            let (mut c, mut x, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+            let ok = GetProcessTimes(p, &mut c, &mut x, &mut k, &mut u) != 0;
+            CloseHandle(p);
+            // FILETIME counts 100 ns steps from 1601.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() + 11_644_473_600;
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+            ok.then(|| now.saturating_sub(t(c) / 10_000_000))
+        }
+    }
+
+    /// Arke processes left without a window: the main ones (not started by another arke.exe) with
+    /// no visible window, running for a while, plus the helper processes they started. Empty when
+    /// any Arke shows a window.
+    fn stale_arke() -> Vec<u32> {
+        let all = arke_processes();
+        let pids: Vec<u32> = all.iter().map(|a| a.0).collect();
+        if all.iter().any(|(p, _)| window_of(&|x| x == *p).is_some()) {
+            return Vec::new();
+        }
+        let main: Vec<u32> = all.iter().filter(|(_, parent)| !pids.contains(parent)).map(|a| a.0).filter(|p| age_secs(*p).is_some_and(|s| s >= 15)).collect();
+        let mut out = main.clone();
+        out.extend(all.iter().filter(|(_, parent)| main.contains(parent)).map(|a| a.0));
+        out
+    }
+
+    /// Asks each process to close (its windows get WM_CLOSE), then ends those still running.
+    fn end_all(pids: &[u32]) {
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+        struct Close(Vec<u32>);
+        unsafe extern "system" fn close_cb(h: HWND, lp: LPARAM) -> BOOL {
+            let c = &*(lp as *const Close);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if c.0.contains(&pid) {
+                PostMessageW(h, WM_CLOSE, 0, 0);
+            }
+            1
+        }
+        let c = Close(pids.to_vec());
+        unsafe {
+            EnumWindows(Some(close_cb), &c as *const Close as LPARAM);
+            for &pid in pids {
+                let p = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+                if p.is_null() {
+                    continue;
+                }
+                if WaitForSingleObject(p, 1500) != 0 {
+                    TerminateProcess(p, 1);
+                    WaitForSingleObject(p, 2000);
+                }
+                CloseHandle(p);
+            }
+        }
+    }
+
     struct Find<'a> {
         want: &'a dyn Fn(u32) -> bool,
         best: isize,
@@ -371,3 +477,4 @@ mod imp {
         (f.best != 0).then_some(f.best)
     }
 }
+
