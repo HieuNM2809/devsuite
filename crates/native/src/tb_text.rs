@@ -1,14 +1,17 @@
 //! Toolbox page "Văn bản": a text utility with an input and an output pane that update live.
 //!
-//! Tools: case conversion (UPPER … CONSTANT_CASE), Vietnamese tools (remove accents, slugify,
-//! NFC / NFD for Vietnamese letters, TCVN3 (ABC) and VNI-Windows → Unicode), line tools (sort,
-//! reverse, dedupe / unique / count duplicates with an ignore-case option, trim, prefix / suffix,
-//! numbering, shuffle, word wrap at N columns), counts (with word frequencies and the longest
-//! line), find & replace (plain or regex, or keep / drop the matching lines, with match counts),
+//! Tools: case conversion (UPPER … CONSTANT_CASE, dot.case, swap case), Vietnamese tools (remove
+//! accents, slugify, NFC / NFD, TCVN3 (ABC) and VNI-Windows → Unicode, old / new tone placement
+//! "hòa" ↔ "hoà"), line tools (sort, reverse, dedupe / unique / count duplicates with an
+//! ignore-case option, trim, prefix / suffix, numbering, shuffle, word wrap at N columns, reverse
+//! text), counts (with word frequencies and the longest line), find & replace (plain or regex, or keep / drop the matching lines, with match counts),
 //! columns (CSV / TSV aware: convert a table and pick columns, split fields into lines, join lines
 //! with quotes), escape / unescape for JSON, SQL and regex strings, comparing two lists (only in
 //! A, only in B, in both) and a lorem ipsum generator (Latin and Vietnamese). Numbering takes a
 //! format ({n}, {a}, {i}, zero padding).
+//!
+//! Lengths (wrap width, sort by length, longest line, aligned columns) count visible characters
+//! (grapheme clusters, shared with the Unicode page), so decomposed accents and emoji line up.
 //!
 //! All transformations live in `ops` as pure functions with unit tests; the page only wires them
 //! to the panes. Inputs over `BIG` bytes are transformed on a worker thread.
@@ -45,6 +48,10 @@ pub mod ops {
         Snake,
         Kebab,
         Constant,
+        /// hELLO wORLD: every letter's case flipped.
+        Swap,
+        /// dot.case, for config keys and package names.
+        Dot,
     }
 
     pub fn convert_case(s: &str, case: Case) -> String {
@@ -53,6 +60,19 @@ pub mod ops {
             Case::Lower => s.to_lowercase(),
             Case::Title => title_case(s),
             Case::Sentence => sentence_case(s),
+            Case::Swap => {
+                let mut out = String::with_capacity(s.len());
+                for c in s.chars() {
+                    if c.is_uppercase() {
+                        out.extend(c.to_lowercase());
+                    } else if c.is_lowercase() {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
             // Identifier styles work line by line, so a list of names converts name by name.
             _ => map_lines(s, |l| identifier(l, case)),
         }
@@ -145,7 +165,8 @@ pub mod ops {
                 continue;
             }
             if !cur.is_empty() && c.is_uppercase() {
-                let prev = cs[i - 1];
+                // The letter before, past any combining marks (decomposed "caféBar").
+                let prev = cs[..i].iter().rev().copied().find(|&x| !is_mark(x)).unwrap_or(' ');
                 let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
                 if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
                     words.push(std::mem::take(&mut cur));
@@ -167,6 +188,7 @@ pub mod ops {
             Case::Snake => words.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("_"),
             Case::Kebab => words.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("-"),
             Case::Constant => words.iter().map(|w| w.to_uppercase()).collect::<Vec<_>>().join("_"),
+            Case::Dot => words.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join("."),
             _ => line.to_string(),
         }
     }
@@ -205,15 +227,6 @@ pub mod ops {
         ('\u{300}'..='\u{36F}').contains(&c)
     }
 
-    /// The canonical combining class of a mark (the ones Vietnamese uses; 230 for the rest).
-    fn ccc(c: char) -> u8 {
-        match c {
-            HORN => 216,
-            DOT | '\u{324}'..='\u{329}' => 220,
-            _ => 230,
-        }
-    }
-
     /// A Vietnamese vowel split into (plain letter in its case, modifier, tone).
     fn split_vowel(c: char) -> Option<(char, Option<char>, Option<char>)> {
         let lower = if c.is_uppercase() { c.to_lowercase().next()? } else { c };
@@ -239,65 +252,89 @@ pub mod ops {
         Some(if base.is_ascii_uppercase() { c.to_uppercase().next().unwrap_or(c) } else { c })
     }
 
-    /// Decomposed form (NFD) for Vietnamese letters: "ệ" → "e" + U+0323 + U+0302.
-    /// Runs of combining marks are put in canonical order.
+    /// Decomposed form (NFD): "ệ" → "e" + U+0323 + U+0302, marks in canonical order. Shared with
+    /// the Unicode page, so every precomposed Latin letter decomposes (it used to be only the
+    /// Vietnamese vowels: "ñ" or "ü" stayed precomposed in "NFD").
     pub fn to_nfd(s: &str) -> String {
-        let mut out: Vec<char> = Vec::with_capacity(s.len() + s.len() / 2);
-        for c in s.chars() {
-            match split_vowel(c) {
-                Some((b, m, tone)) if m.is_some() || tone.is_some() => {
-                    out.push(b);
-                    out.extend(m);
-                    out.extend(tone);
-                }
-                _ => out.push(c),
-            }
+        crate::tb_unicode::to_nfd(s)
+    }
+
+    /// Precomposed form (NFC), also from the "composite" form old Windows keyboards typed (a
+    /// precomposed "ê" followed by a combining tone). Every Latin letter, not only Vietnamese.
+    pub fn to_nfc(s: &str) -> String {
+        crate::tb_unicode::to_nfc(s)
+    }
+
+    /// The number of visible characters (grapheme clusters): "ệ" is one whether it is stored
+    /// precomposed or as e + two marks, and so is "👍🏽".
+    pub fn glen(s: &str) -> usize {
+        // ASCII (the common case) needs no table: one char each, a CRLF counting once.
+        if s.is_ascii() { s.len() - s.matches("\r\n").count() } else { crate::tb_unicode::grapheme_count(s) }
+    }
+
+    /// The visible characters of the text in reverse order, each kept whole: reversing the code
+    /// points of a decomposed "Việt 👍🏽" would move the accents and the skin tone onto other
+    /// characters; this gives "👍🏽 tệiV".
+    pub fn reverse_graphemes(s: &str) -> String {
+        let spans: Vec<std::ops::Range<usize>> = crate::tb_unicode::graphemes(s).collect();
+        let mut out = String::with_capacity(s.len());
+        for r in spans.into_iter().rev() {
+            out.push_str(&s[r]);
         }
-        // Canonical ordering: a stable sort of each run of marks by combining class.
+        out
+    }
+
+    /// Where the tone mark of a syllable ending in "oa", "oe" or "uy" sits: on the first vowel
+    /// in the old style ("hòa, khỏe, thủy"), on the second in the new style ("hoà, khoẻ, thuỷ").
+    /// Syllables with a final consonant ("hoàn") and "qu" + y ("quý") are the same in both
+    /// styles and stay as they are. The text comes back in NFC.
+    pub fn tone_style(s: &str, new: bool) -> String {
+        let cs: Vec<char> = to_nfc(s).chars().collect();
+        let mut out: Vec<char> = Vec::with_capacity(cs.len());
         let mut i = 0;
-        while i < out.len() {
-            if is_mark(out[i]) {
-                let start = i;
-                while i < out.len() && is_mark(out[i]) {
-                    i += 1;
-                }
-                out[start..i].sort_by_key(|&c| ccc(c));
-            } else {
+        while i < cs.len() {
+            if !cs[i].is_alphabetic() {
+                out.push(cs[i]);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < cs.len() && cs[i].is_alphabetic() {
                 i += 1;
             }
+            let mut w: Vec<char> = cs[start..i].to_vec();
+            move_tone(&mut w, new);
+            out.extend(w);
         }
         out.into_iter().collect()
     }
 
-    /// Precomposed form (NFC) for Vietnamese letters, also from the "composite" form old Windows
-    /// keyboards typed (a precomposed "ê" followed by a combining tone).
-    pub fn to_nfc(s: &str) -> String {
-        let d: Vec<char> = to_nfd(s).chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < d.len() {
-            let c = d[i];
-            let mut j = i + 1;
-            while j < d.len() && is_mark(d[j]) {
-                j += 1;
-            }
-            if j > i + 1 && "aeiouyAEIOUY".contains(c) {
-                let marks = &d[i + 1..j];
-                let m: Vec<char> = marks.iter().copied().filter(|x| matches!(*x, CIRC | BREVE | HORN)).collect();
-                let tn: Vec<char> = marks.iter().copied().filter(|x| TONES.contains(x)).collect();
-                let rest = marks.len() - m.len() - tn.len();
-                if m.len() <= 1 && tn.len() <= 1 && rest == 0 {
-                    if let Some(v) = join_vowel(c, m.first().copied(), tn.first().copied()) {
-                        out.push(v);
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-            out.extend(&d[i..j]);
-            i = j;
+    /// `tone_style` for one word.
+    fn move_tone(w: &mut [char], new: bool) {
+        let n = w.len();
+        if n < 2 {
+            return;
         }
-        out
+        let (Some((ba, None, ta)), Some((bb, None, tb))) = (split_vowel(w[n - 2]), split_vowel(w[n - 1])) else { return };
+        let pair = (ba.to_ascii_lowercase(), bb.to_ascii_lowercase());
+        if !matches!(pair, ('o', 'a') | ('o', 'e') | ('u', 'y')) {
+            return;
+        }
+        // The vowel cluster must be exactly the pair, and in "quy" the u belongs to the q.
+        if let Some(&before) = n.checked_sub(3).and_then(|k| w.get(k)) {
+            if split_vowel(before).is_some() || (pair.1 == 'y' && matches!(before, 'q' | 'Q')) {
+                return;
+            }
+        }
+        let (ta, tb) = match (ta, tb, new) {
+            (Some(t), None, true) => (None, Some(t)),
+            (None, Some(t), false) => (Some(t), None),
+            _ => return,
+        };
+        if let (Some(a), Some(b)) = (join_vowel(ba, None, ta), join_vowel(bb, None, tb)) {
+            w[n - 2] = a;
+            w[n - 1] = b;
+        }
     }
 
     /// Accented Latin letters of other languages, folded to ASCII by `remove_accents`.
@@ -578,6 +615,8 @@ pub mod ops {
         Wrap,
         /// Runs of spaces and tabs inside a line become one space; the ends are trimmed.
         Squeeze,
+        /// The characters of each line in reverse order, accents and emoji kept whole.
+        ReverseText,
     }
 
     /// The lines of a text, without their line breaks; whether it ended with a line break; and
@@ -623,33 +662,39 @@ pub mod ops {
         if loose { l.trim().to_lowercase() } else { l.to_string() }
     }
 
-    /// Word-wraps one line at `width` characters: breaks at spaces, cuts words longer than the
-    /// width, keeps the line's leading indentation on every piece.
+    /// Word-wraps one line at `width` visible characters: breaks at spaces (not at no-break
+    /// spaces), cuts words longer than the width between whole characters (a decomposed "ệ" or
+    /// an emoji is never split across lines), keeps the line's leading indentation on every piece.
     pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
         let width = width.max(1);
         let body = line.trim_start();
         let indent: String = line[..line.len() - body.len()].to_string();
-        let room = width.saturating_sub(indent.chars().count()).max(1);
-        if body.chars().count() <= room {
+        let room = width.saturating_sub(glen(&indent)).max(1);
+        if glen(body) <= room {
             return vec![line.trim_end().to_string()];
         }
         let mut out: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut cur_n = 0;
-        for word in body.split_whitespace() {
-            let mut w: Vec<char> = word.chars().collect();
-            // A word longer than the room is cut into pieces.
-            while w.len() > room {
+        let breakable = |c: char| c.is_whitespace() && !matches!(c, '\u{A0}' | '\u{2007}' | '\u{202F}');
+        for word in body.split(breakable).filter(|w| !w.is_empty()) {
+            let mut w = word;
+            let mut wn = glen(w);
+            // A word longer than the room is cut into pieces of `room` visible characters.
+            while wn > room {
                 if cur_n > 0 {
                     out.push(std::mem::take(&mut cur));
                     cur_n = 0;
                 }
-                out.push(w.drain(..room).collect());
+                let cut = crate::tb_unicode::graphemes(w).nth(room - 1).map_or(w.len(), |r| r.end);
+                out.push(w[..cut].to_string());
+                w = &w[cut..];
+                wn -= room;
             }
             if w.is_empty() {
                 continue;
             }
-            let need = if cur_n == 0 { w.len() } else { cur_n + 1 + w.len() };
+            let need = if cur_n == 0 { wn } else { cur_n + 1 + wn };
             if need > room {
                 out.push(std::mem::take(&mut cur));
                 cur_n = 0;
@@ -658,8 +703,8 @@ pub mod ops {
                 cur.push(' ');
                 cur_n += 1;
             }
-            cur.extend(w.iter());
-            cur_n += w.len();
+            cur.push_str(w);
+            cur_n += wn;
         }
         if cur_n > 0 {
             out.push(cur);
@@ -699,7 +744,13 @@ pub mod ops {
             Lines::SortAz => v.sort_by(|a, b| coll_cmp(a, b)),
             Lines::SortZa => v.sort_by(|a, b| coll_cmp(b, a)),
             Lines::Natural => v.sort_by(|a, b| natural_cmp(a, b)),
-            Lines::ByLength => v.sort_by(|a, b| a.chars().count().cmp(&b.chars().count()).then_with(|| coll_cmp(a, b))),
+            // By visible characters: a decomposed "Việt" is as long as a precomposed one.
+            Lines::ByLength => {
+                let mut keyed: Vec<(usize, String)> = v.into_iter().map(|l| (glen(&l), l)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| coll_cmp(&a.1, &b.1)));
+                v = keyed.into_iter().map(|(_, l)| l).collect();
+            }
+            Lines::ReverseText => v = v.iter().map(|l| reverse_graphemes(l)).collect(),
             Lines::Reverse => v.reverse(),
             Lines::Dedupe => {
                 let mut seen = std::collections::HashSet::new();
@@ -750,6 +801,9 @@ pub mod ops {
     #[derive(Default, Clone, Copy, PartialEq, Debug)]
     pub struct Stats {
         pub chars: usize,
+        /// Visible characters (grapheme clusters): fewer than `chars` for decomposed accents and
+        /// emoji sequences.
+        pub graphemes: usize,
         pub chars_no_space: usize,
         pub words: usize,
         pub lines: usize,
@@ -791,6 +845,7 @@ pub mod ops {
         }
         Stats {
             chars: s.chars().count(),
+            graphemes: glen(s),
             chars_no_space: s.chars().filter(|c| !c.is_whitespace()).count(),
             words,
             lines: if s.is_empty() { 0 } else { s.lines().count().max(1) },
@@ -875,18 +930,24 @@ pub mod ops {
         DropLines,
     }
 
-    /// How many matches there are and on how many lines.
+    /// How many matches there are and on how many lines (the line each match starts on). Matched
+    /// over the whole text, as the replacement is: a pattern with "\n" in it used to count 0
+    /// matches while the replace changed them.
     pub fn match_counts(s: &str, f: &Find) -> Result<(usize, usize), String> {
         if f.find.is_empty() {
             return Ok((0, 0));
         }
         let re = find_regex(f)?;
-        let mut n = 0;
-        let mut lines = 0;
-        for l in s.lines() {
-            let k = re.find_iter(l).count();
-            n += k;
-            lines += usize::from(k > 0);
+        let (mut n, mut lines) = (0, 0);
+        let (mut line, mut scanned, mut last) = (0usize, 0usize, None);
+        for m in re.find_iter(s) {
+            n += 1;
+            line += s.as_bytes()[scanned..m.start()].iter().filter(|&&b| b == b'\n').count();
+            scanned = m.start();
+            if last != Some(line) {
+                lines += 1;
+                last = Some(line);
+            }
         }
         Ok((n, lines))
     }
@@ -921,9 +982,10 @@ pub mod ops {
         v
     }
 
-    /// The longest line: its 1-based number and its length in characters (0, 0 for no text).
+    /// The longest line: its 1-based number and its length in visible characters (0, 0 for no
+    /// text).
     pub fn longest_line(s: &str) -> (usize, usize) {
-        s.lines().enumerate().map(|(i, l)| (i + 1, l.chars().count())).fold((0, 0), |best, x| if x.1 > best.1 { x } else { best })
+        s.lines().enumerate().map(|(i, l)| (i + 1, glen(l))).fold((0, 0), |best, x| if x.1 > best.1 { x } else { best })
     }
 
     /// Distinct words (case ignored) and the average word length in characters.
@@ -1137,9 +1199,17 @@ pub mod ops {
                     let c = cell(r, i).replace(['\r', '\n'], " ");
                     if md { c.replace('|', "\\|") } else { c }
                 };
-                let widths: Vec<usize> = (0..ncols).map(|i| rows.iter().map(|r| text(r, i).chars().count()).max().unwrap_or(0).max(if md { 3 } else { 0 })).collect();
+                // Padded by visible characters: `{:<w$}` pads by code points, so a decomposed
+                // "Việt" or an emoji put the next column out of line.
+                let widths: Vec<usize> = (0..ncols).map(|i| rows.iter().map(|r| glen(&text(r, i))).max().unwrap_or(0).max(if md { 3 } else { 0 })).collect();
                 let line = |r: &Vec<String>| {
-                    let cells: Vec<String> = (0..ncols).map(|i| format!("{:<w$}", text(r, i), w = widths[i])).collect();
+                    let cells: Vec<String> = (0..ncols)
+                        .map(|i| {
+                            let c = text(r, i);
+                            let pad = widths[i].saturating_sub(glen(&c));
+                            c + &" ".repeat(pad)
+                        })
+                        .collect();
                     if md { format!("| {} |", cells.join(" | ")) } else { cells.join("  ").trim_end().to_string() }
                 };
                 let mut out: Vec<String> = Vec::with_capacity(rows.len() + 1);
@@ -1579,8 +1649,12 @@ pub mod ops {
             assert_eq!(to_nfc("e\u{302}\u{323}"), "ệ");
             assert_eq!(to_nfc("ê\u{301}"), "ế");
             assert_eq!(to_nfc("Tie\u{302}\u{301}ng Vie\u{323}\u{302}t"), "Tiếng Việt");
-            // Not a Vietnamese letter: left as it is.
-            assert_eq!(to_nfc("i\u{302}"), "i\u{302}");
+            // Other Latin letters compose and decompose too (real NFC / NFD).
+            assert_eq!(to_nfc("i\u{302}"), "î");
+            assert_eq!(to_nfc("n\u{303}"), "ñ");
+            assert_eq!(to_nfd("ü"), "u\u{308}");
+            // Scripts without composition pass through.
+            assert_eq!(to_nfc("日本 x\u{301}"), "日本 x\u{301}");
         }
 
         #[test]
@@ -1939,6 +2013,76 @@ pub mod ops {
             assert_eq!(compare_lists(a, b, true, CmpOut::Union).0, "táo\ncam\nnho\nchuối");
             assert_eq!(compare_lists("", "", true, CmpOut::Union), (String::new(), CmpStats::default()));
         }
+
+        #[test]
+        fn tone_placement_old_and_new() {
+            let old = "Hòa bình, khỏe mạnh, thủy thủ, ủy ban, quý, HÒA, hoàn toàn, khuya, tòa";
+            let new = "Hoà bình, khoẻ mạnh, thuỷ thủ, uỷ ban, quý, HOÀ, hoàn toàn, khuya, toà";
+            assert_eq!(tone_style(old, true), new);
+            assert_eq!(tone_style(new, false), old);
+            // Already in the asked style, or nothing to move: unchanged.
+            assert_eq!(tone_style(new, true), new);
+            assert_eq!(tone_style("Huy, hoa, Quỳnh, quỳ, 123 oa", false), "Huy, hoa, Quỳnh, quỳ, 123 oa");
+            // Decomposed input comes back precomposed.
+            assert_eq!(tone_style(&to_nfd("thủy"), true), "thuỷ");
+            assert_eq!(tone_style("", true), "");
+        }
+
+        #[test]
+        fn visible_character_lengths() {
+            let nfd = to_nfd("Việt");
+            assert_eq!(glen(&nfd), 4);
+            assert_eq!(glen("a\r\nb"), 3);
+            assert_eq!(glen("👍🏽!"), 2);
+            assert_eq!(stats(&nfd).graphemes, 4);
+            assert!(stats(&nfd).chars > 4);
+            // Sorting by length and the longest line see a decomposed word as its letters.
+            assert_eq!(line_tool(&format!("abcde\n{nfd}"), Lines::ByLength, &lo()), format!("{nfd}\nabcde"));
+            assert_eq!(longest_line(&format!("{nfd}\nabc")), (1, 4));
+            // Aligned columns line up under decomposed letters.
+            let t = write_table(&[vec![nfd.clone(), "x".into()], vec!["ab".into(), "y".into()]], TableOut::Aligned);
+            assert_eq!(t, format!("{nfd}  x\nab    y"));
+        }
+
+        #[test]
+        fn wrapping_keeps_characters_whole() {
+            let w = to_nfd("ệệệệ");
+            let parts = wrap_line(&w, 3);
+            assert_eq!(parts.len(), 2);
+            assert_eq!(glen(&parts[0]), 3);
+            assert_eq!(parts.concat(), w);
+            assert!(parts.iter().all(|p| !p.starts_with(is_mark)));
+            assert_eq!(wrap_line("👍🏽👍🏽👍🏽", 2), vec!["👍🏽👍🏽", "👍🏽"]);
+            // A no-break space does not break.
+            assert_eq!(wrap_line("10\u{A0}000 đồng là", 9), vec!["10\u{A0}000", "đồng là"]);
+        }
+
+        #[test]
+        fn reversing_text_keeps_characters_whole() {
+            let s = format!("{} 👍🏽", to_nfd("Việt"));
+            let r = reverse_graphemes(&s);
+            assert_eq!(to_nfc(&r), "👍🏽 tệiV");
+            assert_eq!(reverse_graphemes(&r), s);
+            assert_eq!(line_tool("abc\r\nxy\r\n", Lines::ReverseText, &lo()), "cba\r\nyx\r\n");
+            assert_eq!(reverse_graphemes(""), "");
+        }
+
+        #[test]
+        fn more_cases() {
+            assert_eq!(convert_case("Xin Chào ĐẸP", Case::Swap), "xIN cHÀO đẹp");
+            assert_eq!(convert_case("userProfile ID", Case::Dot), "user.profile.id");
+            assert_eq!(convert_case("a\nB c", Case::Dot), "a\nb.c");
+            // A word boundary after a decomposed accent is still seen.
+            assert_eq!(split_words(&to_nfd("caféBar")), vec![to_nfd("café"), "Bar".to_string()]);
+        }
+
+        #[test]
+        fn match_counts_follow_the_replacement() {
+            let f = Find { regex: true, ..fr(r"a\nb", "") };
+            assert_eq!(match_counts("a\nb\na\nb", &f).unwrap(), (2, 2));
+            assert_eq!(find_replace("a\nb\na\nb", &f).unwrap().1, 2);
+            assert_eq!(match_counts("x x\nx", &fr("x", "")).unwrap(), (3, 2));
+        }
     }
 }
 // ---- ops end
@@ -1969,6 +2113,10 @@ enum Viet {
     Nfd,
     Tcvn3,
     Vni,
+    /// Tone on the second vowel of oa / oe / uy: hoà, khoẻ, thuỷ.
+    ToneNew,
+    /// Tone on the first vowel: hòa, khỏe, thủy.
+    ToneOld,
 }
 
 /// Everything that decides the output besides the input text; also what is saved between runs.
@@ -2080,6 +2228,8 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
             Viet::Nfd => ops::to_nfd(input),
             Viet::Tcvn3 => ops::tcvn3_to_unicode(input),
             Viet::Vni => ops::vni_to_unicode(input),
+            Viet::ToneNew => ops::tone_style(input, true),
+            Viet::ToneOld => ops::tone_style(input, false),
         },
         Cat::Lines => {
             let lo = ops::LineOpts {
@@ -2344,7 +2494,13 @@ impl State {
                     self.job = None;
                     self.set_out(out);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+                // The worker died without an answer: say so for this key instead of starting a
+                // new worker on every frame.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.done = Some(key.clone());
+                    self.job = None;
+                    self.set_out(Outcome { text: String::new(), note: None, error: Some(t("Không xử lý được văn bản này").to_string()) });
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -2493,6 +2649,8 @@ impl State {
                         (Case::Snake, "snake_case"),
                         (Case::Kebab, "kebab-case"),
                         (Case::Constant, "CONSTANT_CASE"),
+                        (Case::Dot, "dot.case"),
+                        (Case::Swap, t("đẢO hOA/tHƯỜNG")),
                     ] {
                         if chip(ui, p, l, self.opts.case == c).clicked() {
                             self.opts.case = c;
@@ -2507,6 +2665,8 @@ impl State {
                         (Viet::Nfd, t("Tổ hợp (NFD)"), t("Tách chữ thành ký tự gốc và dấu tổ hợp")),
                         (Viet::Tcvn3, t("TCVN3 → Unicode"), t("Văn bản gõ bằng phông .Vn (ABC), ví dụ \"TiÕng ViÖt\"")),
                         (Viet::Vni, t("VNI → Unicode"), t("Văn bản gõ bằng phông VNI-Windows, ví dụ \"Tieáng Vieät\"")),
+                        (Viet::ToneNew, t("Dấu kiểu mới (hoà)"), t("Đặt dấu thanh ở nguyên âm sau của oa, oe, uy: hoà, khoẻ, thuỷ. Kết quả ở dạng NFC")),
+                        (Viet::ToneOld, t("Dấu kiểu cũ (hòa)"), t("Đặt dấu thanh ở nguyên âm trước của oa, oe, uy: hòa, khỏe, thủy. Kết quả ở dạng NFC")),
                     ] {
                         if chip(ui, p, l, self.opts.viet == v).on_hover_text(tip).clicked() {
                             self.opts.viet = v;
@@ -2544,12 +2704,15 @@ impl State {
             (L::Unique, t("Chỉ dòng không trùng")),
             (L::CountDup, t("Đếm lần xuất hiện")),
             (L::Wrap, t("Ngắt dòng")),
+            (L::ReverseText, t("Đảo chữ")),
         ] {
             let tip = match v {
                 L::Unique => t("Chỉ giữ những dòng xuất hiện đúng một lần"),
                 L::CountDup => t("Mỗi dòng một lần kèm số lần xuất hiện, nhiều nhất trước"),
                 L::Wrap => t("Ngắt dòng dài ở N ký tự, giữ thụt đầu dòng"),
                 L::Squeeze => t("Nhiều dấu cách hoặc tab liền nhau thành một dấu cách; cắt hai đầu dòng"),
+                L::ReverseText => t("Viết ngược từng dòng, giữ nguyên chữ có dấu và emoji"),
+                L::ByLength => t("Sắp theo số ký tự hiển thị, ngắn trước"),
                 _ => "",
             };
             let r = chip(ui, p, l, self.opts.lines == v);
@@ -2833,7 +2996,8 @@ impl State {
                 let title = match self.opts.cat {
                     Cat::Escape => t("Không bỏ thoát được"),
                     Cat::Columns => t("Danh sách cột không hợp lệ"),
-                    _ => t("Biểu thức chính quy không hợp lệ"),
+                    Cat::Find => t("Biểu thức chính quy không hợp lệ"),
+                    _ => t("Không xử lý được văn bản này"),
                 };
                 kit::empty_state(ui, p, "alert", RichText::new(title).color(p.fg), e, |_| {});
             } else if self.opts.cat == Cat::Compare && self.input.trim().is_empty() && self.list_b.trim().is_empty() {
@@ -2855,12 +3019,16 @@ impl State {
 
     fn status(&self, ui: &mut egui::Ui, p: &Palette) {
         let st = self.in_stats.1;
-        let mut left = vec![
-            tf(format!("{} ký tự", st.chars)),
+        let mut left = vec![tf(format!("{} ký tự", st.chars))];
+        // Decomposed accents or emoji sequences: the visible count differs from the code points.
+        if st.graphemes != st.chars {
+            left.push(tf(format!("{} ký tự hiển thị", st.graphemes)));
+        }
+        left.extend([
             tf(format!("{} từ", st.words)),
             tf(format!("{} dòng", st.lines)),
             tf(format!("{} byte UTF-8", st.bytes)),
-        ];
+        ]);
         if st.words > 0 {
             left.push(tf(format!("Đọc ~{}", tf(ops::duration_vi(st.reading_secs)))));
         }
@@ -2889,6 +3057,7 @@ fn count_line(st: &ops::Stats) -> String {
 fn stats_report(st: &ops::Stats, extra: Option<&Extra>) -> String {
     let mut out = vec![
         tf(format!("Ký tự: {}", st.chars)),
+        tf(format!("Ký tự hiển thị: {}", st.graphemes)),
         tf(format!("Ký tự (không khoảng trắng): {}", st.chars_no_space)),
         tf(format!("Từ: {}", st.words)),
         tf(format!("Câu: {}", st.sentences)),
@@ -2915,6 +3084,7 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
     let avg = if x.distinct == 0 { "0".to_string() } else { format!("{:.1}", x.avg_word) };
     let cards = [
         (st.chars.to_string(), t("Ký tự")),
+        (st.graphemes.to_string(), t("Ký tự hiển thị")),
         (st.chars_no_space.to_string(), t("Không khoảng trắng")),
         (st.words.to_string(), t("Từ")),
         (x.distinct.to_string(), t("Từ khác nhau")),
