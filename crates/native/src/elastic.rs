@@ -79,7 +79,8 @@ enum Modal {
     /// Two indices side by side (read-only): their `_cat/indices` numbers and a mapping diff.
     Compare { a: String, b: String, rows: Option<Result<Vec<FieldDiff>, String>>, only_diff: bool, filter: String },
     Create { name: String, shards: String, replicas: String, mappings: String },
-    Confirm { text: String, label: String, method: String, path: String },
+    /// `need`: text to type before the button works (empty: none); `typed`: what was typed.
+    Confirm { text: String, label: String, method: String, path: String, need: String, typed: String },
     Alias { index: String, alias: String },
     /// A JSON body sent with an editable method and path (templates, ILM policies, repositories…).
     Editor { title: String, method: String, path: String, body: String },
@@ -126,6 +127,8 @@ pub struct EsView {
     s_req: Option<Pending>,
     s_res: Option<Value>,
     s_json: bool,
+    /// The answer as indented JSON, made once for the JSON view (not on every frame).
+    s_pretty: Option<String>,
     /// Discover: the documents of the answer, its aggregations and the error of the last search.
     s_docs: Vec<Value>,
     s_aggs: Option<Value>,
@@ -1021,9 +1024,18 @@ fn request_jump(reqs: &[ConsoleReq], line: usize, down: bool) -> Option<usize> {
 /// Console requests as cURL commands (`$ES_URL` stands for the cluster's address).
 fn curl_text(reqs: &[ConsoleReq]) -> String {
     let q = |s: &str| s.replace('\'', "'\\''");
+    // Inside the double quotes `\`, `"`, `$` and backticks would be read by the shell.
+    let dq = |s: &str| s.chars().fold(String::new(), |mut o, c| {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            o.push('\\');
+        }
+        o.push(c);
+        o
+    });
     reqs.iter()
         .map(|r| {
-            let head = if r.method == "HEAD" { format!("curl -I \"$ES_URL{}\"", r.path) } else { format!("curl -X {} \"$ES_URL{}\"", r.method, r.path) };
+            let path = dq(&r.path);
+            let head = if r.method == "HEAD" { format!("curl -I \"$ES_URL{path}\"") } else { format!("curl -X {} \"$ES_URL{path}\"", r.method) };
             if r.body.is_empty() {
                 return head;
             }
@@ -1037,6 +1049,11 @@ fn curl_text(reqs: &[ConsoleReq]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// A history entry as a console request (to run it again or copy it as cURL).
+fn hist_req(h: &HistItem) -> ConsoleReq {
+    ConsoleReq { first: 0, last: 0, method: h.method.clone(), path: h.path.clone(), body: h.body.clone() }
 }
 
 /// Endpoints the request line completes to (cluster-wide).
@@ -1515,6 +1532,35 @@ fn doc_put_path(index: &str, id: &str, seq: Option<(u64, u64)>) -> String {
     p
 }
 
+/// The body of a new index from the create form: shard and replica counts (whole numbers, at
+/// least one shard) and the optional mappings (a JSON object). An error rather than a silent
+/// default, so an index is never created without the mappings that were typed.
+fn create_body(shards: &str, replicas: &str, mappings: &str) -> Result<Value, String> {
+    let shards: u32 = shards.trim().parse().ok().filter(|n| *n >= 1).ok_or_else(|| crate::i18n::t("Số shard phải là số nguyên ≥ 1.").to_string())?;
+    let replicas: u32 = replicas.trim().parse().map_err(|_| crate::i18n::t("Số replica phải là số nguyên ≥ 0.").to_string())?;
+    let mut body = json!({ "settings": { "number_of_shards": shards, "number_of_replicas": replicas } });
+    let m = mappings.trim();
+    if !m.is_empty() {
+        match serde_json::from_str::<Value>(m) {
+            Ok(v) if v.is_object() => body["mappings"] = v,
+            Ok(_) => return Err(crate::i18n::t("Mappings phải là một object JSON { … }.").to_string()),
+            Err(e) => return Err(crate::i18n::tf(format!("Mappings: dòng {}, cột {}: {e}", e.line(), e.column()))),
+        }
+    }
+    Ok(body)
+}
+
+/// A confirmation; with `need` not empty, the button works only once `need` is typed (deleting
+/// indices or a data stream: their documents cannot be brought back).
+fn confirm_modal(text: String, label: &str, method: &str, path: String, need: Option<String>) -> Modal {
+    Modal::Confirm { text, label: label.to_string(), method: method.to_string(), path, need: need.unwrap_or_default(), typed: String::new() }
+}
+
+/// Whether a typed confirmation matches (nothing to type: always).
+fn confirm_ok(need: &str, typed: &str) -> bool {
+    need.is_empty() || typed.trim() == need
+}
+
 // ---------- index list ----------
 
 /// The health filter of the index list.
@@ -1615,6 +1661,25 @@ fn search_body(q: &str, time: Option<&str>, since: Option<&str>, sort: Option<(&
     Ok(body)
 }
 
+/// Elasticsearch pages through the first 10 000 hits only (`index.max_result_window`).
+const RESULT_WINDOW: u64 = 10_000;
+
+/// The page size actually asked for: `from + size` must stay within the result window, or the
+/// cluster refuses the last page (a 30-per-page search would ask for hits 9 990..10 020).
+fn page_size(from: u64, size: u64) -> u64 {
+    size.min(RESULT_WINDOW.saturating_sub(from)).max(1)
+}
+
+/// The last page (0-based) of `total` hits, `size` per page, within the result window.
+fn last_page(total: u64, size: u64) -> u64 {
+    total.min(RESULT_WINDOW).saturating_sub(1) / size.max(1)
+}
+
+/// The total of hits from the backend's "N of M rows" message (0 when it has none).
+fn total_hits(msg: &str) -> u64 {
+    msg.split(" of ").nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap_or(0)
+}
+
 /// Adds `field:"value"` (or `NOT field:"value"`) to a Lucene query: Kibana's filter for / out.
 fn add_filter(q: &str, field: &str, v: &Value, negate: bool) -> String {
     let field: String = field.chars().flat_map(|c| if "+-=&|><!(){}[]^\"~*?:\\/ ".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
@@ -1626,7 +1691,7 @@ fn add_filter(q: &str, field: &str, v: &Value, negate: bool) -> String {
     let q = q.trim();
     if q.is_empty() || q == "*" {
         term
-    } else if q.to_lowercase().contains(" or ") {
+    } else if q.to_lowercase().contains(" or ") || q.contains("||") {
         format!("({q}) AND {term}")
     } else {
         format!("{q} AND {term}")
@@ -2449,6 +2514,7 @@ impl EsView {
             s_req: None,
             s_res: None,
             s_json: false,
+            s_pretty: None,
             s_docs: vec![],
             s_aggs: None,
             s_err: None,
@@ -2602,6 +2668,7 @@ impl EsView {
         if let Some(r) = self.s_req.as_ref().and_then(Pending::poll) {
             self.s_req = None;
             self.s_doc = None;
+            self.s_pretty = None;
             match r {
                 Ok(v) => {
                     self.s_docs = hits_docs(&v["results"][0]);
@@ -3210,7 +3277,7 @@ impl EsView {
                             if ui.button(label).clicked() {
                                 if path == "_close" {
                                     // Closed indices cannot be read or written: asked first.
-                                    self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), label: crate::i18n::t("Đóng").into(), method: "POST".into(), path: format!("/{sel}/_close") });
+                                    self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Đóng"), "POST", format!("/{sel}/_close"), None));
                                 } else {
                                     self.run(ctx, format!("{label} ({n})"), m, &format!("/{}/{path}", sel), None, false);
                                 }
@@ -3219,7 +3286,8 @@ impl EsView {
                         }
                         ui.separator();
                         if ui.button(RichText::new(crate::i18n::tf(format!("Xoá {n} index…"))).color(health_color(p, "red"))).clicked() {
-                            self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Xoá các index này cùng mọi document của chúng? Không hoàn tác được.\n\n{}", sel.replace(',', "\n"))), label: crate::i18n::t("Xoá").into(), method: "DELETE".into(), path: format!("/{sel}") });
+                            // Several indices at once: their count is typed to confirm.
+                            self.modal = Some(confirm_modal(crate::i18n::tf(format!("Xoá các index này cùng mọi document của chúng? Không hoàn tác được.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Xoá"), "DELETE", format!("/{sel}"), Some(n.to_string())));
                             ui.close();
                         }
                     });
@@ -3298,7 +3366,8 @@ impl EsView {
                         if r.clicked() {
                             search_in = Some(name.clone());
                         }
-                        r.on_hover_text(crate::i18n::tf(format!("{}\nNhấp: tìm document", i["uuid"].as_str().unwrap_or(""))));
+                        // The column clips long names: the whole name is in the tooltip.
+                        r.on_hover_text(crate::i18n::tf(format!("{}\nNhấp: tìm document", format!("{name}\n{}", i["uuid"].as_str().unwrap_or("")))));
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(i["status"].as_str().unwrap_or("")).color(if closed { health_color(p, "yellow") } else { p.fg2 }));
@@ -3324,9 +3393,13 @@ impl EsView {
                     });
                     row.col(|ui| {
                         if let Some(a) = aliases.get(&name) {
-                            for x in a {
-                                kit::badge(ui, p, x);
-                            }
+                            let r = ui.horizontal(|ui| {
+                                for x in a {
+                                    kit::badge(ui, p, x);
+                                }
+                            });
+                            // The column clips a long alias list.
+                            r.response.on_hover_text(a.join("\n"));
                         }
                     });
                     row.col(|ui| {
@@ -3359,7 +3432,7 @@ impl EsView {
                                 if closed {
                                     menu_run = Some((format!("{} {name}", crate::i18n::t("Mở")), "POST".into(), format!("/{name}/_open"), None, false));
                                 } else {
-                                    self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Đóng index {name}? Index đã đóng không đọc / ghi được cho tới khi mở lại.")), label: crate::i18n::t("Đóng").into(), method: "POST".into(), path: format!("/{name}/_close") });
+                                    self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng index {name}? Index đã đóng không đọc / ghi được cho tới khi mở lại.")), crate::i18n::t("Đóng"), "POST", format!("/{name}/_close"), None));
                                 }
                                 ui.close();
                             }
@@ -3373,7 +3446,7 @@ impl EsView {
                             }
                             ui.separator();
                             if ui.button(RichText::new(crate::i18n::t("Xoá index…")).color(health_color(p, "red"))).clicked() {
-                                self.modal = Some(Modal::Confirm { text: crate::i18n::tf(format!("Xoá index {name} cùng mọi document của nó? Không hoàn tác được.")), label: crate::i18n::t("Xoá").into(), method: "DELETE".into(), path: format!("/{name}") });
+                                self.modal = Some(confirm_modal(crate::i18n::tf(format!("Xoá index {name} cùng mọi document của nó? Không hoàn tác được.")), crate::i18n::t("Xoá"), "DELETE", format!("/{name}"), Some(name.clone())));
                                 ui.close();
                             }
                         });
@@ -3416,14 +3489,8 @@ impl EsView {
             self.s_after_map = true;
             return;
         }
-        let size: u64 = self.s_size.trim().parse().unwrap_or(50).clamp(1, 10000);
-        let since = RANGES.get(self.s_range).map(|r| r.1).filter(|s| !s.is_empty());
-        let sort = self.s_sort.as_ref().map(|(f, d)| {
-            let (f, ty) = sort_field(&self.s_fields, f);
-            (f, *d, ty)
-        });
-        match search_body(&self.s_query, self.s_time.as_deref(), since, sort.as_ref().map(|(f, d, t)| (f.as_str(), *d, t.as_str())), self.s_from, size) {
-            Ok(body) => {
+        match self.search_request() {
+            Ok((idx, body)) => {
                 self.s_req = Some(es(ctx, &self.conn, "POST", &format!("/{idx}/_search"), Some(&body.to_string())));
                 if std::mem::take(&mut self.s_hist_want) {
                     self.hist_fetch(ctx, &idx, &body);
@@ -3431,6 +3498,19 @@ impl EsView {
             }
             Err(e) => self.s_err = Some(e),
         }
+    }
+
+    /// The index and the `_search` body of the page shown (time range, sort, page), as
+    /// `search` sends it; also what Discover copies as cURL or opens in the console.
+    fn search_request(&self) -> Result<(String, Value), String> {
+        let idx = if self.s_index.trim().is_empty() { "_all".to_string() } else { self.s_index.trim().to_string() };
+        let size = page_size(self.s_from, self.s_size.trim().parse().unwrap_or(50));
+        let since = RANGES.get(self.s_range).map(|r| r.1).filter(|s| !s.is_empty());
+        let sort = self.s_sort.as_ref().map(|(f, d)| {
+            let (f, ty) = sort_field(&self.s_fields, f);
+            (f, *d, ty)
+        });
+        search_body(&self.s_query, self.s_time.as_deref(), since, sort.as_ref().map(|(f, d, t)| (f.as_str(), *d, t.as_str())), self.s_from, size).map(|b| (idx, b))
     }
 
     /// A search the user asked for (button, Enter, an index, a filter, a time range): it also
@@ -3615,11 +3695,13 @@ impl EsView {
         ui.add_space(4.0);
         // Time field and range (Discover's time picker), hits and pages.
         let msg = self.s_res.as_ref().and_then(|r| r["results"][0]["message"].as_str()).unwrap_or("").to_string();
-        let total: u64 = msg.split(" of ").nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let total = total_hits(&msg);
         let size: u64 = self.s_size.trim().parse().unwrap_or(50).max(1);
         let dates: Vec<String> = self.s_fields.iter().filter(|f| !f.multi && matches!(f.ty.as_str(), "date" | "date_nanos")).map(|f| f.path.clone()).collect();
         let mut again = false;
         let mut export: Option<bool> = None;
+        // The page's request: opened in the console (false) or copied as cURL (true).
+        let mut share: Option<bool> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Table or JSON view of the answer, the column picker and the export of this page.
@@ -3638,6 +3720,18 @@ impl EsView {
                 }
                 if ui.add_enabled(has, egui::Button::new(crate::i18n::t("JSON (trang này)…"))).clicked() {
                     export = Some(true);
+                    ui.close();
+                }
+            });
+            let rb = kit::icon_btn(ui, p, "terminal", crate::i18n::t("Request của trang này: mở trong Console hoặc sao chép dạng cURL"));
+            egui::Popup::menu(&rb).show(|ui| {
+                ui.set_min_width(220.0);
+                if ui.button(crate::i18n::t("Mở trong Console")).on_hover_text(crate::i18n::t("Thêm request _search này vào cuối Console (chưa chạy)")).clicked() {
+                    share = Some(false);
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Sao chép dạng cURL")).clicked() {
+                    share = Some(true);
                     ui.close();
                 }
             });
@@ -3695,16 +3789,28 @@ impl EsView {
             if total > 0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Elasticsearch pages through the first 10 000 hits only.
-                    let last = total.min(10_000).saturating_sub(1) / size;
+                    let last = last_page(total, size);
                     let page = self.s_from / size;
-                    if kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau")).clicked() && page < last {
-                        self.s_from += size;
+                    let busy = self.s_req.is_some();
+                    let mut go = |to: u64| {
+                        self.s_from = to * size;
                         again = true;
+                    };
+                    if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() {
+                        go(last);
                     }
-                    ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
-                    if kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước")).clicked() && page > 0 {
-                        self.s_from -= size;
-                        again = true;
+                    if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() {
+                        go(page + 1);
+                    }
+                    let pl = ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
+                    if total > RESULT_WINDOW {
+                        pl.on_hover_text(crate::i18n::t("Chỉ duyệt được 10 000 kết quả đầu: thu hẹp truy vấn hoặc khoảng thời gian để xem phần còn lại."));
+                    }
+                    if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() {
+                        go(page - 1);
+                    }
+                    if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() {
+                        go(0);
                     }
                 });
             }
@@ -3714,6 +3820,9 @@ impl EsView {
         }
         if let Some(json) = export {
             self.export_page(ctx, json);
+        }
+        if let Some(curl) = share {
+            self.share_search(ctx, curl);
         }
         if let Some(e) = self.s_err.clone() {
             error_card(ui, p, &e);
@@ -3733,9 +3842,11 @@ impl EsView {
             return;
         };
         if self.s_json {
-            let mut text = serde_json::to_string_pretty(&raw(res)).unwrap_or_default();
+            let text = self.s_pretty.get_or_insert_with(|| serde_json::to_string_pretty(&raw(res)).unwrap_or_default());
+            // Read-only: a &str buffer can be selected and copied, not edited.
+            let mut text = text.as_str();
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor());
             });
             return;
         }
@@ -4039,6 +4150,30 @@ impl EsView {
         });
     }
 
+    /// The request of the page shown, added to the end of the console (not run) or copied as cURL.
+    fn share_search(&mut self, ctx: &egui::Context, curl: bool) {
+        let (idx, body) = match self.search_request() {
+            Ok(x) => x,
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, e);
+                return;
+            }
+        };
+        let path = format!("/{idx}/_search");
+        let body = serde_json::to_string_pretty(&body).unwrap_or_default();
+        if curl {
+            ctx.copy_text(curl_text(&[ConsoleReq { first: 0, last: 0, method: "POST".into(), path, body }]));
+            kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} request dạng cURL", 1)));
+            return;
+        }
+        if !self.r_text.is_empty() && !self.r_text.ends_with('\n') {
+            self.r_text.push('\n');
+        }
+        self.r_text.push_str(&format!("\nPOST {path}\n{body}\n"));
+        self.r_dirty = Some(std::time::Instant::now());
+        self.view = View::Rest;
+    }
+
     /// Saves the documents of the page shown as CSV (the columns shown, or every field) or JSON.
     fn export_page(&mut self, ctx: &egui::Context, json: bool) {
         if self.s_docs.is_empty() {
@@ -4336,6 +4471,8 @@ impl EsView {
         let mut insert: Option<String> = None;
         let mut snippet: Option<&'static str> = None;
         let mut clear = false;
+        // A history entry right-clicked: (its index, 0 run again / 1 copy as cURL / 2 remove).
+        let mut hist_act: Option<(usize, u8)> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let run_label = if chosen.len() > 1 { crate::i18n::tf(format!("Chạy {} request", chosen.len())) } else { crate::i18n::t("Chạy").to_string() };
@@ -4383,22 +4520,42 @@ impl EsView {
                 ui.add_space(4.0);
                 let f = self.r_hist_filter.trim().to_lowercase();
                 let now = chrono::Utc::now().timestamp();
+                let mut shown = 0usize;
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for h in self.r_hist.iter().rev().filter(|h| f.is_empty() || format!("{} {} {}", h.method, h.path, h.body).to_lowercase().contains(&f)) {
+                    for (k, h) in self.r_hist.iter().enumerate().rev().filter(|(_, h)| f.is_empty() || format!("{} {} {}", h.method, h.path, h.body).to_lowercase().contains(&f)) {
+                        shown += 1;
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&format!("{} {}", h.method, h.path), 0.0, egui::text::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() });
                         let age = hist_age(h.at, now);
                         if !age.is_empty() {
                             job.append(&format!("   {age}"), 0.0, egui::text::TextFormat { font_id: egui::FontId::proportional(11.0), color: p.fg3, ..Default::default() });
                         }
-                        let r = ui.add(egui::Button::new(job).frame(false));
-                        let r = if h.body.is_empty() { r } else { r.on_hover_text(RichText::new(&h.body).monospace()) };
+                        let r = ui.add(egui::Button::new(job).frame(false).truncate()).on_hover_text(RichText::new(req_text(&h.method, &h.path, &h.body)).monospace());
                         if r.clicked() {
                             insert = Some(req_text(&h.method, &h.path, &h.body));
                             ui.close();
                         }
+                        r.context_menu(|ui| {
+                            if ui.add_enabled(!running, egui::Button::new(crate::i18n::t("Chạy lại"))).on_disabled_hover_text(crate::i18n::t("Đang chạy request khác")).clicked() {
+                                hist_act = Some((k, 0));
+                                ui.close();
+                            }
+                            if ui.button(crate::i18n::t("Sao chép dạng cURL")).clicked() {
+                                hist_act = Some((k, 1));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(crate::i18n::t("Xoá khỏi lịch sử")).clicked() {
+                                hist_act = Some((k, 2));
+                                ui.close();
+                            }
+                        });
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new(crate::i18n::t("Không có request nào khớp.")).color(p.fg3));
                     }
                 });
+                ui.label(RichText::new(crate::i18n::t("Nhấp: chèn vào Console · chuột phải: chạy lại, cURL, xoá")).size(11.0).color(p.fg3));
                 ui.separator();
                 if ui.button(crate::i18n::t("Xoá lịch sử")).clicked() {
                     clear = true;
@@ -4427,6 +4584,21 @@ impl EsView {
         if clear {
             self.r_hist.clear();
             history_save(&self.conn, &self.r_hist);
+        }
+        if let Some((k, what)) = hist_act.filter(|(k, _)| *k < self.r_hist.len()) {
+            let req = hist_req(&self.r_hist[k]);
+            match what {
+                // Through console_start: a request that deletes data still asks first.
+                0 => self.console_start(ctx, vec![req], false),
+                1 => {
+                    ctx.copy_text(curl_text(&[req]));
+                    kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} request dạng cURL", 1)));
+                }
+                _ => {
+                    self.r_hist.remove(k);
+                    history_save(&self.conn, &self.r_hist);
+                }
+            }
         }
         if let Some(t) = insert {
             // Added at the end, with the cursor on it.
@@ -4771,7 +4943,7 @@ impl EsView {
             Some(Ok(v)) => v.clone(),
         };
         let mut modal = None;
-        let mut confirm: Option<(String, String, String, String)> = None;
+        let mut confirm: Option<(String, String, String, String, Option<String>)> = None;
         let mut search_in: Option<String> = None;
         let mut rollover: Option<String> = None;
         let head = |ui: &mut egui::Ui, cols: &[&str]| {
@@ -4850,7 +5022,7 @@ impl EsView {
                                 modal = Some(Modal::Editor { title: format!("Template {name}"), method: "PUT".into(), path: format!("{base}/{name}"), body: serde_json::to_string_pretty(&body).unwrap_or_default() });
                             }
                             if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá template")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("{base}/{name}")));
+                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá template")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("{base}/{name}"), None));
                             }
                         });
                         ui.end_row();
@@ -4880,7 +5052,7 @@ impl EsView {
                                 modal = Some(Modal::Editor { title: format!("ILM {name}"), method: "PUT".into(), path: format!("/_ilm/policy/{name}"), body: serde_json::to_string_pretty(&body).unwrap_or_default() });
                             }
                             if ui.add_enabled(used == 0, egui::Button::new(crate::i18n::t("Xoá")).small()).on_disabled_hover_text(crate::i18n::t("Policy đang được index dùng")).clicked() {
-                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá policy")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_ilm/policy/{name}")));
+                                confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá policy")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_ilm/policy/{name}"), None));
                             }
                         });
                         ui.end_row();
@@ -4920,7 +5092,8 @@ impl EsView {
                                 rollover = Some(name.to_string());
                             }
                             if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                confirm = Some((crate::i18n::tf(format!("Xoá data stream {name} cùng mọi backing index của nó?")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_data_stream/{name}")));
+                                // Its backing indices go with it: the name is typed to confirm.
+                                confirm = Some((crate::i18n::tf(format!("Xoá data stream {name} cùng mọi backing index của nó?")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_data_stream/{name}"), Some(name.to_string())));
                             }
                         });
                         ui.end_row();
@@ -4981,7 +5154,7 @@ impl EsView {
                                         modal = Some(Modal::Editor { title: format!("{} {name}", crate::i18n::t("Khôi phục")), method: "POST".into(), path: format!("/_snapshot/{}/{name}/_restore", self.snap_repo), body: body.into() });
                                     }
                                     if ui.small_button(crate::i18n::t("Xoá")).clicked() {
-                                        confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá snapshot")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_snapshot/{}/{name}", self.snap_repo)));
+                                        confirm = Some((format!("{} {name}?", crate::i18n::t("Xoá snapshot")), crate::i18n::t("Xoá").into(), "DELETE".into(), format!("/_snapshot/{}/{name}", self.snap_repo), None));
                                     }
                                 });
                                 ui.end_row();
@@ -4994,8 +5167,8 @@ impl EsView {
         if let Some(m) = modal {
             self.modal = Some(m);
         }
-        if let Some((text, label, method, path)) = confirm {
-            self.modal = Some(Modal::Confirm { text, label, method, path });
+        if let Some((text, label, method, path, need)) = confirm {
+            self.modal = Some(confirm_modal(text, &label, &method, path, need));
         }
         if let Some(n) = rollover {
             self.run(ctx, format!("Rollover {n}"), "POST", &format!("/{n}/_rollover"), None, false);
@@ -5170,24 +5343,26 @@ impl EsView {
                     ui.add_space(8.0);
                     egui::Grid::new("es-create").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label(crate::i18n::t("Tên"));
-                        ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
+                        ui.add(field(egui::TextEdit::singleline(name)).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
                         ui.end_row();
                         ui.label(crate::i18n::t("Số shard"));
-                        ui.add(egui::TextEdit::singleline(shards).desired_width(60.0));
+                        ui.add(field(egui::TextEdit::singleline(shards)).desired_width(60.0));
                         ui.end_row();
                         ui.label(crate::i18n::t("Số replica"));
-                        ui.add(egui::TextEdit::singleline(replicas).desired_width(60.0));
+                        ui.add(field(egui::TextEdit::singleline(replicas)).desired_width(60.0));
                         ui.end_row();
                     });
                     ui.label(RichText::new(crate::i18n::t("Mappings (JSON, không bắt buộc)")).size(12.0).color(p.fg3));
                     ui.add(egui::TextEdit::multiline(mappings).font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("{ \"properties\": { \"title\": { \"type\": \"text\" } } }"));
+                    let body = create_body(shards, replicas, mappings);
+                    if let Err(e) = &body {
+                        ui.label(RichText::new(e).size(12.0).color(health_color(p, "red")));
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!name.trim().is_empty(), kit::primary(crate::i18n::t("Tạo"), p)).clicked() {
-                            let mut body = json!({ "settings": { "number_of_shards": shards.trim().parse::<u32>().unwrap_or(1), "number_of_replicas": replicas.trim().parse::<u32>().unwrap_or(1) } });
-                            if let Ok(mp) = serde_json::from_str::<Value>(mappings.trim()) {
-                                body["mappings"] = mp;
-                            }
+                        let why = if name.trim().is_empty() { crate::i18n::t("Nhập tên index") } else { crate::i18n::t("Sửa lỗi ở trên trước") };
+                        let b = ui.add_enabled(!name.trim().is_empty() && body.is_ok(), kit::primary(crate::i18n::t("Tạo"), p).min_size(egui::vec2(0.0, 30.0))).on_disabled_hover_text(why);
+                        if let (true, Ok(body)) = (b.clicked(), &body) {
                             run = Some((crate::i18n::tf(format!("Tạo {}", name.trim())), "PUT".into(), format!("/{}", name.trim()), Some(body.to_string())));
                             close = true;
                         }
@@ -5196,14 +5371,33 @@ impl EsView {
                         }
                     });
                 }
-                Modal::Confirm { text, label, method, path } => {
+                Modal::Confirm { text, label, method, path, need, typed } => {
                     ui.set_width(460.0);
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    ui.label(text.as_str());
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(text.as_str()).wrap());
+                    });
+                    let mut enter = false;
+                    if !need.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:"))).size(12.5).color(p.fg2));
+                        let r = ui.add(field(egui::TextEdit::singleline(typed)).font(egui::TextStyle::Monospace).hint_text(need.as_str()).desired_width(f32::INFINITY));
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter = true;
+                        }
+                        // Focused when the dialog opens, without taking focus back afterwards.
+                        if typed.is_empty() && ui.memory(|m| m.focused()).is_none() {
+                            r.request_focus();
+                        }
+                    }
+                    // After the field: what was typed this frame counts (Enter on the last letter).
+                    let ok = confirm_ok(need, typed);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if kit::danger_btn(ui, p, "", label.as_str()).clicked() {
+                        let b = ui.add_enabled_ui(ok, |ui| kit::danger_btn(ui, p, "", label.as_str())).inner;
+                        let b = b.on_disabled_hover_text(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:")));
+                        if ok && (b.clicked() || enter) {
                             run = Some((format!("{label} {path}"), method.clone(), path.clone(), None));
                             close = true;
                         }
@@ -5222,7 +5416,7 @@ impl EsView {
                                 ui.selectable_value(method, m.to_string(), m);
                             }
                         });
-                        ui.add(egui::TextEdit::singleline(path).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                        ui.add(field(egui::TextEdit::singleline(path)).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                     });
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(body).font(egui::TextStyle::Monospace).desired_rows(16).desired_width(f32::INFINITY).code_editor());
@@ -5231,9 +5425,19 @@ impl EsView {
                     if !valid {
                         ui.label(RichText::new(crate::i18n::t("JSON không hợp lệ")).size(12.0).color(health_color(p, "red")));
                     }
+                    // A restore over indices, settings rewritten, an index removed by alias…: said plainly.
+                    let path_t = path.trim();
+                    let p_path = if path_t.starts_with('/') { path_t.to_string() } else { format!("/{path_t}") };
+                    let danger = console_danger(&ConsoleReq { first: 0, last: 0, method: method.clone(), path: p_path, body: body.clone() });
+                    if danger {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(crate::i18n::t("Request này ghi đè hoặc xoá dữ liệu: kiểm tra kỹ đường dẫn và body trước khi gửi.")).size(12.0).color(health_color(p, "red")));
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(valid && !path.trim().is_empty(), kit::primary(crate::i18n::t("Gửi"), p)).clicked() {
+                        let can = valid && !path_t.is_empty();
+                        let b = if danger { ui.add_enabled_ui(can, |ui| kit::danger_btn(ui, p, "", crate::i18n::t("Gửi"))).inner } else { ui.add_enabled(can, kit::primary(crate::i18n::t("Gửi"), p).min_size(egui::vec2(0.0, 30.0))) };
+                        if can && b.clicked() {
                             run = Some((title.clone(), method.clone(), path.trim().to_string(), Some(body.clone())));
                             close = true;
                         }
@@ -5250,7 +5454,7 @@ impl EsView {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(show_json, "JSON");
                             if !*show_json {
-                                ui.add(egui::TextEdit::singleline(filter).hint_text(crate::i18n::t("Lọc trường…")).desired_width(180.0));
+                                ui.add(field(egui::TextEdit::singleline(filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(180.0));
                             }
                         });
                     });
@@ -5494,7 +5698,7 @@ impl EsView {
                     ui.set_width(420.0);
                     ui.label(RichText::new(crate::i18n::tf(format!("Thêm alias cho {index}"))).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    ui.add(egui::TextEdit::singleline(alias).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
+                    ui.add(field(egui::TextEdit::singleline(alias)).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!alias.trim().is_empty(), kit::primary(crate::i18n::t("Thêm"), p)).clicked() {
@@ -6304,5 +6508,62 @@ mod tests {
         }
         assert!(matches!(json_modal("t", &json!({})), Modal::Json { tree: false, .. }));
         assert!(matches!(json_modal("t", &json!("x")), Modal::Json { tree: false, .. }));
+    }
+
+    #[test]
+    fn paging_stays_in_result_window() {
+        assert_eq!(page_size(0, 50), 50);
+        // 30 per page: the last page asks for 10 hits, not 30 (9 990 + 30 > 10 000).
+        assert_eq!(last_page(50_000, 30), 333);
+        assert_eq!(page_size(333 * 30, 30), 10);
+        assert_eq!(page_size(9_950, 50), 50);
+        assert_eq!(page_size(10_000, 50), 1);
+        assert_eq!(page_size(0, 0), 1);
+        assert_eq!(last_page(0, 50), 0);
+        assert_eq!(last_page(100, 50), 1);
+        assert_eq!(last_page(101, 50), 2);
+        assert_eq!(last_page(10, 0), 9);
+        assert_eq!(total_hits("50 of 1234 rows"), 1234);
+        assert_eq!(total_hits(""), 0);
+        assert_eq!(total_hits("12 rows"), 0);
+    }
+
+    #[test]
+    fn curl_quotes_special_paths() {
+        let r = ConsoleReq { first: 0, last: 0, method: "GET".into(), path: "/a/_search?q=\"x\"$y`z\\".into(), body: String::new() };
+        assert_eq!(curl_text(&[r]), "curl -X GET \"$ES_URL/a/_search?q=\\\"x\\\"\\$y\\`z\\\\\"");
+        let h = HistItem { method: "POST".into(), path: "/i/_doc".into(), body: "{\"a\":1}".into(), at: 0 };
+        assert_eq!(curl_text(&[hist_req(&h)]), "curl -X POST \"$ES_URL/i/_doc\" -H 'Content-Type: application/json' -d '{\"a\":1}'");
+    }
+
+    #[test]
+    fn create_index_body_is_checked() {
+        let b = create_body("2", "0", "").unwrap();
+        assert_eq!(b, json!({ "settings": { "number_of_shards": 2, "number_of_replicas": 0 } }));
+        let b = create_body(" 1 ", "1", "{ \"properties\": { \"t\": { \"type\": \"text\" } } }").unwrap();
+        assert_eq!(b["mappings"]["properties"]["t"]["type"], "text");
+        // Typed mappings that do not parse are an error, never dropped.
+        assert!(create_body("1", "1", "{ \"properties\": ").is_err());
+        assert!(create_body("1", "1", "[1]").is_err());
+        assert!(create_body("0", "1", "").is_err());
+        assert!(create_body("x", "1", "").is_err());
+        assert!(create_body("1", "-1", "").is_err());
+    }
+
+    #[test]
+    fn typed_confirmation() {
+        assert!(confirm_ok("", ""));
+        assert!(!confirm_ok("logs-1", ""));
+        assert!(!confirm_ok("logs-1", "logs"));
+        assert!(confirm_ok("logs-1", " logs-1 "));
+        match confirm_modal("x".into(), "Xoá", "DELETE", "/a".into(), Some("a".into())) {
+            Modal::Confirm { need, typed, method, .. } => assert_eq!((need.as_str(), typed.as_str(), method.as_str()), ("a", "", "DELETE")),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn filter_wraps_or_queries() {
+        assert_eq!(add_filter("a:1 || b:2", "c", &json!(3), false), "(a:1 || b:2) AND c:3");
     }
 }
