@@ -6,7 +6,7 @@ use crate::syntax::{self, Lang};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
 use eframe::egui::text::{LayoutJob, TextFormat};
-use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -326,6 +326,29 @@ struct Parse {
     slugs: HashMap<String, usize>,
     /// Task markers seen so far.
     tasks: usize,
+    /// Containers not opened because the nesting was already `MAX_NEST` deep (their content
+    /// goes into the innermost container that was opened).
+    flat: usize,
+    /// For `headings`: the source offset of the Markdown heading being read, and the headings.
+    head_at: Option<usize>,
+    heads: Vec<HeadingRef>,
+}
+
+/// Deepest nesting of quotes, lists, items and the like that is kept: deeper levels are folded
+/// into the last one, so a hostile file (`> > > > …` thousands deep) cannot overflow the stack
+/// while it is drawn or dropped.
+const MAX_NEST: usize = 32;
+
+/// A Markdown heading of a document, as the preview shows and anchors it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadingRef {
+    pub level: u8,
+    /// The heading's text as shown (white space folded); may be empty.
+    pub title: String,
+    /// Its anchor (`#slug` links scroll to it), unique in the document.
+    pub slug: String,
+    /// Byte offset of the heading in the text.
+    pub at: usize,
 }
 
 const HTML_CONTAINERS: &[&str] = &["p", "div", "center", "details", "section", "article", "header", "footer", "main", "nav", "aside", "figure", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"];
@@ -447,7 +470,36 @@ impl Parse {
         }
     }
 
+    /// Whether a container may open: not past `MAX_NEST` (it is then counted in `flat`). An item
+    /// (a definition) always opens in an open list (definition list), which has no blocks of
+    /// its own to take the text.
+    fn may_nest(&mut self, t: &Tag<'_>) -> bool {
+        let filler = match (t, self.stack.last()) {
+            (Tag::Item, Some(Frame::List(..))) | (Tag::DefinitionListDefinition, Some(Frame::DefList(_))) => true,
+            _ => false,
+        };
+        if self.flat > 0 || (self.stack.len() > MAX_NEST && !filler) {
+            self.flat += 1;
+            self.flush();
+            return false;
+        }
+        true
+    }
+
+    /// A container ends that `may_nest` did not open.
+    fn unnest(&mut self) -> bool {
+        if self.flat == 0 {
+            return false;
+        }
+        self.flat -= 1;
+        self.flush();
+        true
+    }
+
     fn start(&mut self, t: Tag<'_>) {
+        if matches!(t, Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::FootnoteDefinition(_) | Tag::DefinitionList | Tag::DefinitionListDefinition) && !self.may_nest(&t) {
+            return;
+        }
         match t {
             Tag::Paragraph => {
                 self.flush();
@@ -510,6 +562,8 @@ impl Parse {
             Tag::Emphasis => self.style.italic = true,
             Tag::Strong => self.style.strong = true,
             Tag::Strikethrough => self.style.strike = true,
+            // `<name@example.com>` comes without its scheme.
+            Tag::Link { link_type: LinkType::Email, dest_url, .. } if !dest_url.to_ascii_lowercase().starts_with("mailto:") => self.style.link = Some(format!("mailto:{dest_url}")),
             Tag::Link { dest_url, .. } => self.style.link = Some(dest_url.to_string()),
             Tag::Image { dest_url, title, .. } => self.image = Some((dest_url.to_string(), String::new(), title.to_string())),
             Tag::DefinitionList => {
@@ -530,12 +584,20 @@ impl Parse {
     }
 
     fn end(&mut self, t: TagEnd) {
+        if matches!(t, TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item | TagEnd::FootnoteDefinition | TagEnd::DefinitionList | TagEnd::DefinitionListDefinition) && self.unnest() {
+            return;
+        }
         match t {
             TagEnd::Paragraph => self.flush(),
             TagEnd::Heading(level) => {
                 self.in_heading = false;
                 let runs = self.take_runs();
                 let slug = self.slug(&runs);
+                if let Some(at) = self.head_at.take() {
+                    let title: String = runs.iter().filter(|r| r.image.is_none()).map(|r| r.text.as_str()).collect();
+                    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.heads.push(HeadingRef { level: level as u8, title, slug: slug.clone(), at });
+                }
                 self.push(Block::Heading { level: level as u8, runs, slug });
             }
             TagEnd::BlockQuote(_) => {
@@ -786,7 +848,9 @@ impl Parse {
         self.flush();
         let center = name == "center" || attr(rest, "align").is_some_and(|v| v.eq_ignore_ascii_case("center"));
         let depth = self.stack.len();
-        let frame = if name == "details" {
+        let frame = if depth > MAX_NEST {
+            false
+        } else if name == "details" {
             self.stack.push(Frame::Details(vec![], attr(rest, "open").is_some(), vec![]));
             true
         } else if center {
@@ -895,13 +959,19 @@ impl Parse {
     }
 }
 
+/// The Markdown options the preview reads with (GFM, math, footnotes, definition lists…), for
+/// callers that parse the same text and must see the same blocks.
+pub fn options() -> Options {
+    md_opts()
+}
+
 fn md_opts() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM | Options::ENABLE_MATH | Options::ENABLE_DEFINITION_LIST
 }
 
 /// The part of `text` read as Markdown (BOM and front matter left out): its byte offset in
 /// `text`, the front matter's YAML if any, and the body.
-fn split_body(text: &str) -> (usize, Option<&str>, &str) {
+pub fn split_body(text: &str) -> (usize, Option<&str>, &str) {
     let t = text.strip_prefix('\u{feff}').unwrap_or(text);
     match front_matter(t) {
         Some((yaml, rest)) => (text.len() - rest.len(), Some(yaml), rest),
@@ -919,6 +989,20 @@ fn parse(text: &str) -> Vec<Block> {
         p.event(ev);
     }
     p.finish()
+}
+
+/// The Markdown headings of `text` in source order (raw HTML headings left out), with the
+/// titles and anchors the preview gives them. Headings with no text are included.
+pub fn headings(text: &str) -> Vec<HeadingRef> {
+    let mut p = Parse { stack: vec![Frame::Root(vec![])], ..Default::default() };
+    let (off, _, body) = split_body(text);
+    for (ev, r) in Parser::new_ext(body, md_opts()).into_offset_iter() {
+        if matches!(ev, Event::Start(Tag::Heading { .. })) {
+            p.head_at = Some(off + r.start);
+        }
+        p.event(ev);
+    }
+    std::mem::take(&mut p.heads)
 }
 
 /// The task list markers of `text` in source order, as the preview numbers them (`Click::Task`):
@@ -1239,6 +1323,15 @@ fn tex_wrap(x: &str) -> String {
 /// powers and indices become ²/₁, `\frac{a}{b}` becomes a/b, `\sqrt{x}` √x. Anything it does not
 /// know stays as written.
 fn tex_pretty(tex: &str) -> String {
+    tex_pretty_at(tex, 0)
+}
+
+/// `tex_pretty` of an argument `depth` groups deep: past 24 the TeX stays as written, so deeply
+/// nested `\frac{\frac{…` cannot overflow the stack.
+fn tex_pretty_at(tex: &str, depth: usize) -> String {
+    if depth > 24 {
+        return tex.to_string();
+    }
     let c: Vec<char> = tex.chars().collect();
     let mut out = String::with_capacity(tex.len());
     let mut i = 0;
@@ -1268,13 +1361,13 @@ fn tex_pretty(tex: &str) -> String {
                     "frac" | "dfrac" | "tfrac" => {
                         let (a, k) = tex_arg(&c, i);
                         let (b, k) = tex_arg(&c, k);
-                        out.push_str(&format!("{}/{}", tex_wrap(&tex_pretty(&a)), tex_wrap(&tex_pretty(&b))));
+                        out.push_str(&format!("{}/{}", tex_wrap(&tex_pretty_at(&a, depth + 1)), tex_wrap(&tex_pretty_at(&b, depth + 1))));
                         i = k;
                     }
                     "sqrt" => {
                         let (a, k) = tex_arg(&c, i);
                         out.push('√');
-                        out.push_str(&tex_wrap(&tex_pretty(&a)));
+                        out.push_str(&tex_wrap(&tex_pretty_at(&a, depth + 1)));
                         i = k;
                     }
                     "mathbb" => {
@@ -1294,7 +1387,7 @@ fn tex_pretty(tex: &str) -> String {
                     }
                     "text" | "textrm" | "textbf" | "textit" | "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "operatorname" | "boldsymbol" | "bm" => {
                         let (a, k) = tex_arg(&c, i);
-                        out.push_str(&if name.starts_with("text") { a } else { tex_pretty(&a) });
+                        out.push_str(&if name.starts_with("text") { a } else { tex_pretty_at(&a, depth + 1) });
                         i = k;
                     }
                     "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "displaystyle" | "limits" | "nolimits" => {}
@@ -1309,7 +1402,7 @@ fn tex_pretty(tex: &str) -> String {
             }
             '^' | '_' => {
                 let (a, k) = tex_arg(&c, i + 1);
-                let a = tex_pretty(&a);
+                let a = tex_pretty_at(&a, depth + 1);
                 let map = if ch == '^' { sup_char } else { sub_char };
                 let small: Option<String> = if a.is_empty() { None } else { a.chars().map(map).collect() };
                 match small {
@@ -1810,7 +1903,7 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
             table_ui(ui, align, head, rows, env, cx, key_of(("table", names, rows.len(), i, cx.depth)));
         }
         Block::Center(inner) => blocks_ui(ui, inner, env, Cx { center: true, tight: false, ..cx }, None),
-        Block::Details { summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx),
+        Block::Details { summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx, key_of(("details", i, cx.depth))),
         Block::Footnotes(notes) => footnotes_ui(ui, notes, env, cx),
         Block::DefList(entries) => deflist_ui(ui, entries, env, cx),
     }
@@ -2519,10 +2612,11 @@ fn deflist_ui(ui: &mut egui::Ui, entries: &[DefEntry], env: &mut Env, cx: Cx) {
     }
 }
 
-fn details_ui(ui: &mut egui::Ui, summary: &[Run], open: bool, blocks: &[Block], env: &mut Env, cx: Cx) {
+fn details_ui(ui: &mut egui::Ui, summary: &[Run], open: bool, blocks: &[Block], env: &mut Env, cx: Cx, salt: u64) {
     let title: String = summary.iter().map(|r| r.text.as_str()).collect();
     let title = if title.trim().is_empty() { "…".to_string() } else { title.trim().to_string() };
-    let salt = ("md-details", key_of(&title));
+    // The block's place goes in the id too: two sections with the same title open apart.
+    let salt = ("md-details", key_of(&title), salt);
     egui::CollapsingHeader::new(RichText::new(title).size(cx.size).color(cx.fg)).id_salt(salt).default_open(open).show(ui, |ui| {
         ui.add_space((cx.size * 0.5).round());
         blocks_ui(ui, blocks, env, Cx { tight: false, center: false, ..cx }, None);
@@ -2600,12 +2694,34 @@ fn follow(ui: &egui::Ui, url: &str, env: &mut Env) {
         goto_anchor(ui.ctx(), &pct_decode(frag).to_lowercase());
         return;
     }
-    let target = if is_remote(url) { url.to_string() } else { resolve(env.base.as_deref(), url).map_or_else(|| url.to_string(), |p| p.to_string_lossy().into_owned()) };
+    let target = match file_url(url) {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None if is_remote(url) => url.to_string(),
+        None => resolve(env.base.as_deref(), url).map_or_else(|| url.to_string(), |p| p.to_string_lossy().into_owned()),
+    };
     env.click = Some(Click::Link(target));
 }
 
+/// Whether `url` is not a path: it has a scheme (`https:`, `mailto:`, `tel:`, `vscode:` … two
+/// letters at least, so `C:\…` stays a path) or starts with `//`.
 fn is_remote(url: &str) -> bool {
-    url.contains("://") || url.starts_with("data:") || url.starts_with("mailto:") || url.starts_with("//")
+    if url.starts_with("//") {
+        return true;
+    }
+    let Some(colon) = url.find(':') else { return false };
+    let scheme = &url[..colon];
+    scheme.len() >= 2 && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// The local file a `file://` URL names (`file:///C:/a%20b.md` → `C:/a b.md`).
+fn file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &url[7..])?;
+    let path = pct_decode(rest.split(['?', '#']).next().unwrap_or(rest));
+    let path = path.strip_prefix("localhost").filter(|r| r.starts_with('/')).map(str::to_string).unwrap_or(path);
+    // `file:///C:/…`: the slash before a drive letter is not part of the path.
+    let b = path.as_bytes();
+    let path = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { path[1..].to_string() } else { path };
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// The file a relative link or image points at: relative to the Markdown file's folder, or to the
@@ -2727,6 +2843,9 @@ enum Source {
 fn source(url: &str, env: &Env) -> Source {
     if is_data(url) {
         return Source::Data;
+    }
+    if let Some(p) = file_url(url) {
+        return if p.is_file() { Source::File(p) } else { Source::Text { web: None } };
     }
     if is_remote(url) {
         return match fetch_url(url) {
@@ -3267,5 +3386,97 @@ mod tests {
         // Below the limit nothing is dropped.
         im.trim();
         assert_eq!(im.done.len(), 10);
+    }
+
+    #[test]
+    fn email_autolinks_get_mailto() {
+        let b = parse("Write to <a@b.vn> or [me](mailto:x@y.z).\n");
+        let Block::Para(runs) = &b[0] else { panic!("{b:?}") };
+        let links: Vec<&str> = runs.iter().filter_map(|r| r.link.as_deref()).collect();
+        assert_eq!(links, ["mailto:a@b.vn", "mailto:x@y.z"]);
+    }
+
+    /// Nesting depth of quotes and lists in blocks.
+    fn depth(bs: &[Block]) -> usize {
+        bs.iter()
+            .map(|b| match b {
+                Block::Quote { blocks, .. } => 1 + depth(blocks),
+                Block::List { items, .. } => 1 + items.iter().map(|it| depth(&it.blocks)).max().unwrap_or(0),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn all_text(bs: &[Block], out: &mut String) {
+        for b in bs {
+            match b {
+                Block::Para(r) => out.push_str(&text(r)),
+                Block::Quote { blocks, .. } => all_text(blocks, out),
+                Block::List { items, .. } => items.iter().for_each(|it| all_text(&it.blocks, out)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_nesting_is_folded_not_lost() {
+        let quotes = format!("{}deep\n", "> ".repeat(3000));
+        let b = parse(&quotes);
+        assert!(depth(&b) <= MAX_NEST + 1, "{}", depth(&b));
+        let mut s = String::new();
+        all_text(&b, &mut s);
+        assert_eq!(s, "deep");
+        let lists = format!("{}x\n", "- ".repeat(2000));
+        let b = parse(&lists);
+        assert!(depth(&b) <= MAX_NEST + 1);
+        let mut s = String::new();
+        all_text(&b, &mut s);
+        assert_eq!(s, "x");
+        // Shallow documents are untouched, and text after a deep part goes on as normal.
+        let b = parse(&format!("{}a\n\nafter\n", "> ".repeat(100)));
+        assert!(matches!(b.last(), Some(Block::Para(r)) if text(r) == "after"));
+    }
+
+    #[test]
+    fn deep_tex_stays_as_written() {
+        let tex = "\\frac{".repeat(5000);
+        let out = tex_pretty(&tex);
+        assert!(out.contains("\\frac"));
+        assert_eq!(tex_pretty("\\frac{\\frac{1}{2}}{3}"), "(1/2)/3");
+    }
+
+    #[test]
+    fn headings_match_the_preview_anchors() {
+        let text = "---\ntitle: Không phải tiêu đề\n---\n<h2>Intro</h2>\n\n## Intro\n\n# :tada: Ra mắt ![logo](a.png)\n\n##\n";
+        let hs = headings(text);
+        assert_eq!(hs.len(), 3, "{hs:?}");
+        assert_eq!((hs[0].level, hs[0].title.as_str(), hs[0].slug.as_str()), (2, "Intro", "intro-1"));
+        assert_eq!(hs[0].at, text.find("## Intro").unwrap());
+        assert_eq!(hs[1].title, "🎉 Ra mắt");
+        assert_eq!(hs[2].title, "");
+        // The same slugs as the drawn headings.
+        let mut drawn = vec![];
+        for b in parse(text) {
+            if let Block::Heading { slug, .. } = b {
+                drawn.push(slug);
+            }
+        }
+        assert_eq!(drawn[1..], hs.iter().map(|h| h.slug.clone()).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn schemes_and_file_urls() {
+        for u in ["https://x.y", "mailto:a@b", "tel:+84123", "vscode://file/x", "//cdn.x/y.png"] {
+            assert!(is_remote(u), "{u}");
+        }
+        for u in ["C:/docs/a.md", "C:\\a.md", "docs/a.md", "a.md#x:y", "../a b.md"] {
+            assert!(!is_remote(u), "{u}");
+        }
+        assert_eq!(file_url("file:///C:/a%20b/c.md"), Some(PathBuf::from("C:/a b/c.md")));
+        assert_eq!(file_url("FILE://localhost/C:/x.png"), Some(PathBuf::from("C:/x.png")));
+        assert_eq!(file_url("file:///home/u/x.md#top"), Some(PathBuf::from("/home/u/x.md")));
+        assert_eq!(file_url("https://x"), None);
+        assert_eq!(file_url("file://"), None);
     }
 }
