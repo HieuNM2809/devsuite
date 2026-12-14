@@ -1098,63 +1098,142 @@ enum Tok {
     Op(String),
 }
 
-fn tokens(s: &str) -> Vec<Tok> {
+/// The end (exclusive) of the quoted text that starts at `c[i]` for the formatter, which does not
+/// know the engine: a doubled quote stays inside (`'it''s'`), and so does a backslash-escaped one
+/// (MySQL). Reading `\'` as an escape when the engine does not only keeps more text verbatim,
+/// never splits a string. `[…]` (SQL Server names) ends at `]`, with `]]` inside. Unclosed: the end.
+fn fmt_quote_end(c: &[char], i: usize) -> usize {
+    quote_close(c, i).unwrap_or(c.len())
+}
+
+/// `fmt_quote_end`, `None` when the quote is never closed.
+fn quote_close(c: &[char], i: usize) -> Option<usize> {
+    let close = if c[i] == '[' { ']' } else { c[i] };
+    let bs = matches!(c[i], '\'' | '"');
+    let mut j = i + 1;
+    while j < c.len() {
+        if bs && c[j] == '\\' {
+            j += 2;
+        } else if c[j] == close {
+            if c.get(j + 1) == Some(&close) {
+                j += 2;
+            } else {
+                return Some(j + 1);
+            }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// The end (exclusive) of a PostgreSQL `$tag$ … $tag$` body starting at `c[i]` (a `$`), or `None`
+/// when this `$` does not open one (`$1` parameters, `$` inside a name).
+fn dollar_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
+        j += 1;
+    }
+    if c.get(j) != Some(&'$') {
+        return None;
+    }
+    let tag = &c[i..=j];
+    let mut k = j + 1;
+    while k + tag.len() <= c.len() {
+        if &c[k..k + tag.len()] == tag {
+            return Some(k + tag.len());
+        }
+        k += 1;
+    }
+    Some(c.len())
+}
+
+/// Tokens of SQL for the formatter, each with whether whitespace came before it in the source.
+/// Strings, quoted names, comments and `$tag$` bodies are kept whole and verbatim.
+fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
     let c: Vec<char> = s.chars().collect();
+    let n = c.len();
     let mut out = vec![];
     let mut i = 0;
-    while i < c.len() {
+    let mut gap = false;
+    let push = |out: &mut Vec<(Tok, bool)>, t: Tok, gap: &mut bool| {
+        out.push((t, *gap));
+        *gap = false;
+    };
+    while i < n {
         let ch = c[i];
         if ch.is_whitespace() {
+            gap = true;
             i += 1;
-        } else if ch == '-' && c.get(i + 1) == Some(&'-') {
+        } else if ch == '-' && c.get(i + 1) == Some(&'-') || ch == '#' {
+            // A `#` is a MySQL comment, or a PostgreSQL operator: kept verbatim to the end of its
+            // line either way, which is right for both.
             let st = i;
-            while i < c.len() && c[i] != '\n' {
+            while i < n && c[i] != '\n' {
                 i += 1;
             }
-            out.push(Tok::Comment(c[st..i].iter().collect()));
+            push(&mut out, Tok::Comment(c[st..i].iter().collect::<String>().trim_end().to_string()), &mut gap);
         } else if ch == '/' && c.get(i + 1) == Some(&'*') {
             let st = i;
             i += 2;
-            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
+            while i + 1 < n && !(c[i] == '*' && c[i + 1] == '/') {
                 i += 1;
             }
-            i = (i + 2).min(c.len());
-            out.push(Tok::Comment(c[st..i].iter().collect()));
-        } else if ch == '\'' || ch == '"' || ch == '`' {
+            i = (i + 2).min(n);
+            push(&mut out, Tok::Comment(c[st..i].iter().collect()), &mut gap);
+        } else if matches!(ch, '\'' | '"' | '`' | '[') {
             let st = i;
-            i += 1;
-            while i < c.len() && c[i] != ch {
-                i += if c[i] == '\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(c.len());
-            out.push(Tok::Str(c[st..i].iter().collect()));
+            i = fmt_quote_end(&c, i);
+            push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
+        } else if ch == '$' && dollar_end(&c, i).is_some() {
+            let st = i;
+            i = dollar_end(&c, i).unwrap_or(n);
+            push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
         } else if ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@' || ch == ':' && c.get(i + 1).is_some_and(|x| x.is_alphabetic()) {
             let st = i;
             i += 1;
-            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$' || c[i] == '.') {
+            let num = ch.is_ascii_digit();
+            while i < n && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$' || c[i] == '.' || num && matches!(c[i], '+' | '-') && matches!(c[i - 1], 'e' | 'E') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
                 i += 1;
             }
-            out.push(Tok::Word(c[st..i].iter().collect()));
+            // E'…' (PostgreSQL escapes), N'…' (national), X'…' / B'…' (hex, bits): one string; a
+            // space between would change what it is.
+            if i - st == 1 && c.get(i) == Some(&'\'') && matches!(ch, 'e' | 'E' | 'n' | 'N' | 'x' | 'X' | 'b' | 'B') {
+                i = fmt_quote_end(&c, i);
+                push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
+            } else {
+                push(&mut out, Tok::Word(c[st..i].iter().collect()), &mut gap);
+            }
         } else if "(),;".contains(ch) {
-            out.push(Tok::Punct(ch));
+            push(&mut out, Tok::Punct(ch), &mut gap);
             i += 1;
         } else {
             let st = i;
             i += 1;
-            while i < c.len() && "<>=!|&+-*/%:".contains(c[i]) && !(c[i] == '-' && c.get(i + 1) == Some(&'-')) {
+            // Not into a comment that starts right after an operator (`=--x`, `*/*`).
+            while i < n && "<>=!|&+-*/%:~^".contains(c[i]) && !(c[i] == '-' && c.get(i + 1) == Some(&'-')) && !(c[i] == '/' && c.get(i + 1) == Some(&'*')) && c[st] != '.' {
                 i += 1;
             }
-            out.push(Tok::Op(c[st..i].iter().collect()));
+            push(&mut out, Tok::Op(c[st..i].iter().collect()), &mut gap);
         }
     }
     out
 }
 
+#[cfg(test)]
+fn tokens(s: &str) -> Vec<Tok> {
+    tokens_gap(s).into_iter().map(|t| t.0).collect()
+}
+
 /// Formats SQL: keywords upper case, one clause per line, select lists and AND/OR conditions
 /// indented. Text inside parentheses stays on its line.
 pub fn format_sql(sql: &str) -> String {
-    let toks = tokens(sql);
-    let up = |w: &str| if KEYWORDS.contains(&w.to_lowercase().as_str()) { w.to_uppercase() } else { w.to_string() };
+    let (toks, gaps): (Vec<Tok>, Vec<bool>) = tokens_gap(sql).into_iter().unzip();
+    let is_kw = |w: &str| KEYWORDS.contains(&w.to_lowercase().as_str());
+    let up = |w: &str| if is_kw(w) { w.to_uppercase() } else { w.to_string() };
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Word(w)) => w.to_lowercase(),
         _ => String::new(),
@@ -1164,6 +1243,8 @@ pub fn format_sql(sql: &str) -> String {
     let mut clause = String::new();
     let mut i = 0;
     let mut need_space = false;
+    // Text that would start a comment if written right after `out` (`-` then `-1`, `/` then `*`).
+    let would_comment = |out: &str, s: &str| out.ends_with('-') && s.starts_with('-') || out.ends_with('/') && s.starts_with('*');
     let nl = |out: &mut String| {
         while out.ends_with(' ') {
             out.pop();
@@ -1226,23 +1307,42 @@ pub fn format_sql(sql: &str) -> String {
                 if need_space {
                     out.push(' ');
                 }
-                out.push_str(&up(w));
+                // A table name stays as written, even one that reads like a keyword (`FROM date`):
+                // MySQL on Linux compares table names with case.
+                let named = matches!(word(i.wrapping_sub(1)).as_str(), "from" | "join" | "into" | "update" | "table") && !matches!(lw.as_str(), "if" | "lateral" | "only" | "select" | "values" | "set" | "ignore" | "not");
+                out.push_str(&if named { w.clone() } else { up(w) });
                 need_space = true;
+            }
+            Tok::Op(s) if s == "::" || s == "." => {
+                // Casts (`x::int`) and name parts (`"s"."t"`) stay together.
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push_str(s);
+                need_space = false;
             }
             Tok::Str(s) | Tok::Op(s) => {
-                // `a.*` and `t.\`col\`` stay together.
-                if need_space && !out.ends_with('.') {
+                // `a.*`, `t.\`col\`` and `arr[1]` (written without a space) stay together.
+                let glued = out.ends_with('.') || s.starts_with('[') && !gaps[i] && i > 0;
+                if need_space && !glued || would_comment(&out, s) {
                     out.push(' ');
                 }
                 out.push_str(s);
-                need_space = true;
+                // A sign (`= -1`, `(-x`): the number follows it directly.
+                let sign = matches!(&toks[i], Tok::Op(o) if o == "-" || o == "+")
+                    && match i.checked_sub(1).map(|k| &toks[k]) {
+                        None | Some(Tok::Op(_)) | Some(Tok::Punct('(' | ',')) => true,
+                        Some(Tok::Word(w)) => is_kw(w) && !matches!(w.to_lowercase().as_str(), "count" | "sum" | "avg" | "min" | "max" | "now" | "date" | "rows" | "key" | "text" | "json" | "true" | "false" | "null" | "end"),
+                        _ => false,
+                    };
+                need_space = !sign;
             }
             Tok::Comment(s) => {
-                if need_space {
+                if need_space || would_comment(&out, s) {
                     out.push(' ');
                 }
                 out.push_str(s);
-                if s.starts_with("--") {
+                if s.starts_with("--") || s.starts_with('#') {
                     out.push('\n');
                     need_space = false;
                 } else {
@@ -1325,22 +1425,226 @@ fn columns_of(tables: &[Value], table: &str) -> Vec<(String, &'static str)> {
         .unwrap_or_default()
 }
 
-/// `FROM orders o` / `JOIN users AS u`: alias → table.
+/// A quoted name without its quotes (`"a""b"` → `a"b`, `[x]` → `x`); other text as it is.
+fn unquote(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let close = match c.first() {
+        Some('"') => '"',
+        Some('`') => '`',
+        Some('[') => ']',
+        _ => return s.to_string(),
+    };
+    if c.len() < 2 || c[c.len() - 1] != close {
+        return s.to_string();
+    }
+    let d = format!("{close}{close}");
+    c[1..c.len() - 1].iter().collect::<String>().replace(&d, &close.to_string())
+}
+
+/// `FROM orders o` / `JOIN users AS u` / `FROM a x, b y` / `FROM "app"."Users" u`: alias → table
+/// (the last part of the name, without quotes), keys in lower case. Names inside strings and
+/// comments are not read.
 fn aliases(sql: &str) -> HashMap<String, String> {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\b(?:from|join|update|into)\s+[`"\[]?([\w.]+)[`"\]]?(?:\s+(?:as\s+)?([A-Za-z_]\w*))?"#).unwrap());
+    let toks: Vec<Tok> = tokens_gap(sql).into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
+    let lower = |t: Option<&Tok>| match t {
+        Some(Tok::Word(w)) => w.to_lowercase(),
+        _ => String::new(),
+    };
     let mut m = HashMap::new();
-    for c in re.captures_iter(sql) {
-        let t = c[1].rsplit('.').next().unwrap_or(&c[1]).to_string();
-        m.insert(t.to_lowercase(), t.clone());
-        if let Some(a) = c.get(2) {
-            let a = a.as_str().to_lowercase();
-            if !KEYWORDS.contains(&a.as_str()) {
+    let mut i = 0;
+    while i < toks.len() {
+        if !matches!(lower(toks.get(i)).as_str(), "from" | "join" | "update" | "into") {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        // `FROM a x, b y`: each name of the list.
+        loop {
+            // A name: words, quoted parts and dots (`"app"."Users"`, `shop.users`).
+            let mut last: Option<String> = None;
+            let mut more = true;
+            while more {
+                let part = match toks.get(i) {
+                    Some(Tok::Word(w)) if last.is_some() || !KEYWORDS.contains(&w.to_lowercase().as_str()) => {
+                        // `shop.users` is one word; `shop.` before a quoted part ends with the dot.
+                        more = w.ends_with('.');
+                        w.trim_end_matches('.').rsplit('.').next().unwrap_or("").to_string()
+                    }
+                    Some(Tok::Str(s)) if !s.starts_with('\'') => {
+                        more = false;
+                        unquote(s)
+                    }
+                    _ => break,
+                };
+                last = Some(part);
+                i += 1;
+                if !more && matches!(toks.get(i), Some(Tok::Op(o)) if o == ".") {
+                    more = true;
+                    i += 1;
+                }
+            }
+            let Some(t) = last.filter(|t| !t.is_empty()) else { break };
+            m.insert(t.to_lowercase(), t.clone());
+            if lower(toks.get(i)) == "as" {
+                i += 1;
+            }
+            let alias = match toks.get(i) {
+                Some(Tok::Word(a)) if !KEYWORDS.contains(&a.to_lowercase().as_str()) && !a.contains('.') => Some(a.to_lowercase()),
+                Some(Tok::Str(a)) if !a.starts_with('\'') => Some(unquote(a).to_lowercase()),
+                _ => None,
+            };
+            if let Some(a) = alias {
                 m.insert(a, t);
+                i += 1;
+            }
+            if matches!(toks.get(i), Some(Tok::Punct(','))) {
+                i += 1;
+            } else {
+                break;
             }
         }
     }
     m
+}
+
+/// The table or alias written before the `.` at char `dot` (`u.`, `"Users".`, `` `t`. ``,
+/// `[x].`), lower case; `None` when there is no name there.
+fn owner_before(c: &[char], dot: usize) -> Option<String> {
+    let end = dot;
+    let last = *c.get(end.checked_sub(1)?)?;
+    let open = match last {
+        '"' => Some('"'),
+        '`' => Some('`'),
+        ']' => Some('['),
+        _ => None,
+    };
+    let name: String = match open {
+        Some(o) => {
+            let st = c[..end - 1].iter().rposition(|x| *x == o)?;
+            c[st + 1..end - 1].iter().collect()
+        }
+        None => {
+            let mut q = end;
+            while q > 0 && (c[q - 1].is_alphanumeric() || c[q - 1] == '_' || c[q - 1] == '$') {
+                q -= 1;
+            }
+            c[q..end].iter().collect()
+        }
+    };
+    (!name.is_empty()).then(|| name.to_lowercase())
+}
+
+/// Whether char `pos` is inside a single-quoted string or a comment (`--`, `/* */`), where the
+/// editor offers no completion (Enter there must stay a new line). Double-quoted and backquoted
+/// text counts as code: they hold names (and JSON keys in the Elasticsearch console).
+fn in_text_or_comment(c: &[char], pos: usize) -> bool {
+    let pos = pos.min(c.len());
+    let mut i = 0;
+    while i < pos {
+        let ch = c[i];
+        if ch == '-' && c.get(i + 1) == Some(&'-') {
+            // To the end of the line; the cursor just before the line break is still in it.
+            let end = c[i..].iter().position(|x| *x == '\n').map_or(c.len(), |k| i + k);
+            if pos <= end {
+                return true;
+            }
+            i = end;
+        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
+            match (i + 2..c.len().saturating_sub(1)).find(|&k| c[k] == '*' && c[k + 1] == '/') {
+                Some(k) if pos >= k + 2 => i = k + 2,
+                _ => return true,
+            }
+        } else if ch == '\'' {
+            match quote_close(c, i) {
+                Some(e) if pos >= e => i = e,
+                _ => return true,
+            }
+        } else if ch == '"' || ch == '`' {
+            // Skipped (a `'` or `--` inside is not read), but the inside counts as code.
+            match quote_close(c, i) {
+                Some(e) if pos >= e => i = e,
+                _ => return false,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// The completions for `word` from `pool`: names starting with it first (tables and columns before
+/// keywords, shorter first), then names with a part (after `_`) starting with it. Not the word
+/// itself, nothing twice, at most `max`. An empty word gives the whole pool when `all`.
+fn suggest(pool: &[(String, &'static str)], word: &str, all: bool, max: usize) -> Vec<(String, &'static str)> {
+    let lw = word.to_lowercase();
+    if lw.is_empty() && !all {
+        return vec![];
+    }
+    let mut head: Vec<(String, &'static str)> = vec![];
+    let mut part: Vec<(String, &'static str)> = vec![];
+    for (w, k) in pool {
+        let l = w.to_lowercase();
+        if l == lw || head.iter().chain(&part).any(|(x, _)| x == w) {
+            continue;
+        }
+        if l.starts_with(&lw) {
+            head.push((w.clone(), k));
+        } else if !lw.is_empty() && l.split(['_', '.']).skip(1).any(|p| p.starts_with(&lw)) {
+            part.push((w.clone(), k));
+        }
+    }
+    // With nothing typed (Ctrl+Space): tables, then columns, then keywords.
+    let key = |(w, k): &(String, &'static str)| (if lw.is_empty() { usize::from(*k != "table") } else { 0 } + usize::from(*k == "keyword"), w.chars().count());
+    head.sort_by_key(key);
+    part.sort_by_key(key);
+    head.extend(part);
+    head.truncate(max);
+    head
+}
+
+/// What the editor offers at char `pos` of `c`: the start of the text the pick replaces and the
+/// items. `table.` / `alias.` / `"Table".` give that table's columns; a dotted name that is no
+/// known table (an Elasticsearch field like `title.k`) is matched whole against `words`. Nothing
+/// inside a string or comment, nor for a number. `force` (Ctrl+Space): the list even for an
+/// empty word.
+fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'static str)], force: bool) -> (usize, Vec<(String, &'static str)>) {
+    let pos = pos.min(c.len());
+    let mut st = pos;
+    while st > 0 && (c[st - 1].is_alphanumeric() || c[st - 1] == '_') {
+        st -= 1;
+    }
+    if in_text_or_comment(c, st) || c.get(st).is_some_and(|x| x.is_ascii_digit()) {
+        return (st, vec![]);
+    }
+    let word: String = c[st..pos].iter().collect();
+    if st > 0 && c[st - 1] == '.' {
+        let sql: String = c.iter().collect();
+        if let Some(owner) = owner_before(c, st - 1) {
+            let al = aliases(&sql);
+            let cols = columns_of(tables, al.get(&owner).map(String::as_str).unwrap_or(&owner));
+            if !cols.is_empty() {
+                // Columns keep their table order when nothing is typed yet.
+                return (st, if word.is_empty() { cols.into_iter().take(COMPLETE_MAX).collect() } else { suggest(&cols, &word, true, COMPLETE_MAX) });
+            }
+        }
+        // A dotted name: matched whole.
+        let mut q = st - 1;
+        while q > 0 && (c[q - 1].is_alphanumeric() || matches!(c[q - 1], '_' | '.')) {
+            q -= 1;
+        }
+        let whole: String = c[q..pos].iter().collect();
+        if q < st - 1 && words.iter().any(|(w, _)| w.contains('.')) {
+            return (q, suggest(words, &whole, false, COMPLETE_MAX));
+        }
+        return (st, vec![]);
+    }
+    (st, suggest(words, &word, force, COMPLETE_MAX))
+}
+
+/// `kit::elide` for monospace text.
+fn kit_elide_mono(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let font = egui::FontId::monospace(size);
+    crate::kit::elide_with(text, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
 }
 
 #[derive(Default)]
@@ -1351,19 +1655,31 @@ pub struct Complete {
     start: usize,
     end: usize,
     items: Vec<(String, &'static str)>,
+    /// Ctrl+Space asked for the list (shown even for an empty word).
+    force: bool,
+    /// The selection moved with the keys: scroll it into view.
+    scroll: bool,
 }
 
+/// How many completions the list holds (it scrolls past ~10).
+const COMPLETE_MAX: usize = 60;
+
 impl Complete {
-    /// Call before drawing the editor: when the list is open, arrows move, Tab / Enter insert
-    /// and Esc closes (the editor does not get those keys).
+    /// Call before drawing the editor: Ctrl+Space opens the list; when it is open, arrows and
+    /// Page Up / Down move, Tab / Enter insert and Esc closes (the editor does not get those keys).
     pub fn keys(&mut self, ctx: &egui::Context, id: egui::Id, sql: &mut String) {
+        if ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space)) {
+            self.force = true;
+        }
         if !self.open || self.items.is_empty() {
             return;
         }
-        let (down, up, pick, esc) = ctx.input_mut(|i| {
+        let (down, up, pg_down, pg_up, pick, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             )
@@ -1375,6 +1691,13 @@ impl Complete {
         if up {
             self.sel = (self.sel + n - 1) % n;
         }
+        if pg_down {
+            self.sel = (self.sel + 8).min(n - 1);
+        }
+        if pg_up {
+            self.sel = self.sel.saturating_sub(8);
+        }
+        self.scroll |= down || up || pg_down || pg_up;
         if esc {
             self.open = false;
         }
@@ -1404,44 +1727,22 @@ impl Complete {
         };
         if !out.response.has_focus() {
             self.open = false;
+            self.force = false;
             return;
         }
-        if out.response.changed() {
-            let pos: usize = cur.primary.index.into();
+        let pos: usize = cur.primary.index.into();
+        let force = std::mem::take(&mut self.force);
+        if out.response.changed() || force {
             let chars: Vec<char> = sql.chars().collect();
-            let pos = pos.min(chars.len());
-            let mut st = pos;
-            while st > 0 && (chars[st - 1].is_alphanumeric() || chars[st - 1] == '_') {
-                st -= 1;
-            }
-            let word: String = chars[st..pos].iter().collect();
-            // `alias.` or `table.`: that table's columns.
-            let dotted = st > 0 && chars[st - 1] == '.';
-            let pool: Vec<(String, &'static str)> = if dotted {
-                let mut q = st - 1;
-                while q > 0 && (chars[q - 1].is_alphanumeric() || chars[q - 1] == '_') {
-                    q -= 1;
-                }
-                let owner: String = chars[q..st - 1].iter().collect::<String>().to_lowercase();
-                let al = aliases(sql);
-                columns_of(tables, al.get(&owner).map(String::as_str).unwrap_or(&owner))
-            } else {
-                words.to_vec()
-            };
-            let lw = word.to_lowercase();
-            let mut items: Vec<(String, &'static str)> = if word.is_empty() && !dotted {
-                vec![]
-            } else {
-                pool.into_iter().filter(|(w, _)| w.to_lowercase().starts_with(&lw) && w.to_lowercase() != lw).collect()
-            };
-            // Tables and columns before keywords, shorter first.
-            items.sort_by_key(|(w, k)| (*k == "keyword", w.len()));
-            items.truncate(12);
+            let (st, items) = completions(&chars, pos, tables, words, force);
             self.open = !items.is_empty();
             self.items = items;
             self.sel = 0;
             self.start = st;
-            self.end = pos;
+            self.end = pos.min(chars.len());
+        } else if self.open && (pos != self.end || cur.primary != cur.secondary) {
+            // The cursor moved away (arrows, a click): the list no longer fits where it is.
+            self.open = false;
         }
         if !self.open {
             return;
@@ -1449,30 +1750,45 @@ impl Complete {
         let r = out.galley.pos_from_cursor(cur.primary);
         let pos = out.galley_pos + r.left_bottom().to_vec2() + egui::vec2(0.0, 2.0);
         let mut clicked = None;
+        let scroll = std::mem::take(&mut self.scroll);
         egui::Area::new(id.with("complete")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(4).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
-                ui.set_min_width(220.0);
-                for (k, (w, kind)) in self.items.iter().enumerate() {
-                    let (rr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(220.0), 22.0), egui::Sense::click());
-                    if k == self.sel {
-                        ui.painter().rect_filled(rr, 4.0, p.sel);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rr, 4.0, p.bg3);
+                ui.set_min_width(260.0);
+                egui::ScrollArea::vertical().id_salt("complete-list").max_height(22.0 * 10.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (k, (w, kind)) in self.items.iter().enumerate() {
+                        let (rr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), 22.0), egui::Sense::click());
+                        if k == self.sel {
+                            ui.painter().rect_filled(rr, 4.0, p.sel);
+                            if scroll {
+                                ui.scroll_to_rect(rr, None);
+                            }
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rr, 4.0, p.bg3);
+                        }
+                        let (tag, col, what) = match *kind {
+                            "table" => ("T", Color32::from_rgb(0x2f, 0x6f, 0xe4), "bảng"),
+                            "column" => ("C", Color32::from_rgb(0x8a, 0x5c, 0xd6), "cột"),
+                            _ => ("K", p.fg3, "từ khoá"),
+                        };
+                        // The letter readable on its tinted square in light and dark themes.
+                        let ink = crate::theme::readable(col, p.bg, p.fg, 4.5);
+                        let tr = egui::Rect::from_center_size(egui::pos2(rr.left() + 12.0, rr.center().y), egui::vec2(16.0, 16.0));
+                        ui.painter().rect_filled(tr, 3.0, col.gamma_multiply(0.18));
+                        ui.painter().text(tr.center(), egui::Align2::CENTER_CENTER, tag, egui::FontId::new(10.0, crate::theme::bold()), ink);
+                        let kind_g = ui.painter().layout_no_wrap(crate::i18n::t(what).to_string(), egui::FontId::proportional(10.5), p.fg3);
+                        let kind_w = kind_g.size().x;
+                        ui.painter().galley(egui::pos2(rr.right() - 6.0 - kind_w, rr.center().y - kind_g.size().y / 2.0), kind_g, p.fg3);
+                        // Long names are cut to the room left of the kind.
+                        let room = (rr.width() - 26.0 - kind_w - 14.0).max(20.0);
+                        let shown = kit_elide_mono(ui, w, room, 12.5);
+                        ui.painter().text(egui::pos2(rr.left() + 26.0, rr.center().y), egui::Align2::LEFT_CENTER, &shown, egui::FontId::monospace(12.5), p.fg);
+                        let resp = if shown != *w { resp.on_hover_text(w) } else { resp };
+                        if resp.clicked() {
+                            clicked = Some(k);
+                        }
                     }
-                    let (tag, col) = match *kind {
-                        "table" => ("T", Color32::from_rgb(0x2f, 0x6f, 0xe4)),
-                        "column" => ("C", Color32::from_rgb(0x8a, 0x5c, 0xd6)),
-                        _ => ("K", p.fg3),
-                    };
-                    let tr = egui::Rect::from_center_size(egui::pos2(rr.left() + 12.0, rr.center().y), egui::vec2(16.0, 16.0));
-                    ui.painter().rect_filled(tr, 3.0, col.gamma_multiply(0.18));
-                    ui.painter().text(tr.center(), egui::Align2::CENTER_CENTER, tag, egui::FontId::new(10.0, crate::theme::bold()), col);
-                    ui.painter().text(egui::pos2(rr.left() + 26.0, rr.center().y), egui::Align2::LEFT_CENTER, w, egui::FontId::monospace(12.5), p.fg);
-                    if resp.clicked() {
-                        clicked = Some(k);
-                    }
-                }
-                ui.label(RichText::new(crate::i18n::t("Tab/Enter chèn · Esc đóng")).size(10.5).color(p.fg3));
+                });
+                ui.label(RichText::new(crate::i18n::t("↑↓ chọn · Tab/Enter chèn · Esc đóng · Ctrl+Space mở lại")).size(10.5).color(p.fg3));
             });
         });
         if let Some(k) = clicked {
@@ -1498,11 +1814,22 @@ pub fn explain_sql(engine: &str, q: &str) -> Option<String> {
 pub struct PlanNode {
     pub title: String,
     pub detail: Vec<(String, String)>,
-    /// 0..1 share of the total cost, for the bar.
+    /// 0..1: this step's own share of the total cost (without the steps under it), for the bar.
     pub weight: f32,
+    /// Reads every row of a table.
     pub warn: bool,
+    /// Other things worth a look: Vietnamese source texts for `i18n::t` (a sort or a temporary
+    /// table without an index).
+    pub notes: Vec<&'static str>,
+    /// The engine's cost for this step with the steps under it, when it gives one.
+    pub cost: Option<f64>,
     pub children: Vec<PlanNode>,
 }
+
+/// Note of a plan step that sorts or groups without an index.
+const NOTE_SORT: &str = "sắp xếp / nhóm không dùng index";
+/// Note of a plan step that builds a temporary table.
+const NOTE_TEMP: &str = "dùng bảng tạm";
 
 fn sv(v: &Value) -> String {
     match v {
@@ -1510,6 +1837,11 @@ fn sv(v: &Value) -> String {
         Value::Null => String::new(),
         _ => v.to_string(),
     }
+}
+
+/// A whole number from a number or a text holding one.
+fn int_of(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// The plan of an EXPLAIN result set (the shape depends on the engine).
@@ -1520,16 +1852,29 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
             let cols: Vec<String> = set["columns"].as_array()?.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect();
             let ix = |n: &str| cols.iter().position(|c| c == n);
             let (id, parent, detail) = (ix("id")?, ix("parent")?, ix("detail")?);
-            fn build(rows: &[Value], pid: i64, id: usize, parent: usize, detail: usize) -> Vec<PlanNode> {
-                rows.iter()
-                    .filter(|r| r[parent].as_i64() == Some(pid))
+            // `path` holds the ids above: a row that is its own parent, or a loop of rows, is not
+            // walked again (no endless recursion); `path.len()` also bounds the depth.
+            fn build(rows: &[Value], pid: i64, id: usize, parent: usize, detail: usize, path: &mut Vec<i64>) -> Vec<PlanNode> {
+                if path.len() > 64 {
+                    return vec![];
+                }
+                path.push(pid);
+                let mine: Vec<&Value> = rows.iter().filter(|r| int_of(&r[parent]) == Some(pid) && int_of(&r[id]).is_some_and(|k| !path.contains(&k))).collect();
+                let out = mine
+                    .into_iter()
                     .map(|r| {
                         let d = sv(&r[detail]);
-                        PlanNode { warn: d.starts_with("SCAN") && !d.contains("USING"), title: d, children: build(rows, r[id].as_i64().unwrap_or(-1), id, parent, detail), ..Default::default() }
+                        let up = d.to_uppercase();
+                        let warn = up.starts_with("SCAN") && !up.contains("USING") && !up.contains("CONSTANT ROW") && !up.contains("SUBQUERY");
+                        let notes = if up.contains("TEMP B-TREE") { vec![NOTE_SORT] } else { vec![] };
+                        let children = int_of(&r[id]).map(|k| build(rows, k, id, parent, detail, path)).unwrap_or_default();
+                        PlanNode { warn, notes, title: d, children, ..Default::default() }
                     })
-                    .collect()
+                    .collect();
+                path.pop();
+                out
             }
-            Some(PlanNode { title: "QUERY PLAN".into(), children: build(rows, 0, id, parent, detail), ..Default::default() })
+            Some(PlanNode { title: "QUERY PLAN".into(), children: build(rows, 0, id, parent, detail, &mut vec![]), ..Default::default() })
         }
         _ => {
             let raw = rows.first()?.as_array()?.first()?;
@@ -1538,9 +1883,9 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                 v => v.clone(),
             };
             if engine.starts_with("postgres") {
-                let plan = v.get(0).map(|x| &x["Plan"]).or_else(|| v.get("Plan"))?;
+                let plan = v.get(0).map(|x| &x["Plan"]).or_else(|| v.get("Plan")).filter(|p| p.is_object())?;
                 let total = plan["Total Cost"].as_f64().unwrap_or(1.0).max(1e-9);
-                fn pg(n: &Value, total: f64) -> PlanNode {
+                fn pg(n: &Value, total: f64, depth: usize) -> PlanNode {
                     let mut title = n["Node Type"].as_str().unwrap_or("?").to_string();
                     if let Some(r) = n["Relation Name"].as_str() {
                         title += &format!(" on {r}");
@@ -1549,19 +1894,24 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                         title += &format!(" {a}");
                     }
                     let mut detail = vec![];
-                    for k in ["Total Cost", "Plan Rows", "Index Name", "Index Cond", "Filter", "Join Type", "Hash Cond", "Sort Key", "Actual Total Time", "Actual Rows"] {
+                    for k in ["Total Cost", "Plan Rows", "Index Name", "Index Cond", "Recheck Cond", "Filter", "Join Type", "Hash Cond", "Merge Cond", "Join Filter", "Sort Key", "Group Key", "Actual Total Time", "Actual Rows"] {
                         if !n[k].is_null() {
                             detail.push((k.to_string(), sv(&n[k])));
                         }
                     }
-                    let cost = n["Total Cost"].as_f64().unwrap_or(0.0);
-                    PlanNode { warn: n["Node Type"] == "Seq Scan", title, detail, weight: (cost / total) as f32, children: n["Plans"].as_array().map(|a| a.iter().map(|c| pg(c, total)).collect()).unwrap_or_default() }
+                    let cost = n["Total Cost"].as_f64();
+                    let children: Vec<PlanNode> = if depth > 200 { vec![] } else { n["Plans"].as_array().map(|a| a.iter().map(|c| pg(c, total, depth + 1)).collect()).unwrap_or_default() };
+                    // Costs include the steps below: the bar shows what this step adds (a Limit
+                    // can cost less than its input, hence the floor at 0).
+                    let below: f64 = children.iter().filter_map(|c| c.cost).sum();
+                    let weight = cost.map_or(0.0, |c| ((c - below).max(0.0) / total) as f32);
+                    PlanNode { warn: n["Node Type"] == "Seq Scan", title, detail, weight, cost, children, ..Default::default() }
                 }
-                Some(pg(plan, total))
+                Some(pg(plan, total, 0))
             } else {
                 // MySQL: query_block → nested_loop / table / ordering_operation …
                 let total = v["query_block"]["cost_info"]["query_cost"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0).max(1e-9);
-                fn my(key: &str, n: &Value, total: f64) -> PlanNode {
+                fn my(key: &str, n: &Value, total: f64, depth: usize) -> PlanNode {
                     let mut node = PlanNode { title: key.replace('_', " "), ..Default::default() };
                     if let Some(t) = n["table_name"].as_str() {
                         node.title = format!("{} on {t}", n["access_type"].as_str().unwrap_or("table"));
@@ -1572,21 +1922,47 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                             node.detail.push((k.to_string(), sv(&n[k])));
                         }
                     }
+                    if n["using_filesort"] == true {
+                        node.notes.push(NOTE_SORT);
+                    }
+                    if n["using_temporary_table"] == true {
+                        node.notes.push(NOTE_TEMP);
+                    }
+                    // prefix_cost: this table and the ones joined before it; query_cost: all.
+                    let prefix = n["cost_info"]["prefix_cost"].as_str().and_then(|c| c.parse::<f64>().ok());
                     if let Some(c) = n["cost_info"]["prefix_cost"].as_str().or(n["cost_info"]["query_cost"].as_str()) {
                         node.detail.push(("cost".into(), c.to_string()));
-                        node.weight = (c.parse::<f64>().unwrap_or(0.0) / total) as f32;
+                        node.cost = c.parse::<f64>().ok();
                     }
-                    if let Some(o) = n.as_object() {
+                    if let Some(c) = prefix {
+                        node.weight = (c / total) as f32;
+                    }
+                    if let Some(o) = n.as_object().filter(|_| depth <= 200) {
                         for (k, c) in o {
                             match c {
-                                Value::Object(_) if k != "cost_info" => node.children.push(my(k, c, total)),
+                                Value::Object(_) if k != "cost_info" => node.children.push(my(k, c, total, depth + 1)),
                                 Value::Array(a) => {
+                                    let mut items = vec![];
                                     for x in a {
                                         if let Some((ck, cv)) = x.as_object().and_then(|m| m.iter().next()).filter(|_| x.as_object().is_some_and(|m| m.len() == 1)) {
-                                            node.children.push(my(ck, cv, total));
+                                            items.push(my(ck, cv, total, depth + 1));
                                         } else if x.is_object() {
-                                            node.children.push(my(k, x, total));
+                                            items.push(my(k, x, total, depth + 1));
                                         }
+                                    }
+                                    if k == "nested_loop" {
+                                        // The tables of a nested loop: each one's prefix cost holds
+                                        // the ones before it, so its own share is the difference.
+                                        let mut before = 0.0;
+                                        for c in items.iter_mut() {
+                                            if let Some(pc) = c.cost {
+                                                c.weight = ((pc - before).max(0.0) / total) as f32;
+                                                before = pc;
+                                            }
+                                        }
+                                        node.children.push(PlanNode { title: "nested loop".into(), children: items, ..Default::default() });
+                                    } else {
+                                        node.children.extend(items);
                                     }
                                 }
                                 _ => {}
@@ -1595,40 +1971,145 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                     }
                     node
                 }
-                Some(my("query_block", &v["query_block"], total))
+                let block = &v["query_block"];
+                if !block.is_object() {
+                    return None;
+                }
+                Some(my("query_block", block, total, 0))
             }
         }
     }
 }
 
-/// Draws a plan as an indented tree with cost bars; full scans are marked.
+/// (steps, full table scans, other notes) under a plan's root.
+pub fn plan_stats(n: &PlanNode) -> (usize, usize, usize) {
+    n.children.iter().fold((0, 0, 0), |(a, b, c), ch| {
+        let (x, y, z) = plan_stats(ch);
+        (a + 1 + x, b + usize::from(ch.warn) + y, c + ch.notes.len() + z)
+    })
+}
+
+/// A plan as indented text (to paste in a ticket or chat): each step with its share of the cost
+/// and its marks, then its details one level deeper.
+pub fn plan_text(n: &PlanNode) -> String {
+    fn walk(n: &PlanNode, depth: usize, out: &mut String) {
+        let pad = "  ".repeat(depth);
+        out.push_str(&pad);
+        out.push_str(&n.title);
+        if n.weight >= 0.005 {
+            out.push_str(&format!("  [{:.0}%]", n.weight.clamp(0.0, 1.0) * 100.0));
+        }
+        if n.warn {
+            out.push_str("  ");
+            out.push_str(crate::i18n::t("⚠ quét toàn bảng"));
+        }
+        for &note in &n.notes {
+            out.push_str("  · ");
+            out.push_str(crate::i18n::t(note));
+        }
+        out.push('\n');
+        for (k, v) in &n.detail {
+            out.push_str(&format!("{pad}    {k}: {}\n", v.replace('\n', " ")));
+        }
+        for c in &n.children {
+            walk(c, depth + 1, out);
+        }
+    }
+    let mut s = String::new();
+    walk(n, 0, &mut s);
+    s
+}
+
+/// Draws a plan as an indented tree with cost bars; full scans and other costly steps are marked.
+/// At the root: a summary line and a button that copies the plan as text. Steps with steps under
+/// them fold (click the arrow).
 pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
-    let warn = Color32::from_rgb(0xd2, 0x99, 0x22);
+    let id = ui.scope_id().with("plan-tree");
+    if depth == 0 {
+        let (steps, scans, notes) = plan_stats(n);
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            let mut parts = vec![crate::i18n::tf(format!("{steps} bước"))];
+            if scans > 0 {
+                parts.push(crate::i18n::tf(format!("{scans} lần quét toàn bảng")));
+            }
+            if notes > 0 {
+                parts.push(crate::i18n::tf(format!("{notes} điểm cần xem")));
+            }
+            let s = parts.join(" · ");
+            ui.label(RichText::new(s).size(12.0).color(if scans > 0 { crate::kit::warn_text(p) } else { p.fg2 }));
+            if crate::kit::btn(ui, p, "copy", crate::i18n::t("Sao chép kế hoạch")).on_hover_text(crate::i18n::t("Kế hoạch dạng văn bản thụt lề, kèm chi tiết từng bước")).clicked() {
+                ui.ctx().copy_text(plan_text(n));
+                crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kế hoạch"));
+            }
+        });
+        if n.children.is_empty() && n.detail.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(crate::i18n::t("Máy chủ không trả bước nào cho câu lệnh này")).color(p.fg2));
+            return;
+        }
+        ui.add_space(4.0);
+    }
+    plan_node(ui, p, n, depth, id);
+}
+
+fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egui::Id) {
+    let warn = crate::kit::warn_text(p);
+    let open_id = id.with("open");
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(true);
     ui.horizontal(|ui| {
+        ui.set_min_height(22.0);
         ui.add_space(depth as f32 * 18.0);
+        if n.children.is_empty() {
+            ui.add_space(16.0);
+        } else {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
+            crate::icons::paint(ui, r, if open { "chevron-down" } else { "chevron-right" }, 12.0, if resp.hovered() { p.fg } else { p.fg3 });
+            if resp.on_hover_text(if open { crate::i18n::t("Thu gọn") } else { crate::i18n::t("Mở rộng") }).clicked() {
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+            }
+        }
         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, if n.warn { warn } else { p.accent });
         ui.label(RichText::new(&n.title).family(crate::theme::semibold()).color(p.fg));
+        if !open {
+            let hidden = plan_stats(n).0;
+            ui.label(RichText::new(crate::i18n::tf(format!("(+{hidden} bước)"))).size(11.5).color(p.fg3));
+        }
         if n.warn {
             ui.label(RichText::new(crate::i18n::t("⚠ quét toàn bảng")).size(11.5).color(warn)).on_hover_text(crate::i18n::t("Đọc mọi dòng của bảng: cân nhắc thêm index cho điều kiện lọc / join"));
         }
+        for &note in &n.notes {
+            ui.label(RichText::new(crate::i18n::t(note)).size(11.5).color(warn));
+        }
         if n.weight > 0.0 {
-            let (b, _) = ui.allocate_exact_size(egui::vec2(80.0, 8.0), egui::Sense::hover());
+            let w = n.weight.clamp(0.0, 1.0);
+            let (b, resp) = ui.allocate_exact_size(egui::vec2(80.0, 8.0), egui::Sense::hover());
             ui.painter().rect_filled(b, 3.0, p.bg3);
-            ui.painter().rect_filled(egui::Rect::from_min_size(b.min, egui::vec2(80.0 * n.weight.clamp(0.0, 1.0), 8.0)), 3.0, if n.weight > 0.6 { warn } else { p.accent });
+            ui.painter().rect_filled(egui::Rect::from_min_size(b.min, egui::vec2(80.0 * w, 8.0)), 3.0, if w > 0.5 { warn } else { p.accent });
+            resp.on_hover_text(crate::i18n::t("Phần chi phí của riêng bước này (không tính các bước con)"));
+            ui.label(RichText::new(format!("{:.0}%", w * 100.0)).size(11.0).color(p.fg3));
         }
     });
     if !n.detail.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(depth as f32 * 18.0 + 18.0);
+            ui.add_space(depth as f32 * 18.0 + 26.0);
             for (k, v) in &n.detail {
-                ui.label(RichText::new(format!("{k}: {v}")).size(11.5).monospace().color(p.fg2));
+                // A long condition is cut; the whole of it shows on hover (and in the copied plan).
+                let line = format!("{k}: {}", v.replace('\n', " "));
+                let short: String = if line.chars().count() > 140 { line.chars().take(139).chain(['…']).collect() } else { line.clone() };
+                let r = ui.label(RichText::new(&short).size(11.5).monospace().color(p.fg2));
+                if short != line {
+                    r.on_hover_text(&line);
+                }
                 ui.add_space(6.0);
             }
         });
     }
-    for c in &n.children {
-        plan_ui(ui, p, c, depth + 1);
+    if open {
+        for (k, c) in n.children.iter().enumerate() {
+            plan_node(ui, p, c, depth + 1, id.with(k));
+        }
     }
 }
 
@@ -2812,5 +3293,189 @@ mod tests {
         let a = aliases("select * from orders o join shop.users as u on u.id = o.uid");
         assert_eq!(a.get("o").map(String::as_str), Some("orders"));
         assert_eq!(a.get("u").map(String::as_str), Some("users"));
+    }
+
+    /// The tokens a formatter must keep: words without case, the rest exactly.
+    fn norm(s: &str) -> Vec<String> {
+        tokens(s)
+            .into_iter()
+            .map(|t| match t {
+                Tok::Word(w) => format!("w:{}", w.to_lowercase()),
+                Tok::Str(s) => format!("s:{s}"),
+                Tok::Comment(s) => format!("c:{s}"),
+                Tok::Punct(c) => format!("p:{c}"),
+                Tok::Op(o) => format!("o:{o}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn formatter_keeps_strings_and_names() {
+        // A doubled quote stays inside its string (was split into 'it' 's').
+        assert_eq!(format_sql("select 'it''s' from t"), "SELECT\n  'it''s'\nFROM t\n");
+        assert_eq!(format_sql("select \"a\"\"b\" from t"), "SELECT\n  \"a\"\"b\"\nFROM t\n");
+        // E'…', N'…', X'…' stay one token: a space would change what they are.
+        assert_eq!(format_sql("select E'a\\'b' as x, N'Hà' as y, x'0F'"), "SELECT\n  E'a\\'b' AS x,\n  N'Hà' AS y,\n  x'0F'\n");
+        // PostgreSQL bodies are verbatim.
+        let f = format_sql("create function f() returns int as $$ begin return 1; end $$ language sql");
+        assert!(f.contains("$$ begin return 1; end $$"), "{f}");
+        assert!(format_sql("select $body$ a;  b $body$, $1").contains("$body$ a;  b $body$"));
+        // SQL Server names and array subscripts.
+        assert_eq!(format_sql("select [my col] from [dbo].[t]"), "SELECT\n  [my col]\nFROM [dbo].[t]\n");
+        assert_eq!(format_sql("select arr[1] from t"), "SELECT\n  arr[1]\nFROM t\n");
+        assert_eq!(format_sql("select \"s\".\"t\".x from \"s\".\"t\""), "SELECT\n  \"s\".\"t\".x\nFROM \"s\".\"t\"\n");
+        // Casts, exponents and signs stay together.
+        assert_eq!(format_sql("select x::int, 1e-5, 2.5E+3 from t"), "SELECT\n  x::INT,\n  1e-5,\n  2.5E+3\nFROM t\n");
+        assert_eq!(format_sql("select * from t where a = -1 and b = - 2"), "SELECT\n  *\nFROM t\nWHERE a = -1\n  AND b = -2\n");
+        assert_eq!(format_sql("select 5 - -3"), "SELECT\n  5 - -3\n");
+        // A sign before a negative number never becomes a `--` comment.
+        assert_eq!(format_sql("select - -3"), "SELECT\n  - -3\n");
+        // `#` (MySQL comment): the rest of its line stays as it is, then a new line.
+        assert_eq!(format_sql("select 1 # note\nfrom t"), "SELECT\n  1 # note\nFROM t\n");
+        assert_eq!(format_sql("select a # c\n, b from t"), "SELECT\n  a # c\n,\n  b\nFROM t\n");
+        // Table names that read like keywords keep their case.
+        assert_eq!(format_sql("select * from date d"), "SELECT\n  *\nFROM date d\n");
+        assert_eq!(format_sql("insert into Text values (1)"), "INSERT INTO Text\nVALUES (1)\n");
+        assert_eq!(format_sql("create table if not exists t (a int)"), "CREATE TABLE IF NOT EXISTS t(a INT)\n");
+        // Unclosed string / comment: kept to the end.
+        assert_eq!(format_sql("select 'abc"), "SELECT\n  'abc\n");
+        assert_eq!(format_sql("select 1 /* open"), "SELECT\n  1 /* open\n");
+        assert_eq!(format_sql(""), "\n");
+    }
+
+    #[test]
+    fn formatter_changes_only_layout() {
+        let samples = [
+            "select a, b, count(*) from orders o left join users u on u.id = o.user_id where a = 1 and b in (1,2) group by a order by b desc limit 10",
+            "select 'it''s; -- not a comment' as x, \"q\"\"q\" from t where y = 'a\\'b' -- trailing\nand z = 1",
+            "select x::text, a->>'k', b #>> '{a,b}' from t",
+            "SELECT * FROM t WHERE a=-1 OR b<>2 AND c>=-0.5e-3",
+            "update t set a = a - -1, b = 'x' where id in (select id from u where v between 1 and 2)",
+            "with x as (select 1 as n) select n from x union all select 2",
+            "select [a]]b], `c``d` from `db`.`t` /* c */ where e = N'é'",
+            "do $$ begin perform 1; end $$; select 1;",
+            "select 1--x\n, 2",
+            "select a-- b\n-c from t",
+            "select 'Hà Nội', \"Đơn\" from \"Khách hàng\"",
+        ];
+        for s in samples {
+            let f = format_sql(s);
+            assert_eq!(norm(&f), norm(s), "{s}\n=>\n{f}");
+            // Formatting twice gives the same text.
+            assert_eq!(format_sql(&f), f, "{s}");
+        }
+    }
+
+    #[test]
+    fn completion_context() {
+        let c = |s: &str| s.chars().collect::<Vec<char>>();
+        assert!(in_text_or_comment(&c("select 'abc"), 11));
+        assert!(!in_text_or_comment(&c("select 'a' x"), 11));
+        assert!(in_text_or_comment(&c("select 'it''s"), 13));
+        assert!(in_text_or_comment(&c("-- sel"), 6));
+        assert!(!in_text_or_comment(&c("a -- c\nsel"), 10));
+        assert!(!in_text_or_comment(&c("/* x */ se"), 10));
+        assert!(in_text_or_comment(&c("/* x"), 4));
+        // Double quotes hold names (and JSON keys): code, and a `'` inside them opens nothing.
+        assert!(!in_text_or_comment(&c("{\"it's\": \"ti"), 12));
+        assert!(!in_text_or_comment(&c("select \"Us"), 10));
+        assert_eq!(owner_before(&c("u."), 1).as_deref(), Some("u"));
+        assert_eq!(owner_before(&c("x \"Khách Hàng\"."), 14).as_deref(), Some("khách hàng"));
+        assert_eq!(owner_before(&c("[dbo].[T]."), 9).as_deref(), Some("t"));
+        assert_eq!(owner_before(&c(" ."), 1), None);
+        assert_eq!(owner_before(&c("."), 0), None);
+    }
+
+    #[test]
+    fn completion_items() {
+        let tables = vec![json!({"table":{"name":"users"},"columns":[{"name":"id"},{"name":"user_name"},{"name":"email"}]}), json!({"table":{"name":"Khách Hàng"},"columns":[{"name":"mã"}]})];
+        let words = completion_words(&tables);
+        let at = |s: &str, force: bool| {
+            let c: Vec<char> = s.chars().collect();
+            let (st, items) = completions(&c, c.len(), &tables, &words, force);
+            (st, items.into_iter().map(|(w, _)| w).collect::<Vec<_>>())
+        };
+        let (st, items) = at("select us", false);
+        assert_eq!(st, 7);
+        assert_eq!(&items[..2], &["users", "user_name"]);
+        // Keywords come after names ("USING").
+        assert!(items.iter().position(|w| w == "USING") > items.iter().position(|w| w == "user_name"));
+        // Not in strings or comments, not for numbers, nothing for an empty word unless asked.
+        assert!(at("select 'us", false).1.is_empty());
+        assert!(at("-- us", false).1.is_empty());
+        assert!(at("select 1", false).1.is_empty());
+        assert!(at("select ", false).1.is_empty());
+        assert_eq!(at("select ", true).1.first().map(String::as_str), Some("users"));
+        // `alias.`: the columns in table order, through `AS`, commas and quoted names.
+        assert_eq!(at("select * from users u where u.", false).1, vec!["id", "user_name", "email"]);
+        assert_eq!(at("select * from a x, users as y where y.e", false).1, vec!["email"]);
+        assert_eq!(at("select * from \"Khách Hàng\" k where k.", false).1, vec!["mã"]);
+        assert_eq!(at("select \"Khách Hàng\".", false).1, vec!["mã"]);
+        // A part of a name: `name` finds user_name (after names that start with it).
+        assert!(at("select nam", false).1.contains(&"user_name".to_string()));
+        // An Elasticsearch field path is matched whole.
+        let es = vec![("title".to_string(), "column"), ("title.keyword".to_string(), "column")];
+        let c: Vec<char> = "{\"match\": {\"title.k".chars().collect();
+        let (st, items) = completions(&c, c.len(), &[], &es, false);
+        assert_eq!((st, items), (12, vec![("title.keyword".to_string(), "column")]));
+        // suggest: prefix first, then parts; never the word itself; nothing twice; capped.
+        let pool = vec![("user_name".to_string(), "column"), ("names".to_string(), "table"), ("NAME".to_string(), "keyword"), ("names".to_string(), "column")];
+        assert_eq!(suggest(&pool, "na", false, 10).into_iter().map(|x| x.0).collect::<Vec<_>>(), vec!["names", "NAME", "user_name"]);
+        assert!(suggest(&pool, "name", false, 10).iter().all(|x| x.0 != "NAME"));
+        assert_eq!(suggest(&pool, "", true, 2).len(), 2);
+    }
+
+    #[test]
+    fn alias_lists_and_quotes() {
+        let a = aliases("select * from \"app\".\"Users\" u join shop.orders as o on 1=1, items i -- from fake f\nwhere x in (select 1 from logs l)");
+        assert_eq!(a.get("u").map(String::as_str), Some("Users"));
+        assert_eq!(a.get("o").map(String::as_str), Some("orders"));
+        assert_eq!(a.get("l").map(String::as_str), Some("logs"));
+        assert_eq!(a.get("f"), None);
+        let b = aliases("select * from a x, b y where 1");
+        assert_eq!((b.get("x").map(String::as_str), b.get("y").map(String::as_str)), (Some("a"), Some("b")));
+        // A keyword after the name is no alias.
+        assert_eq!(aliases("select * from t where a").get("where"), None);
+        assert_eq!(aliases("delete from `my db`.`t``x` z").get("z").map(String::as_str), Some("t`x"));
+        assert!(aliases("select * from").is_empty());
+    }
+
+    #[test]
+    fn plan_costs_and_text() {
+        // PostgreSQL: each step's own share (the join's cost includes the scan under it).
+        let pg = json!({"columns":[{"name":"QUERY PLAN"}],"rows":[[[{"Plan":{"Node Type":"Hash Join","Total Cost":10.0,"Plans":[{"Node Type":"Seq Scan","Relation Name":"t","Alias":"x","Total Cost":4.0,"Filter":"(a = 1)"}]}}]]]});
+        let p = parse_plan("postgres", &pg).unwrap();
+        assert!((p.weight - 0.6).abs() < 1e-6 && (p.children[0].weight - 0.4).abs() < 1e-6);
+        assert_eq!(plan_stats(&p), (1, 1, 0));
+        let text = plan_text(&p);
+        assert!(text.starts_with("Hash Join  [60%]\n    Total Cost: 10.0\n"), "{text}");
+        assert!(text.contains("\n  Seq Scan on t x  [40%]  "), "{text}");
+        assert!(text.contains("\n      Filter: (a = 1)\n"), "{text}");
+        // A Limit costs less than its input: no negative share.
+        let lim = json!({"rows":[[[{"Plan":{"Node Type":"Limit","Total Cost":1.0,"Plans":[{"Node Type":"Index Scan","Total Cost":50.0}]}}]]]});
+        assert_eq!(parse_plan("postgres", &lim).unwrap().weight, 0.0);
+        assert!(parse_plan("postgres", &json!({"rows":[[[{}]]]})).is_none());
+        // MySQL: tables of a nested loop by the difference of their prefix costs; sorts noted.
+        let my = json!({"query_block":{"cost_info":{"query_cost":"10.0"},"ordering_operation":{"using_filesort":true,"nested_loop":[{"table":{"table_name":"a","access_type":"ref","cost_info":{"prefix_cost":"4.0"}}},{"table":{"table_name":"b","access_type":"ALL","cost_info":{"prefix_cost":"10.0"}}}]}}});
+        let set = json!({"rows":[[my.to_string()]]});
+        let p = parse_plan("mysql", &set).unwrap();
+        assert_eq!(p.weight, 0.0);
+        let order = &p.children[0];
+        assert_eq!(order.notes, vec![NOTE_SORT]);
+        let nl = &order.children[0];
+        assert_eq!(nl.title, "nested loop");
+        assert!((nl.children[0].weight - 0.4).abs() < 1e-6 && (nl.children[1].weight - 0.6).abs() < 1e-6);
+        assert_eq!(plan_stats(&p), (4, 1, 1));
+        assert!(parse_plan("mysql", &json!({"rows":[["{}"]]})).is_none());
+        // SQLite: a row that is its own parent, a loop and text ids do not hang; temp B-trees noted.
+        let cols = json!([{"name":"id"},{"name":"parent"},{"name":"notused"},{"name":"detail"}]);
+        let p = parse_plan("sqlite", &json!({"columns": cols, "rows":[[0,0,0,"SCAN self"],["2","0",0,"SCAN t"],[3,2,0,"USE TEMP B-TREE FOR ORDER BY"],[2,3,0,"loop"],[5,0,0,"SCAN CONSTANT ROW"]]})).unwrap();
+        assert_eq!(p.children.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), vec!["SCAN t", "SCAN CONSTANT ROW"]);
+        assert!(p.children[0].warn && !p.children[1].warn);
+        assert_eq!(p.children[0].children[0].notes, vec![NOTE_SORT]);
+        // The row that leads back up the loop is not walked again.
+        assert!(p.children[0].children[0].children.is_empty());
+        // An empty plan: no steps.
+        assert_eq!(plan_stats(&parse_plan("sqlite", &json!({"columns": cols, "rows": []})).unwrap()), (0, 0, 0));
     }
 }
