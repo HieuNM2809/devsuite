@@ -476,6 +476,20 @@ pub fn parse_number(s: &str) -> Option<f64> {
     norm.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A value field: a number as people type it (`parse_number`), or else an arithmetic expression
+/// the calculator reads ("1920 / 3", "2 ** 10", "(5 + 3) * 1.5"). None when neither works or the
+/// result is not finite.
+pub fn read_value(s: &str) -> Option<f64> {
+    if let Some(v) = parse_number(s) {
+        return Some(v);
+    }
+    // Only something that looks like arithmetic: a bare word is not tried.
+    if !s.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    crate::tb_calc::engine::eval(s, None).ok().map(|v| v.as_f64()).filter(|v| v.is_finite())
+}
+
 /// How the integer part of a number is grouped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
@@ -510,11 +524,6 @@ impl Group {
     }
 }
 
-/// `x` rounded to `n` significant digits (removes binary noise like 0.30000000000000004).
-fn round_sig(x: f64, n: usize) -> f64 {
-    format!("{:.*e}", n.saturating_sub(1), x).parse().unwrap_or(x)
-}
-
 fn trim_zeros(s: &str) -> &str {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
 }
@@ -542,10 +551,11 @@ pub fn fmt_num(x: f64, dp: usize, group: Group) -> String {
     if !(1e-6..1e15).contains(&a) {
         return sci(x, (dp + 1).clamp(4, 12));
     }
-    let x = round_sig(x, 15);
     let lead = a.log10().floor() as i32;
     let dec = if lead < 0 { (dp as i32).max(-lead + 3) } else { dp as i32 }.clamp(0, 15) as usize;
-    let s = format!("{:.*}", dec, x);
+    // Rounded half away from zero on 15 significant digits: no binary noise like
+    // 0.30000000000000004, and 2.5 with no decimals is 3 (plain `{:.0}` gives 2).
+    let s = crate::tb_calc::engine::fixed_dp(x, dec);
     let s = trim_zeros(&s);
     let (sign, s) = match s.strip_prefix('-') {
         Some(r) => ("-", r),
@@ -579,10 +589,12 @@ pub fn fmt_duration(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "—".into();
     }
-    if secs < 1.0 {
+    // The cut-offs sit where the 2-decimal text would round up to the next unit ("1,000 ms",
+    // "60 s").
+    if secs < 0.999_995 {
         return format!("{} ms", fmt_num(secs * 1000.0, 2, Group::Comma));
     }
-    if secs < 60.0 {
+    if secs < 59.995 {
         return format!("{} s", fmt_num(secs, 2, Group::Comma));
     }
     let total = secs.round() as u64;
@@ -868,7 +880,7 @@ pub struct Pin {
 impl Pin {
     /// The value converted, or None when the text is not a number.
     pub fn result(&self, css: &CssCtx) -> Option<f64> {
-        parse_number(&self.text).map(|v| convert(self.cat, self.from, self.to, v, css)).filter(|x| x.is_finite())
+        read_value(&self.text).map(|v| convert(self.cat, self.from, self.to, v, css)).filter(|x| x.is_finite())
     }
 
     fn same(&self, o: &Pin) -> bool {
@@ -1453,7 +1465,7 @@ impl State {
                     ui.label(RichText::new(t(cat.name())).family(crate::theme::semibold()).size(16.0).color(p.fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let src = self.src.get(&cat).cloned();
-                        if let Some(v) = src.as_ref().and_then(|s| parse_number(&s.text).map(|v| (s.unit, v))) {
+                        if let Some(v) = src.as_ref().and_then(|s| read_value(&s.text).map(|v| (s.unit, v))) {
                             if kit::btn(ui, p, "copy", t("Sao chép bảng")).on_hover_text(t("Sao chép giá trị ở mọi đơn vị (dạng TSV, dán được vào bảng tính)")).clicked() {
                                 let rows = all_rows(cat, v.0, v.1, &self.css);
                                 ui.ctx().copy_text(rows_tsv(cat, &rows, self.dp, |n| t(n).to_string()));
@@ -1518,7 +1530,7 @@ impl State {
         let cat = self.cat;
         let units = cat.units();
         let src = self.src.get(&cat).cloned().unwrap_or(Source { unit: 0, text: String::new() });
-        let src_value = parse_number(&src.text);
+        let src_value = read_value(&src.text);
         let bad = !src.text.trim().is_empty() && src_value.is_none();
         let base = src_value.map(|v| to_base(cat, src.unit, v, &self.css));
         let focus_row = self.focus_row.take();
@@ -1593,7 +1605,7 @@ impl State {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "alert", 14.0, kit::RED);
-                ui.label(RichText::new(t("Không đọc được số. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3")).size(12.0).color(p.fg2));
+                ui.label(RichText::new(t("Không đọc được số hay biểu thức. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3, 1920 / 3")).size(12.0).color(p.fg2));
             });
         } else if src_value.is_some_and(|v| below_absolute_zero(cat, src.unit, v, &self.css)) {
             ui.add_space(6.0);
@@ -1704,11 +1716,11 @@ impl State {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t("Tải")).size(12.0).color(p.fg2));
-            let bad = parse_number(&self.dl_size).is_none() && !self.dl_size.trim().is_empty();
+            let bad = read_value(&self.dl_size).is_none() && !self.dl_size.trim().is_empty();
             changed |= field(ui, p, "tbu-dl-size", &mut self.dl_size, 90.0, "4", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-size-unit", Cat::Data, &mut self.dl_size_unit);
             ui.label(RichText::new(t("ở tốc độ")).size(12.0).color(p.fg2));
-            let bad = parse_number(&self.dl_rate).is_none() && !self.dl_rate.trim().is_empty();
+            let bad = read_value(&self.dl_rate).is_none() && !self.dl_rate.trim().is_empty();
             changed |= field(ui, p, "tbu-dl-rate", &mut self.dl_rate, 90.0, "100", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-rate-unit", Cat::Rate, &mut self.dl_rate_unit);
         });
@@ -1716,8 +1728,8 @@ impl State {
             self.touch();
         }
         ui.add_space(8.0);
-        let size = parse_number(&self.dl_size);
-        let rate = parse_number(&self.dl_rate);
+        let size = read_value(&self.dl_size);
+        let rate = read_value(&self.dl_rate);
         match (size, rate) {
             (Some(s), Some(r)) if r > 0.0 && s >= 0.0 => {
                 let secs = download_secs(to_base(Cat::Data, self.dl_size_unit, s, &self.css), to_base(Cat::Rate, self.dl_rate_unit, r, &self.css));
@@ -1976,6 +1988,33 @@ mod tests {
         assert_eq!(fmt_duration(93_784.0), "1 d 2 h 3 min");
         assert_eq!(fmt_duration(86400.0 * 2.0 + 5.0), "2 d");
         assert_eq!(fmt_duration(f64::INFINITY), "—");
+        // Just under a unit: shown in the next one, not as "60 s" or "1,000 ms".
+        assert_eq!(fmt_duration(59.996), "1 min");
+        assert_eq!(fmt_duration(0.999_996), "1 s");
+        assert_eq!(fmt_duration(59.99), "59.99 s");
+    }
+
+    #[test]
+    fn rounding_and_expressions() {
+        // Half away from zero, like people round (Rust's `{:.0}` turns 2.5 into 2).
+        assert_eq!(fmt_num(2.5, 0, Group::Comma), "3");
+        assert_eq!(fmt_num(-2.5, 0, Group::Comma), "-3");
+        assert_eq!(fmt_num(1.005, 2, Group::Comma), "1.01");
+        assert_eq!(fmt_num(1234.5, 0, Group::Comma), "1,235");
+        assert_eq!(fmt_num(0.99999999, 2, Group::Comma), "1");
+        assert_eq!(fmt_num(-0.00049, 0, Group::Comma), "-0.00049");
+        // A value field takes a number first, then arithmetic.
+        assert_eq!(read_value("1,234.5"), Some(1234.5));
+        assert_eq!(read_value("1,5"), Some(1.5));
+        assert_eq!(read_value("1920 / 3"), Some(640.0));
+        assert_eq!(read_value("2 ** 10"), Some(1024.0));
+        assert_eq!(read_value("(5 + 3) * 1.5"), Some(12.0));
+        assert_eq!(read_value("1 / 0"), None);
+        assert_eq!(read_value("pi"), None);
+        assert_eq!(read_value("1 +"), None);
+        assert_eq!(read_value(""), None);
+        let pin = Pin { cat: Cat::Length, from: idx(Cat::Length, "km"), to: idx(Cat::Length, "m"), text: "1.5 * 2".into() };
+        assert_eq!(pin.result(&css()), Some(3000.0));
     }
 
     fn q(s: &str) -> Quick {
