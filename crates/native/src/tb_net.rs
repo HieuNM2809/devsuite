@@ -58,7 +58,10 @@ pub fn parse_ip(s: &str) -> Result<IpAddr, String> {
     if s.is_empty() {
         return Err(t("Thiếu địa chỉ IP").to_string());
     }
-    s.parse::<IpAddr>().map_err(|_| tf(format!("'{s}' không phải địa chỉ IPv4 hay IPv6 hợp lệ")))
+    s.parse::<IpAddr>().map_err(|_| {
+        let s = clip(s, 60);
+        tf(format!("'{s}' không phải địa chỉ IPv4 hay IPv6 hợp lệ"))
+    })
 }
 
 /// "10" / "172.16" before a "/": the missing octets are zero (10/8 is 10.0.0.0/8).
@@ -82,6 +85,16 @@ pub fn mask_to_prefix(m: Ipv4Addr) -> Result<u8, String> {
         if (!v).count_ones() == (!v).leading_ones() {
             return Err(tf(format!("{m} giống wildcard mask; mặt nạ mạng là {}", Ipv4Addr::from(!v))));
         }
+        return Err(tf(format!("Mặt nạ {m} không liên tục (các bit 1 phải liền nhau)")));
+    }
+    Ok(ones as u8)
+}
+
+/// The prefix length of an IPv6 mask written as an address ("ffff:ffff::" is 32).
+pub fn mask_to_prefix_v6(m: Ipv6Addr) -> Result<u8, String> {
+    let v = u128::from(m);
+    let ones = v.leading_ones();
+    if v.count_ones() != ones {
         return Err(tf(format!("Mặt nạ {m} không liên tục (các bit 1 phải liền nhau)")));
     }
     Ok(ones as u8)
@@ -121,7 +134,13 @@ pub fn parse_net(s: &str) -> Result<Net, String> {
                 n as u8
             } else if let (true, Ok(m)) = (addr.is_ipv4(), b.parse::<Ipv4Addr>()) {
                 mask_to_prefix(m)?
+            } else if let (true, Ok(m)) = (addr.is_ipv6(), b.parse::<Ipv6Addr>()) {
+                mask_to_prefix_v6(m)?
+            } else if !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) {
+                // Digits that do not fit a u32 ("/99999999999").
+                return Err(tf(format!("Độ dài tiền tố phải từ 0 đến {w}")));
             } else {
+                let b = clip(b, 40);
                 return Err(tf(format!("'{b}' không phải độ dài tiền tố hay mặt nạ mạng")));
             }
         }
@@ -226,6 +245,69 @@ impl Net {
         let d = (new_prefix - self.prefix) as u32;
         if d >= 128 { None } else { Some(1u128 << d) }
     }
+
+    /// The network of the same size just before (`up` false) or after (`up` true) this one, or
+    /// None past the first / last address (and for /0, which has no neighbours).
+    pub fn neighbor(&self, up: bool) -> Option<Net> {
+        let hb = self.host_bits() as u32;
+        if hb >= self.width() as u32 {
+            return None;
+        }
+        let size = 1u128 << hb;
+        let base = ip_to_u128(self.network());
+        let next = if up {
+            let n = base.checked_add(size)?;
+            if n > self.full() {
+                return None;
+            }
+            n
+        } else {
+            base.checked_sub(size)?
+        };
+        Some(Net { addr: u128_to_ip(next, self.v6()), prefix: self.prefix })
+    }
+}
+
+/// What an IPv6 address carries inside it: the IPv4 address of an IPv4-mapped, NAT64, 6to4 or
+/// Teredo address, and the MAC address of a modified EUI-64 interface ID. Rows are (label, value);
+/// the labels go through `t` when shown.
+pub fn v6_embedded(a: Ipv6Addr) -> Vec<(&'static str, String)> {
+    let v = u128::from(a);
+    let o = a.octets();
+    let v4_at = |i: usize| Ipv4Addr::new(o[i], o[i + 1], o[i + 2], o[i + 3]);
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    if in_v6(v, 0xffff_0000_0000, 96) {
+        out.push(("IPv4 bên trong (IPv4-mapped)", v4_at(12).to_string()));
+        return out;
+    }
+    if in_v6(v, 0x0064_ff9b << 96, 96) {
+        out.push(("IPv4 bên trong (NAT64)", v4_at(12).to_string()));
+        return out;
+    }
+    if in_v6(v, 0x2002 << 112, 16) {
+        out.push(("IPv4 bên trong (6to4)", v4_at(2).to_string()));
+    } else if in_v6(v, 0x2001_0000 << 96, 32) {
+        // Teredo (RFC 4380): server at bits 32-63, flags, then the client's port and IPv4
+        // address, both with every bit flipped.
+        let port = !u16::from_be_bytes([o[10], o[11]]);
+        let client = Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]);
+        out.push(("Máy chủ Teredo", v4_at(4).to_string()));
+        out.push(("Máy khách Teredo (IP:cổng sau NAT)", format!("{client}:{port}")));
+        return out;
+    }
+    // Modified EUI-64: the interface ID is the MAC with ff:fe in the middle and the U/L bit flipped.
+    if o[11] == 0xff && o[12] == 0xfe {
+        let mac = [o[8] ^ 0x02, o[9], o[10], o[13], o[14], o[15]];
+        out.push(("MAC (từ EUI-64)", mac.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")));
+    }
+    out
+}
+
+/// The IPv6 forms of an IPv4 address: IPv4-mapped and its 6to4 /48 prefix.
+pub fn v4_as_v6(a: Ipv4Addr) -> (String, String) {
+    let o = a.octets();
+    let six = Ipv6Addr::new(0x2002, u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([o[2], o[3]]), 0, 0, 0, 0, 0);
+    (format!("::ffff:{a}"), format!("{six}/48"))
 }
 
 /// Reads the split field: "4" (four subnets, rounded up to a power of two) or "/26" (subnets of
@@ -269,6 +351,9 @@ pub enum Class {
     UniqueLocal,
     Mapped,
     Nat64,
+    SixToFour,
+    Teredo,
+    Discard,
 }
 
 impl Class {
@@ -288,6 +373,9 @@ impl Class {
             Class::UniqueLocal => t("Unique local (ULA, riêng)"),
             Class::Mapped => t("IPv4-mapped"),
             Class::Nat64 => t("NAT64"),
+            Class::SixToFour => t("6to4 (IPv6 qua IPv4)"),
+            Class::Teredo => t("Teredo (IPv6 qua UDP / NAT)"),
+            Class::Discard => t("Discard (RFC 6666, bị bỏ đi)"),
         }
     }
 
@@ -330,7 +418,7 @@ pub fn classify(ip: IpAddr) -> Class {
                 Class::Benchmark
             } else if in_v4(v, [224, 0, 0, 0], 4) {
                 Class::Multicast
-            } else if in_v4(v, [240, 0, 0, 0], 4) || in_v4(v, [192, 0, 0, 0], 24) {
+            } else if in_v4(v, [240, 0, 0, 0], 4) || in_v4(v, [192, 0, 0, 0], 24) || in_v4(v, [192, 88, 99, 0], 24) {
                 Class::Reserved
             } else {
                 Class::Public
@@ -352,8 +440,17 @@ pub fn classify(ip: IpAddr) -> Class {
                 Class::UniqueLocal
             } else if in_v6(v, 0xff00 << 112, 8) {
                 Class::Multicast
-            } else if in_v6(v, 0x2001_0db8 << 96, 32) {
+            } else if in_v6(v, 0x0100 << 112, 64) {
+                Class::Discard
+            } else if in_v6(v, 0x2001_0db8 << 96, 32) || in_v6(v, 0x3fff << 112, 20) {
+                // 2001:db8::/32 and, since RFC 9637, 3fff::/20.
                 Class::Documentation
+            } else if in_v6(v, 0x2001_0002 << 96, 48) {
+                Class::Benchmark
+            } else if in_v6(v, 0x2001_0000 << 96, 32) {
+                Class::Teredo
+            } else if in_v6(v, 0x2002 << 112, 16) {
+                Class::SixToFour
             } else if in_v6(v, 0x2000 << 112, 3) {
                 Class::Public
             } else {
@@ -384,13 +481,23 @@ pub fn group_digits(n: u128) -> String {
     out
 }
 
-/// A count of addresses: the digits, and "2^n" for big IPv6 counts.
+/// 2^128, which does not fit in a u128.
+const TWO_POW_128: &str = "340,282,366,920,938,463,463,374,607,431,768,211,456";
+
+/// A count of addresses: the digits, with "2^n = " in front when the count is exactly 2^bits and
+/// big (32 bits or more). The usable hosts of 0.0.0.0/0 are 2^32 - 2, not 2^32, so they get only
+/// the digits.
 pub fn fmt_count(n: Option<u128>, bits: u8) -> String {
     match n {
-        None => "2^128".into(),
-        Some(v) if bits >= 32 => format!("2^{bits} = {}", group_digits(v)),
+        None => format!("2^128 = {TWO_POW_128}"),
+        Some(v) if bits >= 32 && bits < 128 && v == 1u128 << bits => format!("2^{bits} = {}", group_digits(v)),
         Some(v) => group_digits(v),
     }
+}
+
+/// Cuts what the user typed for an error message ("abc…"), so a pasted page does not fill the view.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
 
 /// An IPv6 address with every group written out: "2001:0db8:0000:…".
@@ -610,27 +717,39 @@ pub fn parse_net_list(text: &str) -> (Vec<Net>, Vec<String>) {
     let mut nets = Vec::new();
     let mut errs = Vec::new();
     for item in text.split(['\n', ',', ';']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
-        if let Some((a, b)) = item.split_once(" - ").or_else(|| item.split_once('–')).or_else(|| if item.contains('/') { None } else { item.split_once('-') }) {
-            match (parse_ip(a), parse_ip(b)) {
-                (Ok(x), Ok(y)) if x.is_ipv4() == y.is_ipv4() => {
-                    let (s, e) = (ip_to_u128(x), ip_to_u128(y));
-                    if s > e {
-                        errs.push(tf(format!("{item}: địa chỉ đầu lớn hơn địa chỉ cuối")));
-                    } else {
-                        nets.extend(range_to_cidrs(s, e, x.is_ipv6()));
-                    }
-                }
-                (Ok(_), Ok(_)) => errs.push(tf(format!("{item}: hai đầu khác họ địa chỉ (IPv4 / IPv6)"))),
-                (Err(e), _) | (_, Err(e)) => errs.push(format!("{item}: {e}")),
+        let shown = clip(item, 60);
+        if let Some(r) = parse_range(item) {
+            match r {
+                Ok(v) => nets.extend(v),
+                Err(e) => errs.push(format!("{shown}: {e}")),
             }
             continue;
         }
         match parse_net(item) {
             Ok(n) => nets.push(Net { addr: n.network(), prefix: n.prefix }),
-            Err(e) => errs.push(format!("{item}: {e}")),
+            Err(e) => errs.push(format!("{shown}: {e}")),
         }
     }
     (nets, errs)
+}
+
+/// Reads an address range, "10.0.0.1 - 10.0.0.9" (also with "–" or a bare "-"), as the fewest
+/// CIDR blocks covering it. None when `item` is not written as a range.
+pub fn parse_range(item: &str) -> Option<Result<Vec<Net>, String>> {
+    let item = item.trim();
+    let (a, b) = item.split_once(" - ").or_else(|| item.split_once('–')).or_else(|| if item.contains('/') { None } else { item.split_once('-') })?;
+    Some(match (parse_ip(a), parse_ip(b)) {
+        (Ok(x), Ok(y)) if x.is_ipv4() == y.is_ipv4() => {
+            let (s, e) = (ip_to_u128(x), ip_to_u128(y));
+            if s > e {
+                Err(t("Địa chỉ đầu lớn hơn địa chỉ cuối").to_string())
+            } else {
+                Ok(range_to_cidrs(s, e, x.is_ipv6()))
+            }
+        }
+        (Ok(_), Ok(_)) => Err(t("Hai đầu khác họ địa chỉ (IPv4 / IPv6)").to_string()),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    })
 }
 
 /// How many addresses `nets` cover, per family (IPv4, IPv6); None when it passes u128.
@@ -1444,6 +1563,11 @@ fn start_ports(ctx: &egui::Context, host: String, ports: Vec<u16>, timeout: Dura
             s.ip = Some(ip);
         }
         cx.request_repaint();
+        // Stopped while the name was being looked up: no connection is made.
+        if cn.load(Ordering::SeqCst) {
+            finish(&sh);
+            return;
+        }
         let next = Arc::new(AtomicUsize::new(0));
         let ports = Arc::new(ports);
         let workers: Vec<_> = (0..CONCURRENCY.min(ports.len()))
@@ -1591,12 +1715,17 @@ pub struct State {
     focus_once: bool,
     /// The merge list before "clear" or "replace with result", for undo.
     merge_undo: Option<String>,
+    /// The merge tab's result for the list as it was last read: (list, networks, errors, merged).
+    /// A pasted list of many thousand lines is parsed once, not on every frame.
+    merge_cache: Option<MergeCache>,
 }
+
+type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>)>);
 
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
-        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None }
+        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None, merge_cache: None }
     }
 }
 
@@ -1760,7 +1889,7 @@ impl State {
                             }
                         }
                     }
-                    crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+1…7: chuyển thẻ\nEnter trong ô nhập: chạy\nTra DNS và kiểm tra cổng chỉ chạy khi bạn bấm."));
+                    crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+1…7: chuyển thẻ\nEnter trong ô nhập: chạy\nEsc: huỷ tra DNS / dừng kiểm tra cổng\nAlt+↑ / Alt+↓: mạng liền trước / kế tiếp (thẻ IP / CIDR)\nTra DNS và kiểm tra cổng chỉ chạy khi bạn bấm."));
                 });
             });
             ui.add_space(3.0);
@@ -1830,7 +1959,7 @@ impl State {
             if self.focus_once {
                 r.request_focus();
             }
-            if r.lost_focus() && parse_net(&self.s.cidr).is_ok() {
+            if r.lost_focus() && (parse_net(&self.s.cidr).is_ok() || matches!(parse_range(&self.s.cidr), Some(Ok(_)))) {
                 push_recent(&mut self.s.recent_cidr, &self.s.cidr.clone());
             }
             if let Some(v) = recent_chips(ui, p, &self.s.recent_cidr) {
@@ -1842,7 +1971,9 @@ impl State {
             Ok(n) => n,
             Err(e) => {
                 if self.s.cidr.trim().is_empty() {
-                    kit::empty_state(ui, p, "globe", t("Máy tính IP / CIDR"), t("Nhập IPv4 hoặc IPv6, có tiền tố (/24) hoặc mặt nạ (255.255.255.0)."), |_| {});
+                    kit::empty_state(ui, p, "globe", t("Máy tính IP / CIDR"), t("Nhập IPv4 hoặc IPv6, có tiền tố (/24) hoặc mặt nạ (255.255.255.0), hoặc một khoảng \"đầu - cuối\"."), |_| {});
+                } else if let Some(r) = parse_range(&self.s.cidr) {
+                    self.range_ui(ui, p, ctx, r);
                 } else {
                     ui.horizontal(|ui| {
                         crate::icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min, egui::vec2(16.0, 16.0)), "alert", 16.0, red(p));
@@ -1853,6 +1984,16 @@ impl State {
                 return;
             }
         };
+
+        // Previous / next network of the same size: buttons and Alt+↑ / Alt+↓.
+        let (prev, next) = (net.neighbor(false), net.neighbor(true));
+        let mut nav: Option<Net> = None;
+        if let Some(n) = prev.filter(|_| ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))) {
+            nav = Some(n);
+        }
+        if let Some(n) = next.filter(|_| ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown))) {
+            nav = Some(n);
+        }
 
         // Details.
         card(ui, p, |ui| {
@@ -1866,6 +2007,18 @@ impl State {
                 };
                 egui::Frame::new().fill(col.gamma_multiply(0.15)).corner_radius(9).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
                     ui.label(RichText::new(label).size(11.5).color(col));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (n, icon, tip) in [(next, "arrow-down", t("Mạng kế tiếp cùng cỡ (Alt+↓)")), (prev, "arrow-up", t("Mạng liền trước cùng cỡ (Alt+↑)"))] {
+                        let r = ui.add_enabled_ui(n.is_some(), |ui| kit::icon_btn(ui, p, icon, tip)).inner;
+                        let r = match n {
+                            Some(n) => r.on_hover_text(n.cidr()),
+                            None => r.on_disabled_hover_text(t("Đã tới đầu hoặc cuối dải địa chỉ")),
+                        };
+                        if r.clicked() {
+                            nav = n;
+                        }
+                    }
                 });
             });
             if net.has_host_bits() {
@@ -1896,6 +2049,19 @@ impl State {
                 IpAddr::V6(a) => kv(ui, p, t("Viết đầy đủ"), &v6_expanded(a), None),
             }
             kv(ui, p, t("Tên PTR"), &ptr_name(net.addr), None);
+            match net.addr {
+                IpAddr::V6(a) => {
+                    for (label, value) in v6_embedded(a) {
+                        kv(ui, p, t(label), &value, None);
+                    }
+                }
+                IpAddr::V4(a) if net.prefix == 32 || net.addr != net.network() => {
+                    let (mapped, six) = v4_as_v6(a);
+                    kv(ui, p, t("Dạng IPv4-mapped"), &mapped, None);
+                    kv(ui, p, t("Tiền tố 6to4"), &six, None);
+                }
+                IpAddr::V4(_) => {}
+            }
             if !net.v6() && net.prefix == 31 {
                 hint(ui, p, t("/31: cả hai địa chỉ dùng được cho liên kết điểm-điểm (RFC 3021)."));
             }
@@ -1903,6 +2069,10 @@ impl State {
                 hint(ui, p, t("IPv6 không có broadcast: mọi địa chỉ trong mạng đều tính là host."));
             }
         });
+        if let Some(n) = nav {
+            self.s.cidr = n.cidr();
+            push_recent(&mut self.s.recent_cidr, &self.s.cidr.clone());
+        }
 
         // Bits.
         card(ui, p, |ui| {
@@ -2016,6 +2186,54 @@ impl State {
         });
     }
 
+    /// An address range typed in the CIDR field: the CIDR blocks that cover it exactly.
+    fn range_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: Result<Vec<Net>, String>) {
+        let blocks = match r {
+            Ok(v) => v,
+            Err(e) => {
+                ui.label(RichText::new(e).color(red(p)));
+                return;
+            }
+        };
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else { return };
+        let (lo, hi) = (first.network(), last.last());
+        let v6 = first.v6();
+        let total = address_total(&blocks, v6);
+        let mut pick: Option<String> = None;
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                title(ui, t("Khoảng địa chỉ"));
+                kit::badge(ui, p, if v6 { "IPv6" } else { "IPv4" });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
+                        copy(ctx, blocks.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
+                    }
+                });
+            });
+            kv(ui, p, t("Từ"), &lo.to_string(), None);
+            kv(ui, p, t("Đến"), &hi.to_string(), None);
+            let count = match total {
+                Some(c) => group_digits(c),
+                None => format!("2^128 = {TWO_POW_128}"),
+            };
+            kv(ui, p, t("Số địa chỉ"), &count, None);
+            hint(ui, p, &tf(format!("Cần {} khối CIDR để phủ đúng khoảng này. Bấm một khối để xem chi tiết.", blocks.len())));
+            egui::Grid::new("tb-net-range").striped(true).num_columns(2).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                for n in &blocks {
+                    let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để xem chi tiết"));
+                    if c.clicked() {
+                        pick = Some(n.cidr());
+                    }
+                    ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(c) = pick {
+            self.s.cidr = c;
+        }
+    }
+
     // ----- DNS -----
 
     fn start_dns(&mut self, ctx: &egui::Context) {
@@ -2043,9 +2261,20 @@ impl State {
                 if self.focus_once {
                     r.request_focus();
                 }
-                let go = ui.add_enabled(!busy && !self.s.dns_host.trim().is_empty(), kit::primary(t("Tra cứu"), p).min_size(egui::vec2(96.0, 30.0)));
-                if (go.clicked() || enter(ui, &r)) && !busy {
-                    self.start_dns(ctx);
+                if busy {
+                    // The system resolver cannot be interrupted: cancelling drops the pending
+                    // answer, and the worker thread ends on its own when the resolver returns.
+                    let stop = kit::btn(ui, p, "stop", t("Huỷ")).on_hover_text(t("Huỷ tra cứu (Esc)"));
+                    if stop.clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        self.dns_rx = None;
+                    }
+                } else {
+                    let empty = self.s.dns_host.trim().is_empty();
+                    let go = ui.add_enabled(!empty, kit::primary(t("Tra cứu"), p).min_size(egui::vec2(96.0, 30.0)));
+                    let go = if empty { go.on_disabled_hover_text(t("Nhập tên miền trước")) } else { go };
+                    if go.clicked() || enter(ui, &r) {
+                        self.start_dns(ctx);
+                    }
                 }
             });
             if let Some(v) = recent_chips(ui, p, &self.s.recent_dns) {
@@ -2133,7 +2362,15 @@ impl State {
     }
 
     fn port_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
-        let running = self.port.as_ref().is_some_and(|j| !j.shared.lock().map(|s| s.finished).unwrap_or(true));
+        // A stopped check counts as done at once: the name lookup and the connections already in
+        // flight cannot be interrupted, and waiting on them used to leave "Dừng" stuck for up to
+        // the resolver's own timeout.
+        let running = self.port.as_ref().is_some_and(|j| !j.cancel.load(Ordering::SeqCst) && !j.shared.lock().map(|s| s.finished).unwrap_or(true));
+        if running && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if let Some(j) = &self.port {
+                j.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
@@ -2165,7 +2402,7 @@ impl State {
                     self.s.ports = COMMON_PORTS.into();
                 }
                 if running {
-                    if kit::btn(ui, p, "stop", t("Dừng kiểm tra")).clicked() {
+                    if kit::btn(ui, p, "stop", t("Dừng kiểm tra")).on_hover_text(t("Dừng (Esc)")).clicked() {
                         if let Some(j) = &self.port {
                             j.cancel.store(true, Ordering::SeqCst);
                         }
@@ -2219,7 +2456,9 @@ impl State {
                 ui.label(RichText::new(e).color(red(p)));
                 return;
             }
-            if !finished {
+            if !finished && cancelled {
+                ui.label(RichText::new(tf(format!("Đã dừng: {done} / {} cổng", rows.len()))).size(12.0).color(p.fg3));
+            } else if !finished {
                 let f = if rows.is_empty() { 0.0 } else { done as f32 / rows.len() as f32 };
                 ui.add(egui::ProgressBar::new(f).desired_width(ui.available_width()).text(format!("{done} / {} · {:.1} s", rows.len(), since.as_secs_f32())));
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -2311,12 +2550,22 @@ impl State {
             kit::empty_state(ui, p, "merge", t("Gộp và tóm tắt mạng"), t("Dán các dải IP để gộp thành ít khối CIDR nhất, hoặc đổi một khoảng địa chỉ thành CIDR."), |_| {});
             return;
         }
-        let (nets, errs) = parse_net_list(&self.s.merge);
+        let cached = match &self.merge_cache {
+            Some((text, r)) if *text == self.s.merge => r.clone(),
+            _ => {
+                let (nets, errs) = parse_net_list(&self.s.merge);
+                let merged = merge_nets(&nets);
+                let r = Arc::new((nets, errs, merged));
+                self.merge_cache = Some((self.s.merge.clone(), r.clone()));
+                r
+            }
+        };
+        let (nets, errs, merged) = (&cached.0, &cached.1, &cached.2);
         if !errs.is_empty() {
             card(ui, p, |ui| {
                 ui.label(RichText::new(tf(format!("{} dòng không đọc được", errs.len()))).color(red(p)));
                 for e in errs.iter().take(6) {
-                    ui.label(RichText::new(e).size(12.0).color(p.fg2));
+                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.fg2)).truncate()).on_hover_text(e);
                 }
                 if errs.len() > 6 {
                     hint(ui, p, &tf(format!("… và {} dòng nữa", errs.len() - 6)));
@@ -2326,7 +2575,6 @@ impl State {
         if nets.is_empty() {
             return;
         }
-        let merged = merge_nets(&nets);
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Sau khi gộp"));
@@ -2800,7 +3048,7 @@ mod tests {
         assert_eq!(group_digits(1234567), "1,234,567");
         assert_eq!(group_digits(100), "100");
         assert_eq!(fmt_count(Some(254), 8), "254");
-        assert_eq!(fmt_count(None, 128), "2^128");
+        assert_eq!(fmt_count(None, 128), format!("2^128 = {TWO_POW_128}"));
         assert_eq!(fmt_count(Some(1 << 64), 64), "2^64 = 18,446,744,073,709,551,616");
         assert_eq!(bit_string(ip("10.0.0.255")), "00001010.00000000.00000000.11111111");
         assert_eq!(ptr_name(ip("10.1.2.3")), "3.2.1.10.in-addr.arpa");
@@ -3061,5 +3309,86 @@ mod tests {
         };
         assert!(mixed.windows(2).all(|w| rank(w[0].0) <= rank(w[1].0)), "{mixed:?}");
         assert!(mixed.iter().any(|c| c.0 == Level::Warn && c.1.contains("6")));
+    }
+
+    #[test]
+    fn counts_are_not_mislabelled() {
+        // 0.0.0.0/0 has 2^32 - 2 usable hosts: not "2^32 = …".
+        let all = n("0.0.0.0/0");
+        assert_eq!(fmt_count(all.hosts(), all.host_bits()), "4,294,967,294");
+        assert_eq!(fmt_count(all.total(), all.host_bits()), "2^32 = 4,294,967,296");
+        assert_eq!(TWO_POW_128.replace(',', ""), "340282366920938463463374607431768211456");
+        assert_eq!(fmt_count(Some(3), 40), "3");
+    }
+
+    #[test]
+    fn v6_masks_and_long_input() {
+        assert_eq!(n("2001:db8:: ffff:ffff::").prefix, 32);
+        assert_eq!(n("2001:db8::/ffff:ffff:ffff:ffff::").prefix, 64);
+        assert!(parse_net("2001:db8::/ffff:0:ffff::").unwrap_err().contains("ffff:0:ffff::"));
+        assert!(parse_net("10.0.0.0/99999999999").unwrap_err().contains("32"));
+        assert!(parse_net("2001:db8::/129").is_err());
+        let long = "x".repeat(10_000);
+        assert!(parse_net(&long).unwrap_err().chars().count() < 200);
+        assert_eq!(clip("abcdef", 3), "abc…");
+        assert_eq!(clip("ạbc", 3), "ạbc");
+    }
+
+    #[test]
+    fn neighbours() {
+        let x = n("192.168.1.77/24");
+        assert_eq!(x.neighbor(true).map(|n| n.cidr()), Some("192.168.2.0/24".into()));
+        assert_eq!(x.neighbor(false).map(|n| n.cidr()), Some("192.168.0.0/24".into()));
+        assert_eq!(n("0.0.0.0/24").neighbor(false), None);
+        assert_eq!(n("255.255.255.0/24").neighbor(true), None);
+        assert_eq!(n("0.0.0.0/0").neighbor(true), None);
+        assert_eq!(n("128.0.0.0/1").neighbor(false).map(|n| n.cidr()), Some("0.0.0.0/1".into()));
+        assert_eq!(n("255.255.255.255").neighbor(true), None);
+        assert_eq!(n("2001:db8::/32").neighbor(true).map(|n| n.cidr()), Some("2001:db9::/32".into()));
+        assert_eq!(n("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff").neighbor(true), None);
+        assert_eq!(n("::/0").neighbor(false), None);
+        assert_eq!(n("::/1").neighbor(true).map(|n| n.cidr()), Some("8000::/1".into()));
+    }
+
+    #[test]
+    fn v6_embedded_addresses() {
+        let e = |s: &str| v6_embedded(s.parse().unwrap()).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(e("::ffff:10.0.0.1"), vec!["10.0.0.1"]);
+        assert_eq!(e("64:ff9b::808:808"), vec!["8.8.8.8"]);
+        assert_eq!(e("2002:c000:204::1"), vec!["192.0.2.4"]);
+        // RFC 4380's example.
+        assert_eq!(e("2001:0:4136:e378:8000:63bf:3fff:fdd2"), vec!["65.54.227.120", "192.0.2.45:40000"]);
+        assert_eq!(e("fe80::21a:2bff:fe3c:4d5e"), vec!["00:1A:2B:3C:4D:5E"]);
+        assert!(e("2001:db8::1").is_empty());
+        assert!(e("::1").is_empty());
+        assert_eq!(v4_as_v6("192.0.2.1".parse().unwrap()), ("::ffff:192.0.2.1".into(), "2002:c000:201::/48".into()));
+    }
+
+    #[test]
+    fn more_classes() {
+        assert_eq!(classify(ip("2001:0:4136:e378::1")), Class::Teredo);
+        assert_eq!(classify(ip("2002::1")), Class::SixToFour);
+        assert_eq!(classify(ip("100::1")), Class::Discard);
+        assert_eq!(classify(ip("100:0:0:1::1")), Class::Reserved);
+        assert_eq!(classify(ip("3fff::1")), Class::Documentation);
+        assert_eq!(classify(ip("3fff:1000::1")), Class::Public);
+        assert_eq!(classify(ip("2001:2::1")), Class::Benchmark);
+        assert_eq!(classify(ip("2001:db8::1")), Class::Documentation);
+        assert_eq!(classify(ip("2001:4860::1")), Class::Public);
+        assert_eq!(classify(ip("192.88.99.1")), Class::Reserved);
+    }
+
+    #[test]
+    fn ranges() {
+        let r = |s: &str| parse_range(s).map(|x| x.map(|v| cidrs(&v)));
+        assert_eq!(r("10.0.0.0 - 10.0.0.255"), Some(Ok(vec!["10.0.0.0/24".to_string()])));
+        assert_eq!(r("10.0.0.1-10.0.0.2"), Some(Ok(vec!["10.0.0.1/32".to_string(), "10.0.0.2/32".to_string()])));
+        assert_eq!(r("0.0.0.0 – 255.255.255.255"), Some(Ok(vec!["0.0.0.0/0".to_string()])));
+        assert_eq!(r("::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), Some(Ok(vec!["::/0".to_string()])));
+        assert_eq!(r("10.0.0.0/24"), None);
+        assert_eq!(r("10.0.0.0"), None);
+        assert!(matches!(r("10.0.0.9 - 10.0.0.1"), Some(Err(_))));
+        assert!(matches!(r("10.0.0.1 - ::1"), Some(Err(_))));
+        assert!(matches!(r("abc - 10.0.0.1"), Some(Err(_))));
     }
 }
