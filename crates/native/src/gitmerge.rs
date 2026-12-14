@@ -49,7 +49,24 @@ pub struct Merge {
     /// The file on disk and its text when opened, to notice a change made elsewhere before saving.
     full: std::path::PathBuf,
     disk: String,
+    /// The file began with a UTF-8 byte-order mark (kept out of the text, written back on save).
+    bom: bool,
+    /// Marker-like lines the file has outside conflict markers (an "=======" heading underline,
+    /// for instance), per kind: a hand-edited result is unresolved only with more than these.
+    base_marks: [usize; 4],
+    /// Picks before each change, newest last, for Ctrl+Z.
+    undo: Vec<Snap>,
 }
+
+/// The picks (and a hand-edited result they replaced) before one change.
+struct Snap {
+    picks: Vec<Pick>,
+    manual: Option<String>,
+    cur: usize,
+}
+
+/// How many pick changes Ctrl+Z can step back through.
+const UNDO_MAX: usize = 200;
 
 pub enum Out {
     Close,
@@ -148,7 +165,46 @@ pub fn build(segs: &[Seg]) -> String {
 /// "<<<<<<<", "|||||||", "=======" or ">>>>>>>" — so deleting only the opening line still
 /// leaves the block unresolved: the most of any one kind.
 pub fn marker_count(text: &str) -> usize {
-    ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().map(|m| text.lines().filter(|l| marker(l, m)).count()).max().unwrap_or(0)
+    markers_beyond(text, &[0; 4])
+}
+
+const MARKERS: [&str; 4] = ["<<<<<<<", "|||||||", "=======", ">>>>>>>"];
+
+/// Marker lines in `text`, per kind (in `MARKERS` order).
+fn marker_kinds(text: &str) -> [usize; 4] {
+    MARKERS.map(|m| text.lines().filter(|l| marker(l, m)).count())
+}
+
+/// Like `marker_count`, but only the marker lines beyond `known` of each kind (lines that
+/// belong to the file itself, such as a Markdown "=======" underline).
+fn markers_beyond(text: &str, known: &[usize; 4]) -> usize {
+    marker_kinds(text).iter().zip(known).map(|(n, k)| n.saturating_sub(*k)).max().unwrap_or(0)
+}
+
+/// Marker-like lines that are the file's own content: in the common text and inside the sides.
+fn own_marks(segs: &[Seg]) -> [usize; 4] {
+    let mut all = String::new();
+    for s in segs {
+        match s {
+            Seg::Same(t) => all.push_str(&ensure_nl(t)),
+            Seg::Conflict { ours, base, theirs, .. } => {
+                all.push_str(&ensure_nl(ours));
+                all.push_str(&ensure_nl(base.as_deref().unwrap_or("")));
+                all.push_str(&ensure_nl(theirs));
+            }
+        }
+    }
+    marker_kinds(&all)
+}
+
+/// Reads a conflicted file as text: refuses binary files (a NUL byte, as git decides) and text
+/// that is not UTF-8, with a message saying what to do instead.
+fn read_text(full: &std::path::Path) -> Result<String, String> {
+    let bytes = std::fs::read(full).map_err(|e| format!("{}: {e}", full.display()))?;
+    if bytes.contains(&0) {
+        return Err(crate::i18n::tf(format!("{} là file nhị phân: không gộp từng dòng được. Hãy chọn bản của mình / của họ từ menu chuột phải của file.", full.display())));
+    }
+    String::from_utf8(bytes).map_err(|_| crate::i18n::tf(format!("{} không phải văn bản UTF-8: trình gộp không mở được mà không làm hỏng ký tự. Hãy sửa bằng trình soạn thảo khác hoặc chọn bản của mình / của họ từ menu chuột phải.", full.display())))
 }
 
 /// Line ends to write back: CRLF when most line ends in the file were CRLF, so a file with a
@@ -176,7 +232,7 @@ fn next_open(picks: &[Pick], from: usize) -> Option<usize> {
 impl Merge {
     pub fn open(repo: &str, path: &str) -> Result<Self, String> {
         let full = std::path::Path::new(repo).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let raw = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        let raw = read_text(&full)?;
         let mut m = Self::from_text(path, &raw);
         m.full = full;
         Ok(m)
@@ -184,10 +240,62 @@ impl Merge {
 
     fn from_text(path: &str, raw: &str) -> Self {
         let crlf = crlf_mostly(raw);
-        let text = raw.replace("\r\n", "\n");
+        // A BOM before "<<<<<<<" on the first line would hide that marker.
+        let (bom, body) = match raw.strip_prefix('\u{feff}') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let text = body.replace("\r\n", "\n");
         let segs = parse(&text);
         let result = build(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string() }
+        let base_marks = own_marks(&segs);
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new() }
+    }
+
+    /// Remembers the picks (and a hand-edited result) before a change, for Ctrl+Z.
+    fn push_undo(&mut self) {
+        let snap = Snap { picks: self.picks(), manual: self.manual.then(|| self.result.clone()), cur: self.cur };
+        self.undo.push(snap);
+        if self.undo.len() > UNDO_MAX {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Steps back one pick change (bringing back a hand-edited result it replaced).
+    fn undo(&mut self) -> bool {
+        let Some(s) = self.undo.pop() else { return false };
+        let mut it = s.picks.into_iter();
+        for seg in &mut self.segs {
+            if let Seg::Conflict { pick, .. } = seg {
+                *pick = it.next().unwrap_or(Pick::None);
+            }
+        }
+        match s.manual {
+            Some(t) => {
+                self.result = t;
+                self.manual = true;
+            }
+            None => self.rebuild(),
+        }
+        self.cur = s.cur;
+        self.scroll = true;
+        true
+    }
+
+    /// The next conflict without a pick, after the current one.
+    fn go_open(&mut self) -> bool {
+        let picks = self.picks();
+        let from = self.cur.min(picks.len().saturating_sub(1));
+        let n = if picks.get(from) == Some(&Pick::None) && next_open(&picks, from).is_none() { Some(from) } else { next_open(&picks, from) };
+        match n {
+            Some(n) => {
+                self.cur = n;
+                self.scroll = true;
+                self.result_tab = false;
+                true
+            }
+            None => false,
+        }
     }
 
     /// The file was changed (or removed) by something else since it was opened.
@@ -220,7 +328,7 @@ impl Merge {
     /// Conflicts not resolved yet: unpicked ones, or the marked blocks left in a hand-edited result.
     fn remaining(&self) -> usize {
         if self.manual {
-            marker_count(&self.result)
+            markers_beyond(&self.result, &self.base_marks)
         } else {
             self.picks().iter().filter(|p| **p == Pick::None).count()
         }
@@ -232,6 +340,10 @@ impl Merge {
     }
 
     fn set_all(&mut self, p: Pick) {
+        if !self.manual && self.picks().iter().all(|x| *x == p) {
+            return;
+        }
+        self.push_undo();
         for s in &mut self.segs {
             if let Seg::Conflict { pick, .. } = s {
                 *pick = p;
@@ -244,6 +356,7 @@ impl Merge {
     /// conflict still open.
     fn set_one(&mut self, i: usize, p: Pick) {
         let mut picked = false;
+        self.push_undo();
         if let Some(Seg::Conflict { pick, .. }) = self.segs.iter_mut().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i) {
             *pick = if *pick == p { Pick::None } else { p };
             picked = *pick != Pick::None;
@@ -295,10 +408,12 @@ impl Merge {
     }
 
     fn final_text(&self) -> String {
-        if self.crlf {
-            self.result.replace('\n', "\r\n")
+        // A hand edit may have pasted CRLF text: normalise first so no line gets "\r\r\n".
+        let text = if self.crlf { self.result.replace("\r\n", "\n").replace('\n', "\r\n") } else { self.result.clone() };
+        if self.bom {
+            format!("\u{feff}{text}")
         } else {
-            self.result.clone()
+            text
         }
     }
 }
@@ -307,10 +422,12 @@ impl Merge {
 const PICK_KEYS: [(egui::Key, Pick); 4] = [(egui::Key::Num1, Pick::Ours), (egui::Key::Num2, Pick::Theirs), (egui::Key::Num3, Pick::Both), (egui::Key::Num4, Pick::BothRev)];
 
 /// The editor's shortcuts: (keys, what they do).
-fn key_help() -> [(&'static str, &'static str); 5] {
+fn key_help() -> [(&'static str, &'static str); 7] {
     [
         ("F7 / Alt+↓", crate::i18n::t("Xung đột sau")),
         ("Shift+F7 / Alt+↑", crate::i18n::t("Xung đột trước")),
+        ("F8", crate::i18n::t("Xung đột chưa chọn tiếp theo")),
+        ("Ctrl+Z", crate::i18n::t("Hoàn tác lựa chọn vừa rồi")),
         ("Alt+1 / Alt+2", crate::i18n::t("Lấy của mình / của họ cho xung đột đang chọn")),
         ("Alt+3 / Alt+4", crate::i18n::t("Lấy cả hai (mình trước / họ trước)")),
         ("Ctrl+S", crate::i18n::t("Lưu & đánh dấu đã giải quyết")),
@@ -435,18 +552,26 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     }
     let (done, total) = m.counts();
     let remaining = m.remaining();
-    let unresolved_markers = marker_count(&m.result) > 0;
-    // Keyboard: F7 / Shift+F7 and Alt+↓ / Alt+↑ move between conflicts.
+    // Marker lines that are the file's own (a Markdown "=======" underline) do not count.
+    let unresolved_markers = remaining > 0;
+    // Keyboard: F7 / Shift+F7 and Alt+↓ / Alt+↑ move between conflicts, F8 to the next open one.
     if m.ask.is_none() && total > 0 {
-        let (next, prev) = ui.input_mut(|i| {
+        let (next, prev, open) = ui.input_mut(|i| {
             let prev = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
             let next = i.consume_key(egui::Modifiers::NONE, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
-            (next, prev)
+            let open = i.consume_key(egui::Modifiers::NONE, egui::Key::F8);
+            (next, prev, open)
         });
         if next {
             m.go(true);
         } else if prev {
             m.go(false);
+        } else if open && !m.manual && !m.go_open() {
+            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chọn hết các xung đột"));
+        }
+        // Ctrl+Z steps back a pick on the conflicts tab (the result editor keeps its own undo).
+        if !m.result_tab && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            m.undo();
         }
         // Alt+1..4 pick for the current conflict (on the conflicts tab, where it is shown).
         if !m.result_tab {
@@ -484,6 +609,14 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     out = m.save();
                 }
                 kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p));
+                if total > 0 {
+                    let can = !m.undo.is_empty();
+                    let r = ui.add_enabled_ui(can, |ui| kit::icon_btn(ui, p, "history", crate::i18n::t("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)"))).inner;
+                    let r = if can { r } else { r.on_disabled_hover_text(crate::i18n::t("Chưa có lựa chọn nào để hoàn tác")) };
+                    if r.clicked() {
+                        m.undo();
+                    }
+                }
                 if total > 0 {
                     if done > 0 && pick_btn(ui, p, crate::i18n::t("Bỏ chọn hết"), AMBER, false).on_hover_text(crate::i18n::t("Bỏ mọi lựa chọn, trả các xung đột về chưa chọn")).clicked() {
                         let _ = m.request(Ask::All(Pick::None));
@@ -533,6 +666,14 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         if m.manual {
             chip(ui, crate::i18n::t("Đã sửa tay"), p.accent);
             ui.label(RichText::new(crate::i18n::t("chọn lại ở tab Xung đột sẽ hỏi trước khi ghi đè")).size(12.0).color(p.fg3));
+        }
+        if m.result_tab {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy toàn bộ kết quả")).clicked() {
+                    ui.ctx().copy_text(m.result.clone());
+                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
+                }
+            });
         }
     });
     ui.add_space(4.0);
@@ -815,6 +956,103 @@ mod tests {
         assert_eq!(PICK_KEYS.len(), 4);
         assert!(PICK_KEYS.iter().all(|(_, p)| *p != Pick::None));
         assert!(key_help().iter().any(|(k, _)| k.contains("Alt+4")));
+    }
+
+    #[test]
+    fn the_files_own_marker_like_lines_do_not_block_saving() {
+        // A Markdown heading underline of exactly seven "=" in the common text and in theirs.
+        let t = "Title\n=======\n<<<<<<< HEAD\no\n=======\nt\n=======\n>>>>>>> x\n";
+        let mut m = Merge::from_text("README.md", t);
+        assert_eq!(m.remaining(), 1);
+        m.set_one(0, Pick::Theirs);
+        assert_eq!(m.remaining(), 0);
+        // Hand-edited: only markers beyond the file's own count.
+        m.result = "Title\n=======\nt\n=======\n".into();
+        m.manual = true;
+        assert_eq!(m.remaining(), 0);
+        m.result = "Title\n=======\n<<<<<<< HEAD\no\n=======\nt\n>>>>>>> x\n".into();
+        assert_eq!(m.remaining(), 1);
+        // No conflicts at all, but an underline: nothing left to resolve.
+        let m = Merge::from_text("a.md", "Title\n=======\n");
+        assert_eq!(m.remaining(), 0);
+    }
+
+    #[test]
+    fn undo_steps_back_picks_and_hand_edits() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        assert!(!m.undo());
+        m.set_one(0, Pick::Ours);
+        m.set_one(1, Pick::Theirs);
+        assert_eq!(m.result, "a\no1\nb\nt2\nc\n");
+        assert!(m.undo());
+        assert_eq!((m.picks(), m.cur), (vec![Pick::Ours, Pick::None], 1));
+        // A hand edit replaced by "take all" comes back.
+        m.result = "hand\n".into();
+        m.manual = true;
+        m.apply(Ask::All(Pick::Theirs));
+        assert!(!m.manual);
+        assert!(m.undo());
+        assert_eq!((m.result.as_str(), m.manual), ("hand\n", true));
+        assert!(m.undo());
+        assert_eq!(m.picks(), vec![Pick::None, Pick::None]);
+        assert!(!m.undo());
+        // A "take all" that changes nothing is not an undo step.
+        m.set_all(Pick::None);
+        assert!(m.undo.is_empty());
+        for _ in 0..UNDO_MAX + 10 {
+            m.set_one(0, Pick::Ours);
+        }
+        assert_eq!(m.undo.len(), UNDO_MAX);
+    }
+
+    #[test]
+    fn f8_goes_to_the_next_open_conflict() {
+        let three = format!("{TWO}<<<<<<< HEAD\no3\n=======\nt3\n>>>>>>> feat\n");
+        let mut m = Merge::from_text("f.txt", &three);
+        m.set_one(1, Pick::Ours); // moves on to 2
+        m.cur = 0;
+        assert!(m.go_open());
+        assert_eq!(m.cur, 2);
+        m.set_one(0, Pick::Ours);
+        m.set_one(2, Pick::Ours);
+        assert!(!m.go_open());
+        // The only open one is the current one: stay there.
+        let mut m = Merge::from_text("f.txt", TWO);
+        m.set_one(1, Pick::Ours);
+        m.cur = 0;
+        assert!(m.go_open());
+        assert_eq!(m.cur, 0);
+    }
+
+    #[test]
+    fn keeps_a_bom_and_finds_a_marker_after_it() {
+        let m = Merge::from_text("f.txt", "\u{feff}<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n");
+        assert_eq!(m.remaining(), 1);
+        assert!(!m.result.starts_with('\u{feff}'));
+        let mut m = m;
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.final_text(), "\u{feff}y\n");
+    }
+
+    #[test]
+    fn crlf_save_does_not_double_pasted_crlf() {
+        let mut m = Merge::from_text("f.txt", "a\r\nb\r\n");
+        m.result = "a\r\nb\nc\r\n".into();
+        m.manual = true;
+        assert_eq!(m.final_text(), "a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn refuses_binary_and_non_utf8_files() {
+        let dir = std::env::temp_dir().join(format!("devsuite-merge-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), b"<<<<<<< HEAD\n\0\x01\n").unwrap();
+        std::fs::write(dir.join("b.txt"), b"caf\xe9\n").unwrap();
+        let repo = dir.to_string_lossy().to_string();
+        assert!(Merge::open(&repo, "a.bin").is_err());
+        assert!(Merge::open(&repo, "b.txt").is_err());
+        assert!(Merge::open(&repo, "missing.txt").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
