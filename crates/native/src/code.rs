@@ -447,6 +447,7 @@ struct Quick {
     focus: bool,
 }
 
+#[derive(Default)]
 struct Find {
     q: String,
     rep: String,
@@ -459,7 +460,22 @@ struct Find {
     key: u64,
     matches: Vec<(usize, usize)>,
     error: Option<String>,
+    /// Replace keeps the case of what it replaces (foo → bar, Foo → Bar, FOO → BAR).
+    keep_case: bool,
+    /// Find in selection: only matches inside this char range count.
+    scope: Option<(usize, usize)>,
+    /// The editor's selection when the bar was opened (the find bar's matches select text
+    /// afterwards): what "find in selection" takes.
+    seed: Option<(usize, usize)>,
+    /// The document `scope` and `seed` belong to: another one drops them.
+    scope_doc: Option<u64>,
 }
+
+/// At most this many matches are listed in the find bar.
+const FIND_MAX: usize = 20_000;
+
+/// At most this many cursors from Ctrl+Shift+L or Alt+Enter in the find bar.
+const MULTI_MAX: usize = 10_000;
 
 /// A document popped out into its own window: that window's own find bar and close prompt.
 struct Pop {
@@ -535,6 +551,10 @@ enum Cmd {
     IndentLine,
     OutdentLine,
     JoinLines,
+    /// Ctrl+Shift+L: a cursor on every place of the selection.
+    SelectAllOccurrences,
+    /// Ctrl+D: the next place of the selection gets a cursor too.
+    AddNextOccurrence,
     ReplaceInFolder,
     OpenInGit,
     Reveal,
@@ -611,6 +631,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Thụt lề dòng", "Ctrl+]", Cmd::IndentLine),
     ("Editor: Giảm thụt lề dòng", "Ctrl+[", Cmd::OutdentLine),
     ("Editor: Nối dòng", "Ctrl+J", Cmd::JoinLines),
+    ("Editor: Đặt con trỏ ở mọi chỗ giống vùng chọn", "Ctrl+Shift+L", Cmd::SelectAllOccurrences),
+    ("Editor: Thêm chỗ giống vùng chọn tiếp theo", "Ctrl+D", Cmd::AddNextOccurrence),
     ("Editor: Đi tới symbol…", "Ctrl+Shift+O", Cmd::Outline),
     ("Editor: Đi tới dấu ngoặc khớp", "Ctrl+Shift+\\", Cmd::GotoBracket),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
@@ -1515,7 +1537,7 @@ impl Code {
                         c.sq = v.into();
                         c.run_search(ctx);
                     }
-                    "find" => c.find = Some(Find { q: v.into(), rep: String::new(), case: false, word: false, regex: false, replace: true, cur: 0, focus: false, key: 0, matches: vec![], error: None }),
+                    "find" => c.find = Some(Find { q: v.into(), replace: true, ..Default::default() }),
                     "scm" => {
                         c.pane = Pane::Scm;
                         c.refresh_scm(ctx);
@@ -2720,6 +2742,21 @@ impl Code {
                     }
                 }
             }
+            Cmd::SelectAllOccurrences | Cmd::AddNextOccurrence => {
+                // From the palette: the editor's keys run on its last selection, then it gets the keyboard back.
+                let fg = self.fg;
+                if let Some(d) = self.active.and_then(|a| self.docs.iter_mut().find(|d| d.id == a)).filter(|d| d.is_text()) {
+                    let ed = ed_key(d.id, fg);
+                    if let Some(prim) = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))) {
+                        if matches!(c, Cmd::SelectAllOccurrences) {
+                            select_all_occurrences(ctx, ed, d, prim);
+                        } else {
+                            add_next_occurrence(ctx, ed, d, prim);
+                        }
+                    }
+                    ctx.memory_mut(|m| m.request_focus(ed));
+                }
+            }
             Cmd::ReplaceInFolder => {
                 self.show_pane(ctx, Pane::Search);
             }
@@ -2832,11 +2869,11 @@ impl Code {
     /// selected text when it is on one line. Not a text document: `find` stays as it is.
     fn open_find(find: Option<Find>, doc: Option<&Doc>, replace: bool) -> Option<Find> {
         let Some(d) = doc.filter(|d| d.is_text()) else { return find };
-        let seed = d.last_cursor.and_then(|(a, b)| {
-            let (a, b) = (a.min(b), a.max(b));
-            let s: String = d.text.chars().skip(a).take(b - a).collect();
-            (!s.is_empty() && !s.contains('\n')).then_some(s)
-        });
+        let range = d.last_cursor.map(|(a, b)| (a.min(b), a.max(b))).filter(|(a, b)| a < b);
+        let text_sel: Option<String> = range.map(|(a, b)| d.text.chars().skip(a).take(b - a).collect());
+        let seed = text_sel.as_ref().filter(|s| !s.contains('\n')).cloned();
+        // A selection on several lines is kept for "find in selection" instead.
+        let scope_seed = range.filter(|_| text_sel.as_ref().is_some_and(|s| s.contains('\n')));
         Some(match find {
             Some(mut f) => {
                 f.replace = replace || f.replace;
@@ -2844,9 +2881,14 @@ impl Code {
                 if let Some(s) = seed {
                     f.q = s;
                 }
+                // The bar's own matches select text too: only a selection that is not one of them is new.
+                if scope_seed.is_some() {
+                    f.seed = scope_seed;
+                    f.scope_doc = Some(d.id);
+                }
                 f
             }
-            None => Find { q: seed.unwrap_or_default(), rep: String::new(), case: false, word: false, regex: false, replace, cur: 0, focus: true, key: 0, matches: vec![], error: None },
+            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), ..Default::default() },
         })
     }
 
@@ -3990,7 +4032,7 @@ impl Code {
                 ui.vertical_centered(|ui| {
                     ui.add_space(rect.height() * 0.3);
                     ui.label(RichText::new(if msg == "Image" { "🖼" } else { "⬚" }).size(42.0).color(p.fg3));
-                    ui.label(RichText::new(if msg == "Image" { "Image files are not shown in the editor." } else { msg.as_str() }).color(p.fg2));
+                    ui.label(RichText::new(if msg == "Image" { crate::i18n::t("File ảnh không hiện trong editor.") } else { msg.as_str() }).color(p.fg2));
                     if let Some(path) = path {
                         ui.add_space(8.0);
                         if ui.button(crate::i18n::t("Mở bằng ứng dụng mặc định")).clicked() {
@@ -4995,35 +5037,29 @@ impl Code {
     fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, area: egui::Rect, g: usize) {
         let Some(f) = self.find.as_mut() else { return };
         let doc = &mut self.docs[idx];
+        // A selection range of another document means nothing here.
+        if f.scope_doc != Some(doc.id) {
+            f.scope = None;
+            f.seed = None;
+            f.scope_doc = Some(doc.id);
+        }
         // Recompute matches when the query, options or text change.
         {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&f.q, f.case, f.word, f.regex, doc.id, &doc.text).hash(&mut h);
+            (&f.q, f.case, f.word, f.regex, f.scope, doc.id, &doc.text).hash(&mut h);
             let key = h.finish();
             if key != f.key {
                 f.key = key;
                 f.matches.clear();
                 f.error = None;
                 if !f.q.is_empty() {
-                    let pat = if f.regex { f.q.clone() } else { regex::escape(&f.q) };
-                    let pat = if f.word { format!(r"\b{pat}\b") } else { pat };
-                    match regex::RegexBuilder::new(&pat).case_insensitive(!f.case).multi_line(true).build() {
+                    match find_regex(&f.q, f.regex, f.case, f.word) {
                         Ok(re) => {
-                            // Byte ranges to char ranges in one walk.
-                            let (mut bi, mut ci) = (0usize, 0usize);
-                            for m in re.find_iter(&doc.text).take(20000) {
-                                if m.start() == m.end() {
-                                    continue;
-                                }
-                                ci += doc.text[bi..m.start()].chars().count();
-                                let a = ci;
-                                ci += doc.text[m.start()..m.end()].chars().count();
-                                bi = m.end();
-                                f.matches.push((a, ci));
-                            }
+                            let scope = f.scope.map(|(a, b)| (byte_of(&doc.text, a), byte_of(&doc.text, b)));
+                            f.matches = find_matches(&doc.text, &re, scope, FIND_MAX);
                         }
-                        Err(e) => f.error = Some(e.to_string()),
+                        Err(e) => f.error = Some(e),
                     }
                 }
                 let c = doc.last_cursor.map(|c| c.0.min(c.1)).unwrap_or(0);
@@ -5037,9 +5073,13 @@ impl Code {
         let mut step = 0i32;
         let mut replace_one = false;
         let mut replace_all = false;
+        let mut select_all = false;
+        let mut toggle_scope = false;
+        let ed_id = ed_key(doc.id, g);
         // Narrow popped-out windows get a narrower bar.
         let w = 500.0_f32.min(area.width() - 48.0).max(300.0);
         let pos = egui::pos2(area.right() - w - 24.0, area.top() + 2.0);
+        let seed_ok = f.seed.is_some_and(|(a, b)| a < b);
         egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_width(w);
@@ -5047,7 +5087,7 @@ impl Code {
                     if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text(crate::i18n::t("Bật/tắt thay thế")).clicked() {
                         f.replace = !f.replace;
                     }
-                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(180.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(180.0)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
                     if std::mem::take(&mut f.focus) {
                         r.request_focus();
                         if let Some(mut st) = egui::TextEdit::load_state(ctx, r.id) {
@@ -5057,7 +5097,11 @@ impl Code {
                     }
                     if r.has_focus() {
                         ui.input_mut(|i| {
-                            if i.consume_key(Modifiers::SHIFT, Key::Enter) {
+                            if take_key(i, Modifiers::ALT, Key::Enter) {
+                                select_all = true;
+                            } else if take_key(i, Modifiers::ALT, Key::L) {
+                                toggle_scope = true;
+                            } else if i.consume_key(Modifiers::SHIFT, Key::Enter) {
                                 step = -1;
                             } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                                 step = 1;
@@ -5074,16 +5118,28 @@ impl Code {
                             *on = !*on;
                         }
                     }
-                    let info = if let Some(e) = &f.error {
-                        RichText::new(if e.len() > 12 { "bad regex" } else { e }).color(crate::kit::bad_text(p))
+                    // Find in selection: the selection the bar was opened with (several lines).
+                    let on = f.scope.is_some();
+                    let tip = if on || seed_ok { crate::i18n::t("Tìm trong vùng chọn (Alt+L)") } else { crate::i18n::t("Tìm trong vùng chọn (Alt+L): chọn vài dòng rồi nhấn Ctrl+F") };
+                    let sr = ui.add_enabled(on || seed_ok, egui::Button::new(RichText::new("[ ]").monospace().size(11.0)).selected(on).min_size(egui::vec2(24.0, 20.0)));
+                    if sr.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                        toggle_scope = true;
+                    }
+                    let (info, full) = if let Some(e) = &f.error {
+                        (RichText::new(crate::i18n::t("Regex lỗi")).color(crate::kit::bad_text(p)), Some(e.clone()))
                     } else if f.q.is_empty() {
-                        RichText::new("").color(p.fg3)
+                        (RichText::new("").color(p.fg3), None)
                     } else if f.matches.is_empty() {
-                        RichText::new(crate::i18n::t("Không có kết quả")).color(crate::kit::bad_text(p))
+                        (RichText::new(crate::i18n::t("Không có kết quả")).color(crate::kit::bad_text(p)), None)
+                    } else if f.matches.len() >= FIND_MAX {
+                        (RichText::new(format!("{} / {}+", f.cur + 1, f.matches.len())).color(p.fg2), Some(crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu"))))
                     } else {
-                        RichText::new(format!("{} / {}", f.cur + 1, f.matches.len())).color(p.fg2)
+                        (RichText::new(format!("{} / {}", f.cur + 1, f.matches.len())).color(p.fg2), None)
                     };
-                    ui.label(info.size(11.5));
+                    let lr = ui.label(info.size(11.5));
+                    if let Some(full) = full {
+                        lr.on_hover_text(full);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("✕").on_hover_text(crate::i18n::t("Đóng (Esc)")).clicked() {
                             close = true;
@@ -5099,15 +5155,26 @@ impl Code {
                 if f.replace {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
-                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(crate::i18n::t("Thay thế")).desired_width(180.0));
+                        let hint = if f.regex { crate::i18n::t("Thay thế ($1, \\n…)") } else { crate::i18n::t("Thay thế") };
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(hint).desired_width(180.0)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
+                        if r.has_focus() && ui.input_mut(|i| take_key(i, Modifiers::COMMAND | Modifiers::ALT, Key::Enter)) {
+                            replace_all = true;
+                        }
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             replace_one = true;
                             r.request_focus();
                         }
-                        if ui.small_button(crate::i18n::t("Thay thế")).clicked() {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if ui.add(egui::Button::new(RichText::new("AB").monospace().size(11.0)).selected(f.keep_case).min_size(egui::vec2(24.0, 20.0))).on_hover_text(crate::i18n::t("Giữ kiểu hoa/thường khi thay (foo → bar, Foo → Bar, FOO → BAR)")).clicked() {
+                            f.keep_case = !f.keep_case;
+                        }
+                        ui.add_space(4.0);
+                        let none = f.matches.is_empty();
+                        let why = crate::i18n::t("Không có kết quả để thay");
+                        if ui.add_enabled(!none, egui::Button::new(crate::i18n::t("Thay thế")).small()).on_hover_text(crate::i18n::t("Thay kết quả đang chọn (Enter)")).on_disabled_hover_text(why).clicked() {
                             replace_one = true;
                         }
-                        if ui.small_button(crate::i18n::t("Thay tất cả")).clicked() {
+                        if ui.add_enabled(!none, egui::Button::new(crate::i18n::t("Thay tất cả")).small()).on_hover_text(crate::i18n::t("Thay mọi kết quả (Ctrl+Alt+Enter)")).on_disabled_hover_text(why).clicked() {
                             replace_all = true;
                         }
                     });
@@ -5117,6 +5184,12 @@ impl Code {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             close = true;
         }
+        if toggle_scope {
+            f.scope = match f.scope {
+                Some(_) => None,
+                None => f.seed.filter(|(a, b)| a < b),
+            };
+        }
         if step != 0 && !f.matches.is_empty() {
             let n = f.matches.len() as i32;
             f.cur = (f.cur as i32 + step).rem_euclid(n) as usize;
@@ -5124,27 +5197,49 @@ impl Code {
             doc.reveal = Some((m.0, m.1, false));
         }
         if (replace_one || replace_all) && !f.matches.is_empty() {
-            let pat = if f.regex { f.q.clone() } else { regex::escape(&f.q) };
-            let pat = if f.word { format!(r"\b{pat}\b") } else { pat };
-            if let Ok(re) = regex::RegexBuilder::new(&pat).case_insensitive(!f.case).multi_line(true).build() {
+            if let Ok(re) = find_regex(&f.q, f.regex, f.case, f.word) {
+                let tpl = if f.regex { rep_template(&f.rep) } else { f.rep.clone() };
+                let before = cursor_of(ctx, ed_id).or(doc.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
+                let old_chars = doc.text.chars().count();
                 if replace_all {
-                    let n = f.matches.len();
-                    let out = if f.regex { re.replace_all(&doc.text, f.rep.as_str()).into_owned() } else { re.replace_all(&doc.text, regex::NoExpand(&f.rep)).into_owned() };
-                    doc.text = out;
+                    let scope = f.scope.map(|(a, b)| (byte_of(&doc.text, a), byte_of(&doc.text, b)));
+                    let (out, n) = replace_matches(&doc.text, &re, &tpl, f.regex, f.keep_case, scope);
+                    if n > 0 && out != doc.text {
+                        let new_chars = out.chars().count();
+                        let caret = before.1.min(new_chars);
+                        // One undo step; the caret stays (clamped) and the view does not jump.
+                        commit_edit(ctx, ed_id, doc, before, out, (caret, caret));
+                        doc.follow = false;
+                        if let Some((a, b)) = f.scope {
+                            f.scope = Some((a, (b + new_chars).saturating_sub(old_chars).max(a)));
+                        }
+                    }
                     self.toast = Some((crate::i18n::tf(format!("Đã thay {n} chỗ")), true, Instant::now()));
                 } else {
-                    let (a, b) = f.matches[f.cur];
-                    let (ba, bb) = (byte_of(&doc.text, a), byte_of(&doc.text, b));
-                    let piece = doc.text[ba..bb].to_string();
-                    let rep = if f.regex { re.replace(&piece, f.rep.as_str()).into_owned() } else { f.rep.clone() };
-                    doc.text.replace_range(ba..bb, &rep);
-                    let e = a + rep.chars().count();
-                    doc.reveal = Some((e, e, false));
+                    let (a, _) = f.matches[f.cur.min(f.matches.len() - 1)];
+                    let ba = byte_of(&doc.text, a);
+                    if let Some((bb, rep)) = replace_one_at(&doc.text, &re, ba, &tpl, f.regex, f.keep_case) {
+                        let mut out = doc.text.clone();
+                        out.replace_range(ba..bb, &rep);
+                        let e = a + rep.chars().count();
+                        let new_chars = out.chars().count();
+                        commit_edit(ctx, ed_id, doc, before, out, (e, e));
+                        doc.reveal = Some((e, e, false));
+                        if let Some((sa, sb)) = f.scope {
+                            f.scope = Some((sa, (sb + new_chars).saturating_sub(old_chars).max(sa)));
+                        }
+                    }
                 }
-                doc.dirty = doc.text != doc.saved;
-                doc.edited = Some(Instant::now());
-                doc.preview = false;
             }
+        }
+        if select_all && !f.matches.is_empty() {
+            // Alt+Enter: a cursor on every match; the current one is the primary.
+            let k = f.cur.min(f.matches.len() - 1);
+            let m = f.matches[k];
+            doc.extra = f.matches.iter().take(MULTI_MAX).copied().filter(|x| *x != m).collect();
+            doc.reveal = Some((m.0, m.1, true));
+            self.find = None;
+            return;
         }
         if close {
             self.find = None;
@@ -5760,13 +5855,15 @@ enum MOp {
     Move(Key),
 }
 
-/// Multi-cursor keys: Ctrl+D (next match), Ctrl+Alt+Up/Down (cursor above/below), Esc,
+/// Multi-cursor keys: Ctrl+D (next match), Ctrl+Shift+L (every match), Ctrl+Alt+Up/Down
+/// (cursor above/below), Esc,
 /// and, while there are extra cursors, typing / deleting / moving at every cursor.
 fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
     let has_extra = !d.extra.is_empty();
-    let (ctrl_d, up, down, esc) = ctx.input_mut(|i| {
+    let (ctrl_d, all, up, down, esc) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::COMMAND, Key::D),
+            take_key(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::L),
             i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowUp),
             i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowDown),
             has_extra && i.consume_key(Modifiers::NONE, Key::Escape),
@@ -5780,26 +5877,11 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
         return;
     }
     if ctrl_d {
-        let (a, b) = (prim.0.min(prim.1), prim.0.max(prim.1));
-        if a == b {
-            let (wa, wb) = word_at(&d.text, a);
-            if wa < wb {
-                set_sel(ctx, id, wa, wb);
-            }
-            return;
-        }
-        let needle: String = d.text.chars().skip(a).take(b - a).collect();
-        let from = d.extra.iter().map(|x| x.0.max(x.1)).chain([b]).max().unwrap_or(b);
-        let bf = byte_of(&d.text, from);
-        let hit = d.text[bf..].find(&needle).map(|i| bf + i).or_else(|| d.text.find(&needle));
-        if let Some(hb) = hit {
-            let ha = char_of(&d.text, hb);
-            let hr = (ha, ha + (b - a));
-            if hr != (a, b) && !d.extra.iter().any(|x| (x.0.min(x.1), x.0.max(x.1)) == hr) {
-                d.extra.push(prim);
-                d.reveal = Some((hr.0, hr.1, true));
-            }
-        }
+        add_next_occurrence(ctx, id, d, prim);
+        return;
+    }
+    if all {
+        select_all_occurrences(ctx, id, d, prim);
         return;
     }
     if up || down {
@@ -5855,8 +5937,9 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
             }
         });
     });
-    // All cursors, primary last-but-tracked, sorted by position.
-    let mut curs: Vec<(usize, usize, bool)> = d.extra.iter().map(|&(a, b)| (a, b, false)).chain([(prim.0, prim.1, true)]).collect();
+    // All cursors, primary last-but-tracked, sorted by position; overlaps merged.
+    let curs: Vec<(usize, usize, bool)> = d.extra.iter().map(|&(a, b)| (a, b, false)).chain([(prim.0, prim.1, true)]).collect();
+    let mut curs = merge_cursors(curs, d.text.chars().count());
     if copy {
         curs.sort_by_key(|c| c.0.min(c.1));
         let parts: Vec<String> = curs.iter().map(|&(a, b, _)| d.text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect()).collect();
@@ -5946,6 +6029,40 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
     set_sel(ctx, id, p.0, p.1);
     if edited {
         mark_edit(d);
+    }
+}
+
+/// Ctrl+D from the selection `prim` (anchor, head): an empty one selects the word at the caret;
+/// otherwise the next place of the selection not taken yet becomes the selection and the old one
+/// an extra cursor.
+fn add_next_occurrence(ctx: &egui::Context, id: egui::Id, d: &mut Doc, prim: (usize, usize)) {
+    let (a, b) = (prim.0.min(prim.1), prim.0.max(prim.1));
+    if a == b {
+        let (wa, wb) = word_at(&d.text, a);
+        if wa < wb {
+            set_sel(ctx, id, wa, wb);
+        }
+        return;
+    }
+    let Some((_, needle, whole)) = occurrence_needle(&d.text, a, b) else { return };
+    let from = d.extra.iter().map(|x| x.0.max(x.1)).chain([b]).max().unwrap_or(b);
+    let taken: Vec<(usize, usize)> = d.extra.iter().map(|x| (x.0.min(x.1), x.0.max(x.1))).chain([(a, b)]).collect();
+    if let Some(hr) = next_occurrence(&d.text, &needle, whole, from, &taken) {
+        d.extra.push(prim);
+        d.reveal = Some((hr.0, hr.1, true));
+    }
+}
+
+/// Ctrl+Shift+L from the selection `prim`: a cursor on every place of the selection (or of the
+/// word at the caret). The primary stays where the selection was.
+fn select_all_occurrences(ctx: &egui::Context, id: egui::Id, d: &mut Doc, prim: (usize, usize)) {
+    let (a, b) = (prim.0.min(prim.1), prim.0.max(prim.1));
+    let Some((range, needle, whole)) = occurrence_needle(&d.text, a, b) else { return };
+    let hits = find_all(&d.text, &needle, whole, MULTI_MAX);
+    let main = hits.iter().copied().find(|h| *h == range).or(hits.last().copied());
+    if let Some(m) = main {
+        d.extra = hits.into_iter().filter(|h| *h != m).collect();
+        set_sel(ctx, id, m.0, m.1);
     }
 }
 
@@ -7184,6 +7301,237 @@ fn search_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::R
     regex::RegexBuilder::new(&pat).case_insensitive(!case).build().map_err(|e| e.to_string())
 }
 
+/// The editor find bar's pattern. Whole word wraps the pattern in a group, so `a|b` is
+/// `\b(?:a|b)\b` and not `\ba|b\b`.
+fn find_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, String> {
+    let pat = if regex { q.to_string() } else { regex::escape(q) };
+    let pat = if word { format!(r"\b(?:{pat})\b") } else { pat };
+    regex::RegexBuilder::new(&pat).case_insensitive(!case).multi_line(true).build().map_err(|e| e.to_string())
+}
+
+/// The find bar's regex replacement as a template for `Captures::expand`, as VS Code reads it:
+/// `\n`, `\t` and `\\` are a line break, a tab and a backslash; `$1` is group 1 even when a
+/// letter follows (`$1px`, which the regex crate would read as a group named "1px"); `$&` is the
+/// whole match; `$$` a dollar sign; `${name}` and `$name` as usual.
+fn rep_template(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len() + 8);
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.peek() {
+                Some('n') => {
+                    it.next();
+                    out.push('\n');
+                }
+                Some('t') => {
+                    it.next();
+                    out.push('\t');
+                }
+                Some('\\') => {
+                    it.next();
+                    out.push('\\');
+                }
+                _ => out.push('\\'),
+            },
+            '$' => match it.peek() {
+                Some(d) if d.is_ascii_digit() => {
+                    let mut n = String::new();
+                    while let Some(d) = it.peek().filter(|d| d.is_ascii_digit()) {
+                        n.push(*d);
+                        it.next();
+                    }
+                    out.push_str(&format!("${{{n}}}"));
+                }
+                Some('&') => {
+                    it.next();
+                    out.push_str("${0}");
+                }
+                Some('$') => {
+                    it.next();
+                    out.push_str("$$");
+                }
+                _ => out.push('$'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Preserve case (VS Code's rules): the replacement in capitals when the match is all capitals,
+/// in lower case when it is all lower case, else with its first letter in the case of the
+/// match's first letter. A match without letters leaves it as it is.
+fn preserve_case(matched: &str, rep: &str) -> String {
+    if !matched.chars().any(char::is_alphabetic) || rep.is_empty() {
+        return rep.to_string();
+    }
+    if matched.to_uppercase() == matched {
+        return rep.to_uppercase();
+    }
+    if matched.to_lowercase() == matched {
+        return rep.to_lowercase();
+    }
+    let first = matched.chars().next().unwrap_or(' ');
+    let mut cs = rep.chars();
+    let head = cs.next().unwrap_or(' ');
+    let rest = cs.as_str();
+    if first.is_uppercase() {
+        format!("{}{rest}", head.to_uppercase())
+    } else if first.is_lowercase() {
+        format!("{}{rest}", head.to_lowercase())
+    } else {
+        rep.to_string()
+    }
+}
+
+/// The text one match is replaced with. `tpl`: `rep_template` of the replacement in regex
+/// mode, the replacement itself otherwise.
+fn replacement_for(caps: &regex::Captures, tpl: &str, regex: bool, keep_case: bool) -> String {
+    let mut s = String::new();
+    if regex {
+        caps.expand(tpl, &mut s);
+    } else {
+        s.push_str(tpl);
+    }
+    if keep_case {
+        preserve_case(&caps[0], &s)
+    } else {
+        s
+    }
+}
+
+/// The find bar's matches as char ranges: not empty, inside the byte range `scope` (the whole
+/// text when None), at most `max`. Matched on the whole text, so anchors and word boundaries see
+/// what is around the scope.
+fn find_matches(text: &str, re: &regex::Regex, scope: Option<(usize, usize)>, max: usize) -> Vec<(usize, usize)> {
+    let (bs, be) = scope.unwrap_or((0, text.len()));
+    let mut v = vec![];
+    // Byte ranges to char ranges in one walk.
+    let (mut bi, mut ci) = (0usize, 0usize);
+    for m in re.find_iter(text) {
+        if m.start() >= be && m.start() > bs {
+            break;
+        }
+        if m.start() == m.end() || m.start() < bs || m.end() > be {
+            continue;
+        }
+        ci += text[bi..m.start()].chars().count();
+        let a = ci;
+        ci += text[m.start()..m.end()].chars().count();
+        bi = m.end();
+        v.push((a, ci));
+        if v.len() >= max {
+            break;
+        }
+    }
+    v
+}
+
+/// Replace All in the editor: every match `find_matches` would list (no limit), in the byte
+/// range `scope`. Returns the new text and how many were replaced.
+fn replace_matches(text: &str, re: &regex::Regex, tpl: &str, regex: bool, keep_case: bool, scope: Option<(usize, usize)>) -> (String, usize) {
+    let (bs, be) = scope.unwrap_or((0, text.len()));
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut n) = (0usize, 0usize);
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if m.start() >= be && m.start() > bs {
+            break;
+        }
+        if m.start() == m.end() || m.start() < bs || m.end() > be {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        out.push_str(&replacement_for(&caps, tpl, regex, keep_case));
+        last = m.end();
+        n += 1;
+    }
+    out.push_str(&text[last..]);
+    (out, n)
+}
+
+/// Replace (one) in the editor: the match starting at byte `at`, matched in the whole text so
+/// anchors and word boundaries hold. Returns its end byte and what it becomes; None when no
+/// match (or an empty one) starts there.
+fn replace_one_at(text: &str, re: &regex::Regex, at: usize, tpl: &str, regex: bool, keep_case: bool) -> Option<(usize, String)> {
+    let caps = re.captures_at(text, at)?;
+    let m = caps.get(0)?;
+    (m.start() == at && m.end() > at).then(|| (m.end(), replacement_for(&caps, tpl, regex, keep_case)))
+}
+
+/// Char ranges of `needle` in `text`, in order, without overlaps; `whole`: only where it is not
+/// part of a longer word. At most `max`.
+fn find_all(text: &str, needle: &str, whole: bool, max: usize) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return vec![];
+    }
+    let n = needle.chars().count();
+    let ok = |s: usize, e: usize| !whole || (!text[..s].chars().next_back().is_some_and(is_word) && !text[e..].chars().next().is_some_and(is_word));
+    let mut v = vec![];
+    let (mut last_b, mut last_c) = (0usize, 0usize);
+    for (s, _) in text.match_indices(needle) {
+        if !ok(s, s + needle.len()) {
+            continue;
+        }
+        last_c += text[last_b..s].chars().count();
+        last_b = s;
+        v.push((last_c, last_c + n));
+        if v.len() >= max {
+            break;
+        }
+    }
+    v
+}
+
+/// What Ctrl+D and Ctrl+Shift+L look for from the selection `(a, b)` (chars, a <= b): its text,
+/// and whether only whole words count (the selection is exactly one word, as the editor
+/// highlights its other places). An empty selection takes the word at the caret. None: nothing.
+fn occurrence_needle(text: &str, a: usize, b: usize) -> Option<((usize, usize), String, bool)> {
+    let (a, b) = if a == b { word_at(text, a) } else { (a, b) };
+    if a >= b {
+        return None;
+    }
+    let (ba, bb) = (byte_of(text, a), byte_of(text, b));
+    let needle = text[ba..bb].to_string();
+    let whole = needle.chars().all(is_word) && !text[..ba].chars().next_back().is_some_and(is_word) && !text[bb..].chars().next().is_some_and(is_word);
+    Some(((a, b), needle, whole))
+}
+
+/// Ctrl+D: the next place of `needle` after char `from` that no cursor has yet (`taken`, as
+/// sorted or unsorted (start, end) ranges), wrapping around to the top.
+fn next_occurrence(text: &str, needle: &str, whole: bool, from: usize, taken: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let all = find_all(text, needle, whole, 200_000);
+    let free = |r: &&(usize, usize)| !taken.contains(r);
+    all.iter().filter(free).find(|r| r.0 >= from).or_else(|| all.iter().find(free)).copied()
+}
+
+/// Cursors (anchor, head, primary) sorted by where they start, clamped to the text's `n` chars,
+/// with overlapping ones merged, and a caret at either end of a selection merged into it (a
+/// merged cursor is primary if any part was). Typing would otherwise edit the same text twice.
+fn merge_cursors(mut curs: Vec<(usize, usize, bool)>, n: usize) -> Vec<(usize, usize, bool)> {
+    for c in curs.iter_mut() {
+        c.0 = c.0.min(n);
+        c.1 = c.1.min(n);
+    }
+    curs.sort_by_key(|c| (c.0.min(c.1), c.0.max(c.1)));
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(curs.len());
+    for c in curs {
+        let (s, e) = (c.0.min(c.1), c.0.max(c.1));
+        if let Some(last) = out.last_mut() {
+            let (ls, le) = (last.0.min(last.1), last.0.max(last.1));
+            // Overlapping, or a caret where the other one starts or ends.
+            if s < le || (s == le && (s == e || ls == le)) {
+                let (ns, ne) = (ls, le.max(e));
+                let fwd = last.1 >= last.0;
+                *last = if fwd { (ns, ne, last.2 || c.2) } else { (ne, ns, last.2 || c.2) };
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What "replace all" will do to each matched line, for the preview. Literal replacement unless
 /// `regex` (then `$1` group references work), like the backend.
 fn plan_replace(files: &[(PathBuf, Vec<(usize, String)>)], dirty: &[PathBuf], q: &str, rep: &str, regex: bool, case: bool, word: bool) -> Result<Vec<PlanFile>, String> {
@@ -8336,5 +8684,170 @@ mod safe_file_tests {
         assert!(v["mtime"].as_u64().is_some());
         assert_eq!(std::fs::read(&f).unwrap(), [0xEF, 0xBB, 0xBF, b'a', b'\r', b'\n', b'b']);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod pass8_tests {
+    use super::*;
+
+    fn re(q: &str, regex: bool, case: bool, word: bool) -> regex::Regex {
+        find_regex(q, regex, case, word).unwrap()
+    }
+
+    #[test]
+    fn whole_word_wraps_an_alternation() {
+        let r = re("a|b", true, true, true);
+        // `\ba|b\b` would match the "a" of "ab" and the "b" of "cab".
+        assert_eq!(find_matches("ab a cab b", &r, None, 100), vec![(3, 4), (9, 10)]);
+    }
+
+    #[test]
+    fn replacement_templates() {
+        assert_eq!(rep_template(r"$1px"), "${1}px");
+        assert_eq!(rep_template(r"$12"), "${12}");
+        assert_eq!(rep_template(r"[$&]"), "[${0}]");
+        assert_eq!(rep_template(r"a\nb\tc\\n"), "a\nb\tc\\n");
+        assert_eq!(rep_template(r"$$ ${name} $x \d"), r"$$ ${name} $x \d");
+        assert_eq!(rep_template("$"), "$");
+        let r = re(r"(\d+)(\w*)", true, true, false);
+        let (out, n) = replace_matches("w: 10em;", &r, &rep_template(r"$1px$&"), true, false, None);
+        assert_eq!((out.as_str(), n), ("w: 10px10em;", 1));
+    }
+
+    #[test]
+    fn keeps_the_case() {
+        assert_eq!(preserve_case("foo", "Bar"), "bar");
+        assert_eq!(preserve_case("FOO", "bar"), "BAR");
+        assert_eq!(preserve_case("Foo", "bar"), "Bar");
+        assert_eq!(preserve_case("fOO", "Bar"), "bar");
+        assert_eq!(preserve_case("123", "bar"), "bar");
+        assert_eq!(preserve_case("Đường", "phố"), "Phố");
+        let r = re("foo", false, false, false);
+        let (out, n) = replace_matches("foo Foo FOO", &r, "bar", false, true, None);
+        assert_eq!((out.as_str(), n), ("bar Bar BAR", 3));
+    }
+
+    #[test]
+    fn replace_all_skips_empty_matches_and_counts() {
+        // `x*` also matches the empty string everywhere; only the shown matches are replaced.
+        let r = re("x*", true, true, false);
+        let (out, n) = replace_matches("axxb x", &r, "-", true, false, None);
+        assert_eq!((out.as_str(), n), ("a-b -", 2));
+        // Literal mode keeps `$` as it is.
+        let r = re("a", false, true, false);
+        assert_eq!(replace_matches("a b a", &r, "$1", false, false, None).0, "$1 b $1");
+    }
+
+    #[test]
+    fn replace_one_sees_the_context() {
+        // `\Bx` matches the "x" inside "ax"; matched on that piece alone it would not.
+        let text = "ax x";
+        let r = re(r"\Bx", true, true, false);
+        let m = find_matches(text, &r, None, 10);
+        assert_eq!(m, vec![(1, 2)]);
+        assert_eq!(replace_one_at(text, &r, 1, "y", true, false), Some((2, "y".to_string())));
+        // No match starts there.
+        assert_eq!(replace_one_at(text, &r, 3, "y", true, false), None);
+        // Groups work for one replacement too.
+        let r = re(r"(\w)(\w)", true, true, false);
+        assert_eq!(replace_one_at("ab cd", &r, 3, "$2$1", true, false), Some((5, "dc".to_string())));
+    }
+
+    #[test]
+    fn find_in_a_scope() {
+        let text = "ab\nab\nab\n";
+        let r = re("ab", false, true, false);
+        // Bytes 3..6 hold the second line.
+        assert_eq!(find_matches(text, &r, Some((3, 6)), 10), vec![(3, 5)]);
+        // A match crossing the scope's end does not count.
+        assert_eq!(find_matches(text, &r, Some((3, 4)), 10), vec![]);
+        let (out, n) = replace_matches(text, &r, "X", false, false, Some((3, 9)));
+        assert_eq!((out.as_str(), n), ("ab\nX\nX\n", 2));
+        // Unicode: char ranges.
+        let text = "đá đá";
+        let r = re("đá", false, true, false);
+        assert_eq!(find_matches(text, &r, None, 10), vec![(0, 2), (3, 5)]);
+        assert_eq!(find_matches(text, &r, None, 1), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn occurrences_for_ctrl_d() {
+        let text = "foo foobar foo";
+        // Empty selection: the word at the caret, whole words only.
+        let (range, needle, whole) = occurrence_needle(text, 1, 1).unwrap();
+        assert_eq!((range, needle.as_str(), whole), ((0, 3), "foo", true));
+        assert_eq!(find_all(text, "foo", true, 10), vec![(0, 3), (11, 14)]);
+        assert_eq!(find_all(text, "foo", false, 10), vec![(0, 3), (4, 7), (11, 14)]);
+        // A part of a word matches anywhere.
+        let (_, needle, whole) = occurrence_needle(text, 4, 6).unwrap();
+        assert_eq!((needle.as_str(), whole), ("fo", false));
+        // Next after the last cursor, skipping taken ones, wrapping to the top.
+        assert_eq!(next_occurrence(text, "foo", true, 3, &[(0, 3)]), Some((11, 14)));
+        assert_eq!(next_occurrence(text, "foo", true, 14, &[(11, 14)]), Some((0, 3)));
+        assert_eq!(next_occurrence(text, "foo", true, 14, &[(11, 14), (0, 3)]), None);
+        assert!(occurrence_needle("  ", 1, 1).is_none());
+        assert!(find_all("abc", "", false, 10).is_empty());
+    }
+
+    #[test]
+    fn overlapping_cursors_merge() {
+        // Two overlapping selections and a caret inside one of them.
+        let m = merge_cursors(vec![(4, 8, false), (0, 5, true), (6, 6, false)], 20);
+        assert_eq!(m, vec![(0, 8, true)]);
+        // A caret at the end of a selection joins it; separate ones stay.
+        assert_eq!(merge_cursors(vec![(0, 3, false), (3, 3, true), (5, 5, false)], 20), vec![(0, 3, true), (5, 5, false)]);
+        // Selections that only touch stay two cursors; same carets become one.
+        assert_eq!(merge_cursors(vec![(3, 6, false), (0, 3, false)], 20), vec![(0, 3, false), (3, 6, false)]);
+        assert_eq!(merge_cursors(vec![(2, 2, false), (2, 2, true)], 20), vec![(2, 2, true)]);
+        // Stale cursors past the end are clamped.
+        assert_eq!(merge_cursors(vec![(30, 40, false), (1, 1, true)], 5), vec![(1, 1, true), (5, 5, false)]);
+        // A backwards selection keeps its direction.
+        assert_eq!(merge_cursors(vec![(5, 2, true)], 9), vec![(5, 2, true)]);
+    }
+
+    #[test]
+    fn find_bar_keeps_a_multi_line_selection_for_find_in_selection() {
+        let mut d = Doc::new(1, None, "a".into());
+        d.body = Body::Text;
+        d.text = "one\ntwo\nthree".into();
+        // (head, anchor) over two lines.
+        d.last_cursor = Some((7, 0));
+        let f = Code::open_find(None, Some(&d), false).unwrap();
+        assert_eq!((f.q.as_str(), f.seed, f.scope), ("", Some((0, 7)), None));
+        assert_eq!(f.scope_doc, Some(1));
+        // Reopened from a one-line match: the scope seed stays.
+        d.last_cursor = Some((3, 0));
+        let f = Code::open_find(Some(f), Some(&d), false).unwrap();
+        assert_eq!((f.q.as_str(), f.seed), ("one", Some((0, 7))));
+    }
+
+    #[test]
+    fn multi_cursor_typing_over_overlapping_selections() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "abcdef".into();
+        // Primary 0..4, extra 2..6: one merged selection, replaced once.
+        set_sel(&ctx, id, 0, 4);
+        d.extra = vec![(2, 6)];
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Text("X".into())], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        assert_eq!(d.text, "X");
+        assert!(d.extra.is_empty());
+    }
+
+    #[test]
+    fn ctrl_shift_l_selects_every_whole_word() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "foo foobar foo
+foo".into();
+        // Caret inside the second "foo" (no selection).
+        set_sel(&ctx, id, 12, 12);
+        let ev = egui::Event::Key { key: Key::L, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::SHIFT };
+        ctx.run_ui(egui::RawInput { events: vec![ev], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        assert_eq!(cursor_of(&ctx, id), Some((11, 14)));
+        assert_eq!(d.extra, vec![(0, 3), (15, 18)]);
     }
 }
