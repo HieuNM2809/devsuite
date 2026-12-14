@@ -633,6 +633,10 @@ pub struct Database {
     store_warned: bool,
     /// Numbers the windows of popped-out tabs.
     pop_seq: u64,
+    /// Query tabs closed in this run, newest last, for Ctrl+Shift+T.
+    closed: Vec<crate::dbx::Buffer>,
+    /// A tab with unsaved row edits whose close waits for a confirmation.
+    close_ask: Option<usize>,
 }
 
 /// The query tabs are written every 1.5 s only while Database is shown: write the last edits when
@@ -712,6 +716,8 @@ impl Database {
             buf_keep: false,
             store_warned: false,
             pop_seq: 0,
+            closed: vec![],
+            close_ask: None,
         }
     }
 
@@ -1186,7 +1192,7 @@ impl Database {
                     left.push(if env.is_empty() { name } else { format!("{name} · {env}") });
                 }
                 if let TabKind::Query { x, req, .. } = &t.kind {
-                    if let Some((b, ..)) = &x.batch {
+                    if let Some((b, ..)) = x.batch.as_ref().filter(|_| t.guard.is_none()) {
                         left.push(crate::i18n::tf(format!("Đang chạy câu lệnh {}/{}", (b.next + 1).min(b.stmts.len()), b.stmts.len())));
                     } else if req.is_some() {
                         left.push(crate::i18n::t("Đang chạy…").to_string());
@@ -1633,7 +1639,81 @@ impl Database {
         }
     }
 
+    /// Closes tab `i` (its SQL is kept for Ctrl+Shift+T); the active tab stays the same one.
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let t = self.tabs.remove(i);
+        if let Some(b) = closed_buffer(&t) {
+            push_closed(&mut self.closed, b);
+        }
+        if self.active > i {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Ctrl+Shift+T: opens again the last closed query tab whose connection still exists.
+    fn reopen_closed(&mut self, ctx: &egui::Context) {
+        while let Some(b) = self.closed.pop() {
+            if self.conn(&b.conn).is_some() {
+                self.open_sql(&b.conn, b.db, b.sql);
+                if let Some(t) = self.tabs.last_mut().filter(|_| !b.title.trim().is_empty()) {
+                    t.title = b.title;
+                }
+                return;
+            }
+        }
+        kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Không có tab truy vấn nào vừa đóng để mở lại"));
+    }
+
+    /// Asks before a tab with unsaved row edits is closed (they would be lost).
+    fn close_ask_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(i) = self.close_ask else { return };
+        let Some(t) = self.tabs.get(i).filter(|t| t.edit.count() > 0) else {
+            // Saved or discarded meanwhile (or gone): nothing to ask.
+            self.close_ask = None;
+            return;
+        };
+        let (title, n) = (t.title.clone(), t.edit.count());
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("db-close-tab")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(crate::i18n::t("Đóng tab còn thay đổi chưa lưu?")).family(crate::theme::semibold()).size(16.0));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("“{title}” có {n} thay đổi chưa lưu. Đóng tab sẽ bỏ các thay đổi này; bảng không bị đụng tới."))).color(p.fg2)).wrap());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if kit::danger_btn(ui, p, "trash", crate::i18n::t("Bỏ thay đổi và đóng")).clicked() {
+                    answer = Some(true);
+                }
+                if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if m.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.close_ask = None;
+                self.close_tab(i);
+            }
+            Some(false) => self.close_ask = None,
+            None => {}
+        }
+    }
+
     fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        // Ctrl+Shift+T before Ctrl+T, which would take it too (extra Shift is ignored there).
+        // No tab shortcuts while the close question is open: they would move its tab index.
+        let asking = self.close_ask.is_some();
+        if !asking && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T)) {
+            self.reopen_closed(ctx);
+        }
+        self.close_ask_ui(ctx, p);
         if self.tabs.is_empty() {
             let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
             let mut new_conn = false;
@@ -1683,14 +1763,16 @@ impl Database {
         let mut close_others: Option<usize> = None;
         // (tab, true = into its own window / false = back into the strip).
         let mut pop: Option<(usize, bool)> = None;
+        let mut reopen = false;
+        let can_reopen = !self.closed.is_empty();
         // Ctrl+T new query tab (on the active tab's connection), Ctrl+W close, Ctrl+Tab next.
-        let (new_tab, close_tab, next_tab, prev_tab) = ctx.input_mut(|i| {
+        let (new_tab, close_tab, next_tab, prev_tab) = if asking { (false, false, false, false) } else { ctx.input_mut(|i| {
             let ct = i.consume_key(egui::Modifiers::COMMAND, egui::Key::T);
             let cw = i.consume_key(egui::Modifiers::COMMAND, egui::Key::W);
             let prev = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Tab);
             let next = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab);
             (ct, cw, next, prev)
-        });
+        }) };
         let n_tabs = self.tabs.len();
         // Tabs in their own window are skipped (unless every tab is).
         if next_tab || prev_tab {
@@ -1709,12 +1791,7 @@ impl Database {
             return;
         }
         if close_tab {
-            let a = self.active.min(n_tabs - 1);
-            if self.tabs[a].edit.count() > 0 {
-                kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Tab còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi đóng"));
-            } else {
-                close = Some(a);
-            }
+            close = Some(self.active.min(n_tabs - 1));
         }
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1753,7 +1830,7 @@ impl Database {
                         let is_query = matches!(t.kind, TabKind::Query { .. });
                         let can_pop = can_pop_out(&t.kind);
                         let popped = t.popped.is_some();
-                        b.on_hover_text(crate::i18n::t("Chuột phải: đổi tên, nhân bản, đóng · Ctrl+T tab truy vấn mới · Ctrl+W đóng · Ctrl+Tab tab sau")).context_menu(|ui| {
+                        b.on_hover_text(crate::i18n::t("Chuột phải: đổi tên, nhân bản, đóng · Ctrl+T tab truy vấn mới · Ctrl+W đóng · Ctrl+Shift+T mở lại tab vừa đóng · Ctrl+Tab tab sau")).context_menu(|ui| {
                             if is_query {
                                 ui.label(RichText::new(crate::i18n::t("Tên tab")).size(11.5).color(p.fg3));
                                 let r = ui.add(egui::TextEdit::singleline(&mut t.title).desired_width(220.0));
@@ -1783,8 +1860,12 @@ impl Database {
                                 close = Some(i);
                                 ui.close();
                             }
-                            if ui.button(crate::i18n::t("Đóng các tab khác")).clicked() {
+                            if ui.button(crate::i18n::t("Đóng các tab khác")).on_hover_text(crate::i18n::t("Tab còn thay đổi chưa lưu và tab ở cửa sổ riêng vẫn mở")).clicked() {
                                 close_others = Some(i);
+                                ui.close();
+                            }
+                            if ui.add_enabled(can_reopen, egui::Button::new(crate::i18n::t("Mở lại tab vừa đóng")).shortcut_text("Ctrl+Shift+T")).clicked() {
+                                reopen = true;
                                 ui.close();
                             }
                         });
@@ -1798,6 +1879,10 @@ impl Database {
                 });
             });
         });
+        if reopen {
+            self.reopen_closed(ctx);
+            return;
+        }
         match pop {
             Some((i, true)) => {
                 self.pop_out(i);
@@ -1823,14 +1908,24 @@ impl Database {
         if let Some(i) = close_others {
             // Tabs with unsaved row edits, and tabs in their own window, stay open.
             let keep = self.tabs.remove(i);
-            self.tabs.retain(|t| t.edit.count() > 0 || t.popped.is_some());
+            let (stay, gone): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(|t| t.edit.count() > 0 || t.popped.is_some());
+            for t in &gone {
+                if let Some(b) = closed_buffer(t) {
+                    push_closed(&mut self.closed, b);
+                }
+            }
+            self.tabs = stay;
             self.tabs.insert(0, keep);
             self.active = 0;
             return;
         }
         if let Some(i) = close {
-            self.tabs.remove(i);
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            // Unsaved row edits (from any way of closing: Ctrl+W, ×, middle click, the menu) ask first.
+            if self.tabs[i].edit.count() > 0 {
+                self.close_ask = Some(i);
+            } else {
+                self.close_tab(i);
+            }
             return;
         }
         let i = self.active.min(self.tabs.len() - 1);
@@ -2495,7 +2590,9 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     filter.clear();
                     apply = true;
                 }
-                if apply && pending == 0 {
+                if apply && pending > 0 {
+                    kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
+                } else if apply {
                     if sql && !nav.raw {
                         *filter = build_where(&engine, &nav.conds);
                     }
@@ -2555,7 +2652,9 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                     });
                 });
-                if apply && pending == 0 {
+                if apply && pending > 0 {
+                    kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
+                } else if apply {
                     *sort = nav.sorts.iter().filter(|s| !s.0.is_empty()).cloned().collect();
                     *page = 0;
                     reload = true;
@@ -2584,7 +2683,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
                     grid_ui_ex(ui, p, r, ("table", name.as_str()), sort, &mut out, Some((edit, !pk.is_empty())), (&target, &engine));
                 });
-                if pending == 0 {
+                if pending > 0 && (out.sort.is_some() || out.filter.is_some()) {
+                    // Sorting or filtering reloads the page, which would drop the edits.
+                    kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
+                } else if pending == 0 {
                     if let Some((c, desc, add)) = out.sort {
                         sort_click(sort, c, desc, add);
                         nav.sorts = sort.clone();
@@ -2616,7 +2718,8 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
-                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi")).clicked() {
+                    // Not while a save is on its way: its answer clears the edits and reloads.
+                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi")).clicked() && pending > 0 && !busy {
                         edit.clear();
                     }
                     if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
@@ -2948,7 +3051,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let mut cancel_run = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let can = req.is_none() && !sql.trim().is_empty();
+        let can = req.is_none() && guard.is_none() && !sql.trim().is_empty();
         if prod {
             ui.label(RichText::new(" PROD ").family(crate::theme::bold()).size(11.0).color(Color32::WHITE).background_color(crate::dbx::env_color("prod").unwrap_or(Color32::RED))).on_hover_text(crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận"));
         }
@@ -2959,7 +3062,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             run = Some(true);
         }
         // A script running: which statement, and a way to stop after it.
-        if let Some((b, ..)) = x.batch.as_mut() {
+        if let Some((b, ..)) = x.batch.as_mut().filter(|_| guard.is_none()) {
             ui.label(RichText::new(crate::i18n::tf(format!("Câu lệnh {}/{}", (b.next + 1).min(b.stmts.len()), b.stmts.len()))).size(12.0).color(p.fg2));
             if kit::btn(ui, p, "x", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau câu lệnh đang chạy")).clicked() {
                 b.stop();
@@ -3009,6 +3112,8 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ("Ctrl+C / Ctrl+Shift+C", "Sao chép ô đã chọn / kèm tiêu đề"),
                     ("Shift+Enter", "Xem giá trị của ô"),
                     ("Ctrl+D", "Bật / tắt bảng chi tiết dòng"),
+                    ("Ctrl+T / Ctrl+W", "Tab truy vấn mới / đóng tab"),
+                    ("Ctrl+Shift+T", "Mở lại tab vừa đóng"),
                 ] {
                     ui.label(RichText::new(k).monospace().size(12.0).color(p.accent));
                     ui.label(RichText::new(crate::i18n::t(what)).size(12.5).color(p.fg2));
@@ -3252,7 +3357,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     if te.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) && crate::dbx::explain_sql(&engine, "x").is_some() {
         explain = true;
     }
-    if te.has_focus() && req.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+    if te.has_focus() && req.is_none() && guard.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
         run = Some(ui.input(|i| i.modifiers.shift));
     }
     // The selection, else the statement at the cursor (char range in the editor).
@@ -3462,7 +3567,10 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             let n = if shown_n == total { crate::i18n::tf(format!("{total} dòng")) } else { crate::i18n::tf(format!("{shown_n} / {total} dòng")) };
             ui.label(RichText::new(n).color(p.fg2));
         }
-        ui.label(RichText::new(format!("{} ms", res["elapsed_ms"])).color(p.fg3));
+        // Not every answer has a time (a script's sets, some engines): no "null ms".
+        if let Some(ms) = res["elapsed_ms"].as_f64() {
+            ui.label(RichText::new(crate::dbx::fmt_ms(ms.max(0.0).round() as u64)).color(p.fg3));
+        }
         if set["truncated"].as_bool().unwrap_or(false) {
             ui.label(RichText::new(crate::i18n::t("Chỉ hiện 5000 dòng đầu.")).size(12.0).color(p.fg3));
         }
@@ -3534,6 +3642,26 @@ fn popup_title(title: &str, conn: &str) -> String {
         title.to_string()
     } else {
         format!("{title} · {conn}")
+    }
+}
+
+/// How many closed query tabs Ctrl+Shift+T can bring back.
+const CLOSED_MAX: usize = 20;
+
+/// What a closed tab leaves for Ctrl+Shift+T: a query tab with some text.
+fn closed_buffer(t: &Tab) -> Option<crate::dbx::Buffer> {
+    match &t.kind {
+        TabKind::Query { db, sql, .. } if !sql.trim().is_empty() => Some(crate::dbx::Buffer { conn: t.conn.clone(), db: db.clone(), title: t.title.clone(), sql: sql.clone() }),
+        _ => None,
+    }
+}
+
+/// Keeps a closed tab (newest last), at most `CLOSED_MAX`: the same text closed again moves up.
+fn push_closed(list: &mut Vec<crate::dbx::Buffer>, b: crate::dbx::Buffer) {
+    list.retain(|x| !(x.conn == b.conn && x.sql == b.sql));
+    list.push(b);
+    if list.len() > CLOSED_MAX {
+        list.drain(..list.len() - CLOSED_MAX);
     }
 }
 
@@ -3706,6 +3834,8 @@ struct GridSel {
     form_q: String,
     /// Statistics of the selected cells, with what they were counted for (see `stats_key`).
     stats: Option<(StatsKey, crate::dbx::SelStats)>,
+    /// Bumped by "fit every column": the column widths start again from the content.
+    fit: u32,
 }
 
 /// (bounds of the selection, rows buffer address, rows shown, pending edits): the cached
@@ -3804,6 +3934,27 @@ fn sel_text(s: &GridSel, rows: &[Value], e: Option<&Edit>, cols: &[String], tota
     }
 }
 
+/// The distinct values of a column as an SQL list, "(1, 2, 'a')", in the order first seen, with
+/// how many: numbers and booleans bare, everything else quoted (a text "42" stays '42', which
+/// every engine compares with a text column). NULLs are left out (IN never matches them).
+fn in_list(vals: &[Value]) -> (String, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = vec![];
+    for v in vals {
+        let lit = match v {
+            Value::Null => continue,
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => if *b { "TRUE".to_string() } else { "FALSE".to_string() },
+            other => format!("'{}'", cell_text(other).replace('\'', "''")),
+        };
+        if seen.insert(lit.clone()) {
+            out.push(lit);
+        }
+    }
+    let n = out.len();
+    (format!("({})", out.join(", ")), n)
+}
+
 /// A result grid that is not a table's data (see `grid_ui_ex`).
 pub(crate) fn grid_ui(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, &str), sort: &[(String, bool)], out: &mut GridOut, edit: Option<(&mut Edit, bool)>) {
     grid_ui_ex(ui, p, rs, id, sort, out, edit, ("result", ""));
@@ -3834,7 +3985,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     let sel_id = egui::Id::NULL.with(("grid-sel", id));
     let mut s: GridSel = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or_default();
     if s.shape != (rows.len(), ncols) {
-        s = GridSel { shape: (rows.len(), ncols), form: s.form, form_q: std::mem::take(&mut s.form_q), ..Default::default() };
+        s = GridSel { shape: (rows.len(), ncols), form: s.form, form_q: std::mem::take(&mut s.form_q), fit: s.fit, ..Default::default() };
     }
     let last = (total.saturating_sub(1), ncols - 1);
     s.cur = (s.cur.0.min(last.0), s.cur.1.min(last.1));
@@ -4058,8 +4209,11 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             }
         }
     }
-    // Columns start as wide as their content (first 50 rows); new columns, new widths.
-    let widths = crate::dbx::col_widths(&cols, rows, 50, 7.6, 26.0, (64.0, 360.0));
+    // Columns start as wide as their content (first 50 rows; up to 1000 once "fit" was asked);
+    // new columns, new widths.
+    let widths = crate::dbx::col_widths(&cols, rows, if s.fit > 0 { 1000 } else { 50 }, 7.6, 26.0, (64.0, 360.0));
+    let mut fit_req = false;
+    let mut col_in: Option<usize> = None;
     let cols_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4067,7 +4221,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         h.finish()
     };
     egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
-        let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
+        let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key, s.fit)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
         for w in &widths {
             tb = tb.column(Column::initial(*w).at_least(40.0).clip(true));
         }
@@ -4125,6 +4279,15 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         }
                         if ui.button(crate::i18n::t("Sao chép tên cột")).clicked() {
                             ui.ctx().copy_text(c.clone());
+                            ui.close();
+                        }
+                        if ui.add_enabled(total > 0, egui::Button::new(crate::i18n::t("Sao chép giá trị dạng IN (…)"))).on_hover_text(crate::i18n::t("Các giá trị khác nhau, không NULL, của các dòng đang hiện: (1, 2, 'a')")).clicked() {
+                            col_in = Some(ci);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(crate::i18n::t("Vừa nội dung mọi cột")).on_hover_text(crate::i18n::t("Đặt lại độ rộng các cột theo nội dung (tối đa 1000 dòng đầu)")).clicked() {
+                            fit_req = true;
                             ui.close();
                         }
                     });
@@ -4381,6 +4544,21 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     if let Some(to) = next_row {
         s.set(to, false);
         s.reveal = true;
+    }
+    if fit_req {
+        s.fit = s.fit.wrapping_add(1).max(1);
+        ui.ctx().request_repaint();
+    }
+    if let Some(ci) = col_in {
+        let e = edit.as_ref().map(|e| &*e.0);
+        let vals: Vec<Value> = (0..total).map(|r| shown_value(rows, e, r, ci)).collect();
+        let (text, n) = in_list(&vals);
+        if n == 0 {
+            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Cột không có giá trị nào khác NULL"));
+        } else {
+            ui.ctx().copy_text(text);
+            kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {n} giá trị dạng IN (…)")));
+        }
     }
     if let Some((c, extend)) = col_sel.filter(|_| total > 0) {
         s.select_col(c, last.0, extend);
@@ -5005,6 +5183,44 @@ mod tests {
         assert_eq!(view_rows(&cols, &set, &[], "").len(), 4);
         assert_eq!(short_sql("a\n".repeat(20).as_str()).lines().count(), 15);
         assert_eq!(short_sql("  select 1  "), "select 1");
+    }
+
+    #[test]
+    fn column_in_list() {
+        let vals = vec![json!(3), json!(null), json!("O'Brien"), json!(3), json!("42"), json!(true), json!(1.5), json!("Hà Nội"), json!("O'Brien")];
+        assert_eq!(in_list(&vals), ("(3, 'O''Brien', '42', TRUE, 1.5, 'Hà Nội')".to_string(), 6));
+        assert_eq!(in_list(&[json!(null)]), ("()".to_string(), 0));
+        assert_eq!(in_list(&[]).1, 0);
+        // A number and the same digits as text are different values.
+        assert_eq!(in_list(&[json!(7), json!("7")]).0, "(7, '7')");
+    }
+
+    fn query_tab(conn: &str, sql: &str) -> Tab {
+        Tab { conn: conn.into(), engine: "sqlite".into(), nav: NavUi::default(), title: "Q".into(), kind: TabKind::Query { db: Some("main".into()), sql: sql.into(), results: None, req: None, result_idx: 0, x: Box::default() }, error: None, edit: Edit::default(), job: None, note: None, guard: None, popped: None }
+    }
+
+    #[test]
+    fn closed_tabs() {
+        // Only query tabs with text are kept.
+        assert!(closed_buffer(&query_tab("c1", "  \n")).is_none());
+        let b = closed_buffer(&query_tab("c1", "select 1")).unwrap();
+        assert_eq!((b.conn.as_str(), b.db.as_deref(), b.sql.as_str()), ("c1", Some("main"), "select 1"));
+        let mut list = vec![];
+        for k in 0..(CLOSED_MAX + 5) {
+            push_closed(&mut list, closed_buffer(&query_tab("c1", &format!("select {k}"))).unwrap());
+        }
+        // The oldest go first; the newest is last.
+        assert_eq!(list.len(), CLOSED_MAX);
+        assert_eq!(list.last().unwrap().sql, format!("select {}", CLOSED_MAX + 4));
+        assert_eq!(list[0].sql, "select 5");
+        // The same text closed again moves to the end instead of being there twice.
+        push_closed(&mut list, closed_buffer(&query_tab("c1", "select 5")).unwrap());
+        assert_eq!(list.len(), CLOSED_MAX);
+        assert_eq!(list.last().unwrap().sql, "select 5");
+        assert_eq!(list.iter().filter(|b| b.sql == "select 5").count(), 1);
+        // On another connection it is another tab.
+        push_closed(&mut list, closed_buffer(&query_tab("c2", "select 5")).unwrap());
+        assert_eq!(list.iter().filter(|b| b.sql == "select 5").count(), 2);
     }
 
     #[test]
