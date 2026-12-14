@@ -665,8 +665,9 @@ struct Session {
     child: Box<dyn Child + Send + Sync>,
     done: Arc<AtomicBool>,
     size: (u16, u16),
-    /// Selection in visible-screen cells: (anchor, head) as (row, col).
-    sel: Option<((u16, u16), (u16, u16))>,
+    /// Selection: (anchor, head) as (absolute line, column), so it stays on its text when the
+    /// view scrolls or new output pushes the lines up, and may reach into the scrollback.
+    sel: Option<((usize, u16), (usize, u16))>,
     id: u64,
     /// The last folder the shell reported and whether it exists (see cur_dir).
     dir_ok: Mutex<Option<(PathBuf, bool)>>,
@@ -859,14 +860,14 @@ impl Session {
         if seen.as_ref().is_some_and(|s| s.1) { d } else { self.cwd.clone() }
     }
 
+    /// Whether something is selected (cheap: no text is read).
+    fn has_sel(&self) -> bool {
+        self.sel.is_some_and(|(a, b)| a != b)
+    }
+
     fn selected_text(&self) -> Option<String> {
-        let (a, b) = self.sel?;
-        let (s, e) = if a <= b { (a, b) } else { (b, a) };
-        if s == e {
-            return None;
-        }
-        let p = self.parser.lock().unwrap();
-        Some(p.screen().contents_between(s.0, s.1, e.0, e.1 + 1)).filter(|t| !t.is_empty())
+        let sel = self.sel.filter(|(a, b)| a != b)?;
+        sel_text(&mut self.parser.lock().unwrap(), sel)
     }
 }
 
@@ -945,6 +946,9 @@ struct Saved {
     /// Ask before a paste with line breaks in it.
     #[serde(default = "yes")]
     paste_warn: bool,
+    /// Copy the selection to the clipboard as soon as the mouse lets go.
+    #[serde(default)]
+    copy_on_select: bool,
     /// Open the Terminal tab's tabs again (folder, name, colour) at the next start.
     #[serde(default = "yes")]
     restore: bool,
@@ -1159,6 +1163,7 @@ enum Changed {
     Snippets,
     Custom,
     PasteWarn,
+    CopyOnSelect,
     Restore,
     Tabs,
 }
@@ -1212,6 +1217,8 @@ pub struct Terminal {
     export: Option<u64>,
     /// Ask before pasting text with line breaks (each line may run as a command).
     paste_warn: bool,
+    /// Copy what is selected with the mouse at once (no Ctrl+C needed).
+    copy_on_select: bool,
     /// A paste waiting for the user's yes.
     paste_ask: Option<PasteAsk>,
     /// Reopen the tabs at the next start (the Terminal tab only, not Code's panel).
@@ -1349,6 +1356,8 @@ struct Find {
     /// The regular expression does not compile: why.
     error: Option<String>,
     cur: usize,
+    /// Absolute line of `hits`' line 0 when they were found (lines dropped off the top then).
+    base: usize,
     focus: bool,
     searched: Option<(String, bool, bool, u64)>,
     /// The compiled query, for drawing the matches.
@@ -1376,6 +1385,12 @@ fn search_lines(lines: &[String], re: &regex::Regex) -> (Vec<usize>, usize) {
         }
     }
     (hits, count)
+}
+
+/// After a new search: the index of the first hit at or after absolute line `prev` (the match
+/// that was current), the last hit when it was dropped and nothing newer matches.
+fn follow_hit(hits: &[usize], base: usize, prev: usize) -> usize {
+    hits.partition_point(|h| h + base < prev).min(hits.len().saturating_sub(1))
 }
 
 /// The matches in one line as (first char, chars), for drawing them over the grid.
@@ -1565,6 +1580,7 @@ impl Terminal {
             snips: std::env::var_os("DEVSUITE_NATIVE_TERM_SNIPPETS").map(|_| SnipPalette { focus: true, ..Default::default() }),
             export: None,
             paste_warn: s.as_ref().is_none_or(|s| s.paste_warn),
+            copy_on_select: s.as_ref().is_some_and(|s| s.copy_on_select),
             paste_ask: None,
             restore: s.as_ref().is_none_or(|s| s.restore),
             saved_tabs: s.as_ref().map(|s| s.tabs.clone()).unwrap_or_default(),
@@ -1632,6 +1648,7 @@ impl Terminal {
             Changed::Snippets => s.snippets = snippets_cell().lock().unwrap().clone(),
             Changed::Custom => s.custom = custom_cell().lock().unwrap().clone(),
             Changed::PasteWarn => s.paste_warn = self.paste_warn,
+            Changed::CopyOnSelect => s.copy_on_select = self.copy_on_select,
             Changed::Restore => s.restore = self.restore,
             Changed::Tabs => {
                 s.tabs = self.saved_tabs.clone();
@@ -1653,6 +1670,7 @@ impl Terminal {
             snippets: snippets_cell().lock().unwrap().clone(),
             custom: custom_cell().lock().unwrap().clone(),
             paste_warn: self.paste_warn,
+            copy_on_select: self.copy_on_select,
             restore: self.restore,
             tabs: self.saved_tabs.clone(),
             active_tab: self.saved_active,
@@ -2156,36 +2174,77 @@ impl Terminal {
                 let c = ((pos.x - area.left()) / cw).floor().clamp(0.0, (cols - 1) as f32) as u16;
                 (r, c)
             };
-            // Mouse selection.
+            // Mouse selection, kept in absolute lines (see Session::sel).
+            let top = {
+                let g = t.parser.lock().unwrap();
+                g.callbacks().top(g.screen())
+            };
+            let abs = |(r, c): (u16, u16)| (top + r as usize, c);
+            let mut sel_done = false;
             if resp.drag_started() {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    let c = cell_at(pos);
+                    let c = abs(cell_at(pos));
                     t.sel = Some((c, c));
                 }
             } else if resp.dragged() {
-                if let (Some(pos), Some(s)) = (resp.interact_pointer_pos(), t.sel.as_mut()) {
-                    s.1 = cell_at(pos);
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    // Dragged past the top or bottom edge: the view scrolls along, a line a frame.
+                    let step = drag_scroll_step(pos.y, area.top(), area.bottom());
+                    let top = if step != 0 {
+                        let mut g = t.parser.lock().unwrap();
+                        if !g.screen().alternate_screen() {
+                            let cur = g.screen().scrollback();
+                            g.screen_mut().set_scrollback((cur as i64 + step as i64).max(0) as usize);
+                            // Frames only while there is more to scroll.
+                            if g.screen().scrollback() != cur {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                            }
+                        }
+                        g.callbacks().top(g.screen())
+                    } else {
+                        top
+                    };
+                    let (r, c) = cell_at(pos);
+                    if let Some(s) = t.sel.as_mut() {
+                        s.1 = (top + r as usize, c);
+                    }
                 }
             } else if resp.clicked() {
                 t.sel = None;
             }
-            if resp.double_clicked() {
+            if resp.drag_stopped() {
+                sel_done = true;
+            }
+            if resp.double_clicked() || resp.triple_clicked() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (r, c) = cell_at(pos);
-                    let p = t.parser.lock().unwrap();
-                    let s = p.screen();
-                    let word = |c: u16| s.cell(r, c).map(|x| x.contents()).is_some_and(|x| !x.is_empty() && !x.chars().all(char::is_whitespace));
-                    if word(c) {
-                        let (mut a, mut b) = (c, c);
-                        while a > 0 && word(a - 1) {
+                    let g = t.parser.lock().unwrap();
+                    let s = g.screen();
+                    let line = top + r as usize;
+                    let picked = if resp.triple_clicked() {
+                        // The whole row, and the rows it wrapped into / from.
+                        let (mut a, mut b) = (r, r);
+                        while a > 0 && s.row_wrapped(a - 1) {
                             a -= 1;
                         }
-                        while b + 1 < cols && word(b + 1) {
+                        while b + 1 < rows && s.row_wrapped(b) {
                             b += 1;
                         }
-                        drop(p);
-                        t.sel = Some(((r, a), (r, b)));
+                        Some(((top + a as usize, 0), (top + b as usize, cols - 1)))
+                    } else {
+                        word_bounds(s, r, c).map(|(a, b)| ((line, a), (line, b)))
+                    };
+                    drop(g);
+                    if let Some(sel) = picked {
+                        t.sel = Some(sel);
+                        sel_done = true;
                     }
+                }
+            }
+            // Copy on select (a setting): the text goes to the clipboard as the mouse lets go.
+            if sel_done && self.copy_on_select {
+                if let Some(text) = t.selected_text() {
+                    ctx.copy_text(text);
                 }
             }
             // Right click: a menu (copy, paste, select all, last output, find, clear, split).
@@ -2194,7 +2253,7 @@ impl Terminal {
                 resp.request_focus();
             }
             {
-                let has_sel = t.selected_text().is_some();
+                let has_sel = t.has_sel();
                 let has_last = last_output_block(t.parser.lock().unwrap().callbacks()).is_some();
                 let split_keys = if self.embedded.is_none() { "Alt+Shift+D" } else { "" };
                 let snip_keys = if self.embedded.is_none() { "Ctrl+Shift+P" } else { "" };
@@ -2209,7 +2268,7 @@ impl Terminal {
                     if item(ui, true, crate::i18n::t("Dán"), "Ctrl+Shift+V") {
                         menu = Some(PaneMenu::Paste);
                     }
-                    if item(ui, true, crate::i18n::t("Chọn tất cả"), "") {
+                    if item(ui, true, crate::i18n::t("Chọn tất cả"), "Ctrl+Shift+A") {
                         menu = Some(PaneMenu::SelectAll);
                     }
                     ui.separator();
@@ -2257,7 +2316,7 @@ impl Terminal {
                     }
                 }
                 Some(PaneMenu::Paste) => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                Some(PaneMenu::SelectAll) => t.sel = Some(((0, 0), (rows - 1, cols - 1))),
+                Some(PaneMenu::SelectAll) => select_all(t),
                 Some(PaneMenu::CopyLast) => copy_last_output(&ctx, t),
                 Some(PaneMenu::Find) => {
                     let f = self.find.get_or_insert_with(Find::default);
@@ -2318,23 +2377,23 @@ impl Terminal {
             let mut block_act = None;
             let mut to_bottom = false;
             let done = t.done.load(Ordering::SeqCst);
-            let sel = t.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
             {
                 let guard = t.parser.lock().unwrap();
                 let s = guard.screen();
+                let sel = t.sel.and_then(|sel| sel_visible(sel, guard.callbacks().top(s), s.size().0.get(), s.size().1.get()));
                 draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, p.sel);
                 // The matches are the active tab's: never drawn over the other half of a split.
                 if let Some((f, re)) = self.find.as_ref().filter(|f| !f.hits.is_empty() && idx == self.active).and_then(|f| Some((f, f.re.as_ref()?))) {
-                    // Highlight the matches on screen; the current line's stronger.
-                    let first = line_of_top(s);
-                    let (rows_n, cols_n) = s.size();
-                    for (r, text) in s.rows(0, cols_n.get()).enumerate().take(rows_n.get() as usize) {
-                        let line = first + r;
+                    // Highlight the matches on screen; the current line's stronger. Lines are
+                    // compared as absolute ones (hits count from the oldest line kept then).
+                    let first = guard.callbacks().dropped + line_of_top(s);
+                    for r in 0..s.size().0.get() {
+                        let Some(line) = (first + r as usize).checked_sub(f.base) else { continue };
                         if f.hits.binary_search(&line).is_err() {
                             continue;
                         }
                         let current = f.hits.get(f.cur) == Some(&line);
-                        for (col, w) in match_spans(&text, re) {
+                        for (col, w) in row_match_cells(s, r, re) {
                             let rr = egui::Rect::from_min_size(egui::pos2(area.left() + col as f32 * cw, area.top() + r as f32 * rh), egui::vec2(w as f32 * cw, rh));
                             ui.painter().rect_filled(rr, 2.0, Color32::from_rgba_unmultiplied(0xf2, 0xc0, 0x37, if current { 150 } else { 70 }));
                         }
@@ -2550,12 +2609,14 @@ impl Terminal {
         }
         // Search again when the query or its options change or new output arrived.
         let mut g = t.parser.lock().unwrap();
-        let max = max_scrollback(&mut g);
-        TOTAL_SB.store(max, Ordering::Relaxed);
-        let stamp = (g.screen().contents().len() + max) as u64;
+        let stamp = find_stamp(&mut g);
         let key = (f.query.clone(), f.case, f.regex, stamp);
         if f.searched.as_ref() != Some(&key) {
             let new_query = f.hits.is_empty() || f.searched.as_ref().is_none_or(|k| k.0 != f.query || k.1 != f.case || k.2 != f.regex);
+            // The current match as an absolute line: lines dropping off a full scrollback shift
+            // every hit's number, and the current one must stay on the same text.
+            let prev = f.hits.get(f.cur).map(|l| l + f.base);
+            f.base = g.callbacks().dropped;
             match find_regex(&f.query, f.case, f.regex) {
                 Ok(Some(re)) => {
                     let lines = all_lines(&mut g);
@@ -2576,6 +2637,8 @@ impl Terminal {
                 f.cur = f.hits.len() - 1;
                 step = 0;
                 reveal(&mut g, f.hits[f.cur]);
+            } else if let Some(prev) = prev {
+                f.cur = follow_hit(&f.hits, f.base, prev);
             }
             f.cur = f.cur.min(f.hits.len().saturating_sub(1));
         }
@@ -2887,6 +2950,11 @@ impl Terminal {
                         self.paste_warn = warn;
                         self.persist(Changed::PasteWarn);
                     }
+                    let mut cos = self.copy_on_select;
+                    if ui.checkbox(&mut cos, crate::i18n::t("Tự sao chép khi bôi đen")).on_hover_text(crate::i18n::t("Thả chuột (hoặc nhấp đúp / nhấp ba lần) là văn bản đã chọn vào clipboard, không cần Ctrl+C")).changed() {
+                        self.copy_on_select = cos;
+                        self.persist(Changed::CopyOnSelect);
+                    }
                     if self.embedded.is_none() {
                         let mut on = self.restore;
                         if ui.checkbox(&mut on, crate::i18n::t("Mở lại các tab khi khởi động")).on_hover_text(crate::i18n::t("Shell, thư mục, tên và màu của từng tab (không gồm SSH và AI)")).changed() {
@@ -2900,7 +2968,7 @@ impl Terminal {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() {
-                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
+                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+Shift+A chọn tất cả · nhấp đúp chọn từ, nhấp ba lần chọn dòng, kéo ra ngoài mép để cuộn · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -4005,6 +4073,11 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                     }
                     continue;
                 }
+                // Ctrl+Shift+A: select everything, the scrollback too.
+                if m.ctrl && m.shift && key == K::A {
+                    select_all(t);
+                    continue;
+                }
                 if m.ctrl && m.shift && key == K::V {
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     continue;
@@ -4214,6 +4287,8 @@ fn clear_tab(ctx: &egui::Context, t: &mut Session) {
         crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Không xoá được khi một chương trình toàn màn hình đang mở"));
         return;
     }
+    // Its text is gone.
+    t.sel = None;
     if let Some(b) = reply {
         t.send(b);
     }
@@ -4569,6 +4644,93 @@ fn scroll_to_line(p: &mut vt100::Parser<Cb>, line: usize) {
     p.screen_mut().set_scrollback(off);
 }
 
+/// The text of selection `sel` ((absolute line, column) pairs, in any order; the end cell is
+/// included), also where it reaches into the scrollback. Rows that wrapped are joined, trailing
+/// line breaks dropped. None when nothing of it is left (its lines dropped off the top).
+fn sel_text(p: &mut vt100::Parser<Cb>, sel: ((usize, u16), (usize, u16))) -> Option<String> {
+    let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
+    let (dropped, sb) = (p.callbacks().dropped, p.screen().scrollback_len());
+    let (rows, cols) = p.screen().size();
+    let (rows, cols) = (rows.get() as usize, cols.get());
+    let last = dropped + sb + rows - 1;
+    if b.0 < dropped || a.0 > last {
+        return None;
+    }
+    let (a, b) = (if a.0 < dropped { (dropped, 0) } else { a }, if b.0 > last { (last, cols - 1) } else { b });
+    let cur = p.screen().scrollback();
+    let mut out = String::new();
+    let (mut line, mut col) = a;
+    while line <= b.0 {
+        scroll_to_line(p, line);
+        let top = p.callbacks().top(p.screen());
+        let r0 = (line - top) as u16;
+        let r1 = (b.0 - top).min(rows - 1) as u16;
+        let end = if top + r1 as usize == b.0 { (b.1 + 1).min(cols) } else { cols };
+        let s = p.screen();
+        out.push_str(&s.contents_between(r0, col.min(cols - 1), r1, end));
+        if top + (r1 as usize) < b.0 && !s.row_wrapped(r1) {
+            out.push('\n');
+        }
+        (line, col) = (top + r1 as usize + 1, 0);
+    }
+    p.screen_mut().set_scrollback(cur);
+    let out = out.trim_end_matches('\n').to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Selection `sel` as cells of the screen shown now (first line on screen `top`, `rows` rows of
+/// `cols`), ordered; cut at the screen's edges, None when none of it is in view.
+fn sel_visible(sel: ((usize, u16), (usize, u16)), top: usize, rows: u16, cols: u16) -> Option<((u16, u16), (u16, u16))> {
+    let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
+    let bottom = top + rows as usize - 1;
+    if b.0 < top || a.0 > bottom {
+        return None;
+    }
+    let s = if a.0 < top { (0, 0) } else { ((a.0 - top) as u16, a.1) };
+    let e = if b.0 > bottom { (rows - 1, cols - 1) } else { ((b.0 - top) as u16, b.1) };
+    Some((s, e))
+}
+
+/// Selects every line kept: the scrollback and the screen.
+fn select_all(t: &mut Session) {
+    let g = t.parser.lock().unwrap();
+    let (s, dropped) = (g.screen(), g.callbacks().dropped);
+    let last = dropped + s.scrollback_len() + s.size().0.get() as usize - 1;
+    let cols = s.size().1.get();
+    drop(g);
+    t.sel = Some(((dropped, 0), (last, cols - 1)));
+}
+
+/// The word under visible cell (`r`, `c`) for a double-click: (first column, last column), None
+/// on a blank. The second half of a wide glyph belongs to its word.
+fn word_bounds(s: &vt100::Screen, r: u16, c: u16) -> Option<(u16, u16)> {
+    let cols = s.size().1.get();
+    let word = |c: u16| s.cell(r, c).is_some_and(|x| x.is_wide_continuation() || (!x.contents().is_empty() && !x.contents().chars().all(char::is_whitespace)));
+    if !word(c) {
+        return None;
+    }
+    let (mut a, mut b) = (c, c);
+    while a > 0 && word(a - 1) {
+        a -= 1;
+    }
+    while b + 1 < cols && word(b + 1) {
+        b += 1;
+    }
+    Some((a, b))
+}
+
+/// Dragging a selection with the pointer at `y`: lines to scroll this frame, back (+) above the
+/// grid's `top`, forward (-) below its `bottom`, faster the farther out; 0 inside.
+fn drag_scroll_step(y: f32, top: f32, bottom: f32) -> i32 {
+    if y < top {
+        (1 + ((top - y) / 40.0) as i32).min(5)
+    } else if y > bottom {
+        -(1 + ((y - bottom) / 40.0) as i32).min(5)
+    } else {
+        0
+    }
+}
+
 fn select_block(t: &Session, i: usize) {
     let mut p = t.parser.lock().unwrap();
     if let Some(l) = p.callbacks().blocks.get(i).map(|b| b.prompt) {
@@ -4725,19 +4887,45 @@ fn max_scrollback(p: &mut vt100::Parser<Cb>) -> usize {
 }
 
 /// Line number (0 = oldest line kept) of the top row shown now.
+/// Of this screen's own scrollback, not a value shared by every terminal (Code's panel, popped
+/// out tabs and the Terminal tab each have theirs).
 fn line_of_top(s: &vt100::Screen) -> usize {
-    // The caller holds the lock; vt100 has no direct getter for the scrollback length, so it is
-    // cached per frame by `reveal`/`all_lines`.
-    TOTAL_SB.load(Ordering::Relaxed).saturating_sub(s.scrollback())
+    s.scrollback_len().saturating_sub(s.scrollback())
 }
 
-static TOTAL_SB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The find bar searches again when this changes: lines dropped off the top, the scrollback's
+/// length and the text on screen (same-length output, like a progress counter, counts too).
+/// Scrolling the view does not change it.
+fn find_stamp(p: &mut vt100::Parser<Cb>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (p.callbacks().dropped, p.screen().scrollback_len()).hash(&mut h);
+    // The live screen (not the part of the scrollback in view).
+    let cur = p.screen().scrollback();
+    p.screen_mut().set_scrollback(0);
+    let (rows, cols) = p.screen().size();
+    for r in 0..rows.get() {
+        for c in 0..cols.get() {
+            if let Some(cell) = p.screen().cell(r, c) {
+                cell.contents().hash(&mut h);
+            }
+        }
+    }
+    p.screen_mut().set_scrollback(cur);
+    h.finish()
+}
+
+/// The matches of `re` in visible row `r`, in cells: (first column, columns). The row is read
+/// cell by cell, so a wide glyph (CJK, emoji) before a match does not shift its highlight.
+fn row_match_cells(s: &vt100::Screen, r: u16, re: &regex::Regex) -> Vec<(u16, u16)> {
+    let (text, at) = row_cells(s, r);
+    match_spans(&text, re).into_iter().filter_map(|(c, n)| Some((*at.get(c)?, *at.get(c + n)? - *at.get(c)?))).collect()
+}
 
 /// All lines: the scrollback (oldest first) then the screen, as plain text.
 fn all_lines(p: &mut vt100::Parser<Cb>) -> Vec<String> {
     let cur = p.screen().scrollback();
     let max = max_scrollback(p);
-    TOTAL_SB.store(max, Ordering::Relaxed);
     let (rows, cols) = p.screen().size();
     let rows = rows.get() as usize;
     let mut out = Vec::with_capacity(max + rows);
@@ -4762,7 +4950,6 @@ fn all_lines(p: &mut vt100::Parser<Cb>) -> Vec<String> {
 /// Scrolls so line `i` is in view, a third from the top.
 fn reveal(p: &mut vt100::Parser<Cb>, i: usize) {
     let max = max_scrollback(p);
-    TOTAL_SB.store(max, Ordering::Relaxed);
     let rows = p.screen().size().0.get() as usize;
     let top = i.saturating_sub(rows / 3);
     p.screen_mut().set_scrollback(max.saturating_sub(top).min(max));
@@ -5662,5 +5849,127 @@ mod tests {
         assert_eq!(repaint_target(None, 500, 501), Repaint::Main);
         assert_eq!(repaint_target(None, 100, 500), Repaint::No);
         assert_eq!(repaint_target(None, 0, 1), Repaint::No);
+    }
+
+    /// Lines "line 0" … "line {n-1}", one per row.
+    fn numbered(p: &mut vt100::Parser<Cb>, n: usize) {
+        for i in 0..n {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn selection_reaches_into_the_scrollback() {
+        let mut p = parser();
+        numbered(&mut p, 25);
+        // 25 lines and the cursor's blank row on a 10-row screen: lines 0..16 in the scrollback.
+        assert_eq!(p.screen().scrollback_len(), 16);
+        // From "line 3" (scrollback) to the end of "line 20" (screen), the view left where it was.
+        p.screen_mut().set_scrollback(2);
+        let text = sel_text(&mut p, ((3, 0), (20, 59))).unwrap();
+        let want: Vec<String> = (3..=20).map(|i| format!("line {i}")).collect();
+        assert_eq!(text, want.join("\n"));
+        assert_eq!(p.screen().scrollback(), 2);
+        // Part of a line, in any order.
+        assert_eq!(sel_text(&mut p, ((5, 7), (5, 2))).unwrap(), "ne 5");
+        // Lines dropped off the top are gone; what is left of a selection is still copied.
+        assert!(sel_text(&mut p, ((0, 0), (0, 5))).is_some());
+        p.callbacks_mut().dropped = 4;
+        assert_eq!(sel_text(&mut p, ((0, 0), (3, 59))), None);
+        assert_eq!(sel_text(&mut p, ((2, 0), (4, 5))).unwrap(), "line 0");
+    }
+
+    #[test]
+    fn selection_stays_on_its_text_when_output_arrives() {
+        let mut p = parser();
+        numbered(&mut p, 5);
+        let sel = ((2, 0), (2, 59));
+        assert_eq!(sel_text(&mut p, sel).unwrap(), "line 2");
+        assert_eq!(sel_visible(sel, p.callbacks().top(p.screen()), 10, 60), Some(((2, 0), (2, 59))));
+        numbered(&mut p, 20);
+        // The text moved up into the scrollback: same text, now off screen.
+        assert_eq!(sel_text(&mut p, sel).unwrap(), "line 2");
+        assert_eq!(sel_visible(sel, p.callbacks().top(p.screen()), 10, 60), None);
+    }
+
+    #[test]
+    fn selection_cut_at_the_screen_edges() {
+        // Lines 10..19 on screen.
+        assert_eq!(sel_visible(((12, 4), (14, 2)), 10, 10, 80), Some(((2, 4), (4, 2))));
+        assert_eq!(sel_visible(((14, 2), (12, 4)), 10, 10, 80), Some(((2, 4), (4, 2))));
+        assert_eq!(sel_visible(((5, 3), (12, 4)), 10, 10, 80), Some(((0, 0), (2, 4))));
+        assert_eq!(sel_visible(((15, 3), (40, 4)), 10, 10, 80), Some(((5, 3), (9, 79))));
+        assert_eq!(sel_visible(((1, 0), (9, 79)), 10, 10, 80), None);
+        assert_eq!(sel_visible(((20, 0), (22, 1)), 10, 10, 80), None);
+    }
+
+    #[test]
+    fn select_all_takes_every_line_kept() {
+        let mut p = parser();
+        numbered(&mut p, 30);
+        p.callbacks_mut().dropped = 0;
+        let (dropped, last) = (0, p.screen().scrollback_len() + 9);
+        let text = sel_text(&mut p, ((dropped, 0), (last, 59))).unwrap();
+        assert!(text.starts_with("line 0\n") && text.ends_with("line 29"), "{text}");
+    }
+
+    #[test]
+    fn find_highlights_sit_on_their_cells_after_wide_glyphs() {
+        let mut p = parser();
+        p.process("漢字 error\r\n".as_bytes());
+        let re = find_regex("error", false, false).unwrap().unwrap();
+        // Two wide glyphs take four cells: the match starts in cell 5, not char 3.
+        assert_eq!(row_match_cells(p.screen(), 0, &re), [(5, 5)]);
+        p.process(b"plain error\r\n");
+        assert_eq!(row_match_cells(p.screen(), 1, &re), [(6, 5)]);
+    }
+
+    #[test]
+    fn find_follows_its_match_and_new_output() {
+        // Hits found with 0 lines dropped, then 3 dropped: the current line 10 is hit 7 now.
+        assert_eq!(follow_hit(&[2, 5, 7, 9], 3, 10), 2);
+        assert_eq!(follow_hit(&[2, 5, 7, 9], 3, 13), 3);
+        // Its line was dropped: the oldest match left.
+        assert_eq!(follow_hit(&[2, 5], 10, 3), 0);
+        // Nothing at or after it: the newest.
+        assert_eq!(follow_hit(&[2, 5], 0, 30), 1);
+        assert_eq!(follow_hit(&[], 0, 30), 0);
+        // Same-length output changes the stamp; scrolling the view does not.
+        let mut p = parser();
+        p.process(b"progress 10%");
+        let a = find_stamp(&mut p);
+        p.process(b"\rprogress 20%");
+        let b = find_stamp(&mut p);
+        assert_ne!(a, b);
+        numbered(&mut p, 30);
+        let c = find_stamp(&mut p);
+        p.screen_mut().set_scrollback(5);
+        assert_eq!(find_stamp(&mut p), c);
+        assert_eq!(p.screen().scrollback(), 5);
+        // The line on top is this screen's own (no value shared between terminals).
+        assert_eq!(line_of_top(p.screen()), p.screen().scrollback_len() - 5);
+    }
+
+    #[test]
+    fn words_and_drag_scrolling() {
+        let mut p = parser();
+        p.process("cd 漢字/x done".as_bytes());
+        // "漢字/x" takes cells 3..=8 (two wide glyphs, then "/x"); its second halves count.
+        assert_eq!(word_bounds(p.screen(), 0, 4), Some((3, 8)));
+        assert_eq!(word_bounds(p.screen(), 0, 0), Some((0, 1)));
+        assert_eq!(word_bounds(p.screen(), 0, 2), None);
+        assert_eq!(drag_scroll_step(50.0, 10.0, 100.0), 0);
+        assert_eq!(drag_scroll_step(5.0, 10.0, 100.0), 1);
+        assert_eq!(drag_scroll_step(-500.0, 10.0, 100.0), 5);
+        assert_eq!(drag_scroll_step(105.0, 10.0, 100.0), -1);
+        assert_eq!(drag_scroll_step(1000.0, 10.0, 100.0), -5);
+    }
+
+    #[test]
+    fn copy_on_select_is_off_unless_saved_on() {
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh"}"#).unwrap();
+        assert!(!s.copy_on_select);
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","copy_on_select":true}"#).unwrap();
+        assert!(s.copy_on_select);
     }
 }
