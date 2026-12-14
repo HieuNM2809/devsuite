@@ -59,12 +59,13 @@ fn find_from(src: &[char], from: usize, pat: &str) -> Option<usize> {
     (from..src.len()).find(|&i| starts_at(src, i, pat))
 }
 
-/// Runs of whitespace become one space.
+/// Runs of whitespace become one space. Only ASCII whitespace counts, as in XML / HTML / CSS: a
+/// non-breaking or ideographic space is text and stays.
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut ws = false;
     for c in s.chars() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             if !ws {
                 out.push(' ');
             }
@@ -427,6 +428,8 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
     let mut stmt = String::new();
     let mut between = false;
     let mut prev: Option<Tk> = None;
+    // The output's last line ends in a -- comment: a ";" must not be written into it.
+    let mut line_com = false;
     let mut i = 0;
     while i < toks.len() {
         let tk = &toks[i];
@@ -443,10 +446,12 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 }
                 w.put(c, true);
                 w.force_nl = true;
+                line_com = true;
                 i += 1;
                 continue;
             }
             Tk::BlockCom(c) => {
+                line_com = false;
                 if tk.own_line && !w.out.is_empty() {
                     let c2 = w.cur;
                     w.nl(c2);
@@ -460,6 +465,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             }
             _ => {}
         }
+        let after_line_com = std::mem::take(&mut line_com);
         let this = tk.k.clone();
         match &tk.k {
             Tk::Word(text) => {
@@ -720,6 +726,9 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 while w.out.ends_with(' ') || w.out.ends_with('\t') || w.out.ends_with('\n') {
                     w.out.pop();
                 }
+                if after_line_com {
+                    w.out.push('\n');
+                }
                 w.out.push_str(";\n\n");
                 w.cur = 0;
                 w.space = false;
@@ -949,8 +958,10 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                         let Some(x) = find_from(src, k, "</") else {
                             return Err(FmtError::at(src, start, tf(format!("Thẻ <{name}> chưa đóng"))));
                         };
-                        let tail = s_of(src, x + 2, (x + 2 + lname.chars().count()).min(n));
-                        if tail.eq_ignore_ascii_case(&lname) {
+                        let after = x + 2 + lname.chars().count();
+                        let tail = s_of(src, x + 2, after.min(n));
+                        // "</pre>" ends <pre>, "</prefix>" does not.
+                        if tail.eq_ignore_ascii_case(&lname) && src.get(after).is_none_or(|c| *c == '>' || *c == '/' || c.is_whitespace()) {
                             break x;
                         }
                         k = x + 2;
@@ -1040,7 +1051,7 @@ fn compact_inner(e: &El, html: bool) -> Option<String> {
             _ => return None,
         }
     }
-    let s = s.trim().to_string();
+    let s = s.trim_matches(' ').to_string();
     (s.chars().count() <= 100).then_some(s)
 }
 
@@ -1055,7 +1066,7 @@ fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut Strin
         match node {
             XN::Text(x) => {
                 let c = collapse_ws(x);
-                let c = c.trim();
+                let c = c.trim_matches(' ');
                 if !c.is_empty() {
                     line(out);
                     out.push_str(c);
@@ -1088,7 +1099,7 @@ fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut Strin
 
 fn is_inline_node(n: Option<&XN>) -> bool {
     match n {
-        Some(XN::Text(x)) => !x.trim().is_empty(),
+        Some(XN::Text(x)) => !x.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty(),
         Some(XN::El(e)) => HTML_INLINE.contains(&e.name.to_lowercase().as_str()),
         _ => false,
     }
@@ -1099,7 +1110,7 @@ fn markup_min(nodes: &[XN], html: bool, out: &mut String) {
         match node {
             XN::Text(x) => {
                 let mut c = collapse_ws(x);
-                if c.trim().is_empty() {
+                if c.trim_matches(' ').is_empty() {
                     // Whitespace between two inline HTML elements is a visible space.
                     if html && k > 0 && is_inline_node(nodes.get(k - 1)) && is_inline_node(nodes.get(k + 1)) {
                         out.push(' ');
@@ -1107,10 +1118,10 @@ fn markup_min(nodes: &[XN], html: bool, out: &mut String) {
                     continue;
                 }
                 if k == 0 {
-                    c = c.trim_start().to_string();
+                    c = c.trim_start_matches(' ').to_string();
                 }
                 if k + 1 == nodes.len() {
-                    c = c.trim_end().to_string();
+                    c = c.trim_end_matches(' ').to_string();
                 }
                 out.push_str(&c);
             }
@@ -1188,8 +1199,8 @@ fn css_tokens(src: &[char]) -> Result<Vec<(Ct, usize)>, FmtError> {
                 }
             }
             out.push((Ct::Str(s_of(src, st, i)), st));
-        } else if c.is_whitespace() {
-            while i < n && src[i].is_whitespace() {
+        } else if c.is_ascii_whitespace() {
+            while i < n && src[i].is_ascii_whitespace() {
                 i += 1;
             }
             out.push((Ct::Ws, st));
@@ -1423,6 +1434,8 @@ impl Jp<'_> {
             '{' => {
                 self.i += 1;
                 let mut m: Vec<(String, J)> = Vec::new();
+                // Where each key sits, so a big object is not O(n²) to read.
+                let mut slots: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                 self.ws();
                 if self.s.get(self.i) == Some(&'}') {
                     self.i += 1;
@@ -1440,9 +1453,13 @@ impl Jp<'_> {
                     }
                     self.i += 1;
                     let v = self.value(depth + 1)?;
-                    match m.iter_mut().find(|(x, _)| *x == k) {
-                        Some(slot) => slot.1 = v,
-                        None => m.push((k, v)),
+                    // A repeated key keeps its first place and its last value, as JSON.parse does.
+                    match slots.get(&k) {
+                        Some(&at) => m[at].1 = v,
+                        None => {
+                            slots.insert(k.clone(), m.len());
+                            m.push((k, v));
+                        }
                     }
                     self.ws();
                     match self.s.get(self.i) {
@@ -1563,14 +1580,22 @@ impl Jp<'_> {
                         't' => out.push('\t'),
                         'u' => {
                             let hi = self.hex4()?;
-                            let cp = if (0xD800..0xDC00).contains(&hi) && starts_at(self.s, self.i, "\\u") {
+                            let lo = if (0xD800..0xDC00).contains(&hi) && starts_at(self.s, self.i, "\\u") {
                                 self.i += 2;
-                                let lo = self.hex4()?;
-                                0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                                Some(self.hex4()?)
                             } else {
-                                hi
+                                None
                             };
-                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            match lo {
+                                Some(lo) if (0xDC00..0xE000).contains(&lo) => out.push(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{fffd}')),
+                                // A high surrogate without its low half: a replacement character,
+                                // then the next escape is read again on its own.
+                                Some(_) => {
+                                    out.push('\u{fffd}');
+                                    self.i -= 6;
+                                }
+                                None => out.push(char::from_u32(hi).unwrap_or('\u{fffd}')),
+                            }
                         }
                         _ => {
                             self.i -= 2;
@@ -1859,11 +1884,27 @@ fn yaml_dq(s: &str) -> Result<(String, usize), String> {
                     '_' => out.push('\u{a0}'),
                     'x' => out.push(hex(2)?),
                     'u' => {
-                        let c1 = hex(4);
-                        match c1 {
-                            Ok(c) => out.push(c),
-                            Err(_) => return Err(t("Mã \\u không hợp lệ (cặp surrogate chưa hỗ trợ)").to_string()),
-                        }
+                        // "😀": a UTF-16 surrogate pair is one character.
+                        let hex4 = |it: &mut std::iter::Peekable<std::iter::Skip<std::str::CharIndices>>| -> Option<u32> {
+                            let h: String = (0..4).filter_map(|_| it.next().map(|x| x.1)).collect();
+                            // from_str_radix would take a "+": only four hex digits count.
+                            (h.len() == 4 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| u32::from_str_radix(&h, 16).ok()).flatten()
+                        };
+                        let hi = hex4(&mut it).ok_or_else(|| t("Mã escape hex không hợp lệ").to_string())?;
+                        let c = if (0xD800..0xDC00).contains(&hi) {
+                            let mut look = it.clone();
+                            let lo = (look.next().map(|x| x.1) == Some('\\') && look.next().map(|x| x.1) == Some('u')).then(|| hex4(&mut look)).flatten();
+                            match lo {
+                                Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                    it = look;
+                                    char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            char::from_u32(hi)
+                        };
+                        out.push(c.ok_or_else(|| t("Mã \\u không hợp lệ (nửa cặp surrogate)").to_string())?);
                     }
                     'U' => out.push(hex(8)?),
                     _ => return Err(tf(format!("Escape không hợp lệ \\{e}"))),
@@ -1922,6 +1963,16 @@ impl Yp {
         strip_comment(&self.ls[self.i].text).trim_end().to_string()
     }
 
+    /// A tab in the indentation of the current line (checked where a line is read as structure:
+    /// inside a | or > block a tab is text).
+    fn no_tab(&self) -> Result<(), FmtError> {
+        let l = &self.ls[self.i];
+        if l.text.starts_with('\t') {
+            return Err(self.err(l.no, l.ind + 1, t("Thụt lề bằng tab — YAML chỉ cho phép dấu cách")));
+        }
+        Ok(())
+    }
+
     /// Document markers, directives and tab indentation.
     fn prepare(&mut self) -> Result<(), FmtError> {
         let mut first = true;
@@ -1932,9 +1983,6 @@ impl Yp {
             if insignificant(&tt) {
                 k += 1;
                 continue;
-            }
-            if tt.starts_with('\t') {
-                return Err(self.err(no, ind + 1, t("Thụt lề bằng tab — YAML chỉ cho phép dấu cách")));
             }
             if ind == 0 && tt.starts_with('%') {
                 return Err(self.err(no, 1, t("Chưa hỗ trợ chỉ thị (%YAML, %TAG)")));
@@ -1978,6 +2026,7 @@ impl Yp {
     }
 
     fn node_at(&mut self, ind: usize) -> Result<J, FmtError> {
+        self.no_tab()?;
         let body = self.body();
         if is_dash(&body) {
             return self.seq(ind);
@@ -2006,6 +2055,7 @@ impl Yp {
             if self.i >= self.ls.len() {
                 break;
             }
+            self.no_tab()?;
             let (no, lind) = (self.ls[self.i].no, self.ls[self.i].ind);
             if lind != ind {
                 if lind > ind {
@@ -2018,7 +2068,7 @@ impl Yp {
             }
             let text = self.ls[self.i].text.clone();
             let rest_raw = &text[1..];
-            let sp = rest_raw.chars().take_while(|c| *c == ' ').count();
+            let sp = rest_raw.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
             let rest: String = rest_raw.chars().skip(sp).collect();
             if strip_comment(&rest).trim().is_empty() {
                 self.i += 1;
@@ -2064,11 +2114,13 @@ impl Yp {
 
     fn map(&mut self, ind: usize) -> Result<J, FmtError> {
         let mut m: Vec<(String, J)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         loop {
             self.skip();
             if self.i >= self.ls.len() {
                 break;
             }
+            self.no_tab()?;
             let (no, lind) = (self.ls[self.i].no, self.ls[self.i].ind);
             if lind != ind {
                 if lind > ind {
@@ -2084,7 +2136,7 @@ impl Yp {
                 return Err(self.err(no, ind + 1, t("Thiếu dấu ':' sau khóa (hoặc thụt lề không đúng)")));
             };
             let key = self.key(&body[..c], no, ind + 1)?;
-            if m.iter().any(|(k, _)| *k == key) {
+            if !seen.insert(key.clone()) {
                 return Err(self.err(no, ind + 1, tf(format!("Khóa trùng: {key}"))));
             }
             let after = &body[c + 1..];
@@ -2340,10 +2392,12 @@ impl Yp {
 /// scalars, | and > blocks, comments. Anchors, aliases, tags, several documents, complex keys
 /// and multi-line plain scalars are reported as not supported.
 pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
+    // The error index counts in the text as given, BOM included.
+    let bom = src.chars().take_while(|&c| c == '\u{feff}').count();
     let src = src.trim_start_matches('\u{feff}');
     let mut starts = Vec::new();
     let mut ls = Vec::new();
-    let mut off = 0;
+    let mut off = bom;
     for (k, raw) in src.split('\n').enumerate() {
         starts.push(off);
         off += raw.chars().count() + 1;
@@ -2361,6 +2415,7 @@ pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
     let v = y.node(ind)?;
     y.skip();
     if y.i < y.ls.len() {
+        y.no_tab()?;
         let l = &y.ls[y.i];
         return Err(y.err(l.no, l.ind + 1, t("Thụt lề không đúng")));
     }
@@ -2383,7 +2438,7 @@ fn yaml_needs_quote(s: &str) -> bool {
         || s.chars().any(|c| c.is_control())
 }
 
-fn yaml_scalar(v: &J, ind: usize, out: &mut String) {
+fn yaml_scalar(v: &J, ind: usize, step: usize, out: &mut String) {
     match v {
         J::Null => out.push_str("null"),
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -2401,7 +2456,7 @@ fn yaml_scalar(v: &J, ind: usize, out: &mut String) {
                 for l in body.split('\n') {
                     out.push('\n');
                     if !l.is_empty() {
-                        out.push_str(&" ".repeat(ind + 2));
+                        out.push_str(&" ".repeat(ind + step));
                         out.push_str(l);
                     }
                 }
@@ -2421,7 +2476,7 @@ fn is_block(v: &J) -> bool {
 }
 
 /// Writes a node whose first line starts at the current position (already at column `ind`).
-fn yaml_node(v: &J, ind: usize, out: &mut String) {
+fn yaml_node(v: &J, ind: usize, step: usize, out: &mut String) {
     match v {
         J::Obj(m) if !m.is_empty() => {
             for (k, (key, x)) in m.iter().enumerate() {
@@ -2433,11 +2488,11 @@ fn yaml_node(v: &J, ind: usize, out: &mut String) {
                 out.push(':');
                 if is_block(x) {
                     out.push('\n');
-                    out.push_str(&" ".repeat(ind + 2));
-                    yaml_node(x, ind + 2, out);
+                    out.push_str(&" ".repeat(ind + step));
+                    yaml_node(x, ind + step, step, out);
                 } else {
                     out.push(' ');
-                    yaml_scalar(x, ind, out);
+                    yaml_scalar(x, ind, step, out);
                 }
             }
         }
@@ -2449,21 +2504,32 @@ fn yaml_node(v: &J, ind: usize, out: &mut String) {
                 }
                 out.push_str("- ");
                 if is_block(x) {
-                    yaml_node(x, ind + 2, out);
+                    yaml_node(x, ind + 2, step, out);
                 } else {
-                    yaml_scalar(x, ind, out);
+                    yaml_scalar(x, ind, step, out);
                 }
             }
         }
-        _ => yaml_scalar(v, ind, out),
+        _ => yaml_scalar(v, ind, step, out),
     }
 }
 
 pub fn to_yaml(v: &J) -> String {
+    to_yaml_with(v, 2)
+}
+
+/// YAML with nested maps (and | blocks) `step` spaces deeper. List items under a "- " always
+/// line up two columns in, after the dash.
+pub fn to_yaml_with(v: &J, step: usize) -> String {
     let mut out = String::new();
-    yaml_node(v, 0, &mut out);
+    yaml_node(v, 0, step.max(1), &mut out);
     out.push('\n');
     out
+}
+
+/// The YAML indentation for an indent option: YAML has no tabs, so a tab means 2.
+fn yaml_step(indent: Indent) -> usize {
+    if indent == Indent::Four { 4 } else { 2 }
 }
 
 pub fn yaml_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
@@ -2472,6 +2538,20 @@ pub fn yaml_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
 
 pub fn json_to_yaml(src: &str) -> Result<String, FmtError> {
     Ok(to_yaml(&parse_json(src)?))
+}
+
+/// Every object's keys in order (by Unicode code point), at every depth. Lists keep their order.
+pub fn sort_keys(v: &mut J) {
+    match v {
+        J::Obj(m) => {
+            m.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, x) in m.iter_mut() {
+                sort_keys(x);
+            }
+        }
+        J::Arr(a) => a.iter_mut().for_each(sort_keys),
+        _ => {}
+    }
 }
 
 // ==================== query string / form data ====================
@@ -2594,7 +2674,7 @@ fn qs_insert(node: &mut J, path: &[String], val: J) {
     }
 }
 
-fn multipart_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+fn multipart_parse(src: &str) -> Result<J, FmtError> {
     let chars: Vec<char> = src.chars().collect();
     let lines: Vec<&str> = src.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut starts = Vec::new();
@@ -2650,15 +2730,20 @@ fn multipart_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
         }
         k += 1;
     }
-    Ok(to_json(&root, indent))
+    Ok(root)
 }
 
 /// A query string (also a whole URL, or one parameter per line) or a multipart/form-data body
 /// as JSON. a[b]=1 nests, a[]=1 and repeated keys make lists; values stay strings.
 pub fn qs_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
+    qs_parse(src).map(|v| to_json(&v, indent))
+}
+
+/// The query string, URL or form data body as a JSON value (see `qs_to_json`).
+pub fn qs_parse(src: &str) -> Result<J, FmtError> {
     let trimmed = src.trim();
     if trimmed.starts_with("--") && trimmed.to_lowercase().contains("content-disposition") {
-        return multipart_to_json(src, indent);
+        return multipart_parse(src);
     }
     let chars: Vec<char> = src.chars().collect();
     let lead = src.chars().take_while(|c| c.is_whitespace()).count();
@@ -2707,7 +2792,7 @@ pub fn qs_to_json(src: &str, indent: Indent) -> Result<String, FmtError> {
         }
         a = b + 1;
     }
-    Ok(to_json(&root, indent))
+    Ok(root)
 }
 
 fn pct_encode(s: &str, key: bool, plus: bool) -> String {
@@ -2748,7 +2833,11 @@ fn qs_flatten(prefix: &str, v: &J, out: &mut Vec<(String, String)>) {
 
 /// A JSON object as a query string: nested objects as a[b]=, lists as a[]=.
 pub fn json_to_qs(src: &str, plus: bool) -> Result<String, FmtError> {
-    let v = parse_json(src)?;
+    qs_from_json(parse_json(src)?, src, plus)
+}
+
+/// `json_to_qs` of a parsed value; `src` places the error when it is not an object.
+fn qs_from_json(v: J, src: &str, plus: bool) -> Result<String, FmtError> {
     let J::Obj(m) = v else {
         let chars: Vec<char> = src.chars().collect();
         let first = chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0);
@@ -2815,6 +2904,23 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
     let mut prev: Option<&Tk> = None;
     let cast = |k: &Tk| matches!(k, Tk::Op(s) if s == "::");
     for (i, tk) in toks.iter().enumerate() {
+        // SQL Server's GO is a batch separator read by the client: it must stay alone on its line.
+        if let Tk::Word(w) = &tk.k {
+            if o.dialect == Dialect::SqlServer && tk.own_line && w.eq_ignore_ascii_case("go") {
+                let shown = match o.case {
+                    KwCase::Upper => w.to_uppercase(),
+                    KwCase::Lower => w.to_lowercase(),
+                    KwCase::Keep => w.clone(),
+                };
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&shown);
+                out.push('\n');
+                prev = None;
+                continue;
+            }
+        }
         let text = match &tk.k {
             Tk::LineCom(_) => continue,
             Tk::BlockCom(c) if !(c.starts_with("/*!") || c.starts_with("/*+")) => continue,
@@ -2847,7 +2953,7 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         out.push_str(&text);
         prev = Some(&tk.k);
     }
-    if !out.is_empty() {
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     Ok(out)
@@ -3430,6 +3536,8 @@ pub struct Opts {
     pub toml_dir: Dir,
     /// JSON made by the converters on one line.
     pub json_min: bool,
+    /// The converters write every object's keys in order.
+    pub sort_keys: bool,
 }
 
 impl Default for Opts {
@@ -3449,6 +3557,7 @@ impl Default for Opts {
             qs_plus: true,
             toml_dir: Dir::A2B,
             json_min: false,
+            sort_keys: false,
         }
     }
 }
@@ -3503,7 +3612,16 @@ pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
         return Ok(String::new());
     }
     let ind = o.indent();
-    let json = |r: Result<String, FmtError>| if o.json_min { r.and_then(|s| minify_json(&s)) } else { r };
+    // A converter's value: keys sorted when asked; JSON pretty or on one line.
+    let conv = |r: Result<J, FmtError>| {
+        r.map(|mut v| {
+            if o.sort_keys {
+                sort_keys(&mut v);
+            }
+            v
+        })
+    };
+    let json = |r: Result<J, FmtError>| conv(r).map(|v| if o.json_min { to_json_min(&v) } else { to_json(&v, ind) });
     match o.fmt {
         Fmt::Sql => {
             let so = SqlOpts { dialect: o.dialect, case: o.case, indent: ind, one_col: o.one_col };
@@ -3517,16 +3635,16 @@ pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
             if o.css_min { css_minify(src) } else { css_pretty(src, ind) }
         }
         Fmt::Yaml => match o.yaml_dir {
-            Dir::A2B => json(yaml_to_json(src, ind)),
-            Dir::B2A => json_to_yaml(src),
+            Dir::A2B => json(parse_yaml(src)),
+            Dir::B2A => conv(parse_json(src)).map(|v| to_yaml_with(&v, yaml_step(ind))),
         },
         Fmt::Query => match o.qs_dir {
-            Dir::A2B => json(qs_to_json(src, ind)),
-            Dir::B2A => json_to_qs(src, o.qs_plus),
+            Dir::A2B => json(qs_parse(src)),
+            Dir::B2A => qs_from_json(conv(parse_json(src))?, src, o.qs_plus),
         },
         Fmt::Toml => match o.toml_dir {
-            Dir::A2B => json(toml_to_json(src, ind)),
-            Dir::B2A => json_to_toml(src),
+            Dir::A2B => json(parse_toml(src)),
+            Dir::B2A => to_toml(&conv(parse_json(src))?).map_err(|msg| FmtError { line: 1, col: 1, index: 0, msg }),
         },
     }
 }
@@ -3679,6 +3797,32 @@ pub fn detect(src: &str, cur: &Opts) -> Option<Opts> {
     None
 }
 
+/// The line of an error for showing under it: at most `width` chars around the column (a
+/// minified file is one long line), tabs as one space, with "…" where it was cut; and how many
+/// chars in the caret goes.
+pub fn error_excerpt(src: &str, e: &FmtError, width: usize) -> Option<(String, usize)> {
+    let line = src.split('\n').nth(e.line.checked_sub(1)?)?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let chars: Vec<char> = line.chars().map(|c| if c == '\t' || c.is_control() { ' ' } else { c }).collect();
+    if chars.iter().all(|c| c.is_whitespace()) && e.col > chars.len() {
+        // The error is past the end of a blank line (often the end of the input).
+        return None;
+    }
+    let col = e.col.saturating_sub(1).min(chars.len());
+    let width = width.max(10);
+    let start = if chars.len() <= width { 0 } else { col.saturating_sub(width / 2).min(chars.len() - width) };
+    let end = (start + width).min(chars.len());
+    let mut s = String::new();
+    if start > 0 {
+        s.push('…');
+    }
+    s.extend(&chars[start..end]);
+    if end < chars.len() {
+        s.push('…');
+    }
+    Some((s, col - start + usize::from(start > 0)))
+}
+
 /// The name of a mode as the toolbar shows it.
 fn fmt_name(o: &Opts) -> &'static str {
     match o.fmt {
@@ -3750,6 +3894,8 @@ pub struct State {
     /// The input before the last time a button replaced it (sample, clear, open, swap):
     /// "Hoàn tác" / Ctrl+Z puts it back.
     undo_input: Option<String>,
+    /// The line of the current error, cut around the column, and where its caret goes.
+    excerpt: Option<(String, usize)>,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -3819,6 +3965,7 @@ impl Default for State {
             file_name: None,
             files: None,
             undo_input: None,
+            excerpt: None,
         }
     }
 }
@@ -3875,7 +4022,11 @@ impl State {
                     self.error = None;
                     self.diff = None;
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    // The job ran on this very input: a newer edit would have a newer gen.
+                    self.excerpt = error_excerpt(&self.input, &e, 90);
+                    self.error = Some(e);
+                }
             }
         }
     }
@@ -4202,15 +4353,26 @@ impl State {
                 kit::seg(ui, p, &mut o.yaml_dir, &[(Dir::A2B, "YAML → JSON"), (Dir::B2A, "JSON → YAML")]);
                 if self.opts.yaml_dir == Dir::A2B {
                     self.json_out_opts(ui, p);
+                } else {
+                    // YAML has no tabs: 2 or 4 spaces (a tab chosen for JSON reads as 2).
+                    ui.label(RichText::new(t("Thụt lề")).size(12.0).color(p.fg2)).on_hover_text(t("YAML chỉ thụt lề bằng dấu cách"));
+                    let ind = self.opts.indent_mut();
+                    let mut spaces = if *ind == Indent::Four { Indent::Four } else { Indent::Two };
+                    if kit::seg(ui, p, &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
+                        *ind = spaces;
+                    }
                 }
+                self.sort_check(ui);
                 small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích"));
             }
             Fmt::Toml => {
                 kit::seg(ui, p, &mut o.toml_dir, &[(Dir::A2B, "TOML → JSON"), (Dir::B2A, "JSON → TOML")]);
                 if self.opts.toml_dir == Dir::A2B {
                     self.json_out_opts(ui, p);
+                    self.sort_check(ui);
                     small(ui, p, t("Ngày giờ, inf và nan thành chuỗi"));
                 } else {
+                    self.sort_check(ui);
                     small(ui, p, t("JSON phải là đối tượng; TOML không có null"));
                 }
             }
@@ -4218,12 +4380,19 @@ impl State {
                 kit::seg(ui, p, &mut o.qs_dir, &[(Dir::A2B, "Query → JSON"), (Dir::B2A, "JSON → Query")]);
                 if self.opts.qs_dir == Dir::A2B {
                     self.json_out_opts(ui, p);
+                    self.sort_check(ui);
                     small(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
                 } else {
                     ui.checkbox(&mut self.opts.qs_plus, t("Khoảng trắng thành +"));
+                    self.sort_check(ui);
                 }
             }
         }
+    }
+
+    /// "Sort keys" for the converters.
+    fn sort_check(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.opts.sort_keys, t("Sắp xếp khóa")).on_hover_text(t("Xếp khóa của mọi đối tượng theo thứ tự chữ cái (danh sách giữ nguyên thứ tự)"));
     }
 
     fn panes(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -4352,15 +4521,28 @@ impl State {
         }
         if let Some(e) = self.error.clone() {
             let mut go = false;
+            let red = crate::theme::readable(kit::RED, p.bg, p.fg, 4.5);
+            let excerpt = self.excerpt.clone();
             egui::Frame::new().fill(kit::RED.gamma_multiply(if p.dark { 0.18 } else { 0.1 })).stroke(Stroke::new(1.0, kit::RED.gamma_multiply(0.6))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(&mut inner, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tf(format!("Dòng {}, cột {}", e.line, e.col))).strong().color(kit::RED));
+                    ui.label(RichText::new(tf(format!("Dòng {}, cột {}", e.line, e.col))).strong().color(red));
                     ui.label(RichText::new(&e.msg).color(p.fg));
                     if kit::btn(ui, p, "arrow-left", t("Đến vị trí lỗi")).clicked() {
                         go = true;
                     }
                 });
+                // The line itself with a caret under the column.
+                if let Some((line, caret)) = excerpt {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::horizontal().id_salt("tb-format-err-line").show(ui, |ui| {
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::FontId::monospace(12.0);
+                        job.append(&line, 0.0, egui::TextFormat::simple(font.clone(), p.fg2));
+                        job.append(&format!("\n{}^", " ".repeat(caret)), 0.0, egui::TextFormat::simple(font, red));
+                        ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+                    });
+                }
             });
             if go {
                 self.goto = Some(e.index);
@@ -4988,6 +5170,142 @@ a: 1"), Some("YAML → JSON"));
                 let got = detect(sample(&o), &o).expect("detected");
                 assert_eq!(fmt_name(&got), fmt_name(&o), "{fmt:?} {flip}");
             }
+        }
+    }
+
+    #[test]
+    fn sql_semicolon_after_line_comment_and_go_in_minify() {
+        // The ";" stays outside the -- comment.
+        assert_eq!(sql("select 1 -- c\n;\nselect 2"), "SELECT\n  1 -- c\n;\n\nSELECT\n  2\n");
+        assert_eq!(sql("select 1; -- c"), "SELECT\n  1;\n\n-- c\n");
+        let ss = SqlOpts { dialect: Dialect::SqlServer, case: KwCase::Upper, indent: Indent::Two, one_col: true };
+        // GO keeps its own line when minified; elsewhere it is a word like any other.
+        assert_eq!(sql_minify("select 1\ngo\nselect go from t\nGO", &ss).unwrap(), "SELECT 1\nGO\nSELECT GO FROM t\nGO\n");
+    }
+
+    #[test]
+    fn markup_keeps_non_ascii_spaces_and_raw_end_tags_need_a_boundary() {
+        assert_eq!(markup_pretty("<p>\u{a0}x\u{a0}</p>", true, Indent::Two).unwrap(), "<p>\u{a0}x\u{a0}</p>\n");
+        assert_eq!(markup_minify("<p>a\u{a0} <b>x</b>\u{3000}</p>", true).unwrap(), "<p>a\u{a0} <b>x</b>\u{3000}</p>");
+        assert_eq!(markup_pretty("<pre>a</prefix>b</pre>", true, Indent::Two).unwrap(), "<pre>a</prefix>b</pre>\n");
+        assert_eq!(markup_pretty("<script>x</SCRIPT ><p>y</p>", true, Indent::Two).unwrap(), "<script>x</script>\n<p>y</p>\n");
+        assert_eq!(css_minify(".a\u{a0}b { color : red }").unwrap(), ".a\u{a0}b{color:red}");
+    }
+
+    #[test]
+    fn json_surrogates_and_big_objects() {
+        // A high surrogate without its low half: U+FFFD, and the next escape on its own.
+        assert_eq!(parse_json("\"\\ud800\\u0041\"").unwrap(), J::Str("\u{fffd}A".into()));
+        assert_eq!(parse_json("\"\\ud800\\ud83d\\ude00\"").unwrap(), J::Str("\u{fffd}😀".into()));
+        assert_eq!(parse_json("\"\\udc00x\"").unwrap(), J::Str("\u{fffd}x".into()));
+        // A repeated key keeps its first place and its last value.
+        assert_eq!(parse_json("{\"a\":1,\"b\":2,\"a\":3}").unwrap(), J::Obj(vec![("a".into(), J::Num("3".into())), ("b".into(), J::Num("2".into()))]));
+        // 100 000 keys read in well under the time an O(n²) scan takes.
+        let big = format!("{{{}}}", (0..100_000).map(|k| format!("\"k{k}\":{k}")).collect::<Vec<_>>().join(","));
+        let t0 = std::time::Instant::now();
+        let J::Obj(m) = parse_json(&big).unwrap() else { panic!() };
+        assert_eq!(m.len(), 100_000);
+        assert!(t0.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn yaml_tabs_in_blocks_surrogates_and_bom_positions() {
+        // A tab inside a | block is text; a tab as indentation is still an error.
+        assert_eq!(parse_yaml("a: |\n  x\n  \ttab\nb: 1\n").unwrap(), J::Obj(vec![("a".into(), J::Str("x\n\ttab\n".into())), ("b".into(), J::Num("1".into()))]));
+        assert_eq!(parse_yaml("a:\n\tb: 1\n").unwrap_err().line, 2);
+        assert_eq!(parse_yaml("a: 1\n\tb: 2\n").unwrap_err().line, 2);
+        assert_eq!(parse_yaml("- a\n\t- b\n").unwrap_err().line, 2);
+        assert_eq!(parse_yaml("a: \"\\ud83d\\ude00 \\u00e9\"").unwrap(), J::Obj(vec![("a".into(), J::Str("😀 é".into()))]));
+        assert!(parse_yaml("a: \"\\ud83d\"").is_err());
+        // The cursor index counts the BOM the input still has.
+        let e = parse_yaml("\u{feff}a: [1,\n").unwrap_err();
+        assert_eq!(e.index, 7);
+    }
+
+    #[test]
+    fn yaml_output_indent_and_sorted_keys() {
+        let v = parse_json(r#"{"b":{"w":[1,{"q":1,"p":"l1\nl2\n"}],"x":2},"a":true}"#).unwrap();
+        let four = to_yaml_with(&v, 4);
+        assert_eq!(four, "b:\n    w:\n        - 1\n        - q: 1\n          p: |\n              l1\n              l2\n    x: 2\na: true\n");
+        assert_eq!(parse_yaml(&four).unwrap(), v);
+        let mut s = v.clone();
+        sort_keys(&mut s);
+        assert_eq!(to_json_min(&s), "{\"a\":true,\"b\":{\"w\":[1,{\"p\":\"l1\\nl2\\n\",\"q\":1}],\"x\":2}}\n");
+        // Through run(): every converter honours the option, and YAML takes 2 or 4 spaces.
+        let mut o = Opts { fmt: Fmt::Yaml, yaml_dir: Dir::B2A, sort_keys: true, ..Opts::default() };
+        o.indents[Fmt::Yaml.idx()] = Indent::Four;
+        assert_eq!(run("{\"b\":{\"d\":1,\"c\":2},\"a\":1}", &o).unwrap(), "a: 1\nb:\n    c: 2\n    d: 1\n");
+        o.indents[Fmt::Yaml.idx()] = Indent::Tab;
+        assert_eq!(run("{\"b\":{\"d\":1}}", &o).unwrap(), "b:\n  d: 1\n");
+        o.yaml_dir = Dir::A2B;
+        o.json_min = true;
+        assert_eq!(run("z: 1\na: 2\n", &o).unwrap(), "{\"a\":2,\"z\":1}\n");
+        let o = Opts { fmt: Fmt::Toml, toml_dir: Dir::B2A, sort_keys: true, ..Opts::default() };
+        assert_eq!(run("{\"z\":1,\"a\":2}", &o).unwrap(), "a = 2\nz = 1\n");
+        let o = Opts { fmt: Fmt::Query, qs_dir: Dir::B2A, sort_keys: true, ..Opts::default() };
+        assert_eq!(run("{\"z\":1,\"a\":2}", &o).unwrap(), "a=2&z=1\n");
+        let o = Opts { fmt: Fmt::Query, json_min: true, sort_keys: true, ..Opts::default() };
+        assert_eq!(run("z=1&a=2", &o).unwrap(), "{\"a\":\"2\",\"z\":\"1\"}\n");
+        // Old settings files have no sort_keys: it is off.
+        assert!(!parse_opts("{\"fmt\":\"Yaml\"}").unwrap().sort_keys);
+    }
+
+    #[test]
+    fn error_excerpt_cuts_long_lines_around_the_column() {
+        let e = |line, col| FmtError { line, col, index: 0, msg: String::new() };
+        assert_eq!(error_excerpt("a\n\tbc = 1\n", &e(2, 3), 80), Some((" bc = 1".into(), 2)));
+        assert_eq!(error_excerpt("abc\r\n", &e(1, 4), 80), Some(("abc".into(), 3)));
+        assert_eq!(error_excerpt("x\n", &e(2, 1), 80), None);
+        assert_eq!(error_excerpt("x", &e(5, 1), 80), None);
+        // A 1 000-char line: a window around the column, "…" on both cut sides.
+        let long: String = (0..1000).map(|k| char::from(b'a' + (k % 26) as u8)).collect();
+        let (s, caret) = error_excerpt(&long, &e(1, 501), 20).unwrap();
+        assert_eq!(s.chars().count(), 22);
+        assert!(s.starts_with('…') && s.ends_with('…'));
+        assert_eq!(s.chars().nth(caret), long.chars().nth(500));
+        // Near the end: no "…" after.
+        let (s, caret) = error_excerpt(&long, &e(1, 1000), 20).unwrap();
+        assert!(s.starts_with('…') && !s.ends_with('…'));
+        assert_eq!(s.chars().nth(caret), long.chars().nth(999));
+        // Wide characters count as one.
+        assert_eq!(error_excerpt("é😀x", &e(1, 3), 80), Some(("é😀x".into(), 2)));
+    }
+
+    #[test]
+    fn malformed_input_never_panics() {
+        // Random soups of the tokens every formatter cares about, through every mode and option.
+        let atoms = [
+            "<", ">", "/", "\"", "'", "`", "[", "]", "{", "}", "(", ")", ":", ";", ",", "=", "&", "%", "#", "-", "--", "/*", "*/", "$$", "$a$", "\\", "\n", "\r\n", "\t", " ", "é", "😀", "\u{a0}", "\u{feff}", "a", "1", ".", "|", ">-", "- ", "<!--", "-->", "<![CDATA[", "]]>", "<?", "?>", "'''", "\"\"\"", "0x", "e", "+", "@", "?", "!", "*", "N'", "go", "select", "from", "<a>", "</a>", "<br>", "<pre>", "</pre>", "[[", "]]", "\\u", "d83d",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..1500 {
+            let len = rnd(25);
+            let s: String = (0..len).map(|_| atoms[rnd(atoms.len())]).collect();
+            for fmt in Fmt::ALL {
+                for flip in [false, true] {
+                    let mut o = Opts { fmt, dialect: [Dialect::MySql, Dialect::Postgres, Dialect::SqlServer][rnd(3)], sort_keys: flip, ..Opts::default() };
+                    if flip {
+                        o.markup = Markup::Html;
+                        o.yaml_dir = Dir::B2A;
+                        o.qs_dir = Dir::B2A;
+                        o.toml_dir = Dir::B2A;
+                    }
+                    let min = rnd(2) == 0;
+                    (o.sql_min, o.markup_min, o.css_min, o.json_min) = (min, min, min, min);
+                    o.indents = [[Indent::Two, Indent::Four, Indent::Tab][rnd(3)]; 6];
+                    if let Err(e) = run(&s, &o) {
+                        assert!(e.index <= s.chars().count() && e.line >= 1 && e.col >= 1, "{s:?} {o:?} {e:?}");
+                        let _ = error_excerpt(&s, &e, 40);
+                    }
+                }
+            }
+            let _ = detect(&s, &Opts::default());
         }
     }
 }
