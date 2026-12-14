@@ -20,8 +20,9 @@
 //! moves by keyboard (L opens it; arrows, PgUp/PgDn, Home, Enter) and has a solar ↔ lunar
 //! converter. Under the grid the selected day (else today) is shown as an almanac prints it, with
 //! its solar term (tiết khí) and auspicious hours (giờ hoàng đạo), and the next holidays count
-//! down. On the
-//! Calendar page it switches views (day, week, month, schedule) and starts a new event, by URL.
+//! down. A day there, or a yearly lunar date (giỗ) in each of the next years, can be started as an
+//! all-day event. On the Calendar page it switches views (day, week, month, schedule), searches
+//! events ("/") and starts a new event, by URL.
 
 use crate::theme::Palette;
 use chrono::{Datelike, NaiveDate, Timelike};
@@ -252,6 +253,25 @@ fn view_url(view: View, date: Option<(i32, u32, u32)>) -> String {
         Some((y, m, d)) => format!("{CAL}/{}/{y}/{m}/{d}", view.path()),
         None => format!("{CAL}/{}", view.path()),
     }
+}
+
+/// Google Calendar's search for `q`; `None` for a blank query.
+fn search_url(q: &str) -> Option<String> {
+    let q = q.trim();
+    (!q.is_empty()).then(|| format!("{CAL}/search?q={}", crate::tb_encode::url_encode(q, false)))
+}
+
+/// Google Calendar's form for a new all-day event on `d`, with a title (may be empty) and notes.
+fn all_day_event_url(d: NaiveDate, text: &str, details: &str) -> String {
+    let enc = |s: &str| crate::tb_encode::url_encode(s, false);
+    let next = d.succ_opt().unwrap_or(d);
+    let mut u = format!("https://calendar.google.com/calendar/render?action=TEMPLATE&dates={}/{}", d.format("%Y%m%d"), next.format("%Y%m%d"));
+    for (k, v) in [("text", text), ("details", details)] {
+        if !v.is_empty() {
+            u.push_str(&format!("&{k}={}", enc(v)));
+        }
+    }
+    u
 }
 
 /// Monday first, as Vietnamese calendars are printed.
@@ -551,6 +571,20 @@ fn leap_month_of(y: i32) -> Option<u32> {
     (1..=12).find(|&m| lunar_to_solar(Lunar { day: 1, month: m, year: y, leap: true }).is_some())
 }
 
+/// The solar day of a yearly lunar date (a death anniversary, a lunar birthday) in lunar year
+/// `y`, as it is kept: in the regular month (never the leap repeat), and on the 29th when the
+/// month has no 30th that year.
+fn lunar_anniversary(day: u32, month: u32, y: i32) -> Option<NaiveDate> {
+    let on = |d: u32| lunar_to_solar(Lunar { day: d, month, year: y, leap: false });
+    on(day).or_else(|| if day == 30 { on(29) } else { None })
+}
+
+/// The next `n` days (from `from`, included) of a yearly lunar date, with their lunar years.
+fn next_anniversaries(day: u32, month: u32, from: NaiveDate, n: usize) -> Vec<(i32, NaiveDate)> {
+    let start = solar_to_lunar(from.day(), from.month(), from.year()).year;
+    (start..start + n as i32 + 2).filter_map(|y| lunar_anniversary(day, month, y).filter(|d| *d >= from).map(|d| (y, d))).take(n).collect()
+}
+
 /// How a day is marked in the lunar month.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mark {
@@ -570,12 +604,30 @@ fn marks(date: NaiveDate, l: Lunar) -> Vec<(Mark, &'static str)> {
         (30, 4) => v.push((Mark::DayOff, "Ngày Giải phóng miền Nam")),
         (1, 5) => v.push((Mark::DayOff, "Quốc tế Lao động")),
         (2, 9) => v.push((Mark::DayOff, "Quốc khánh")),
+        (27, 2) => v.push((Mark::Festival, "Ngày Thầy thuốc Việt Nam")),
         (8, 3) => v.push((Mark::Festival, "Quốc tế Phụ nữ")),
         (1, 6) => v.push((Mark::Festival, "Quốc tế Thiếu nhi")),
         (20, 10) => v.push((Mark::Festival, "Ngày Phụ nữ Việt Nam")),
         (20, 11) => v.push((Mark::Festival, "Ngày Nhà giáo Việt Nam")),
         (22, 12) => v.push((Mark::Festival, "Ngày thành lập Quân đội Nhân dân")),
         _ => {}
+    }
+    // Tết Thanh minh: the day the Thanh minh solar term starts (4 or 5 April).
+    if date.month() == 4 && (3..=6).contains(&date.day()) {
+        let jd = jd_from_date(date.day() as i32, 4, date.year());
+        if tiet_khi(jd) == "Thanh minh" && tiet_khi(jd - 1) != "Thanh minh" {
+            v.push((Mark::Festival, "Tết Thanh minh"));
+        }
+    }
+    // Giao thừa: the last day of month 12 (29 or 30; the leap repeat when there is one).
+    if l.month == 12 && l.day >= 29 {
+        let eve = date.succ_opt().is_some_and(|n| {
+            let nl = solar_to_lunar(n.day(), n.month(), n.year());
+            (nl.day, nl.month, nl.leap) == (1, 1, false)
+        });
+        if eve {
+            v.push((Mark::DayOff, "Giao thừa"));
+        }
     }
     if !l.leap {
         match (l.day, l.month) {
@@ -587,15 +639,11 @@ fn marks(date: NaiveDate, l: Lunar) -> Vec<(Mark, &'static str)> {
             (10, 3) => v.push((Mark::DayOff, "Giỗ Tổ Hùng Vương")),
             (15, 4) => v.push((Mark::Festival, "Lễ Phật Đản")),
             (5, 5) => v.push((Mark::Festival, "Tết Đoan Ngọ")),
+            (7, 7) => v.push((Mark::Festival, "Lễ Thất tịch")),
             (15, 7) => v.push((Mark::Festival, "Lễ Vu Lan")),
             (15, 8) => v.push((Mark::Festival, "Tết Trung Thu")),
+            (9, 9) => v.push((Mark::Festival, "Tết Trùng Cửu")),
             (23, 12) => v.push((Mark::Festival, "Ông Công Ông Táo")),
-            (29 | 30, 12) => {
-                // New Year's Eve: the last day of month 12, 29 or 30.
-                if date.succ_opt().is_some_and(|n| solar_to_lunar(n.day(), n.month(), n.year()).day == 1) {
-                    v.push((Mark::DayOff, "Giao thừa"));
-                }
-            }
             _ => {}
         }
     }
@@ -696,6 +744,13 @@ pub struct Calendar {
     wheel: f32,
     /// The next holidays from the day they were worked out (a year of lunar dates: once a day).
     upcoming: Option<(NaiveDate, Vec<(NaiveDate, Mark, &'static str)>)>,
+    /// The event search box in the header, whether it was shown last pass ("/" focuses it), and
+    /// a focus asked for by "/".
+    search: String,
+    search_shown: bool,
+    focus_search: bool,
+    /// A page the lunar popup asked to open in Google Calendar (a new event on a day).
+    go_url: Option<String>,
 }
 
 impl Calendar {
@@ -726,6 +781,10 @@ impl Calendar {
             conv: Conv { open: false, to_lunar: true, solar: (2000, 1, 1), lunar: (1, 1, 2000, false) },
             wheel: 0.0,
             upcoming: None,
+            search: String::new(),
+            search_shown: false,
+            focus_search: false,
+            go_url: None,
         }
     }
 
@@ -844,7 +903,7 @@ impl Calendar {
             .align(egui::RectAlign::BOTTOM_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| picked = self.month_ui(ui, p, today));
-        if picked.is_some() {
+        if picked.is_some() || self.go_url.is_some() {
             egui::Popup::close_id(ui.ctx(), id);
         }
         picked
@@ -1012,6 +1071,9 @@ impl Calendar {
                     ui.ctx().copy_text([solar_text(day), lunar_text(l), cc.clone(), tk_line.clone(), gio_line.clone()].join("\n"));
                     crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép ngày"));
                 }
+                if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Tạo sự kiện cả ngày vào ngày này")).clicked() {
+                    self.go_url = Some(all_day_event_url(day, "", &lunar_text(l)));
+                }
             });
         });
         ui.label(RichText::new(lunar_text(l)).color(p.fg2));
@@ -1159,8 +1221,10 @@ impl Calendar {
             match lunar_to_solar(l) {
                 Some(s) => (Some(s), Some(l), None),
                 None => {
+                    // A leap flag on the right month fails only on the 30th of a 29-day month.
                     let why = if leap {
                         match leap_month_of(y) {
+                            Some(n) if n == m => crate::i18n::tf(format!("Tháng {m} nhuận năm {y} chỉ có 29 ngày.")),
                             Some(n) => crate::i18n::tf(format!("Năm âm lịch {y} nhuận tháng {n}, không phải tháng {m}.")),
                             None => crate::i18n::tf(format!("Năm âm lịch {y} không có tháng nhuận.")),
                         }
@@ -1187,7 +1251,10 @@ impl Calendar {
                     }));
                 }
                 ui.horizontal(|ui| {
-                    if crate::kit::flat_btn(ui, p, "calendar", crate::i18n::t("Xem trong lịch")).clicked() {
+                    // The grid shows only `YEARS` (lunar 11-12/2100 fall in 2101).
+                    let shown = YEARS.contains(&s.year());
+                    let r = ui.add_enabled_ui(shown, |ui| crate::kit::flat_btn(ui, p, "calendar", crate::i18n::t("Xem trong lịch"))).inner;
+                    if r.on_disabled_hover_text(crate::i18n::t("Lịch chỉ hiện các năm 1900–2100")).clicked() {
                         self.month = (s.year(), s.month());
                         self.sel = Some(s);
                     }
@@ -1202,6 +1269,48 @@ impl Calendar {
                 let red = mark_colors(p).0;
                 ui.label(RichText::new(err.unwrap_or_default()).size(12.0).color(red));
             }
+        }
+        if !self.conv.to_lunar {
+            self.anniversaries_ui(ui, p);
+        }
+    }
+
+    /// A yearly lunar date (giỗ, a lunar birthday) on the solar calendar of the next years, each
+    /// with a button that starts it as an all-day event in Google Calendar (which repeats events
+    /// only by solar dates).
+    fn anniversaries_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (ld, lm) = (self.conv.lunar.0, self.conv.lunar.1);
+        let today = self.today().0;
+        let list = next_anniversaries(ld, lm, today, 5);
+        if list.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let head = ui.label(RichText::new(crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch các năm tới"))).strong().size(12.0).color(p.fg2));
+            head.on_hover_text(crate::i18n::t("Cho ngày giỗ, sinh nhật âm lịch: tính theo tháng thường (không theo tháng nhuận); tháng thiếu không có ngày 30 thì lấy ngày 29."));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép danh sách")).clicked() {
+                    let text = list.iter().map(|(y, d)| format!("{} · {}", can_chi(*y), solar_text(*d))).collect::<Vec<_>>().join("\n");
+                    ui.ctx().copy_text(text);
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép danh sách"));
+                }
+            });
+        });
+        let title = crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch"));
+        for (y, d) in list {
+            ui.horizontal(|ui| {
+                let text = format!("{} · {}", can_chi(y), solar_text(d));
+                let fg = if d == today { p.accent } else { p.fg };
+                let r = ui.label(RichText::new(text).size(12.0).color(fg));
+                r.on_hover_text(countdown((d - today).num_days()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Tạo sự kiện cả ngày trong Google Calendar")).clicked() {
+                        let l = solar_to_lunar(d.day(), d.month(), d.year());
+                        self.go_url = Some(all_day_event_url(d, &title, &lunar_text(l)));
+                    }
+                });
+            });
         }
     }
 
@@ -1297,6 +1406,10 @@ impl Calendar {
                     None
                 }
             });
+            // "/" (Google's own search key) goes to the search box.
+            if self.search_shown && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
+                self.focus_search = true;
+            }
         }
         // The page zoom, from Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+wheel: remembered.
         if self.live.is_some() {
@@ -1378,6 +1491,36 @@ impl Calendar {
                             zoom_reset = true;
                         }
                     }
+                    // Event search (Google Calendar's own search page), in what room is left.
+                    let mut shown = false;
+                    let w = (ui.available_width() - 8.0).min(220.0);
+                    if cal && up && !signin && w >= 120.0 {
+                        shown = true;
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("calendar-search")).hint_text(crate::i18n::t("Tìm sự kiện…")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(6, 7)));
+                        if !r.has_focus() {
+                            tip(&r, crate::i18n::t("Tìm trong Google Calendar: gõ rồi Enter. Phím tắt: /"));
+                        }
+                        if std::mem::take(&mut self.focus_search) {
+                            r.request_focus();
+                        }
+                        // The page may hold the keyboard: typing must reach this box.
+                        if r.gained_focus() || r.clicked() {
+                            if let Some(l) = &self.live {
+                                if l.nav.focused.replace(false) {
+                                    let _ = l.view.focus_parent();
+                                }
+                            }
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Some(u) = search_url(&self.search) {
+                                to = Some(u);
+                            }
+                        }
+                    }
+                    self.search_shown = shown;
+                    if !shown {
+                        self.focus_search = false;
+                    }
                     if signin {
                         ui.add_space(6.0);
                         ui.add(egui::Label::new(RichText::new(crate::i18n::t("Đăng nhập Google ở khung bên dưới; phiên được lưu riêng cho DevSuite.")).color(p.fg2)).truncate());
@@ -1410,6 +1553,18 @@ impl Calendar {
             if self.page != 0 {
                 self.page = 0;
                 self.save();
+            }
+        }
+        // A new event asked for in the lunar popup: in the page, or the browser when there is none.
+        if let Some(u) = self.go_url.take() {
+            if self.error.is_some() && !self.shot {
+                ctx.open_url(egui::OpenUrl::new_tab(u));
+            } else {
+                to = Some(u);
+                if self.page != 0 {
+                    self.page = 0;
+                    self.save();
+                }
             }
         }
         if let Some(i) = go {
@@ -1683,7 +1838,7 @@ fn keys_ui(ui: &mut egui::Ui, p: &Palette, cal: bool) {
     head(ui, crate::i18n::t("Khi DevSuite giữ bàn phím"));
     let mut own = vec![("R · F5", crate::i18n::t("Làm mới")), ("L", crate::i18n::t("Mở lịch âm")), ("← ↑ → ↓ · Enter", crate::i18n::t("Lịch âm: chọn ngày, mở ngày đó")), ("PgUp · PgDn · Home", crate::i18n::t("Lịch âm: đổi tháng (Shift: năm), về hôm nay"))];
     if cal {
-        own.extend([("D · W · M · A", crate::i18n::t("Xem theo ngày, tuần, tháng, lịch biểu")), ("T", crate::i18n::t("Về hôm nay")), ("N · C", crate::i18n::t("Tạo sự kiện mới"))]);
+        own.extend([("D · W · M · A", crate::i18n::t("Xem theo ngày, tuần, tháng, lịch biểu")), ("T", crate::i18n::t("Về hôm nay")), ("N · C", crate::i18n::t("Tạo sự kiện mới")), ("/", crate::i18n::t("Tìm sự kiện"))]);
     }
     rows(ui, "calendar-keys-own", &own);
     ui.add_space(8.0);
@@ -2214,9 +2369,73 @@ mod tests {
         let u = upcoming(ymd(2026, 12, 13), 2);
         assert_eq!(u, vec![(ymd(2026, 12, 22), Mark::Festival, "Ngày thành lập Quân đội Nhân dân"), (ymd(2027, 1, 1), Mark::DayOff, "Tết Dương lịch")]);
         // Around Tết: its first day only, then Nguyên Tiêu; today counts.
-        let u = upcoming(ymd(2026, 2, 16), 3);
-        assert_eq!(u.iter().map(|x| x.2).collect::<Vec<_>>(), ["Giao thừa", "Tết Nguyên Đán (mùng 1)", "Tết Nguyên Tiêu (Rằm tháng Giêng)"]);
+        let u = upcoming(ymd(2026, 2, 16), 4);
+        assert_eq!(u.iter().map(|x| x.2).collect::<Vec<_>>(), ["Giao thừa", "Tết Nguyên Đán (mùng 1)", "Ngày Thầy thuốc Việt Nam", "Tết Nguyên Tiêu (Rằm tháng Giêng)"]);
         assert!(upcoming(ymd(2026, 1, 1), 0).is_empty());
+    }
+
+    #[test]
+    fn new_years_eve_every_year() {
+        // The day before Tết, and only that day, is Giao thừa (month 12 of 29 or 30 days).
+        for y in 1990..=2060 {
+            let tet = lunar_to_solar(lun(1, 1, y, false)).unwrap();
+            let eve = tet.pred_opt().unwrap();
+            assert!(names(eve).contains(&(Mark::DayOff, "Giao thừa")), "{y}");
+            assert!(!names(eve.pred_opt().unwrap()).iter().any(|(_, n)| *n == "Giao thừa"), "{y}");
+        }
+    }
+
+    #[test]
+    fn more_festivals() {
+        // Thanh minh: one day each year, early April.
+        for y in 2000..=2050 {
+            let days: Vec<u32> = (1..=10).filter(|&d| names(ymd(y, 4, d)).contains(&(Mark::Festival, "Tết Thanh minh"))).collect();
+            assert_eq!(days.len(), 1, "{y}: {days:?}");
+            assert!((4..=5).contains(&days[0]), "{y}: {days:?}");
+        }
+        assert!(names(ymd(2026, 2, 27)).contains(&(Mark::Festival, "Ngày Thầy thuốc Việt Nam")));
+        let that_tich = lunar_to_solar(lun(7, 7, 2026, false)).unwrap();
+        assert!(names(that_tich).contains(&(Mark::Festival, "Lễ Thất tịch")));
+        let trung_cuu = lunar_to_solar(lun(9, 9, 2026, false)).unwrap();
+        assert!(names(trung_cuu).contains(&(Mark::Festival, "Tết Trùng Cửu")));
+    }
+
+    #[test]
+    fn lunar_anniversaries() {
+        // 10/3 âm from mid-December 2026: this lunar year's has passed, the next three follow.
+        let from = ymd(2026, 12, 14);
+        let v = next_anniversaries(10, 3, from, 3);
+        assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), [2027, 2028, 2029]);
+        for (y, d) in &v {
+            assert!(*d > from);
+            assert_eq!(solar_to_lunar(d.day(), d.month(), d.year()), lun(10, 3, *y, false));
+        }
+        // A date later in this lunar year still counts (and today itself).
+        let v = next_anniversaries(20, 11, from, 1);
+        assert_eq!(v[0].0, 2026);
+        assert_eq!(solar_to_lunar(14, 12, 2026), lun(6, 11, 2026, false));
+        assert_eq!(next_anniversaries(6, 11, from, 1), vec![(2026, from)]);
+        // A leap year keeps the regular month, not its repeat.
+        assert_eq!(lunar_anniversary(1, 6, 2025), lunar_to_solar(lun(1, 6, 2025, false)));
+        assert_ne!(lunar_anniversary(1, 6, 2025), Some(ymd(2025, 7, 25)));
+        // The 30th of a month falls on the 29th in the years that month is short.
+        for y in 2020..=2040 {
+            for m in 1..=12 {
+                let d = lunar_anniversary(30, m, y).unwrap();
+                let l = solar_to_lunar(d.day(), d.month(), d.year());
+                assert!((l.month, l.year, l.leap) == (m, y, false) && (l.day == 30 || l.day == 29), "{y}/{m}: {l:?}");
+                assert_eq!(l.day == 29, lunar_to_solar(lun(30, m, y, false)).is_none());
+            }
+        }
+        assert!(next_anniversaries(10, 3, from, 0).is_empty());
+    }
+
+    #[test]
+    fn google_urls() {
+        assert_eq!(search_url("  "), None);
+        assert_eq!(search_url(" họp nhóm & 1/2 ").as_deref(), Some("https://calendar.google.com/calendar/u/0/r/search?q=h%E1%BB%8Dp%20nh%C3%B3m%20%26%201%2F2"));
+        assert_eq!(all_day_event_url(ymd(2026, 12, 31), "", "x y"), "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20261231/20270101&details=x%20y");
+        assert_eq!(all_day_event_url(ymd(2024, 2, 28), "Giỗ", ""), "https://calendar.google.com/calendar/render?action=TEMPLATE&dates=20240228/20240229&text=Gi%E1%BB%97");
     }
 
     #[test]
