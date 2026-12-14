@@ -141,6 +141,8 @@ struct PasteJob {
     cancel: Arc<AtomicBool>,
     shared: Arc<Mutex<PasteProg>>,
     cut: bool,
+    /// When it started: the speed and the time left.
+    started: std::time::Instant,
 }
 
 /// The read-only reports of the "more" menu.
@@ -462,7 +464,7 @@ impl OneDrive {
     pub fn new(saved: Option<PathBuf>) -> Self {
         let roots = od::list_roots();
         let cwd = saved
-            .filter(|p| p.is_dir() && roots.iter().any(|(_, r)| starts_with_ci(p, r)))
+            .filter(|p| p.is_dir() && root_for(&roots, p).is_some())
             .or_else(|| roots.first().map(|(_, p)| p.clone()));
         let LoadedSaved { saved, note, writable } = load_saved_from(&saved_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
@@ -625,7 +627,7 @@ impl OneDrive {
     }
 
     fn root_of(&self, p: &Path) -> Option<&(String, PathBuf)> {
-        self.roots.iter().find(|(_, r)| starts_with_ci(p, r))
+        root_for(&self.roots, p)
     }
 
     fn up(&mut self) {
@@ -810,7 +812,7 @@ impl OneDrive {
                 })
                 .response
                 .on_hover_text(crate::i18n::t("Chỉ hiện một loại mục"));
-                if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới…")).clicked() {
+                if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới… (Ctrl+Shift+N)")).clicked() {
                     self.start_new_folder();
                 }
                 crate::kit::tb_sep(ui, p);
@@ -1024,7 +1026,7 @@ impl OneDrive {
                 pill(ui, txt, fg, bg);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
-                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
+                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
         });
         if let Some(path) = rq.goto.take() {
             let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
@@ -1188,10 +1190,11 @@ impl OneDrive {
         if ui.link(RichText::new(&name).color(p.fg2)).clicked() {
             target = Some(root.clone());
         }
-        let rel = c.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_default();
+        // By components after the root's own (the case of the two may differ).
         let mut acc = root.clone();
-        let segs: Vec<(String, PathBuf)> = rel
+        let segs: Vec<(String, PathBuf)> = c
             .components()
+            .skip(root.components().count())
             .map(|s| {
                 acc.push(s);
                 (s.as_os_str().to_string_lossy().into_owned(), acc.clone())
@@ -1460,11 +1463,12 @@ impl OneDrive {
                     row.col(|ui| {
                         // Cut items are dimmed until pasted, as in Explorer.
                         let name_fg = if cut.contains(&e.path) { p.fg3 } else { p.fg };
-                        ui.label(RichText::new(&e.name).family(crate::theme::semibold()).color(name_fg));
+                        // Long names end in "…", the whole name on hover.
+                        ui.add(egui::Label::new(RichText::new(&e.name).family(crate::theme::semibold()).color(name_fg)).truncate());
                         if searching {
                             let rel = rel_parent(&e.path, &base);
                             if !rel.is_empty() {
-                                ui.label(RichText::new(rel).size(11.5).color(p.fg3));
+                                ui.add(egui::Label::new(RichText::new(rel).size(11.5).color(p.fg3)).truncate());
                             }
                         }
                     });
@@ -1977,7 +1981,10 @@ impl OneDrive {
         }
         let picked: Vec<&Entry> = shown.iter().filter(|e| self.selected.contains(&e.path)).collect();
         if m.command {
-            if key(Key::A) {
+            if m.shift && key(Key::N) {
+                // New folder, as Ctrl+Shift+N in Explorer.
+                self.start_new_folder();
+            } else if key(Key::A) {
                 self.selected = shown.iter().map(|e| e.path.clone()).collect();
             } else if key(Key::Space) {
                 if let Some(f) = self.focus.clone() {
@@ -2506,15 +2513,20 @@ pub fn fmt_size(n: u64) -> String {
 }
 
 fn fmt_time(secs: u64) -> String {
+    fmt_time_at(secs, chrono::Local::now())
+}
+
+/// A modified time as the list shows it, by calendar day (23:00 yesterday is "Hôm qua", not
+/// "Hôm nay"); a time in the future, or a week or more ago, as the full date.
+fn fmt_time_at(secs: u64, now: chrono::DateTime<chrono::Local>) -> String {
     use chrono::{Local, TimeZone};
-    let Some(t) = Local.timestamp_opt(secs as i64, 0).single() else { return String::new() };
-    let days = (Local::now() - t).num_days();
-    if days == 0 {
-        t.format(crate::i18n::t("Hôm nay %H:%M")).to_string()
-    } else if (1..7).contains(&days) {
-        crate::i18n::tf(format!("{days} ngày trước"))
-    } else {
-        t.format("%d/%m/%Y %H:%M").to_string()
+    let Some(t) = Local.timestamp_opt(secs.min(i64::MAX as u64) as i64, 0).single() else { return String::new() };
+    let days = (now.date_naive() - t.date_naive()).num_days();
+    match days {
+        0 if t <= now + chrono::Duration::minutes(5) => t.format(crate::i18n::t("Hôm nay %H:%M")).to_string(),
+        1 => t.format(crate::i18n::t("Hôm qua %H:%M")).to_string(),
+        2..=6 => crate::i18n::tf(format!("{days} ngày trước")),
+        _ => t.format("%d/%m/%Y %H:%M").to_string(),
     }
 }
 
@@ -2530,8 +2542,10 @@ fn eq_ci(a: &Path, b: &Path) -> bool {
     };
     norm(a) == norm(b)
 }
-fn starts_with_ci(p: &Path, root: &Path) -> bool {
-    p.to_string_lossy().to_lowercase().starts_with(&root.to_string_lossy().to_lowercase())
+/// The OneDrive folder `p` is in (or is): whole folder names only, so "OneDrive - Contoso" is not
+/// taken for "OneDrive"; the longest one when they nest.
+fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String, PathBuf)> {
+    roots.iter().filter(|(_, r)| eq_ci(p, r) || inside(p, r)).max_by_key(|(_, r)| r.as_os_str().len())
 }
 
 /// `p` is strictly under `root` (never `root` itself), compared without case as Windows does.
@@ -3228,7 +3242,7 @@ impl OneDrive {
             run_paste(&items, cut, overwrite, &s, &c);
             cx.request_repaint();
         });
-        self.pasting = Some(PasteJob { cancel, shared, cut });
+        self.pasting = Some(PasteJob { cancel, shared, cut, started: std::time::Instant::now() });
     }
 
     /// Picks up a finished paste: a toast, the folder read again, a cut forgotten once moved.
@@ -3265,6 +3279,7 @@ impl OneDrive {
         let Some(j) = &self.pasting else { return };
         let g = j.shared.lock().map(|g| g.clone()).unwrap_or_default();
         let cut = j.cut;
+        let elapsed = j.started.elapsed().as_secs_f64();
         let mut stop = false;
         egui::Frame::new()
             .fill(crate::kit::accent_bg(p))
@@ -3281,6 +3296,9 @@ impl OneDrive {
                     ui.label(RichText::new(label).family(crate::theme::semibold()).color(p.fg));
                     ui.add(egui::ProgressBar::new(share(g.done, g.total)).desired_width(180.0).desired_height(8.0).fill(p.accent));
                     ui.label(RichText::new(format!("{} / {}", fmt_size(g.done), fmt_size(g.total))).size(12.0).color(p.fg2));
+                    if let Some((speed, left)) = paste_eta(g.done, g.total, elapsed) {
+                        ui.label(RichText::new(crate::i18n::tf(format!("{}/s · còn khoảng {}", fmt_size(speed), fmt_dur(left)))).size(12.0).color(p.fg3));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::kit::btn(ui, p, "stop", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng sau phần đang sao chép; file sao chép dở được bỏ đi")).clicked() {
                             stop = true;
@@ -4158,12 +4176,13 @@ fn kind_label(k: Kind) -> &'static str {
 
 /// The list order: folders first, then by `k` (`asc` or not); ties by name for Type.
 fn cmp_entries(a: &Entry, b: &Entry, k: SortKey, asc: bool, sizes: &HashMap<PathBuf, SizeSum>) -> std::cmp::Ordering {
-    let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+    // As Explorer: "file2" before "file10"; equal keys by name, so the order never jumps.
+    let name = || natural_cmp(&a.name, &b.name);
     let o = match k {
         SortKey::Name => name(),
-        SortKey::State => a.state.cmp(b.state),
-        SortKey::Modified => a.mtime.cmp(&b.mtime),
-        SortKey::Size => entry_bytes(a, sizes).cmp(&entry_bytes(b, sizes)),
+        SortKey::State => a.state.cmp(b.state).then_with(name),
+        SortKey::Modified => a.mtime.cmp(&b.mtime).then_with(name),
+        SortKey::Size => entry_bytes(a, sizes).cmp(&entry_bytes(b, sizes)).then_with(name),
         SortKey::Type => {
             let ty = |e: &Entry| if e.dir { String::new() } else { ext_of(&e.path) };
             ty(a).cmp(&ty(b)).then_with(name)
@@ -4172,10 +4191,48 @@ fn cmp_entries(a: &Entry, b: &Entry, k: SortKey, asc: bool, sizes: &HashMap<Path
     b.dir.cmp(&a.dir).then(if asc { o } else { o.reverse() })
 }
 
+/// Names compared as Explorer does: case ignored, runs of digits by their value ("2" < "10",
+/// "007" = "7" then the shorter first); fully equal ones by their exact text.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (la, lb) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (la.chars().peekable(), lb.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return la.cmp(&lb).then_with(|| a.cmp(b)),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (ra, rb) = (run(&mut x), run(&mut y));
+                let (ta, tb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| ra.len().cmp(&rb.len()));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
 /// The folders among `items` as (name, path), sorted by name as the list does.
 fn subfolders(items: &[Entry]) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = items.iter().filter(|e| e.dir).map(|e| (e.name.clone(), e.path.clone())).collect();
-    v.sort_by_key(|(n, _)| n.to_lowercase());
+    v.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
     v
 }
 
@@ -4209,6 +4266,23 @@ fn breakdown(items: &[Entry]) -> Breakdown {
 /// `part` of `total` as 0..=1 (0 when total is 0).
 fn share(part: u64, total: u64) -> f32 {
     if total == 0 { 0.0 } else { (part as f64 / total as f64).clamp(0.0, 1.0) as f32 }
+}
+
+/// The speed (bytes a second) and the seconds left of a paste `done` of `total` bytes after
+/// `secs`: `None` for the first second or before anything is copied (too early to tell).
+fn paste_eta(done: u64, total: u64, secs: f64) -> Option<(u64, u64)> {
+    if secs.is_nan() || secs < 1.0 || done == 0 || total == 0 {
+        return None;
+    }
+    let speed = done as f64 / secs;
+    let left = total.saturating_sub(done) as f64 / speed;
+    Some((speed.round() as u64, left.ceil().min(u64::MAX as f64) as u64))
+}
+
+/// A duration as "0:42", "12:05" or "1:02:03".
+fn fmt_dur(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 /// Characters selected when renaming `name`: all but the extension of a file (".gitignore" and
@@ -5064,5 +5138,84 @@ mod tests {
         if let Some((free, total)) = disk_free(&dir) {
             assert!(total > 0 && free <= total);
         }
+    }
+
+    #[test]
+    fn root_matches_whole_folder_names_only() {
+        let roots = vec![("OneDrive".to_string(), PathBuf::from(r"C:\Users\a\OneDrive")), ("OneDrive - Contoso".to_string(), PathBuf::from(r"C:\Users\a\OneDrive - Contoso"))];
+        let name = |p: &str| root_for(&roots, Path::new(p)).map(|(n, _)| n.as_str());
+        // The business folder starts with the personal one's text: never taken for it.
+        assert_eq!(name(r"C:\Users\a\OneDrive - Contoso"), Some("OneDrive - Contoso"));
+        assert_eq!(name(r"C:\Users\a\OneDrive - Contoso\Docs\x.txt"), Some("OneDrive - Contoso"));
+        assert_eq!(name(r"c:\users\A\onedrive\Docs"), Some("OneDrive"));
+        assert_eq!(name(r"C:\Users\a\OneDrive"), Some("OneDrive"));
+        assert_eq!(name(r"C:\Users\a\OneDriveTemp\x"), None);
+        assert_eq!(name(r"C:\Users\a"), None);
+        // Nested roots: the nearest one.
+        let nested = vec![("outer".to_string(), PathBuf::from(r"C:\od")), ("inner".to_string(), PathBuf::from(r"C:\od\shared"))];
+        assert_eq!(root_for(&nested, Path::new(r"C:\od\shared\x")).map(|(n, _)| n.as_str()), Some("inner"));
+        assert_eq!(root_for(&nested, Path::new(r"C:\od\sharedx")).map(|(n, _)| n.as_str()), Some("outer"));
+    }
+
+    #[test]
+    fn modified_times_by_calendar_day() {
+        use chrono::{Local, TimeZone};
+        let at = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 3, d, h, m, 0).single().unwrap();
+        let now = at(10, 0, 30);
+        let secs = |t: chrono::DateTime<Local>| t.timestamp() as u64;
+        assert_eq!(fmt_time_at(secs(at(10, 0, 10)), now), at(10, 0, 10).format(crate::i18n::t("Hôm nay %H:%M")).to_string());
+        // Half an hour ago, but yesterday: not "today".
+        assert_eq!(fmt_time_at(secs(at(9, 23, 59)), now), at(9, 23, 59).format(crate::i18n::t("Hôm qua %H:%M")).to_string());
+        assert_eq!(fmt_time_at(secs(at(7, 12, 0)), now), crate::i18n::tf(format!("{} ngày trước", 3)));
+        assert_eq!(fmt_time_at(secs(at(4, 1, 0)), now), crate::i18n::tf(format!("{} ngày trước", 6)));
+        assert_eq!(fmt_time_at(secs(at(3, 23, 0)), now), "03/03/2026 23:00");
+        // Later today (a clock ahead) and tomorrow: the full date.
+        assert_eq!(fmt_time_at(secs(at(10, 9, 0)), now), "10/03/2026 09:00");
+        assert_eq!(fmt_time_at(secs(at(11, 9, 0)), now), "11/03/2026 09:00");
+        assert_eq!(fmt_time_at(u64::MAX, now), "");
+    }
+
+    #[test]
+    fn names_sort_naturally() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("file2", "file10"), Less);
+        assert_eq!(natural_cmp("File10", "file9"), Greater);
+        assert_eq!(natural_cmp("a", "B"), Less);
+        assert_eq!(natural_cmp("x007", "x7"), Greater);
+        assert_eq!(natural_cmp("x7", "x007"), Less);
+        assert_eq!(natural_cmp("Báo cáo 2", "báo cáo 12"), Less);
+        assert_eq!(natural_cmp("abc", "abc"), Equal);
+        assert_eq!(natural_cmp("ab", "abc"), Less);
+        assert_ne!(natural_cmp("ABC", "abc"), Equal);
+        // Digit runs longer than any integer.
+        assert_eq!(natural_cmp("v99999999999999999999999", "v100000000000000000000000"), Less);
+        let mut v = vec![ent("img10.png", false, 5, 1, "local"), ent("img2.png", false, 5, 1, "local"), ent("img1.png", false, 5, 1, "local"), ent("d10", true, 0, 0, "local"), ent("d9", true, 0, 0, "local")];
+        let none = HashMap::new();
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Name, true, &none));
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["d9", "d10", "img1.png", "img2.png", "img10.png"]);
+        // Equal sizes / times fall back to the name.
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Size, true, &none));
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["d9", "d10", "img1.png", "img2.png", "img10.png"]);
+        v.reverse();
+        v.sort_by(|a, b| cmp_entries(a, b, SortKey::Modified, true, &none));
+        assert_eq!(v[2].name, "img1.png");
+    }
+
+    #[test]
+    fn paste_speed_and_time_left() {
+        assert_eq!(paste_eta(0, 100, 5.0), None);
+        assert_eq!(paste_eta(50, 100, 0.5), None);
+        assert_eq!(paste_eta(50, 0, 5.0), None);
+        assert_eq!(paste_eta(50, 100, f64::NAN), None);
+        assert_eq!(paste_eta(100, 400, 2.0), Some((50, 6)));
+        assert_eq!(paste_eta(400, 400, 2.0), Some((200, 0)));
+        // Done past the total (a file grew while copied): nothing left, never negative.
+        assert_eq!(paste_eta(500, 400, 1.0), Some((500, 0)));
+        assert_eq!(fmt_dur(0), "0:00");
+        assert_eq!(fmt_dur(42), "0:42");
+        assert_eq!(fmt_dur(725), "12:05");
+        assert_eq!(fmt_dur(3723), "1:02:03");
     }
 }
