@@ -102,6 +102,8 @@ struct Opts {
     dir: Dir,
     b64_url: bool,
     b64_pad: bool,
+    /// Base64 output broken into lines of this many characters (76 MIME, 64 PEM); 0 = one line.
+    b64_wrap: usize,
     url_full: bool,
     url_plus: bool,
     html_ascii: bool,
@@ -134,6 +136,7 @@ impl Default for Opts {
             dir: Dir::Encode,
             b64_url: false,
             b64_pad: true,
+            b64_wrap: 0,
             url_full: false,
             url_plus: false,
             html_ascii: false,
@@ -191,7 +194,14 @@ pub fn b64_encode(data: &[u8], url: bool, pad: bool) -> String {
 pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::engine::general_purpose as gp;
     let body = match s.trim_start().strip_prefix("data:") {
-        Some(rest) => rest.split_once(',').map(|(_, b)| b).ok_or_else(|| t("Data URL thiếu dấu phẩy trước dữ liệu").to_string())?,
+        Some(rest) => {
+            let (meta, b) = rest.split_once(',').ok_or_else(|| t("Data URL thiếu dấu phẩy trước dữ liệu").to_string())?;
+            // "data:text/plain,hello%20x" is percent-encoded text, not Base64.
+            if !meta.trim_end().to_ascii_lowercase().ends_with(";base64") {
+                return Err(t("Data URL này không chứa Base64 (thiếu ;base64): dùng chế độ URL để giải mã").to_string());
+            }
+            b
+        }
         None => s,
     };
     let (mut std_chars, mut url_chars, mut pads) = (false, false, 0usize);
@@ -425,28 +435,43 @@ pub fn unicode_decode(s: &str) -> Result<String, String> {
 
 /// Hex of `data`, optionally upper case and with a space between bytes.
 pub fn hex_encode(data: &[u8], sep: bool, upper: bool) -> String {
-    let mut out = String::with_capacity(data.len() * 3);
-    for (i, b) in data.iter().enumerate() {
+    // A lookup instead of `format!` per byte: a 10 MB file is encoded on the UI thread.
+    let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut out = String::with_capacity(data.len() * if sep { 3 } else { 2 });
+    for (i, &b) in data.iter().enumerate() {
         if sep && i > 0 {
             out.push(' ');
         }
-        if upper {
-            out.push_str(&format!("{b:02X}"));
-        } else {
-            out.push_str(&format!("{b:02x}"));
-        }
+        out.push(digits[(b >> 4) as usize] as char);
+        out.push(digits[(b & 15) as usize] as char);
     }
     out
 }
 
-/// Decodes hex; skips whitespace, `:`, `-`, `,` separators and `0x` prefixes.
+/// Breaks `s` (ASCII, e.g. Base64) into lines of `width` characters joined by `\n`, as MIME (76)
+/// and PEM (64) want. `width` 0 leaves it as it is.
+pub fn wrap_lines(s: &str, width: usize) -> String {
+    if width == 0 || s.len() <= width || !s.is_ascii() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / width);
+    for (i, chunk) in s.as_bytes().chunks(width).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+/// Decodes hex; skips whitespace, `:`, `-`, `,` separators and `0x` / `\x` prefixes.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let mut digits: Vec<(usize, u8)> = Vec::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '0' && matches!(chars.get(i + 1), Some('x' | 'X')) && (i == 0 || !chars[i - 1].is_ascii_hexdigit()) {
+        if ((c == '0' && (i == 0 || !chars[i - 1].is_ascii_hexdigit())) || c == '\\') && matches!(chars.get(i + 1), Some('x' | 'X')) {
             i += 2;
             continue;
         }
@@ -1130,12 +1155,36 @@ pub enum Cmp {
     Mismatch(Option<usize>),
 }
 
-/// The bare hex of a pasted hash: the first word (`sha256sum` prints "hash  name"), after any
-/// `algo:` / `algo=` prefix, lower case.
+/// A word without an `algo:` / `algo=` prefix (`sha256:…`, `md5=…` as in x-goog-hash) and
+/// without trailing `,` / `;`. Base64 padding (`…cg==`) is not taken for a prefix.
+fn strip_algo_prefix(w: &str) -> &str {
+    let w = w.trim_end_matches([',', ';']);
+    if let Some(i) = w.find([':', '=']) {
+        let (name, rest) = (&w[..i], &w[i + 1..]);
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !rest.is_empty() && !rest.starts_with('=') {
+            return rest;
+        }
+    }
+    w
+}
+
+/// The hash bytes a pasted word stands for: hex (at least 8 digits) or Base64 of a hash length.
+fn hash_bytes(w: &str) -> Option<Vec<u8>> {
+    if w.len() >= 8 && w.len() % 2 == 0 && w.chars().all(|c| c.is_ascii_hexdigit()) {
+        return hex_decode(w).ok();
+    }
+    b64_decode(w).ok().filter(|b| matches!(b.len(), 16 | 20 | 32 | 48 | 64))
+}
+
+/// The bare hex of a pasted hash, lower case. It is the first word that is a hash in hex or
+/// Base64 (`sha256sum` prints "hash  name", PowerShell "SHA256  HASH  path", Content-MD5 is
+/// Base64), after any `algo:` / `algo=` prefix; failing that, the first word as typed.
 pub fn normalize_hash(s: &str) -> String {
-    let w = s.split_whitespace().next().unwrap_or("");
-    let w = w.rsplit([':', '=']).next().unwrap_or(w);
-    w.to_ascii_lowercase()
+    let words = || s.split_whitespace().map(strip_algo_prefix).filter(|w| !w.is_empty());
+    match words().find_map(hash_bytes) {
+        Some(b) => hex_encode(&b, false, false),
+        None => words().next().unwrap_or("").to_ascii_lowercase(),
+    }
 }
 
 pub fn compare(expected: &str, hashes: &Hashes) -> Cmp {
@@ -1182,10 +1231,20 @@ pub enum JwtTime {
     NoExp,
 }
 
-/// The token without spaces around it and without a leading "Bearer ".
-fn jwt_body(token: &str) -> &str {
-    let tok = token.trim();
-    tok.strip_prefix("Bearer ").or_else(|| tok.strip_prefix("bearer ")).unwrap_or(tok).trim()
+/// The token as pasted from a header, a log or JSON: without a leading "Bearer " /
+/// "Authorization:", without the quotes around it, and without the line breaks a wrapped copy
+/// puts inside it (they would break the signature check).
+fn jwt_body(token: &str) -> String {
+    let mut tok = token.trim();
+    // `get` and not `[..14]`: a non-ASCII paste must not split a character.
+    if tok.get(..14).is_some_and(|p| p.eq_ignore_ascii_case("authorization:")) {
+        tok = tok[14..].trim_start();
+    }
+    if tok.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+        tok = &tok[7..];
+    }
+    let tok = tok.trim().trim_matches(|c| c == '"' || c == '\'' || c == ',');
+    tok.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// The result of checking a JWT signature with a shared secret.
@@ -1201,7 +1260,8 @@ pub enum SigCheck {
 
 /// Checks the HS256 / HS384 / HS512 signature of a JWT against `secret`, on this machine only.
 pub fn jwt_verify(token: &str, secret: &[u8]) -> SigCheck {
-    let parts: Vec<&str> = jwt_body(token).split('.').collect();
+    let body = jwt_body(token);
+    let parts: Vec<&str> = body.split('.').collect();
     if parts.len() != 3 {
         return SigCheck::Malformed(tf(format!("JWT cần 3 phần cách nhau bởi dấu chấm (header.payload.signature), ở đây có {}", parts.len())));
     }
@@ -1375,6 +1435,20 @@ fn human_size(n: u64) -> String {
     }
 }
 
+/// "done / total", then the speed and the time left once there is enough to measure.
+pub fn progress_text(done: u64, total: u64, secs: f64) -> String {
+    let mut s = format!("{} / {}", human_size(done), human_size(total));
+    if secs >= 0.5 && done > 0 {
+        let rate = done as f64 / secs;
+        s.push_str(&format!(" · {}/s", human_size(rate as u64)));
+        if total > done {
+            let left = ((total - done) as f64 / rate).ceil() as u64;
+            s.push_str(&if left >= 60 { format!(" · ~{}:{:02}", left / 60, left % 60) } else { format!(" · ~{left} s") });
+        }
+    }
+    s
+}
+
 // ---------- images and URLs ----------
 
 /// The kind of image in `bytes` (one the preview can decode) and its usual file extension.
@@ -1504,6 +1578,7 @@ pub fn query_json(q: &[(String, String)]) -> String {
 
 struct Job<T> {
     total: u64,
+    started: std::time::Instant,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<Result<T, String>>>>,
@@ -1511,14 +1586,23 @@ struct Job<T> {
 
 impl<T: Send + 'static> Job<T> {
     fn spawn(ctx: &egui::Context, path: PathBuf, total: u64, work: fn(std::fs::File, &AtomicU64, &AtomicBool) -> Result<T, String>) -> Self {
-        let job = Job { total, done: Arc::default(), cancel: Arc::default(), slot: Arc::new(Mutex::new(None)) };
+        let job = Job { total, started: std::time::Instant::now(), done: Arc::default(), cancel: Arc::default(), slot: Arc::new(Mutex::new(None)) };
         let (done, cancel, slot, ctx) = (job.done.clone(), job.cancel.clone(), job.slot.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let r = std::fs::File::open(&path).map_err(|e| tf(format!("Không mở được tệp: {e}"))).and_then(|f| work(f, &done, &cancel));
+            // A panic in the worker (out of memory on a huge read…) must still end the job, or the
+            // page would show its progress bar forever.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::fs::File::open(&path).map_err(|e| tf(format!("Không mở được tệp: {e}"))).and_then(|f| work(f, &done, &cancel))
+            }))
+            .unwrap_or_else(|_| Err(t("Lỗi không mong muốn khi đọc tệp").to_string()));
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             ctx.request_repaint();
         });
         job
+    }
+    /// "1.2 GB / 4.0 GB · 350.0 MB/s · ~8 s" for the progress bar.
+    fn progress_text(&self) -> String {
+        progress_text(self.done.load(Ordering::Relaxed), self.total, self.started.elapsed().as_secs_f64())
     }
     fn take(&self) -> Option<Result<T, String>> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -1579,6 +1663,9 @@ pub struct State {
     /// The JWT builder's header and payload JSON.
     jwt_header: String,
     jwt_payload: String,
+    /// "n ký tự · n byte" of the input and of the result, worked out in `refresh`.
+    in_info: String,
+    out_info: String,
 }
 
 impl Default for State {
@@ -1609,6 +1696,8 @@ impl Default for State {
             note: None,
             jwt_header: "{\n  \"alg\": \"HS256\",\n  \"typ\": \"JWT\"\n}".into(),
             jwt_payload: "{\n  \"sub\": \"1234567890\",\n  \"name\": \"John Doe\",\n  \"iat\": 1516239022\n}".into(),
+            in_info: String::new(),
+            out_info: String::new(),
         }
     }
 }
@@ -1702,8 +1791,19 @@ impl State {
         self.ensure_jobs(ctx);
     }
 
-    /// Recomputes the result of the current mode from the input.
+    /// Recomputes the result of the current mode from the input, and the counts shown over the
+    /// panes (counting a 10 MB text every frame would make the page sluggish).
     fn refresh(&mut self) {
+        self.refresh_result();
+        self.in_info = if self.input.is_empty() { String::new() } else { Self::count_info(&self.input) };
+        self.out_info = match &self.out {
+            Out::Text(s) => Self::count_info(s),
+            Out::Bytes(_) => self.decoded.as_ref().map(|b| human_size(b.len() as u64)).unwrap_or_default(),
+            _ => String::new(),
+        };
+    }
+
+    fn refresh_result(&mut self) {
         self.dirty = false;
         let o = self.o.clone();
         self.decoded = None;
@@ -1719,7 +1819,7 @@ impl State {
                 }
                 let src = |s: &String| file_bytes.as_ref().map_or(s.as_bytes().to_vec(), |b| b.to_vec());
                 self.out = match (m, o.dir) {
-                    (Mode::Base64, Dir::Encode) => Out::Text(b64_encode(&src(&self.input), o.b64_url, o.b64_pad)),
+                    (Mode::Base64, Dir::Encode) => Out::Text(wrap_lines(&b64_encode(&src(&self.input), o.b64_url, o.b64_pad), o.b64_wrap)),
                     (Mode::Base64, Dir::Decode) => self.bytes_out(b64_decode(&self.input)),
                     (Mode::Url, Dir::Encode) => Out::Text(url_encode(&self.input, o.url_full)),
                     (Mode::Url, Dir::Decode) => url_decode(&self.input, o.url_plus).map_or_else(Out::Err, Out::Text),
@@ -1814,7 +1914,16 @@ impl State {
     }
 
     fn set_mode(&mut self, m: Mode) {
+        let was_hash = self.o.mode == Mode::Hash;
         self.o.mode = m;
+        // A hash still running has no place in Base64 / Hex (it held up the file read there, and
+        // its result would outlive the file); a half-read file is not wanted by Hash either.
+        if was_hash != (m == Mode::Hash) {
+            let job = if was_hash { self.hash_job.take().map(|j| j.cancel) } else { self.load_job.take().map(|j| j.cancel) };
+            if let Some(c) = job {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
         // The text modes, JWT and HMAC take no file.
         if !matches!(m, Mode::Base64 | Mode::Hex | Mode::BaseN | Mode::Hash) {
             self.cancel_jobs();
@@ -1842,6 +1951,10 @@ impl State {
         } else if f.bytes.is_none() {
             if size > MAX_TEXT_FILE {
                 self.file = None;
+                // Hashes of the file that is let go would describe no file in Hash mode.
+                if self.o.hash_file {
+                    self.hashes = None;
+                }
                 self.dirty = true;
                 kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp quá lớn ({}) để chuyển thành văn bản: tối đa 10 MB. Dùng Hash cho tệp lớn.", human_size(size))));
             } else {
@@ -1890,8 +2003,13 @@ impl State {
             }
         }
         if open_key {
-            if self.o.mode == Mode::Hash {
+            if self.o.mode == Mode::Hash && !self.o.hash_file {
+                // As the Text / File switch does: the text's hashes must not stay on screen as if
+                // they were the file's when the dialog is cancelled.
                 self.o.hash_file = true;
+                self.cancel_jobs();
+                self.hashes = None;
+                self.dirty = true;
             }
             if self.file_mode() {
                 self.pick_file(&ctx);
@@ -1956,6 +2074,11 @@ impl State {
             self.saved_o = self.o.clone();
             save_opts(&self.o);
         }
+        // An edit made in the panes above is recomputed at the top of the next frame: ask for it
+        // now rather than waiting for the next mouse move.
+        if self.dirty {
+            ctx.request_repaint();
+        }
     }
 
     fn options_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1968,6 +2091,8 @@ impl State {
             Mode::Base64 if enc => {
                 kit::seg(ui, p, &mut o.b64_url, &[(false, t("Chuẩn")), (true, "URL-safe")]);
                 ui.checkbox(&mut o.b64_pad, t("Có dấu = ở cuối"));
+                ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
+                kit::seg(ui, p, &mut o.b64_wrap, &[(0, t("Không")), (64, "64 · PEM"), (76, "76 · MIME")]);
             }
             Mode::Base64 => {
                 ui.label(RichText::new(t("Nhận cả hai bảng chữ, có hoặc không có dấu =")).size(12.0).color(p.fg3));
@@ -2105,8 +2230,7 @@ impl State {
         let file_mode = self.file_mode();
         let info = match (&self.file, file_mode) {
             (Some(f), true) => human_size(f.size),
-            _ if self.input.is_empty() => String::new(),
-            _ => Self::count_info(&self.input),
+            _ => self.in_info.clone(),
         };
         let mut pick = false;
         let mut clear = false;
@@ -2177,12 +2301,12 @@ impl State {
                         }
                     });
                 });
-                let job = self.load_job.as_ref().map(|j| (j.fraction(), j.done.load(Ordering::Relaxed), j.total));
-                let job = job.or_else(|| self.hash_job.as_ref().map(|j| (j.fraction(), j.done.load(Ordering::Relaxed), j.total)));
-                if let Some((f, done, total)) = job {
+                let job = self.load_job.as_ref().map(|j| (j.fraction(), j.progress_text()));
+                let job = job.or_else(|| self.hash_job.as_ref().map(|j| (j.fraction(), j.progress_text())));
+                if let Some((f, text)) = job {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::ProgressBar::new(f).desired_width((ui.available_width() - 80.0).max(60.0)).text(format!("{} / {}", human_size(done), human_size(total))));
+                        ui.add(egui::ProgressBar::new(f).desired_width((ui.available_width() - 80.0).max(60.0)).text(text));
                         if kit::btn(ui, p, "", t("Huỷ")).clicked() {
                             remove = true;
                         }
@@ -2216,14 +2340,11 @@ impl State {
 
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, h: f32) {
         self.ensure_preview(ctx);
-        let info = match &self.out {
-            Out::Text(s) => Self::count_info(s),
-            Out::Bytes(_) => self.decoded.as_ref().map(|b| human_size(b.len() as u64)).unwrap_or_default(),
-            _ => String::new(),
-        };
+        let info = self.out_info.clone();
         let can_save = self.decoded.is_some();
         let note = self.note.clone();
-        let text = if let Out::Text(s) = &self.out { Some(s.clone()) } else { None };
+        // Borrowed, not cloned: the result can be tens of MB and this runs every frame.
+        let text: Option<&str> = if let Out::Text(s) = &self.out { Some(s.as_str()) } else { None };
         let mut swap = false;
         let mut save = false;
         Self::pane(
@@ -2233,9 +2354,9 @@ impl State {
             &info,
             h,
             |ui| {
-                if let Some(s) = &text {
+                if let Some(s) = text {
                     if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
-                        ctx.copy_text(s.clone());
+                        ctx.copy_text(s.to_string());
                         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
                     }
                 }
@@ -2493,7 +2614,7 @@ impl State {
         ui.add_space(8.0);
         let h = ui.available_height();
         egui::ScrollArea::vertical().id_salt("tb-enc-jwt").show(ui, |ui| {
-            let info = if self.input.is_empty() { String::new() } else { Self::count_info(&self.input) };
+            let info = self.in_info.clone();
             let mut clear = false;
             Self::pane(
                 ui,
@@ -2643,7 +2764,7 @@ impl State {
                     }
                 }
             } else {
-                let info = Self::count_info(&self.input);
+                let info = self.in_info.clone();
                 let mut clear = false;
                 Self::pane(
                     ui,
@@ -2721,7 +2842,7 @@ impl State {
             });
             ui.label(RichText::new(t("Khoá chỉ nằm trong bộ nhớ của trang này, không được lưu hay gửi đi.")).size(11.5).color(p.fg3));
             ui.add_space(8.0);
-            let info = Self::count_info(&self.input);
+            let info = self.in_info.clone();
             let mut clear = false;
             Self::pane(
                 ui,
@@ -3337,6 +3458,66 @@ mod tests {
     }
 
     const DYN: &str = "eJwdltkNBDEIQ1uhNWxO919ARLQ/o9UkkxjzTE93x/qgBWkrGvJ1d5R6KBurXskVpmykdc2IWVERM8yqskq5eXm4b8s9Itsq3Gw3KkBzdFUodlPZroyqnBhb6053q7XwclimQj1Dqs0j4RMNm50pdajdzHMRXp1Ijwh2G6axuck2L/r+TaN7tkMxzdpwYDQrZlDo0qqMpQrcGisJQsrGMTDdHao8Q5rc2PHeWVkus90cJiLzHszSVII1AFG7lhi3hDPpmUnf3fBsAwrIzor7PmyzBLZncxvEcAqcTt+2dY9ylZnuGz5ctpXKq0UflUVEpoud8pkTJ2aqWmmzO2UWgZ7iZvVUbjXv9Aub2x8xpLEjOnhKZpbFRnuyJMtkY7z8FJkSIp0VTMgGhl2MMULwtUVw72JhNjJkthredHVtFTont7lXioHZjqFP2grKeTt3NUtea2ZT6wol87Z298gTw5qW07HamaUjUX/xTmclt1J9R0nDGpU8tdK0vXuVUIWyB1suOasmLMJKDgtjMotqhTa2QvQYZzmycNVSWsNJJq8HIFrPJGnm7hyNqZbR0w6SzfOSMnoBF7ON28VE7oSMJnRYj3p1lcosbLWUZJmP57TxLokchAVXGT6Tdu3pxhStjPeHJbAddxhJ1nty5kxHti/GN2LQaAc45UCRuQOvlHGt52r5OycNcM91CAb0zFRvTSFnauCNaHd0wmCUiDhhjZExqIqeiqm0u0l9ymg41/2YrDmJNUVFZAi7cX3NUUDhMG/G7dWdUVzO2KGnG+ZCJUXVNViFSr0WU5zr7mtJC5jy6JN9ikz1AKc84dhS3G6lO6Gj1mBSbn9IwGNsUoHWquNMzvHkgmveEyNOZGqbnUan+VSO+bWFqZLlseWMyvLMjft+WdQ9cDjoClNY+KyVyflpsgPKpCpvP3WM7mHGTjIHrnGb3ntMWMDT82hX1JwoEV1crMv3UNqb36eKdDA7khnVnucGRDcjnKI3t7zE9cbZftecXK+af3o77MfSSy0PfR9ia3HO+lXpjKxoHWpiWQfjaV8exz3ykGtjxJ5IMXbGv4suKuv6sa9qRrvQIIeOy5ptC+894Y7t7bE5aqp7kUtVU94cQlMoflKs4gKL63skLh0w6UEoS+45G4eOPjqjpjzQoUVUOMp82c6gdnRu7NbpW7HD6V8I1HRyF4fOjWTZhWTAZtLNOYfD1kJhXpbp4Xslp0pWsjsjMIsuTxzDVecCruFufkHtWYM4ktI1YzoaOQ51tMOVyXTRUmzG8T2bjh/ktR42KC+2e/ggMjZm7Zox8PEPjzgqLwtX7slY51lCDA81emv7QK7KqwM523sw4fXkVrmSRRxON/Py3BzAeSu4neunu3i0pYX9FyLK8oStvFlks/OKiavZ2ftCNA5rLO2PhPJjbJWt5vK0/Fg0d8Rr2YV471pPM3t3Zi6Va47w05neEhs7rJjj+lm9u8iK7Iir9NHnOyzd6AfuCvpn73C1UeDCuEuzlXWTNyOhh9cL3V5n+dUNGq3pnYuOGaTfBEXLK0C5gLWbpWbXO86WfdOEm2g64pyAqHIj7ge3OSjeiLExN7y4MCrNMZ9LA3bdqguLkCdmJsNduespdicv7WNHsWPZgQv43k2YIg7Pu3bU39vT66+M6zrcCubmDUss+xT6d81bPX0cmdkLkHbRD/vt5X7hs6vxMSBmE6DCT7SbFmBzqLHWxZeFIQEVrGMNN1b07C4acRbEhhjXI3XDpdlglssi4zJT/cuSx2CEa3NydBCaMXivp0/szTHhKcu+1ObQjh8H9RvGZHZ+u9HveCJ0V/hFoC5SaNEbUupGStfGjQFlB8/GWdoQYgUOF5anfhm2ajOQuIlba+q8Nq27ry3nemII+yzLib78tHKPB39zWSk=";
+
+    #[test]
+    fn base64_line_wrap_and_data_urls() {
+        let b = b64_encode(&[0u8; 100], false, true); // 136 characters
+        let w = wrap_lines(&b, 64);
+        assert_eq!(w.lines().map(str::len).collect::<Vec<_>>(), vec![64, 64, 8]);
+        assert_eq!(wrap_lines(&b, 76).lines().next().unwrap().len(), 76);
+        assert_eq!(wrap_lines(&b, 0), b);
+        assert_eq!(wrap_lines("abc", 64), "abc");
+        // Wrapped Base64 decodes back (line breaks are skipped).
+        assert_eq!(b64_decode(&w).unwrap(), vec![0u8; 100]);
+        assert_eq!(b64_decode("data:image/png;BASE64,aGk=").unwrap(), b"hi");
+        assert!(b64_decode("data:text/plain,hello%20x").unwrap_err().contains(";base64"));
+    }
+
+    #[test]
+    fn hex_fast_encode_and_c_escapes() {
+        let all: Vec<u8> = (0..=255).collect();
+        let slow: String = all.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex_encode(&all, false, false), slow);
+        assert_eq!(hex_encode(&all, false, true), slow.to_uppercase());
+        assert_eq!(hex_encode(b"", true, false), "");
+        assert_eq!(hex_decode("\\x48\\x69").unwrap(), b"Hi");
+        assert_eq!(hex_decode(&hex_encode(&all, true, true)).unwrap(), all);
+    }
+
+    #[test]
+    fn compare_pasted_hash_formats() {
+        let hs = hash_all(b"abc");
+        // PowerShell Get-FileHash, label first.
+        assert_eq!(compare("SHA256   BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD   C:\\x\\abc.txt", &hs), Cmp::Match(2));
+        assert_eq!(compare("SHA256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &hs), Cmp::Match(2));
+        // Content-MD5 / x-goog-hash: Base64 of the digest.
+        assert_eq!(compare("kAFQmDzST7DWlj99KOF/cg==", &hs), Cmp::Match(0));
+        assert_eq!(compare("crc32c=n03x6A==, md5=kAFQmDzST7DWlj99KOF/cg==", &hs), Cmp::Match(0));
+        assert_eq!(compare("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=", &hs), Cmp::Match(2));
+        assert_eq!(compare("AAAAmDzST7DWlj99KOF/cg==", &hs), Cmp::Mismatch(Some(0)));
+        assert_eq!(normalize_hash("md5=kAFQmDzST7DWlj99KOF/cg=="), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(compare("   ", &hs), Cmp::Empty);
+    }
+
+    #[test]
+    fn jwt_pasted_forms() {
+        let wrapped = format!("\"{}\n{}\"", &SAMPLE[..40], &SAMPLE[40..]);
+        assert_eq!(jwt_verify(&wrapped, b"your-256-bit-secret"), SigCheck::Valid);
+        assert_eq!(jwt_decode(&wrapped).unwrap().alg, "HS256");
+        assert_eq!(jwt_verify(&format!("Authorization: Bearer {SAMPLE}"), b"your-256-bit-secret"), SigCheck::Valid);
+        assert_eq!(jwt_decode(&format!("BEARER '{SAMPLE}',")).unwrap().typ, "JWT");
+        // Non-ASCII text must give an error, not a panic on a character boundary.
+        assert!(jwt_decode("ééééééééééééééééé").is_err());
+        assert!(matches!(jwt_verify("Authorizationé", b"k"), SigCheck::Malformed(_)));
+    }
+
+    #[test]
+    fn progress_with_speed_and_eta() {
+        assert_eq!(progress_text(0, 100, 0.0), "0 B / 100 B");
+        assert_eq!(progress_text(512 << 20, 1 << 30, 2.0), "512.0 MB / 1.00 GB · 256.0 MB/s · ~2 s");
+        assert_eq!(progress_text(1 << 20, 121 << 20, 1.0), "1.0 MB / 121.0 MB · 1.0 MB/s · ~2:00");
+        assert_eq!(progress_text(100, 100, 1.0), "100 B / 100 B · 100 B/s");
+    }
 
     #[test]
     fn opts_round_trip_and_defaults() {
