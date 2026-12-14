@@ -31,7 +31,7 @@ use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -50,8 +50,9 @@ const WPM: usize = 200;
 
 // ------------------------------------------------------------------ pure logic
 
+/// The preview's options: word counts and the HTML export see the blocks the preview shows.
 fn md_options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM
+    crate::preview::options()
 }
 
 /// Byte offset of char index `ci` (the end of the text when past it).
@@ -311,12 +312,6 @@ pub fn table_template(cols: &[&str]) -> String {
     format!("|{head}|\n|{rule}|\n|{empty}|\n|{empty}|")
 }
 
-/// GitHub's heading anchor (as the preview makes it): lowercase, spaces to `-`, punctuation
-/// dropped; repeats get `-1`, `-2`…
-fn slug_base(text: &str) -> String {
-    text.trim().to_lowercase().chars().filter_map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { Some(c) } else if c.is_whitespace() { Some('-') } else { None }).collect()
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Heading {
     pub level: u8,
@@ -326,42 +321,40 @@ pub struct Heading {
     pub at: usize,
 }
 
-/// The headings of `text`, in order, with their anchors.
+/// The headings of `text`, in order, with the anchors the preview gives them (so a click in the
+/// contents panel always finds its heading there: front matter, emoji, images and HTML in
+/// headings are read the same way).
 pub fn headings(text: &str) -> Vec<Heading> {
     let mut out = vec![];
-    let mut seen: std::collections::HashMap<String, usize> = Default::default();
-    let mut cur: Option<(u8, usize, String)> = None;
-    let mut last_b = 0usize;
-    let mut last_c = 0usize;
-    for (ev, range) in Parser::new_ext(text, md_options()).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::Heading { level, .. }) => {
-                // Char offsets advance incrementally: headings come in order.
-                last_c += text[last_b..range.start].chars().count();
-                last_b = range.start;
-                cur = Some((level as u8, last_c, String::new()));
-            }
-            Event::Text(s) | Event::Code(s) => {
-                if let Some(c) = cur.as_mut() {
-                    c.2.push_str(&s);
-                }
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some((level, at, title)) = cur.take() {
-                    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let base = slug_base(&title);
-                    let n = seen.entry(base.clone()).or_insert(0);
-                    let slug = if *n == 0 { base } else { format!("{base}-{n}") };
-                    *n += 1;
-                    if !title.is_empty() {
-                        out.push(Heading { level, title, slug, at });
-                    }
-                }
-            }
-            _ => {}
+    let (mut last_b, mut last_c) = (0usize, 0usize);
+    for h in crate::preview::headings(text) {
+        // Char offsets advance incrementally: headings come in order.
+        let at_b = h.at.clamp(last_b, text.len());
+        last_c += text.get(last_b..at_b).map_or(0, |s| s.chars().count());
+        last_b = at_b;
+        if !h.title.is_empty() {
+            out.push(Heading { level: h.level, title: h.title, slug: h.slug, at: last_c });
         }
     }
     out
+}
+
+/// A table of contents for `heads`: a nested list of links to their anchors, levels counted
+/// from the highest one present (no level is skipped in the nesting).
+pub fn toc_markdown(heads: &[Heading]) -> String {
+    let mut out = String::new();
+    // The open levels above the current heading, to nest one step at a time.
+    let mut open: Vec<u8> = vec![];
+    for h in heads {
+        while open.last().is_some_and(|&l| l >= h.level) {
+            open.pop();
+        }
+        let depth = open.len();
+        open.push(h.level);
+        let title = h.title.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
+        out.push_str(&format!("{}- [{title}](#{})\n", "  ".repeat(depth), h.slug));
+    }
+    out.trim_end().to_string()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -378,7 +371,9 @@ pub struct Stats {
 pub fn stats(text: &str) -> Stats {
     let mut words = 0;
     let mut buf = String::new();
-    for ev in Parser::new_ext(text, md_options()) {
+    // Front matter is not read.
+    let (_, _, body) = crate::preview::split_body(text);
+    for ev in Parser::new_ext(body, md_options()) {
         match ev {
             Event::Text(s) | Event::Code(s) => {
                 buf.push_str(&s);
@@ -416,33 +411,14 @@ fn html_escape(s: &str) -> String {
 
 /// The HTML of the document body; headings carry the same ids as the contents panel.
 pub fn html_body(text: &str) -> String {
-    let slugs: Vec<String> = {
-        // Every heading in order, including empty ones, so the ids line up.
-        let mut seen: std::collections::HashMap<String, usize> = Default::default();
-        let mut v = vec![];
-        let mut cur: Option<String> = None;
-        for ev in Parser::new_ext(text, md_options()) {
-            match ev {
-                Event::Start(Tag::Heading { .. }) => cur = Some(String::new()),
-                Event::Text(s) | Event::Code(s) => {
-                    if let Some(c) = cur.as_mut() {
-                        c.push_str(&s);
-                    }
-                }
-                Event::End(TagEnd::Heading(_)) => {
-                    let t = cur.take().unwrap_or_default();
-                    let base = slug_base(&t.split_whitespace().collect::<Vec<_>>().join(" "));
-                    let n = seen.entry(base.clone()).or_insert(0);
-                    v.push(if *n == 0 { base } else { format!("{base}-{n}") });
-                    *n += 1;
-                }
-                _ => {}
-            }
-        }
-        v
-    };
+    // Every Markdown heading in order, including empty ones, so the ids line up; the same
+    // anchors as the preview and the contents panel.
+    let slugs: Vec<String> = crate::preview::headings(text).into_iter().map(|h| h.slug).collect();
+    // Front matter is shown as a YAML block, as in the preview.
+    let (_, yaml, body) = crate::preview::split_body(text);
+    let mut out = yaml.map_or_else(String::new, |y| format!("<pre><code class=\"language-yaml\">{}</code></pre>\n", html_escape(y)));
     let mut i = 0;
-    let events = Parser::new_ext(text, md_options()).map(|ev| match ev {
+    let events = Parser::new_ext(body, md_options()).map(|ev| match ev {
         Event::Start(Tag::Heading { level, id, classes, attrs }) => {
             let slug = slugs.get(i).cloned().unwrap_or_default();
             i += 1;
@@ -451,7 +427,6 @@ pub fn html_body(text: &str) -> String {
         }
         e => e,
     });
-    let mut out = String::new();
     pulldown_cmark::html::push_html(&mut out, events);
     out
 }
@@ -1014,6 +989,72 @@ fn insert_text(text: &str, sel: (usize, usize), s: &str) -> Edited {
     edited(out, a + s.len(), a + s.len())
 }
 
+/// Tab-separated rows (cells copied from Excel, Google Sheets, a web table…) as an aligned pipe
+/// table, the first row as its header. None unless it is clearly such a grid: two rows or more,
+/// every row with the same number of tabs (one at least). `|` in cells is escaped, line breaks
+/// in quoted cells are not taken apart (those pastes are left alone).
+pub fn tsv_table(pasted: &str) -> Option<String> {
+    let rows: Vec<Vec<String>> = pasted
+        .trim_end_matches(['\r', '\n'])
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).split('\t').map(|c| c.trim().replace('|', "\\|")).collect())
+        .collect();
+    let cols = rows.first()?.len();
+    // Every line starting with a tab is tab-indented code, not cells.
+    let indented = rows.iter().all(|r| r[0].is_empty());
+    if rows.len() < 2 || cols < 2 || indented || rows.iter().any(|r| r.len() != cols) || rows.iter().all(|r| r.iter().all(String::is_empty)) {
+        return None;
+    }
+    let width = |s: &str| s.chars().count();
+    let w: Vec<usize> = (0..cols).map(|c| rows.iter().map(|r| width(&r[c])).max().unwrap_or(0).max(3)).collect();
+    let line = |cells: Vec<String>| format!("| {} |", cells.join(" | "));
+    let pad = |r: &[String]| line(r.iter().zip(&w).map(|(s, &n)| format!("{s}{}", " ".repeat(n - width(s)))).collect());
+    let mut out = vec![pad(&rows[0]), line(w.iter().map(|&n| "-".repeat(n)).collect())];
+    out.extend(rows[1..].iter().map(|r| pad(r)));
+    Some(out.join("\n"))
+}
+
+/// Pasting a grid of tab-separated cells (outside a code block) puts it in as a Markdown table on
+/// its own lines, the cursor after it.
+pub fn paste_table(text: &str, sel: (usize, usize), pasted: &str) -> Option<Edited> {
+    let table = tsv_table(pasted)?;
+    let a = char_to_byte(text, sel.0.min(sel.1));
+    let ls = text[..a].rfind('\n').map_or(0, |i| i + 1);
+    if in_fence(text, ls) {
+        return None;
+    }
+    let e = insert_block(text, sel, &table, "");
+    let end = e.sel.0 + table.chars().count();
+    Some(Edited { sel: (end, end), ..e })
+}
+
+/// Alt+Up / Alt+Down: the selected lines change places with the line above (below), the
+/// selection moving with them. None at the top (bottom) of the text.
+pub fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<Edited> {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let block = &text[start..end];
+    if up {
+        if start == 0 {
+            return None;
+        }
+        let ps = text[..start - 1].rfind('\n').map_or(0, |i| i + 1);
+        let prev = &text[ps..start - 1];
+        let out = format!("{}{block}\n{prev}{}", &text[..ps], &text[end..]);
+        let d = start - ps;
+        Some(edited(out, a - d, b - d))
+    } else {
+        if end >= text.len() {
+            return None;
+        }
+        let ne = text[end + 1..].find('\n').map_or(text.len(), |i| end + 1 + i);
+        let next = &text[end + 1..ne];
+        let out = format!("{}{next}\n{block}{}", &text[..start], &text[ne..]);
+        let d = next.len() + 1;
+        Some(edited(out, a + d, b + d))
+    }
+}
+
 // ------------------------------------------------------------------ recent files, word goal
 
 const RECENT_MAX: usize = 10;
@@ -1194,6 +1235,8 @@ enum Fmt {
     TidyTable,
     /// Heading level 1 to 6; 0 = plain text.
     Heading(u8),
+    /// A table of contents (links to the headings) at the cursor.
+    Toc,
 }
 
 pub struct State {
@@ -1456,6 +1499,13 @@ impl State {
             }
             Fmt::Rule => insert_block(text, sel, "---", ""),
             Fmt::Heading(l) => set_heading(text, sel, l),
+            Fmt::Toc => {
+                if self.heads.is_empty() {
+                    kit::toast(ctx, kit::Kind::Info, t("Chưa có tiêu đề nào để làm mục lục"));
+                    return;
+                }
+                insert_block(text, sel, &toc_markdown(&self.heads), "")
+            }
             Fmt::TidyTable => match format_table(text, sel.1) {
                 Some(e) => e,
                 None => {
@@ -1892,9 +1942,24 @@ impl State {
             }
         }
         let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
-        if let Some(e) = pasted.and_then(|s| paste_link(&self.text, self.sel, &s)) {
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
-            self.apply(ctx, e, now);
+        if let Some(s) = pasted {
+            let link = paste_link(&self.text, self.sel, &s);
+            let table = if link.is_none() { paste_table(&self.text, self.sel, &s) } else { None };
+            if table.is_some() {
+                kit::toast(ctx, kit::Kind::Info, t("Đã dán các ô thành bảng Markdown (dán vào khối mã để giữ nguyên)"));
+            }
+            if let Some(e) = link.or(table) {
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+                self.apply(ctx, e, now);
+            }
+        }
+        // Alt+Up / Alt+Down move the selected lines.
+        for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, key)) {
+                if let Some(e) = move_lines(&self.text, self.sel, up) {
+                    self.apply(ctx, e, now);
+                }
+            }
         }
         let keys: [(Modifiers, Key, Fmt); 8] = [
             (Modifiers::COMMAND, Key::B, Fmt::Bold),
@@ -2237,7 +2302,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let mut pick: Option<Fmt> = None;
-                let hb = kit::btn(ui, p, "", "H").on_hover_text(t("Tiêu đề: chọn cấp 1–6 hoặc văn bản thường"));
+                let hb = kit::btn(ui, p, "", "H").on_hover_text(t("Tiêu đề: chọn cấp 1–6, văn bản thường hoặc chèn mục lục"));
                 egui::Popup::menu(&hb).show(|ui| {
                     ui.set_min_width(180.0);
                     for lv in 1..=6u8 {
@@ -2249,6 +2314,12 @@ impl State {
                     ui.separator();
                     if ui.button(t("Văn bản thường")).clicked() {
                         pick = Some(Fmt::Heading(0));
+                    }
+                    ui.separator();
+                    let toc = ui.add_enabled(!self.heads.is_empty(), egui::Button::new(t("Chèn mục lục")));
+                    let toc = if self.heads.is_empty() { toc.on_disabled_hover_text(t("Chưa có tiêu đề nào để làm mục lục")) } else { toc.on_hover_text(t("Danh sách liên kết tới các tiêu đề, chèn ở vị trí con trỏ")) };
+                    if toc.clicked() {
+                        pick = Some(Fmt::Toc);
                     }
                 });
                 let mut b = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, f: Fmt| {
@@ -2478,10 +2549,8 @@ impl State {
             self.sel = (h.at, h.at);
         }
         if view != View::Editor {
-            // The preview scrolls to a pending anchor on its next pass (same key and payload as
-            // `preview::goto_anchor`).
-            let pass = ctx.cumulative_pass_nr();
-            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("md-preview-anchor"), (h.slug.clone(), pass)));
+            // The preview scrolls to the anchor on its next pass.
+            crate::preview::goto_anchor(ctx, &h.slug);
         }
         ctx.request_repaint();
     }
@@ -2615,6 +2684,8 @@ fn shortcuts_help() -> String {
         t("Ctrl+Shift+T: căn thẳng bảng dưới con trỏ"),
         t("Enter trong danh sách / trích dẫn: thêm mục mới; Enter ở mục trống: kết thúc danh sách"),
         t("Tab / Shift+Tab: thụt vào / lùi ra các dòng đang chọn hoặc mục danh sách"),
+        t("Alt+↑ / Alt+↓: chuyển các dòng đang chọn lên / xuống"),
+        t("Dán các ô từ Excel / Google Sheets: tạo bảng Markdown"),
         t("Dán liên kết lên chữ đang chọn: tạo [chữ](liên kết)"),
         t("Bấm ô việc trong khung xem để đánh dấu xong / chưa xong"),
         t("Kéo thả tệp .md để mở, ảnh để chèn"),
@@ -3128,5 +3199,70 @@ mod tests {
         assert!(l.writable);
         assert_eq!(l.saved.text, "last words");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn front_matter_is_not_a_heading_nor_words() {
+        let text = "---\ntitle: Ghi chú\ntags: a\n---\n# Đầu\n\nhai từ\n";
+        let hs = headings(text);
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].title, "Đầu");
+        assert_eq!(hs[0].at, text[..text.find("# Đầu").unwrap()].chars().count());
+        assert_eq!(stats(text).words, 3);
+        let html = html_body(text);
+        assert!(html.starts_with("<pre><code class=\"language-yaml\">title: Ghi chú"), "{html}");
+        assert!(!html.contains("<h2"), "{html}");
+        assert!(html.contains("<h1 id=\"đầu\">"), "{html}");
+    }
+
+    #[test]
+    fn contents_and_export_use_the_preview_anchors() {
+        let text = "<h2>Intro</h2>\n\n## Intro\n";
+        assert_eq!(headings(text)[0].slug, "intro-1");
+        assert!(html_body(text).contains("<h2 id=\"intro-1\">"), "{}", html_body(text));
+    }
+
+    #[test]
+    fn toc_nests_by_level() {
+        let hs = headings("# A\n\n### B [x]\n\n## C\n\n# D\n");
+        assert_eq!(toc_markdown(&hs), "- [A](#a)\n  - [B \\[x\\]](#b-x)\n  - [C](#c)\n- [D](#d)");
+        assert_eq!(toc_markdown(&[]), "");
+        // The links reach the headings: the list parses as links to #anchors.
+        let e = insert_block("# A\n", (4, 4), &toc_markdown(&headings("# A\n")), "");
+        assert!(e.text.contains("- [A](#a)"));
+    }
+
+    #[test]
+    fn tab_separated_paste_becomes_a_table() {
+        let t1 = tsv_table("Tên\tTuổi\r\nBình\t3\r\nAn | B\t12\r\n").unwrap();
+        assert_eq!(t1, "| Tên     | Tuổi |\n| ------- | ---- |\n| Bình    | 3    |\n| An \\| B | 12   |");
+        assert_eq!(tsv_table("a\tb"), None);
+        assert_eq!(tsv_table("a\tb\nc"), None);
+        assert_eq!(tsv_table("a\nb\n"), None);
+        assert_eq!(tsv_table("\t\n\t\n"), None);
+        // Tab-indented code is not a grid.
+        assert_eq!(tsv_table("\tfoo()\n\tbar()\n"), None);
+        let e = paste_table("x", (1, 1), "a\tb\n1\t2").unwrap();
+        assert_eq!(e.text, "x\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n");
+        assert_eq!(e.sel.0, e.text.chars().count() - 1);
+        // Inside a code block the cells stay as they are.
+        assert_eq!(paste_table("\x60\x60\x60\n", (4, 4), "a\tb\n1\t2"), None);
+    }
+
+    #[test]
+    fn alt_arrows_move_lines() {
+        let e = move_lines("a\nb\nc", (2, 2), true).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("b\na\nc", (0, 0)));
+        let e = move_lines("a\nb\nc", (3, 3), false).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("a\nc\nb", (5, 5)));
+        assert_eq!(move_lines("a\nb", (0, 1), true), None);
+        assert_eq!(move_lines("a\nb", (2, 3), false), None);
+        // Several lines, Vietnamese text: the selection moves with them.
+        let e = move_lines("một\nhai\nba\nbốn", (4, 10), false).unwrap();
+        assert_eq!(e.text, "một\nbốn\nhai\nba");
+        assert_eq!(sel_text(&e), "hai\nba");
+        let e = move_lines("một\nhai\nba", (4, 10), true).unwrap();
+        assert_eq!(e.text, "hai\nba\nmột");
+        assert_eq!(sel_text(&e), "hai\nba");
     }
 }
