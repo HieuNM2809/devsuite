@@ -790,6 +790,71 @@ fn push_confirm_text(branch: &str, upstream: Option<&str>, ahead: u64, remote: &
     }
 }
 
+/// What HEAD is like, for the actions that need a commit, a branch, an upstream or a remote.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeadState {
+    /// A new repository: HEAD names a branch with no commit yet (`branch.oid (initial)`).
+    unborn: bool,
+    /// HEAD is a commit, not a branch.
+    detached: bool,
+    /// The branch tracks a remote branch (`# branch.upstream` in the status).
+    upstream: bool,
+    /// At least one remote is configured.
+    remote: bool,
+}
+
+/// Actions that cannot run in every HEAD state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeadOp {
+    Push,
+    Pull,
+    Stash,
+    /// A new branch or tag at HEAD.
+    NewRef,
+    Amend,
+    /// Compare / review against HEAD.
+    Compare,
+}
+
+/// Why `op` cannot run now, if it cannot: said on hover over the greyed-out control (and in a
+/// toast for a shortcut) instead of letting git fail with "not a valid object name 'HEAD'".
+fn head_blocker(op: HeadOp, s: HeadState) -> Option<&'static str> {
+    let unborn = crate::i18n::t("Chưa có commit nào: tạo commit đầu tiên trước.");
+    match op {
+        HeadOp::Pull if s.detached => Some(crate::i18n::t("Đang ở detached HEAD: checkout một branch trước.")),
+        HeadOp::Pull if !s.upstream => Some(crate::i18n::t("Branch chưa có upstream: đặt upstream hoặc push trước.")),
+        HeadOp::Pull => None,
+        _ if s.unborn => Some(unborn),
+        HeadOp::Push if s.detached => Some(crate::i18n::t("Đang ở detached HEAD: checkout một branch trước.")),
+        HeadOp::Push if !s.remote => Some(crate::i18n::t("Chưa có remote nào: thêm remote trước (Thêm → Thêm remote…).")),
+        _ => None,
+    }
+}
+
+/// The warning before leaving a detached HEAD whose `n` newest commits are on no branch, tag or
+/// remote: after a checkout they can only be found again through the reflog.
+fn orphan_warning(n: usize, sha: &str) -> Option<String> {
+    (n > 0).then(|| crate::i18n::tf(format!("HEAD đang tách rời ({}) và có {} không thuộc branch, tag hay remote nào. Rời khỏi đây thì chỉ còn tìm lại được qua reflog: tạo branch trước nếu muốn giữ. Vẫn checkout?", short(sha), count_word(n, "commit"))))
+}
+
+/// `git rev-list --count` of the commits reachable from HEAD only.
+const ORPHAN_ARGS: [&str; 7] = ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"];
+
+/// Unstaging one file: `restore --staged` needs a HEAD to restore from, so a repository with no
+/// commit yet takes the file out of the index with `reset` (which treats HEAD as empty there).
+fn unstage_args(path: &str, unborn: bool) -> Vec<String> {
+    if unborn {
+        vec!["reset".into(), "-q".into(), "--".into(), path.into()]
+    } else {
+        vec!["restore".into(), "--staged".into(), "--".into(), path.into()]
+    }
+}
+
+/// The remote to push to: "origin" when there is one, else the first; "origin" when none is known.
+fn pick_remote(names: &[String]) -> String {
+    names.iter().find(|n| *n == "origin").or_else(|| names.first()).cloned().unwrap_or_else(|| "origin".into())
+}
+
 /// A history filter split into its parts: `author:name` and `path:part/of/a/path` (or `file:`)
 /// narrow the list, the rest is matched against subject, author and SHA as before.
 #[derive(Debug, Default, PartialEq)]
@@ -1055,6 +1120,10 @@ struct Repo {
     /// Conventional Commits helper fields.
     cc: CcHeader,
     tpl_ask: Option<TplAsk>,
+    /// In a detached HEAD: how many of its commits are on no branch, tag or remote (read after
+    /// each snapshot), so leaving it can warn first.
+    orphans: Option<usize>,
+    orphan_req: Option<Pending>,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -1073,6 +1142,8 @@ enum PKind {
     Reset { to: String },
     Remote,
     Stash,
+    /// `git stash branch <name> <stash>`: a new branch at the stash's base with it applied.
+    StashBranch { stash: String },
     /// Set a branch's upstream without pushing; `a` is the remote branch picked.
     Upstream { branch: String },
     /// `input` goes to git's stdin (a patch for `git apply`).
@@ -1470,6 +1541,8 @@ impl Repo {
             open_req: None,
             cc: CcHeader { ty: "feat".into(), ..Default::default() },
             tpl_ask: None,
+            orphans: None,
+            orphan_req: None,
         };
         r.git_dir = git_dir(&r.path);
         r.refresh(ctx);
@@ -1525,6 +1598,8 @@ impl Repo {
             Some(crate::i18n::t("Đang chạy…"))
         } else if st["head"].as_str().is_none() {
             Some(crate::i18n::t("Đang ở detached HEAD: checkout một branch trước."))
+        } else if self.unborn() {
+            Some(crate::i18n::t("Chưa có commit nào: tạo commit đầu tiên trước."))
         } else if op_state(&self.git_dir).is_some() || self.stuck.is_some() {
             Some(crate::i18n::t("Đang dở một merge / rebase / cherry-pick: xong hoặc huỷ nó trước."))
         } else if !st["staged"].as_array().is_none_or(Vec::is_empty) || st["unstaged"].as_array().is_some_and(|a| a.iter().any(|f| !f["untracked"].as_bool().unwrap_or(false))) {
@@ -1827,6 +1902,64 @@ impl Repo {
         self.snap.as_ref().and_then(|s| s["status"]["head"].as_str()).unwrap_or("HEAD").to_string()
     }
 
+    /// HEAD's state from the last snapshot; None while there is none.
+    fn head_state(&self) -> Option<HeadState> {
+        let s = self.snap.as_ref()?;
+        let st = &s["status"];
+        let oid = st["oid"].as_str().unwrap_or("");
+        Some(HeadState {
+            unborn: oid == "(initial)",
+            detached: st["head"].as_str().is_none() && !oid.is_empty() && oid != "(initial)",
+            upstream: st["upstream"].as_str().is_some_and(|u| !u.is_empty()),
+            remote: !self.remote_names().is_empty(),
+        })
+    }
+
+    /// Why `op` cannot run now (see `head_blocker`); None before the first snapshot.
+    fn blocker(&self, op: HeadOp) -> Option<&'static str> {
+        self.head_state().and_then(|s| head_blocker(op, s))
+    }
+
+    fn detached(&self) -> bool {
+        self.head_state().is_some_and(|s| s.detached)
+    }
+
+    fn unborn(&self) -> bool {
+        self.head_state().is_some_and(|s| s.unborn)
+    }
+
+    /// The warning before leaving a detached HEAD with commits on no branch, if there are some.
+    fn leave_warning(&self) -> Option<String> {
+        if !self.detached() {
+            return None;
+        }
+        let oid = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).unwrap_or("");
+        orphan_warning(self.orphans.unwrap_or(0), oid)
+    }
+
+    /// Runs a `git checkout …`, asking first when it would leave commits made in a detached
+    /// HEAD on no branch.
+    fn checkout(&mut self, ctx: &egui::Context, args: &[&str]) {
+        match self.leave_warning() {
+            Some(text) => self.prompt = Some(Prompt::confirm(text, "Checkout", args)),
+            None => self.git(ctx, "Checkout", args),
+        }
+    }
+
+    /// The configured remotes (`git remote`), then any other remote seen only in branch names.
+    fn remote_names(&self) -> Vec<String> {
+        let Some(s) = self.snap.as_ref() else { return Vec::new() };
+        let mut v: Vec<String> = s["refs"]["remoteNames"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        for n in remote_branch_names(s) {
+            if let Some((r, _)) = n.split_once('/') {
+                if !v.iter().any(|x| x == r) {
+                    v.push(r.to_string());
+                }
+            }
+        }
+        v
+    }
+
     /// The branch a change usually goes into: main / master / develop, else another branch.
     fn default_base(&self) -> String {
         let head = self.head_name();
@@ -1852,13 +1985,20 @@ impl Repo {
         (self.default_base(), String::new())
     }
 
-    /// The first remote's name (for push -u and remote deletes).
+    /// The remote to push to (for push -u and remote deletes): origin, else the first configured
+    /// one, also one added but never fetched (it has no remote branches yet).
     fn remote(&self) -> String {
-        self.snap
-            .as_ref()
-            .and_then(|s| s["refs"]["remotes"].as_array())
-            .and_then(|a| a.iter().filter_map(|r| r["name"].as_str()).filter_map(|n| n.split_once('/')).map(|x| x.0.to_string()).find(|n| n == "origin").or_else(|| a.first().and_then(|r| r["name"].as_str()).and_then(|n| n.split_once('/')).map(|x| x.0.to_string())))
-            .unwrap_or_else(|| "origin".into())
+        pick_remote(&self.remote_names())
+    }
+
+    /// When `op` cannot run now: says why in a toast and returns true (for shortcuts and menu
+    /// rows that cannot be greyed out).
+    fn refuse(&self, ctx: &egui::Context, op: HeadOp) -> bool {
+        let why = self.blocker(op);
+        if let Some(w) = why {
+            kit::toast(ctx, kit::Kind::Error, w);
+        }
+        why.is_some()
     }
 
     fn git(&mut self, ctx: &egui::Context, label: &str, args: &[&str]) {
@@ -1992,6 +2132,10 @@ impl Repo {
                 }
             }
         }
+        if let Some(r) = self.orphan_req.as_ref().and_then(Pending::poll) {
+            self.orphan_req = None;
+            self.orphans = r.ok().filter(|v| v["code"].as_i64() == Some(0)).and_then(|v| v["stdout"].as_str().and_then(|s| s.trim().parse().ok()));
+        }
         if let Some(r) = self.ab_req.as_ref().and_then(Pending::poll) {
             self.ab_req = None;
             self.ahead_behind = r.ok().filter(|v| v["code"].as_i64() == Some(0)).map(|v| parse_ahead_behind(v["stdout"].as_str().unwrap_or(""))).unwrap_or_default();
@@ -2006,6 +2150,9 @@ impl Repo {
                     self.snap = Some(v);
                     self.snap_err = None;
                     self.load_ahead_behind(ctx);
+                    // A detached HEAD: count its commits on no branch, so leaving can warn.
+                    self.orphans = None;
+                    self.orphan_req = self.detached().then(|| backend::post(ctx, "/git/exec", json!({ "repo": self.path, "args": ORPHAN_ARGS })));
                     // New commits may match: search again.
                     self.deep_hits = None;
                     self.path_hits = None;
@@ -2548,40 +2695,53 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             if kit::tb_btn(ui, p, "fetch", "Fetch", !busy).on_hover_text("git fetch --all --prune").clicked() {
                 repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]);
             }
-            if kit::tb_btn(ui, p, "pull", "Pull", !busy).on_hover_text(crate::i18n::t("Chỉ fast-forward (--ff-only)")).clicked() {
+            // Greyed out, with the reason on hover, when HEAD cannot do it (no commit yet,
+            // detached, no upstream / remote) rather than letting git fail.
+            let why = |op: HeadOp| repo.blocker(op);
+            let tip = |r: egui::Response, why: Option<&str>, ok: &str| -> egui::Response { r.on_hover_text(why.unwrap_or(ok)) };
+            let (pull_no, push_no, stash_no, ref_no) = (why(HeadOp::Pull), why(HeadOp::Push), why(HeadOp::Stash), why(HeadOp::NewRef));
+            if tip(kit::tb_btn(ui, p, "pull", "Pull", !busy && pull_no.is_none()), pull_no, crate::i18n::t("Chỉ fast-forward (--ff-only)")).clicked() {
                 repo.git(ctx, "Pull", &["pull", "--ff-only"]);
             }
-            if kit::tb_btn(ui, p, "push", "Push", !busy).on_hover_text(if has_upstream { crate::i18n::t("Push lên upstream") } else { crate::i18n::t("Push và đặt upstream") }).clicked() {
+            if tip(kit::tb_btn(ui, p, "push", "Push", !busy && push_no.is_none()), push_no, if has_upstream { crate::i18n::t("Push lên upstream") } else { crate::i18n::t("Push và đặt upstream") }).clicked() {
                 repo.confirm_push();
             }
             kit::tb_sep(ui, p);
             let stashes = repo.snap.as_ref().and_then(|s| s["refs"]["stashes"].as_array()).map_or(0, Vec::len);
-            if kit::tb_btn(ui, p, "stash", "Stash", !busy).on_hover_text(crate::i18n::t("Cất thay đổi (git stash), gồm cả file chưa track")).clicked() {
+            if tip(kit::tb_btn(ui, p, "stash", "Stash", !busy && stash_no.is_none()), stash_no, crate::i18n::t("Cất thay đổi (git stash), gồm cả file chưa track")).clicked() {
                 repo.git(ctx, "Stash", &["stash", "push", "-u"]);
             }
-            if kit::tb_btn(ui, p, "pop", "Pop", !busy && stashes > 0).on_hover_text(crate::i18n::t("Áp dụng và bỏ stash mới nhất")).clicked() {
+            if kit::tb_btn(ui, p, "pop", "Pop", !busy && stashes > 0).on_hover_text(if stashes > 0 { crate::i18n::t("Áp dụng và bỏ stash mới nhất") } else { crate::i18n::t("Chưa có stash. Ctrl+Shift+S cất thay đổi đang làm.") }).clicked() {
                 repo.git(ctx, "Stash pop", &["stash", "pop"]);
             }
             kit::tb_sep(ui, p);
-            if kit::tb_btn(ui, p, "branch", "Branch", !busy).on_hover_text(crate::i18n::t("Branch mới tại HEAD")).clicked() {
+            if tip(kit::tb_btn(ui, p, "branch", "Branch", !busy && ref_no.is_none()), ref_no, crate::i18n::t("Branch mới tại HEAD")).clicked() {
                 repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
             }
-            if kit::tb_btn(ui, p, "tag", "Tag", !busy).on_hover_text(crate::i18n::t("Tag mới tại HEAD")).clicked() {
+            if tip(kit::tb_btn(ui, p, "tag", "Tag", !busy && ref_no.is_none()), ref_no, crate::i18n::t("Tag mới tại HEAD")).clicked() {
                 repo.prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
             }
             let more = kit::tb_btn(ui, p, "chevron-down", crate::i18n::t("Thêm"), !busy);
             egui::Popup::menu(&more).show(|ui| {
-                if ui.button("Pull (rebase)…").clicked() {
+                let item = |ui: &mut egui::Ui, label: &str, why: Option<&str>| -> bool {
+                    let r = ui.add_enabled(why.is_none(), egui::Button::new(label));
+                    match why {
+                        Some(w) => r.on_disabled_hover_text(w).clicked(),
+                        None => r.clicked(),
+                    }
+                };
+                if item(ui, "Pull (rebase)…", pull_no) {
                     repo.prompt = Some(Prompt::confirm(crate::i18n::t("Pull rồi rebase các commit local chưa push lên branch remote? Các commit đó sẽ được viết lại (SHA mới)."), "Pull", &["pull", "--rebase"]));
                 }
-                if ui.button("Pull (merge)").clicked() {
+                if item(ui, "Pull (merge)", pull_no) {
                     repo.git(ctx, "Pull", &["pull", "--no-rebase"]);
                 }
-                if ui.button("Force push (with lease)…").clicked() {
+                // Force push only rewrites an upstream the branch already has.
+                if item(ui, "Force push (with lease)…", push_no.or(pull_no)) {
                     repo.prompt = Some(Prompt::confirm(crate::i18n::t("Ghi đè branch trên remote bằng branch local? Commit người khác push sau lần fetch cuối vẫn được giữ (--force-with-lease)."), "Force push", &["push", "--force-with-lease"]));
                 }
                 ui.separator();
-                if ui.button(crate::i18n::t("Stash kèm lời nhắn…")).clicked() {
+                if item(ui, crate::i18n::t("Stash kèm lời nhắn…"), stash_no) {
                     repo.prompt = Some(Prompt::new(PKind::Stash));
                 }
                 if ui.add_enabled(repo.can_undo(), egui::Button::new(crate::i18n::t("Hoàn tác commit cuối"))).on_hover_text(crate::i18n::t("Bỏ commit cuối, giữ thay đổi của nó ở trạng thái stage (git reset --soft HEAD~1)")).clicked() {
@@ -2629,7 +2789,11 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 kit::tb_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt"), true).on_hover_ui(|ui| shortcuts_card(ui, p));
                 ui.add_space(6.0);
                 let (ahead, behind) = (st["ahead"].as_u64().unwrap_or(0), st["behind"].as_u64().unwrap_or(0));
-                let mut text = st["head"].as_str().or_else(|| st["oid"].as_str().map(short)).unwrap_or("…").to_string();
+                let mut text = match (st["head"].as_str(), st["oid"].as_str()) {
+                    (Some(h), _) => h.to_string(),
+                    (None, Some(o)) => crate::i18n::tf(format!("{} · detached", short(o))),
+                    (None, None) => "…".to_string(),
+                };
                 if ahead + behind > 0 {
                     text = format!("{text}  ↑{ahead} ↓{behind}");
                 }
@@ -2744,6 +2908,9 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     });
                 });
             });
+        } else if repo.detached() && repo.steps.is_empty() && repo.rewrite.is_none() {
+            // (A history rewrite runs on a detached HEAD on purpose: no bar for that.)
+            detached_ui(ui, p, repo, busy);
         }
     });
     prompt_ui(ctx, p, repo);
@@ -2835,6 +3002,42 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| graph_ui(ui, p, repo, &snap, ctx));
 }
 
+/// The bar shown on a detached HEAD: where HEAD is, how many of its commits are on no branch, and
+/// the two ways out (a new branch here keeps them; going back to the last branch asks first when
+/// it would leave them behind).
+fn detached_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
+    let oid = repo.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).unwrap_or("").to_string();
+    let mut text = crate::i18n::tf(format!("Detached HEAD tại {} — commit mới sẽ không thuộc branch nào.", short(&oid)));
+    if let Some(n) = repo.orphans.filter(|n| *n > 0) {
+        text.push(' ');
+        text.push_str(&crate::i18n::tf(format!("{} chỉ có ở đây.", count_word(n, "commit"))));
+    }
+    let (mut branch, mut back) = (false, false);
+    egui::Frame::new().fill(p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.08 })).stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icons::show(ui, "branch", 14.0, p.accent);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                back = btn_if(ui, p, !busy, crate::i18n::t("Về branch trước")).on_hover_text("git checkout -").clicked();
+                branch = primary_if(ui, p, !busy, crate::i18n::t("Tạo branch tại đây…")).on_hover_text(crate::i18n::t("Giữ các commit này trên một branch mới và checkout nó")).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let shown = kit::elide(ui, &text, ui.available_width() - 4.0, 13.0);
+                    let r = ui.label(RichText::new(&shown).color(p.fg));
+                    if shown != text {
+                        r.on_hover_text(&text);
+                    }
+                });
+            });
+        });
+    });
+    if branch {
+        repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
+    } else if back {
+        let ctx = ui.ctx().clone();
+        repo.checkout(&ctx, &["checkout", "-"]);
+    }
+}
+
 /// The Git tool's keyboard shortcuts (see `shortcut_of`). Not while a dialog, a menu or the
 /// three-way merge editor is open.
 fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
@@ -2868,12 +3071,25 @@ fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
         }
         // A command already running: `git` says so with a toast.
         Shortcut::Fetch => repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]),
+        // HEAD cannot do it (no commit yet, detached, no upstream): a toast says why.
+        Shortcut::Pull if repo.refuse(ctx, HeadOp::Pull) => {}
+        Shortcut::Push | Shortcut::Stash | Shortcut::NewBranch | Shortcut::NewTag if !busy && repo.refuse(ctx, head_op_of(s)) => {}
         Shortcut::Pull => repo.git(ctx, "Pull", &["pull", "--ff-only"]),
         Shortcut::Stash if !busy => repo.prompt = Some(Prompt::confirm(crate::i18n::t("Cất mọi thay đổi đang làm (gồm cả file chưa track) vào stash?"), "Stash", &["stash", "push", "-u"])),
         Shortcut::Push if !busy => repo.confirm_push(),
         Shortcut::NewBranch if !busy => repo.prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() })),
         Shortcut::NewTag if !busy => repo.prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() })),
         _ => {}
+    }
+}
+
+/// The HEAD check a shortcut needs before it runs.
+fn head_op_of(s: Shortcut) -> HeadOp {
+    match s {
+        Shortcut::Push => HeadOp::Push,
+        Shortcut::Pull => HeadOp::Pull,
+        Shortcut::Stash => HeadOp::Stash,
+        _ => HeadOp::NewRef,
     }
 }
 
@@ -2939,11 +3155,11 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
         // Back to the graph, keeping the commit that was picked.
         jump = repo.selected.clone().filter(|s| s != "WIP").or_else(|| snap["rows"].as_array().and_then(|r| r.iter().find(|x| x["sha"].as_str() != Some("WIP"))).and_then(|x| x["sha"].as_str()).map(str::to_string));
     }
-    if kit::tree_row(ui, p, "review", "Review code", "", false, on_review).on_hover_text(crate::i18n::t("Review thay đổi (working tree hoặc branch) trước khi merge vào branch đích: file, vấn đề tự phát hiện, commit")).clicked() {
+    if kit::tree_row(ui, p, "review", "Review code", "", false, on_review).on_hover_text(crate::i18n::t("Review thay đổi (working tree hoặc branch) trước khi merge vào branch đích: file, vấn đề tự phát hiện, commit")).clicked() && !repo.refuse(ctx, HeadOp::Compare) {
         let (b, h) = repo.default_review();
         repo.start_review(ctx, b, h);
     }
-    if kit::tree_row(ui, p, "merge", crate::i18n::t("So sánh"), "", false, on_compare).on_hover_text(crate::i18n::t("So sánh hai branch hoặc commit: file khác nhau, diff từng file và commit mỗi bên. Ctrl+nhấp một commit trong đồ thị để so sánh với commit đang chọn.")).clicked() && !on_compare {
+    if kit::tree_row(ui, p, "merge", crate::i18n::t("So sánh"), "", false, on_compare).on_hover_text(crate::i18n::t("So sánh hai branch hoặc commit: file khác nhau, diff từng file và commit mỗi bên. Ctrl+nhấp một commit trong đồ thị để so sánh với commit đang chọn.")).clicked() && !on_compare && !repo.refuse(ctx, HeadOp::Compare) {
         let head = repo.head_name();
         let other = repo.default_base();
         let other = if other == head { repo.ref_names().into_iter().find(|n| *n != head).unwrap_or_else(|| "HEAD".into()) } else { other };
@@ -2951,7 +3167,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     }
     ui.add_space(6.0);
     let (open, add) = kit::section(ui, p, "branches", "Branches", n("locals"), true, Some(crate::i18n::t("Branch mới tại HEAD")));
-    if add {
+    if add && !repo.refuse(ctx, HeadOp::NewRef) {
         prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
     }
     if open {
@@ -3084,7 +3300,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
         }
     }
     let (open, add) = kit::section(ui, p, "tags", "Tags", n("tags"), false, Some(crate::i18n::t("Tag mới tại HEAD")));
-    if add {
+    if add && !repo.refuse(ctx, HeadOp::NewRef) {
         prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
     }
     if open {
@@ -3132,7 +3348,12 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             let reference = s["ref"].as_str().unwrap_or("").to_string();
             let sha = s["sha"].as_str().unwrap_or("").to_string();
             let on = repo.selected.as_deref() == Some(sha.as_str()) && repo.review.is_none() && repo.compare.is_none();
-            let r = ref_row(ui, p, "stash", &reference, s["msg"].as_str().unwrap_or(""), false, on, Some(crate::i18n::t("Nhấp để xem thay đổi trước khi áp dụng").to_string()));
+            let hint = crate::i18n::t("Nhấp để xem thay đổi trước khi áp dụng");
+            let tip = match s["time"].as_i64().filter(|t| *t > 0) {
+                Some(t) => format!("{} ({})\n{hint}", fmt_date(t), rel_date(t)),
+                None => hint.to_string(),
+            };
+            let r = ref_row(ui, p, "stash", &reference, s["msg"].as_str().unwrap_or(""), false, on, Some(tip));
             if r.clicked() {
                 jump = Some(sha.clone());
             }
@@ -3150,6 +3371,15 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                     action = Some(("Stash pop".into(), vec!["stash".into(), "pop".into(), reference.clone()]));
                     ui.close();
                 }
+                if ui.button(crate::i18n::t("Áp dụng vào branch mới…")).on_hover_text(crate::i18n::t("Tạo branch từ commit lúc cất stash, áp dụng stash ở đó rồi bỏ nó: không xung đột với thay đổi mới hơn (git stash branch)")).clicked() {
+                    prompt = Some(Prompt::new(PKind::StashBranch { stash: reference.clone() }));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Sao chép lời nhắn")).clicked() {
+                    ui.ctx().copy_text(s["msg"].as_str().unwrap_or("").to_string());
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button(crate::i18n::t("Bỏ…")).clicked() {
                     prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Bỏ {reference}? Thay đổi trong đó sẽ mất.")), crate::i18n::t("Bỏ"), &["stash", "drop", &reference]));
                     ui.close();
@@ -3177,7 +3407,12 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     }
     if let Some((label, args)) = action {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        repo.git(ctx, &label, &a);
+        if a.first() == Some(&"checkout") {
+            // Leaving a detached HEAD with commits on no branch asks first.
+            repo.checkout(ctx, &a);
+        } else {
+            repo.git(ctx, &label, &a);
+        }
     }
 }
 
@@ -3544,7 +3779,12 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                     }
                     ui.separator();
                     if ui.button(crate::i18n::t("Checkout commit này (detached)…")).clicked() {
-                        prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Checkout {} ở trạng thái detached HEAD? Commit tạo ra sau đó không thuộc branch nào cho tới khi bạn tạo branch.", short(&sha_s))), "Checkout", &["checkout", &sha_s]));
+                        let mut text = crate::i18n::tf(format!("Checkout {} ở trạng thái detached HEAD? Commit tạo ra sau đó không thuộc branch nào cho tới khi bạn tạo branch.", short(&sha_s)));
+                        // Already detached with commits of its own: they would be left behind.
+                        if let Some(w) = repo.leave_warning() {
+                            text = format!("{text}\n\n{w}");
+                        }
+                        prompt = Some(Prompt::confirm(text, "Checkout", &["checkout", &sha_s]));
                         ui.close();
                     }
                     let merge = r["parents"].as_array().is_some_and(|a| a.len() > 1);
@@ -3710,6 +3950,9 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                 if btn_if(ui, p, !busy, "Pop").on_hover_text(crate::i18n::t("Áp dụng rồi bỏ stash (git stash pop)")).clicked() {
                     stash_act = Some(("Stash pop".into(), vec!["stash".into(), "pop".into(), reference.clone()]));
                 }
+                if btn_if(ui, p, !busy, crate::i18n::t("Áp dụng vào branch mới…")).on_hover_text(crate::i18n::t("Tạo branch từ commit lúc cất stash, áp dụng stash ở đó rồi bỏ nó: không xung đột với thay đổi mới hơn (git stash branch)")).clicked() {
+                    repo.prompt = Some(Prompt::new(PKind::StashBranch { stash: reference.clone() }));
+                }
                 if btn_if(ui, p, !busy, crate::i18n::t("Bỏ…")).clicked() {
                     repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Bỏ {reference}? Thay đổi trong đó sẽ mất.")), crate::i18n::t("Bỏ"), &["stash", "drop", reference]));
                 }
@@ -3806,6 +4049,11 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     let mut prompt: Option<Prompt> = None;
     let mut ignore: Option<String> = None;
     let mut merge_open: Option<String> = None;
+    // No commit yet: `restore --staged`, stash and amend need one.
+    let unborn = repo.unborn();
+    if unborn {
+        repo.amend = false;
+    }
     if repo.diff_sel.is_none() && repo.diff_req.is_none() {
         if let Some(f) = unstaged.first() {
             auto = Some(DiffSel::Unstaged { path: f["path"].as_str().unwrap_or("").into(), untracked: f["untracked"].as_bool().unwrap_or(false) });
@@ -3857,7 +4105,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                     }
                     if r.double_clicked() {
                         action = Some(if staged_list {
-                            (crate::i18n::t("Bỏ stage").into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()])
+                            (crate::i18n::t("Bỏ stage").into(), unstage_args(&path, unborn))
                         } else {
                             ("Stage".into(), vec!["add".into(), "--".into(), path.clone()])
                         });
@@ -3898,7 +4146,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                         }
                         if staged_list {
                             if ui.button(crate::i18n::t("Bỏ stage")).clicked() {
-                                action = Some((crate::i18n::t("Bỏ stage").into(), vec!["restore".into(), "--staged".into(), "--".into(), path.clone()]));
+                                action = Some((crate::i18n::t("Bỏ stage").into(), unstage_args(&path, unborn)));
                                 ui.close();
                             }
                         } else {
@@ -4009,13 +4257,25 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             args.extend(["-F".to_string(), "-".to_string()]);
             commit = Some((args, compose_message(&repo.message, &repo.description)));
         }
-        if ui.checkbox(&mut repo.amend, "Amend").on_hover_text(crate::i18n::t("Thay commit cuối (message và file đã stage)")).changed() && repo.amend && repo.message.trim().is_empty() && repo.description.trim().is_empty() {
+        let no_head = unborn.then(|| crate::i18n::t("Chưa có commit nào: tạo commit đầu tiên trước."));
+        let ar = ui.add_enabled(!unborn, egui::Checkbox::new(&mut repo.amend, "Amend"));
+        let ar = match no_head {
+            Some(w) => ar.on_disabled_hover_text(w),
+            None => ar.on_hover_text(crate::i18n::t("Thay commit cuối (message và file đã stage)")),
+        };
+        if ar.changed() && repo.amend && repo.message.trim().is_empty() && repo.description.trim().is_empty() {
             if let Some(oid) = st["oid"].as_str().filter(|o| o.len() == 40) {
                 let oid = oid.to_string();
                 repo.load_message(ctx, &oid);
             }
         }
-        if btn_if(ui, p, !busy && !unstaged.is_empty(), "Stash").clicked() {
+        // Staged-only changes are stashed too.
+        let sr = btn_if(ui, p, !busy && !unborn && !(unstaged.is_empty() && staged.is_empty()), "Stash");
+        let sr = match no_head {
+            Some(w) => sr.on_disabled_hover_text(w),
+            None => sr.on_hover_text(crate::i18n::t("Cất thay đổi (git stash), gồm cả file chưa track")),
+        };
+        if sr.clicked() {
             action = Some(("Stash".into(), vec!["stash".into(), "push".into(), "-u".into()]));
         }
         if btn_if(ui, p, !busy && can_undo, crate::i18n::t("Hoàn tác commit cuối")).on_hover_text(crate::i18n::t("Bỏ commit cuối, giữ thay đổi của nó ở trạng thái stage (git reset --soft HEAD~1)")).clicked() {
@@ -4427,9 +4687,8 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
     // Names already taken, to say so before git refuses.
     let names_of = |k: &str| -> Vec<String> { repo.snap.as_ref().and_then(|s| s["refs"][k].as_array()).map(|a| a.iter().filter_map(|r| r["name"].as_str()).map(str::to_string).collect()).unwrap_or_default() };
     let (local_names, tag_names) = (names_of("locals"), names_of("tags"));
-    let mut remote_names: Vec<String> = remotes.iter().filter_map(|r| r.split_once('/')).map(|x| x.0.to_string()).collect();
-    remote_names.sort();
-    remote_names.dedup();
+    // Configured remotes too, also one added but not fetched yet (no remote branches).
+    let remote_names = repo.remote_names();
     let Some(pr) = repo.prompt.as_mut() else { return };
     let mut go: Option<(String, Vec<String>, Option<String>)> = None;
     let mut go_steps: Option<(Vec<Step>, Option<(String, String)>)> = None;
@@ -4447,6 +4706,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
             PKind::Reset { .. } => crate::i18n::t("Reset branch hiện tại"),
             PKind::Remote => crate::i18n::t("Thêm remote"),
             PKind::Stash => crate::i18n::t("Stash thay đổi"),
+            PKind::StashBranch { .. } => crate::i18n::t("Áp dụng stash vào branch mới"),
             PKind::Upstream { .. } => crate::i18n::t("Đặt upstream"),
             PKind::Confirm { label, .. } | PKind::Steps { label, .. } => label.as_str(),
             PKind::Mainline { op: "revert", .. } => crate::i18n::t("Revert merge commit"),
@@ -4532,6 +4792,13 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                     args.extend(["-m".to_string(), pr.a.trim().to_string()]);
                 }
                 (true, "Stash".into(), args, false)
+            }
+            PKind::StashBranch { stash } => {
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Tạo branch tại commit lúc cất {stash}, checkout nó, áp dụng stash rồi bỏ stash."))).color(p.fg2)).wrap());
+                field(ui, &mut pr.a, "feature/from-stash", true);
+                let n = pr.a.trim().to_string();
+                let bad = name_problem(ui, &n, &local_names, crate::i18n::t("Đã có branch tên này"));
+                (!n.is_empty() && !bad, crate::i18n::t("Tạo branch").into(), vec!["stash".into(), "branch".into(), n, stash.clone()], false)
             }
             PKind::Upstream { branch } => {
                 ui.label(RichText::new(crate::i18n::tf(format!("Branch {branch} sẽ theo dõi branch remote này (pull, push, ↑↓). Không có gì được push."))).color(p.fg2));
@@ -6401,6 +6668,80 @@ mod tests {
             assert_eq!(m.get("side"), Some(&(0, 1)));
             assert_eq!(m.get("main"), Some(&(0, 0)));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_state_blocks_what_git_would_refuse() {
+        let normal = HeadState { unborn: false, detached: false, upstream: true, remote: true };
+        for op in [HeadOp::Push, HeadOp::Pull, HeadOp::Stash, HeadOp::NewRef, HeadOp::Amend, HeadOp::Compare] {
+            assert_eq!(head_blocker(op, normal), None, "{op:?}");
+        }
+        let unborn = HeadState { unborn: true, upstream: false, remote: true, ..normal };
+        for op in [HeadOp::Push, HeadOp::Stash, HeadOp::NewRef, HeadOp::Amend, HeadOp::Compare] {
+            assert!(head_blocker(op, unborn).is_some(), "{op:?}");
+        }
+        // Pull says what it misses: the upstream.
+        assert_eq!(head_blocker(HeadOp::Pull, unborn), head_blocker(HeadOp::Pull, HeadState { upstream: false, ..normal }));
+        let detached = HeadState { detached: true, upstream: false, ..normal };
+        assert!(head_blocker(HeadOp::Push, detached).is_some() && head_blocker(HeadOp::Pull, detached).is_some());
+        // A detached HEAD can still stash, tag, branch, amend and compare.
+        for op in [HeadOp::Stash, HeadOp::NewRef, HeadOp::Amend, HeadOp::Compare] {
+            assert_eq!(head_blocker(op, detached), None, "{op:?}");
+        }
+        let no_remote = HeadState { remote: false, upstream: false, ..normal };
+        assert!(head_blocker(HeadOp::Push, no_remote).is_some());
+        assert!(head_blocker(HeadOp::Pull, no_remote).is_some());
+        assert_eq!(head_blocker(HeadOp::Stash, no_remote), None);
+    }
+
+    #[test]
+    fn leaving_a_detached_head_and_remotes() {
+        assert_eq!(orphan_warning(0, "0123456789abcdef"), None);
+        let w = orphan_warning(2, "0123456789abcdef").unwrap();
+        assert!(w.contains("01234567") && !w.contains("012345678"), "{w}");
+        assert_eq!(unstage_args("a b.txt", false), ["restore", "--staged", "--", "a b.txt"]);
+        assert_eq!(unstage_args("-x", true), ["reset", "-q", "--", "-x"]);
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_remote(&v(&["upstream", "origin"])), "origin");
+        assert_eq!(pick_remote(&v(&["upstream", "fork"])), "upstream");
+        assert_eq!(pick_remote(&[]), "origin");
+    }
+
+    /// A new repository (unstage without HEAD) and a detached HEAD with a commit of its own (the
+    /// orphan count), run by real git on a throwaway repository.
+    #[test]
+    fn unborn_and_detached_in_a_temp_repo() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.to_string_lossy().into_owned();
+        let run = |a: &[String]| devsuite_server::git::run_git(&dir, a, None).unwrap();
+        let git = |a: &[&str]| run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        if git(&["init", "-q", "-b", "main"]).code != 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // No git on this machine.
+        }
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        git(&["add", "-A"]);
+        assert!(git(&["status", "--porcelain=v2", "--branch"]).stdout.contains("# branch.oid (initial)"));
+        // `restore --staged` cannot run before the first commit; the unborn form can.
+        assert_ne!(run(&unstage_args("a.txt", false)).code, 0);
+        assert_eq!(run(&unstage_args("a.txt", true)).code, 0);
+        assert!(git(&["status", "--porcelain"]).stdout.starts_with("??"));
+        git(&["add", "-A"]);
+        let commit = |msg: &str| git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg]);
+        assert_eq!(commit("one").code, 0);
+        assert_eq!(run(&unstage_args("a.txt", false)).code, 0);
+        git(&["checkout", "-q", "--detach"]);
+        let count = || git(&ORPHAN_ARGS).stdout.trim().parse::<usize>().unwrap();
+        assert_eq!(count(), 0);
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        git(&["add", "-A"]);
+        commit("two");
+        assert_eq!(count(), 1);
+        git(&["branch", "keep"]);
+        assert_eq!(count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
