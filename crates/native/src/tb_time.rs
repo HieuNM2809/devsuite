@@ -1857,10 +1857,11 @@ fn parse_unix_as(s: &str, force: Option<Unit>) -> Option<(i128, Unit)> {
         Some((i, f)) => (i, f),
         None => (body, ""),
     };
-    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) || int.len() > 30 {
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) || int.len() > 80 {
         return None;
     }
-    let iv: u128 = int.parse().ok()?;
+    // Past u128 the value saturates, so a huge number reads as out of range, not as a bad format.
+    let iv: u128 = int.parse().unwrap_or(u128::MAX);
     let unit = force.unwrap_or_else(|| detect_unit(iv));
     let un = unit.nanos();
     let mut ns = i128::try_from(iv).unwrap_or(i128::MAX).saturating_mul(un);
