@@ -142,6 +142,12 @@ struct Tab {
     jar_all_hosts: bool,
     /// Shown in its own window (see `Api::popups`) instead of in the tab bar.
     popped: bool,
+    /// When the request on its way was sent, for the elapsed time shown while waiting.
+    sent_at: Option<std::time::Instant>,
+    /// Cancel stops the request on its way (its connection closes), not only the wait.
+    stop: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Long lines of the Pretty / Raw response wrap at the panel's width.
+    wrap: bool,
 }
 
 impl Tab {
@@ -187,7 +193,20 @@ impl Tab {
             jar_find: String::new(),
             jar_all_hosts: false,
             popped: false,
+            sent_at: None,
+            stop: None,
+            wrap: false,
         }
+    }
+
+    /// Stops the request on its way: its connection closes and its answer is dropped.
+    fn cancel_send(&mut self) {
+        if let Some(s) = self.stop.take() {
+            s.notify_one();
+        }
+        self.sending = None;
+        self.sent_at = None;
+        self.spec = None;
     }
 }
 
@@ -296,6 +315,8 @@ pub struct Api {
     modal_tab: Option<u64>,
     /// A popped-out tab whose window should come to the front (opened again from the tree).
     focus_popup: Option<u64>,
+    /// The console hides credentials (Authorization, cookies, secret query values) until asked.
+    console_mask: bool,
 }
 
 
@@ -363,6 +384,7 @@ impl Api {
             save_again: false,
             modal_tab: None,
             focus_popup: None,
+            console_mask: true,
         }
     }
 
@@ -399,6 +421,8 @@ impl Api {
         for t in &mut self.tabs {
             if let Some(r) = t.sending.as_ref().and_then(Pending::poll) {
                 t.sending = None;
+                t.sent_at = None;
+                t.stop = None;
                 let (st, ms) = match &r {
                     Ok(v) => (v["status"].to_string(), v["ms"].as_u64().unwrap_or(0)),
                     Err(_) => ("Error".to_string(), 0),
@@ -407,7 +431,9 @@ impl Api {
                 if !self.no_save {
                     crate::apix::save_history(&self.history);
                 }
-                self.log.push(LogEntry { at: chrono::Local::now().format("%H:%M:%S").to_string(), spec: t.spec.take().unwrap_or(Value::Null), response: r.clone(), open: false });
+                // The console shows a few KB of each body: it keeps the trimmed copy the history
+                // keeps, not 200 whole responses (one can be 50 MB).
+                self.log.push(LogEntry { at: chrono::Local::now().format("%H:%M:%S").to_string(), spec: t.spec.take().unwrap_or(Value::Null), response: r.as_ref().map(crate::apix::keep_response).map_err(Clone::clone), open: false });
                 if self.log.len() > 200 {
                     self.log.remove(0);
                 }
@@ -717,14 +743,25 @@ impl Api {
     }
 
     fn send(&mut self, ctx: &egui::Context, i: usize) {
-        let Some(state) = &self.state else { return };
-        let t = &mut self.tabs[i];
-        let vars = variables(state, t.id.as_deref());
-        let auth = effective_auth(state, t.id.as_deref(), &t.req["auth"]);
+        let Some(t) = self.tabs.get_mut(i) else { return };
+        if send_blocked(&t.req).is_some() {
+            return;
+        }
+        // Without the Relay workspace (it failed to load) the request still goes, without
+        // variables or inherited auth, as the tab already shows it.
+        let (vars, auth) = match &self.state {
+            Some(state) => (variables(state, t.id.as_deref()), effective_auth(state, t.id.as_deref(), &t.req["auth"])),
+            None => (HashMap::new(), t.req["auth"].clone()),
+        };
         let spec = build(&t.req, &vars, &auth);
+        // A request still on its way (Enter pressed again) is stopped, not left running.
+        t.cancel_send();
         t.error = None;
         t.spec = Some(spec.clone());
-        t.sending = Some(backend::spawn(ctx, send_request(spec)));
+        let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+        t.stop = Some(stop.clone());
+        t.sent_at = Some(std::time::Instant::now());
+        t.sending = Some(backend::spawn(ctx, send_request_stoppable(spec, Some(stop))));
     }
 
     fn start_run(&mut self, id: &str) {
@@ -1106,6 +1143,10 @@ impl Api {
         let uid = self.tabs[i].uid;
         if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::L)) && self.tabs[i].req["type"] != "ws" {
             ctx.memory_mut(|m| m.request_focus(url_box_id(uid)));
+        }
+        // Esc stops a request on its way, unless a dialog or menu is what Esc closes.
+        if self.tabs[i].sending.is_some() && self.modal.is_none() && self.tabs[i].curl_paste.is_none() && !egui::Popup::is_any_open(ctx) && ui.input(|x| x.key_pressed(egui::Key::Escape)) {
+            self.tabs[i].cancel_send();
         }
         if out.copy_filled {
             ctx.copy_text(gen_code(&spec, "cURL"));
@@ -1831,12 +1872,17 @@ impl Api {
                 if kit::icon_btn(ui, p, "x", tr("Ẩn console")).clicked() {
                     self.console = false;
                 }
-                if kit::icon_btn(ui, p, "trash", tr("Xoá hết")).clicked() {
+                if ui.add_enabled_ui(!self.log.is_empty(), |ui| kit::icon_btn(ui, p, "trash", tr("Xoá hết"))).inner.clicked() {
                     self.log.clear();
+                }
+                let (icon, tip) = if self.console_mask { ("eye-off", tr("Đang ẩn giá trị bí mật (Authorization, cookie, khoá trong URL) · bấm để hiện")) } else { ("eye", tr("Đang hiện giá trị bí mật · bấm để ẩn")) };
+                if kit::icon_btn_on(ui, p, icon, tip, !self.console_mask).clicked() {
+                    self.console_mask = !self.console_mask;
                 }
             });
         });
         ui.separator();
+        let mask = self.console_mask;
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             if self.log.is_empty() {
                 kit::empty_state(ui, p, "push", RichText::new(tr("Chưa gửi gì")).family(crate::theme::semibold()), tr("Mỗi request bạn gửi hiện ở đây, đúng như đã gửi đi."), |_| {});
@@ -1847,7 +1893,8 @@ impl Api {
                     crate::icons::show(ui, if e.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                     ui.label(RichText::new(&e.at).monospace().size(11.5).color(p.fg3));
                     ui.label(RichText::new(&m).monospace().size(11.5).color(method_color(&m, p)));
-                    ui.add(egui::Label::new(RichText::new(e.spec["url"].as_str().unwrap_or("")).monospace().size(11.5)).truncate());
+                    let url = console_url(e.spec["url"].as_str().unwrap_or(""), mask);
+                    ui.add(egui::Label::new(RichText::new(&url).monospace().size(11.5)).truncate()).on_hover_text(&url);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &e.response {
                         Ok(v) => {
                             let s = v["status"].as_u64().unwrap_or(0);
@@ -1866,14 +1913,14 @@ impl Api {
                     egui::Frame::new().fill(p.bg).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.push_id(i, |ui| {
                             let mut sections: Vec<(String, String)> = vec![];
-                            sections.push((tr("Header của request").into(), e.spec["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
+                            sections.push((tr("Header của request").into(), header_lines(&e.spec["headers"], mask)));
                             let body = e.spec["body"].as_str().unwrap_or("");
                             if !body.is_empty() {
                                 sections.push((tr("Body của request").into(), body.chars().take(4000).collect()));
                             }
                             match &e.response {
                                 Ok(v) => {
-                                    sections.push((tr("Header của phản hồi").into(), v["headers"].as_array().map(|a| a.iter().map(|h| format!("{}: {}", h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")).unwrap_or_default()));
+                                    sections.push((tr("Header của phản hồi").into(), header_lines(&v["headers"], mask)));
                                     sections.push((tr("Body của phản hồi").into(), v["body"].as_str().unwrap_or("").chars().take(4000).collect()));
                                 }
                                 Err(err) => sections.push((tr("Lỗi").into(), err.clone())),
@@ -3216,10 +3263,11 @@ fn url_preview_with(req: &Value, vars: &HashMap<String, String>, mask: bool) -> 
 }
 
 /// Keyboard shortcuts of the API client (label, keys).
-fn shortcuts() -> [(&'static str, &'static str); 9] {
+fn shortcuts() -> [(&'static str, &'static str); 10] {
     use crate::i18n::t;
     [
         (t("Gửi request"), "Ctrl+Enter"),
+        (t("Huỷ request đang gửi"), "Esc"),
         (t("Lưu vào Relay"), "Ctrl+S"),
         (t("Tab request mới"), "Ctrl+T"),
         (t("Đóng tab"), "Ctrl+W"),
@@ -3241,6 +3289,32 @@ fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
             ui.end_row();
         }
     });
+}
+
+/// `[name, value]` header pairs as "Name: value" lines; with `mask`, credentials show as ••••.
+fn header_lines(headers: &Value, mask: bool) -> String {
+    headers
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|h| {
+                    let (k, v) = (h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or(""));
+                    let v = if mask && (crate::apix::is_secret_header(k) || crate::apix::is_secret_key(k)) { crate::apix::mask_secret(v) } else { v.to_string() };
+                    format!("{k}: {v}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// A URL for the console; with `mask`, a password before the host and secret query values hidden.
+fn console_url(url: &str, mask: bool) -> String {
+    if mask {
+        crate::apix::mask_query(&crate::apix::mask_userinfo(url), "")
+    } else {
+        url.to_string()
+    }
 }
 
 /// History filter by result: 0 all, 1 2xx, 2 4xx, 3 5xx, 4 errors (no HTTP status).
@@ -3379,10 +3453,21 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 }
             });
         });
-        let label = if t.sending.is_some() { tr("Đang gửi…") } else { tr("Gửi") };
-        let b = kit::primary(label, p).min_size(egui::vec2(send_w, 30.0));
-        if ui.add_enabled(t.sending.is_none(), b).on_hover_text("Ctrl+Enter").clicked() {
-            out.send = true;
+        // While a request is on its way the button stops it (as in Postman).
+        if t.sending.is_some() {
+            if ui.add(kit::primary(tr("Huỷ"), p).min_size(egui::vec2(send_w, 30.0))).on_hover_text(tr("Dừng request đang gửi (Esc)")).clicked() {
+                t.cancel_send();
+            }
+        } else {
+            let blocked = send_blocked(&t.req);
+            let b = kit::primary(tr("Gửi"), p).min_size(egui::vec2(send_w, 30.0));
+            let r = ui.add_enabled(blocked.is_none(), b).on_hover_text("Ctrl+Enter");
+            if let Some(why) = blocked {
+                r.clone().on_disabled_hover_text(why);
+            }
+            if r.clicked() {
+                out.send = true;
+            }
         }
     });
     curl_modal(ui, p, t);
@@ -3466,8 +3551,10 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                     egui::Grid::new("auto-h-grid").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
                         for (k, v) in auto.iter().chain(std::iter::once(&("User-Agent".to_string(), "DevSuite".to_string()))) {
                             ui.label(RichText::new(k).monospace().color(p.fg2));
-                            let v = if k.eq_ignore_ascii_case("authorization") && v.len() > 16 { format!("{}…", &v[..v.floor_char_boundary(16)]) } else { v.clone() };
-                            ui.label(RichText::new(v).monospace().color(p.fg3));
+                            // Credentials never show here (an API key's header may have any name).
+                            let secret = crate::apix::is_secret_header(k) || crate::apix::is_secret_key(k) || t.req["auth"]["apikey"]["key"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k));
+                            let v = if secret { crate::apix::mask_secret(v) } else { v.clone() };
+                            ui.add(egui::Label::new(RichText::new(&v).monospace().color(p.fg3)).truncate()).on_hover_text(if secret { tr("Giá trị bí mật được ẩn") } else { v.as_str() });
                             ui.end_row();
                         }
                     });
@@ -3506,11 +3593,14 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         return;
     }
     if t.sending.is_some() {
-        kit::loading(ui, p, tr("Đang gửi request…"));
-        ui.add_space(8.0);
+        let waited = t.sent_at.map_or(0.0, |at| at.elapsed().as_secs_f64());
+        let timeout = t.spec.as_ref().and_then(|s| s["timeout"].as_u64()).unwrap_or(60_000);
+        kit::loading(ui, p, &tf(format!("Đang gửi request… {}", wait_label(waited))));
         ui.vertical_centered(|ui| {
-            if kit::btn(ui, p, "x", tr("Huỷ")).clicked() {
-                t.sending = None;
+            ui.label(RichText::new(tf(format!("Hết giờ chờ sau {} (tab Cài đặt)", wait_label(timeout as f64 / 1000.0)))).size(11.5).color(p.fg3));
+            ui.add_space(8.0);
+            if kit::btn(ui, p, "stop", tr("Huỷ")).on_hover_text("Esc").clicked() {
+                t.cancel_send();
             }
         });
         return;
@@ -3665,6 +3755,14 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             .on_hover_text(r["url"].as_str().unwrap_or(""));
         });
     });
+    if r["truncated"].as_bool() == Some(true) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            crate::icons::show(ui, "alert", 12.0, kit::warn_text(p));
+            let full = r["fullSize"].as_u64().map(|n| tf(format!(" (cả body: {})", crate::onedrive::fmt_size(n)))).unwrap_or_default();
+            ui.label(RichText::new(tf(format!("Phản hồi quá lớn: chỉ giữ {} đầu tiên{full}; phần còn lại không được tải", crate::onedrive::fmt_size(MAX_BODY as u64)))).size(12.0).color(kit::warn_text(p)));
+        });
+    }
     ui.add_space(4.0);
     match t.res_tab {
         ResTab::Body => {
@@ -3746,6 +3844,9 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 let names: Vec<&str> = views.iter().map(|v| v.1).collect();
                 let sel = views.iter().position(|v| v.0 == t.res_view).unwrap_or(0);
                 pick = kit::segmented(ui, p, "res-view", sel, &names).map(|k| views[k].0);
+                if t.res_view <= 1 && kit::icon_btn_on(ui, p, "wrap", if t.wrap { tr("Bỏ ngắt dòng") } else { tr("Ngắt dòng dài theo bề rộng khung") }, t.wrap).clicked() {
+                    t.wrap = !t.wrap;
+                }
                 ui.add_space(10.0);
                 crate::icons::show(ui, "search", 13.0, p.fg3);
                 let fr = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text(tr("Tìm trong phản hồi")).desired_width(170.0)).on_hover_text(tr("Enter / F3: kết quả kế · Shift+Enter / Shift+F3: kết quả trước"));
@@ -3853,7 +3954,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             let is_json = t.res_view == 0 && view.is_json;
             let hits: &[(usize, usize)] = &view.hits[t.res_view.min(3)];
             let cur = t.find_cur.min(hits.len().saturating_sub(1));
-            let wrap_text = t.res_view == 3;
+            let wrap_text = t.res_view == 3 || t.wrap;
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 let sa = if wrap_text { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
                 sa.id_salt(("res-body", t.res_view)).auto_shrink(false).show(ui, |ui| {
@@ -5447,7 +5548,81 @@ fn body_bytes(spec: &Value) -> Result<Vec<u8>, String> {
     Ok(spec["body"].as_str().unwrap_or("").as_bytes().to_vec())
 }
 
+/// Why Send cannot go yet (shown on the disabled button), or None.
+fn send_blocked(req: &Value) -> Option<&'static str> {
+    req["url"].as_str().unwrap_or("").trim().is_empty().then(|| tr("Nhập URL trước"))
+}
+
+/// A wait in seconds as "0.4 s", "12 s" or "2 min 05 s".
+fn wait_label(secs: f64) -> String {
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    if secs < 10.0 {
+        format!("{secs:.1} s")
+    } else if secs < 60.0 {
+        format!("{} s", secs as u64)
+    } else {
+        let s = secs as u64;
+        format!("{} min {:02} s", s / 60, s % 60)
+    }
+}
+
+/// The most of a response body kept in memory (Postman's default limit too); the rest is not read.
+const MAX_BODY: usize = 50 * 1024 * 1024;
+
+/// Adds a body chunk to `buf` without going past `max` bytes; true when the chunk did not fit.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], max: usize) -> bool {
+    let room = max.saturating_sub(buf.len());
+    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    chunk.len() > room
+}
+
+/// A header reqwest would refuse, in plain words, instead of its "builder error".
+fn header_problem(name: &str, value: &str) -> Option<String> {
+    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        return Some(tf(format!("Tên header không hợp lệ: \"{}\" (chỉ chữ, số và - _ không dấu, không khoảng trắng)", short(name, 60))));
+    }
+    if reqwest::header::HeaderValue::from_str(value).is_err() {
+        return Some(tf(format!("Giá trị của header \"{name}\" không hợp lệ (có xuống dòng hoặc ký tự điều khiển)")));
+    }
+    None
+}
+
+/// Runs `fut` until it ends or `stop` is notified (None then); dropping it closes its connection.
+async fn until_stopped<T>(fut: impl std::future::Future<Output = T>, stop: &tokio::sync::Notify) -> Option<T> {
+    use std::future::Future;
+    use std::task::Poll;
+    let mut fut = std::pin::pin!(fut);
+    let mut stopped = std::pin::pin!(stop.notified());
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if stopped.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 async fn send_request(spec: Value) -> Result<Value, String> {
+    send_request_stoppable(spec, None).await
+}
+
+/// `send_request` that ends early when `stop` is notified (Cancel).
+async fn send_request_stoppable(spec: Value, stop: Option<std::sync::Arc<tokio::sync::Notify>>) -> Result<Value, String> {
+    match stop {
+        Some(s) => until_stopped(send_request_now(spec), &s).await.unwrap_or_else(|| Err(tr("Đã huỷ request").to_string())),
+        None => send_request_now(spec).await,
+    }
+}
+
+async fn send_request_now(spec: Value) -> Result<Value, String> {
+    for h in spec["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if let Some(e) = header_problem(h[0].as_str().unwrap_or(""), h[1].as_str().unwrap_or("")) {
+            return Err(e);
+        }
+    }
     let client = reqwest::Client::builder()
         .redirect(if spec["follow"].as_bool() == Some(false) { reqwest::redirect::Policy::none() } else { reqwest::redirect::Policy::limited(10) })
         .timeout(std::time::Duration::from_millis(spec["timeout"].as_u64().unwrap_or(60_000)))
@@ -5479,7 +5654,16 @@ async fn send_request(spec: Value) -> Result<Value, String> {
     let status = r.status();
     let url = r.url().to_string();
     let headers: Vec<(String, String)> = r.headers().iter().map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
-    let bytes = r.bytes().await.map_err(|e| e.to_string())?;
+    let declared = r.content_length();
+    let mut r = r;
+    let mut bytes: Vec<u8> = Vec::with_capacity(declared.map_or(0, |n| (n as usize).min(MAX_BODY)));
+    let mut truncated = false;
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if push_capped(&mut bytes, &chunk, MAX_BODY) {
+            truncated = true;
+            break;
+        }
+    }
     let total = start.elapsed().as_secs_f64() * 1000.0;
     let ms = total as u64;
     // An image keeps its bytes (base64) for the Preview and Save; its text would be noise.
@@ -5488,9 +5672,15 @@ async fn send_request(spec: Value) -> Result<Value, String> {
     let mut out = json!({ "status": status.as_u16(), "reason": status.canonical_reason().unwrap_or(""), "url": url, "headers": headers,
                "body": if image { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() }, "size": bytes.len(), "ms": ms,
                "timing": { "dns": dns, "wait": wait, "download": (total - wait).max(0.0) } });
-    if image {
+    if image && !truncated {
         use base64::Engine;
         out["bodyB64"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+    if truncated {
+        out["truncated"] = json!(true);
+        if let Some(n) = declared {
+            out["fullSize"] = json!(n);
+        }
     }
     Ok(out)
 }
@@ -6874,5 +7064,78 @@ mod popup_tests {
         assert_eq!(popup_title(&json!({ "type": "ws", "url": "wss://x/socket", "name": "Echo" })), "WS Echo");
         assert_ne!(popup_viewport(1), popup_viewport(2));
         assert_eq!(popup_viewport(7), kit::popup_viewport_id(&("api-tab", 7u64)));
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn body_is_capped_without_losing_the_part_that_fits() {
+        let mut buf = vec![];
+        assert!(!push_capped(&mut buf, b"abc", 5));
+        assert!(push_capped(&mut buf, b"defg", 5));
+        assert_eq!(buf, b"abcde");
+        // Full already: nothing more is added.
+        assert!(push_capped(&mut buf, b"x", 5));
+        assert_eq!(buf.len(), 5);
+        assert!(!push_capped(&mut buf, b"", 5));
+    }
+
+    #[test]
+    fn bad_headers_are_named_before_sending() {
+        assert!(header_problem("X-Trace-Id", "abc 123").is_none());
+        assert!(header_problem("Accept", "").is_none());
+        assert!(header_problem("Bad Name", "v").is_some());
+        assert!(header_problem("", "v").is_some());
+        assert!(header_problem("Tên", "v").is_some());
+        assert!(header_problem("X-A", "line\nbreak").is_some());
+    }
+
+    #[test]
+    fn send_needs_a_url_and_waits_read_well() {
+        assert!(send_blocked(&json!({ "url": "  " })).is_some());
+        assert!(send_blocked(&json!({})).is_some());
+        assert!(send_blocked(&json!({ "url": "localhost:9200" })).is_none());
+        assert_eq!(wait_label(0.42), "0.4 s");
+        assert_eq!(wait_label(12.9), "12 s");
+        assert_eq!(wait_label(125.0), "2 min 05 s");
+        assert_eq!(wait_label(f64::NAN), "0.0 s");
+        assert_eq!(wait_label(-3.0), "0.0 s");
+    }
+
+    #[test]
+    fn console_hides_credentials_until_asked() {
+        let h = json!([["Authorization", "Bearer abc.def"], ["Accept", "*/*"], ["X-My-Api-Key", "k123"]]);
+        let masked = header_lines(&h, true);
+        assert!(!masked.contains("abc.def") && !masked.contains("k123"), "{masked}");
+        assert!(masked.contains("Accept: */*") && masked.contains("Bearer "));
+        assert!(header_lines(&h, false).contains("Bearer abc.def"));
+        assert_eq!(header_lines(&Value::Null, true), "");
+        let url = "https://user:pw@api.test/x?token=s3cret&page=2";
+        let shown = console_url(url, true);
+        assert!(!shown.contains("s3cret") && !shown.contains(":pw@") && shown.contains("page=2"), "{shown}");
+        assert_eq!(console_url(url, false), url);
+    }
+
+    #[test]
+    fn cancel_stops_the_wait_and_clears_the_tab() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let stop = tokio::sync::Notify::new();
+        // A future that never ends comes back as None once stopped (notified before or during).
+        stop.notify_one();
+        assert_eq!(rt.block_on(until_stopped(std::future::pending::<u8>(), &stop)), None);
+        assert_eq!(rt.block_on(until_stopped(async { 7u8 }, &stop)), Some(7));
+        let mut t = Tab::new(None, blank_request("x"));
+        let n = std::sync::Arc::new(tokio::sync::Notify::new());
+        t.stop = Some(n.clone());
+        t.sent_at = Some(std::time::Instant::now());
+        t.spec = Some(json!({}));
+        t.cancel_send();
+        assert!(t.stop.is_none() && t.sent_at.is_none() && t.spec.is_none() && t.sending.is_none());
+        // The stop reached the request's future.
+        assert_eq!(rt.block_on(until_stopped(std::future::pending::<u8>(), &n)), None);
+        assert!(shortcuts().iter().any(|(_, k)| *k == "Esc"));
     }
 }
