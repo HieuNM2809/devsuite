@@ -98,6 +98,36 @@ pub fn line_col(s: &str, offset: usize) -> (usize, usize) {
     (line, s[start..off].chars().count() + 1)
 }
 
+/// The text around a byte offset, on its line, at most `width` chars, with a `^` under the
+/// offset on a second line (tabs shown as spaces so the caret lines up).
+pub fn error_snippet(s: &str, offset: usize, width: usize) -> String {
+    let mut off = offset.min(s.len());
+    while !s.is_char_boundary(off) {
+        off -= 1;
+    }
+    let start = s[..off].rfind('\n').map_or(0, |i| i + 1);
+    let end = s[off..].find('\n').map_or(s.len(), |i| off + i);
+    let line: Vec<char> = s[start..end].trim_end_matches('\r').chars().map(|c| if c == '\t' || c.is_control() { ' ' } else { c }).collect();
+    let col = s[start..off].chars().count();
+    let width = width.max(8);
+    // A window of the line that keeps the offset in view, a third from the left.
+    let from = col.saturating_sub(width / 3).min(line.len().saturating_sub(width));
+    let to = (from + width).min(line.len());
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&line[from.min(to)..to]);
+    if to < line.len() {
+        out.push('…');
+    }
+    out.push('\n');
+    let pad = col - from.min(col) + usize::from(from > 0);
+    out.push_str(&" ".repeat(pad));
+    out.push('^');
+    out
+}
+
 struct Parser<'a> {
     s: &'a str,
     b: &'a [u8],
@@ -1065,10 +1095,69 @@ pub struct DiffItem {
     pub steps: Vec<u32>,
 }
 
+/// A decimal number written as text, exactly: its sign, its significant digits (no leading or
+/// trailing zeros; empty for zero) and the power of ten they are multiplied by. Accepts JSON
+/// numbers and the looser `+1`, `.5`, `5.`; None for anything else.
+pub fn num_parts(s: &str) -> Option<(bool, String, i64)> {
+    let s = s.trim();
+    let (neg, body) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mant, exp) = match body.find(['e', 'E']) {
+        Some(i) => {
+            let e = &body[i + 1..];
+            let digits = e.trim_start_matches(['+', '-']);
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) || e.len() - digits.len() > 1 {
+                return None;
+            }
+            // A huge exponent is clamped: still far beyond any digit count.
+            let v: i64 = digits.parse().unwrap_or(i64::MAX / 4).min(i64::MAX / 4);
+            (&body[..i], if e.starts_with('-') { -v } else { v })
+        }
+        None => (body, 0),
+    };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    if int.is_empty() && frac.is_empty() || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let all = format!("{int}{frac}");
+    let mut exp = exp - frac.len() as i64;
+    let lead = all.trim_start_matches('0');
+    let digits = lead.trim_end_matches('0');
+    exp += (lead.len() - digits.len()) as i64;
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    Some((neg, digits.to_string(), exp))
+}
+
+/// Compares two numbers written as text exactly (no f64 rounding: 12345678901234567890 and
+/// 12345678901234567891 differ; 1, 1.0 and 1e0 are equal). None when one is not a number.
+pub fn num_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (na, da, ea) = num_parts(a)?;
+    let (nb, db, eb) = num_parts(b)?;
+    // -1 / 0 / 1 for negative, zero, positive.
+    let sign = |neg: bool, d: &str| if d.is_empty() { 0 } else if neg { -1 } else { 1 };
+    let (sa, sb) = (sign(na, &da), sign(nb, &db));
+    if sa != sb || sa == 0 {
+        return Some(sa.cmp(&sb));
+    }
+    // Magnitudes: first by the position of the leading digit, then digit by digit.
+    let mag = (da.len() as i64 + ea).cmp(&(db.len() as i64 + eb)).then_with(|| da.as_bytes().cmp(db.as_bytes()));
+    Some(if sa < 0 { mag.reverse() } else { mag })
+}
+
+/// Whether a number written as text is a whole number (`1.0`, `1e3`, `12345678901234567890`).
+fn is_integer(s: &str) -> bool {
+    num_parts(s).is_some_and(|(_, d, e)| d.is_empty() || e >= 0)
+}
+
 fn same_scalar(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        // 1, 1.0 and 1e0 are the same number.
-        (Value::Num(x), Value::Num(y)) => x == y || matches!((x.parse::<f64>(), y.parse::<f64>()), (Ok(p), Ok(q)) if p == q),
+        // 1, 1.0 and 1e0 are the same number; big integers are compared digit by digit.
+        (Value::Num(x), Value::Num(y)) => x == y || num_cmp(x, y).is_some_and(|o| o.is_eq()),
         _ => a == b,
     }
 }
@@ -1089,6 +1178,8 @@ struct Differ {
     /// Added, removed, changed (type changes included).
     counts: (usize, usize, usize),
     cap: usize,
+    /// Arrays are compared as bags of items.
+    unordered: bool,
 }
 
 impl Differ {
@@ -1137,6 +1228,41 @@ impl Differ {
                     path.truncate(len);
                 }
             }
+            (Value::Arr(x), Value::Arr(y)) if self.unordered => {
+                // Items are matched by content wherever they are; what is left unmatched on
+                // both sides is paired in order (to show what changed inside), the rest is
+                // added or removed.
+                let mut pool: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+                for (j, v) in y.iter().enumerate().rev() {
+                    pool.entry(canon(v, true)).or_default().push(j);
+                }
+                let mut left = vec![];
+                for (i, v) in x.iter().enumerate() {
+                    match pool.get_mut(&canon(v, true)).and_then(|js| js.pop()) {
+                        Some(_) => {}
+                        None => left.push(i),
+                    }
+                }
+                let mut right: Vec<usize> = pool.into_values().flatten().collect();
+                right.sort_unstable();
+                for (n, &i) in left.iter().enumerate() {
+                    let len = path.len();
+                    let _ = write!(path, "[{i}]");
+                    steps.push(i as u32);
+                    match right.get(n) {
+                        Some(&j) => self.walk(&x[i], &y[j], path, steps),
+                        None => self.push(DiffKind::Removed, path, steps, Some(&x[i]), None),
+                    }
+                    steps.pop();
+                    path.truncate(len);
+                }
+                for &j in right.iter().skip(left.len()) {
+                    let len = path.len();
+                    let _ = write!(path, "[{j}]");
+                    self.push(DiffKind::Added, path, steps, None, Some(&y[j]));
+                    path.truncate(len);
+                }
+            }
             (Value::Arr(x), Value::Arr(y)) => {
                 for i in 0..x.len().max(y.len()) {
                     let len = path.len();
@@ -1169,9 +1295,65 @@ impl Differ {
 /// arrays index by index. The first `cap` items and the number of differences of each kind
 /// (added, removed, changed).
 pub fn diff(a: &Value, b: &Value, cap: usize) -> (Vec<DiffItem>, (usize, usize, usize)) {
-    let mut d = Differ { items: vec![], counts: (0, 0, 0), cap };
+    diff_with(a, b, cap, false)
+}
+
+/// `diff`, optionally ignoring the order of array items (`unordered`): `[1,2]` and `[2,1]` are
+/// then the same, and an item is only reported when no equal item is on the other side.
+pub fn diff_with(a: &Value, b: &Value, cap: usize, unordered: bool) -> (Vec<DiffItem>, (usize, usize, usize)) {
+    let mut d = Differ { items: vec![], counts: (0, 0, 0), cap, unordered };
     d.walk(a, b, &mut String::from("$"), &mut vec![]);
     (d.items, d.counts)
+}
+
+/// A text that is the same for equal values: keys sorted (first of a repeated key kept),
+/// numbers by value; with `unordered`, array items sorted too.
+fn canon(v: &Value, unordered: bool) -> String {
+    fn walk(v: &Value, unordered: bool, out: &mut String) {
+        match v {
+            Value::Num(n) => match num_parts(n) {
+                Some((neg, d, e)) => {
+                    let _ = write!(out, "{}{}e{}", if neg { "-" } else { "" }, if d.is_empty() { "0" } else { &d }, e);
+                }
+                None => out.push_str(n),
+            },
+            Value::Arr(a) => {
+                let mut items: Vec<String> = a
+                    .iter()
+                    .map(|x| {
+                        let mut s = String::new();
+                        walk(x, unordered, &mut s);
+                        s
+                    })
+                    .collect();
+                if unordered {
+                    items.sort_unstable();
+                }
+                out.push('[');
+                out.push_str(&items.join(","));
+                out.push(']');
+            }
+            Value::Obj(o) => {
+                let mut seen = std::collections::HashSet::new();
+                let mut fields: Vec<&(String, Value)> = o.iter().filter(|(k, _)| seen.insert(k.as_str())).collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push('{');
+                for (i, (k, x)) in fields.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_str(out, k);
+                    out.push(':');
+                    walk(x, unordered, out);
+                }
+                out.push('}');
+            }
+            _ => write_val(out, v, Indent::Min, 0),
+        }
+    }
+    let mut out = String::new();
+    walk(v, unordered, &mut out);
+    out
 }
 
 /// A plain-text report, one difference per line: "+ path: new", "- path: old",
@@ -1326,7 +1508,7 @@ fn cmp_val(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Num(x), Value::Num(y)) => num_val(x).partial_cmp(&num_val(y)).unwrap_or(Ordering::Equal),
+        (Value::Num(x), Value::Num(y)) => num_cmp(x, y).or_else(|| num_val(x).partial_cmp(&num_val(y))).unwrap_or(Ordering::Equal),
         (Value::Str(x), Value::Str(y)) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
         (Value::Arr(x), Value::Arr(y)) => x.len().cmp(&y.len()),
         (Value::Obj(x), Value::Obj(y)) => x.len().cmp(&y.len()),
@@ -1406,8 +1588,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Num(n) => {
-            let x = num_val(n);
-            if x.is_finite() && x.fract() == 0.0 {
+            if is_integer(n) {
                 "integer"
             } else {
                 "number"
@@ -1700,12 +1881,24 @@ pub fn validate_schema(doc: &Value, schema: &Value, cap: usize) -> Result<(Vec<S
 
 // ---------- query (JSONPath subset) ----------
 
+/// A compiled regular expression of a `=~` filter (compared by its pattern).
+#[derive(Clone, Debug)]
+struct Re(regex::Regex);
+
+impl PartialEq for Re {
+    fn eq(&self, o: &Self) -> bool {
+        self.0.as_str() == o.0.as_str()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Lit {
     Null,
     Bool(bool),
-    Num(f64),
+    /// The number as written (compared exactly, see `num_cmp`).
+    Num(String),
     Str(String),
+    Re(Re),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1716,6 +1909,18 @@ enum Op {
     Le,
     Gt,
     Ge,
+    /// `=~`: the string (or number as written) matches a regular expression.
+    Match,
+}
+
+/// The condition of a filter: tests on the item joined with `&&`, `||`, `!` and parentheses.
+#[derive(Clone, Debug, PartialEq)]
+enum Cond {
+    /// `@.a.b` (exists) or `@.a op literal`.
+    Test(Vec<Sel>, Option<(Op, Lit)>),
+    Not(Box<Cond>),
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1724,8 +1929,8 @@ enum Sel {
     Index(i64),
     Wild,
     Slice(Option<i64>, Option<i64>),
-    /// `?(@.a.b)` or `?(@.a op literal)`: a relative path and an optional comparison.
-    Filter(Vec<Sel>, Option<(Op, Lit)>),
+    /// `?(@.a.b)`, `?(@.a op literal)`, combined with `&&` / `||` / `!`.
+    Filter(Cond),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1738,6 +1943,8 @@ struct QParser<'a> {
     c: Vec<char>,
     i: usize,
     _s: &'a str,
+    /// Nesting of `!` and `(` in a filter, bounded so a pathological query cannot overflow the stack.
+    depth: usize,
 }
 
 fn qerr(msg: &str, at: usize) -> String {
@@ -1857,37 +2064,126 @@ impl QParser<'_> {
                     "null" => Ok(Lit::Null),
                     "true" => Ok(Lit::Bool(true)),
                     "false" => Ok(Lit::Bool(false)),
-                    _ => t.parse::<f64>().map(Lit::Num).map_err(|_| qerr(crate::i18n::t("Giá trị so sánh không hợp lệ"), a)),
+                    _ if num_parts(&t).is_some() => Ok(Lit::Num(t)),
+                    _ => Err(qerr(crate::i18n::t("Giá trị so sánh không hợp lệ"), a)),
                 }
             }
         }
     }
 
-    fn filter(&mut self) -> Result<Sel, String> {
-        // after '?'
+    /// The pattern of `=~`: `/re/` (an `i` after it ignores case) or a quoted string.
+    fn regex(&mut self) -> Result<Lit, String> {
         self.ws();
-        let paren = self.eat('(');
-        self.ws();
+        let at = self.i;
+        let (pat, ci) = if self.eat('/') {
+            let mut pat = String::new();
+            loop {
+                match self.peek() {
+                    None => return Err(qerr(crate::i18n::t("Chuỗi chưa đóng"), at)),
+                    Some('/') => {
+                        self.i += 1;
+                        break;
+                    }
+                    Some('\\') if self.c.get(self.i + 1) == Some(&'/') => {
+                        pat.push('/');
+                        self.i += 2;
+                    }
+                    Some(c) => {
+                        pat.push(c);
+                        self.i += 1;
+                    }
+                }
+            }
+            (pat, self.eat('i'))
+        } else if matches!(self.peek(), Some('\'' | '"')) {
+            (self.quoted()?, false)
+        } else {
+            return Err(qerr(crate::i18n::t("Cần biểu thức chính quy dạng /…/ sau =~"), at));
+        };
+        regex::RegexBuilder::new(&pat)
+            .case_insensitive(ci)
+            .size_limit(1 << 20)
+            .build()
+            .map(|r| Lit::Re(Re(r)))
+            .map_err(|_| qerr(crate::i18n::t("Biểu thức chính quy không hợp lệ"), at))
+    }
+
+    /// One test: `@.path`, optionally compared with a literal.
+    fn test(&mut self) -> Result<Cond, String> {
         if !self.eat('@') {
             return Err(qerr(crate::i18n::t("Bộ lọc cần bắt đầu bằng @"), self.i));
         }
         let path = self.rel_path()?;
         self.ws();
-        let ops = [("==", Op::Eq), ("!=", Op::Ne), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt), ("=", Op::Eq)];
+        let ops = [("==", Op::Eq), ("!=", Op::Ne), ("=~", Op::Match), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt), ("=", Op::Eq)];
         let mut cmp = None;
         for (t, op) in ops {
             let tc: Vec<char> = t.chars().collect();
             if self.c[self.i..].starts_with(&tc) {
                 self.i += tc.len();
-                cmp = Some((op, self.literal()?));
+                let lit = if op == Op::Match { self.regex()? } else { self.literal()? };
+                cmp = Some((op, lit));
                 break;
             }
         }
+        Ok(Cond::Test(path, cmp))
+    }
+
+    /// `!x`, `(x)` or a test.
+    fn unary(&mut self) -> Result<Cond, String> {
         self.ws();
-        if paren && !self.eat(')') {
-            return Err(qerr(crate::i18n::t("Thiếu ')'"), self.i));
+        if self.depth >= 64 {
+            return Err(qerr(crate::i18n::t("Bộ lọc lồng nhau quá sâu"), self.i));
         }
-        Ok(Sel::Filter(path, cmp))
+        self.depth += 1;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Cond, String> {
+        if self.c[self.i..].starts_with(&['!']) && self.c.get(self.i + 1) != Some(&'=') {
+            self.i += 1;
+            return Ok(Cond::Not(Box::new(self.unary()?)));
+        }
+        if self.eat('(') {
+            let c = self.or_cond()?;
+            self.ws();
+            if !self.eat(')') {
+                return Err(qerr(crate::i18n::t("Thiếu ')'"), self.i));
+            }
+            return Ok(c);
+        }
+        self.test()
+    }
+
+    fn and_cond(&mut self) -> Result<Cond, String> {
+        let mut c = self.unary()?;
+        loop {
+            self.ws();
+            if !self.c[self.i..].starts_with(&['&', '&']) {
+                return Ok(c);
+            }
+            self.i += 2;
+            c = Cond::And(Box::new(c), Box::new(self.unary()?));
+        }
+    }
+
+    fn or_cond(&mut self) -> Result<Cond, String> {
+        let mut c = self.and_cond()?;
+        loop {
+            self.ws();
+            if !self.c[self.i..].starts_with(&['|', '|']) {
+                return Ok(c);
+            }
+            self.i += 2;
+            c = Cond::Or(Box::new(c), Box::new(self.and_cond()?));
+        }
+    }
+
+    fn filter(&mut self) -> Result<Sel, String> {
+        // after '?': `(cond)` or a bare cond (`[?@.a > 1 && @.b]`).
+        Ok(Sel::Filter(self.or_cond()?))
     }
 
     fn bracket(&mut self) -> Result<Vec<Sel>, String> {
@@ -1976,14 +2272,16 @@ impl QParser<'_> {
     }
 }
 
-fn num_of(v: &Value) -> Option<f64> {
-    match v {
-        Value::Num(n) => n.parse().ok(),
-        _ => None,
+fn test_filter(v: &Value, c: &Cond) -> bool {
+    match c {
+        Cond::Test(path, cmp) => test_one(v, path, cmp),
+        Cond::Not(x) => !test_filter(v, x),
+        Cond::And(a, b) => test_filter(v, a) && test_filter(v, b),
+        Cond::Or(a, b) => test_filter(v, a) || test_filter(v, b),
     }
 }
 
-fn test_filter(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
+fn test_one(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
     let mut cur = v;
     for s in path {
         let next = match (s, cur) {
@@ -2000,10 +2298,16 @@ fn test_filter(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
         }
     }
     let Some((op, lit)) = cmp else { return true };
+    if let Lit::Re(Re(re)) = lit {
+        return match cur {
+            Value::Str(s) | Value::Num(s) => re.is_match(s),
+            _ => false,
+        };
+    }
     let ord = match (cur, lit) {
         (Value::Null, Lit::Null) => Some(std::cmp::Ordering::Equal),
         (Value::Bool(a), Lit::Bool(b)) => Some(a.cmp(b)),
-        (Value::Num(_), Lit::Num(b)) => num_of(cur).and_then(|a| a.partial_cmp(b)),
+        (Value::Num(a), Lit::Num(b)) => num_cmp(a, b),
         (Value::Str(a), Lit::Str(b)) => Some(a.as_str().cmp(b.as_str())),
         _ => None,
     };
@@ -2016,6 +2320,7 @@ fn test_filter(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
             Op::Le => o.is_le(),
             Op::Gt => o.is_gt(),
             Op::Ge => o.is_ge(),
+            Op::Match => false,
         },
     }
 }
@@ -2050,16 +2355,16 @@ fn apply(v: &Value, steps: &[u32], sel: &Sel, out: &mut Vec<Vec<u32>>) {
             let e = e.map_or(n, norm);
             (s..e.max(s)).for_each(|i| push(out, i as usize));
         }
-        (Sel::Filter(path, cmp), Value::Arr(a)) => {
+        (Sel::Filter(cond), Value::Arr(a)) => {
             for (i, x) in a.iter().enumerate() {
-                if test_filter(x, path, cmp) {
+                if test_filter(x, cond) {
                     push(out, i);
                 }
             }
         }
-        (Sel::Filter(path, cmp), Value::Obj(o)) => {
+        (Sel::Filter(cond), Value::Obj(o)) => {
             for (i, (_, x)) in o.iter().enumerate() {
-                if test_filter(x, path, cmp) {
+                if test_filter(x, cond) {
                     push(out, i);
                 }
             }
@@ -2071,7 +2376,7 @@ fn apply(v: &Value, steps: &[u32], sel: &Sel, out: &mut Vec<Vec<u32>>) {
 /// Runs a JSONPath-style query (`$.a[*].b`, `..id`, `$.a[0:2]`, `$.a[?(@.n > 1)]`). Gives the
 /// steps of each match (see `resolve` / `path_of`) and whether the list was cut at QUERY_CAP.
 pub fn query(root: &Value, q: &str) -> Result<(Vec<Vec<u32>>, bool), String> {
-    let segs = QParser { c: q.chars().collect(), i: 0, _s: q }.parse()?;
+    let segs = QParser { c: q.chars().collect(), i: 0, _s: q, depth: 0 }.parse()?;
     let mut nodes: Vec<Vec<u32>> = vec![vec![]];
     let mut cut = false;
     for seg in &segs {
@@ -3244,7 +3549,7 @@ pub struct State {
     diff_b: String,
     diff_gen: u64,
     diff_edited: Option<Instant>,
-    diff_res: Bg<(u64, u64), DiffOut>,
+    diff_res: Bg<(u64, u64, bool), DiffOut>,
     diff_show: DiffShow,
     /// "Sort arrays": the dotted key and the direction.
     sort_key: String,
@@ -3270,6 +3575,10 @@ pub struct State {
     find_res: Bg<(u64, String), FindOut>,
     find_at: Option<usize>,
     find_focus: bool,
+    /// The parse error's char index: (input version, byte offset, char index).
+    err_ci: (u64, usize, usize),
+    /// "So sánh": ignore the order of array items.
+    diff_unordered: bool,
 }
 
 impl Default for State {
@@ -3320,6 +3629,8 @@ impl Default for State {
             find_res: Bg::default(),
             find_at: None,
             find_focus: false,
+            err_ci: (u64::MAX, 0, 0),
+            diff_unordered: false,
         }
     }
 }
@@ -3907,17 +4218,18 @@ impl State {
         let bar = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - bar_h), rect.max);
         let err = self.cur_error();
         let err_line = err.as_ref().map(|e| e.line);
+        let err_off = err.as_ref().map(|e| e.offset);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ed).id_salt("tbj-ed").layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(ed);
         if self.too_big() && !self.force_edit {
             self.big_ui(&mut child, p, err_line);
         } else {
-            self.text_ui(&mut child, p, err_line);
+            self.text_ui(&mut child, p, err_line, err_off);
         }
         self.status_ui(ui, p, bar, err);
     }
 
-    fn text_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err_line: Option<usize>) {
+    fn text_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err_line: Option<usize>, err_off: Option<usize>) {
         let ed_rect = ui.max_rect();
         let font = egui::FontId::monospace(MONO);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
@@ -3940,6 +4252,17 @@ impl State {
             jump_ci = Some(ci);
             self.big_goto = None;
         }
+        // The error's char index, for marking the exact spot (counted once per input version).
+        let err_ci = err_off.map(|off| {
+            if self.err_ci.0 != self.gen || self.err_ci.1 != off {
+                let mut o = off.min(self.input.len());
+                while !self.input.is_char_boundary(o) {
+                    o -= 1;
+                }
+                self.err_ci = (self.gen, off, self.input[..o].chars().count());
+            }
+            self.err_ci.2
+        });
         let mut hl = self.hl.take();
         let pal = *p;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| -> Arc<egui::Galley> {
@@ -4001,6 +4324,13 @@ impl State {
                     let band = egui::Rect::from_x_y_ranges(g.left()..=clip.right().max(g.right()), y..=y + row_h);
                     ui.painter().rect_filled(band, 0.0, red.gamma_multiply(0.12));
                     ui.painter().rect_filled(egui::Rect::from_x_y_ranges(g.left()..=g.left() + 3.0, y..=y + row_h), 0.0, red);
+                }
+                // The exact spot of the error: a tinted cell with a thick underline.
+                if let Some(ci) = err_ci {
+                    let r = out.galley.pos_from_cursor(egui::text::CCursor::new(ci)).translate(out.galley_pos.to_vec2());
+                    let cell = egui::Rect::from_x_y_ranges(r.left()..=r.left() + cw.max(4.0), r.top()..=r.bottom());
+                    ui.painter().rect_filled(cell, 2.0, red.gamma_multiply(0.28));
+                    ui.painter().rect_filled(egui::Rect::from_x_y_ranges(cell.x_range(), cell.bottom() - 2.0..=cell.bottom()), 0.0, red);
                 }
                 if let Some(ci) = jump_ci {
                     let r = out.galley.pos_from_cursor(egui::text::CCursor::new(ci)).translate(out.galley_pos.to_vec2());
@@ -4073,7 +4403,12 @@ impl State {
             icons::show(&mut c, "alert", 14.0, red);
             let room = (c.available_width() - 70.0).max(40.0);
             let text = kit::elide(&c, &e.describe(), room, 12.0);
-            c.label(small(text, red)).on_hover_text(e.describe());
+            let input = &self.input;
+            c.label(small(text, red)).on_hover_ui(|ui| {
+                ui.label(e.describe());
+                ui.add_space(4.0);
+                ui.label(RichText::new(error_snippet(input, e.offset, 60)).monospace().size(12.0));
+            });
             if c.add(egui::Label::new(small(t("Đi tới").into(), p.accent).underline()).sense(Sense::click())).on_hover_text(t("Đưa con trỏ tới chỗ lỗi")).clicked() {
                 self.jump = Some(e.offset);
                 self.big_goto = Some(e.line.saturating_sub(1));
@@ -4548,7 +4883,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
-            for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$..tags[*]"] {
+            for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$.books[?(@.price < 40 && @.title =~ /rust/i)]", "$.books[?(!@.note)]", "$..tags[*]"] {
                 if ui.add(egui::Label::new(RichText::new(ex).monospace().size(12.0).color(p.accent)).sense(Sense::click())).clicked() {
                     pick = Some(ex);
                 }
@@ -4560,7 +4895,7 @@ impl State {
         ui.add_space(6.0);
         let q = self.q_text.trim().to_string();
         if q.is_empty() {
-            ui.label(RichText::new(t("Cú pháp: $ gốc · .khoá hoặc ['khoá'] · [0] [-1] [0:2] · [*] .* tất cả con · ..khoá tìm ở mọi cấp · [?(@.giá > 10)] lọc (==, !=, <, <=, >, >=)")).size(12.0).color(p.fg2));
+            ui.label(RichText::new(t("Cú pháp: $ gốc · .khoá hoặc ['khoá'] · [0] [-1] [0:2] · [*] .* tất cả con · ..khoá tìm ở mọi cấp · [?(@.giá > 10)] lọc (==, !=, <, <=, >, >=, =~ /regex/i), ghép bằng && || ! và ngoặc")).size(12.0).color(p.fg2));
             return;
         }
         let key = (g.gen, q.clone());
@@ -4911,7 +5246,7 @@ impl State {
             kit::empty_state(ui, p, "diff", RichText::new(t("So sánh hai JSON")).size(15.0).color(p.fg), t("Dán hoặc mở tài liệu B: khác biệt được liệt kê theo đường dẫn, không phụ thuộc thứ tự khoá."), |_| {});
             return;
         }
-        let key = (g.gen, self.diff_gen);
+        let key = (g.gen, self.diff_gen, self.diff_unordered);
         self.diff_res.poll();
         if !self.diff_res.has(&key) {
             let waited = self.diff_edited.map(|t| t.elapsed());
@@ -4919,11 +5254,11 @@ impl State {
             match waited {
                 Some(w) if w < delay => ctx.request_repaint_after(delay - w),
                 _ => {
-                    let (a, b) = (g.doc.clone(), self.diff_b.clone());
+                    let (a, b, unordered) = (g.doc.clone(), self.diff_b.clone(), self.diff_unordered);
                     self.diff_res.start(&ctx, key, move || {
                         let vb = parse(&b).map_err(|e| format!("B — {}", e.describe()))?;
                         drop(b);
-                        let (items, counts) = diff(&a, &vb, DIFF_CAP);
+                        let (items, counts) = diff_with(&a, &vb, DIFF_CAP, unordered);
                         Ok((Arc::new(items), counts))
                     });
                 }
@@ -4962,6 +5297,10 @@ impl State {
             if busy {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.diff_unordered, RichText::new(t("Bỏ qua thứ tự trong mảng")).size(12.5))
+                    .on_hover_text(t("[1, 2] và [2, 1] được xem là giống nhau: phần tử chỉ được báo khi bên kia không có phần tử bằng nó"));
+            });
         });
         if total == 0 {
             return;
@@ -5823,5 +6162,94 @@ mod tests {
         let key = "k".repeat(10_000);
         let doc = Value::Obj(vec![(key, Value::Num("1".into()))]);
         assert!(preview(&doc, 100).len() < 200);
+    }
+
+    #[test]
+    fn exact_numbers() {
+        use std::cmp::Ordering::*;
+        assert_eq!(num_cmp("12345678901234567890", "12345678901234567891"), Some(Less));
+        assert_eq!(num_cmp("1", "1.0"), Some(Equal));
+        assert_eq!(num_cmp("1e0", "10e-1"), Some(Equal));
+        assert_eq!(num_cmp("-0", "0.000"), Some(Equal));
+        assert_eq!(num_cmp("-2", "-10"), Some(Greater));
+        assert_eq!(num_cmp("0.5", "-0.5"), Some(Greater));
+        assert_eq!(num_cmp("1e400", "2e400"), Some(Less));
+        assert_eq!(num_cmp("100", "99.999"), Some(Greater));
+        assert_eq!(num_cmp("+.5", "5."), Some(Less));
+        assert_eq!(num_cmp("1e99999999999999999999999", "1"), Some(Greater));
+        assert_eq!(num_cmp("abc", "1"), None);
+        assert_eq!(num_cmp("1e", "1"), None);
+        assert_eq!(num_cmp(".", "1"), None);
+        assert_eq!(num_cmp("1e+-5", "1"), None);
+        assert!(is_integer("1.0") && is_integer("1e3") && is_integer("12345678901234567890") && is_integer("0.0"));
+        assert!(!is_integer("1.5") && !is_integer("12345678901234567890.5") && !is_integer("1e-3"));
+        // Big IDs that round to the same f64 are still different.
+        let (items, counts) = diff(&p(r#"{"id":12345678901234567890}"#), &p(r#"{"id":12345678901234567891}"#), 10);
+        assert_eq!((items.len(), counts), (1, (0, 0, 1)));
+        let mut v = p("[3, 1e1, 2.50, 12345678901234567891, 12345678901234567890]");
+        sort_arrays(&mut v, "", false);
+        assert_eq!(to_text(&v, Indent::Min), "[2.50,3,1e1,12345678901234567890,12345678901234567891]");
+        assert!(errs("12345678901234567890.5", r#"{"type":"integer"}"#).len() == 1);
+        assert!(errs("1.0", r#"{"type":"integer"}"#).is_empty());
+    }
+
+    #[test]
+    fn unordered_diff() {
+        let a = p(r#"{"tags":["a","b","c"],"items":[{"id":1,"n":"x"},{"id":2,"n":"y"}],"nums":[1,2]}"#);
+        let b = p(r#"{"tags":["c","a","b"],"items":[{"n":"y","id":2},{"id":1,"n":"z"}],"nums":[2.0,1,3]}"#);
+        let (items, counts) = diff_with(&a, &b, 100, true);
+        let got: Vec<(DiffKind, &str)> = items.iter().map(|d| (d.kind, d.path.as_str())).collect();
+        assert_eq!(got, vec![(DiffKind::Changed, "$.items[0].n"), (DiffKind::Added, "$.nums[2]")]);
+        assert_eq!(counts, (1, 0, 1));
+        // In order, the same documents differ much more.
+        assert!((diff(&a, &b, 100).1).2 > 3);
+        // Repeated items count: [1,1] vs [1] removes one.
+        let (items, _) = diff_with(&p("[1,1,2]"), &p("[2,1]"), 10, true);
+        assert_eq!(items.iter().map(|d| (d.kind, d.path.as_str())).collect::<Vec<_>>(), vec![(DiffKind::Removed, "$[1]")]);
+        // Nested arrays are compared as bags too.
+        assert_eq!(diff_with(&p("[[1,2],[3]]"), &p("[[3],[2,1]]"), 10, true).1, (0, 0, 0));
+        assert_eq!(canon(&p(r#"{"b":1.0,"a":[2,1]}"#), true), canon(&p(r#"{"a":[1,2e0],"b":1}"#), true));
+    }
+
+    #[test]
+    fn filter_logic_and_regex() {
+        let d = p(r#"{"b":[{"id":1,"t":"Rust in Action","p":39.5},{"id":2,"t":"Data","p":45,"x":null},{"id":3,"t":"rusty","p":10},{"id":12345678901234567891,"t":"big"}]}"#);
+        let ids = |q_text: &str| -> Vec<String> { q(&d, q_text).into_iter().map(|s| s.rsplit('=').next().unwrap().to_string()).collect() };
+        assert_eq!(ids("$.b[?(@.p > 20 && @.p < 40)].id"), vec!["1"]);
+        assert_eq!(ids("$.b[?(@.p < 20 || @.id == 2)].id"), vec!["2", "3"]);
+        assert_eq!(ids("$.b[?(!@.x)].id"), vec!["1", "3", "12345678901234567891"]);
+        assert_eq!(ids("$.b[?(!(@.p > 20) && @.p)].id"), vec!["3"]);
+        assert_eq!(ids("$.b[?@.t =~ /^rust/i].id"), vec!["1", "3"]);
+        assert_eq!(ids("$.b[?(@.t =~ /^rust/)].id"), vec!["3"]);
+        assert_eq!(ids("$.b[?(@.t =~ 'a$')].id"), vec!["2"]);
+        assert_eq!(ids("$.b[?(@.id == 12345678901234567891)].t"), vec![r#""big""#]);
+        assert_eq!(ids("$.b[?(@.id != 1 && @.p >= 10)].id"), vec!["2", "3"]);
+        assert!(query(&d, "$.b[?(@.t =~ /(/)]").is_err());
+        assert!(query(&d, "$.b[?(@.t =~ 5)]").is_err());
+        assert!(query(&d, "$.b[?(@.p > 1 &&)]").is_err());
+        assert!(query(&d, "$.b[?((@.p > 1)]").is_err());
+        // Deep nesting is refused instead of overflowing the stack.
+        assert!(query(&d, &format!("$.b[?({}@.p)]", "!".repeat(5000))).is_err());
+        assert!(query(&d, &format!("$.b[?{}@.p{}]", "(".repeat(5000), ")".repeat(5000))).is_err());
+        assert_eq!(ids("$.b[?(!!@.x)].id"), vec!["2"]);
+        assert!(query(&d, "$.b[?(@.p > inf)]").is_err());
+    }
+
+    #[test]
+    fn error_snippets() {
+        assert_eq!(error_snippet("{\"a\": tru}", 6, 60), "{\"a\": tru}\n      ^");
+        assert_eq!(error_snippet("[1,\n\t2,]", 7, 60), " 2,]\n   ^");
+        // At the very end (a missing closer).
+        assert_eq!(error_snippet("[1, 2", 5, 60), "[1, 2\n     ^");
+        // A long line is cut around the spot.
+        let long = format!("[{}x]", "1,".repeat(100));
+        let s = error_snippet(&long, 201, 30);
+        let (line, caret) = s.split_once('\n').unwrap();
+        assert!(line.starts_with('…') && line.contains('x'), "{s}");
+        assert_eq!(line.chars().position(|c| c == 'x'), Some(caret.len() - 1));
+        // Unicode before the spot keeps the caret under it.
+        let s = error_snippet("{\"é\": ?}", 7, 60);
+        assert_eq!(s, "{\"é\": ?}\n      ^");
+        assert_eq!(error_snippet("", 0, 10), "\n^");
     }
 }
