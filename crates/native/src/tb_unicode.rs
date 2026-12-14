@@ -201,18 +201,22 @@ fn decompose_into(c: char, out: &mut Vec<char>) {
     }
 }
 
-/// Puts each run of combining marks in canonical order (stable, by combining class).
+/// Puts each run of combining marks in canonical order (stable, by combining class). Each run is
+/// sorted on its own: an insertion sort over a long run of mixed marks (pasted "zalgo" text)
+/// took quadratic time and froze the page.
 fn reorder(v: &mut [char]) {
-    for i in 1..v.len() {
-        let mut j = i;
-        while j > 0 {
-            let (a, b) = (ccc(v[j - 1]), ccc(v[j]));
-            if b != 0 && a > b {
-                v.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
+    let mut i = 0;
+    while i < v.len() {
+        if ccc(v[i]) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < v.len() && ccc(v[i]) != 0 {
+            i += 1;
+        }
+        if i - start > 1 {
+            v[start..i].sort_by_key(|&c| ccc(c));
         }
     }
 }
@@ -640,28 +644,98 @@ fn extends(c: char) -> bool {
     is_mark(c) || matches!(c as u32, 0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
 }
 
-/// How many characters the eye sees: combining marks, variation selectors, skin tones and
-/// ZWJ emoji sequences join their base, flag pairs count once, CRLF counts once. An
-/// approximation of grapheme clusters without the full Unicode tables.
-pub fn grapheme_count(s: &str) -> usize {
-    let mut n = 0;
-    let mut prev: Option<char> = None;
-    let mut ri_run = 0usize;
-    for c in s.chars() {
-        let joined = match prev {
-            None => false,
-            Some('\r') => c == '\n',
-            Some('\u{200D}') => !c.is_control(),
-            Some(_) if c.is_control() => false,
-            Some(p) => extends(c) || (is_regional(c) && is_regional(p) && ri_run % 2 == 1),
-        };
-        ri_run = if is_regional(c) { ri_run + 1 } else { 0 };
-        if !joined {
-            n += 1;
-        }
-        prev = Some(c);
+/// An emoji or pictographic symbol (approximately Extended_Pictographic): what a zero-width
+/// joiner glues to the emoji before it.
+fn is_pictographic(c: char) -> bool {
+    matches!(c as u32,
+        0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x2199 | 0x21A9..=0x21AA | 0x231A..=0x231B | 0x2328 | 0x23CF
+        | 0x23E9..=0x23FA | 0x24C2 | 0x25AA..=0x25FE | 0x2600..=0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B55 | 0x3030 | 0x303D
+        | 0x3297 | 0x3299 | 0x1F000..=0x1F1E5 | 0x1F200..=0x1FAFF | 0x1FC00..=0x1FFFD)
+}
+
+/// The Hangul syllable type of a jamo or syllable: decomposed Korean (as macOS file names store
+/// it) is one visible character per syllable, not one per jamo.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jamo {
+    L,
+    V,
+    T,
+    Lv,
+    Lvt,
+}
+
+fn jamo(c: char) -> Option<Jamo> {
+    let u = c as u32;
+    Some(match u {
+        0x1100..=0x115F | 0xA960..=0xA97C => Jamo::L,
+        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => Jamo::V,
+        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => Jamo::T,
+        0xAC00..=0xD7A3 if (u - 0xAC00) % 28 == 0 => Jamo::Lv,
+        0xAC00..=0xD7A3 => Jamo::Lvt,
+        _ => return None,
+    })
+}
+
+/// Whether `c` belongs to the same visible character as `p` before it; `ri_run` is how many
+/// regional indicators (flag halves) end the text up to `p`.
+fn joins(p: char, c: char, ri_run: usize) -> bool {
+    if p == '\r' {
+        return c == '\n';
     }
-    n
+    if p.is_control() || c.is_control() {
+        return false;
+    }
+    if extends(c) {
+        return true;
+    }
+    if p == '\u{200D}' {
+        return is_pictographic(c);
+    }
+    if let (Some(a), Some(b)) = (jamo(p), jamo(c)) {
+        return match a {
+            Jamo::L => b != Jamo::T,
+            Jamo::V | Jamo::Lv => matches!(b, Jamo::V | Jamo::T),
+            Jamo::T | Jamo::Lvt => b == Jamo::T,
+        };
+    }
+    is_regional(c) && is_regional(p) && ri_run % 2 == 1
+}
+
+/// Where the visible character starting at byte `start` ends.
+fn cluster_end(s: &str, start: usize) -> usize {
+    let mut it = s[start..].char_indices();
+    let Some((_, mut prev)) = it.next() else { return start };
+    let mut ri = usize::from(is_regional(prev));
+    for (i, c) in it {
+        if !joins(prev, c, ri) {
+            return start + i;
+        }
+        ri = if is_regional(c) { ri + 1 } else { 0 };
+        prev = c;
+    }
+    s.len()
+}
+
+/// The byte range of each visible character, lazily: a caller that stops early (cutting to a
+/// limit) does not walk the whole text.
+pub fn graphemes(s: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if pos >= s.len() {
+            return None;
+        }
+        let end = cluster_end(s, pos);
+        let r = pos..end;
+        pos = end;
+        Some(r)
+    })
+}
+
+/// How many characters the eye sees: combining marks, variation selectors, skin tones and
+/// ZWJ emoji sequences join their base, flag pairs count once, CRLF counts once, Hangul jamo
+/// form syllables. An approximation of grapheme clusters (UAX #29) without the full tables.
+pub fn grapheme_count(s: &str) -> usize {
+    graphemes(s).count()
 }
 
 pub fn line_count(s: &str) -> usize {
@@ -1314,13 +1388,15 @@ pub fn escape_all(chars: &[char], e: Esc) -> String {
 /// no other starts: when it finishes and the input changed meanwhile, its result is dropped and
 /// the caller starts again with the latest input.
 pub struct Newest<R> {
-    /// The running job: (generation, slot its result lands in).
-    running: Option<(u64, Arc<Mutex<Option<R>>>)>,
+    /// The running job: (generation, slot its result lands in: `Some(None)` when it panicked).
+    running: Option<(u64, Arc<Mutex<Option<Option<R>>>>)>,
+    /// The generation of the last job that panicked instead of giving a result.
+    failed: Option<u64>,
 }
 
 impl<R: Send + 'static> Newest<R> {
     pub fn new() -> Self {
-        Newest { running: None }
+        Newest { running: None, failed: None }
     }
 
     /// A job is in flight (possibly for an outdated input).
@@ -1329,13 +1405,26 @@ impl<R: Send + 'static> Newest<R> {
     }
 
     /// Takes a finished job's result. It is returned only when it was made for `current`;
-    /// a stale result is dropped. Either way a finished job frees the way for the next one.
+    /// a stale result is dropped. Either way a finished job frees the way for the next one. A job
+    /// that panicked frees it too (it used to stay "running" forever, the page stuck loading);
+    /// `take_failed` then tells for which generation.
     pub fn poll(&mut self, current: u64) -> Option<R> {
         let (g, slot) = self.running.as_ref()?;
-        let done = slot.lock().ok().and_then(|mut s| s.take())?;
+        let done = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let g = *g;
         self.running = None;
-        (g == current).then_some(done)
+        match done {
+            Some(r) => (g == current).then_some(r),
+            None => {
+                self.failed = Some(g);
+                None
+            }
+        }
+    }
+
+    /// The generation of a job that panicked since the last call, if any.
+    pub fn take_failed(&mut self) -> Option<u64> {
+        self.failed.take()
     }
 
     /// Starts `work` on a thread for generation `gen` unless a job is already running
@@ -1348,10 +1437,8 @@ impl<R: Send + 'static> Newest<R> {
         let slot = Arc::new(Mutex::new(None));
         let out = slot.clone();
         std::thread::spawn(move || {
-            let r = work();
-            if let Ok(mut s) = out.lock() {
-                *s = Some(r);
-            }
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             on_done();
         });
         self.running = Some((gen, slot));
@@ -1369,29 +1456,7 @@ impl<R: Send + 'static> Default for Newest<R> {
 /// The byte range of each visible character (grapheme cluster), split as `grapheme_count`
 /// counts them.
 pub fn grapheme_spans(s: &str) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut prev: Option<char> = None;
-    let mut ri_run = 0usize;
-    for (i, c) in s.char_indices() {
-        let joined = match prev {
-            None => false,
-            Some('\r') => c == '\n',
-            Some('\u{200D}') => !c.is_control(),
-            Some(_) if c.is_control() => false,
-            Some(p) => extends(c) || (is_regional(c) && is_regional(p) && ri_run % 2 == 1),
-        };
-        ri_run = if is_regional(c) { ri_run + 1 } else { 0 };
-        if !joined && i > 0 {
-            out.push(start..i);
-            start = i;
-        }
-        prev = Some(c);
-    }
-    if !s.is_empty() {
-        out.push(start..s.len());
-    }
-    out
+    graphemes(s).collect()
 }
 
 /// The four ways to measure the length of a string.
@@ -1432,7 +1497,7 @@ pub struct Cut<'a> {
 pub fn cut_to(s: &str, limit: usize, u: LenUnit) -> Cut<'_> {
     let mut used = 0usize;
     let mut end = 0usize;
-    for g in grapheme_spans(s) {
+    for g in graphemes(s) {
         let n = len_in(&s[g.clone()], u);
         if used + n > limit {
             // A blind cut at `limit` lands on a boundary only if the whole clusters fill it.
@@ -2128,8 +2193,8 @@ fn show_load_problems(ctx: &egui::Context) {
 }
 
 fn load_opts() -> Opts {
-    // A screenshot run shows the defaults, not the user's settings.
-    if shot_mode() {
+    // A screenshot run (or a test) shows the defaults, not the user's settings.
+    if shot_mode() || cfg!(test) {
         return Opts::default();
     }
     load_kept(&saved_path(), &KEEP_SAVED)
@@ -2139,8 +2204,9 @@ fn load_opts() -> Opts {
 static KEEP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn save_opts(o: &Opts) {
-    // A screenshot run never writes the user's settings, nor is a broken file written over.
-    if shot_mode() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
+    // A screenshot run or a test never writes the user's settings, nor is a broken file written
+    // over.
+    if shot_mode() || cfg!(test) || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
@@ -2210,6 +2276,15 @@ fn glyph(c: char, odd: Option<Odd>) -> Glyph {
 
 // ---------- state ----------
 
+/// The visible characters of the analysed text, for the length tab.
+struct Graphs {
+    text: String,
+    spans: Vec<std::ops::Range<usize>>,
+    /// Indices into `spans` of the characters made of several code points.
+    multi: Vec<usize>,
+    /// Code points that take a UTF-16 surrogate pair.
+    astral: usize,
+}
 
 pub struct State {
     o: Opts,
@@ -2240,11 +2315,18 @@ pub struct State {
     name_res: Option<(String, Arc<Vec<(char, String)>>)>,
     focus_name: bool,
     /// Grapheme ranges of the analysed text (by analysis generation).
-    gr_cache: Option<(u64, Arc<(String, Vec<std::ops::Range<usize>>)>)>,
+    gr_cache: Option<(u64, Arc<Graphs>)>,
+    /// The "cut to a limit" result for (analysis generation, limit, unit): (byte end of the safe
+    /// part, was cut, a blind cut breaks a character, the safe part's four lengths).
+    cut_cache: Option<((u64, usize, LenUnit), (usize, bool, bool, [usize; 4]))>,
+    /// The comparison of the look-alike tab for (analysis generation, other text).
+    cmp_cache: Option<(u64, String, Same, Vec<(usize, Option<char>, Option<char>)>)>,
+    /// The Vietnamese tab's output length for its cache: (chars, bytes).
+    vn_len: (usize, usize),
     /// Only list visible characters made of several code points.
     only_multi: bool,
     /// Look-alike report and skeleton of the analysed text.
-    conf_cache: Option<(u64, Arc<(Vec<WordFlag>, String)>)>,
+    conf_cache: Option<(u64, Arc<(Vec<WordFlag>, String, String)>)>,
     /// The text compared with the input on the look-alike tab.
     cmp_b: String,
     /// When the options last changed without being written yet (debounced save).
@@ -2278,6 +2360,9 @@ impl Default for State {
             name_res: None,
             focus_name: false,
             gr_cache: None,
+            cut_cache: None,
+            cmp_cache: None,
+            vn_len: (0, 0),
             only_multi: false,
             conf_cache: None,
             cmp_b: String::new(),
@@ -2316,6 +2401,13 @@ impl State {
         if let Some(a) = self.job.poll(self.gen) {
             self.an = Some(Arc::new(a));
             self.an_gen = self.gen;
+        }
+        // The worker died on this text: keep what was shown (or an empty analysis) instead of
+        // starting it again on every frame, and say so.
+        if self.job.take_failed() == Some(self.gen) {
+            self.an.get_or_insert_with(|| Arc::new(analyze("")));
+            self.an_gen = self.gen;
+            kit::toast(ctx, kit::Kind::Error, t("Không phân tích được văn bản này"));
         }
         if self.an_gen == self.gen {
             return;
@@ -2742,11 +2834,12 @@ impl State {
                 VnOut::Plain => strip_diacritics(&self.input, self.o.dd),
                 VnOut::Slug => slug(&self.input),
             };
+            self.vn_len = (out.chars().count(), out.len());
             self.vn_cache = Some((self.gen, self.o.vn, self.o.dd, Arc::new(out)));
         }
         let out = self.vn_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default();
-        let same = *out == self.input;
-        let info = tf(format!("{} ký tự · {} byte{}", out.chars().count(), out.len(), if same { t(" · giống bản gốc") } else { "" }));
+        let same = out.len() == self.input.len() && *out == self.input;
+        let info = tf(format!("{} ký tự · {} byte{}", self.vn_len.0, self.vn_len.1, if same { t(" · giống bản gốc") } else { "" }));
         let mut use_it = false;
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2974,10 +3067,13 @@ impl State {
         if self.gr_cache.as_ref().is_none_or(|c| c.0 != self.an_gen) {
             let text: String = a.chars.iter().collect();
             let spans = grapheme_spans(&text);
-            self.gr_cache = Some((self.an_gen, Arc::new((text, spans))));
+            let multi: Vec<usize> = spans.iter().enumerate().filter(|(_, r)| text[(*r).clone()].chars().nth(1).is_some()).map(|(i, _)| i).collect();
+            let astral = a.chars.iter().filter(|c| c.len_utf16() == 2).count();
+            self.gr_cache = Some((self.an_gen, Arc::new(Graphs { text, spans, multi, astral })));
+            self.cut_cache = None;
         }
         let Some(gc) = self.gr_cache.as_ref().map(|c| c.1.clone()) else { return };
-        let (text, spans) = (&gc.0, &gc.1);
+        let (text, spans) = (&gc.text, &gc.spans);
         let s = &a.stats;
         card(ui, p, t("Bốn cách đếm độ dài"), |ui| {
             let rows: [(&str, usize, &str); 4] = [
@@ -2994,8 +3090,7 @@ impl State {
                     ui.end_row();
                 }
             });
-            let multi = spans.iter().filter(|r| text[(*r).clone()].chars().count() > 1).count();
-            let astral = a.chars.iter().filter(|c| c.len_utf16() == 2).count();
+            let (multi, astral) = (gc.multi.len(), gc.astral);
             if multi > 0 || astral > 0 {
                 ui.add_space(4.0);
                 ui.label(RichText::new(tf(format!("{multi} ký tự hiển thị ghép từ nhiều điểm mã · {astral} điểm mã cần cặp UTF-16 (emoji, chữ hiếm)"))).size(12.0).color(kit::warn_text(p)));
@@ -3009,21 +3104,30 @@ impl State {
                 ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.o.cut_limit).range(0..=1_000_000).speed(1.0));
                 kit::seg(ui, p, &mut self.o.cut_unit, &[(LenUnit::Graphemes, t("ký tự hiển thị")), (LenUnit::Chars, t("điểm mã")), (LenUnit::Utf16, "UTF-16"), (LenUnit::Utf8, t("byte UTF-8"))]);
             });
-            let cut = cut_to(text, self.o.cut_limit, self.o.cut_unit);
+            // Measured once per text, limit and unit, not on every frame (a long text that fits
+            // was walked to its end each frame).
+            let key = (self.an_gen, self.o.cut_limit, self.o.cut_unit);
+            if self.cut_cache.as_ref().is_none_or(|c| c.0 != key) {
+                let c = cut_to(text, self.o.cut_limit, self.o.cut_unit);
+                let safe = c.safe;
+                let lens = [grapheme_count(safe), safe.chars().count(), len_in(safe, LenUnit::Utf16), safe.len()];
+                self.cut_cache = Some((key, (safe.len(), c.cut, c.naive_breaks, lens)));
+            }
+            let Some((_, (end, is_cut, naive, lens))) = self.cut_cache else { return };
             ui.add_space(4.0);
-            if !cut.cut {
+            if !is_cut {
                 notice(ui, p, "ok", t("Văn bản đã nằm trong giới hạn, không cần cắt."), kit::GREEN);
                 return;
             }
-            if cut.naive_breaks {
+            if naive {
                 notice(ui, p, "alert", t("Cắt thẳng ở đúng giới hạn sẽ làm vỡ một ký tự (tách dấu khỏi chữ, tách emoji ghép hoặc cắt giữa chuỗi byte). Bản dưới đây dừng trước ký tự đó."), AMBER);
             } else {
                 notice(ui, p, "ok", t("Giới hạn rơi đúng ranh giới ký tự: cắt thẳng cũng an toàn."), kit::GREEN);
             }
             ui.add_space(4.0);
-            let safe = cut.safe;
+            let safe = &text[..end.min(text.len())];
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tf(format!("{} ký tự hiển thị · {} điểm mã · {} UTF-16 · {} byte", grapheme_count(safe), safe.chars().count(), len_in(safe, LenUnit::Utf16), safe.len()))).size(12.0).color(p.fg3));
+                ui.label(RichText::new(tf(format!("{} ký tự hiển thị · {} điểm mã · {} UTF-16 · {} byte", lens[0], lens[1], lens[2], lens[3]))).size(12.0).color(p.fg3));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép bản cắt")).clicked() {
                         ui.ctx().copy_text(safe.to_string());
@@ -3041,8 +3145,10 @@ impl State {
         card(ui, p, &tf(format!("Từng ký tự hiển thị ({})", spans.len())), |ui| {
             ui.checkbox(&mut self.only_multi, t("Chỉ ký tự ghép từ nhiều điểm mã"));
             ui.add_space(4.0);
-            let rows: Vec<(usize, std::ops::Range<usize>)> = spans.iter().cloned().enumerate().filter(|(_, r)| !self.only_multi || text[r.clone()].chars().count() > 1).collect();
-            if rows.is_empty() {
+            // Indices into `spans`, from the cache: no per-frame copy of every span.
+            let count = if self.only_multi { gc.multi.len() } else { spans.len() };
+            let span_at = |k: usize| if self.only_multi { gc.multi[k] } else { k };
+            if count == 0 {
                 ui.label(RichText::new(t("Không có ký tự ghép nào: mỗi ký tự hiển thị là một điểm mã.")).size(12.0).color(kit::ok_text(p)));
                 return;
             }
@@ -3055,10 +3161,11 @@ impl State {
             }
             ui.painter().text(egui::pos2(hr.left() + 296.0, hr.center().y), egui::Align2::LEFT_CENTER, t("Mã"), font.clone(), p.fg2);
             ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, p.border));
-            egui::ScrollArea::vertical().id_salt("tb-uni-graphemes").max_height(360.0).auto_shrink([false, true]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt("tb-uni-graphemes").max_height(360.0).auto_shrink([false, true]).show_rows(ui, ROW_H, count, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, r) in &rows[range] {
-                    let g = &text[r.clone()];
+                for k in range {
+                    let i = &span_at(k);
+                    let g = &text[spans[*i].clone()];
                     let cps: Vec<char> = g.chars().collect();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
                     if !ui.is_rect_visible(rect) {
@@ -3123,10 +3230,10 @@ impl State {
             let text: String = a.chars.iter().collect();
             let flags = confusable_words(&text);
             let sk = skeleton(&text);
-            self.conf_cache = Some((self.an_gen, Arc::new((flags, sk))));
+            self.conf_cache = Some((self.an_gen, Arc::new((flags, sk, text))));
         }
         let Some(cc) = self.conf_cache.as_ref().map(|c| c.1.clone()) else { return };
-        let (flags, sk) = (&cc.0, &cc.1);
+        let (flags, sk, text) = (&cc.0, &cc.1, &cc.2);
         if flags.is_empty() {
             notice(ui, p, "ok", t("Không thấy chữ giả Latin, từ trộn nhiều hệ chữ hay ký tự ẩn trong từ."), kit::GREEN);
         } else {
@@ -3180,14 +3287,17 @@ impl State {
             if self.cmp_b.is_empty() {
                 return;
             }
-            let text: String = a.chars.iter().collect();
+            // Skeletons of both texts once per change, not on every frame.
+            if self.cmp_cache.as_ref().is_none_or(|c| c.0 != self.an_gen || c.1 != self.cmp_b) {
+                self.cmp_cache = Some((self.an_gen, self.cmp_b.clone(), compare(text, &self.cmp_b), char_diffs(text, &self.cmp_b, 30)));
+            }
+            let Some((same, diffs)) = self.cmp_cache.as_ref().map(|c| (c.2, c.3.clone())) else { return };
             ui.add_space(4.0);
-            match compare(&text, &self.cmp_b) {
+            match same {
                 Same::Identical => notice(ui, p, "ok", t("Giống hệt nhau, từng điểm mã."), kit::GREEN),
                 Same::Confusable => notice(ui, p, "alert", t("Trông giống nhau nhưng KHÁC mã: một bên có chữ giả hoặc ký tự ẩn."), kit::RED),
                 Same::Different => notice(ui, p, "info", t("Khác nhau thấy rõ."), p.fg2),
             }
-            let diffs = char_diffs(&text, &self.cmp_b, 30);
             if !diffs.is_empty() && diffs.len() < 30 {
                 ui.add_space(4.0);
                 egui::Grid::new("tb-uni-cmp-diff").striped(true).num_columns(3).spacing(egui::vec2(16.0, 4.0)).show(ui, |ui| {
@@ -3661,6 +3771,53 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         // Polling with nothing running is harmless.
         assert_eq!(n.poll(19), None);
+    }
+
+    #[test]
+    fn a_panicking_job_frees_the_worker() {
+        let mut n: Newest<u64> = Newest::new();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        assert!(n.start(3, || -> u64 { panic!("boom") }, move || tx.send(()).unwrap()));
+        rx.recv().unwrap();
+        assert_eq!(n.poll(3), None);
+        assert!(!n.running());
+        assert_eq!(n.take_failed(), Some(3));
+        assert_eq!(n.take_failed(), None);
+        // The next job runs normally.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        assert!(n.start(4, || 40, move || tx.send(()).unwrap()));
+        rx.recv().unwrap();
+        assert_eq!(n.poll(4), Some(40));
+    }
+
+    #[test]
+    fn graphemes_follow_more_rules() {
+        // Decomposed Hangul jamo make one syllable each; a precomposed syllable is one.
+        assert_eq!(grapheme_count("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"), 2);
+        assert_eq!(grapheme_count("한글"), 2);
+        // A joiner glues emoji, not letters; a mark after a line break stands alone.
+        assert_eq!(grapheme_count("a\u{200D}b"), 2);
+        assert_eq!(grapheme_count("\u{2764}\u{FE0F}\u{200D}\u{1F525}"), 1);
+        assert_eq!(grapheme_count("\n\u{301}"), 2);
+        // Lazy: the spans iterator and the count agree.
+        let s = "👨\u{200D}👩\u{200D}👧🇻🇳🇺🇸🇻\u{1100}\u{1161}x\r\n";
+        assert_eq!(graphemes(s).count(), grapheme_count(s));
+        assert_eq!(graphemes(s).map(|r| r.len()).sum::<usize>(), s.len());
+    }
+
+    #[test]
+    fn long_runs_of_marks_normalize_quickly() {
+        // Alternating classes 230 / 220: the old insertion sort was quadratic on this.
+        let s: String = std::iter::once('a').chain((0..200_000).map(|i| if i % 2 == 0 { '\u{301}' } else { '\u{323}' })).collect();
+        let t0 = std::time::Instant::now();
+        let d = to_nfd(&s);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let cs: Vec<char> = d.chars().collect();
+        // Canonical order: every 220 before every 230, each class in its original order.
+        assert!(cs[1..100_001].iter().all(|&c| c == '\u{323}'));
+        assert!(cs[100_001..].iter().all(|&c| c == '\u{301}'));
+        // a + dot below composes to ạ; nothing composes with ạ after that.
+        assert_eq!(to_nfc(&s).chars().count(), s.chars().count() - 1);
     }
 
     use super::*;
