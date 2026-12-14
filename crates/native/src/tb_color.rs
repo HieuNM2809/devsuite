@@ -156,15 +156,7 @@ fn from_linear(c: f64) -> f64 {
 
 /// sRGB to OKLab (Björn Ottosson's matrices).
 pub fn rgb_to_oklab(c: Rgba) -> (f64, f64, f64) {
-    let (r, g, b) = (to_linear(c.r), to_linear(c.g), to_linear(c.b));
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
-    (
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
-    )
+    linear_to_oklab((to_linear(c.r), to_linear(c.g), to_linear(c.b)))
 }
 
 /// OKLab to linear sRGB (not clamped: may be outside 0..1).
@@ -187,24 +179,74 @@ pub fn rgb_to_oklch(c: Rgba) -> (f64, f64, f64) {
     (l, if ch < 1e-6 { 0.0 } else { ch }, h)
 }
 
-/// OKLCH to sRGB. Colours outside sRGB keep their lightness and hue and lose chroma until they fit
-/// (CSS Color 4 style gamut mapping, by bisection).
+/// Linear sRGB to OKLab.
+fn linear_to_oklab((r, g, b): (f64, f64, f64)) -> (f64, f64, f64) {
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// OKLCH to sRGB. Colours outside sRGB keep their lightness and hue and lose chroma until they fit,
+/// by the CSS Color 4 gamut-mapping algorithm: a colour whose clipped version is less than a just
+/// noticeable difference (ΔEOK 0.02) away is clipped, so a colour that lies on the sRGB edge
+/// (pure blue written as oklch() with rounded numbers) comes back as itself, not a greyer one.
 pub fn oklch_to_rgba(l: f64, c: f64, h: f64, alpha: f64) -> Rgba {
+    const JND: f64 = 0.02;
+    const EPS: f64 = 0.0001;
     let l = clamp01(l);
     let c = c.max(0.0);
     let (cs, sn) = (h.to_radians().cos(), h.to_radians().sin());
     let lin = |c: f64| oklab_to_linear(l, c * cs, c * sn);
     let fits = |(r, g, b): (f64, f64, f64)| [r, g, b].iter().all(|x| (-1e-7..=1.0 + 1e-7).contains(x));
-    let mut rgb = lin(c);
-    if !fits(rgb) {
-        let (mut lo, mut hi) = (0.0, c);
-        for _ in 0..30 {
-            let mid = (lo + hi) / 2.0;
-            if fits(lin(mid)) { lo = mid } else { hi = mid }
-        }
-        rgb = lin(lo);
+    let clip = |(r, g, b): (f64, f64, f64)| (clamp01(r), clamp01(g), clamp01(b));
+    // ΔEOK of the colour with chroma `ch` and its clipped version.
+    let de = |ch: f64, clipped: (f64, f64, f64)| {
+        let (l2, a2, b2) = linear_to_oklab(clipped);
+        ((l - l2).powi(2) + (ch * cs - a2).powi(2) + (ch * sn - b2).powi(2)).sqrt()
+    };
+    let out = |rgb: (f64, f64, f64)| Rgba::new(from_linear(clamp01(rgb.0)), from_linear(clamp01(rgb.1)), from_linear(clamp01(rgb.2)), alpha);
+    // CSS Color 4: lightness at either end is white or black whatever the chroma.
+    if l >= 1.0 {
+        return WHITE.with_alpha(alpha);
     }
-    Rgba::new(from_linear(clamp01(rgb.0)), from_linear(clamp01(rgb.1)), from_linear(clamp01(rgb.2)), alpha)
+    if l <= 0.0 {
+        return BLACK.with_alpha(alpha);
+    }
+    let origin = lin(c);
+    if fits(origin) {
+        return out(origin);
+    }
+    let mut clipped = clip(origin);
+    if de(c, clipped) < JND {
+        return out(clipped);
+    }
+    let (mut lo, mut hi, mut lo_in_gamut) = (0.0, c, true);
+    while hi - lo > EPS {
+        let mid = (lo + hi) / 2.0;
+        let cur = lin(mid);
+        if lo_in_gamut && fits(cur) {
+            lo = mid;
+            continue;
+        }
+        clipped = clip(cur);
+        let e = de(mid, clipped);
+        if e < JND {
+            if JND - e < EPS {
+                return out(clipped);
+            }
+            lo_in_gamut = false;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Still in gamut at `lo`: that colour itself (the last clip may be of an older, wider chroma).
+    if lo_in_gamut { out(lin(lo)) } else { out(clipped) }
 }
 
 /// The CSS named colours (CSS Color 4), plus their hex value.
@@ -431,7 +473,12 @@ pub fn num(x: f64, dp: usize) -> String {
 
 /// A hue rounded for display: 359.96 shows as 0, not 360.
 fn hue_str(h: f64) -> String {
-    let s = num(norm_hue(h), 1);
+    hue_str_dp(h, 1)
+}
+
+/// A hue with at most `dp` decimals, never "360".
+fn hue_str_dp(h: f64, dp: usize) -> String {
+    let s = num(norm_hue(h), dp);
     if s == "360" { "0".into() } else { s }
 }
 
@@ -472,7 +519,7 @@ pub fn fmt_hsv(c: Rgba) -> String {
 pub fn fmt_oklch(c: Rgba) -> String {
     let q = c.quantized();
     let (l, ch, h) = rgb_to_oklch(q);
-    let body = format!("{}% {} {}", num(l * 100.0, 2), num(ch, 4), num(norm_hue(h), 2));
+    let body = format!("{}% {} {}", num(l * 100.0, 2), num(ch, 5), hue_str_dp(h, 2));
     if q.a < 1.0 { format!("oklch({body} / {})", alpha_str(q.a)) } else { format!("oklch({body})") }
 }
 
@@ -1908,8 +1955,13 @@ impl State {
                 }
             });
         }
-        if aa.is_none() && aaa.is_none() {
+        // AA has no suggestion when it already passes; AAA may be out of reach on a mid-grey background.
+        if aaa.is_none() && ratio >= 4.5 {
+            ui.label(small(t("Đã đạt AA. Không có màu chữ cùng sắc độ nào đạt AAA (7:1) trên nền này."), p));
+        } else if aa.is_none() && aaa.is_none() {
             ui.label(small(t("Không tìm được màu chữ đạt chuẩn trên nền này"), p));
+        } else if aaa.is_none() {
+            ui.label(small(t("Không có màu chữ cùng sắc độ nào đạt AAA (7:1) trên nền này."), p));
         }
         if let Some(s) = apply {
             self.fg = s;
@@ -2734,7 +2786,7 @@ mod tests {
         assert_eq!(fmt_hsv(rgb(0, 0, 255)), "hsv(240, 100%, 100%)");
         assert_eq!(fmt_hsl(rgb(255, 0, 0).with_alpha(0.5)), "hsla(0, 100%, 50%, 0.502)");
         assert_eq!(fmt_oklch(WHITE), "oklch(100% 0 0)");
-        assert_eq!(fmt_oklch(rgb(255, 0, 0)), "oklch(62.8% 0.2577 29.23)");
+        assert_eq!(fmt_oklch(rgb(255, 0, 0)), "oklch(62.8% 0.25768 29.23)");
         assert_eq!(num(-0.0001, 2), "0");
         assert_eq!(num(12.50, 2), "12.5");
     }
@@ -2788,7 +2840,17 @@ mod tests {
         // Out of gamut: lightness and hue kept, chroma reduced into sRGB.
         let o = oklch_to_rgba(0.7, 0.4, 150.0, 1.0);
         let (l, _, h) = rgb_to_oklch(o);
-        assert!(close(l, 0.7, 0.01) && close(h, 150.0, 2.0), "{o:?}");
+        assert!(close(l, 0.7, 0.02) && close(h, 150.0, 4.0), "{o:?}");
+        // Colours on the sRGB edge written with rounded oklch() numbers come back as themselves.
+        for c in [rgb(0, 0, 255), rgb(0, 255, 0), rgb(255, 0, 255), rgb(255, 255, 0)] {
+            assert!(near_u8(parse(&fmt_oklch(c)).unwrap(), c, 1), "{}", fmt_oklch(c));
+        }
+        // Lightness at the ends is white / black even with chroma; alpha is kept.
+        assert_eq!(oklch_to_rgba(1.0, 0.3, 40.0, 0.5).to_u8(), [255, 255, 255, 128]);
+        assert_eq!(oklch_to_rgba(0.0, 0.3, 40.0, 1.0).to_u8(), [0, 0, 0, 255]);
+        // Never NaN on silly input.
+        let z = oklch_to_rgba(0.5, 50.0, -720.0, 1.0);
+        assert!([z.r, z.g, z.b].iter().all(|x| x.is_finite()));
         // The picker keeps its hue on greys.
         let prev = Hsva { h: 200.0, s: 0.5, v: 0.5, a: 1.0 };
         assert_eq!(Hsva::from_rgba(rgb(128, 128, 128), Some(prev)).h, 200.0);
