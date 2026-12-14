@@ -41,6 +41,8 @@ const POLL: Duration = Duration::from_millis(400);
 /// The filter reads the file in spans of at most this many bytes.
 const FILTER_SPAN: u64 = 16 << 20;
 const MAX_COPY_LINES: usize = 200_000;
+/// Copying stops after this much text (200 000 long lines would not fit in memory).
+const MAX_COPY_BYTES: usize = 32 << 20;
 const MAX_RECENT: usize = 12;
 /// Open tabs at most; opening one more closes the oldest one in the background.
 const MAX_TABS: usize = 12;
@@ -342,6 +344,12 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 continue;
             }
         };
+        // The file is back (it could not be opened before): drop the error even when nothing
+        // else changed, or the page would keep showing it.
+        if sh.index.read().unwrap().error.is_some() {
+            sh.index.write().unwrap().error = None;
+            ctx.request_repaint();
+        }
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let head = read_at(&mut f, 0, len.min(4096)).unwrap_or_default();
         let scanned = sh.index.read().unwrap().scanned;
@@ -881,11 +889,53 @@ pub struct FilterSpec {
     /// the last stamped line before it).
     pub from: Option<Ts>,
     pub to: Option<Ts>,
+    /// Lines shown around every match (like `grep -C`), so a hit inside a stack trace comes
+    /// with the lines above and below it. Not a filter by itself.
+    pub context: u64,
 }
 
 impl Default for FilterSpec {
     fn default() -> Self {
-        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5], from: None, to: None }
+        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5], from: None, to: None, context: 0 }
+    }
+}
+
+/// The context choices offered (lines before and after every match).
+const CONTEXT_STEPS: [u64; 6] = [0, 1, 2, 3, 5, 10];
+
+/// Adds context lines around the matches of lines tested in order: each tested line goes through
+/// `feed`, which pushes the lines to show (the `n` lines before a match that are not shown yet,
+/// the match, then up to `n` lines after it) in ascending order, each once.
+pub struct Context {
+    n: u64,
+    /// The last line pushed.
+    last: Option<u64>,
+    /// Lines still to push after the last match.
+    after: u64,
+}
+
+impl Context {
+    pub fn new(n: u64) -> Context {
+        Context { n, last: None, after: 0 }
+    }
+
+    pub fn feed(&mut self, line: u64, hit: bool, out: &mut Vec<u64>) {
+        if hit {
+            let from = line.saturating_sub(self.n);
+            let from = self.last.map_or(from, |l| from.max(l + 1));
+            out.extend(from..=line);
+            self.last = Some(line);
+            self.after = self.n;
+        } else if self.after > 0 {
+            self.after -= 1;
+            out.push(line);
+            self.last = Some(line);
+        }
+    }
+
+    /// The next line is shown as context whatever it holds.
+    pub fn wants_next(&self) -> bool {
+        self.after > 0
     }
 }
 
@@ -905,6 +955,8 @@ pub struct Matcher {
     from: Option<Ts>,
     to: Option<Ts>,
     last_ts: Option<Ts>,
+    /// Context lines around every match (used by the filter worker, not by `test`).
+    context: u64,
 }
 
 impl Matcher {
@@ -915,7 +967,7 @@ impl Matcher {
             let pat = if spec.regex { spec.query.clone() } else { regex::escape(&spec.query) };
             Some(RegexBuilder::new(&pat).case_insensitive(!spec.case).size_limit(8 << 20).build().map_err(|e| e.to_string())?)
         };
-        Ok(Matcher { re, levels: spec.levels, last: None, from: spec.from, to: spec.to, last_ts: None })
+        Ok(Matcher { re, levels: spec.levels, last: None, from: spec.from, to: spec.to, last_ts: None, context: spec.context })
     }
 
     pub fn test(&mut self, line: &str) -> bool {
@@ -958,10 +1010,17 @@ pub fn filter_lines(lines: &[&str], spec: &FilterSpec) -> Result<Vec<u64>, Strin
 
 #[derive(Default)]
 struct FilterOut {
-    /// Matching complete lines, ascending.
+    /// Shown complete lines (the matches and their context lines), ascending.
     matches: Vec<u64>,
-    /// The last line, still without a line break, when it matches.
+    /// The matching complete lines when context lines are shown too (else `matches` holds
+    /// exactly the matches and this stays empty).
+    hits: Vec<u64>,
+    /// Context lines are shown: `hits` is in use.
+    with_context: bool,
+    /// The last line, still without a line break, when it is shown.
     tail: Option<u64>,
+    /// The shown last line matches (it is not only context).
+    tail_hit: bool,
     /// Lines tested so far.
     done: u64,
     /// The index generation these results belong to.
@@ -988,6 +1047,26 @@ impl FilterOut {
     fn contains(&self, line: u64) -> bool {
         self.tail == Some(line) || self.matches.binary_search(&line).is_ok()
     }
+
+    /// The matching complete lines (without context lines).
+    fn hit_lines(&self) -> &[u64] {
+        if self.with_context { &self.hits } else { &self.matches }
+    }
+
+    /// Matching lines, the unfinished last one included.
+    fn hit_count(&self) -> u64 {
+        self.hit_lines().len() as u64 + (self.tail.is_some() && self.tail_hit) as u64
+    }
+
+    /// `line` matches (it is not only shown as context).
+    fn is_hit(&self, line: u64) -> bool {
+        (self.tail == Some(line) && self.tail_hit) || self.hit_lines().binary_search(&line).is_ok()
+    }
+
+    /// Every matching line, ascending (for stepping from match to match).
+    fn all_hits(&self) -> Vec<u64> {
+        self.hit_lines().iter().copied().chain(self.tail.filter(|_| self.tail_hit)).collect()
+    }
 }
 
 struct FilterJob {
@@ -1008,6 +1087,8 @@ impl Drop for FilterJob {
 
 fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<AtomicBool>, out: Arc<Mutex<FilterOut>>, ctx: egui::Context) {
     let fresh = m.clone();
+    let new_cx = || (fresh.context > 0).then(|| Context::new(fresh.context));
+    let mut cx = new_cx();
     let mut generation = u64::MAX;
     let mut next = 0u64;
     let mut file: Option<File> = None;
@@ -1022,8 +1103,9 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
                 generation = ix.generation;
                 next = 0;
                 m = fresh.clone();
+                cx = new_cx();
                 file = File::open(&path).ok();
-                *out.lock().unwrap() = FilterOut { generation, ..Default::default() };
+                *out.lock().unwrap() = FilterOut { generation, with_context: cx.is_some(), ..Default::default() };
             }
             let complete = ix.complete();
             let mut end = (next + 50_000).min(complete);
@@ -1044,28 +1126,40 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         };
         if offs.len() >= 2 {
             let (s, e) = (offs[0], *offs.last().unwrap());
+            // The matches, and (with context) the lines to show.
             let mut found = Vec::new();
+            let mut shown = Vec::new();
+            let mut take = |line: u64, hit: bool| {
+                if hit {
+                    found.push(line);
+                }
+                if let Some(c) = cx.as_mut() {
+                    c.feed(line, hit, &mut shown);
+                }
+            };
             if e - s <= FILTER_SPAN {
                 let bytes = read_at(f, s, e - s).unwrap_or_default();
                 for (k, w) in offs.windows(2).enumerate() {
                     let a = ((w[0] - s) as usize).min(bytes.len());
                     let b = ((w[1] - s) as usize).min(bytes.len()).min(a + MAX_LINE_READ as usize);
                     let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
-                    if m.test(&decode(&bytes[a..b], enc)) {
-                        found.push(next + k as u64);
-                    }
+                    take(next + k as u64, m.test(&decode(&bytes[a..b], enc)));
                 }
             } else {
                 // One huge line.
                 let (text, _) = read_range(f, enc, (s, e));
-                if m.test(&text) {
-                    found.push(next);
-                }
+                take(next, m.test(&text));
             }
             next += offs.len() as u64 - 1;
             let mut o = out.lock().unwrap();
-            o.matches.extend(found);
+            if cx.is_some() {
+                o.hits.extend(found);
+                o.matches.extend(shown);
+            } else {
+                o.matches.extend(found);
+            }
             o.tail = None;
+            o.tail_hit = false;
             o.done = next;
             drop(o);
             if last_paint.elapsed() > Duration::from_millis(150) {
@@ -1074,11 +1168,17 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             }
             continue;
         }
-        // Caught up: test the unfinished last line without making it final.
-        let tail_hit = tail.filter(|_| !indexing).and_then(|(line, r)| m.peek(&read_range(f, enc, r).0).then_some(line));
+        // Caught up: test the unfinished last line without making it final. It is shown when it
+        // matches, or as context after the last match.
+        let tail_state = tail.filter(|_| !indexing).and_then(|(line, r)| {
+            let hit = m.peek(&read_range(f, enc, r).0);
+            (hit || cx.as_ref().is_some_and(|c| c.wants_next())).then_some((line, hit))
+        });
+        let (tail_line, tail_hit) = (tail_state.map(|t| t.0), tail_state.is_some_and(|t| t.1));
         let mut o = out.lock().unwrap();
-        let changed = o.tail != tail_hit || o.caught_up == indexing;
-        o.tail = tail_hit;
+        let changed = o.tail != tail_line || o.tail_hit != tail_hit || o.caught_up == indexing;
+        o.tail = tail_line;
+        o.tail_hit = tail_hit;
         o.caught_up = !indexing;
         drop(o);
         if changed {
@@ -1219,6 +1319,9 @@ struct Saved {
     /// Bookmarked lines (0-based) per file path, most recently used file first.
     #[serde(default)]
     marks: Vec<(String, Vec<u64>)>,
+    /// Context lines around the filter matches.
+    #[serde(default)]
+    context: u64,
 }
 
 /// A highlight rule: every match of `pattern` (a regex, case-insensitive) gets `color` behind it.
@@ -1312,7 +1415,20 @@ fn sample_rules() -> Vec<HlRule> {
 /// Writes the lines at `ranges` of `src` to `dest`, one per line ending in "\n": UTF-8 lines are
 /// copied as they are, UTF-16 lines are written as UTF-8. Whole lines, however long. Stops early
 /// (with an error) when `cancel` is set.
+/// The lines go to a temporary file beside `dest` that replaces it only once complete: a failed
+/// or cancelled export leaves no half file, and an existing `dest` stays as it was.
 pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".part");
+    let tmp = dest.with_file_name(name);
+    let res = write_lines(src, enc, ranges, &tmp, cancel).and_then(|n| std::fs::rename(&tmp, dest).map(|_| n));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
     use std::io::Write;
     let mut f = File::open(src)?;
     let mut out = std::io::BufWriter::new(File::create(dest)?);
@@ -1333,7 +1449,7 @@ pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, ca
         }
         out.write_all(b"\n")?;
     }
-    out.flush()?;
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(ranges.len())
 }
 
@@ -1374,6 +1490,11 @@ fn fmt_count(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Lines added since `base` (none while it is not known, or after the file shrank).
+fn new_lines(base: Option<u64>, now: u64) -> u64 {
+    base.map_or(0, |b| now.saturating_sub(b))
 }
 
 /// A typed line number ("1,234" or " 1234 ") as a 0-based line.
@@ -1420,6 +1541,9 @@ struct Doc {
     marks_gen: u64,
     /// The level histogram worker, while the histogram is shown.
     hist: Option<HistJob>,
+    /// Lines in the file when the view last followed it (or first finished reading it): the
+    /// lines past that are new to the user.
+    base_lines: Option<u64>,
 }
 
 impl Drop for Doc {
@@ -1454,6 +1578,7 @@ impl Doc {
             marks,
             marks_gen: 0,
             hist: None,
+            base_lines: None,
         }
     }
 
@@ -1548,8 +1673,9 @@ impl Doc {
         }
     }
 
-    /// The text of the selected lines (only the shown ones when filtering), and how many.
-    fn selected_text(&mut self, only: bool) -> Option<(String, usize)> {
+    /// The text of the selected lines (only the shown ones when filtering), how many, and
+    /// whether the copy was cut short (`MAX_COPY_LINES` or `MAX_COPY_BYTES`).
+    fn selected_text(&mut self, only: bool) -> Option<(String, usize, bool)> {
         let (a, b) = self.sel?;
         let (a, b) = (a.min(b), a.max(b));
         let shared = self.shared.clone();
@@ -1570,8 +1696,22 @@ impl Doc {
             return None;
         }
         let mut f = File::open(&self.path).ok()?;
-        let text: Vec<String> = lines.iter().filter_map(|&i| ix.range(i).map(|r| read_range(&mut f, ix.enc, r).0)).collect();
-        Some((text.join("\n"), lines.len()))
+        let mut cut = lines.len() >= MAX_COPY_LINES;
+        let mut text = String::new();
+        let mut n = 0;
+        for r in lines.iter().filter_map(|&i| ix.range(i)) {
+            let (line, _) = read_range(&mut f, ix.enc, r);
+            if n > 0 && text.len() + line.len() + 1 > MAX_COPY_BYTES {
+                cut = true;
+                break;
+            }
+            if n > 0 {
+                text.push('\n');
+            }
+            text.push_str(&line);
+            n += 1;
+        }
+        Some((text, n, cut))
     }
 }
 
@@ -1617,7 +1757,7 @@ impl Default for State {
             wrap: s.wrap,
             follow: false,
             highlight: s.highlight,
-            spec: FilterSpec::default(),
+            spec: FilterSpec { context: if CONTEXT_STEPS.contains(&s.context) { s.context } else { 0 }, ..Default::default() },
             filter_err: None,
             goto: String::new(),
             rules: s.rules,
@@ -1791,7 +1931,7 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open };
+        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open, context: self.spec.context };
         if let Ok(t) = serde_json::to_string_pretty(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -2133,7 +2273,7 @@ impl State {
                     self.wrap = wrap;
                     self.save();
                 }
-                if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất")).clicked() {
+                if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất (Ctrl+End). Cuộn lên hoặc di chuyển con trỏ sẽ dừng theo dõi.")).clicked() {
                     self.follow = !self.follow;
                 }
                 if chip(ui, p, t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
@@ -2156,7 +2296,7 @@ impl State {
                     }
                 });
                 crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t(
-                    "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Ctrl+Home / Ctrl+End  đầu / cuối\nCtrl+Shift+S  xuất các dòng đang hiện",
+                    "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện",
                 ));
                 if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
                     self.close_tab(self.cur);
@@ -2241,7 +2381,8 @@ impl State {
                     nav = Some(!ui.input(|i| i.modifiers.shift));
                     r.request_focus();
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                // Escape takes the focus away before the widget runs: look at lost_focus.
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.spec.query.clear();
                 }
                 if chip(ui, p, ".*", self.spec.regex, None, t("Biểu thức chính quy (regex)")).clicked() {
@@ -2275,7 +2416,7 @@ impl State {
                     if bad {
                         ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
                     }
-                    if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         txt.clear();
                     }
                     r.on_hover_text(if bad { tf(format!("Không hiểu thời điểm này.\n{tip}")) } else { tip.to_string() });
@@ -2283,6 +2424,25 @@ impl State {
                 if (!self.time_from.is_empty() || !self.time_to.is_empty()) && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
                     self.time_from.clear();
                     self.time_to.clear();
+                }
+                kit::tb_sep(ui, p);
+                let n = self.spec.context;
+                let label = if n > 0 { format!("±{n}") } else { "±".to_string() };
+                let cr = chip(ui, p, &label, n > 0, None, t("Dòng ngữ cảnh: hiện thêm vài dòng trước và sau mỗi dòng khớp (như grep -C), để thấy cả stack trace quanh lỗi"));
+                let mut picked = None;
+                egui::Popup::menu(&cr).show(|ui| {
+                    ui.set_min_width(170.0);
+                    for k in CONTEXT_STEPS {
+                        let text = if k == 0 { t("Không có ngữ cảnh").to_string() } else { tf(format!("±{k} dòng")) };
+                        if ui.selectable_label(n == k, text).clicked() {
+                            picked = Some(k);
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(k) = picked.filter(|k| *k != n) {
+                    self.spec.context = k;
+                    self.save();
                 }
                 kit::tb_sep(ui, p);
                 let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
@@ -2302,6 +2462,9 @@ impl State {
                 kit::tb_sep(ui, p);
                 let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(120.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    // The view takes the focus in this same frame: it must not see this Enter
+                    // too (it would open the JSON of the line jumped to).
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
                     match parse_line_no(&self.goto) {
                         Some(n) => {
                             if let Some(d) = self.docs.get_mut(self.cur) {
@@ -2453,7 +2616,7 @@ impl State {
         let Some(job) = doc.job.as_ref() else { return };
         let o = job.out.lock().unwrap();
         let cur = doc.sel.map(|s| s.1);
-        let all: Vec<u64> = o.matches.iter().copied().chain(o.tail).collect::<Vec<_>>();
+        let all: Vec<u64> = o.all_hits();
         let hit = if fwd {
             let i = cur.map_or(0, |c| all.partition_point(|&l| l <= c));
             all.get(i).or(all.first()).copied()
@@ -2523,7 +2686,10 @@ impl State {
         drop(ix);
         if let Some(j) = &doc.job {
             let o = j.out.lock().unwrap();
-            let mut s = tf(format!("{} dòng khớp", fmt_count(o.rows())));
+            let mut s = tf(format!("{} dòng khớp", fmt_count(o.hit_count())));
+            if o.with_context && o.rows() > o.hit_count() {
+                s += &tf(format!(" (+{} dòng ngữ cảnh)", fmt_count(o.rows() - o.hit_count())));
+            }
             if !o.caught_up && total > 0 {
                 s += &tf(format!(" (đang lọc {:.0}%)", o.done as f64 * 100.0 / total as f64));
             }
@@ -2630,6 +2796,7 @@ impl State {
             };
             let mut moved: Option<i64> = None;
             let mut jump: Option<u64> = None;
+            let mut to_end = false;
             ui.input(|i| {
                 let page = doc.shown.max(1) as i64;
                 if i.key_pressed(Key::ArrowDown) {
@@ -2649,6 +2816,7 @@ impl State {
                 }
                 if i.key_pressed(Key::End) && i.modifiers.command {
                     jump = Some(total.saturating_sub(1));
+                    to_end = true;
                 }
                 if i.key_pressed(Key::ArrowLeft) && !wrap {
                     doc.hscroll = (doc.hscroll - 40.0).max(0.0);
@@ -2671,7 +2839,8 @@ impl State {
                     _ => (l, l),
                 });
                 doc.reveal = true;
-                *follow = tr.0 + 1 >= total && jump.is_some() && *follow;
+                // Ctrl+End follows the file from there on (like less +F); any other move stops.
+                *follow = to_end;
             }
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) && total > 0 {
                 if let (Some(a), Some(b)) = (row_line(0), row_line(total - 1)) {
@@ -2685,9 +2854,10 @@ impl State {
                     }
                 }
             }
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                doc.sel = None;
-            }
+        }
+        // Escape takes the focus away before the view runs: it still clears the selection.
+        if (focused || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
+            doc.sel = None;
         }
 
         // Row layout: text (with match highlights), level colour, an expanded JSON block.
@@ -2720,7 +2890,15 @@ impl State {
                 _ => p.fg,
             };
             let dim = dim_others && fo.is_some_and(|o| l < o.done && !o.contains(l));
-            let color = if dim { p.fg3.gamma_multiply(0.8) } else { base };
+            // A context line (shown around a match, not a match itself) is a little quieter.
+            let context = fo.is_some_and(|o| o.with_context && o.contains(l) && !o.is_hit(l));
+            let color = if dim {
+                p.fg3.gamma_multiply(0.8)
+            } else if context {
+                kit::mix(base, p.fg3, 0.55)
+            } else {
+                base
+            };
             let mut job = egui::text::LayoutJob::default();
             let fmt = |c: Color32, bg: Color32| egui::TextFormat { font_id: font.clone(), color: c, background: bg, ..Default::default() };
             // Layer 0: the search matches; then the highlight rules in their order.
@@ -2801,6 +2979,8 @@ impl State {
         let mut fully = 0;
         let mut max_w: f32 = 0.0;
         painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter, rect.bottom())), 0.0, p.bg2);
+        // With context lines, a dashed line parts groups that are not next to each other (grep's "--").
+        let groups = rows_only && fo.is_some_and(|o| o.with_context);
         while r < total && y < rect.bottom() {
             if layout(&mut lays, doc, ui, r).is_none() {
                 break;
@@ -2819,6 +2999,10 @@ impl State {
                     }
                     _ => {}
                 }
+            }
+            if groups && r > 0 && row_line(r - 1).is_some_and(|prev| prev + 1 != lay.line) {
+                let sep = Stroke::new(1.0, crate::theme::border2(p));
+                painter.extend(egui::Shape::dashed_line(&[egui::pos2(rect.left() + gutter, y), egui::pos2(rect.right() - bar_w, y)], sep, 6.0, 4.0));
             }
             if let Some(lv) = lay.level {
                 painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, y + 2.0), egui::vec2(3.0, row_h - 4.0)), 1.5, lv.color(p));
@@ -2937,8 +3121,10 @@ impl State {
                 }
             }
             if let Some((_, c)) = doc.sel {
-                if doc.cache.get(&c).is_some_and(|l| l.pretty.is_some()) && ui.button(t("Sao chép JSON đã định dạng")).clicked() {
-                    menu_json = doc.cache.get(&c).and_then(|l| l.pretty.clone());
+                // Read (not only looked up in the cache): the last line is never cached.
+                let pretty = doc.line(&ix, c).pretty.clone();
+                if pretty.is_some() && ui.button(t("Sao chép JSON đã định dạng")).clicked() {
+                    menu_json = pretty;
                     ui.close();
                 }
             }
@@ -2974,14 +3160,40 @@ impl State {
                 painter.hline(track.x_range(), my, Stroke::new(2.0, p.accent));
             }
         }
+        // New lines below while not following: a pill that jumps there and follows again.
+        let now_lines = ix.lines();
+        let base = match doc.base_lines {
+            _ if *follow => Some(now_lines),
+            None if !ix.indexing => Some(now_lines),
+            Some(b) => Some(b.min(now_lines)),
+            None => None,
+        };
+        doc.base_lines = base;
+        let fresh = new_lines(base, now_lines);
+        if fresh > 0 {
+            let label = tf(format!("{} dòng mới", fmt_count(fresh)));
+            let font = FontId::proportional(12.5);
+            let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg).size().x);
+            let pill = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 26.0), Vec2::new(tw + 40.0, 30.0));
+            let presp = ui.interact(pill, id.with("new-lines"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let (h, _) = kit::anim(ui, &presp);
+            painter.rect(pill, 15.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(pill.left() + 16.0, pill.center().y), Vec2::splat(14.0)), "arrow-down", 14.0, p.accent);
+            painter.text(egui::pos2(pill.left() + 28.0, pill.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+            if presp.on_hover_text(t("Tới cuối file và theo dõi tiếp (Ctrl+End)")).clicked() {
+                *follow = true;
+                doc.base_lines = Some(now_lines);
+                ctx.request_repaint();
+            }
+        }
         drop(guard);
         drop(ix);
 
         if copy || menu_copy || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C))) {
             match doc.selected_text(rows_only) {
-                Some((text, n)) => {
+                Some((text, n, cut)) => {
                     ctx.copy_text(text);
-                    let msg = if n >= MAX_COPY_LINES { tf(format!("Đã sao chép {} dòng (giới hạn)", fmt_count(n as u64))) } else { tf(format!("Đã sao chép {} dòng", fmt_count(n as u64))) };
+                    let msg = if cut { tf(format!("Đã sao chép {} dòng (giới hạn)", fmt_count(n as u64))) } else { tf(format!("Đã sao chép {} dòng", fmt_count(n as u64))) };
                     kit::toast(&ctx, kit::Kind::Ok, msg);
                 }
                 None => kit::toast(&ctx, kit::Kind::Info, t("Chưa chọn dòng nào")),
@@ -3508,10 +3720,94 @@ mod tests {
         let dest16 = dir.join("out16.log");
         export_lines(&src16, Enc::Utf16Le, &[(2, 12), (12, 16)], &dest16, &AtomicBool::new(false)).unwrap();
         assert_eq!(std::fs::read_to_string(&dest16).unwrap(), "Lỗi\nok\n");
-        // Cancelled before it starts: an error, not a full file.
+        // Cancelled before it starts: an error, not a full file, and the file already there is
+        // left as it was, with no temporary file beside it.
         assert!(export_lines(&src, Enc::Utf8, &ranges, &dest, &AtomicBool::new(true)).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), format!("one\n{long}\nlast\n"));
+        assert!(!dir.join("out.log.part").exists());
+        // A source that cannot be read: an error, and no file at all.
+        let none = dir.join("never.log");
+        assert!(export_lines(&dir.join("missing.log"), Enc::Utf8, &ranges, &none, &AtomicBool::new(false)).is_err());
+        assert!(!none.exists() && !dir.join("never.log.part").exists());
         // The source is never changed.
         assert!(std::fs::read_to_string(&src).unwrap().starts_with("one\r\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn context_lines_around_matches() {
+        let run = |n: u64, hits: &[u64], lines: u64| {
+            let mut c = Context::new(n);
+            let mut out = Vec::new();
+            for l in 0..lines {
+                c.feed(l, hits.contains(&l), &mut out);
+            }
+            (out, c.wants_next())
+        };
+        // Two groups; the overlapping context of 5 and 6 is shown once.
+        assert_eq!(run(2, &[5, 6, 15], 20).0, vec![3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17]);
+        // At the start of the file, and a match whose after-context runs past the end.
+        assert_eq!(run(2, &[0, 9], 10), (vec![0, 1, 2, 7, 8, 9], true));
+        // Groups that touch are not repeated.
+        assert_eq!(run(1, &[2, 4], 10).0, vec![1, 2, 3, 4, 5]);
+        // No context: only the matches.
+        assert_eq!(run(0, &[1, 3], 5), (vec![1, 3], false));
+    }
+
+    #[test]
+    fn filter_out_tells_matches_from_context() {
+        let o = FilterOut { matches: vec![0, 1, 2, 6, 7], hits: vec![1, 7], with_context: true, tail: Some(8), tail_hit: false, ..Default::default() };
+        assert_eq!(o.rows(), 6);
+        assert_eq!(o.hit_count(), 2);
+        assert!(o.is_hit(1) && o.is_hit(7) && !o.is_hit(0) && !o.is_hit(8));
+        assert!(o.contains(0) && o.contains(8));
+        assert_eq!(o.all_hits(), vec![1, 7]);
+        let o = FilterOut { tail_hit: true, ..o };
+        assert_eq!((o.hit_count(), o.all_hits()), (3, vec![1, 7, 8]));
+        // Without context the shown lines are the matches.
+        let plain = FilterOut { matches: vec![2, 5], tail: Some(9), tail_hit: true, ..Default::default() };
+        assert_eq!((plain.hit_count(), plain.all_hits()), (3, vec![2, 5, 9]));
+        assert!(plain.is_hit(5) && !plain.is_hit(3));
+    }
+
+    #[test]
+    fn new_lines_since_the_view_followed() {
+        assert_eq!(new_lines(None, 100), 0);
+        assert_eq!(new_lines(Some(90), 100), 10);
+        // The file shrank (rotated): nothing new.
+        assert_eq!(new_lines(Some(90), 10), 0);
+    }
+
+    #[test]
+    fn filter_worker_shows_context_lines() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-testctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ctx.log");
+        std::fs::write(&path, "INFO a\nERROR b\n  at x\n  at y\nINFO c\nINFO d\nINFO e\nERROR f\n").unwrap();
+        let sh = Arc::new(Shared::new(false));
+        let (p2, s2) = (path.clone(), sh.clone());
+        let ti = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let s = FilterSpec { query: "ERROR".into(), context: 1, ..Default::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Mutex::new(FilterOut::default()));
+        let (p3, s3, c3, o3) = (path.clone(), sh.clone(), cancel.clone(), out.clone());
+        let m = Matcher::new(&s).unwrap();
+        let tf_ = std::thread::spawn(move || filter_worker(p3, s3, m, c3, o3, egui::Context::default()));
+        let mut ok = false;
+        for _ in 0..200 {
+            let o = out.lock().unwrap();
+            if o.caught_up && o.matches == vec![0, 1, 2, 6, 7] && o.hits == vec![1, 7] && o.with_context && o.tail.is_none() {
+                ok = true;
+                break;
+            }
+            drop(o);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (got, hits) = { let o = out.lock().unwrap(); (o.matches.clone(), o.hits.clone()) };
+        cancel.store(true, Ordering::Relaxed);
+        sh.stop.store(true, Ordering::Relaxed);
+        assert!(ok, "shown {got:?} hits {hits:?}");
+        ti.join().unwrap();
+        tf_.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
