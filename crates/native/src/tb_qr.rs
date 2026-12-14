@@ -1479,19 +1479,36 @@ pub mod scan {
         Err(last)
     }
 
+    /// The first try's longest side: fast, and enough for a code that fills a good part of it.
+    pub const SCAN_FAST: u32 = 1600;
+    /// The longest side ever scanned: a 100-megapixel photo is not scanned at full size (that
+    /// would take gigabytes and minutes), but at this size small codes still have pixels.
+    pub const SCAN_MAX: u32 = 4000;
+
+    /// The longest sides tried, in order, for a picture whose longest side is `max`.
+    pub fn scan_sides(max: u32) -> Vec<u32> {
+        if max <= SCAN_FAST {
+            vec![max]
+        } else {
+            vec![SCAN_FAST, max.min(SCAN_MAX)]
+        }
+    }
+
     /// Reads a code from a picture; large pictures are scaled down first.
     pub fn scan_image(img: &image::DynamicImage) -> Result<String, String> {
-        let mut attempts: Vec<image::GrayImage> = Vec::new();
         let g = img.to_luma8();
         let max = g.width().max(g.height());
-        if max > 1600 {
-            let k = 1600.0 / max as f32;
-            let (w, h) = (((g.width() as f32 * k) as u32).max(1), ((g.height() as f32 * k) as u32).max(1));
-            attempts.push(image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle));
-        }
-        attempts.push(g);
-        let mut err = String::new();
-        for a in attempts {
+        let mut err = String::from("image too small");
+        for side in scan_sides(max) {
+            let resized;
+            let a = if side == max {
+                &g
+            } else {
+                let k = side as f32 / max as f32;
+                let (w, h) = (((g.width() as f32 * k) as u32).max(1), ((g.height() as f32 * k) as u32).max(1));
+                resized = image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle);
+                &resized
+            };
             match scan_gray(a.as_raw(), a.width() as usize, a.height() as usize) {
                 Ok((bytes, _)) => return Ok(String::from_utf8(bytes.clone()).unwrap_or_else(|_| bytes.iter().map(|&b| b as char).collect())),
                 Err(e) => err = e,
@@ -1527,7 +1544,7 @@ enum WifiSec {
     Open,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Wifi {
     ssid: String,
     password: String,
@@ -1961,7 +1978,7 @@ fn wifi_unescape(s: &str) -> String {
 
 /// The Wi-Fi form of a WIFI: text (the password stays empty).
 fn wifi_from_payload(payload: &str) -> Option<Wifi> {
-    let body = payload.strip_prefix("WIFI:")?;
+    let body = payload.get(..5).filter(|h| h.eq_ignore_ascii_case("WIFI:")).map(|_| &payload[5..])?;
     let mut w = Wifi::default();
     for f in wifi_fields(body) {
         if let Some(v) = f.strip_prefix("S:") {
@@ -2406,8 +2423,8 @@ pub struct State {
     logo_rx: Option<Receiver<Result<(String, image::RgbaImage), String>>>,
     logo_seq: u64,
     /// A picture being scanned, and the last scan: (file name, text or error).
-    scan_rx: Option<Receiver<(String, Result<String, String>)>>,
-    scanned: Option<(String, Result<String, String>)>,
+    scan_rx: Option<Receiver<(String, Result<String, ScanErr>)>>,
+    scanned: Option<(String, Result<String, ScanErr>)>,
     /// The read-back check of the current code: its key, and the answer when known.
     check: Option<(u64, Option<bool>)>,
     check_rx: Option<Receiver<(u64, bool)>>,
@@ -2425,6 +2442,24 @@ impl Drop for State {
             save_settings(&self.s);
         }
     }
+}
+
+/// Why a scan gave no text: the picture could not be opened, or no code was read in it.
+#[derive(Clone, Debug, PartialEq)]
+enum ScanErr {
+    Open(String),
+    NoCode(String),
+}
+
+/// Reads and decodes a picture file (size and memory limits, readable errors).
+fn load_picture(path: &std::path::Path) -> Result<image::DynamicImage, String> {
+    crate::tb_image::read_image_file(path).and_then(|b| crate::tb_image::decode_image(&b))
+}
+
+/// The password of a WIFI: text, unescaped (None when it has none).
+fn wifi_password(payload: &str) -> Option<String> {
+    let body = payload.get(..5).filter(|h| h.eq_ignore_ascii_case("WIFI:")).map(|_| &payload[5..])?;
+    wifi_fields(body).iter().find_map(|f| f.strip_prefix("P:").map(wifi_unescape)).filter(|p| !p.is_empty())
 }
 
 struct Logo {
@@ -2678,7 +2713,8 @@ impl State {
                     self.scan_rx = None;
                     match &r.1 {
                         Ok(_) => kit::toast(ctx, kit::Kind::Ok, t("Đã đọc được mã QR")),
-                        Err(_) => kit::toast(ctx, kit::Kind::Error, t("Không tìm thấy mã QR đọc được trong ảnh")),
+                        Err(ScanErr::Open(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được ảnh: {e}"))),
+                        Err(ScanErr::NoCode(_)) => kit::toast(ctx, kit::Kind::Error, t("Không tìm thấy mã QR đọc được trong ảnh")),
                     }
                     self.scanned = Some(r);
                 }
@@ -2749,11 +2785,15 @@ impl State {
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let path = f.path().to_path_buf();
             self.scan_with(ctx, name, move || {
+                // A huge file is refused before it is read.
+                if let Some(e) = std::fs::metadata(&path).ok().and_then(|m| crate::tb_image::file_size_problem(m.len())) {
+                    return Err(e);
+                }
                 let bytes = match f.bytes() {
                     Ok(b) => b,
-                    Err(_) => std::fs::read(&path).map_err(|e| e.to_string())?,
+                    Err(_) => crate::tb_image::read_image_file(&path)?,
                 };
-                image::load_from_memory(&bytes).map_err(|e| e.to_string())
+                crate::tb_image::decode_image(&bytes)
             });
         }
         if let Some(c) = pasted {
@@ -2762,7 +2802,7 @@ impl State {
                 for px in c.pixels() {
                     buf.extend_from_slice(&px.to_srgba_unmultiplied());
                 }
-                image::RgbaImage::from_raw(c.width() as u32, c.height() as u32, buf).map(image::DynamicImage::ImageRgba8).ok_or_else(|| "buffer".to_string())
+                image::RgbaImage::from_raw(c.width() as u32, c.height() as u32, buf).map(image::DynamicImage::ImageRgba8).ok_or_else(|| t("Ảnh dán không hợp lệ").to_string())
             });
         }
         if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
@@ -2776,7 +2816,7 @@ impl State {
         }
         let Some(path) = rfd::FileDialog::new().set_title(t("Quét mã QR từ ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]).pick_file() else { return };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.scan_with(ctx, name, move || image::open(&path).map_err(|e| e.to_string()));
+        self.scan_with(ctx, name, move || load_picture(&path));
     }
 
     /// Decodes a picture and scans it on a worker thread.
@@ -2789,7 +2829,11 @@ impl State {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load().and_then(|img| scan::scan_image(&img)))).unwrap_or_else(|_| Err(t("Lỗi khi đọc ảnh").into()));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match load() {
+                Ok(img) => scan::scan_image(&img).map_err(ScanErr::NoCode),
+                Err(e) => Err(ScanErr::Open(e)),
+            }))
+            .unwrap_or_else(|_| Err(ScanErr::Open(t("Lỗi khi đọc ảnh").into())));
             let _ = tx.send((name, r));
             ctx.request_repaint();
         });
@@ -2805,11 +2849,15 @@ impl State {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let r = image::open(&path).map_err(|e| e.to_string()).map(|img| {
-                // A logo never needs more than 512 px.
-                let img = if img.width().max(img.height()) > 512 { img.resize(512, 512, image::imageops::FilterType::Lanczos3) } else { img };
-                (name, img.to_rgba8())
-            });
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load_picture(&path).map(|img| {
+                    // A logo never needs more than 512 px.
+                    let img = if img.width().max(img.height()) > 512 { img.resize(512, 512, image::imageops::FilterType::Lanczos3) } else { img };
+                    (name, img.to_rgba8())
+                })
+            }))
+            .unwrap_or_else(|_| Err(t("Lỗi khi đọc ảnh").into()));
+            let r = r.and_then(|(n, img)| if img.width() == 0 || img.height() == 0 { Err(t("Ảnh rỗng (0 điểm ảnh)").to_string()) } else { Ok((n, img)) });
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -2919,23 +2967,23 @@ impl State {
                 let enabled = code.is_some();
                 let mut made = false;
                 ui.add_enabled_ui(enabled, |ui| {
-                    if kit::btn(ui, p, "image", t("Sao chép ảnh")).on_hover_text(t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)")).clicked() {
+                    if kit::btn(ui, p, "image", t("Sao chép ảnh")).on_hover_text(t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
                             self.copy_image(ui.ctx(), c);
                             made = true;
                         }
                     }
-                    if kit::btn(ui, p, "save", t("Lưu PNG")).on_hover_text(t("Lưu ảnh PNG (Ctrl+S)")).clicked() {
+                    if kit::btn(ui, p, "save", t("Lưu PNG")).on_hover_text(t("Lưu ảnh PNG (Ctrl+S)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
                             made |= self.save_png(ui.ctx(), c);
                         }
                     }
-                    if kit::btn(ui, p, "file", t("Lưu SVG")).clicked() {
+                    if kit::btn(ui, p, "file", t("Lưu SVG")).on_hover_text(t("Lưu ảnh vectơ SVG (sắc nét ở mọi cỡ)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
                             made |= self.save_svg(ui.ctx(), c);
                         }
                     }
-                    if kit::btn(ui, p, "code", "").on_hover_text(t("Sao chép mã SVG (để dán vào HTML hoặc Figma)")).clicked() {
+                    if kit::btn(ui, p, "code", "").on_hover_text(t("Sao chép mã SVG (để dán vào HTML hoặc Figma)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
                             let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
                             let svg = render_svg(c, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
@@ -3330,12 +3378,17 @@ impl State {
         let Some((name, result)) = self.scanned.clone() else { return };
         let mut close = false;
         let mut use_text = None;
+        let mut use_wifi = None;
         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let ok = result.is_ok();
                 crate::icons::show(ui, if ok { "qr" } else { "alert" }, 15.0, if ok { p.accent } else { kit::RED });
-                let title = if ok { t("Kết quả quét") } else { t("Không đọc được mã") };
+                let title = match &result {
+                    Ok(_) => t("Kết quả quét"),
+                    Err(ScanErr::Open(_)) => t("Không mở được ảnh"),
+                    Err(ScanErr::NoCode(_)) => t("Không đọc được mã"),
+                };
                 ui.label(RichText::new(title).size(13.0).font(egui::FontId::new(13.0, crate::theme::semibold())).color(p.fg));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::icon_btn(ui, p, "x", t("Đóng")).clicked() {
@@ -3349,7 +3402,26 @@ impl State {
                 Ok(text) => {
                     let shown: String = if text.chars().count() > 800 { text.chars().take(800).chain("…".chars()).collect() } else { text.clone() };
                     ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.0).color(p.fg)).wrap().selectable(true));
+                    // A Wi-Fi code: its network, its password to copy, and the form to make it again.
+                    let mut wifi = wifi_from_payload(text);
+                    if let Some(w) = &mut wifi {
+                        w.password = wifi_password(text).unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            crate::icons::show(ui, "globe", 14.0, p.fg3);
+                            let w2 = ui.available_width() - 4.0;
+                            ui.label(RichText::new(kit::elide(ui, &tf(format!("Wi-Fi: {}", w.ssid)), w2, 12.5)).size(12.5).color(p.fg)).on_hover_text(&w.ssid);
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
+                        if let Some(w) = &wifi {
+                            if !w.password.is_empty() && kit::btn(ui, p, "key", t("Sao chép mật khẩu")).on_hover_text(t("Sao chép mật khẩu Wi-Fi trong mã")).clicked() {
+                                ui.ctx().copy_text(w.password.clone());
+                                kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép mật khẩu"));
+                            }
+                            if kit::btn(ui, p, "edit", t("Mở trong form Wi-Fi")).on_hover_text(t("Điền tên mạng, bảo mật và mật khẩu vào form Wi-Fi")).clicked() {
+                                use_wifi = Some(w.clone());
+                            }
+                        }
                         if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                             ui.ctx().copy_text(text.clone());
                             kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép nội dung"));
@@ -3362,7 +3434,11 @@ impl State {
                         }
                     });
                 }
-                Err(e) => {
+                Err(ScanErr::Open(e)) => {
+                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.fg2)).wrap());
+                    hint(ui, p, t("Hỗ trợ PNG, JPEG, GIF, WebP, BMP và ICO."));
+                }
+                Err(ScanErr::NoCode(e)) => {
                     hint(ui, p, t("Hãy dùng ảnh rõ nét, mã nằm trọn trong khung, đủ lề sáng xung quanh và không bị méo phối cảnh nhiều."));
                     ui.label(RichText::new(e).size(11.0).color(p.fg3));
                 }
@@ -3370,6 +3446,11 @@ impl State {
         });
         ui.add_space(10.0);
         if close {
+            self.scanned = None;
+        }
+        if let Some(w) = use_wifi {
+            self.wifi = w;
+            self.s.preset = Preset::Wifi;
             self.scanned = None;
         }
         if let Some(text) = use_text {
@@ -4081,5 +4162,43 @@ mod tests {
         let s: Settings = serde_json::from_str("{\"preset\":\"Wifi\",\"margin\":3}").unwrap();
         assert_eq!((s.preset, s.margin, s.logo_pct, s.batch_named, s.history), (Preset::Wifi, 3, 20, true, true));
         assert_eq!(Settings { logo_pct: 90, ..Default::default() }.sane().logo_pct, LOGO_MAX);
+    }
+}
+
+#[cfg(test)]
+mod scan_ui_tests {
+    use super::*;
+
+    #[test]
+    fn big_pictures_are_scanned_small_first_then_capped() {
+        assert_eq!(scan::scan_sides(0), vec![0]);
+        assert_eq!(scan::scan_sides(800), vec![800]);
+        assert_eq!(scan::scan_sides(scan::SCAN_FAST), vec![scan::SCAN_FAST]);
+        assert_eq!(scan::scan_sides(3000), vec![scan::SCAN_FAST, 3000]);
+        assert_eq!(scan::scan_sides(20_000), vec![scan::SCAN_FAST, scan::SCAN_MAX]);
+    }
+
+    #[test]
+    fn scanned_wifi_gives_its_password_unescaped() {
+        assert_eq!(wifi_password(r"WIFI:T:WPA;S:Cafe;P:s\;3cr\\et;;").as_deref(), Some(r"s;3cr\et"));
+        assert_eq!(wifi_password("wifi:S:Cafe;P:abc;;").as_deref(), Some("abc"));
+        assert_eq!(wifi_password("WIFI:T:nopass;S:Cafe;;"), None);
+        assert_eq!(wifi_password("WIFI:S:Cafe;P:;;"), None);
+        assert_eq!(wifi_password("https://x"), None);
+        assert_eq!(wifi_password("WIFIé"), None);
+        assert_eq!(wifi_password(""), None);
+        let w = wifi_from_payload("wifi:S:Quán cà phê;T:WPA;;").unwrap();
+        assert_eq!((w.ssid.as_str(), w.sec), ("Quán cà phê", WifiSec::Wpa));
+    }
+
+    #[test]
+    fn an_unreadable_picture_is_an_open_error() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tbqr-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not a picture").unwrap();
+        assert!(load_picture(&bad).is_err());
+        assert!(load_picture(&dir.join("missing.png")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

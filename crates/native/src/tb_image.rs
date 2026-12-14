@@ -460,6 +460,83 @@ pub(crate) fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String>
     res.map_err(|e| e.to_string())
 }
 
+/// The largest file opened as an image: a bigger one is refused before it is read (a video or
+/// disk image dropped by mistake must not fill the memory).
+pub const MAX_FILE_BYTES: u64 = 256 << 20;
+/// The most memory one decoded image may take (the image crate's limit, made explicit).
+pub const DECODE_MEM: u64 = 512 << 20;
+
+/// Why a file of `len` bytes is not opened as an image, if it is not.
+pub fn file_size_problem(len: u64) -> Option<String> {
+    if len == 0 {
+        Some(t("File rỗng (0 byte)").to_string())
+    } else if len > MAX_FILE_BYTES {
+        Some(tf(format!("File quá lớn ({}), tối đa {}", human_size(len), human_size(MAX_FILE_BYTES))))
+    } else {
+        None
+    }
+}
+
+/// Reads an image file, refusing empty and oversized files before reading them.
+pub(crate) fn read_image_file(path: &Path) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if let Some(e) = file_size_problem(len) {
+        return Err(e);
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+/// Why a picture of `dims` needing `bytes` of memory is not decoded, if it is not.
+pub fn too_big_to_decode(dims: (u32, u32), bytes: u64) -> Option<String> {
+    (bytes > DECODE_MEM).then(|| tf(format!("Ảnh {} × {} px quá lớn để mở: cần hơn {} bộ nhớ", dims.0, dims.1, human_size(DECODE_MEM))))
+}
+
+/// A decoding error in words a user can act on.
+pub fn decode_error(e: image::ImageError) -> String {
+    use image::error::LimitErrorKind;
+    use image::ImageError as E;
+    match &e {
+        E::Limits(l) => match l.kind() {
+            LimitErrorKind::DimensionError => t("Ảnh có kích thước quá lớn để mở").to_string(),
+            _ => tf(format!("Ảnh quá lớn để mở: cần hơn {} bộ nhớ", human_size(DECODE_MEM))),
+        },
+        E::Unsupported(_) => tf(format!("Định dạng ảnh không được hỗ trợ: {e}")),
+        E::Decoding(_) => tf(format!("File ảnh bị hỏng hoặc không đầy đủ: {e}")),
+        _ => e.to_string(),
+    }
+}
+
+/// An image reader for `bytes` with the format guessed from the content and the memory limit set.
+fn reader(bytes: &[u8]) -> Result<image::ImageReader<Cursor<&[u8]>>, String> {
+    if bytes.is_empty() {
+        return Err(t("File rỗng (0 byte)").into());
+    }
+    let mut r = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_MEM);
+    r.limits(limits);
+    if r.format().is_none() {
+        return Err(t("Không nhận ra định dạng ảnh").into());
+    }
+    Ok(r)
+}
+
+/// Decodes raster image bytes (PNG, JPEG, GIF, WebP, BMP, ICO) with the memory limit and readable
+/// errors; also used by the QR scanner.
+pub(crate) fn decode_image(bytes: &[u8]) -> Result<DynamicImage, String> {
+    reader(bytes)?.decode().map_err(decode_error)
+}
+
+/// The SVG source of `bytes`: SVGZ (gzip) is unpacked so the SVG tab shows text, not binary.
+fn svg_source(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(d) = usvg::decompress_svgz(bytes) {
+            return String::from_utf8_lossy(&d).into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// How many of the oldest undo steps to drop so that at most `max_n` steps and `max_bytes` bytes
 /// stay (`sizes` oldest first). The newest step is always kept.
 pub fn undo_overflow(sizes: &[u64], max_n: usize, max_bytes: u64) -> usize {
@@ -756,7 +833,7 @@ struct Batch {
 
 /// Converts one file: decode, fit inside `max`, encode, write to a free name in `dir`.
 fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], max: u32) -> Result<u64, String> {
-    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    let bytes = read_image_file(src)?;
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let img = decode_bytes(bytes, name, None)?.img;
     let (w, h) = img.dimensions();
@@ -813,6 +890,8 @@ enum Msg {
     Estimate(u64, Result<u64, String>),
     /// A favicon pack written: (folder, files, bytes).
     Favicon(Result<(PathBuf, usize, u64), String>),
+    /// A QR code looked for in the image: its text, or None when none could be read.
+    Qr(Option<String>),
 }
 
 /// The texture of an image, scaled down past the GPU limit.
@@ -840,21 +919,26 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
     let size = bytes.len() as u64;
     if looks_like_svg(&bytes, &name) {
         let (img, nat) = rasterise_svg(&bytes, 0, 0, None)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = svg_source(&bytes);
         let (w, h) = img.dimensions();
         let info = Info { name, path, format: "SVG".into(), mime: "image/svg+xml".into(), file_size: Some(size), color: "RGBA 8-bit".into(), orientation: None, orig: (w, h), gif: false, meta: Vec::new(), icc: None };
         let color = display_image(&img);
         let proxy = adjust_proxy(&img);
         return Ok(Opened { img, color, proxy, info, bytes: Some(Arc::new(bytes)), svg: Some((text, nat)) });
     }
-    let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    let reader = reader(&bytes)?;
     let fmt = reader.format().ok_or_else(|| t("Không nhận ra định dạng ảnh").to_string())?;
-    let mut dec = reader.into_decoder().map_err(|e| e.to_string())?;
+    let mut dec = reader.into_decoder().map_err(decode_error)?;
+    // `into_decoder` checks the sides only: a small file that claims a huge picture (a
+    // decompression bomb) would otherwise allocate gigabytes and abort the app.
+    if let Some(e) = too_big_to_decode(dec.dimensions(), dec.total_bytes()) {
+        return Err(e);
+    }
     let meta = dec.exif_metadata().ok().flatten().map(|c| parse_exif(&c)).unwrap_or_default();
     let icc = dec.icc_profile().ok().flatten().map(|v| v.len());
     let orientation = dec.orientation().ok().filter(|o| *o != Orientation::NoTransforms);
     let ct = dec.color_type();
-    let img = DynamicImage::from_decoder(dec).map_err(|e| e.to_string())?;
+    let img = DynamicImage::from_decoder(dec).map_err(decode_error)?;
     let info = Info {
         name,
         path,
@@ -971,6 +1055,15 @@ struct Doc {
     /// Steps taken back with undo (Ctrl+Y / Ctrl+Shift+Z brings them back); a new edit clears it.
     redo: Vec<Arc<DynamicImage>>,
     original: Arc<DynamicImage>,
+    /// Changed since it was opened or last saved (opening another image asks first).
+    dirty: bool,
+}
+
+impl Doc {
+    /// Edits that would be lost if another image replaced this one.
+    fn unsaved(&self) -> bool {
+        self.edited && self.dirty
+    }
 }
 
 /// Pushes `img` on an undo or redo stack, then drops the oldest steps past the count and memory
@@ -1035,6 +1128,10 @@ pub struct State {
     adj_peek: bool,
     // favicon pack: the folder waiting for a yes, and the files there that would be replaced
     fav_confirm: Option<(PathBuf, Vec<String>)>,
+    /// An image opened while the current one has unsaved edits: it waits for a yes.
+    pending_open: Option<Box<Opened>>,
+    /// The QR code found in the current image (Info tab): its text, or None when there is none.
+    qr: Option<Option<String>>,
 }
 
 impl Default for State {
@@ -1087,6 +1184,8 @@ impl Default for State {
             adj_tex: None,
             adj_peek: false,
             fav_confirm: None,
+            pending_open: None,
+            qr: None,
         }
     }
 }
@@ -1149,7 +1248,7 @@ impl State {
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.spawn(ctx, t("Đang mở ảnh…"), move || {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Msg::Opened(std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode_bytes(b, name, Some(path))))
+            Msg::Opened(read_image_file(&path).and_then(|b| decode_bytes(b, name, Some(path))))
         });
     }
 
@@ -1330,24 +1429,11 @@ impl State {
                     // An empty picture (a 0×0 clipboard image) would break the crop and zoom maths.
                     kit::toast(ctx, kit::Kind::Error, t("Ảnh rỗng (0 điểm ảnh)"));
                 }
-                Msg::Opened(Ok(o)) => {
-                    if let Some((text, nat)) = &o.svg {
-                        self.svg_text = text.clone();
-                        self.svg_nat = Some(*nat);
-                        (self.svg_w, self.svg_h) = o.img.dimensions();
-                    }
-                    let tex = ctx.load_texture("tb-image", o.color, tex_opts());
-                    let img = Arc::new(o.img);
-                    self.adj_proxy = Some((Arc::as_ptr(&img) as usize, o.proxy));
-                    self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex, undo: Vec::new(), redo: Vec::new() });
-                    self.zoom = None;
-                    self.pan = Vec2::ZERO;
-                    self.uri.clear();
-                    self.hover = None;
-                    self.adj = Adjust::default();
-                    self.adj_tex = None;
-                    self.set_dims_fields();
+                Msg::Opened(Ok(o)) if self.doc.as_ref().is_some_and(|d| d.unsaved()) => {
+                    // Edits not saved yet are never thrown away by a drop or paste without asking.
+                    self.pending_open = Some(Box::new(o));
                 }
+                Msg::Opened(Ok(o)) => self.install(ctx, o),
                 Msg::Opened(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
                 Msg::Favicon(Ok((dir, n, bytes))) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {n} file favicon ({}) vào {}", human_size(bytes), dir.display()))),
                 Msg::Favicon(Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
@@ -1363,6 +1449,8 @@ impl State {
                         doc.redo.clear();
                     }
                     doc.edited = !Arc::ptr_eq(&doc.img, &doc.original);
+                    doc.dirty = true;
+                    self.qr = None;
                     doc.tex.set(color, tex_opts());
                     self.uri.clear();
                     self.adj_proxy = Some((Arc::as_ptr(&doc.img) as usize, proxy));
@@ -1371,6 +1459,10 @@ impl State {
                 }
                 Msg::Edited(Err(e), _) => kit::toast(ctx, kit::Kind::Error, e),
                 Msg::Saved(Ok((path, n))) => {
+                    // One job at a time: the image saved is the one shown.
+                    if let Some(d) = &mut self.doc {
+                        d.dirty = false;
+                    }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name} ({})", human_size(n))));
                 }
@@ -1382,7 +1474,79 @@ impl State {
                     kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép ảnh"));
                 }
                 Msg::Estimate(key, r) => self.estimate = Some((key, r)),
+                Msg::Qr(r) => {
+                    match &r {
+                        Some(_) => kit::toast(ctx, kit::Kind::Ok, t("Đã đọc được mã QR")),
+                        None => kit::toast(ctx, kit::Kind::Info, t("Không tìm thấy mã QR đọc được trong ảnh")),
+                    }
+                    self.qr = Some(r);
+                }
             }
+        }
+    }
+
+    /// Shows a newly opened image in place of the current one.
+    fn install(&mut self, ctx: &egui::Context, o: Opened) {
+        if let Some((text, nat)) = &o.svg {
+            self.svg_text = text.clone();
+            self.svg_nat = Some(*nat);
+            (self.svg_w, self.svg_h) = o.img.dimensions();
+        }
+        let tex = ctx.load_texture("tb-image", o.color, tex_opts());
+        let img = Arc::new(o.img);
+        self.adj_proxy = Some((Arc::as_ptr(&img) as usize, o.proxy));
+        self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex, undo: Vec::new(), redo: Vec::new(), dirty: false });
+        self.zoom = None;
+        self.pan = Vec2::ZERO;
+        self.uri.clear();
+        self.hover = None;
+        self.adj = Adjust::default();
+        self.adj_tex = None;
+        self.qr = None;
+        self.estimate = None;
+        self.set_dims_fields();
+    }
+
+    /// Looks for a QR code in the current image on the worker (Info tab).
+    fn find_qr(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &self.doc else { return };
+        let img = doc.img.clone();
+        self.spawn(ctx, t("Đang tìm mã QR…"), move || Msg::Qr(crate::tb_qr::scan::scan_image(&img).ok()));
+    }
+
+    /// Asks before an image opened by a drop, paste or dialog replaces unsaved edits.
+    fn replace_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(name) = self.pending_open.as_ref().map(|o| o.info.name.clone()) else { return };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::NULL.with("tb-image-replace"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(t("Bỏ các chỉnh sửa chưa lưu?")).size(15.0).strong().color(p.fg));
+                ui.add_space(6.0);
+                if !name.is_empty() {
+                    ui.label(RichText::new(kit::elide(ui, &name, 380.0, 12.0)).size(12.0).color(p.fg2)).on_hover_text(&name);
+                    ui.add_space(4.0);
+                }
+                ui.label(RichText::new(t("Ảnh hiện tại đã được sửa nhưng chưa lưu. Mở ảnh mới sẽ bỏ các chỉnh sửa và lịch sử hoàn tác.")).color(p.fg2));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if kit::danger_btn(ui, p, "folder", t("Mở ảnh mới")).clicked() {
+                        answer = Some(true);
+                    }
+                    if kit::btn(ui, p, "", t("Giữ ảnh đang sửa")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                if let Some(o) = self.pending_open.take() {
+                    self.install(ctx, *o);
+                }
+            }
+            Some(false) => self.pending_open = None,
+            None => {}
         }
     }
 
@@ -1399,6 +1563,10 @@ impl State {
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let path = f.path().to_path_buf();
             self.spawn(ctx, t("Đang mở ảnh…"), move || {
+                // A huge file is refused before it is read.
+                if let Some(e) = std::fs::metadata(&path).ok().and_then(|m| file_size_problem(m.len())) {
+                    return Msg::Opened(Err(e));
+                }
                 let path = path.is_absolute().then_some(path);
                 Msg::Opened(f.bytes().and_then(|b| decode_bytes(b, name, path)))
             });
@@ -1537,6 +1705,7 @@ impl State {
         ui.advance_cursor_after_rect(avail);
         self.overwrite_modal(&ctx, p);
         self.favicon_modal(&ctx, p);
+        self.replace_modal(&ctx, p);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1816,7 +1985,12 @@ impl State {
         egui::Grid::new("tb-image-info").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.label(RichText::new(k).color(p.fg2));
-                ui.label(RichText::new(v).color(p.fg));
+                // A long file name is cut to the panel, in full on hover.
+                let short = kit::elide(ui, &v, 190.0, 13.0);
+                let r = ui.label(RichText::new(&short).color(p.fg));
+                if short != v {
+                    r.on_hover_text(&v);
+                }
                 ui.end_row();
             };
             row(ui, t("Tên"), if info.name.is_empty() { "—".into() } else { info.name.clone() });
@@ -1895,7 +2069,38 @@ impl State {
                 d.info.orientation = None;
             }
         }
+        self.qr_section(ui, p);
         self.swatch_list(ui, p);
+    }
+
+    /// Reads a QR code in the image with the Toolbox's own scanner.
+    fn qr_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(6.0);
+        heading(ui, p, t("Mã QR trong ảnh"));
+        let idle = self.busy.is_none();
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add_enabled_ui(idle, |ui| kit::btn(ui, p, "qr", t("Tìm mã QR"))).inner;
+            let r = if idle { r.on_hover_text(t("Đọc mã QR trong ảnh (ngay trên máy này)")) } else { r.on_disabled_hover_text(t("Đang bận — đợi việc hiện tại xong")) };
+            if r.clicked() {
+                self.find_qr(&ctx);
+            }
+        });
+        match &self.qr {
+            None => {}
+            Some(None) => note(ui, p, t("Không tìm thấy mã QR đọc được. Hãy cắt sát mã hoặc dùng ảnh rõ hơn.")),
+            Some(Some(text)) => {
+                let shown: String = if text.chars().count() > 400 { text.chars().take(400).chain("…".chars()).collect() } else { text.clone() };
+                egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(shown).monospace().size(11.5).color(p.fg)).wrap().selectable(true));
+                });
+                if kit::btn(ui, p, "copy", t("Sao chép nội dung")).clicked() {
+                    ctx.copy_text(text.clone());
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép nội dung"));
+                }
+            }
+        }
     }
 
     fn swatch_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3096,5 +3301,46 @@ mod tests {
         assert!(proxy.width().max(proxy.height()) <= ADJ_PREVIEW);
         let small = DynamicImage::new_rgba8(10, 5);
         assert_eq!(adjust_proxy(&small).dimensions(), (10, 5));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_oversized_files_are_refused_before_reading() {
+        assert!(file_size_problem(0).is_some());
+        assert!(file_size_problem(1).is_none());
+        assert!(file_size_problem(MAX_FILE_BYTES).is_none());
+        assert!(file_size_problem(MAX_FILE_BYTES + 1).is_some());
+        let dir = std::env::temp_dir().join(format!("devsuite-tbimg-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_image_file(&empty).is_err());
+        assert!(read_image_file(&dir.join("missing.png")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_refuses_bombs_and_garbage_with_a_message() {
+        assert!(too_big_to_decode((100_000, 100_000), 100_000 * 100_000 * 4).is_some());
+        assert!(too_big_to_decode((1000, 1000), 4_000_000).is_none());
+        assert!(decode_image(b"").is_err());
+        assert!(decode_image(b"definitely not an image").is_err());
+        // A PNG cut short is reported, not a panic.
+        let mut png = Vec::new();
+        DynamicImage::new_rgb8(64, 64).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert_eq!(decode_image(&png).unwrap().dimensions(), (64, 64));
+        assert!(decode_image(&png[..png.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn svg_source_is_text_even_for_bad_svgz() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>";
+        assert_eq!(svg_source(svg.as_bytes()), svg);
+        // Bytes that only look like gzip are shown as they are, not dropped.
+        assert_eq!(svg_source(&[0x1f, 0x8b, b'x']).chars().last(), Some('x'));
     }
 }
