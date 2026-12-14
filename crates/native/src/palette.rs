@@ -4,10 +4,12 @@
 //! dien" finds "Giao diện"); prefixes and word starts rank first, recently run entries get a lift,
 //! and results are grouped with the group of the best match on top.
 //! With no query, recently run entries come first, then every group.
-//! Keys: ↑↓ PgUp PgDn move, Tab / Shift+Tab jump between groups, Enter runs, Esc clears the query
-//! (closes when it is empty), Ctrl+Shift+C copies the entry's path (or its name), Delete on an
-//! empty query drops a recent entry. A query starting with ">" looks only at commands and
-//! settings, as in VS Code. The mouse selects the entry it moves over.
+//! Keys: ↑↓ (or Ctrl+N / Ctrl+P) PgUp PgDn Ctrl+Home Ctrl+End move, Tab / Shift+Tab jump between
+//! groups, Enter runs, Ctrl+Enter runs and keeps the palette open (flip several settings, try
+//! themes), Esc clears the query (closes when it is empty), Ctrl+Shift+C copies the entry's path
+//! (or its name), Delete on an empty query drops a recent entry. A query starting with ">" looks
+//! only at commands and settings, as in VS Code. Files, folders and repositories are also found
+//! by their path ("src/main"). The mouse selects the entry it moves over.
 
 use crate::icons;
 use crate::theme::{self, Palette};
@@ -21,8 +23,11 @@ const RECENT_MAX: usize = 10;
 /// The palette's keys (also listed in the F1 sheet): (keys, what), translated when drawn.
 pub const KEYS: &[(&str, &str)] = &[
     ("↑ ↓ / PgUp PgDn", "Chọn"),
+    ("Ctrl+N / Ctrl+P", "Mục sau / mục trước"),
+    ("Ctrl+Home / Ctrl+End", "Mục đầu / mục cuối"),
     ("Tab / Shift+Tab", "Đổi nhóm"),
     ("Enter", "Mở mục đang chọn"),
+    ("Ctrl+Enter / Ctrl+Click", "Chạy mục và giữ bảng lệnh mở"),
     ("Ctrl+Shift+C", "Copy đường dẫn hoặc tên"),
     ("Delete", "Bỏ khỏi Gần đây (khi ô tìm trống)"),
     ("Esc", "Xoá ô tìm, rồi đóng"),
@@ -42,7 +47,19 @@ fn scope(q: &str) -> (bool, &str) {
 
 /// What Ctrl+Shift+C copies: the path of a folder, file or repository, else the title.
 fn copy_text(it: &Item) -> String {
-    ["dir:", "file:", "repo:"].iter().find_map(|p| it.id.strip_prefix(p)).map_or_else(|| it.title.clone(), str::to_string)
+    item_path(it).map_or_else(|| it.title.clone(), str::to_string)
+}
+
+/// The path of a folder, file or repository entry.
+fn item_path(it: &Item) -> Option<&str> {
+    ["dir:", "file:", "repo:"].iter().find_map(|p| it.id.strip_prefix(p))
+}
+
+/// A path as matched: `/` between parts (a query "src/main" finds "C:\x\src\main.rs") and only its
+/// last `MAX_TEXT` characters (the end of a long path tells more than its start).
+fn path_text(path: &str) -> String {
+    let n = path.chars().count();
+    path.chars().skip(n.saturating_sub(MAX_TEXT)).map(|c| if c == '\\' { '/' } else { c }).collect()
 }
 
 #[derive(Default)]
@@ -189,7 +206,7 @@ fn prep(s: &str) -> Prep {
 
 /// The query as words of folded characters; every word must match.
 fn words(q: &str) -> Vec<Vec<char>> {
-    q.split_whitespace().map(|w| w.chars().filter(|c| !is_mark(*c)).map(fold).take(MAX_WORD).collect::<Vec<char>>()).filter(|w| !w.is_empty()).collect()
+    q.split_whitespace().map(|w| w.chars().filter(|c| !is_mark(*c)).map(|c| if c == '\\' { '/' } else { fold(c) }).take(MAX_WORD).collect::<Vec<char>>()).filter(|w| !w.is_empty()).collect()
 }
 
 /// The best fuzzy match of word `w` in `p` (its characters in order, gaps allowed): the score
@@ -331,7 +348,8 @@ fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usiz
         .iter()
         .enumerate()
         .filter_map(|(i, it)| {
-            let (s, hits) = score_item(&ws, &it.title, &[it.desc.as_str(), it.kw.as_str(), crate::i18n::t(it.group)])?;
+            let path = item_path(it).map(path_text).unwrap_or_default();
+            let (s, hits) = score_item(&ws, &it.title, &[it.desc.as_str(), it.kw.as_str(), crate::i18n::t(it.group), path.as_str()])?;
             let lift = recent.iter().position(|r| r == &it.id).map_or(0, |k| 2 * RECENT_MAX.saturating_sub(k) as i32);
             Some((i, s + lift, hits))
         })
@@ -456,7 +474,21 @@ impl PaletteUi {
         // to the start of the text). Shift+Tab before Tab: Tab alone also matches with Shift.
         let (up, down, pgup, pgdn, back, tab, enter, esc) = ctx.input_mut(|i| {
             use egui::Modifiers as M;
-            (i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::PageUp), i.consume_key(M::NONE, Key::PageDown), i.consume_key(M::SHIFT, Key::Tab), i.consume_key(M::NONE, Key::Tab), i.consume_key(M::NONE, Key::Enter), i.consume_key(M::NONE, Key::Escape))
+            (
+                i.consume_key(M::NONE, Key::ArrowUp) | i.consume_key(M::CTRL, Key::P),
+                i.consume_key(M::NONE, Key::ArrowDown) | i.consume_key(M::CTRL, Key::N),
+                i.consume_key(M::NONE, Key::PageUp),
+                i.consume_key(M::NONE, Key::PageDown),
+                i.consume_key(M::SHIFT, Key::Tab),
+                i.consume_key(M::NONE, Key::Tab),
+                i.consume_key(M::NONE, Key::Enter),
+                i.consume_key(M::NONE, Key::Escape),
+            )
+        });
+        // Ctrl+Home / Ctrl+End jump to the ends; Ctrl+Enter runs and keeps the palette open.
+        let (first, last, keep_enter) = ctx.input_mut(|i| {
+            use egui::Modifiers as M;
+            (i.consume_key(M::CTRL, Key::Home), i.consume_key(M::CTRL, Key::End), i.consume_key(M::CTRL, Key::Enter))
         });
         // Ctrl+Shift+C copies; Delete drops a recent entry, only while the query is empty (there
         // it has nothing to delete).
@@ -492,7 +524,7 @@ impl PaletteUi {
         let w = 640.0f32.min(screen.width() - 40.0).max(240.0);
         let list_h = ((screen.bottom() - top) * 0.8 - 100.0).clamp(140.0, 480.0);
         let page = ((list_h / ROW_H) as usize).saturating_sub(1).max(1);
-        let follow = std::mem::take(&mut self.follow) || !self.shown || up || down || pgup || pgdn || tab || back;
+        let follow = std::mem::take(&mut self.follow) || !self.shown || up || down || pgup || pgdn || tab || back || first || last;
         self.shown = true;
         if n == 0 {
             self.sel = 0;
@@ -510,6 +542,12 @@ impl PaletteUi {
             if pgup {
                 self.sel = self.sel.saturating_sub(page);
             }
+            if first {
+                self.sel = 0;
+            }
+            if last {
+                self.sel = n - 1;
+            }
             if (tab || back) && !starts.is_empty() {
                 let cur = starts.iter().rposition(|s| *s <= self.sel).unwrap_or(0);
                 let to = if back { (cur + starts.len() - 1) % starts.len() } else { (cur + 1) % starts.len() };
@@ -517,7 +555,9 @@ impl PaletteUi {
             }
         }
         let item_at = |k: usize| rows.iter().filter_map(|r| if let Row::Item(it, _, rec) = r { Some((*it, *rec)) } else { None }).nth(k);
-        let mut chosen = if enter { item_at(self.sel).map(|(it, _)| it.id.clone()) } else { None };
+        // Ctrl+Enter (or Ctrl+click): run without closing.
+        let mut keep = keep_enter;
+        let mut chosen = if enter || keep_enter { item_at(self.sel).map(|(it, _)| it.id.clone()) } else { None };
         let mut forget_id = if forget { item_at(self.sel).filter(|(_, rec)| *rec).map(|(it, _)| it.id.clone()) } else { None };
         if copy {
             if let Some((it, _)) = item_at(self.sel) {
@@ -624,6 +664,7 @@ impl PaletteUi {
                                         }
                                         if resp.clicked() {
                                             chosen = Some(it.id.clone());
+                                            keep = ui.input(|i| i.modifiers.command);
                                         }
                                         k += 1;
                                     }
@@ -655,7 +696,11 @@ impl PaletteUi {
         }
         if let Some(id) = &chosen {
             self.remember(id);
-            self.close();
+            if keep {
+                ctx.request_repaint();
+            } else {
+                self.close();
+            }
         }
         chosen
     }
@@ -952,5 +997,21 @@ mod tests {
         assert_eq!(copy_text(&Item::new("x", "a.rs", "D:/w", "", "file:D:/w/a.rs")), "D:/w/a.rs");
         assert_eq!(copy_text(&Item::new("x", "repo", "", "", "repo:C:/r")), "C:/r");
         assert_eq!(copy_text(&Item::new("x", "prod", "postgres", "", "db:42")), "prod");
+    }
+
+    #[test]
+    fn files_are_found_by_their_path() {
+        assert_eq!(path_text("C:\\w\\src\\main.rs"), "C:/w/src/main.rs");
+        let long = format!("D:/{}/tail.rs", "x".repeat(400));
+        assert!(path_text(&long).ends_with("/tail.rs") && path_text(&long).chars().count() == MAX_TEXT);
+        let items = [
+            Item::new("file", "main.rs", "C:\\w\\src", "", "file:C:\\w\\src\\main.rs"),
+            Item::new("file", "main.rs", "C:\\w\\tests", "", "file:C:\\w\\tests\\main.rs"),
+            Item::new("x", "src main", "", "", "cmd:x"),
+        ];
+        let ids = |q: &str| rank(q, &items, &[]).into_iter().map(|(i, _, _)| items[i].id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("src/main"), ["file:C:\\w\\src\\main.rs"]);
+        assert_eq!(ids("src\\main"), ["file:C:\\w\\src\\main.rs"]);
+        assert_eq!(ids("tests/ma").len(), 1);
     }
 }

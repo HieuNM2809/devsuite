@@ -662,19 +662,29 @@ fn brace_end(b: &[u8], from: usize, multiline: bool) -> Option<usize> {
     group_end(b, from, multiline, b'{', b'}')
 }
 
-/// The `close` byte ending a group whose inside starts at `from` (nested groups and strings skipped).
+/// How far an interpolation (`${…}`, `\(…)`, `{{ … }}`) is looked for. Without a bound, a long
+/// line or file full of unclosed `${` / `{` took seconds (each one scanned to the end).
+const MAX_GROUP: usize = 4096;
+
+/// The `close` byte ending a group whose inside starts at `from` (nested groups, strings and
+/// `/* */` comments in `{…}` skipped), within `MAX_GROUP` bytes.
 fn group_end(b: &[u8], from: usize, multiline: bool, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = from;
-    while j < b.len() {
+    let n = b.len().min(from.saturating_add(MAX_GROUP));
+    while j < n {
         match b[j] {
             x if x == open => depth += 1,
             x if x == close && depth == 0 => return Some(j),
             x if x == close => depth -= 1,
             b'\n' if !multiline => return None,
+            // Only in `{…}` code: in a shell `$(ls /*)` it is a path.
+            b'/' if open == b'{' && b.get(j + 1) == Some(&b'*') => {
+                j = b[(j + 2).min(n)..n].windows(2).position(|w| w == b"*/").map_or(n, |k| j + 2 + k + 1);
+            }
             q @ (b'"' | b'\'' | b'`') => {
                 j += 1;
-                while j < b.len() && b[j] != q && (b[j] != b'\n' || q == b'`') {
+                while j < n && b[j] != q && (b[j] != b'\n' || q == b'`') {
                     j += if b[j] == b'\\' { 2 } else { 1 };
                 }
             }
@@ -781,6 +791,19 @@ fn string(t: &str, i: usize, q: usize, s: &Spec, c: &Colors, o: &mut Out, st: St
                 o.push(j, j + open, c.kw);
                 code(&t[..close], j + open, s, c, o);
                 o.push(close, close + 1, c.kw);
+                seg = close + 1;
+                j = close + 1;
+                continue;
+            }
+        }
+        // Shells and PowerShell (their `'…'` is raw): `"$(dirname "$0")"` runs a command, quotes
+        // inside included, so the inner `"` does not end the string.
+        if interp && s.dollar_vars && s.raw.contains(&b'\'') && x == b'$' && b.get(j + 1) == Some(&b'(') {
+            if let Some(close) = group_end(b, j + 2, true, b'(', b')') {
+                o.push(seg, j, c.string);
+                o.push(j, j + 2, c.key);
+                code(&t[..close], j + 2, s, c, o);
+                o.push(close, close + 1, c.key);
                 seg = close + 1;
                 j = close + 1;
                 continue;
@@ -1544,6 +1567,14 @@ fn close_tag(t: &str, from: usize, name: &str) -> usize {
     b.len()
 }
 
+/// End of the character reference at `i` (`&name;`, `&#123;`, `&#x1F;`), if it is one.
+fn entity_end(b: &[u8], i: usize) -> Option<usize> {
+    let body = b.get(i + 1..)?;
+    let len = body.iter().take(32).take_while(|x| x.is_ascii_alphanumeric() || **x == b'#').count();
+    let ok = len > 0 && body.get(len) == Some(&b';') && (body[0].is_ascii_alphabetic() || (body[0] == b'#' && len > 1 && !body[1..len].contains(&b'#')));
+    ok.then_some(i + 2 + len)
+}
+
 /// HTML / XML / Vue / Svelte: tags, attributes, entities; `<script>` and `<style>` bodies, `{{ }}`,
 /// Svelte `{…}` and Vue directive values in their own language.
 fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
@@ -1659,11 +1690,15 @@ fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
                 continue;
             }
         }
+        // `&amp;`, `&#169;`, `&#x1F600;`: looked for in a few bytes only (searching the rest of
+        // the file for `;` at every `&` took seconds on pages full of `a&b` links). A bare `&`
+        // (`a && b`) stays text.
         if b[i] == b'&' {
-            let end = t[i..].find(';').map(|k| i + k + 1).filter(|&e| e - i <= 10).unwrap_or(i + 1);
-            o.push(i, end, c.kw);
-            i = end;
-            continue;
+            if let Some(end) = entity_end(b, i) {
+                o.push(i, end, c.kw);
+                i = end;
+                continue;
+            }
         }
         let w = utf8_len(b[i]);
         o.push(i, (i + w).min(n), c.plain);
@@ -1733,6 +1768,9 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
                 i = indent + digits + 1;
             }
         }
+        // The next `]` at or after a position, found once and reused (looking again at every `[`
+        // of a long line took seconds). `[a] [b](u)`: only `[b]` is the link text.
+        let mut link: Option<Option<usize>> = None;
         while i < b.len() {
             if b[i] == b'`' {
                 let end = line[i + 1..].find('`').map(|k| i + 1 + k + 1).unwrap_or(b.len());
@@ -1741,8 +1779,11 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
                 continue;
             }
             if b[i] == b'[' {
-                if let Some(close) = line[i..].find("](") {
-                    let close = i + close;
+                if link.is_some_and(|l| l.is_some_and(|p| p < i)) {
+                    link = None;
+                }
+                let next = *link.get_or_insert_with(|| line[i..].find(']').map(|k| i + k));
+                if let Some(close) = next.filter(|&k| b.get(k + 1) == Some(&b'(')) {
                     if let Some(end) = line[close..].find(')') {
                         let end = close + end + 1;
                         o.push(start + i, start + close + 1, c.key);
@@ -1750,6 +1791,8 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
                         i = end;
                         continue;
                     }
+                    // No `)` after it: no link anywhere further on this line.
+                    link = Some(None);
                 }
             }
             if b[i..].starts_with(b"**") || b[i..].starts_with(b"__") {
@@ -3340,5 +3383,55 @@ mod tests {
         assert_eq!(Lang::from_shebang("#!/usr/bin/env perl\n"), Some(Lang::Shell));
         assert_eq!(Lang::from_shebang("#!/usr/bin/env elixir\n"), Some(Lang::Ruby));
         assert_eq!(Lang::from_shebang("#!/usr/bin/env julia\n"), Some(Lang::Python));
+    }
+    #[test]
+    fn shell_command_substitution_keeps_its_quotes() {
+        let c = cs();
+        let l = Lang::Shell;
+        let src = "X=\"$(f \"a\")b\" # c";
+        assert_eq!(color(src, l, "$("), c.key);
+        assert_eq!(color(src, l, "a\")"), c.string);
+        assert_eq!(color(src, l, "b\""), c.string);
+        assert_eq!(color(src, l, "# c"), c.comment);
+        // Single quotes stay raw.
+        assert_eq!(color("echo '$(x)' y", l, "x)"), c.string);
+    }
+
+    #[test]
+    fn groups_skip_comments_and_stop_far_away() {
+        assert_eq!(group_end(b"{ /* } */ }", 1, true, b'{', b'}'), Some(10));
+        assert_eq!(group_end(b"(ls /*) x", 1, true, b'(', b')'), Some(6));
+        let far = format!("{}}}", " ".repeat(MAX_GROUP + 10));
+        assert_eq!(group_end(far.as_bytes(), 0, true, b'{', b'}'), None);
+        assert_eq!(group_end(b"{ /* never closed", 1, true, b'{', b'}'), None);
+    }
+
+    #[test]
+    fn html_entities_need_their_semicolon() {
+        let c = cs();
+        let src = "<p>a&b &amp; &#169; &#x1F600; &#; a && b</p>";
+        assert_eq!(color(src, Lang::Html, "&b"), FG);
+        assert_eq!(color(src, Lang::Html, "&amp;"), c.kw);
+        assert_eq!(color(src, Lang::Html, "&#169;"), c.kw);
+        assert_eq!(color(src, Lang::Html, "&#x1F600;"), c.kw);
+        assert_eq!(color(src, Lang::Html, "&#;"), FG);
+        assert_eq!(color(src, Lang::Html, "&&"), FG);
+        assert_eq!(entity_end(b"&amp;", 0), Some(5));
+        assert_eq!(entity_end(b"&", 0), None);
+        assert_eq!(entity_end(b"&#1#2;", 0), None);
+    }
+
+    #[test]
+    fn markdown_link_text_is_the_last_bracket() {
+        let c = cs();
+        let l = Lang::Markdown;
+        let src = "see [a] [b](u) and [c] end\n";
+        assert_eq!(color(src, l, "[a]"), FG);
+        assert_eq!(color(src, l, "[b]"), c.key);
+        assert_eq!(color(src, l, "(u)"), c.func);
+        assert_eq!(color(src, l, "[c]"), FG);
+        // Many brackets on one line stay quick (each `]` is looked for once).
+        let many = "[x ".repeat(20000);
+        let _ = run(&many, l);
     }
 }
