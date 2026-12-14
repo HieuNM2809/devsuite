@@ -179,6 +179,16 @@ pub mod engine {
     /// The first `keep` matches with their groups, the number of matches (counted up to
     /// `count_cap`) and whether the count stopped at the cap.
     pub fn find_all(re: &Regex, text: &str, keep: usize, count_cap: usize) -> (Vec<Hit>, usize, bool) {
+        find_all_stop(re, text, keep, count_cap, &|| false).unwrap_or_default()
+    }
+
+    /// How often (in matches or lines) a long loop asks whether its job is still wanted.
+    const STOP_EVERY: usize = 512;
+
+    /// [`find_all`] that gives up (None) as soon as `stop` says the result is no longer wanted
+    /// (the inputs changed while it ran): a stale search over a big text then no longer holds
+    /// back the next one.
+    pub fn find_all_stop(re: &Regex, text: &str, keep: usize, count_cap: usize, stop: &dyn Fn() -> bool) -> Option<(Vec<Hit>, usize, bool)> {
         let mut hits = Vec::new();
         let (mut cb, mut cc) = (0usize, 0usize); // running byte → char position
         let mut to_char = |b: usize| {
@@ -186,7 +196,10 @@ pub mod engine {
             cb = b;
             cc
         };
-        for caps in re.captures_iter(text).take(keep) {
+        for (k, caps) in re.captures_iter(text).take(keep).enumerate() {
+            if k % STOP_EVERY == STOP_EVERY - 1 && stop() {
+                return None;
+            }
             let m = caps.get(0).unwrap();
             let cs = to_char(m.start());
             let ce = cs + text[m.start()..m.end()].chars().count();
@@ -195,10 +208,16 @@ pub mod engine {
         }
         if hits.len() < keep {
             let n = hits.len();
-            return (hits, n, false);
+            return Some((hits, n, false));
         }
-        let total = re.find_iter(text).take(count_cap).count();
-        (hits, total, total >= count_cap)
+        let mut total = 0;
+        for _ in re.find_iter(text).take(count_cap) {
+            total += 1;
+            if total % (STOP_EVERY * 16) == 0 && stop() {
+                return None;
+            }
+        }
+        Some((hits, total, total >= count_cap))
     }
 
     /// The char offset of byte `b` within `text[from_b..]`, given the char offset of `from_b`.
@@ -213,11 +232,31 @@ pub mod engine {
     /// The Replace preview: the output, the byte spans of the inserted texts in it (the first
     /// `keep`) and how many replacements were made. Same result as `Regex::replace_all`.
     pub fn replace_preview(re: &Regex, text: &str, tpl: &str, keep: usize) -> (String, Vec<(usize, usize)>, usize) {
-        let mut out = String::with_capacity(text.len());
+        let (out, spans, n, _) = replace_capped(re, text, tpl, keep, usize::MAX, &|| false).unwrap_or_default();
+        (out, spans, n)
+    }
+
+    /// The Replace output is cut past this many bytes: a template like "$0$0$0…" on a big text,
+    /// or an empty pattern that matches between every character, could otherwise need gigabytes.
+    pub const MAX_OUT: usize = 64 << 20;
+
+    /// [`replace_preview`] with the output cut at about `max_out` bytes (the replacements are
+    /// still all counted) and the job dropped (None) when `stop` says so. The last value says
+    /// whether the output was cut.
+    pub fn replace_capped(re: &Regex, text: &str, tpl: &str, keep: usize, max_out: usize, stop: &dyn Fn() -> bool) -> Option<(String, Vec<(usize, usize)>, usize, bool)> {
+        let mut out = String::with_capacity(text.len().min(max_out));
         let mut spans = Vec::new();
         let mut last = 0;
         let mut n = 0;
+        let mut cut = false;
         for caps in re.captures_iter(text) {
+            if n % STOP_EVERY == STOP_EVERY - 1 && stop() {
+                return None;
+            }
+            n += 1;
+            if cut {
+                continue;
+            }
             let m = caps.get(0).unwrap();
             out.push_str(&text[last..m.start()]);
             let a = out.len();
@@ -226,14 +265,62 @@ pub mod engine {
                 spans.push((a, out.len()));
             }
             last = m.end();
-            n += 1;
+            if out.len() > max_out {
+                cut = true;
+            }
         }
-        out.push_str(&text[last..]);
-        (out, spans, n)
+        if !cut {
+            out.push_str(&text[last..]);
+        }
+        Some((out, spans, n, cut))
+    }
+
+    /// The kept matches as a tab-separated table (for a spreadsheet): a header row ("#", "match",
+    /// then each group by number and name), one row per match. Tabs and line breaks inside a
+    /// value are written as \t, \r and \n so every match stays on one row; a group that took no
+    /// part is left empty.
+    pub fn hits_tsv(text: &str, hits: &[Hit], names: &[Option<String>]) -> String {
+        let cell = |s: &str| s.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n");
+        let mut head = vec!["#".to_string(), "match".to_string()];
+        for (g, n) in names.iter().enumerate() {
+            head.push(match n {
+                Some(n) => format!("{} {}", g + 1, cell(n)),
+                None => (g + 1).to_string(),
+            });
+        }
+        let mut out = head.join("\t");
+        out.push('\n');
+        for (k, h) in hits.iter().enumerate() {
+            let mut row = vec![(k + 1).to_string(), cell(text.get(h.start..h.end).unwrap_or(""))];
+            for g in 0..names.len() {
+                row.push(h.groups.get(g).copied().flatten().and_then(|(a, b)| text.get(a..b)).map(cell).unwrap_or_default());
+            }
+            out.push_str(&row.join("\t"));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// How many of `hits` each group took part in (non-empty or empty, but present).
+    pub fn group_presence(hits: &[Hit], ngroups: usize) -> Vec<usize> {
+        let mut v = vec![0; ngroups];
+        for h in hits {
+            for (g, s) in h.groups.iter().enumerate().take(ngroups) {
+                if s.is_some() {
+                    v[g] += 1;
+                }
+            }
+        }
+        v
     }
 
     /// Split mode: the first `keep` pieces and their number.
     pub fn split(re: &Regex, text: &str, keep: usize) -> (Vec<String>, usize) {
+        split_stop(re, text, keep, &|| false).unwrap_or_default()
+    }
+
+    /// [`split`] that gives up (None) when `stop` says the result is no longer wanted.
+    pub fn split_stop(re: &Regex, text: &str, keep: usize, stop: &dyn Fn() -> bool) -> Option<(Vec<String>, usize)> {
         let mut v = Vec::new();
         let mut n = 0;
         for s in re.split(text) {
@@ -241,8 +328,11 @@ pub mod engine {
                 v.push(s.to_string());
             }
             n += 1;
+            if n % (STOP_EVERY * 4) == 0 && stop() {
+                return None;
+            }
         }
-        (v, n)
+        Some((v, n))
     }
 
     /// The group references in a replacement template, as `regex` reads them: `$name` takes the
@@ -725,7 +815,18 @@ pub mod engine {
 
     /// A bracketed class at `i`: end index, closed?, the items for the description, negated?
     fn class(cs: &[(usize, char)], i: usize, x: bool) -> (usize, bool, Vec<String>, bool) {
+        class_at(cs, i, x, 0)
+    }
+
+    /// Nested classes deeper than this are not described (the `regex` parser refuses them too):
+    /// a pasted run of thousands of "[" must not overflow the stack of the UI thread.
+    const MAX_CLASS_DEPTH: usize = 64;
+
+    fn class_at(cs: &[(usize, char)], i: usize, x: bool, depth: usize) -> (usize, bool, Vec<String>, bool) {
         let n = cs.len();
+        if depth > MAX_CLASS_DEPTH {
+            return (n, false, Vec::new(), false);
+        }
         let ch = |k: usize| cs.get(k).map(|c| c.1);
         let mut j = i + 1;
         let neg = ch(j) == Some('^');
@@ -783,7 +884,7 @@ pub mod engine {
                 }
             }
             if c == '[' {
-                let (k, ok, sub, sneg) = class(cs, j, x);
+                let (k, ok, sub, sneg) = class_at(cs, j, x, depth + 1);
                 if !ok {
                     return (n, false, items, neg);
                 }
@@ -865,6 +966,11 @@ pub mod engine {
     /// piece after a final "\n" is not a line). The first `keep` lines as (start byte, end byte,
     /// matched), the number of lines that match and the number of lines.
     pub fn line_results(re: &Regex, text: &str, keep: usize) -> (Vec<(usize, usize, bool)>, usize, usize) {
+        line_results_stop(re, text, keep, &|| false).unwrap_or_default()
+    }
+
+    /// [`line_results`] that gives up (None) when `stop` says the result is no longer wanted.
+    pub fn line_results_stop(re: &Regex, text: &str, keep: usize, stop: &dyn Fn() -> bool) -> Option<(Vec<(usize, usize, bool)>, usize, usize)> {
         let mut v = Vec::new();
         let (mut hits, mut n) = (0, 0);
         let mut start = 0;
@@ -883,8 +989,11 @@ pub mod engine {
                 v.push((a, a + line.len(), ok));
             }
             n += 1;
+            if n % (STOP_EVERY * 4) == 0 && stop() {
+                return None;
+            }
         }
-        (v, hits, n)
+        Some((v, hits, n))
     }
 
     // ---------- code in other languages ----------
@@ -1260,8 +1369,13 @@ enum LineShow {
 /// Lines kept for the line-by-line list.
 const MAX_LINES: usize = 20_000;
 
+/// Tokens (or groups) drawn in the Explain tab; that list is not virtualised.
+const MAX_EXPLAIN: usize = 1_500;
+
 struct Job {
     gen: u64,
+    /// The newest inputs' number: a job whose `gen` is older stops early.
+    latest: Arc<AtomicU64>,
     pat: String,
     flags: Flags,
     text: String,
@@ -1287,8 +1401,13 @@ struct Found {
 /// Line-by-line results: (whole line, lines kept, lines that match, lines).
 type LineRes = (bool, Arc<Vec<(usize, usize, bool)>>, usize, usize);
 
-/// The Replace preview: the output, the spans of the inserted texts, the number of replacements.
-type Replaced = (String, Vec<(usize, usize)>, usize);
+/// The Replace preview: the output, the spans of the inserted texts, the number of replacements
+/// and whether the output was cut at `MAX_OUT`.
+type Replaced = (String, Vec<(usize, usize)>, usize, bool);
+
+/// The Replace panel shows at most this many bytes of the output (laying out more would freeze
+/// the window); copying and applying use all of it.
+const SHOW_OUT: usize = 2 << 20;
 
 struct Done {
     gen: u64,
@@ -1296,21 +1415,48 @@ struct Done {
     res: Result<Found, PatError>,
 }
 
-fn work(j: Job) -> Done {
+/// Runs one job; None when newer inputs came while it ran (its result would be thrown away).
+fn work(j: Job) -> Option<Done> {
     let t0 = std::time::Instant::now();
-    let res = build(&j.pat, j.flags).map(|re| {
-        let names = re.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
-        let (hits, total, capped) = find_all(&re, &j.text, MAX_KEEP, MAX_COUNT);
-        let replaced = (j.mode == Mode::Replace).then(|| Arc::new(replace_preview(&re, &j.text, &j.tpl, MAX_KEEP)));
-        let pieces = (j.mode == Mode::Split).then(|| Arc::new(split(&re, &j.text, MAX_KEEP)));
-        let lines = j.lines.map(|whole| {
-            let r = if whole { build_whole(&j.pat, j.flags).map_err(|e| e.msg)? } else { re.clone() };
-            let (v, hit, n) = line_results(&r, &j.text, MAX_LINES);
-            Ok((whole, Arc::new(v), hit, n))
-        });
-        Found { names, hits, total, capped, replaced, pieces, lines }
-    });
-    Done { gen: j.gen, ms: t0.elapsed().as_secs_f64() * 1000.0, res }
+    let (gen, latest) = (j.gen, j.latest.clone());
+    let stop = move || latest.load(Ordering::Relaxed) != gen;
+    let res = match build(&j.pat, j.flags) {
+        Err(e) => Err(e),
+        Ok(re) => {
+            let names = re.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
+            let (hits, total, capped) = find_all_stop(&re, &j.text, MAX_KEEP, MAX_COUNT, &stop)?;
+            let replaced = match j.mode {
+                Mode::Replace => Some(Arc::new(replace_capped(&re, &j.text, &j.tpl, MAX_KEEP, MAX_OUT, &stop)?)),
+                _ => None,
+            };
+            let pieces = match j.mode {
+                Mode::Split => Some(Arc::new(split_stop(&re, &j.text, MAX_KEEP, &stop)?)),
+                _ => None,
+            };
+            let lines = match j.lines {
+                None => None,
+                Some(whole) => Some(match if whole { build_whole(&j.pat, j.flags).map_err(|e| e.msg) } else { Ok(re.clone()) } {
+                    Err(m) => Err(m),
+                    Ok(r) => {
+                        let (v, hit, n) = line_results_stop(&r, &j.text, MAX_LINES, &stop)?;
+                        Ok((whole, Arc::new(v), hit, n))
+                    }
+                }),
+            };
+            Ok(Found { names, hits, total, capped, replaced, pieces, lines })
+        }
+    };
+    Some(Done { gen: j.gen, ms: t0.elapsed().as_secs_f64() * 1000.0, res })
+}
+
+/// Runs a job, turning a panic into an error shown in place of the results (otherwise the page
+/// would wait for them forever).
+fn work_guarded(j: Job) -> Option<Done> {
+    let gen = j.gen;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(j))) {
+        Ok(d) => d,
+        Err(_) => Some(Done { gen, ms: 0.0, res: Err(PatError { span: None, line: 0, col: 0, msg: t("Lỗi nội bộ khi chạy mẫu này").to_string() }) }),
+    }
 }
 
 /// A list row in the match panel: a match, or one of its groups.
@@ -1329,6 +1475,8 @@ pub struct State {
     side: Side,
     // worker
     gen: u64,
+    /// `gen` shared with the worker, so a search for older inputs stops early.
+    latest: Arc<AtomicU64>,
     dirty_at: Option<f64>,
     /// A search is running on the worker thread.
     in_flight: Arc<AtomicBool>,
@@ -1357,6 +1505,8 @@ pub struct State {
     case_res: Option<((u64, u64), Result<Vec<bool>, String>)>,
     /// The Explain tab shows the group tree instead of the token list.
     explain_tree: bool,
+    /// The match list shows only the matches, without a row per capture group.
+    hide_groups: bool,
     /// (version, characters, lines) of the test text.
     counts: (u64, usize, usize),
     /// The test text before it was cleared or replaced (one step of undo).
@@ -1455,6 +1605,7 @@ impl Default for State {
             cases_ver: 0,
             case_res: None,
             explain_tree: false,
+            hide_groups: false,
             counts: (u64::MAX, 0, 1),
             text_undo: None,
             text_gal: None,
@@ -1467,6 +1618,7 @@ impl Default for State {
             mode: Mode::Match,
             side: Side::Matches,
             gen: 0,
+            latest: Arc::new(AtomicU64::new(0)),
             dirty_at: None,
             in_flight: Arc::new(AtomicBool::new(false)),
             tx: None,
@@ -1538,6 +1690,7 @@ fn tok_color(p: &Palette, k: Tk) -> Color32 {
 impl State {
     fn mark(&mut self) {
         self.gen += 1;
+        self.latest.store(self.gen, Ordering::Relaxed);
         // Negative: "changed, time not known yet"; `pump` stamps it with the frame time.
         self.dirty_at = Some(-1.0);
     }
@@ -1602,14 +1755,17 @@ impl State {
         self.in_flight.store(true, Ordering::SeqCst);
         let flight = Busy(self.in_flight.clone());
         let lines = (self.side == Side::Lines).then_some(self.saved.whole_line);
-        let job = Job { gen: self.gen, pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, lines };
+        let job = Job { gen: self.gen, latest: self.latest.clone(), pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, lines };
         let tx = self.tx.clone().expect("channel");
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let d = work(job);
+            let d = work_guarded(job);
             // Cleared before the result is read, and on a panic too (the guard drops).
             drop(flight);
-            let _ = tx.send(d);
+            if let Some(d) = d {
+                let _ = tx.send(d);
+            }
+            // Also when the job was dropped as stale: the repaint starts the newest one.
             ctx.request_repaint();
         });
     }
@@ -1623,8 +1779,10 @@ impl State {
         if let Some(f) = self.found() {
             for (k, h) in f.hits.iter().enumerate() {
                 v.push(Row::Hit(k));
-                for g in 0..h.groups.len() {
-                    v.push(Row::Group(k, g));
+                if !self.hide_groups {
+                    for g in 0..h.groups.len() {
+                        v.push(Row::Group(k, g));
+                    }
                 }
             }
         }
@@ -1910,6 +2068,17 @@ impl State {
             store_saved(&self.saved);
             kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã xoá “{}”", gone.name)));
         }
+    }
+
+    /// Selects bytes `s..e` of the pattern in its editor and focuses it.
+    fn select_in_pattern(&self, ctx: &egui::Context, s: usize, e: usize) {
+        let pat = &self.pattern;
+        let at = |b: usize| pat.get(..b.min(pat.len())).map_or(pat.chars().count(), |x| x.chars().count());
+        let id = wid("tbre-pat");
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(at(s)), CCursor::new(at(e)))));
+        egui::TextEdit::store_state(ctx, id, st);
+        ctx.memory_mut(|m| m.request_focus(id));
     }
 
     fn insert_in_pattern(&mut self, ctx: &egui::Context, s: &str) {
@@ -2324,15 +2493,23 @@ impl State {
             let mut apply = false;
             // Only results of the current text can replace it.
             let current = !self.busy();
+            let cut = rep.as_ref().is_some_and(|r| r.3);
             Self::panel_head(ui, p, t("Kết quả thay thế"), "", |ui| {
-                if rep.is_some() && kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
-                    copy = true;
+                if rep.is_some() {
+                    let tip = if cut { t("Sao chép kết quả (phần đầu, đã bị cắt)") } else { t("Sao chép kết quả") };
+                    if kit::icon_btn(ui, p, "copy", tip).clicked() {
+                        copy = true;
+                    }
                 }
-                if rep.is_some() && current && kit::icon_btn(ui, p, "check", t("Dùng kết quả làm văn bản thử (có thể hoàn tác)")).clicked() {
-                    apply = true;
+                if rep.is_some() && current {
+                    // A cut output would lose the end of the text: not offered as the new text.
+                    let r = ui.add_enabled_ui(!cut, |ui| kit::icon_btn(ui, p, "check", t("Dùng kết quả làm văn bản thử (có thể hoàn tác)"))).inner;
+                    if r.on_disabled_hover_text(t("Kết quả quá lớn nên đã bị cắt: không thể dùng làm văn bản thử")).clicked() {
+                        apply = true;
+                    }
                 }
             });
-            if let (true, Some(r)) = (apply, &rep) {
+            if let (true, false, Some(r)) = (apply, cut, &rep) {
                 self.text_undo = Some(std::mem::replace(&mut self.text, r.0.clone()));
                 self.sel = None;
                 self.mark();
@@ -2343,11 +2520,25 @@ impl State {
                 ui.label(RichText::new(t("Kết quả thay thế hiện ở đây.")).color(p.fg3));
                 return;
             };
-            let (out, spans) = (&rep.0, &rep.1);
+            let (full, spans) = (&rep.0, &rep.1);
             if copy {
-                ui.ctx().copy_text(out.clone());
+                ui.ctx().copy_text(full.clone());
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
             }
+            if cut {
+                ui.label(RichText::new(tf(format!("Kết quả vượt {} MB nên đã bị cắt; số chỗ thay vẫn được đếm đủ.", MAX_OUT >> 20))).size(11.5).color(hue(p, 0x9a6700, 0xe3b341)));
+            }
+            // Only the start of a huge output is laid out.
+            let out: &str = if full.len() > SHOW_OUT {
+                let mut e = SHOW_OUT;
+                while !full.is_char_boundary(e) {
+                    e -= 1;
+                }
+                ui.label(RichText::new(tf(format!("Chỉ hiện {} MB đầu của kết quả; nút sao chép lấy đủ.", SHOW_OUT >> 20))).size(11.5).color(p.fg3));
+                &full[..e]
+            } else {
+                full
+            };
             let pp = *p;
             let key = (self.done.as_ref().map_or(0, |d| d.gen), p.dark);
             let mut cache = self.rep_gal.take();
@@ -2489,7 +2680,10 @@ impl State {
         let names = &f.names;
         let rows = &self.rows;
         let hits = &f.hits;
-        ui.horizontal(|ui| {
+        let mut hide = self.hide_groups;
+        let mut legend_pick: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Mỗi kết quả một dòng")).clicked() {
                 let all: Vec<&str> = hits.iter().filter_map(|h| text.get(h.start..h.end)).collect();
                 ui.ctx().copy_text(all.join("\n"));
@@ -2511,7 +2705,57 @@ impl State {
                 ui.ctx().copy_text(serde_json::to_string_pretty(&v).unwrap_or_default());
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
             }
+            if kit::btn(ui, p, "table", t("Bảng")).on_hover_text(t("Sao chép dạng bảng (TSV): mỗi kết quả một hàng, mỗi nhóm một cột — dán thẳng vào Excel / Google Sheets")).clicked() {
+                ui.ctx().copy_text(hits_tsv(text, hits, names));
+                kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép bảng {} hàng", hits.len())));
+            }
+            if !names.is_empty() {
+                let tip = if hide { t("Hiện một hàng cho mỗi nhóm bắt dưới từng kết quả") } else { t("Chỉ liệt kê kết quả, ẩn các hàng nhóm bắt") };
+                let icon = if hide { "eye-off" } else { "brackets" };
+                if kit::icon_btn_on(ui, p, icon, tip, !hide).clicked() {
+                    hide = !hide;
+                }
+            }
         });
+        // The groups as a legend in the colours of the text: how many of the listed matches each
+        // one took part in; a click selects the group in the pattern.
+        if !names.is_empty() {
+            let seen = group_presence(hits, names.len());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for g in 0..names.len().min(60) {
+                    let col = group_color(p, g);
+                    let label = match &names[g] {
+                        Some(n) => format!("{} {}", g + 1, n),
+                        None => format!("{}", g + 1),
+                    };
+                    let label = kit::elide(ui, &label, 140.0, 12.0);
+                    let resp = egui::Frame::new()
+                        .fill(group_bg(p, g))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(&label).font(egui::FontId::monospace(12.0)).color(crate::theme::readable(col, p.bg, p.fg, 3.0)));
+                                let faint = seen[g] < hits.len();
+                                ui.label(RichText::new(format!("{}/{}", seen[g], hits.len())).size(11.0).color(if faint { p.fg2 } else { p.fg3 }));
+                            });
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let name = names[g].as_deref().map_or(String::new(), |n| format!(" “{}”", n));
+                    let tip = tf(format!("Nhóm #{}{}: có giá trị ở {} / {} kết quả đang liệt kê. Bấm để chọn nhóm trong mẫu.", g + 1, name, seen[g], hits.len()));
+                    if resp.on_hover_text(tip).clicked() {
+                        legend_pick = Some(g + 1);
+                    }
+                }
+                if names.len() > 60 {
+                    ui.label(RichText::new(tf(format!("… và {} nhóm nữa", names.len() - 60))).size(11.5).color(p.fg3));
+                }
+            });
+        }
         ui.add_space(2.0);
         let row_h = 24.0;
         let mut pick = None;
@@ -2584,6 +2828,26 @@ impl State {
                 let shown = kit::elide_with(&shown, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
                 let vc = if val.is_empty() { p.fg3 } else { col };
                 painter.text(egui::pos2(value_x, cy), egui::Align2::LEFT_CENTER, shown, mono(), vc);
+                // The whole value (the row may cut it) and where it is.
+                let resp = resp.on_hover_ui(|ui| {
+                    ui.set_max_width(460.0);
+                    let head = match g {
+                        None => tf(format!("Kết quả #{}", k + 1)),
+                        Some(g) => match names.get(g).cloned().flatten() {
+                            Some(n) => tf(format!("Kết quả #{} · nhóm #{} “{}”", k + 1, g + 1, n)),
+                            None => tf(format!("Kết quả #{} · nhóm #{}", k + 1, g + 1)),
+                        },
+                    };
+                    ui.label(RichText::new(head).family(crate::theme::semibold()).size(12.0));
+                    if let Some((a, b)) = span {
+                        let line = text.get(..h.start).map_or(1, |s| s.matches('\n').count() + 1);
+                        ui.label(RichText::new(tf(format!("Ký tự {}–{} · dòng {} · {} ký tự", a, b, line, b - a))).size(11.5).color(p.fg3));
+                    }
+                    let full: String = val.chars().take(1200).collect();
+                    let more = val.chars().count() > 1200;
+                    let shown = if val.is_empty() && span.is_some() { t("(chuỗi rỗng)").to_string() } else if more { format!("{}…", full) } else { full };
+                    ui.add(egui::Label::new(RichText::new(shown).font(mono()).color(p.fg)).wrap());
+                });
                 if resp.clicked() {
                     pick = Some(k);
                 }
@@ -2592,12 +2856,26 @@ impl State {
                         ui.ctx().copy_text(val.clone());
                         ui.close();
                     }
+                    if g.is_none() && !h.groups.is_empty() && ui.button(t("Sao chép các nhóm (mỗi nhóm một dòng)")).clicked() {
+                        let all: Vec<String> = h.groups.iter().map(|s| s.and_then(|(a, b)| text.get(a..b)).unwrap_or("").to_string()).collect();
+                        ui.ctx().copy_text(all.join("\n"));
+                        ui.close();
+                    }
                 });
             }
         });
         ui.ctx().data_mut(|d| d.insert_temp(wid("tbre-matches-off"), o.state.clamped_offset().y));
         if let Some(k) = pick {
             self.select(k);
+        }
+        if hide != self.hide_groups {
+            self.hide_groups = hide;
+            self.rows = self.make_rows();
+        }
+        if let Some(g) = legend_pick {
+            if let Some(nd) = group_tree(&self.pattern, &self.toks).into_iter().find(|n| n.index == Some(g)) {
+                self.select_in_pattern(ui.ctx(), nd.start, nd.end);
+            }
         }
     }
 
@@ -2879,7 +3157,10 @@ impl State {
         ui.label(RichText::new(which).size(11.5).color(p.fg3));
         let mut pick = None;
         egui::ScrollArea::vertical().id_salt("tbre-gtree").auto_shrink(false).show(ui, |ui| {
-            for (i, nd) in nodes.iter().enumerate() {
+            if nodes.len() > MAX_EXPLAIN {
+                ui.label(RichText::new(tf(format!("Mẫu dài: chỉ hiện {} nhóm đầu trong {} nhóm.", MAX_EXPLAIN, nodes.len()))).size(11.5).color(p.fg3));
+            }
+            for (i, nd) in nodes.iter().enumerate().take(MAX_EXPLAIN) {
                 let resp = ui
                     .horizontal(|ui| {
                         ui.set_min_height(26.0);
@@ -2957,7 +3238,10 @@ impl State {
         let mut hover = None;
         let mut pick = None;
         egui::ScrollArea::vertical().id_salt("tbre-explain").auto_shrink(false).show(ui, |ui| {
-            for (k, tk) in self.toks.iter().enumerate() {
+            if self.toks.len() > MAX_EXPLAIN {
+                ui.label(RichText::new(tf(format!("Mẫu dài: chỉ giải thích {} phần đầu trong {} phần.", MAX_EXPLAIN, self.toks.len()))).size(11.5).color(p.fg3));
+            }
+            for (k, tk) in self.toks.iter().enumerate().take(MAX_EXPLAIN) {
                 if tk.kind == Tk::Space {
                     continue;
                 }
@@ -3066,7 +3350,10 @@ fn pattern_job(s: &str, toks: &[Tok], hover: Option<usize>, err: Option<(usize, 
         }
         let mut f = fmt(p, &font);
         if fresh {
-            if let Some((k, tk)) = toks.iter().enumerate().find(|(_, t)| t.start <= a && b <= t.end) {
+            // The tokens are in order and do not overlap: a binary search finds the one over
+            // this part (a linear search per part made a long pasted pattern freeze the window).
+            let k = toks.partition_point(|t| t.end <= a);
+            if let Some(tk) = toks.get(k).filter(|t| t.start <= a && b <= t.end) {
                 f.color = tok_color(p, tk.kind);
                 if hover == Some(k) {
                     f.background = p.accent.gamma_multiply(if p.dark { 0.30 } else { 0.18 });
@@ -3647,5 +3934,73 @@ mod tests {
         .join();
         assert!(r.is_err());
         assert!(!flag.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn stale_jobs_stop_early_and_fresh_ones_finish() {
+        let text = "a ".repeat(50_000);
+        let r = re("a");
+        assert!(find_all_stop(&r, &text, MAX_KEEP, MAX_COUNT, &|| true).is_none());
+        assert!(split_stop(&r, &text, 10, &|| true).is_none());
+        assert!(line_results_stop(&r, &"a\n".repeat(10_000), 10, &|| true).is_none());
+        assert!(replace_capped(&r, &text, "b", 10, MAX_OUT, &|| true).is_none());
+        // Never stopped: the same results as the plain forms.
+        assert_eq!(find_all_stop(&r, &text, 10, MAX_COUNT, &|| false), Some(find_all(&r, &text, 10, MAX_COUNT)));
+        assert_eq!(find_all(&r, &text, 10, MAX_COUNT).1, 50_000);
+        // Small jobs never even ask.
+        assert!(find_all_stop(&r, "a a", 10, 10, &|| true).is_some());
+    }
+
+    #[test]
+    fn replace_output_is_cut_but_counted() {
+        let text = "x".repeat(1000);
+        let (out, spans, n, cut) = replace_capped(&re(""), &text, "$0$0$0$0", 10, 100, &|| false).unwrap();
+        assert!(cut);
+        assert_eq!(n, 1001, "every empty match is still counted");
+        assert!(out.len() <= 100 + 8 && out.len() > 100);
+        assert_eq!(spans.len(), 10);
+        // Under the cap: identical to replace_all.
+        let (out, _, n, cut) = replace_capped(&re("x"), "axbx", "[$0]", 10, 100, &|| false).unwrap();
+        assert_eq!((out.as_str(), n, cut), ("a[x]b[x]", 2, false));
+        assert_eq!(replace_preview(&re("x"), "axbx", "[$0]", 10).0, re("x").replace_all("axbx", "[$0]"));
+    }
+
+    #[test]
+    fn matches_as_a_table_and_group_presence() {
+        let text = "k1=v\t1;k2;";
+        let r = re(r"(?<key>k\d)(?:=([^;]*))?;");
+        let (hits, _, _) = find_all(&r, text, 10, 10);
+        let names: Vec<Option<String>> = r.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
+        let tsv = hits_tsv(text, &hits, &names);
+        assert_eq!(tsv, "#\tmatch\t1 key\t2\n1\tk1=v\\t1;\tk1\tv\\t1\n2\tk2;\tk2\t\n");
+        assert_eq!(tsv.lines().count(), 3, "a tab inside a value stays on its row");
+        assert_eq!(group_presence(&hits, names.len()), vec![2, 1]);
+        assert_eq!(hits_tsv("", &[], &[]), "#\tmatch\n");
+        // Backslashes and newlines are escaped too, so the table reads back unambiguously.
+        let (h, _, _) = find_all(&re(r"(?s).+"), "a\\n\nb", 1, 1);
+        assert_eq!(hits_tsv("a\\n\nb", &h, &[]).lines().nth(1), Some("1\ta\\\\n\\nb"));
+    }
+
+    #[test]
+    fn deep_class_nesting_does_not_overflow_the_explainer() {
+        let pat = "[".repeat(200_000);
+        let toks = explain(&pat, Flags::default());
+        assert!(!toks.is_empty());
+        assert_eq!(toks.last().map(|t| t.end), Some(pat.len()));
+        // Still described normally at a sane depth.
+        let toks = explain("[a[b]]", Flags::default());
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].kind, Tk::Class);
+    }
+
+    #[test]
+    fn long_patterns_explain_quickly() {
+        let pat = "ab+".repeat(20_000);
+        let t0 = std::time::Instant::now();
+        let toks = explain(&pat, Flags::default());
+        assert!(t0.elapsed().as_secs_f32() < 5.0);
+        // In order and not overlapping: the binary search of the pattern colouring relies on it.
+        for w in toks.windows(2) {
+            assert!(w[0].end <= w[1].start, "{:?}", &w[..]);
+        }
     }
 }

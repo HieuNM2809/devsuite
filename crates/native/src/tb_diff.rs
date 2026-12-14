@@ -166,7 +166,7 @@ pub mod engine {
         let mut rows = Vec::with_capacity(n.max(m) + 16);
         let (mut i, mut j) = (0usize, 0usize);
         for &(pa, pb) in pairs.iter().chain(std::iter::once(&(n, m))) {
-            gap(&left, &right, i..pa, j..pb, o.blank, &mut rows);
+            gap(&left, &right, i..pa, j..pb, o, &mut rows);
             if pa < n && pb < m {
                 rows.push(Row { kind: Kind::Same, l: Some(pa as u32), r: Some(pb as u32) });
             }
@@ -186,9 +186,132 @@ pub mod engine {
         Diff { left, right, left_nl, right_nl, rows, ulines, blocks, ublocks, added, removed, opts: o }
     }
 
-    /// The rows between two matched lines: changed lines paired in order, ignored blank lines
-    /// kept apart so they never pair with a real line.
-    fn gap(left: &[String], right: &[String], a: Range<usize>, b: Range<usize>, blank: bool, rows: &mut Vec<Row>) {
+    /// Changes up to this many removed × added lines look for similar lines to pair.
+    const PAIR_CELLS: usize = 2_500;
+    /// How alike (Dice coefficient of character pairs) two lines must be to be paired out of order.
+    const PAIR_MIN: f32 = 0.5;
+
+    /// The rows between two matched lines. Lines that are clearly alike are paired first (so
+    /// "one line removed, then that next line edited" pairs the edited line with its new form
+    /// instead of with the removed one, and its word highlights make sense); the rest pair in
+    /// order.
+    fn gap(left: &[String], right: &[String], a: Range<usize>, b: Range<usize>, o: Opts, rows: &mut Vec<Row>) {
+        let blank_in = o.blank && (left[a.clone()].iter().any(|l| is_blank(l)) || right[b.clone()].iter().any(|l| is_blank(l)));
+        let small = !a.is_empty() && !b.is_empty() && a.len() * b.len() <= PAIR_CELLS && a.len() + b.len() > 2;
+        if !blank_in && small {
+            let anchors = similar_pairs(&left[a.clone()], &right[b.clone()], o);
+            if !anchors.is_empty() {
+                let (mut i, mut j) = (a.start, b.start);
+                for (x, y) in anchors {
+                    let (x, y) = (a.start + x, b.start + y);
+                    gap_in_order(left, right, i..x, j..y, o.blank, rows);
+                    rows.push(Row { kind: Kind::Mod, l: Some(x as u32), r: Some(y as u32) });
+                    i = x + 1;
+                    j = y + 1;
+                }
+                gap_in_order(left, right, i..a.end, j..b.end, o.blank, rows);
+                return;
+            }
+        }
+        gap_in_order(left, right, a, b, o.blank, rows);
+    }
+
+    /// Sorted character pairs of a line's first 400 characters, as compared (options applied).
+    fn bigrams(l: &str, o: Opts) -> Vec<u64> {
+        let k = key_text(l.trim(), o);
+        let cs: Vec<char> = k.chars().take(400).collect();
+        let mut v: Vec<u64> = cs.windows(2).map(|w| ((w[0] as u64) << 32) | w[1] as u64).collect();
+        if v.is_empty() {
+            v.extend(cs.first().map(|&c| c as u64));
+        }
+        v.sort_unstable();
+        v
+    }
+
+    /// The Dice coefficient of two sorted bigram lists: 1 for the same, 0 for nothing shared.
+    pub fn dice(a: &[u64], b: &[u64]) -> f32 {
+        if a.is_empty() && b.is_empty() {
+            return 1.0;
+        }
+        let (mut i, mut j, mut both) = (0, 0, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    both += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        2.0 * both as f32 / (a.len() + b.len()) as f32
+    }
+
+    /// How alike two lines are, 0 to 1 (the options apply).
+    pub fn line_similarity(a: &str, b: &str, o: Opts) -> f32 {
+        dice(&bigrams(a, o), &bigrams(b, o))
+    }
+
+    /// The pairs (in order) of alike removed / added lines with the most likeness in all: a
+    /// weighted LCS where only pairs at least `PAIR_MIN` alike may be taken.
+    pub fn similar_pairs(a: &[String], b: &[String], o: Opts) -> Vec<(usize, usize)> {
+        let (n, m) = (a.len(), b.len());
+        let ga: Vec<Vec<u64>> = a.iter().map(|l| bigrams(l, o)).collect();
+        let gb: Vec<Vec<u64>> = b.iter().map(|l| bigrams(l, o)).collect();
+        let w = |i: usize, j: usize| {
+            let s = dice(&ga[i], &gb[j]);
+            (s >= PAIR_MIN).then_some(s)
+        };
+        // best[i][j]: the most likeness pairing a[i..] with b[j..].
+        let mut best = vec![0f32; (n + 1) * (m + 1)];
+        let mut take = vec![false; (n + 1) * (m + 1)];
+        let at = |i: usize, j: usize| i * (m + 1) + j;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                let skip = best[at(i + 1, j)].max(best[at(i, j + 1)]);
+                let pair = w(i, j).map(|s| s + best[at(i + 1, j + 1)]);
+                match pair {
+                    // Ties go to pairing, earliest first: in-order pairing stays the default.
+                    Some(v) if v >= skip => {
+                        best[at(i, j)] = v;
+                        take[at(i, j)] = true;
+                    }
+                    _ => best[at(i, j)] = skip,
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if take[at(i, j)] {
+                out.push((i, j));
+                i += 1;
+                j += 1;
+            } else if best[at(i + 1, j)] >= best[at(i, j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        out
+    }
+
+    /// How much of the two texts is the same, 0 to 1: twice the unchanged lines over all lines
+    /// (blank lines the options leave out are not counted). Two empty texts are the same.
+    pub fn similarity(d: &Diff) -> f32 {
+        let same = d.rows.iter().filter(|r| r.kind == Kind::Same).count();
+        let ign: usize = d.rows.iter().filter(|r| r.kind == Kind::Ign).map(|r| r.l.is_some() as usize + r.r.is_some() as usize).sum();
+        let all = (d.left.len() + d.right.len()).saturating_sub(ign);
+        if all == 0 {
+            return 1.0;
+        }
+        (2 * same) as f32 / all as f32
+    }
+
+    /// Changed lines paired in order, ignored blank lines kept apart so they never pair with a
+    /// real line.
+    fn gap_in_order(left: &[String], right: &[String], a: Range<usize>, b: Range<usize>, blank: bool, rows: &mut Vec<Row>) {
         let (mut i, mut j) = (a.start, b.start);
         while i < a.end || j < b.end {
             let lb = blank && i < a.end && is_blank(&left[i]);
@@ -419,6 +542,12 @@ pub mod engine {
     /// The tokens of a line (byte ranges): every character, or words (letters, digits, `_`),
     /// runs of whitespace and single other characters.
     pub fn tokens(s: &str, chars: bool) -> Vec<Range<usize>> {
+        tokens_upto(s, chars, usize::MAX).unwrap_or_default()
+    }
+
+    /// [`tokens`], or None as soon as there are more than `cap` of them (a minified file's
+    /// megabyte-long line is not cut into millions of ranges just to be marked whole).
+    fn tokens_upto(s: &str, chars: bool, cap: usize) -> Option<Vec<Range<usize>>> {
         let class = |c: char| if c.is_alphanumeric() || c == '_' { 1 } else if c.is_whitespace() { 2 } else { 0 };
         let mut out: Vec<Range<usize>> = Vec::new();
         let mut prev = 0u8;
@@ -427,11 +556,16 @@ pub mod engine {
             let e = i + c.len_utf8();
             match out.last_mut() {
                 Some(last) if !chars && k != 0 && k == prev => last.end = e,
-                _ => out.push(i..e),
+                _ => {
+                    if out.len() >= cap {
+                        return None;
+                    }
+                    out.push(i..e)
+                }
             }
             prev = k;
         }
-        out
+        Some(out)
     }
 
     /// Too many tokens: the whole line counts as changed.
@@ -439,12 +573,9 @@ pub mod engine {
 
     /// The changed byte ranges of two paired lines (left, right).
     pub fn intra(a: &str, b: &str, chars: bool, o: Opts) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-        let ta = tokens(a, chars);
-        let tb = tokens(b, chars);
         let whole = |s: &str| if s.is_empty() { Vec::new() } else { vec![0..s.len()] };
-        if ta.len() + tb.len() > MAX_TOKENS {
-            return (whole(a), whole(b));
-        }
+        let Some(ta) = tokens_upto(a, chars, MAX_TOKENS) else { return (whole(a), whole(b)) };
+        let Some(tb) = tokens_upto(b, chars, MAX_TOKENS - ta.len()) else { return (whole(a), whole(b)) };
         let mut ids = Interner::default();
         let mut key = |s: &str| {
             if o.ws && is_blank(s) {
@@ -458,6 +589,8 @@ pub mod engine {
         let ka: Vec<u32> = ta.iter().map(|r| key(&a[r.clone()])).collect();
         let kb: Vec<u32> = tb.iter().map(|r| key(&b[r.clone()])).collect();
         let pairs = myers(&ka, &kb);
+        let len = |s: &str, t: &[Range<usize>]| t.iter().map(|r| s[r.clone()].chars().count()).collect::<Vec<usize>>();
+        let pairs = cleanup(&pairs, &len(a, &ta), &len(b, &tb));
         let mut ma = vec![false; ta.len()];
         let mut mb = vec![false; tb.len()];
         for (x, y) in pairs {
@@ -465,6 +598,51 @@ pub mod engine {
             mb[y] = true;
         }
         (spans(a, &ta, &ma, o.ws), spans(b, &tb, &mb, o.ws))
+    }
+
+    /// Drops short coincidental matches between two changes (like diff-match-patch's semantic
+    /// cleanup): a run of matched tokens with a change on both sides of it, no longer (in
+    /// characters) than the bigger side of the change before it and of the one after it, is
+    /// counted as changed too. "foo.bar(x)" → "qux.zap(y)" then shows as one change instead of
+    /// confetti around the "." and "(" they happen to share. `la` / `lb` are the tokens'
+    /// lengths; the pairs stay in order.
+    pub fn cleanup(pairs: &[(usize, usize)], la: &[usize], lb: &[usize]) -> Vec<(usize, usize)> {
+        let mut pairs = pairs.to_vec();
+        for _ in 0..16 {
+            // Runs of consecutive pairs: (index of first pair, length).
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (k, p) in pairs.iter().enumerate() {
+                match runs.last_mut() {
+                    Some(r) if k > 0 && pairs[k - 1].0 + 1 == p.0 && pairs[k - 1].1 + 1 == p.1 => r.1 += 1,
+                    _ => runs.push((k, 1)),
+                }
+            }
+            // The change before run `r` (in characters, the bigger side).
+            let edit = |a0: usize, a1: usize, b0: usize, b1: usize| la[a0..a1].iter().sum::<usize>().max(lb[b0..b1].iter().sum::<usize>());
+            let mut drop = vec![false; pairs.len()];
+            let mut any = false;
+            for (q, &(k, n)) in runs.iter().enumerate() {
+                let (a0, b0) = pairs[k];
+                let (a1, b1) = (a0 + n, b0 + n);
+                let (pa, pb) = if q == 0 { (0, 0) } else { let (k2, n2) = runs[q - 1]; (pairs[k2].0 + n2, pairs[k2].1 + n2) };
+                let (na, nb) = match runs.get(q + 1) {
+                    Some(&(k2, _)) => pairs[k2],
+                    None => (la.len(), lb.len()),
+                };
+                let before = edit(pa, a0, pb, b0);
+                let after = edit(a1, na, b1, nb);
+                let eq: usize = la[a0..a1].iter().sum();
+                if before > 0 && after > 0 && eq <= before && eq <= after {
+                    drop[k..k + n].iter_mut().for_each(|d| *d = true);
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+            pairs = pairs.into_iter().zip(drop).filter(|(_, d)| !d).map(|(p, _)| p).collect();
+        }
+        pairs
     }
 
     /// Joins the unmatched tokens into ranges; a single whitespace token between two changed
@@ -796,6 +974,8 @@ pub struct State {
     ed_rects: [Rect; 2],
     /// Asking before a reload throws away edits.
     confirm_reload: bool,
+    /// The comparison of these inputs (`gen`) failed: not tried again until they change.
+    failed_gen: Option<u64>,
 }
 
 impl Default for State {
@@ -825,6 +1005,7 @@ impl Default for State {
             paste_into: None,
             ed_rects: [Rect::NOTHING; 2],
             confirm_reload: false,
+            failed_gen: None,
         }
     }
 }
@@ -1189,10 +1370,16 @@ impl State {
                     self.set_diff(Arc::new(d), gen);
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The worker died without an answer (a panic): say so once and do not start
+                    // the same comparison again in a loop; the next edit tries again.
+                    self.failed_gen = Some(job.gen);
+                    self.job = None;
+                    kit::toast(ctx, kit::Kind::Error, t("So sánh thất bại do lỗi nội bộ; hãy sửa văn bản hoặc đổi tuỳ chọn để thử lại"));
+                }
             }
         }
-        if self.job.is_some() || self.diff_gen == self.gen {
+        if self.job.is_some() || self.diff_gen == self.gen || self.failed_gen == Some(self.gen) {
             return;
         }
         if let Some(at) = self.edited_at {
@@ -1544,7 +1731,8 @@ impl State {
     fn save_patch(&self, ctx: &egui::Context) {
         let stem = if self.right.name.is_empty() { "changes".to_string() } else { self.right.name.clone() };
         if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu patch")).set_file_name(format!("{stem}.patch")).save_file() {
-            match std::fs::write(&path, self.patch()) {
+            // Atomic: a failed write never leaves half a patch over an existing file.
+            match crate::theme::write_atomic(&path, &self.patch()) {
                 Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
                 Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
             }
@@ -1559,10 +1747,14 @@ impl State {
             left.push(tf(format!("{} thay đổi", d.blocks.len())));
             if d.blocks.is_empty() && !(d.left.is_empty() && d.right.is_empty()) {
                 left.push(t("Giống nhau").to_string());
+            } else if !d.blocks.is_empty() {
+                left.push(tf(format!("Giống {:.0}%", (engine::similarity(d) * 100.0).floor())));
             }
         }
         left.push(tf(format!("Trái {} dòng · Phải {} dòng", self.left.lines(), self.right.lines())));
-        if self.job.is_some() || self.diff_gen != self.gen {
+        if self.failed_gen == Some(self.gen) {
+            right.push(t("So sánh thất bại").to_string());
+        } else if self.job.is_some() || self.diff_gen != self.gen {
             right.push(t("Đang so sánh…").to_string());
         } else if self.view != View::Input {
             right.push(t("F7 / Shift+F7: thay đổi kế tiếp / trước").to_string());
@@ -1729,6 +1921,10 @@ impl State {
             return;
         }
         let Some(d) = self.diff.clone() else {
+            if self.failed_gen == Some(self.gen) {
+                kit::empty_state(ui, p, "alert", RichText::new(t("So sánh thất bại")).family(crate::theme::semibold()).size(15.0), t("Có lỗi nội bộ khi so sánh hai văn bản này. Sửa văn bản hoặc đổi tuỳ chọn để thử lại."), |_| {});
+                return;
+            }
             kit::loading(ui, p, t("Đang so sánh…"));
             return;
         };
@@ -2393,5 +2589,65 @@ mod tests {
     fn clipboard_fills_the_empty_left_first() {
         assert!(!clipboard_side(true));
         assert!(clipboard_side(false));
+    }
+    #[test]
+    fn word_highlights_drop_coincidental_matches() {
+        // Only "." and "(" are shared inside: one change, not confetti around them; the ")" at
+        // the end is a real shared edge and stays unmarked.
+        let a = "foo.bar(x)";
+        let b = "qux.zap(y)";
+        let (l, r) = intra(a, b, false, Opts::default());
+        assert_eq!(l, vec![0..a.len() - 1], "{l:?}");
+        assert_eq!(r, vec![0..b.len() - 1], "{r:?}");
+        // A real shared part longer than the changes around it stays unmarked.
+        let a = "alpha = compute_total(items, tax);";
+        let b = "beta = compute_total(items, fee);";
+        let (l, _) = intra(a, b, false, Opts::default());
+        assert_eq!(l.iter().map(|x| &a[x.clone()]).collect::<Vec<_>>(), vec!["alpha", "tax"]);
+        // By characters too.
+        let (l, r) = intra("abcdef", "xbzdyf", true, Opts::default());
+        assert_eq!((l, r), (vec![0..5], vec![0..5]), "only the shared last \"f\" stays");
+        // The cleanup itself: a 1-char run between two 3-char changes goes, a run at the edge stays.
+        assert_eq!(cleanup(&[(0, 0), (2, 2), (4, 4)], &[3, 3, 1, 3, 3], &[3, 3, 1, 3, 3]), vec![(0, 0), (4, 4)]);
+        assert_eq!(cleanup(&[], &[1], &[1]), vec![]);
+    }
+
+    #[test]
+    fn huge_lines_are_marked_whole_without_tokenising_them() {
+        let a = "x ".repeat(2_000_000);
+        let b = "y ".repeat(2_000_000);
+        let t0 = std::time::Instant::now();
+        let (l, r) = intra(&a, &b, true, Opts::default());
+        assert!(t0.elapsed().as_secs_f32() < 2.0);
+        assert_eq!((l, r), (vec![0..a.len()], vec![0..b.len()]));
+    }
+
+    #[test]
+    fn alike_lines_pair_even_out_of_order() {
+        // A line removed, then the next one edited: the edited line pairs with its new form.
+        let x = d("keep\nremoved entirely\nlet total = price * qty;\nend\n", "keep\nlet total = price * quantity;\nend\n");
+        assert_eq!(kinds(&x), "=-*=");
+        assert_eq!(x.rows[2], Row { kind: Kind::Mod, l: Some(2), r: Some(1) });
+        // An inserted line before an edited one.
+        let x = d("a\nfn main() { run(); }\nz\n", "a\n// new comment here\nfn main() { run(true); }\nz\n");
+        assert_eq!(kinds(&x), "=+*=");
+        // Nothing alike: pairs stay in order, as before.
+        let x = d("1\nx\ny\n2\n", "1\nz\n2\n");
+        assert_eq!(kinds(&x), "=*-=");
+        assert!(line_similarity("let total = price * qty;", "let total = price * quantity;", Opts::default()) > 0.7);
+        assert!(line_similarity("abc", "xyz", Opts::default()) < 0.1);
+        assert_eq!(line_similarity("Same", "same", Opts { case: true, ..Default::default() }), 1.0);
+        assert_eq!(similar_pairs(&["aaaa".into(), "bbbb".into()], &["bbbx".into()], Opts::default()), vec![(1, 0)]);
+    }
+
+    #[test]
+    fn similarity_score() {
+        assert_eq!(similarity(&d("", "")), 1.0);
+        assert_eq!(similarity(&d("a\nb\n", "a\nb\n")), 1.0);
+        assert_eq!(similarity(&d("a\nb\n", "c\nd\n")), 0.0);
+        assert!((similarity(&d("a\nb\nc\nd\n", "a\nb\nc\nX\n")) - 0.75).abs() < 1e-6);
+        // Ignored blank lines do not count.
+        let x = diff_texts("a\n\nb\n", "a\nb\n", Opts { blank: true, ..Default::default() });
+        assert_eq!(similarity(&x), 1.0);
     }
 }
