@@ -6,7 +6,9 @@
 //! create) another note (renaming a note updates the links to it), backlinks, a word count, a sort menu (latest edit / newest / title), and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
 //! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
 //! to "Thùng rác", where they can be restored, deleted one by one or emptied for good (each
-//! after a confirmation). A failed write is retried and the data is written again on close.
+//! after a confirmation); right after a delete a "Hoàn tác" bar (or Ctrl+Z) puts it back. Markdown
+//! files import as notes, and every note exports to a folder as .md files (never over a file
+//! already there). A failed write is retried and the data is written again on close.
 //!
 //! Every change is saved after a short pause by a writer thread: the JSON goes to a temp file
 //! which is then renamed over the real one, so a crash never leaves half a file behind.
@@ -199,6 +201,35 @@ impl Data {
             Trashed::Task(t) => self.tasks.push(t),
         }
     }
+
+    /// Undoes a delete: takes the trash entries of `items` (id, the task's index before the delete)
+    /// back out, notes to the list and tasks to their old places. Entries no longer in the trash
+    /// (restored or purged since) are skipped. Returns how many came back.
+    fn untrash(&mut self, items: &[(u64, usize)]) -> usize {
+        let mut items = items.to_vec();
+        // Inserting from the lowest old index up puts every task back exactly where it was.
+        items.sort_by_key(|x| x.1);
+        let mut n = 0;
+        for (id, at) in items {
+            let Some(i) = self.trash.iter().rposition(|t| trashed_id(&t.item) == id) else { continue };
+            match self.trash.remove(i).item {
+                Trashed::Note(x) => self.notes.push(x),
+                Trashed::Task(x) => {
+                    let at = at.min(self.tasks.len());
+                    self.tasks.insert(at, x);
+                }
+            }
+            n += 1;
+        }
+        n
+    }
+}
+
+fn trashed_id(t: &Trashed) -> u64 {
+    match t {
+        Trashed::Note(n) => n.id,
+        Trashed::Task(t) => t.id,
+    }
 }
 
 // ------------------------------------------------------------------ persistence
@@ -314,6 +345,60 @@ impl Saver {
     }
 }
 
+// ------------------------------------------------------------------ undo bar
+
+/// How long the "Hoàn tác" bar stays after a delete, in seconds.
+pub(crate) const UNDO_SECS: f64 = 10.0;
+
+/// What the undo bar asks for this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UndoAct {
+    Keep,
+    Undo,
+    Close,
+}
+
+/// A small floating bar at the bottom centre of `area` with `msg` and a "Hoàn tác" button, until
+/// egui time `until`. Ctrl+Z undoes too while no text field has the focus (a focused field keeps
+/// its own undo). Shared by the notes, snippets and cheat sheet pages.
+pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: &str, msg: &str, until: f64) -> UndoAct {
+    let now = ctx.input(|i| i.time);
+    if now >= until {
+        return UndoAct::Close;
+    }
+    let mut act = UndoAct::Keep;
+    if ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) {
+        act = UndoAct::Undo;
+    }
+    let text_w = (area.width() - 200.0).clamp(80.0, 380.0);
+    egui::Area::new(egui::Id::NULL.with(("tb-undo-bar", key)))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(area.center().x, area.bottom() - 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 6, top: 5, bottom: 5 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let shown = kit::elide(ui, msg, text_w, 13.0);
+                    let r = ui.label(RichText::new(&shown).size(13.0).color(p.fg));
+                    if shown != msg {
+                        r.on_hover_text(msg);
+                    }
+                    if kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text("Ctrl+Z").clicked() {
+                        act = UndoAct::Undo;
+                    }
+                    if kit::icon_btn(ui, p, "close", t("Đóng")).clicked() && act == UndoAct::Keep {
+                        act = UndoAct::Close;
+                    }
+                });
+            });
+        });
+    if act == UndoAct::Keep {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
+    }
+    act
+}
+
 // ------------------------------------------------------------------ text helpers
 
 /// Lower case without Vietnamese marks (composed or combining): "Báo cáo" → "bao cao".
@@ -398,6 +483,57 @@ pub fn md_file_name(n: &Note) -> String {
         name = "ghi-chu".into();
     }
     format!("{name}.md")
+}
+
+/// A note read from a Markdown file, in the shape `note_markdown` writes: a first "# " line is
+/// the title and a line of only #tags right after it the tags; the rest is the body. A file
+/// without such a heading takes its file name (`stem`, without ".md") as the title.
+/// Returns (title, tags, body).
+pub fn note_from_markdown(stem: &str, text: &str) -> (String, Vec<String>, String) {
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+        lines.next();
+    }
+    let mut title = stem.trim().to_string();
+    if let Some(h) = lines.peek().and_then(|l| l.trim_end().strip_prefix("# ")) {
+        title = h.trim().to_string();
+        lines.next();
+        while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+            lines.next();
+        }
+    }
+    let mut tags = Vec::new();
+    let is_tag_line = |l: &str| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        // "#!" is a shebang ("#!/bin/sh"), not a tag.
+        !words.is_empty() && words.iter().all(|w| w.starts_with('#') && w.chars().nth(1).is_some_and(|c| c != '#' && c != '!'))
+    };
+    if lines.peek().is_some_and(|l| is_tag_line(l)) {
+        add_tags(&mut tags, lines.next().unwrap_or_default());
+        while lines.peek().is_some_and(|l| l.trim().is_empty()) {
+            lines.next();
+        }
+    }
+    let body = lines.collect::<Vec<_>>().join("\n").trim_end().to_string();
+    (title, tags, body)
+}
+
+/// A file name not in `taken` (compared ignoring case, as Windows does): `name`, else
+/// "stem (2).ext", "stem (3).ext"… The name returned is added to `taken`.
+pub fn unique_name(name: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let mut out = name.to_string();
+    let mut n = 2;
+    while taken.contains(&out.to_lowercase()) {
+        out = format!("{stem} ({n}){ext}");
+        n += 1;
+    }
+    taken.insert(out.to_lowercase());
+    out
 }
 
 /// A line of Markdown without its leading marks ("# ", "- [ ] ", "> ").
@@ -1073,7 +1209,7 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> e
 /// Asks where to save a note as Markdown and writes it there.
 fn export_note(ctx: &egui::Context, n: &Note) {
     let Some(path) = rfd::FileDialog::new().set_title(t("Xuất ghi chú")).set_file_name(md_file_name(n)).add_filter("Markdown", &["md"]).save_file() else { return };
-    match std::fs::write(&path, note_markdown(n)) {
+    match write_atomic(&path, &note_markdown(n)) {
         Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất ra {}", path.display()))),
         Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được: {}", e))),
     }
@@ -1124,6 +1260,9 @@ pub struct State {
     rename_from: Option<(u64, String)>,
     /// The last write failed: it is tried again, and the data is written when the page closes.
     save_failed: bool,
+    /// The last delete, for the "Hoàn tác" bar: its message, the trashed ids with each task's
+    /// index before the delete, and until when (egui time) the bar shows.
+    undo: Option<(String, Vec<(u64, usize)>, f64)>,
     dirty: bool,
     last_change: f64,
     saving: bool,
@@ -1156,6 +1295,7 @@ impl Default for State {
             purge_one: None,
             rename_from: None,
             save_failed: false,
+            undo: None,
             dirty: false,
             last_change: 0.0,
             saving: false,
@@ -1339,7 +1479,7 @@ impl State {
             self.data.notes.retain(|n| n.id != id);
         } else {
             self.data.trash_note(id, now_ms());
-            kit::toast(ctx, kit::Kind::Info, t("Đã chuyển ghi chú vào Thùng rác"));
+            self.set_undo(ctx, t("Đã chuyển ghi chú vào Thùng rác").to_string(), vec![(id, 0)]);
         }
         let order: Vec<u64> = order.into_iter().filter(|x| *x != id).collect();
         if self.sel == Some(id) {
@@ -1347,6 +1487,107 @@ impl State {
             self.narrow_editor = false;
         }
         self.touch(ctx);
+    }
+
+    /// Offers to undo a delete for a few seconds (the bar replaces the plain toast).
+    fn set_undo(&mut self, ctx: &egui::Context, msg: String, items: Vec<(u64, usize)>) {
+        let now = ctx.input(|i| i.time);
+        self.undo = Some((msg, items, now + UNDO_SECS));
+    }
+
+    /// Puts back what the last delete moved to the trash.
+    fn undo_delete(&mut self, ctx: &egui::Context) {
+        let Some((_, items, _)) = self.undo.take() else { return };
+        let n = self.data.untrash(&items);
+        if n == 0 {
+            return;
+        }
+        // A single note comes back selected.
+        if let [(id, _)] = items[..] {
+            if self.note_idx(Some(id)).is_some() {
+                self.view = View::Notes;
+                self.select(Some(id));
+            }
+        }
+        kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục"));
+        self.touch(ctx);
+    }
+
+    /// Asks for Markdown files and imports each as a new note (the same title and text as a note
+    /// already there is skipped).
+    fn import_md(&mut self, ctx: &egui::Context) {
+        let Some(files) = rfd::FileDialog::new().set_title(t("Nhập ghi chú từ tệp Markdown")).add_filter("Markdown", &["md", "markdown", "txt"]).pick_files() else { return };
+        let (mut added, mut same, mut failed) = (0usize, 0usize, 0usize);
+        let mut first = None;
+        let now = now_ms();
+        for f in files {
+            let text = match std::fs::metadata(&f) {
+                Ok(m) if m.len() > 8 * 1024 * 1024 => Err(()),
+                _ => std::fs::read(&f).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|_| ()),
+            };
+            let Ok(text) = text else {
+                failed += 1;
+                continue;
+            };
+            let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let (title, tags, body) = note_from_markdown(&stem, &text);
+            if title.trim().is_empty() && body.trim().is_empty() {
+                failed += 1;
+                continue;
+            }
+            if self.data.notes.iter().any(|n| n.title.trim() == title.trim() && n.body.trim_end() == body) {
+                same += 1;
+                continue;
+            }
+            let id = self.data.new_id();
+            self.data.notes.push(Note { id, title, body, tags, created: now, updated: now, pinned: false });
+            first.get_or_insert(id);
+            added += 1;
+        }
+        if let Some(id) = first {
+            self.view = View::Notes;
+            self.search.clear();
+            self.tag_filter = None;
+            self.select(Some(id));
+            self.touch(ctx);
+        }
+        let mut msg = tf(format!("Đã nhập {} ghi chú", added));
+        if same > 0 {
+            msg.push_str(&tf(format!(", bỏ qua {} ghi chú đã có", same)));
+        }
+        if failed > 0 {
+            msg.push_str(&tf(format!(", {} tệp không đọc được", failed)));
+        }
+        kit::toast(ctx, if added == 0 && failed > 0 { kit::Kind::Error } else { kit::Kind::Ok }, msg);
+    }
+
+    /// Writes every note as a .md file into a folder the user picks; files already there are
+    /// never written over (a new note takes "name (2).md").
+    fn export_all(&mut self, ctx: &egui::Context) {
+        if self.data.notes.is_empty() {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title(t("Chọn thư mục để xuất mọi ghi chú")).pick_folder() else { return };
+        let mut taken: std::collections::HashSet<String> = std::fs::read_dir(&dir).map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()).unwrap_or_default();
+        let (mut ok, mut err) = (0usize, None);
+        for id in self.sorted_notes() {
+            let Some(i) = self.note_idx(Some(id)) else { continue };
+            let n = &self.data.notes[i];
+            if n.title.trim().is_empty() && n.body.trim().is_empty() {
+                continue;
+            }
+            let name = unique_name(&md_file_name(n), &mut taken);
+            match write_atomic(&dir.join(&name), &note_markdown(n)) {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    err.get_or_insert(e.to_string());
+                }
+            }
+        }
+        match err {
+            None => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất {} ghi chú ra {}", ok, dir.display()))),
+            Some(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Đã xuất {} ghi chú; có tệp không ghi được: {}", ok, e))),
+        }
     }
 
     /// Once the title field of a renamed note loses focus: `[[old title]]` links in other notes
@@ -1402,6 +1643,14 @@ impl State {
         });
         ui.allocate_rect(body, Sense::hover());
         self.status_ui(ui, p);
+        if let Some((msg, _, until)) = &self.undo {
+            let (msg, until) = (msg.clone(), *until);
+            match undo_bar(&ctx, p, body, "notes", &msg, until) {
+                UndoAct::Undo => self.undo_delete(&ctx),
+                UndoAct::Close => self.undo = None,
+                UndoAct::Keep => {}
+            }
+        }
         self.confirm_ui(&ctx, p);
         self.save_tick(&ctx);
     }
@@ -1452,17 +1701,29 @@ impl State {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
                     }
+                    let has_notes = self.data.notes.iter().any(|n| !(n.title.trim().is_empty() && n.body.trim().is_empty()));
+                    let r = ui.add_enabled_ui(has_notes, |ui| kit::icon_btn(ui, p, "export", t("Xuất mọi ghi chú ra thư mục (mỗi ghi chú một tệp .md)…"))).inner;
+                    if !has_notes {
+                        r.on_disabled_hover_text(t("Chưa có ghi chú để xuất"));
+                    } else if r.clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.export_all(&ctx);
+                    }
+                    if kit::icon_btn(ui, p, "import", t("Nhập tệp Markdown (.md) thành ghi chú…")).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.import_md(&ctx);
+                    }
                 }
                 View::Todo => {
                     let done = self.data.tasks.iter().filter(|t| t.done).count();
                     if done > 0 && kit::btn(ui, p, "trash", &tf(format!("Dọn {} việc đã xong", done))).clicked() {
                         let now = now_ms();
-                        let ids: Vec<u64> = self.data.tasks.iter().filter(|t| t.done).map(|t| t.id).collect();
-                        for id in ids {
-                            self.data.trash_task(id, now);
+                        let items: Vec<(u64, usize)> = self.data.tasks.iter().enumerate().filter(|(_, t)| t.done).map(|(i, t)| (t.id, i)).collect();
+                        for (id, _) in &items {
+                            self.data.trash_task(*id, now);
                         }
                         let ctx = ui.ctx().clone();
-                        kit::toast(&ctx, kit::Kind::Info, tf(format!("Đã chuyển {} việc vào Thùng rác", done)));
+                        self.set_undo(&ctx, tf(format!("Đã chuyển {} việc vào Thùng rác", done)), items);
                         self.touch(&ctx);
                     }
                 }
@@ -1538,6 +1799,8 @@ impl State {
                                 }
                             }
                             close = true;
+                            // What the bar would bring back may be gone now.
+                            self.undo = None;
                             self.touch(ctx);
                         }
                         if kit::btn(ui, p, "", t("Huỷ")).clicked() {
@@ -2216,10 +2479,11 @@ impl State {
             }
         }
         if let Some(id) = trash {
+            let at = self.data.tasks.iter().position(|x| x.id == id).unwrap_or(0);
             self.data.trash_task(id, now_ms());
             self.edit_task = None;
             self.edit_due = None;
-            kit::toast(&ctx, kit::Kind::Info, t("Đã chuyển việc vào Thùng rác"));
+            self.set_undo(&ctx, t("Đã chuyển việc vào Thùng rác").to_string(), vec![(id, at)]);
             changed = true;
         }
         if changed {
@@ -2263,7 +2527,11 @@ impl State {
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             let w = ui.available_width();
-                            ui.label(RichText::new(kit::elide(ui, &name, w, 13.0)).size(13.0).color(p.fg));
+                            let shown = kit::elide(ui, &name, w, 13.0);
+                            let r = ui.label(RichText::new(&shown).size(13.0).color(p.fg));
+                            if shown != name {
+                                r.on_hover_text(&name);
+                            }
                             ui.label(RichText::new(tf(format!("{} · xoá lúc {}", kind, when(it.at, now)))).size(11.0).color(p.fg3));
                         });
                     });
@@ -2603,6 +2871,65 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before + 1);
         assert!(load_from(&path).unwrap().is_some(), "the new data was written");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_puts_notes_and_tasks_back_where_they_were() {
+        let mut d = Data::default();
+        d.fix_ids();
+        for i in 1..=5 {
+            let id = d.new_id();
+            d.tasks.push(Task { id, text: format!("t{i}"), done: i % 2 == 1, ..Default::default() });
+        }
+        let n = d.new_id();
+        d.notes.push(Note { id: n, title: "Ghi chú".into(), ..Default::default() });
+        let before = d.tasks.clone();
+        // "Dọn việc đã xong": tasks 1, 3, 5 (indexes 0, 2, 4) go to the trash together.
+        let items: Vec<(u64, usize)> = d.tasks.iter().enumerate().filter(|(_, t)| t.done).map(|(i, t)| (t.id, i)).collect();
+        for (id, _) in &items {
+            d.trash_task(*id, 1);
+        }
+        d.trash_note(n, 2);
+        assert_eq!(d.tasks.len(), 2);
+        assert_eq!(d.untrash(&items), 3);
+        assert_eq!(d.tasks, before, "same order as before the delete");
+        assert_eq!(d.untrash(&[(n, 0)]), 1);
+        assert!(d.trash.is_empty() && d.notes.iter().any(|x| x.id == n));
+        // Already restored (or purged): nothing happens.
+        assert_eq!(d.untrash(&[(n, 0)]), 0);
+        // An old index past the end lands at the end.
+        let id = d.tasks[0].id;
+        d.trash_task(id, 3);
+        assert_eq!(d.untrash(&[(id, 99)]), 1);
+        assert_eq!(d.tasks.last().map(|t| t.id), Some(id));
+    }
+
+    #[test]
+    fn markdown_files_import_as_notes() {
+        let mut n = note("Kế hoạch C#", "- [ ] a\n\n## Phần 2\nxong");
+        n.tags = vec!["việc".into(), "q4".into()];
+        // What export writes reads back the same.
+        assert_eq!(note_from_markdown("tep", &note_markdown(&n)), ("Kế hoạch C#".to_string(), n.tags.clone(), n.body.clone()));
+        // No heading: the file name is the title; CRLF, BOM and blank lines are handled.
+        assert_eq!(note_from_markdown(" Nhật ký ", "\u{feff}\r\n\r\ndòng 1\r\ndòng 2\r\n\r\n"), ("Nhật ký".to_string(), vec![], "dòng 1\ndòng 2".to_string()));
+        // "## x" is not the title; "#tag" alone after the title is the tags; "# x" in a tag line is not.
+        assert_eq!(note_from_markdown("a", "## Mục\nx"), ("a".to_string(), vec![], "## Mục\nx".to_string()));
+        assert_eq!(note_from_markdown("a", "# T\n#một #hai\n\nbody"), ("T".to_string(), vec!["một".to_string(), "hai".to_string()], "body".to_string()));
+        assert_eq!(note_from_markdown("a", "# T\n#một ## hai\nbody"), ("T".to_string(), vec![], "#một ## hai\nbody".to_string()));
+        assert_eq!(note_from_markdown("", ""), (String::new(), vec![], String::new()));
+        assert_eq!(note_from_markdown("run", "#!/bin/sh\necho"), ("run".to_string(), vec![], "#!/bin/sh\necho".to_string()));
+    }
+
+    #[test]
+    fn exported_file_names_never_clash() {
+        let mut taken: std::collections::HashSet<String> = ["a.md".to_string(), "b (2).md".to_string()].into_iter().collect();
+        assert_eq!(unique_name("A.md", &mut taken), "A (2).md", "case is ignored, as on Windows");
+        assert_eq!(unique_name("a.md", &mut taken), "a (3).md");
+        assert_eq!(unique_name("b.md", &mut taken), "b.md");
+        assert_eq!(unique_name("b.md", &mut taken), "b (3).md");
+        assert_eq!(unique_name("Kế hoạch.md", &mut taken), "Kế hoạch.md");
+        assert_eq!(unique_name("noext", &mut taken), "noext");
+        assert_eq!(unique_name("noext", &mut taken), "noext (2)");
     }
 
     #[test]

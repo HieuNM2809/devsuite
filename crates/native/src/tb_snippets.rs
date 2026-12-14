@@ -5,6 +5,8 @@
 //! "most used" / title sorting, search matches highlighted in the code and the list, duplicate
 //! (Ctrl+D), stars with a "Yêu thích" filter (Ctrl+Shift+S), JSON import / export, a library file
 //! that cannot be read is backed up and never saved over until the user starts a new one, and atomic persistence in native-tb-snippets.json.
+//! A delete can be undone for a few seconds ("Hoàn tác" bar or Ctrl+Z); a failed save is retried
+//! and the library is written once more when the page closes.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -536,6 +538,17 @@ pub fn merge(into: &mut Vec<Snippet>, incoming: Vec<Snippet>) -> (usize, usize) 
     (added, skipped)
 }
 
+/// Puts a deleted snippet back at index `at` (the end when the list got shorter), with a new id
+/// when a snippet made since took its old one. Returns its id.
+pub fn restore_snippet(list: &mut Vec<Snippet>, mut s: Snippet, at: usize) -> u64 {
+    if s.id == 0 || list.iter().any(|x| x.id == s.id) {
+        s.id = list.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+    }
+    let id = s.id;
+    list.insert(at.min(list.len()), s);
+    id
+}
+
 fn now_ts() -> i64 {
     chrono::Local::now().timestamp()
 }
@@ -586,11 +599,12 @@ fn back_up(path: &Path) -> Option<PathBuf> {
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 
-fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>>>) {
+/// `result` gets how the write went (nothing when a newer save overtook it).
+fn save_in_background(path: PathBuf, text: String, result: Arc<Mutex<Option<Result<(), String>>>>) {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        if let Some(Err(e)) = write_in_turn(seq, &path, &text) {
-            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+        if let Some(r) = write_in_turn(seq, &path, &text) {
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
     });
 }
@@ -705,8 +719,15 @@ pub struct State {
     view: Vec<usize>,
     /// When the library last changed and has not been saved yet (egui time).
     dirty_at: Option<f64>,
-    /// Saving is off after a load failure until the user changes something.
-    save_err: Arc<Mutex<Option<String>>>,
+    /// How the last background save went.
+    save_err: Arc<Mutex<Option<Result<(), String>>>>,
+    /// The last save failed: it is tried again a few seconds later and when the page closes.
+    save_failing: bool,
+    /// A save was started this session: the page writes once more when it closes, so a save
+    /// still running then can never be the last word.
+    sent: bool,
+    /// The snippet deleted last, its index and until when (egui time) the undo bar shows.
+    undo: Option<(Snippet, usize, f64)>,
     hl: syntax::Cache,
     fill: Option<FillForm>,
     /// Values typed in fill forms this session, by placeholder name.
@@ -740,6 +761,9 @@ impl Default for State {
             view: Vec::new(),
             dirty_at: None,
             save_err: Arc::new(Mutex::new(None)),
+            save_failing: false,
+            sent: false,
+            undo: None,
             hl: syntax::Cache::default(),
             fill: None,
             remembered: HashMap::new(),
@@ -756,8 +780,8 @@ impl Default for State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        // Unsaved edits are written before the page goes away.
-        if self.dirty_at.is_some() && self.load_error.is_none() && !shot() {
+        // Unsaved edits (or a failed or still running save) are written before the page goes away.
+        if (self.dirty_at.is_some() || self.save_failing || self.sent) && self.load_error.is_none() && !shot() {
             let _ = save_blocking(&data_path(), &to_json(&self.snippets));
         }
     }
@@ -809,6 +833,7 @@ impl State {
             return;
         }
         save_in_background(data_path(), to_json(&self.snippets), self.save_err.clone());
+        self.sent = true;
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
@@ -865,12 +890,23 @@ impl State {
 
     fn delete(&mut self, id: u64, now: f64) {
         let Some(i) = self.index_of(id) else { return };
-        self.snippets.remove(i);
+        let gone = self.snippets.remove(i);
+        self.undo = Some((gone, i, now + crate::tb_notes::UNDO_SECS));
         // Select the neighbour in the list.
         let pos = self.view.iter().position(|&v| v == i);
         self.touch(now);
         self.refresh_view();
         self.selected = pos.and_then(|p| self.view.get(p.min(self.view.len().saturating_sub(1)))).map(|&v| self.snippets[v].id);
+    }
+
+    /// Puts the snippet deleted last back where it was, and selects it.
+    fn undo_delete(&mut self, now: f64) {
+        let Some((s, i, _)) = self.undo.take() else { return };
+        let id = restore_snippet(&mut self.snippets, s, i);
+        self.selected = Some(id);
+        self.narrow_editor = false;
+        self.touch(now);
+        self.pending_toast = Some((kit::Kind::Ok, t("Đã khôi phục").to_string()));
     }
 
     /// Stars or unstars a snippet (does not count as an edit of its text).
@@ -943,7 +979,7 @@ impl State {
                 ctx.request_repaint();
                 return;
             };
-            let r = std::fs::write(&path, text).map(|_| (path, n)).map_err(|e| e.to_string());
+            let r = write_atomic(&path, &text).map(|_| (path, n));
             let _ = tx.send(Io::Exported(r));
             ctx.request_repaint();
         });
@@ -953,8 +989,21 @@ impl State {
         if let Some((k, m)) = self.pending_toast.take() {
             kit::toast(ctx, k, m);
         }
-        if let Some(e) = self.save_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được thư viện đoạn mã: {}", e)));
+        let saved = self.save_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match saved {
+            Some(Ok(())) => self.save_failing = false,
+            Some(Err(e)) => {
+                // Shown once per run of failures; the library is written again a few seconds
+                // later (and when the page closes) instead of the change being forgotten.
+                if !self.save_failing {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được thư viện đoạn mã: {}", e)));
+                }
+                self.save_failing = true;
+                if self.dirty_at.is_none() {
+                    self.dirty_at = Some(now + 4.0);
+                }
+            }
+            None => {}
         }
         if let Some(rx) = &self.io {
             match rx.try_recv() {
@@ -983,8 +1032,10 @@ impl State {
         if let Some(at) = self.dirty_at {
             if now - at > 0.8 {
                 self.save_now();
+                // Read back how the write went.
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((at + 0.85 - now).clamp(0.05, 5.0)));
             }
         }
     }
@@ -993,6 +1044,7 @@ impl State {
         if !self.loaded {
             self.load();
         }
+        let page = ui.max_rect();
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         self.poll(&ctx, now);
@@ -1049,6 +1101,16 @@ impl State {
 
         self.fill_ui(&ctx, p);
         self.delete_ui(&ctx, p, now);
+        if let Some((s, _, until)) = &self.undo {
+            let (msg, until) = (tf(format!("Đã xoá \"{}\"", display_title(&s.title))), *until);
+            if self.fill.is_none() && self.confirm_delete.is_none() {
+                match crate::tb_notes::undo_bar(&ctx, p, page, "snippets", &msg, until) {
+                    crate::tb_notes::UndoAct::Undo => self.undo_delete(now),
+                    crate::tb_notes::UndoAct::Close => self.undo = None,
+                    crate::tb_notes::UndoAct::Keep => {}
+                }
+            }
+        }
     }
 
     /// The library file could not be read: try again, or start a new library over it.
@@ -1646,7 +1708,7 @@ impl State {
                 ui.set_width(340.0);
                 ui.label(RichText::new(t("Xoá đoạn mã?")).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
-                ui.label(RichText::new(tf(format!("\"{}\" sẽ bị xoá khỏi thư viện. Không thể hoàn tác.", title))).color(p.fg2));
+                ui.label(RichText::new(tf(format!("\"{}\" sẽ bị xoá khỏi thư viện (hoàn tác được ngay sau đó bằng Ctrl+Z).", title))).color(p.fg2));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     yes = kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2079,6 +2141,27 @@ mod tests {
         mark_job(&mut job, &[3..8], Color32::RED);
         let parts: Vec<(std::ops::Range<usize>, bool)> = job.sections.iter().map(|s| (s.byte_range.start.0..s.byte_range.end.0, s.format.background == Color32::RED)).collect();
         assert_eq!(parts, vec![(0..3, false), (3..6, true), (6..8, true), (8..11, false)]);
+    }
+
+    #[test]
+    fn undo_puts_a_deleted_snippet_back_in_place() {
+        let mut list = vec![snip(1, "a", "SQL", &[], ""), snip(2, "b", "SQL", &[], ""), snip(3, "c", "SQL", &[], "")];
+        let gone = list.remove(1);
+        assert_eq!(restore_snippet(&mut list, gone.clone(), 1), 2);
+        assert_eq!(list.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        // A snippet made since took the old id (ids are max + 1): the restored one gets a new id.
+        let gone = list.remove(2);
+        list.push(snip(3, "new", "SQL", &[], ""));
+        assert_eq!(restore_snippet(&mut list, gone, 2), 4);
+        assert_eq!(list.iter().map(|s| (s.id, s.title.as_str())).collect::<Vec<_>>(), vec![(1, "a"), (2, "b"), (4, "c"), (3, "new")]);
+        // The list got shorter meanwhile: it goes to the end.
+        let mut short = vec![snip(1, "a", "SQL", &[], "")];
+        assert_eq!(restore_snippet(&mut short, gone_with(9), 5), 9);
+        assert_eq!(short.last().map(|s| s.id), Some(9));
+    }
+
+    fn gone_with(id: u64) -> Snippet {
+        snip(id, "x", "SQL", &[], "")
     }
 
     #[test]
