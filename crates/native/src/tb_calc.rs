@@ -60,6 +60,8 @@ pub mod engine {
         Reserved(String),
         /// Data sizes and durations in one expression.
         UnitMix,
+        /// A unit raised to a power (MB × MB): neither a size nor a duration.
+        UnitPower,
     }
 
     /// An error at a character position (0-based, in chars) of the input.
@@ -103,6 +105,7 @@ pub mod engine {
                 BadAssign => t("Vế trái của '=' phải là một tên biến, vd. x = 5").into(),
                 Reserved(n) => tf(format!("'{n}' là tên dành sẵn, không gán được")),
                 UnitMix => t("Không trộn được dung lượng với thời gian trong một biểu thức").into(),
+                UnitPower => t("Kết quả không còn là dung lượng hay thời gian (vd. MB × MB)").into(),
             }
         }
     }
@@ -650,6 +653,8 @@ pub mod engine {
     fn pow(a: Val, b: Val, pos: usize) -> Result<Val, CalcError> {
         let overflow = CalcError { pos, kind: ErrKind::Overflow };
         match (a, b) {
+            // 0 to a negative power is 1 / 0.
+            _ if a.as_f64() == 0.0 && b.as_f64() < 0.0 => err(pos, ErrKind::DivZero),
             (Val::Int(x), Val::Int(y)) if y >= 0 => match x {
                 0 => Ok(Val::Int(if y == 0 { 1 } else { 0 })),
                 1 => Ok(Val::Int(1)),
@@ -1050,6 +1055,50 @@ pub mod engine {
         if !(1e-7..1e16).contains(&a) { format!("{r:e}") } else { format!("{r}") }
     }
 
+    /// `x` with exactly `dp` decimals, rounded half away from zero on its 15-significant-digit
+    /// decimal form, the way people round: 2.5 → "3", 1.005 → "1.01", 0.125 → "0.13" (Rust's
+    /// own `{:.2}` rounds the binary value half to even and gives "2", "1.00" and "0.12"). No
+    /// "-0.00": a value that rounds to zero has no sign.
+    pub fn fixed_dp(x: f64, dp: usize) -> String {
+        if !x.is_finite() {
+            return x.to_string();
+        }
+        let sci = format!("{:.14e}", x.abs());
+        let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+        let exp: i64 = e.parse().unwrap_or(0);
+        let digits: Vec<u8> = m.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+        // How many of the significant digits stay: the value is (kept digits) × 10^-dp.
+        let k = exp + 1 + dp as i64;
+        let mut kept: Vec<u8> = if k <= 0 { Vec::new() } else { digits.iter().take(k as usize).copied().collect() };
+        while (kept.len() as i64) < k {
+            kept.push(0);
+        }
+        let next = if k < 0 { 0 } else { digits.get(k as usize).copied().unwrap_or(0) };
+        if next >= 5 {
+            let mut i = kept.len();
+            loop {
+                if i == 0 {
+                    kept.insert(0, 1);
+                    break;
+                }
+                i -= 1;
+                if kept[i] == 9 {
+                    kept[i] = 0;
+                } else {
+                    kept[i] += 1;
+                    break;
+                }
+            }
+        }
+        let mut s: String = kept.iter().map(|d| (b'0' + d) as char).collect();
+        if s.len() < dp + 1 {
+            s = format!("{}{s}", "0".repeat(dp + 1 - s.len()));
+        }
+        let sign = if x < 0.0 && s.bytes().any(|b| b != b'0') { "-" } else { "" };
+        let (int, frac) = s.split_at(s.len() - dp);
+        if dp == 0 { format!("{sign}{int}") } else { format!("{sign}{int}.{frac}") }
+    }
+
     pub fn fmt_val(v: Val) -> String {
         match v {
             Val::Int(i) => i.to_string(),
@@ -1083,7 +1132,8 @@ pub mod engine {
         let mut radix = radix;
         if i + 1 < c.len() && c[i].1 == '0' {
             let r = match c[i + 1].1.to_ascii_lowercase() {
-                'x' => Some(16),
+                // In bases above 33 'x' is a digit, as 'b' is above 11 and 'o' above 24.
+                'x' if radix <= 33 => Some(16),
                 'b' if radix <= 11 => Some(2),
                 'o' if radix <= 24 => Some(8),
                 _ => None,
@@ -1134,6 +1184,10 @@ pub mod engine {
         ("Kbit", 125.0),
         ("Mbit", 125e3),
         ("Gbit", 125e6),
+        // Added later, so at the end: the saved converter unit is an index into this table.
+        ("EB", 1e18),
+        ("EiB", 1_152_921_504_606_846_976.0),
+        ("Tbit", 125e9),
     ];
 
     /// Durations: key and seconds per unit (a year is 365 days).
@@ -1155,7 +1209,7 @@ pub mod engine {
 
     /// Up to `dp` decimals, trailing zeros dropped.
     pub fn short(x: f64, dp: usize) -> String {
-        let s = format!("{x:.dp$}");
+        let s = fixed_dp(x, dp);
         if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
     }
 
@@ -1254,6 +1308,25 @@ pub mod engine {
         }
     }
 
+    /// DATA indexes in the order a list shows them: bit and B, then KB…EB, KiB…EiB and Kbit…Tbit,
+    /// each group from small to large (the table itself keeps its saved order).
+    pub fn data_order() -> Vec<usize> {
+        let group = |k: &str| match k {
+            "bit" | "B" => 0,
+            _ if k.ends_with("iB") => 2,
+            _ if k.ends_with("bit") => 3,
+            _ => 1,
+        };
+        let mut idx: Vec<usize> = (0..DATA.len()).collect();
+        idx.sort_by(|&a, &b| (group(DATA[a].0), DATA[a].1).partial_cmp(&(group(DATA[b].0), DATA[b].1)).unwrap_or(std::cmp::Ordering::Equal));
+        idx
+    }
+
+    /// Whether DATA[i] is a power-of-1024 size (KiB…); "Kbit" has an 'i' too but is not one.
+    fn is_iec(i: usize) -> bool {
+        DATA[i].0.ends_with("iB")
+    }
+
     /// A unit name: an exact DATA / TIME key, or a lower-case alias ("mb", "gib", "hours"…).
     pub fn unit_of(name: &str) -> Option<(Dim, usize)> {
         if let Some(i) = DATA.iter().position(|u| u.0 == name) {
@@ -1281,6 +1354,9 @@ pub mod engine {
             "kbit" => Some("Kbit"),
             "mbit" => Some("Mbit"),
             "gbit" => Some("Gbit"),
+            "tbit" => Some("Tbit"),
+            "eb" => Some("EB"),
+            "eib" => Some("EiB"),
             _ => None,
         };
         if let Some(k) = data {
@@ -1319,6 +1395,12 @@ pub mod engine {
 
     /// Rewrites the units of `src`; None when it has none (and no `to` / `in` unit at the end).
     pub fn unit_rewrite(src: &str) -> Result<Option<UnitExpr>, CalcError> {
+        unit_rewrite_scaled(src, 1.0)
+    }
+
+    /// `unit_rewrite` with every unit factor multiplied by `scale`: evaluating the line again
+    /// with scale 2 tells how the result depends on the units (see `run_units`).
+    fn unit_rewrite_scaled(src: &str, scale: f64) -> Result<Option<UnitExpr>, CalcError> {
         let c: Vec<char> = src.chars().collect();
         // "… to MB" / "… in min": the last two words, the second a unit.
         let mut body_end = c.len();
@@ -1355,7 +1437,7 @@ pub mod engine {
         }
         let mut out: Vec<(char, usize)> = Vec::with_capacity(c.len() + 16);
         let mut dim: Option<Dim> = target.map(|t| t.0);
-        let mut iec = target.is_some_and(|(d, i)| d == Dim::Data && DATA[i].0.contains('i'));
+        let mut iec = target.is_some_and(|(d, i)| d == Dim::Data && is_iec(i));
         let mut found = false;
         let push_str = |out: &mut Vec<(char, usize)>, s: &str, pos: usize| out.extend(s.chars().map(|ch| (ch, pos)));
         // The unit right after position `j` (spaces allowed): its (start, end, dim, index).
@@ -1376,13 +1458,13 @@ pub mod engine {
                 return err(pos, ErrKind::UnitMix);
             }
             dim = Some(d);
-            if d == Dim::Data && DATA[i].0.contains('i') {
+            if d == Dim::Data && is_iec(i) {
                 iec = true;
             }
             found = true;
             Ok(())
         };
-        let factor = |d: Dim, i: usize| format!("{:?}", if d == Dim::Data { DATA[i].1 } else { TIME[i].1 });
+        let factor = |d: Dim, i: usize| format!("{:?}", scale * if d == Dim::Data { DATA[i].1 } else { TIME[i].1 });
         let mut i = 0;
         while i < body_end {
             let ch = c[i];
@@ -1474,8 +1556,49 @@ pub mod engine {
                     e.pos = u.map.get(e.pos).copied().unwrap_or(u.end);
                     shift(e)
                 })?;
-                Ok((name, v, Some(u.info)))
+                // With every unit worth twice as much, a size or a duration doubles; a ratio of
+                // two (5 GB / 1 MB) stays the same and is a plain number, not "5 KB".
+                let scaled = match unit_rewrite_scaled(&rhs, 2.0) {
+                    // The same text: the units are only in the `to` / `in` target.
+                    Ok(Some(u2)) if u2.expr != u.expr => eval_vars(&u2.expr, ans, vars).ok().map(|v2| v2.as_f64()),
+                    _ => None,
+                };
+                match scaled.map_or(UnitPow::One, |v2| unit_power(v.as_f64(), v2)) {
+                    UnitPow::One => Ok((name, v, Some(u.info))),
+                    UnitPow::Zero => Ok((name, v, None)),
+                    UnitPow::Other => Err(shift(CalcError { pos: 0, kind: ErrKind::UnitPower })),
+                }
             }
+        }
+    }
+
+    /// How a unit line's result depends on its units.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum UnitPow {
+        /// A size or a duration (or a sum that also has plain numbers in it: kept as one).
+        One,
+        /// A plain number: a ratio of two sizes, or a stored value divided by a unit.
+        Zero,
+        /// Squared, cubed…: MB × MB.
+        Other,
+    }
+
+    /// Compares the result `v1` with `v2`, the same line with every unit factor doubled.
+    fn unit_power(v1: f64, v2: f64) -> UnitPow {
+        if v1 == 0.0 || !v1.is_finite() || !v2.is_finite() {
+            return UnitPow::One;
+        }
+        let r = v2 / v1;
+        let near = |x: f64| (r - x).abs() <= 1e-9 * x;
+        if near(2.0) {
+            UnitPow::One
+        } else if near(1.0) || near(0.5) {
+            // 0.5: `x / 1 MB` with `x = 5 MB` stored as plain bytes reads as the ratio it is.
+            UnitPow::Zero
+        } else if [4.0, 8.0, 16.0, 0.25, 0.125].into_iter().any(near) {
+            UnitPow::Other
+        } else {
+            UnitPow::One
         }
     }
 
@@ -1516,11 +1639,7 @@ pub mod engine {
     pub fn format_num(v: Val, sep: Sep, dp: Option<usize>) -> String {
         let s = match (v, dp) {
             (Val::Int(i), _) => i.to_string(),
-            (Val::Float(f), Some(d)) if f.abs() < 1e16 => {
-                let r = format!("{f:.d$}");
-                // No "-0.00".
-                if r.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { r.trim_start_matches('-').to_string() } else { r }
-            }
+            (Val::Float(f), Some(d)) if f.abs() < 1e16 => fixed_dp(f, d),
             (Val::Float(f), _) => fmt_float(f),
         };
         if sep == Sep::None || s.contains(['e', 'E', 'i', 'N']) {
@@ -1857,6 +1976,69 @@ pub mod engine {
             assert_eq!(run("x = 5 MB +").unwrap_err().pos, 10);
             assert_eq!(unit_of("Mb"), None);
             assert_eq!(unit_of("mb"), Some((Dim::Data, 3)));
+        }
+
+        #[test]
+        fn data_list_order() {
+            let names: Vec<&str> = data_order().into_iter().map(|i| DATA[i].0).collect();
+            assert_eq!(names, ["bit", "B", "KB", "MB", "GB", "TB", "PB", "EB", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "Kbit", "Mbit", "Gbit", "Tbit"]);
+        }
+
+        #[test]
+        fn unit_dimensions() {
+            let vars = Vars::new();
+            let run = |s: &str| run_units(s, None, &vars);
+            // A ratio of two sizes or two durations is a plain number, not "5 KB".
+            assert_eq!(run("5 GB / 1 MB"), Ok((None, Val::Float(5000.0), None)));
+            assert_eq!(run("2h / 30min").unwrap().2, None);
+            assert_eq!(run("1 GB / 1 MB in MB").unwrap().2, None);
+            assert_eq!(run("floor(1 GB / 300 MB)").unwrap().1.as_f64(), 3.0);
+            // Still a size: scaled, a remainder, a plain number added.
+            assert!(run("1 GiB / 4").unwrap().2.is_some());
+            assert!(run("1 GB % 300 MB").unwrap().2.is_some());
+            assert!(run("5 MB + 3").unwrap().2.is_some());
+            assert!(run("5 MB - 5 MB").unwrap().2.is_some());
+            // A bare number with a target is in base units, as before.
+            assert!(run("3600 in h").unwrap().2.is_some());
+            // Squared units are not a size.
+            assert_eq!(run("2 MB * 3 MB").unwrap_err().kind, ErrKind::UnitPower);
+            assert_eq!(run("x = 2 MB * 3 MB").unwrap_err(), CalcError { pos: 3, kind: ErrKind::UnitPower });
+            // Bits are SI: "Mbit" has an 'i' but does not switch the result to KiB.
+            assert!(!run("5 Mbit + 1 KB").unwrap().2.unwrap().iec);
+            assert!(run("1 KiB + 1 Kbit").unwrap().2.unwrap().iec);
+            let text = |s: &str| run(s).map(|r| unit_text(r.1.as_f64(), &r.2.unwrap()));
+            assert_eq!(text("1 EiB to PiB"), Ok("1024 PiB".into()));
+            assert_eq!(text("2 tbit to GB"), Ok("250 GB".into()));
+            assert_eq!(text("1 EB"), Ok("1 EB".into()));
+        }
+
+        #[test]
+        fn rounding_and_edge_numbers() {
+            // Half away from zero, on the decimal form people see.
+            assert_eq!(fixed_dp(2.5, 0), "3");
+            assert_eq!(fixed_dp(-2.5, 0), "-3");
+            assert_eq!(fixed_dp(0.5, 0), "1");
+            assert_eq!(fixed_dp(0.4, 0), "0");
+            assert_eq!(fixed_dp(1.005, 2), "1.01");
+            assert_eq!(fixed_dp(0.125, 2), "0.13");
+            assert_eq!(fixed_dp(9.995, 2), "10.00");
+            assert_eq!(fixed_dp(0.006, 2), "0.01");
+            assert_eq!(fixed_dp(0.0004, 2), "0.00");
+            assert_eq!(fixed_dp(-0.0004, 2), "0.00");
+            assert_eq!(fixed_dp(0.0, 3), "0.000");
+            assert_eq!(fixed_dp(123_456.0, 0), "123456");
+            assert_eq!(fixed_dp(0.1 + 0.2, 4), "0.3000");
+            assert_eq!(format_num(Val::Float(2.675), Sep::Comma, Some(2)), "2.68");
+            assert_eq!(format_num(Val::Float(-1234.5), Sep::Comma, Some(0)), "-1,235");
+            assert_eq!(human_bytes(1152.0, true), "1.13 KiB");
+            // 0 to a negative power divides by zero (it was reported as an overflow).
+            assert_eq!(e("0 ** -1"), (2, ErrKind::DivZero));
+            assert_eq!(e("0.0 ** -0.5").1, ErrKind::DivZero);
+            assert_eq!(int("0 ** 0"), 1);
+            // In base 34 and up, 'x' is a digit, not a hex prefix.
+            assert_eq!(parse_in_base("x", 36), Ok((33, 36)));
+            assert_eq!(parse_in_base("0x10", 36), Ok((42_804, 36)));
+            assert_eq!(parse_in_base("0x10", 33).map(|r| r.1), Ok(16));
         }
 
         #[test]
@@ -3527,11 +3709,12 @@ impl State {
         });
     }
 
-    fn unit_combo(ui: &mut egui::Ui, id: &str, sel: &mut usize, units: &[(&str, f64)], label: fn(&str) -> String) -> bool {
+    /// A unit picker: `order` lists the indexes of `units` in the order shown.
+    fn unit_combo(ui: &mut egui::Ui, id: &str, sel: &mut usize, units: &[(&str, f64)], order: &[usize], label: fn(&str) -> String) -> bool {
         let mut changed = false;
         egui::ComboBox::from_id_salt(id).selected_text(label(units[*sel].0)).width(150.0).show_ui(ui, |ui| {
-            for (i, u) in units.iter().enumerate() {
-                if ui.selectable_label(*sel == i, label(u.0)).clicked() {
+            for &i in order {
+                if ui.selectable_label(*sel == i, label(units[i].0)).clicked() {
                     *sel = i;
                     changed = true;
                 }
@@ -3542,6 +3725,7 @@ impl State {
 
     fn data_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let label = |k: &str| k.to_string();
+        let order = engine::data_order();
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(t("Đổi dung lượng dữ liệu")).family(crate::theme::semibold()));
@@ -3549,7 +3733,7 @@ impl State {
             ui.add_space(8.0);
             let mut unit = self.s.data_unit;
             let v = Self::value_input(ui, p, &mut self.data_in, "tb-calc-data", |ui| {
-                Self::unit_combo(ui, "tb-calc-data-unit", &mut unit, engine::DATA, label);
+                Self::unit_combo(ui, "tb-calc-data-unit", &mut unit, engine::DATA, &order, label);
             });
             if unit != self.s.data_unit {
                 self.s.data_unit = unit;
@@ -3561,8 +3745,9 @@ impl State {
             let bytes = v * engine::DATA[unit].1;
             ui.add_space(8.0);
             let mut rows = vec![(t("Tự động (IEC)").to_string(), engine::human_bytes(bytes, true), true), (t("Tự động (SI)").to_string(), engine::human_bytes(bytes, false), true)];
-            for (i, (k, f)) in engine::DATA.iter().enumerate() {
-                rows.push((k.to_string(), engine::fmt_float(engine::convert(v, engine::DATA[unit].1, *f)), i == unit));
+            for &i in &order {
+                let (k, f) = engine::DATA[i];
+                rows.push((k.to_string(), engine::fmt_float(engine::convert(v, engine::DATA[unit].1, f)), i == unit));
             }
             Self::rows_ui(ui, p, "tb-calc-data-rows", &rows);
         });
@@ -3591,7 +3776,7 @@ impl State {
             ui.add_space(8.0);
             let mut unit = self.s.time_unit;
             let v = Self::value_input(ui, p, &mut self.time_in, "tb-calc-time", |ui| {
-                Self::unit_combo(ui, "tb-calc-time-unit", &mut unit, engine::TIME, Self::time_label);
+                Self::unit_combo(ui, "tb-calc-time-unit", &mut unit, engine::TIME, &(0..engine::TIME.len()).collect::<Vec<_>>(), Self::time_label);
             });
             if unit != self.s.time_unit {
                 self.s.time_unit = unit;
