@@ -4,7 +4,7 @@
 //! A Startup tab lists, read-only, what Windows starts at sign-in (the Run / RunOnce keys and the
 //! Startup folders, with their on / off state from StartupApproved and the running process).
 //!
-//! A worker thread samples every 2 s (Win32: GetSystemTimes, GlobalMemoryStatusEx, ToolHelp32,
+//! A worker thread samples every 2 s (every 5 s while another window has the focus; Win32: GetSystemTimes, GlobalMemoryStatusEx, ToolHelp32,
 //! GetProcessTimes, K32GetProcessMemoryInfo, GetExtendedTcpTable / GetExtendedUdpTable,
 //! GetDiskFreeSpaceExW) while the page is drawn. Once it has not been drawn for a few seconds the
 //! thread parks (woken when the page shows again) and after 30 s it ends; it restarts on view.
@@ -27,8 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(2);
-/// The page counts as hidden when it has not been drawn for this long.
-const SEEN: Duration = Duration::from_secs(5);
+/// The interval while the DevSuite window is on screen but another window has the focus.
+const TICK_BG: Duration = Duration::from_secs(5);
+/// The page counts as hidden when it has not been drawn for this long. Each sample repaints the
+/// page, so this must stay well above the longest interval (TICK_BG).
+const SEEN: Duration = Duration::from_secs(8);
 /// Samples kept for the sparklines (2 minutes at 2 s).
 const HIST: usize = 60;
 const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
@@ -261,8 +264,11 @@ pub enum PSort {
     Threads,
 }
 
-/// `q` lower-cased and trimmed: a name / path substring, or a PID (exact).
+/// `q` lower-cased and trimmed: a name / path substring, or a PID (exact; also as `pid:1234`).
 pub fn proc_matches(x: &Proc, q: &str) -> bool {
+    if let Some(pid) = pid_query(q) {
+        return x.pid == pid;
+    }
     q.is_empty() || x.pid.to_string() == q || x.name.to_lowercase().contains(q) || x.path.to_lowercase().contains(q)
 }
 
@@ -362,6 +368,19 @@ pub enum PortSort {
     State,
     Pid,
     Name,
+    /// The remote end (connected TCP sockets; none sorts first).
+    Remote,
+}
+
+/// The PID a search names with `pid:1234` (or `pid 1234`), any case.
+pub fn pid_query(q: &str) -> Option<u32> {
+    let q = q.trim();
+    let rest = q.get(..3).filter(|h| h.eq_ignore_ascii_case("pid")).map(|_| &q[3..])?;
+    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix(' '))?.trim();
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 /// The port a search asks about: "3000" or ":3000".
@@ -375,8 +394,12 @@ pub fn exact_port(q: &str) -> Option<u16> {
 }
 
 /// `q` lower-cased and trimmed. Digits match a port by prefix (as you type 3, 30, 3000) or a PID
-/// exactly; other text matches the process name, an address, the protocol or the TCP state.
+/// exactly; `pid:1234` only that process's sockets; other text matches the process name, an
+/// address, the protocol or the TCP state.
 pub fn port_matches(x: &Port, q: &str) -> bool {
+    if let Some(pid) = pid_query(q) {
+        return x.pid == pid;
+    }
     let q = q.trim();
     let q = q.strip_prefix(':').unwrap_or(q);
     if q.is_empty() {
@@ -397,7 +420,9 @@ pub fn sort_ports(v: &mut [&Port], by: PortSort, desc: bool) {
     v.sort_by(|a, b| {
         let o = match by {
             PortSort::Proto => proto_name(a.proto, a.v6).cmp(proto_name(b.proto, b.v6)),
-            PortSort::Addr => a.addr.cmp(&b.addr),
+            // As addresses (10.0.0.2 after 9.9.9.9), IPv4 before IPv6.
+            PortSort::Addr => addr_key(&a.addr).cmp(&addr_key(&b.addr)).then_with(|| a.addr.cmp(&b.addr)),
+            PortSort::Remote => a.remote.as_ref().map(|r| (addr_key(&r.0), r.1)).cmp(&b.remote.as_ref().map(|r| (addr_key(&r.0), r.1))),
             PortSort::Port => a.port.cmp(&b.port),
             PortSort::State => tcp_state(a.state).cmp(tcp_state(b.state)),
             PortSort::Pid => a.pid.cmp(&b.pid),
@@ -405,6 +430,35 @@ pub fn sort_ports(v: &mut [&Port], by: PortSort, desc: bool) {
         };
         (if desc { o.reverse() } else { o }).then(a.port.cmp(&b.port)).then(a.proto.cmp_key().cmp(&b.proto.cmp_key())).then(a.v6.cmp(&b.v6)).then(a.pid.cmp(&b.pid))
     });
+}
+
+fn addr_key(a: &str) -> Option<std::net::IpAddr> {
+    a.parse().ok()
+}
+
+/// A cell of a tab-separated copy: tabs and line breaks become blanks.
+pub fn tsv_cell(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+/// The shown processes as tab-separated text (header first) for a spreadsheet: memory in bytes.
+pub fn procs_tsv(rows: &[&Proc], header: &[&str]) -> String {
+    let mut out = header.iter().map(|h| tsv_cell(h)).collect::<Vec<_>>().join("\t");
+    for x in rows {
+        out.push_str(&format!("\r\n{}\t{}\t{:.1}\t{}\t{}\t{}", tsv_cell(&x.name), x.pid, x.cpu, x.mem, x.threads, tsv_cell(&x.path)));
+    }
+    out
+}
+
+/// The shown sockets as tab-separated text (header first).
+pub fn ports_tsv(rows: &[&Port], header: &[&str]) -> String {
+    let mut out = header.iter().map(|h| tsv_cell(h)).collect::<Vec<_>>().join("\t");
+    for x in rows {
+        let remote = x.remote.as_ref().map_or_else(String::new, |r| endpoint(&r.0, x.v6, r.1));
+        let state = if x.proto == Proto::Udp { "" } else { tcp_state(x.state) };
+        out.push_str(&format!("\r\n{}\t{}\t{}\t{}\t{}\t{}\t{}", proto_name(x.proto, x.v6), x.addr, x.port, remote, state, x.pid, tsv_cell(&x.name)));
+    }
+    out
 }
 
 impl Proto {
@@ -1001,7 +1055,7 @@ mod sys {
                 s.mem_avail = m.ullAvailPhys;
                 s.commit_total = m.ullTotalPageFile;
                 s.commit_avail = m.ullAvailPageFile;
-                push_hist(&mut self.mem_hist, pct(m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys));
+                push_hist(&mut self.mem_hist, pct(m.ullTotalPhys.saturating_sub(m.ullAvailPhys), m.ullTotalPhys));
             }
             s.uptime_ms = unsafe { GetTickCount64() };
             self.rates(&mut s);
@@ -1206,6 +1260,8 @@ struct Shared {
     seen: Mutex<Instant>,
     force: AtomicBool,
     paused: AtomicBool,
+    /// The DevSuite window has the keyboard focus; when it has not, samples are further apart.
+    focused: AtomicBool,
     stop: AtomicBool,
     /// Cleared when the worker thread has ended (page hidden for IDLE_EXIT, or dropped).
     alive: AtomicBool,
@@ -1228,7 +1284,7 @@ impl Shared {
 const IDLE_EXIT: Duration = Duration::from_secs(30);
 
 fn start(ctx: &egui::Context, last: Option<Arc<Snap>>) -> Arc<Shared> {
-    let sh = Arc::new(Shared { snap: Mutex::new(last), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), stop: AtomicBool::new(false), alive: AtomicBool::new(true), thread: Mutex::new(None) });
+    let sh = Arc::new(Shared { snap: Mutex::new(last), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), focused: AtomicBool::new(true), stop: AtomicBool::new(false), alive: AtomicBool::new(true), thread: Mutex::new(None) });
     let (s2, ctx) = (sh.clone(), ctx.clone());
     match std::thread::Builder::new().name("tb-sysmon".into()).spawn(move || worker(s2, ctx)) {
         Ok(h) => {
@@ -1239,6 +1295,18 @@ fn start(ctx: &egui::Context, last: Option<Arc<Snap>>) -> Arc<Shared> {
         Err(_) => sh.alive.store(false, Ordering::Relaxed),
     }
     sh
+}
+
+/// How long to wait after sample `n` (0-based count of samples taken): the first two 0.5 s apart,
+/// then TICK, or TICK_BG while another window has the focus.
+pub fn sample_every(n: u32, focused: bool) -> Duration {
+    if n < 2 {
+        Duration::from_millis(500)
+    } else if focused {
+        TICK
+    } else {
+        TICK_BG
+    }
 }
 
 /// Samples every TICK while the page is drawn (the first two 0.5 s apart, so per-process CPU
@@ -1253,7 +1321,7 @@ fn worker(sh: Arc<Shared>, ctx: egui::Context) {
             break;
         }
         let visible = hidden_for < SEEN;
-        let every = if n < 2 { Duration::from_millis(500) } else { TICK };
+        let every = sample_every(n, sh.focused.load(Ordering::Relaxed));
         let due = last.is_none_or(|l| l.elapsed() >= every);
         let force = sh.force.swap(false, Ordering::Relaxed);
         if visible && (force || (due && !sh.paused.load(Ordering::Relaxed))) {
@@ -1565,7 +1633,10 @@ impl State {
             self.shared = Some(start(&ctx, last));
         }
         let sh = self.shared.get_or_insert_with(|| start(&ctx, None)).clone();
-        let was_hidden = sh.seen.lock().map(|mut s| std::mem::replace(&mut *s, Instant::now()).elapsed() >= SEEN).unwrap_or(false);
+        // A minimised window counts as hidden: the worker stops sampling after SEEN.
+        let (focused, minimized) = ctx.input(|i| (i.viewport().focused.unwrap_or(i.focused), i.viewport().minimized.unwrap_or(false)));
+        sh.focused.store(focused, Ordering::Relaxed);
+        let was_hidden = !minimized && sh.seen.lock().map(|mut s| std::mem::replace(&mut *s, Instant::now()).elapsed() >= SEEN).unwrap_or(false);
         if was_hidden {
             // The worker sleeps while the page is hidden: wake it now.
             sh.wake();
@@ -1649,7 +1720,13 @@ impl State {
                     }
                     if let Some(s) = s {
                         if ui.available_width() > 120.0 {
-                            let txt = if self.paused { t("Đã tạm dừng").to_string() } else { tf(format!("Mỗi 2 giây · {} ms", s.took_ms)) };
+                            let txt = if self.paused {
+                                t("Đã tạm dừng").to_string()
+                            } else if sh.focused.load(Ordering::Relaxed) {
+                                tf(format!("Mỗi 2 giây · {} ms", s.took_ms))
+                            } else {
+                                tf(format!("Mỗi 5 giây khi cửa sổ không được chọn · {} ms", s.took_ms))
+                            };
                             ui.label(RichText::new(txt).size(11.5).color(p.fg3)).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở."));
                         }
                     }
@@ -1838,6 +1915,9 @@ impl State {
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pfilter.clear();
+            }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && rows.len() == 1 {
                 self.sel = Some(rows[0].pid);
             }
@@ -1849,7 +1929,7 @@ impl State {
             }
             ui.label(RichText::new(tf(format!("{} / {} tiến trình", rows.len(), s.procs.len()))).size(12.0).color(p.fg3));
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
-                "Phím tắt:\nCtrl+F  tìm tiến trình\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
+                "Phím tắt:\nCtrl+F  tìm tiến trình (tên, đường dẫn, PID hoặc pid:1234) · Esc  xoá ô tìm\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has = self.sel.is_some_and(|pid| s.procs.iter().any(|x| x.pid == pid));
@@ -1858,6 +1938,11 @@ impl State {
                         end = self.sel;
                     }
                 });
+                if !rows.is_empty() && kit::icon_btn(ui, p, "copy", t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
+                    let text = procs_tsv(&rows, &[t("Tên"), "PID", "CPU %", t("Bộ nhớ"), t("Luồng"), t("Đường dẫn")]);
+                    ui.ctx().copy_text(text);
+                    kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", rows.len())));
+                }
             });
         });
         ui.add_space(6.0);
@@ -2019,7 +2104,8 @@ impl State {
                     MenuAct::Ports => {
                         self.tab = Tab::Ports;
                         self.port_view = PortView::All;
-                        self.qport = pid.to_string();
+                        // pid: so the search is not also read as a port number.
+                        self.qport = format!("pid:{pid}");
                     }
                 }
             }
@@ -2048,9 +2134,12 @@ impl State {
         let search_id = egui::Id::NULL.with("sysmon-port-search");
         ui.horizontal_wrapped(|ui| {
             let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).id(search_id).hint_text(t("Cổng, tiến trình hoặc PID… vd: 3000")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).id(search_id).hint_text(t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
+            }
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.qport.clear();
             }
             if !self.qport.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
                 self.qport.clear();
@@ -2058,6 +2147,14 @@ impl State {
             kit::seg(ui, p, &mut self.port_view, &[(PortView::Listen, t("Đang nghe")), (PortView::All, t("Mọi kết nối"))]);
             kit::seg(ui, p, &mut self.proto, &[(ProtoFilter::Any, t("Tất cả")), (ProtoFilter::Tcp, "TCP"), (ProtoFilter::Udp, "UDP")]);
             ui.label(RichText::new(tf(format!("{} dòng", rows.len()))).size(12.0).color(p.fg3));
+            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
+                "Tìm kiếm:\n3000 hoặc :3000  ai đang dùng cổng 3000\npid:1234  mọi socket của tiến trình 1234\nnode, 127.0.0.1, udp, established  theo tên, địa chỉ, giao thức, trạng thái\nCtrl+F  tới ô tìm · Esc  xoá ô tìm\nChuột phải một dòng để sao chép hoặc dừng tiến trình",
+            ));
+            if !rows.is_empty() && kit::icon_btn(ui, p, "copy", t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
+                let text = ports_tsv(&rows, &[t("Giao thức"), t("Địa chỉ"), t("Cổng"), t("Đầu xa"), t("Trạng thái"), "PID", t("Tiến trình")]);
+                ui.ctx().copy_text(text);
+                kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", rows.len())));
+            }
         });
         ui.add_space(6.0);
 
@@ -2135,16 +2232,14 @@ impl State {
             tb.header(28.0, |mut h| {
                 let mut cols: Vec<(&str, PortSort, bool)> = vec![(t("Giao thức"), PortSort::Proto, false), (t("Địa chỉ"), PortSort::Addr, false), (t("Cổng"), PortSort::Port, true)];
                 if all {
-                    cols.push((t("Đầu xa"), PortSort::Addr, false));
+                    cols.push((t("Đầu xa"), PortSort::Remote, false));
                     cols.push((t("Trạng thái"), PortSort::State, false));
                 }
                 cols.push(("PID", PortSort::Pid, true));
                 cols.push((t("Tiến trình"), PortSort::Name, false));
-                for (i, (label, key, right)) in cols.into_iter().enumerate() {
+                for (label, key, right) in cols {
                     h.col(|ui| {
-                        // The remote column shares the address sort but shows no arrow.
-                        let on = by == key && !(all && i == 3);
-                        if head(ui, p, label, on, desc, right) {
+                        if head(ui, p, label, by == key, desc, right) {
                             sort_click = Some(key);
                         }
                     });
@@ -2473,7 +2568,7 @@ impl State {
             kit::toast(&ctx, kit::Kind::Ok, msg);
         }
         if let Some(path) = reveal {
-            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn();
+            reveal_in_explorer(&ctx, &path);
         }
     }
 
@@ -2573,6 +2668,21 @@ impl State {
     }
 }
 
+/// Opens Explorer with `path` selected. The path goes in quotes after `/select,` as Explorer
+/// expects (a whole quoted `"/select,C:\Program Files\…"` opens the Documents folder instead).
+fn reveal_in_explorer(ctx: &egui::Context, path: &str) {
+    #[cfg(windows)]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.replace('"', ""))).spawn()
+    };
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(path))).spawn();
+    if let Err(e) = r {
+        kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được thư mục: {e}")));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum MenuAct {
     End,
@@ -2597,7 +2707,7 @@ fn proc_menu(ui: &mut egui::Ui, p: &Palette, x: &Proc) -> Option<MenuAct> {
         }
         #[cfg(windows)]
         if ui.button(t("Mở thư mục chứa")).clicked() {
-            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", x.path)).spawn();
+            reveal_in_explorer(ui.ctx(), &x.path);
             ui.close();
         }
     }
@@ -2897,6 +3007,73 @@ mod tests {
         // A self-parented process (PID 0 style) does not loop.
         let odd = vec![tp(7, 7, "loop.exe", 0.0, 1)];
         assert_eq!(tree_rows(&odd, PSort::Pid, false, &HashSet::new(), "").len(), 1);
+    }
+
+    #[test]
+    fn pid_search_is_not_read_as_a_port() {
+        assert_eq!(pid_query("pid:80"), Some(80));
+        assert_eq!(pid_query(" PID: 80 "), Some(80));
+        assert_eq!(pid_query("pid 4"), Some(4));
+        assert_eq!(pid_query("pid"), None);
+        assert_eq!(pid_query("pid:"), None);
+        assert_eq!(pid_query("pid:x1"), None);
+        assert_eq!(pid_query("pidgin"), None);
+        assert_eq!(pid_query("80"), None);
+        assert_eq!(pid_query("pid:99999999999"), None);
+        assert_eq!(exact_port("pid:80"), None);
+        let by_port = po(Proto::Tcp, 8080, 5, "java.exe", 2);
+        let by_pid = po(Proto::Tcp, 443, 80, "svc.exe", 2);
+        // Plain 80 matches the port prefix and the PID; pid:80 only the process.
+        assert!(port_matches(&by_port, "80") && port_matches(&by_pid, "80"));
+        assert!(!port_matches(&by_port, "pid:80"));
+        assert!(port_matches(&by_pid, "pid:80"));
+        let x = pr(1234, "node.exe", 1.0, 10);
+        assert!(proc_matches(&x, "pid:1234"));
+        assert!(!proc_matches(&x, "pid:123"));
+    }
+
+    #[test]
+    fn ports_sort_by_address_value_and_remote() {
+        let mut a = po(Proto::Tcp, 1, 1, "a", 5);
+        a.addr = "10.0.0.2".into();
+        let mut b = po(Proto::Tcp, 2, 2, "b", 5);
+        b.addr = "9.9.9.9".into();
+        let mut c = po(Proto::Tcp, 3, 3, "c", 5);
+        c.addr = "::1".into();
+        c.v6 = true;
+        let mut v = vec![&a, &b, &c];
+        sort_ports(&mut v, PortSort::Addr, false);
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [2, 1, 3]);
+        a.remote = Some(("192.168.1.20".into(), 443));
+        b.remote = Some(("192.168.1.3".into(), 80));
+        let mut v = vec![&a, &b, &c];
+        sort_ports(&mut v, PortSort::Remote, false);
+        // No remote first, then by address value.
+        assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn tsv_copies() {
+        let mut x = pr(7, "a\tb.exe", 12.345, 2048);
+        x.path = "C:\\x\ny".into();
+        let t = procs_tsv(&[&x], &["Name", "PID", "CPU", "Mem", "Threads", "Path"]);
+        assert_eq!(t, "Name\tPID\tCPU\tMem\tThreads\tPath\r\na b.exe\t7\t12.3\t2048\t0\tC:\\x y");
+        let mut q = po(Proto::Tcp, 5000, 9, "node.exe", 5);
+        q.remote = Some(("1.2.3.4".into(), 443));
+        let u = po(Proto::Udp, 53, 4, "dns.exe", 0);
+        let t = ports_tsv(&[&q, &u], &["P", "A", "Port", "R", "S", "PID", "N"]);
+        assert_eq!(t, "P\tA\tPort\tR\tS\tPID\tN\r\nTCP\t0.0.0.0\t5000\t1.2.3.4:443\tESTABLISHED\t9\tnode.exe\r\nUDP\t0.0.0.0\t53\t\t\t4\tdns.exe");
+        assert_eq!(procs_tsv(&[], &["A", "B"]), "A\tB");
+    }
+
+    #[test]
+    fn sampling_slows_down_without_focus() {
+        assert_eq!(sample_every(0, false), Duration::from_millis(500));
+        assert_eq!(sample_every(1, true), Duration::from_millis(500));
+        assert_eq!(sample_every(2, true), TICK);
+        assert_eq!(sample_every(9, false), TICK_BG);
+        // A sample repaints the page; the page must not count as hidden between two samples.
+        assert!(TICK_BG > TICK && TICK_BG + Duration::from_secs(2) <= SEEN);
     }
 
     #[test]
