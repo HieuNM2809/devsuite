@@ -959,7 +959,7 @@ fn pixmap(svg: &str, scale: f32, bg: Option<[u8; 4]>) -> Result<(resvg::tiny_ski
     let tree = usvg::Tree::from_str(svg, &opt).map_err(|e| e.to_string())?;
     let size = tree.size();
     // Keep the texture within GPU limits.
-    let scale = scale.min(8000.0 / size.width().max(size.height()).max(1.0)).max(0.05);
+    let scale = capped_scale(egui::vec2(size.width(), size.height()), scale);
     let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
     let mut pm = resvg::tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or("diagram too large")?;
     if let Some([r, g, b, a]) = bg {
@@ -1096,6 +1096,130 @@ fn line_col_index(code: &str, line: usize, col: usize) -> usize {
     let len = code.split_inclusive('\n').nth(line).map_or(0, |s| s.trim_end_matches(['\n', '\r']).chars().count());
     start + col.saturating_sub(1).min(len)
 }
+
+/// The char offset where each line starts (a text ending in `\n` has an empty last line).
+fn line_starts(chars: &[char]) -> Vec<usize> {
+    std::iter::once(0).chain(chars.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1)).collect()
+}
+
+/// The (first, last) lines that chars `a..b` touch; a selection that ends at the very start of a
+/// line leaves that line out, as code editors do.
+fn touched_lines(starts: &[usize], a: usize, b: usize) -> (usize, usize) {
+    let line = |pos: usize| starts.iter().rposition(|&s| s <= pos).unwrap_or(0);
+    let (first, mut last) = (line(a), line(b));
+    if b > a && last > first && starts[last] == b {
+        last -= 1;
+    }
+    (first, last)
+}
+
+/// Ctrl+/: `%% ` put before the non-blank lines that chars `a..b` touch (after their
+/// indentation), or taken off when all of them already have it. Returns the text and the
+/// selection moved with the edits; None when only blank lines are touched.
+fn toggle_comment(code: &str, a: usize, b: usize) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = code.chars().collect();
+    let (a, b) = (a.min(b).min(chars.len()), b.max(a).min(chars.len()));
+    let starts = line_starts(&chars);
+    let (first, last) = touched_lines(&starts, a, b);
+    let end_of = |i: usize| starts.get(i + 1).map_or(chars.len(), |&s| s - 1);
+    let targets: Vec<usize> = (first..=last).filter(|&i| chars[starts[i]..end_of(i)].iter().any(|c| !c.is_whitespace())).collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let indent = |i: usize| chars[starts[i]..end_of(i)].iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    let commented = |i: usize| chars[starts[i] + indent(i)..end_of(i)].starts_with(&['%', '%']);
+    let undo = targets.iter().all(|&i| commented(i));
+    // (at, chars inserted, chars removed), in the original text.
+    let edits: Vec<(usize, usize, usize)> = targets
+        .iter()
+        .map(|&i| {
+            let at = starts[i] + indent(i);
+            if undo {
+                let space = usize::from(chars.get(at + 2) == Some(&' ') && at + 2 < end_of(i));
+                (at, 0, 2 + space)
+            } else {
+                (at, 3, 0)
+            }
+        })
+        .collect();
+    let mut out = String::with_capacity(code.len() + 3 * edits.len());
+    let mut pos = 0;
+    for &(at, ins, rem) in &edits {
+        out.extend(&chars[pos..at]);
+        if ins > 0 {
+            out.push_str("%% ");
+        }
+        pos = at + rem;
+    }
+    out.extend(&chars[pos..]);
+    let map = |p: usize| -> usize {
+        let mut q = p as isize;
+        for &(at, ins, rem) in &edits {
+            if ins > 0 && p >= at {
+                q += ins as isize;
+            } else if rem > 0 && p > at {
+                q -= (p - at).min(rem) as isize;
+            }
+        }
+        q.max(0) as usize
+    };
+    Some((out, map(a), map(b)))
+}
+
+/// Alt+↑ / Alt+↓: the lines chars `a..b` touch swapped with the line above or below. Returns the
+/// text and the selection moved with the lines; None at the top / bottom.
+fn move_lines(code: &str, a: usize, b: usize, up: bool) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = code.chars().collect();
+    let (a, b) = (a.min(b).min(chars.len()), b.max(a).min(chars.len()));
+    let starts = line_starts(&chars);
+    let (first, last) = touched_lines(&starts, a, b);
+    let mut lines: Vec<String> = code.split('\n').map(str::to_string).collect();
+    if (up && first == 0) || (!up && last + 1 >= lines.len()) {
+        return None;
+    }
+    let shift = if up {
+        let l = lines.remove(first - 1);
+        let n = l.chars().count() + 1;
+        lines.insert(last, l);
+        -(n as isize)
+    } else {
+        let l = lines.remove(last + 1);
+        let n = l.chars().count() + 1;
+        lines.insert(first, l);
+        n as isize
+    };
+    // A selection ending at the start of the line moved past it may now point past the end.
+    let len = chars.len();
+    let at = |p: usize| ((p as isize + shift).max(0) as usize).min(len);
+    Some((lines.join("\n"), at(a), at(b)))
+}
+
+/// Shift+Alt+↓ / ↑: the lines chars `a..b` touch, copied below themselves; the selection goes
+/// with the lower copy (down) or stays on the upper one (up).
+fn duplicate_lines(code: &str, a: usize, b: usize, down: bool) -> (String, usize, usize) {
+    let chars: Vec<char> = code.chars().collect();
+    let (a, b) = (a.min(b).min(chars.len()), b.max(a).min(chars.len()));
+    let starts = line_starts(&chars);
+    let (first, last) = touched_lines(&starts, a, b);
+    let mut lines: Vec<String> = code.split('\n').map(str::to_string).collect();
+    let block: Vec<String> = lines[first..=last].to_vec();
+    let n: usize = block.iter().map(|l| l.chars().count() + 1).sum();
+    lines.splice(last + 1..last + 1, block);
+    let shift = if down { n } else { 0 };
+    (lines.join("\n"), a + shift, b + shift)
+}
+
+/// The scale `pixmap` really draws at: `scale`, made smaller when the picture would pass
+/// PIXMAP_MAX pixels on a side (GPU texture and memory limits).
+fn capped_scale(size: egui::Vec2, scale: f32) -> f32 {
+    scale.min(PIXMAP_MAX / size.x.max(size.y).max(1.0)).max(0.05)
+}
+
+/// The longest side, in pixels, of a picture drawn from an SVG.
+const PIXMAP_MAX: f32 = 8000.0;
+
+/// Files larger than this are not opened (the editor lays the whole text out every frame).
+const OPEN_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 /// (editor, splitter grab area, preview) in `avail`: the editor takes `ratio` of the width, or of
 /// the height when `stacked`; none of it in full-screen view.
@@ -1571,7 +1695,15 @@ impl Mermaid {
     }
 
     fn load_file(&mut self, p: PathBuf) {
+        // A huge file (a log or dump picked by mistake) would freeze the editor.
+        if let Some(n) = std::fs::metadata(&p).ok().map(|m| m.len()).filter(|&n| n > OPEN_MAX_BYTES) {
+            self.status = Some((crate::i18n::tf(format!("File quá lớn để mở: {:.1} MB (tối đa 5 MB)", n as f64 / 1_048_576.0)), true));
+            return;
+        }
         match std::fs::read_to_string(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                self.status = Some((t("Không mở được: file không phải văn bản UTF-8").to_string(), true));
+            }
             Ok(t) => {
                 self.set_code(&t, false);
                 push_recent(&mut self.recent, p.clone());
@@ -1874,6 +2006,18 @@ impl Mermaid {
         }
         if export_png && !self.svg.is_empty() {
             self.ask("png", format!("{}.png", self.base_name()));
+        }
+        // F8: to the place the error points at (the editor comes back from full screen).
+        if self.confirm.is_none() && !self.ai_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8)) {
+            match self.error.as_deref().and_then(error_pos) {
+                Some((l, col)) => {
+                    self.goto = Some((l.saturating_sub(1), col));
+                    self.side = Side::Code;
+                    self.present = false;
+                }
+                None if self.error.is_some() => self.status = Some((t("Lỗi không chỉ ra dòng nào").to_string(), true)),
+                None => self.note(t("Không có lỗi cú pháp")),
+            }
         }
         if outline_key {
             self.side = if self.side == Side::Outline { Side::Code } else { Side::Outline };
@@ -2329,7 +2473,17 @@ impl Mermaid {
                         if (scale, transparent) != (self.png_scale, self.transparent) {
                             self.persist();
                         }
-                        ui.label(RichText::new(format!("PNG {} × {} px", (self.natural.x * self.png_scale).round(), (self.natural.y * self.png_scale).round())).size(11.5).color(p.fg3));
+                        // The size the file really gets: very large diagrams are drawn smaller.
+                        let s = capped_scale(self.natural, self.png_scale);
+                        let dims = format!("PNG {} × {} px", (self.natural.x * s).ceil(), (self.natural.y * s).ceil());
+                        if s < self.png_scale - 1e-3 {
+                            ui.label(RichText::new(format!("{dims} · {}", t("đã giới hạn 8000 px mỗi cạnh"))).size(11.5).color(kit::warn_text(p)));
+                        } else {
+                            ui.label(RichText::new(dims).size(11.5).color(p.fg3));
+                        }
+                        if self.error.is_some() {
+                            ui.label(RichText::new(t("Mã đang có lỗi: sẽ xuất bản vẽ được gần nhất")).size(11.5).color(err_red(p)));
+                        }
                         ui.separator();
                         if ui.button(t("Xuất PNG…")).clicked() {
                             self.ask("png", format!("{}.png", self.base_name()));
@@ -2436,6 +2590,27 @@ impl Mermaid {
         if !focused {
             self.comp = None;
         }
+        // Alt+↑/↓ moves the cursor's lines, Shift+Alt+↑/↓ copies them (before the editor and the
+        // completion list see the arrows; the Shift ones first, as Alt alone also matches them).
+        if focused {
+            let sa = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+            let key = ui.input_mut(|i| {
+                [(sa, egui::Key::ArrowDown, 0), (sa, egui::Key::ArrowUp, 1), (egui::Modifiers::ALT, egui::Key::ArrowUp, 2), (egui::Modifiers::ALT, egui::Key::ArrowDown, 3)].into_iter().find(|(m, k, _)| i.consume_key(*m, *k)).map(|x| x.2)
+            });
+            let sel = egui::TextEdit::load_state(ui.ctx(), id).and_then(|st| st.cursor.char_range()).map(|r| {
+                let [a, b] = r.sorted_cursors();
+                (usize::from(a.index), usize::from(b.index))
+            });
+            if let (Some(k), Some((a, b))) = (key, sel) {
+                let edit = match k {
+                    0 | 1 => Some(duplicate_lines(&self.code, a, b, k == 0)),
+                    _ => move_lines(&self.code, a, b, k == 2),
+                };
+                if let Some((code, a, b)) = edit {
+                    self.replace_keeping_cursor(ui.ctx(), id, code, a, b);
+                }
+            }
+        }
         if let Some(c) = self.comp.as_mut() {
             let n = c.items.len().max(1);
             let (mut accept, mut close) = (false, false);
@@ -2500,47 +2675,14 @@ impl Mermaid {
                     .show(ui);
                 // Ctrl+/ comments or uncomments the selected lines with %%.
                 if out.response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash)) {
+                    // A selection that ends at the start of a line leaves that line alone, blank
+                    // lines get no marker, and the cursor stays on the same text.
                     if let Some(range) = out.cursor_range {
                         let [a, b] = range.sorted_cursors();
-                        let (a, b): (usize, usize) = (a.index.into(), b.index.into());
-                        let mut starts = vec![];
-                        let mut pos = 0usize;
-                        for (i, l) in self.code.split_inclusive('\n').enumerate() {
-                            let n = l.chars().count();
-                            if pos + n > a || (i == 0 && n == 0) {
-                                if pos > b && !(pos == b && a == b) {
-                                    break;
-                                }
-                                starts.push(pos);
-                            }
-                            pos += n;
+                        if let Some((code, a, b)) = toggle_comment(&self.code, a.index.into(), b.index.into()) {
+                            self.replace_keeping_cursor(ui.ctx(), id, code, a, b);
+                            out.response.mark_changed();
                         }
-                        let chars: Vec<char> = self.code.chars().collect();
-                        let all_commented = starts.iter().all(|&s| chars[s..].iter().take_while(|c| **c == ' ').count() + s < chars.len() && chars[s + chars[s..].iter().take_while(|c| **c == ' ').count()..].starts_with(&['%', '%']));
-                        let mut out_s = String::new();
-                        let mut i = 0;
-                        while i < chars.len() {
-                            if starts.contains(&i) {
-                                let ws = chars[i..].iter().take_while(|c| **c == ' ').count();
-                                out_s.extend(&chars[i..i + ws]);
-                                i += ws;
-                                if all_commented {
-                                    i += 2;
-                                    if chars.get(i) == Some(&' ') {
-                                        i += 1;
-                                    }
-                                } else {
-                                    out_s.push_str("%% ");
-                                }
-                                continue;
-                            }
-                            out_s.push(chars[i]);
-                            i += 1;
-                        }
-                        self.code = out_s;
-                        self.dirty = true;
-                        self.changed_at = Some(Instant::now());
-                        out.response.mark_changed();
                     }
                 }
                 let cur_row = out.cursor_range.map(|c| out.galley.layout_from_cursor(c.primary).row);
@@ -2643,6 +2785,18 @@ impl Mermaid {
                 }
             });
         });
+    }
+
+    /// Swaps in an edited text (a line command) and selects chars `a..b` in the editor.
+    fn replace_keeping_cursor(&mut self, ctx: &egui::Context, id: egui::Id, code: String, a: usize, b: usize) {
+        self.code = code;
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+        st.store(ctx, id);
+        self.comp = None;
+        self.dirty = true;
+        self.changed_at = Some(Instant::now());
+        self.persist();
     }
 
     /// Puts completion `i` of the open list into the text and selects its placeholder.
@@ -3153,6 +3307,11 @@ impl Mermaid {
                         if ui.add_enabled(!busy, egui::Button::new(RichText::new(if busy { t("AI đang sửa…") } else { t("Sửa bằng AI") }).size(12.0))).on_hover_text(t("Gửi mã và lỗi tới Claude để sửa")).clicked() {
                             self.ai_start(true);
                         }
+                        if ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
+                            ui.ctx().copy_text(e.clone());
+                            self.note(t("Đã copy thông báo lỗi"));
+                            jumped = true;
+                        }
                         ui.add(egui::Label::new(RichText::new(e.lines().next().unwrap_or(&e)).monospace().size(12.0).color(text)).truncate());
                     });
                 });
@@ -3173,7 +3332,7 @@ impl Mermaid {
 fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
-    let rows: [(&str, &str); 14] = [
+    let rows: [(&str, &str); 17] = [
         ("Ctrl+Enter", t("Vẽ lại ngay")),
         ("Ctrl+S", t("Lưu")),
         ("Ctrl+Shift+S", t("Lưu thành")),
@@ -3181,6 +3340,9 @@ fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
         ("Ctrl+F / Ctrl+H", t("Tìm / Thay thế")),
         ("Ctrl+Space", t("Gợi ý")),
         ("Ctrl+/", t("Bật/tắt chú thích %% cho dòng")),
+        ("Alt+↑ / Alt+↓", t("Chuyển dòng lên / xuống")),
+        ("Shift+Alt+↑ / ↓", t("Nhân đôi dòng")),
+        ("F8", t("Đến chỗ lỗi")),
         ("Ctrl+Shift+O", t("Dàn ý (bật/tắt)")),
         ("F11", t("Toàn màn hình (Esc để thoát)")),
         ("Ctrl+lăn chuột", t("Phóng to / thu nhỏ")),
@@ -4796,5 +4958,48 @@ mod tests {
         assert!(bak.file_name().unwrap().to_string_lossy().starts_with("bad.json.bad-"));
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "[{\"at\":1,\"code\":\"pi");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_toggle_skips_blank_lines_and_keeps_the_selection() {
+        // The selection ends at the start of "c": that line is left alone.
+        assert_eq!(toggle_comment("a\nb\nc\n", 0, 4), Some(("%% a\n%% b\nc\n".to_string(), 3, 10)));
+        // And back again, to the same text and selection.
+        assert_eq!(toggle_comment("%% a\n%% b\nc\n", 3, 10), Some(("a\nb\nc\n".to_string(), 0, 4)));
+        // Blank lines get no marker; the marker goes after the indentation.
+        assert_eq!(toggle_comment("a\n\n  b", 0, 6).map(|x| x.0), Some("%% a\n\n  %% b".to_string()));
+        assert_eq!(toggle_comment("\n\n", 0, 1), None);
+        // Some lines commented, some not: all get one more.
+        assert_eq!(toggle_comment("%% a\nb", 0, 6).map(|x| x.0), Some("%% %% a\n%% b".to_string()));
+        // Chars, not bytes; a reversed or out-of-range selection is fine.
+        assert_eq!(toggle_comment("Người\nb", 2, 2), Some(("%% Người\nb".to_string(), 5, 5)));
+        assert_eq!(toggle_comment("ab", 99, 0).map(|x| x.0), Some("%% ab".to_string()));
+        assert_eq!(toggle_comment("", 0, 0), None);
+    }
+
+    #[test]
+    fn lines_move_and_duplicate() {
+        assert_eq!(move_lines("a\nb\nc", 2, 2, true), Some(("b\na\nc".to_string(), 0, 0)));
+        assert_eq!(move_lines("a\nb\nc", 2, 2, false), Some(("a\nc\nb".to_string(), 4, 4)));
+        assert_eq!(move_lines("a\nb", 0, 0, true), None);
+        assert_eq!(move_lines("a\nb", 2, 2, false), None);
+        // Two lines selected (ending at the start of a third, which stays put).
+        assert_eq!(move_lines("a\nb\nc\nd", 2, 6, false), Some(("a\nd\nb\nc".to_string(), 4, 7)));
+        assert_eq!(move_lines("a\nb\nc", 2, 4, true), Some(("b\na\nc".to_string(), 0, 2)));
+        assert_eq!(move_lines("Ý\nb", 2, 3, true), Some(("b\nÝ".to_string(), 0, 1)));
+        assert_eq!(duplicate_lines("a\nb", 0, 1, true), ("a\na\nb".to_string(), 2, 3));
+        assert_eq!(duplicate_lines("a\nb", 0, 1, false), ("a\na\nb".to_string(), 0, 1));
+        assert_eq!(duplicate_lines("", 0, 0, true), ("\n".to_string(), 1, 1));
+    }
+
+    #[test]
+    fn png_size_follows_the_pixel_cap() {
+        assert_eq!(capped_scale(egui::vec2(100.0, 50.0), 2.0), 2.0);
+        assert_eq!(capped_scale(egui::vec2(4000.0, 100.0), 4.0), 2.0);
+        assert_eq!(capped_scale(egui::vec2(0.0, 0.0), 4.0), 4.0);
+        // What the export menu shows is what pixmap draws.
+        let (pm, n) = pixmap(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="100"/>"#, 4.0, None).unwrap();
+        assert_eq!((pm.width(), pm.height()), ((n.x * capped_scale(n, 4.0)).ceil() as u32, (n.y * capped_scale(n, 4.0)).ceil() as u32));
+        assert_eq!(pm.width(), 8000);
     }
 }
