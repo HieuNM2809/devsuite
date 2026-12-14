@@ -5,7 +5,8 @@
 //! Vietnamese marks and highlights what matched; clicking an entry copies its snippet (with a
 //! toast); starred entries and the user's own entries are kept in native-tb-cheat.json (a damaged
 //! file is copied aside before it is saved over). The user's entries export to / import from JSON,
-//! and any built-in entry can be copied into them to edit.
+//! and any built-in entry can be copied into them to edit. Deleting one of them can be undone for a
+//! few seconds; a failed save is retried, and the page writes once more when it closes.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -191,6 +192,24 @@ pub fn remove_custom(custom: &mut Vec<Custom>, favs: &mut Vec<String>, key: &str
     let id = format!("{CUSTOM_ID}:{key}");
     favs.retain(|f| *f != id);
     custom.len() != before
+}
+
+/// Undoes `remove_custom`: puts the entry back at index `at` (the end when the list got shorter)
+/// and its star back at `fav_at`. An entry made since with the same key makes it take a new key
+/// (from `seed`). Returns its key.
+pub fn restore_custom(custom: &mut Vec<Custom>, favs: &mut Vec<String>, mut c: Custom, at: usize, fav_at: Option<usize>, seed: u64) -> String {
+    if !valid_key(&c.key) || custom.iter().any(|x| x.key == c.key) {
+        c.key = new_key(custom, seed);
+    }
+    let key = c.key.clone();
+    custom.insert(at.min(custom.len()), c);
+    if let Some(f) = fav_at {
+        let id = format!("{CUSTOM_ID}:{key}");
+        if !favs.contains(&id) {
+            favs.insert(f.min(favs.len()), id);
+        }
+    }
+    key
 }
 
 // ---------- search ----------
@@ -428,18 +447,31 @@ fn shot() -> bool {
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 
-fn save_in_background(path: PathBuf, text: String, err: Arc<Mutex<Option<String>>>) {
+/// `result` gets how the write went (nothing when a newer save overtook it).
+fn save_in_background(path: PathBuf, text: String, result: Arc<Mutex<Option<Result<(), String>>>>) {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if seq <= *last {
-            return;
-        }
-        *last = seq;
-        if let Err(e) = crate::theme::write_atomic(&path, &text) {
-            *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+        if let Some(r) = write_in_turn(seq, &path, &text) {
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
     });
+}
+
+/// Writes save number `seq` unless a newer one was written already (`None` then).
+fn write_in_turn(seq: u64, path: &std::path::Path, text: &str) -> Option<Result<(), String>> {
+    let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *last {
+        return None;
+    }
+    *last = seq;
+    Some(crate::theme::write_atomic(path, text))
+}
+
+/// Writes now, after any save already running, so an older background save can no longer land
+/// after this one.
+fn save_blocking(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    write_in_turn(seq, path, text).unwrap_or(Ok(()))
 }
 
 fn now_seed() -> u64 {
@@ -489,7 +521,15 @@ pub struct State {
     copied: Option<(String, f64)>,
     /// Ids of the favourites file that are not in this version's data, kept on save.
     unknown_favs: Vec<String>,
-    save_err: Arc<Mutex<Option<String>>>,
+    /// How the last background save went.
+    save_err: Arc<Mutex<Option<Result<(), String>>>>,
+    /// The last save failed; it is tried again at this egui time (and when the page closes).
+    retry_at: Option<f64>,
+    /// A save was started this session: the page writes once more when it closes.
+    sent: bool,
+    /// The entry of the user's own deleted last, its index, its place in the favourites (if it
+    /// was starred) and until when (egui time) the undo bar shows.
+    undo: Option<(Custom, usize, Option<usize>, f64)>,
     pending_toast: Option<String>,
     /// The data file exists but could not be read: saving would replace the user's entries.
     save_blocked: bool,
@@ -515,8 +555,21 @@ impl Default for State {
             copied: None,
             unknown_favs: Vec::new(),
             save_err: Arc::new(Mutex::new(None)),
+            retry_at: None,
+            sent: false,
+            undo: None,
             pending_toast: None,
             save_blocked: false,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A failed or still running save must not be the last word: write the current state once
+        // more, after any background save (an older one can no longer land after this).
+        if self.sent && !self.save_blocked && !shot() {
+            let _ = save_blocking(&data_path(), &self.saved_text());
         }
     }
 }
@@ -557,10 +610,8 @@ impl State {
         };
     }
 
-    fn save(&self) {
-        if shot() || self.save_blocked {
-            return;
-        }
+    /// The data file's text for the current state.
+    fn saved_text(&self) -> String {
         let sheet = match self.pick {
             Pick::Favorites => "fav".to_string(),
             Pick::Custom => CUSTOM_ID.to_string(),
@@ -568,8 +619,42 @@ impl State {
         };
         let mut favorites = self.favs.clone();
         favorites.extend(self.unknown_favs.iter().cloned());
-        let saved = Saved { version: 2, favorites, sheet, custom: self.custom.clone() };
-        save_in_background(data_path(), to_json(&saved), self.save_err.clone());
+        to_json(&Saved { version: 2, favorites, sheet, custom: self.custom.clone() })
+    }
+
+    fn save(&mut self) {
+        if shot() || self.save_blocked {
+            return;
+        }
+        save_in_background(data_path(), self.saved_text(), self.save_err.clone());
+        self.sent = true;
+        self.retry_at = None;
+    }
+
+    /// Reads how the last save went; a failed one is tried again a few seconds later.
+    fn save_tick(&mut self, ctx: &egui::Context, now: f64) {
+        let r = self.save_err.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match r {
+            Some(Ok(())) => self.retry_at = None,
+            Some(Err(e)) => {
+                // Shown once per run of failures.
+                if self.retry_at.is_none() {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được danh sách yêu thích: {}", e)));
+                }
+                self.retry_at = Some(now + 4.0);
+            }
+            None => {}
+        }
+        if let Some(at) = self.retry_at {
+            if now >= at {
+                self.save();
+                // Keep the failure state until the new result is in (no second toast).
+                self.retry_at = Some(f64::INFINITY);
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((at - now).clamp(0.05, 5.0)));
+            }
+        }
     }
 
     fn refresh_view(&mut self) {
@@ -653,6 +738,12 @@ impl State {
 
     fn delete_custom(&mut self, ctx: &egui::Context, key: &str) {
         let n = self.favs.len();
+        let at = self.custom.iter().position(|c| c.key == key);
+        let fav_at = self.favs.iter().position(|f| *f == format!("{CUSTOM_ID}:{key}"));
+        if let Some(c) = at.map(|i| self.custom[i].clone()) {
+            let until = ctx.input(|i| i.time) + crate::tb_notes::UNDO_SECS;
+            self.undo = Some((c, at.unwrap_or(0), fav_at, until));
+        }
         if remove_custom(&mut self.custom, &mut self.favs, key) {
             self.custom_rev += 1;
             if self.favs.len() != n {
@@ -662,8 +753,19 @@ impl State {
                 self.editor = None;
             }
             self.save();
-            kit::toast(ctx, kit::Kind::Info, t("Đã xoá mục riêng"));
         }
+    }
+
+    /// Puts the entry deleted last back where it was, with its star.
+    fn undo_delete(&mut self, ctx: &egui::Context) {
+        let Some((c, at, fav_at, _)) = self.undo.take() else { return };
+        let key = restore_custom(&mut self.custom, &mut self.favs, c, at, fav_at, now_seed());
+        self.custom_rev += 1;
+        self.fav_rev += 1;
+        self.selected = Some(format!("{CUSTOM_ID}:{key}"));
+        self.scroll_to_sel = true;
+        self.save();
+        kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục"));
     }
 
     /// Opens the add form filled with an entry, to keep an edited copy under "Của tôi".
@@ -715,9 +817,8 @@ impl State {
         if let Some(m) = self.pending_toast.take() {
             kit::toast(&ctx, kit::Kind::Error, m);
         }
-        if let Some(e) = self.save_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            kit::toast(&ctx, kit::Kind::Error, tf(format!("Không lưu được danh sách yêu thích: {}", e)));
-        }
+        self.save_tick(&ctx, now);
+        let page = ui.max_rect();
         if let Some((_, at)) = &self.copied {
             if now - at > 1.5 {
                 self.copied = None;
@@ -745,6 +846,16 @@ impl State {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 10))).show(ui, |ui| self.entries(ui, p, now, false));
         }
         self.confirm_dialog(&ctx, p);
+        if let Some((c, _, _, until)) = &self.undo {
+            let (msg, until) = (tf(format!("Đã xoá mục riêng: {}", short(&c.code))), *until);
+            if self.confirm_del.is_none() {
+                match crate::tb_notes::undo_bar(&ctx, p, page, "cheat", &msg, until) {
+                    crate::tb_notes::UndoAct::Undo => self.undo_delete(&ctx),
+                    crate::tb_notes::UndoAct::Close => self.undo = None,
+                    crate::tb_notes::UndoAct::Keep => {}
+                }
+            }
+        }
     }
 
     /// Asks before deleting one of the user's entries.
@@ -763,7 +874,7 @@ impl State {
             ui.add_space(6.0);
             ui.label(RichText::new(what).monospace().color(p.fg2));
             ui.add_space(4.0);
-            ui.label(RichText::new(t("Không hoàn tác được.")).size(12.0).color(p.fg3));
+            ui.label(RichText::new(t("Hoàn tác được ngay sau khi xoá (Ctrl+Z).")).size(12.0).color(p.fg3));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = 30.0;
@@ -2029,6 +2140,25 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(favs, vec!["git:status".to_string()]);
         assert!(!remove_custom(&mut c, &mut favs, "a"));
+    }
+
+    #[test]
+    fn undo_restores_an_entry_its_place_and_its_star() {
+        let mut c = own();
+        let mut favs = vec!["git:status".to_string(), "custom:a".to_string(), "docker:ps".to_string()];
+        let gone = c[0].clone();
+        assert!(remove_custom(&mut c, &mut favs, "a"));
+        assert_eq!(restore_custom(&mut c, &mut favs, gone.clone(), 0, Some(1), 7), "a");
+        assert_eq!(c, own());
+        assert_eq!(favs, vec!["git:status".to_string(), "custom:a".to_string(), "docker:ps".to_string()]);
+        // An entry made since took the key: the restored one gets a new key (its star follows).
+        assert!(remove_custom(&mut c, &mut favs, "a"));
+        c.push(Custom { key: "a".into(), code: "new".into(), desc: String::new() });
+        let k = restore_custom(&mut c, &mut favs, gone, 9, Some(5), 0x10);
+        assert_eq!(k, "10");
+        assert_eq!(c.last().map(|x| x.key.as_str()), Some("10"));
+        assert_eq!(favs.last().map(String::as_str), Some("custom:10"));
+        assert_eq!(c.iter().filter(|x| x.key == "a").count(), 1);
     }
 
     #[test]
