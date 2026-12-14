@@ -1,5 +1,6 @@
-//! Extras for the native API tool (Relay): import of Postman collections and OpenAPI / Swagger
-//! files (JSON or YAML), a request history kept on disk and grouped by day, a line diff of two
+//! Extras for the native API tool (Relay): import of Postman collections and environments,
+//! OpenAPI / Swagger files (JSON or YAML), Insomnia exports, browser HAR files and `.env` files;
+//! Postman export; a request history kept on disk and grouped by day, a line diff of two
 //! responses, request timing phases, and live WebSocket / Server-Sent Events sessions.
 
 use crate::i18n::{t as tr, tf};
@@ -83,14 +84,27 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if text.is_empty() {
         return Err(tr("Không có gì để nhập").into());
     }
+    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".har").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
     let j: Value = match serde_json::from_str(text) {
         Ok(v) => v,
-        Err(je) => match yaml(text) {
-            Ok(v) if v.is_object() => v,
-            _ => return Err(tf(format!("Không phải JSON hay YAML mà Relay đọc được ({je})"))),
-        },
+        Err(je) => {
+            // A `.env` file (KEY=value lines) becomes an environment.
+            if let Some(rows) = dotenv_rows(text) {
+                let name = file_name.trim().trim_start_matches('.');
+                return Ok(Imported::Environment(json!({ "id": uid(), "name": if name.is_empty() { ".env" } else { name }, "values": rows })));
+            }
+            match yaml(text) {
+                Ok(v) if v.is_object() => v,
+                _ => return Err(tf(format!("Không phải JSON hay YAML mà Relay đọc được ({je})"))),
+            }
+        }
     };
-    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
+    if j["log"]["entries"].is_array() {
+        return har(&j, stem).map(Imported::Collection);
+    }
+    if j["_type"] == "export" && j["resources"].is_array() {
+        return insomnia(&j, stem).map(Imported::Collection);
+    }
     if j["info"].is_object() && j["item"].is_array() {
         let schema = j["info"]["schema"].as_str().unwrap_or("v2");
         if !schema.contains("v2") {
@@ -107,8 +121,9 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if j["values"].is_array() && !j["name"].is_null() {
         let rows: Vec<Value> = j["values"].as_array().unwrap().iter().map(|v| {
             let mut r = kv(v["key"].as_str().unwrap_or(""), &text_of(&v["value"]), "", v["enabled"].as_bool() != Some(false));
+            // Relay marks a secret row with `type: secret` (masked on screen, kept out of logs).
             if v["type"] == "secret" {
-                r["secret"] = json!(true);
+                r["type"] = json!("secret");
             }
             r
         }).collect();
@@ -121,6 +136,339 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
         return Ok(Imported::Collection(openapi(&j)));
     }
     Err(tr("Không nhận ra tệp: cần một collection hoặc môi trường Postman, hay một tài liệu OpenAPI / Swagger").into())
+}
+
+/// The variables of a `.env` file (`KEY=value`, `export KEY=value`, `# comments`, single- or
+/// double-quoted values, `\n` escapes in double quotes); None when any line is something else
+/// or there is no variable. Secret-looking names are marked secret.
+pub fn dotenv_rows(text: &str) -> Option<Vec<Value>> {
+    let mut rows = vec![];
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let l = l.strip_prefix("export ").map(str::trim_start).unwrap_or(l);
+        let (k, v) = l.split_once('=')?;
+        let k = k.trim();
+        if k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit()) || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+            return None;
+        }
+        let v = v.trim();
+        let value = if let Some(body) = v.strip_prefix('"') {
+            // A double-quoted value may run over several lines.
+            let mut body = body.to_string();
+            while !closes_dq(&body) {
+                body.push('\n');
+                body.push_str(lines.next()?);
+            }
+            let mut out = String::new();
+            let mut it = body.chars();
+            while let Some(c) = it.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match it.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some(o) => out.push(o),
+                        None => out.push('\\'),
+                    },
+                    c => out.push(c),
+                }
+            }
+            out
+        } else if let Some(body) = v.strip_prefix('\'') {
+            body.split_once('\'')?.0.to_string()
+        } else {
+            // An unquoted value ends at ` #comment`.
+            v.find(" #").map_or(v, |i| &v[..i]).trim_end().to_string()
+        };
+        let mut r = kv(k, &value, "", true);
+        if is_secret_key(k) {
+            r["type"] = json!("secret");
+        }
+        rows.push(r);
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// Whether a double-quoted value (after its opening quote) has its closing quote.
+fn closes_dq(s: &str) -> bool {
+    let mut esc = false;
+    for c in s.chars() {
+        match c {
+            _ if esc => esc = false,
+            '\\' => esc = true,
+            '"' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Browser-only HAR entries that are not API calls (Chrome and Edge mark each entry's type).
+const HAR_SKIP: [&str; 9] = ["image", "stylesheet", "script", "font", "media", "manifest", "texttrack", "ping", "preflight"];
+/// Headers a HAR lists that the HTTP client sets itself.
+const HAR_DROP_HEADERS: [&str; 5] = ["content-length", "host", "connection", "accept-encoding", "transfer-encoding"];
+/// Most entries read from one HAR file.
+const HAR_MAX: usize = 2000;
+
+/// A request name from a URL: the method and the path (without the query), kept short.
+fn har_name(method: &str, url: &str) -> String {
+    // The query goes first: a `/` inside it (`?next=/a`) is not part of the path.
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let path = rest.find('/').map_or("/", |i| &rest[i..]);
+    let path = if path.chars().count() > 80 { format!("…{}", path.chars().rev().take(79).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { path.to_string() };
+    format!("{method} {path}")
+}
+
+/// A browser's HAR file (DevTools › Network › Save all as HAR): one request per API call, in a
+/// folder per host. Images, scripts, styles and fonts are left out.
+fn har(j: &Value, stem: &str) -> Result<Value, String> {
+    let mut c = collection(if stem.trim().is_empty() { "HAR import" } else { stem });
+    let mut folders: Vec<(String, Value)> = vec![];
+    let mut n = 0;
+    for e in j["log"]["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if n >= HAR_MAX {
+            break;
+        }
+        if e["_resourceType"].as_str().is_some_and(|t| HAR_SKIP.contains(&t.to_ascii_lowercase().as_str())) {
+            continue;
+        }
+        let q = &e["request"];
+        let url = text_of(&q["url"]);
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        let method = q["method"].as_str().filter(|m| !m.is_empty()).unwrap_or("GET").to_uppercase();
+        let mut r = request(&har_name(&method, &url), &method, &url);
+        r["params"] = Value::Array(query_rows(&url));
+        let mut ct = String::new();
+        r["headers"] = Value::Array(
+            q["headers"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|h| {
+                    let k = text_of(&h["name"]);
+                    let lk = k.to_ascii_lowercase();
+                    // HTTP/2 pseudo-headers (:authority, :path…) and what the client adds itself.
+                    if k.is_empty() || k.starts_with(':') || HAR_DROP_HEADERS.contains(&lk.as_str()) {
+                        return None;
+                    }
+                    let v = text_of(&h["value"]);
+                    if lk == "content-type" {
+                        ct = v.to_ascii_lowercase();
+                    }
+                    Some(kv(&k, &v, "", true))
+                })
+                .collect(),
+        );
+        let pd = &q["postData"];
+        let mime = pd["mimeType"].as_str().map(str::to_ascii_lowercase).unwrap_or(ct);
+        let params = pd["params"].as_array().filter(|a| !a.is_empty());
+        // Multipart with no params listed falls through to the raw text below.
+        if let (true, Some(ps)) = (mime.contains("multipart/form-data"), params) {
+            r["body"]["mode"] = json!("formdata");
+            r["body"]["formdata"] = Value::Array(
+                ps.iter()
+                    .map(|p| {
+                        let mut row = kv(&text_of(&p["name"]), &text_of(&p["value"]), "", true);
+                        let file = text_of(&p["fileName"]);
+                        row["type"] = json!(if file.is_empty() { "text" } else { "file" });
+                        if !file.is_empty() {
+                            row["fileName"] = json!(file);
+                            row["value"] = json!("");
+                        }
+                        row
+                    })
+                    .collect(),
+            );
+        } else if mime.contains("x-www-form-urlencoded") && params.is_some() {
+            r["body"]["mode"] = json!("urlencoded");
+            r["body"]["urlencoded"] = Value::Array(params.into_iter().flatten().map(|p| kv(&text_of(&p["name"]), &text_of(&p["value"]), "", true)).collect());
+        } else if let Some(text) = pd["text"].as_str().filter(|t| !t.is_empty()) {
+            r["body"]["mode"] = json!("raw");
+            r["body"]["raw"] = json!(text);
+            r["body"]["rawLang"] = json!(if mime.contains("json") || text.trim_start().starts_with(['{', '[']) { "json" } else if mime.contains("xml") { "xml" } else { "text" });
+        }
+        let host = url_host(&url);
+        match folders.iter_mut().find(|(h, _)| *h == host) {
+            Some((_, f)) => f["items"].as_array_mut().unwrap().push(r),
+            None => {
+                let mut f = folder(&host);
+                f["items"].as_array_mut().unwrap().push(r);
+                folders.push((host, f));
+            }
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return Err(tr("Tệp HAR không có request API nào để nhập (hình, script, style và font được bỏ qua)").into());
+    }
+    // A single host needs no folder.
+    c["items"] = if folders.len() == 1 { folders.pop().map(|(_, f)| f["items"].clone()).unwrap_or_default() } else { Value::Array(folders.into_iter().map(|(_, f)| f).collect()) };
+    Ok(c)
+}
+
+/// Insomnia's `{{ _.name }}` (and `{{_.name}}`) as Relay's `{{name}}`.
+fn insomnia_vars(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\{\{\s*_\.([A-Za-z0-9_.\-]+)\s*\}\}").unwrap()).replace_all(s, "{{$1}}").into_owned()
+}
+
+/// Environment data as rows; nested objects become dotted names (`api.url`).
+fn insomnia_env_rows(data: &Value, prefix: &str, out: &mut Vec<Value>, depth: usize) {
+    for (k, v) in data.as_object().into_iter().flatten() {
+        let name = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        if v.is_object() && depth < 8 {
+            insomnia_env_rows(v, &name, out, depth + 1);
+        } else {
+            let mut r = kv(&name, &insomnia_vars(&text_of(v)), "", true);
+            if is_secret_key(&name) {
+                r["type"] = json!("secret");
+            }
+            out.push(r);
+        }
+    }
+}
+
+fn insomnia_auth(a: &Value) -> Value {
+    if !a.is_object() || a.as_object().is_some_and(|o| o.is_empty()) {
+        return json!({ "type": "inherit" });
+    }
+    if a["disabled"].as_bool() == Some(true) {
+        return json!({ "type": "none" });
+    }
+    let s = |k: &str| insomnia_vars(&text_of(&a[k]));
+    match a["type"].as_str().unwrap_or("") {
+        "bearer" => json!({ "type": "bearer", "bearer": { "token": s("token") } }),
+        "basic" => json!({ "type": "basic", "basic": { "username": s("username"), "password": s("password") } }),
+        "apikey" => json!({ "type": "apikey", "apikey": { "key": s("key"), "value": s("value"), "in": if a["addTo"] == "queryParams" { "query" } else { "header" } } }),
+        "oauth2" => json!({ "type": "oauth2", "oauth2": {
+            "grant": if a["grantType"] == "password" { "password" } else { "client_credentials" },
+            "clientAuth": if a["credentialsInBody"].as_bool() == Some(true) { "body" } else { "header" },
+            "accessTokenUrl": s("accessTokenUrl"), "clientId": s("clientId"), "clientSecret": s("clientSecret"), "scope": s("scope"),
+            "username": s("username"), "password": s("password"), "accessToken": "" } }),
+        // "none", and kinds Relay has no form for (digest, NTLM, AWS, Hawk…).
+        _ => json!({ "type": "none" }),
+    }
+}
+
+fn insomnia_request(q: &Value) -> Value {
+    let base_url = insomnia_vars(&text_of(&q["url"]));
+    let url = base_url.clone();
+    let method = q["method"].as_str().filter(|m| !m.is_empty()).unwrap_or("GET").to_uppercase();
+    let name = q["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| har_name(&method, &url));
+    let rows = |list: &Value| -> Vec<Value> {
+        list.as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|p| !text_of(&p["name"]).is_empty()).map(|p| kv(&insomnia_vars(&text_of(&p["name"])), &insomnia_vars(&text_of(&p["value"])), &text_of(&p["description"]), p["disabled"].as_bool() != Some(true))).collect()
+    };
+    let params = rows(&q["parameters"]);
+    // Insomnia keeps parameters apart from the URL; Relay's URL carries the enabled ones.
+    let url = if params.iter().any(|p| p["enabled"] == true) { url_with_params(&url, &[query_rows(&url), params.clone()].concat()) } else { url };
+    let mut r = request(&name, &method, &url);
+    r["description"] = json!(text_of(&q["description"]));
+    r["params"] = Value::Array(if params.is_empty() { query_rows(&url) } else { [query_rows(&base_url), params].concat() });
+    r["pathVars"] = Value::Array(path_vars(&url, &[]));
+    r["headers"] = Value::Array(rows(&q["headers"]));
+    let b = &q["body"];
+    let mime = b["mimeType"].as_str().unwrap_or("").to_ascii_lowercase();
+    if mime.contains("multipart/form-data") {
+        r["body"]["mode"] = json!("formdata");
+        r["body"]["formdata"] = Value::Array(b["params"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|p| {
+            let mut row = kv(&text_of(&p["name"]), &insomnia_vars(&text_of(&p["value"])), "", p["disabled"].as_bool() != Some(true));
+            if p["type"] == "file" {
+                row["type"] = json!("file");
+                row["fileName"] = json!(text_of(&p["fileName"]));
+            } else {
+                row["type"] = json!("text");
+            }
+            row
+        }).collect());
+    } else if mime.contains("x-www-form-urlencoded") {
+        r["body"]["mode"] = json!("urlencoded");
+        r["body"]["urlencoded"] = Value::Array(rows(&b["params"]));
+    } else if mime.contains("graphql") {
+        let g: Value = b["text"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
+        r["body"]["mode"] = json!("graphql");
+        let vars = if g["variables"].is_null() { String::new() } else { serde_json::to_string_pretty(&g["variables"]).unwrap_or_default() };
+        r["body"]["graphql"] = json!({ "query": insomnia_vars(&text_of(&g["query"])), "variables": vars });
+    } else if let Some(text) = b["text"].as_str().filter(|t| !t.is_empty()) {
+        r["body"]["mode"] = json!("raw");
+        r["body"]["raw"] = json!(insomnia_vars(text));
+        r["body"]["rawLang"] = json!(if mime.contains("json") { "json" } else if mime.contains("xml") { "xml" } else if mime.contains("html") { "html" } else { "text" });
+    }
+    r["auth"] = insomnia_auth(&q["authentication"]);
+    r
+}
+
+/// An Insomnia export (v4 JSON or YAML, "Export Data"): folders and requests under the first
+/// workspace (in Insomnia's order), the base environment as the collection's variables.
+fn insomnia(j: &Value, stem: &str) -> Result<Value, String> {
+    let res: Vec<&Value> = j["resources"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let ws = res.iter().find(|r| r["_type"] == "workspace");
+    let name = ws.and_then(|w| w["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or(if stem.trim().is_empty() { "Insomnia import" } else { stem });
+    let mut c = collection(name);
+    if let Some(w) = ws {
+        c["description"] = json!(text_of(&w["description"]));
+    }
+    let roots: HashSet<String> = res.iter().filter(|r| r["_type"] == "workspace").map(|r| text_of(&r["_id"])).collect();
+    // The base environment hangs off a workspace; its sub-environments hang off it.
+    let mut vars = vec![];
+    if let Some(base) = res.iter().find(|r| r["_type"] == "environment" && roots.contains(&text_of(&r["parentId"]))) {
+        insomnia_env_rows(&base["data"], "", &mut vars, 0);
+    }
+    c["variables"] = Value::Array(vars);
+    let ids: HashSet<String> = res.iter().map(|r| text_of(&r["_id"])).collect();
+    // Children by parent id, grouped once (a big export must not be scanned per folder); the
+    // top level (key None) is what hangs off a workspace or off nothing this file holds.
+    let mut by_parent: std::collections::HashMap<Option<String>, Vec<&Value>> = std::collections::HashMap::new();
+    for r in res.iter().copied().filter(|r| r["_type"] == "request" || r["_type"] == "request_group") {
+        let p = text_of(&r["parentId"]);
+        let key = if roots.contains(&p) || !ids.contains(&p) { None } else { Some(p) };
+        by_parent.entry(key).or_default().push(r);
+    }
+    for v in by_parent.values_mut() {
+        v.sort_by(|a, b| a["metaSortKey"].as_f64().unwrap_or(0.0).total_cmp(&b["metaSortKey"].as_f64().unwrap_or(0.0)));
+    }
+    let kids = |parent: Option<&str>| -> Vec<&Value> { by_parent.get(&parent.map(str::to_string)).cloned().unwrap_or_default() };
+    // Depth-first with a visited set, so a parentId loop cannot run forever.
+    fn build<'a>(node: &'a Value, kids: &dyn Fn(Option<&str>) -> Vec<&'a Value>, seen: &mut HashSet<String>, depth: usize) -> Option<Value> {
+        let id = text_of(&node["_id"]);
+        if depth > 64 || !seen.insert(id.clone()) {
+            return None;
+        }
+        if node["_type"] == "request" {
+            return Some(insomnia_request(node));
+        }
+        let mut f = folder(node["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Folder"));
+        f["description"] = json!(text_of(&node["description"]));
+        f["auth"] = insomnia_auth(&node["authentication"]);
+        f["items"] = Value::Array(kids(Some(&id)).into_iter().filter_map(|k| build(k, kids, seen, depth + 1)).collect());
+        Some(f)
+    }
+    let mut seen = HashSet::new();
+    let items: Vec<Value> = kids(None).into_iter().filter_map(|k| build(k, &kids, &mut seen, 0)).collect();
+    if count_requests(&Value::Array(items.clone())) == 0 {
+        return Err(tr("Tệp Insomnia không có request HTTP nào để nhập").into());
+    }
+    c["items"] = Value::Array(items);
+    Ok(c)
+}
+
+/// Requests in a tree of items (folders counted through).
+fn count_requests(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => a.iter().map(count_requests).sum(),
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("request") => 1,
+        Value::Object(o) => o.get("items").map_or(0, count_requests),
+        _ => 0,
+    }
 }
 
 fn postman_auth(a: &Value) -> Value {
@@ -147,9 +495,61 @@ fn postman_auth(a: &Value) -> Value {
                 "clientSecret": get(o, "clientSecret"), "scope": get(o, "scope"), "username": get(o, "username"), "password": get(o, "password"),
                 "accessToken": get(o, "accessToken") } })
         }
-        "" => json!({ "type": "inherit" }),
+        "" | "inherit" => json!({ "type": "inherit" }),
         _ => json!({ "type": "none" }),
     }
+}
+
+/// The URL of a Postman request: its `raw` text, or (older exports leave `raw` out) the URL
+/// rebuilt from protocol, host, port, path and the enabled query rows.
+fn postman_url(u: &Value) -> String {
+    if let Some(s) = u.as_str() {
+        return s.to_string();
+    }
+    if let Some(raw) = u["raw"].as_str().filter(|r| !r.is_empty()) {
+        return raw.to_string();
+    }
+    // A part may be a string or `{ value }`.
+    let part = |x: &Value| if x.is_object() { text_of(&x["value"]) } else { text_of(x) };
+    let join = |v: &Value, sep: &str| match v {
+        Value::Array(a) => a.iter().map(part).collect::<Vec<_>>().join(sep),
+        o => text_of(o),
+    };
+    let host = join(&u["host"], ".");
+    if host.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if let Some(p) = u["protocol"].as_str().filter(|p| !p.is_empty()) {
+        out.push_str(p.trim_end_matches("://"));
+        out.push_str("://");
+    }
+    out.push_str(&host);
+    let port = text_of(&u["port"]);
+    if !port.is_empty() {
+        out.push(':');
+        out.push_str(&port);
+    }
+    let path = join(&u["path"], "/");
+    if !path.is_empty() {
+        if !path.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(&path);
+    }
+    let q: Vec<String> = u["query"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|p| p["disabled"].as_bool() != Some(true) && !text_of(&p["key"]).is_empty())
+        .map(|p| if p["value"].is_null() { text_of(&p["key"]) } else { format!("{}={}", text_of(&p["key"]), text_of(&p["value"])) })
+        .collect();
+    if !q.is_empty() {
+        out.push('?');
+        out.push_str(&q.join("&"));
+    }
+    out
 }
 
 fn postman_item(it: &Value) -> Value {
@@ -163,7 +563,7 @@ fn postman_item(it: &Value) -> Value {
         return f;
     }
     let q = if let Some(s) = it["request"].as_str() { json!({ "url": s, "method": "GET" }) } else { it["request"].clone() };
-    let url = q["url"].as_str().map(str::to_string).or_else(|| q["url"]["raw"].as_str().map(str::to_string)).unwrap_or_default();
+    let url = postman_url(&q["url"]);
     let name = it["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(&url).to_string();
     let mut r = request(&name, &q["method"].as_str().unwrap_or("GET").to_uppercase(), &url);
     r["description"] = json!(desc_of(&q["description"]));
@@ -637,8 +1037,9 @@ fn openapi(spec: &Value) -> Value {
 
 /// `/users/{id}` → `/users/:id`.
 fn path_colon(path: &str) -> String {
-    let re = regex::Regex::new(r"\{([A-Za-z0-9_.-]+)\}").unwrap();
-    re.replace_all(path, ":$1").into_owned()
+    // Built once: a spec with thousands of operations calls this for every one.
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\{([A-Za-z0-9_.-]+)\}").unwrap()).replace_all(path, ":$1").into_owned()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -674,7 +1075,7 @@ pub fn yaml(text: &str) -> Result<Value, String> {
             Line { indent, text: strip_comment(&raw[indent..]), raw }
         })
         .collect();
-    let mut p = Yaml { lines, i: 0 };
+    let mut p = Yaml { lines, i: 0, depth: 0 };
     p.skip_blank();
     if p.i < p.lines.len() && (p.lines[p.i].text == "---" || p.lines[p.i].text.starts_with("%")) {
         p.i += 1;
@@ -691,6 +1092,15 @@ pub fn yaml(text: &str) -> Result<Value, String> {
 struct Yaml<'a> {
     lines: Vec<Line<'a>>,
     i: usize,
+    /// Nesting of `node` calls: a hostile or broken file cannot overflow the stack.
+    depth: usize,
+}
+
+/// Deepest nesting the YAML reader follows (block and flow levels each); real specs stay far below.
+const YAML_DEPTH: usize = 128;
+
+fn too_deep() -> String {
+    tf(format!("YAML lồng quá {YAML_DEPTH} cấp"))
 }
 
 /// Finds the `key:` separator of a mapping line, outside quotes and brackets.
@@ -737,6 +1147,16 @@ impl<'a> Yaml<'a> {
     }
 
     fn node(&mut self, indent: usize) -> Result<Value, String> {
+        if self.depth >= YAML_DEPTH {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let v = self.node_at(indent);
+        self.depth -= 1;
+        v
+    }
+
+    fn node_at(&mut self, indent: usize) -> Result<Value, String> {
         self.skip_blank();
         if self.i >= self.lines.len() {
             return Ok(Value::Null);
@@ -872,7 +1292,7 @@ impl<'a> Yaml<'a> {
                 text.push_str(self.lines[self.i].text);
                 self.i += 1;
             }
-            let mut f = Flow { b: text.as_bytes(), i: 0 };
+            let mut f = Flow { b: text.as_bytes(), i: 0, depth: 0 };
             return f.value();
         }
         self.i += 1;
@@ -949,6 +1369,7 @@ fn scalar(s: &str) -> Value {
 struct Flow<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Flow<'_> {
@@ -959,6 +1380,16 @@ impl Flow<'_> {
     }
 
     fn value(&mut self) -> Result<Value, String> {
+        if self.depth >= YAML_DEPTH {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let v = self.value_at();
+        self.depth -= 1;
+        v
+    }
+
+    fn value_at(&mut self) -> Result<Value, String> {
         self.ws();
         match self.b.get(self.i) {
             Some(b'[') => {
@@ -1155,6 +1586,36 @@ pub fn is_secret_header(name: &str) -> bool {
     matches!(name.trim().to_ascii_lowercase().as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" | "x-auth-token" | "x-access-token" | "x-csrf-token" | "x-xsrf-token")
 }
 
+/// A `Cookie` (`a=1; b=2`) or `Set-Cookie` (`a=1; Path=/; HttpOnly`) value with only the cookie
+/// values masked: names and attributes stay, so the cookie jar can still list them.
+pub fn mask_cookie(v: &str, set: bool) -> String {
+    let mask_pair = |p: &str| match p.split_once('=') {
+        Some((k, val)) if !val.trim().is_empty() => format!("{k}={}", mask_secret(val.trim())),
+        Some((k, _)) => format!("{k}="),
+        None => mask_secret(p),
+    };
+    if set {
+        let (first, attrs) = v.split_once(';').map_or((v, None), |(a, b)| (a, Some(b)));
+        let mut out = mask_pair(first.trim());
+        if let Some(a) = attrs {
+            out.push(';');
+            out.push_str(a);
+        }
+        out
+    } else {
+        v.split(';').map(|p| mask_pair(p.trim())).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// A credential header's value masked (cookies keep their names, see [`mask_cookie`]).
+fn mask_header(name: &str, v: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cookie" => mask_cookie(v, false),
+        "set-cookie" => mask_cookie(v, true),
+        _ => mask_secret(v),
+    }
+}
+
 /// Auth fields that hold secrets, by auth type.
 const AUTH_SECRETS: [(&str, &str); 8] = [("bearer", "token"), ("basic", "password"), ("apikey", "value"), ("oauth2", "clientSecret"), ("oauth2", "password"), ("oauth2", "accessToken"), ("oauth2", "refreshToken"), ("digest", "password")];
 
@@ -1331,8 +1792,9 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     }
     if let Some(hs) = req["headers"].as_array_mut() {
         for h in hs {
-            if h["key"].as_str().is_some_and(is_secret_header) {
-                if let Some(v) = h["value"].as_str().map(mask_secret) {
+            let name = h["key"].as_str().unwrap_or("").to_string();
+            if is_secret_header(&name) {
+                if let Some(v) = h["value"].as_str().map(|v| mask_header(&name, v)) {
                     h["value"] = json!(v);
                 }
             }
@@ -1353,8 +1815,9 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     for side in ["headers", "reqHeaders", "requestHeaders"] {
         if let Some(hs) = resp[side].as_array_mut() {
             for h in hs {
-                if h[0].as_str().is_some_and(is_secret_header) {
-                    if let Some(v) = h[1].as_str().map(mask_secret) {
+                let name = h[0].as_str().unwrap_or("").to_string();
+                if is_secret_header(&name) {
+                    if let Some(v) = h[1].as_str().map(|v| mask_header(&name, v)) {
                         h[1] = json!(v);
                     }
                 }
@@ -1424,7 +1887,10 @@ pub fn day_label(at: i64, now: i64) -> String {
     match days {
         0 => crate::i18n::t("Hôm nay").into(),
         1 => crate::i18n::t("Hôm qua").into(),
-        2..=6 => format!("{} · {}", d.weekday(), d.format("%d/%m")),
+        2..=6 => {
+            const DAYS: [&str; 7] = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"];
+            format!("{} · {}", crate::i18n::t(DAYS[d.weekday().num_days_from_monday() as usize]), d.format("%d/%m"))
+        }
         _ if d.year() == n.year() => d.format("%d/%m").to_string(),
         _ => d.format("%d/%m/%Y").to_string(),
     }
@@ -1620,7 +2086,8 @@ impl Live {
     pub fn connect(ctx: &egui::Context, url: &str, headers: Vec<(String, String)>, protocols: &str) -> Live {
         let (etx, rx) = std::sync::mpsc::channel();
         let (ctx2, url2, protos) = (ctx.clone(), url.to_string(), protocols.to_string());
-        let sse = !(url.starts_with("ws://") || url.starts_with("wss://"));
+        let lower = url.trim_start().to_ascii_lowercase();
+        let sse = !(lower.starts_with("ws://") || lower.starts_with("wss://"));
         let (ctx_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1756,6 +2223,10 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
     emit(Ev::Open(tf(format!("Đã kết nối sau {} ms{proto}", t0.elapsed().as_millis()))));
     let (mut sink, mut read) = stream.split();
     let emit_w = emit.clone();
+    // Set once we sent our close frame: a server that never answers it must not keep the
+    // session open forever.
+    let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closing_w = closing.clone();
     let writer = tokio::spawn(async move {
         while let Some(c) = cmds.recv().await {
             match c {
@@ -1766,14 +2237,31 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
                     }
                 }
                 Cmd::Close => {
-                    let _ = sink.send(Message::Close(None)).await;
+                    closing_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sink.send(Message::Close(None))).await;
                     break;
                 }
             }
         }
     });
     let mut why = String::new();
-    while let Some(m) = read.next().await {
+    let mut close_sent: Option<std::time::Instant> = None;
+    loop {
+        // Checked on every turn: a server that keeps sending but never answers our close frame
+        // must not keep the session open either.
+        if closing.load(std::sync::atomic::Ordering::SeqCst) {
+            let since = *close_sent.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= std::time::Duration::from_secs(5) {
+                why = tr("máy chủ không trả lời lệnh đóng sau 5 s").into();
+                break;
+            }
+        }
+        // Wake now and then to notice a close the server does not answer.
+        let m = match tokio::time::timeout(std::time::Duration::from_millis(500), read.next()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(_) => continue,
+        };
         match m {
             Ok(Message::Text(t)) => emit(Ev::In(String::new(), t.to_string())),
             Ok(Message::Binary(b)) => emit(Ev::In("binary".into(), format!("[{} bytes] {}", b.len(), b.iter().take(48).map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")))),
@@ -1792,8 +2280,68 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
     emit(Ev::Closed(why));
 }
 
+/// Longest SSE line kept waiting for its end of line; a stream that sends more without one is
+/// cut (memory stays bounded).
+const SSE_LINE_MAX: usize = 8 * 1024 * 1024;
+
+/// Reads a Server-Sent Events stream chunk by chunk. Bytes are kept until a whole line is in, so
+/// a character split between two chunks is not broken; lines end with LF, CRLF or a lone CR.
+#[derive(Default)]
+struct SseParser {
+    buf: Vec<u8>,
+    /// The last byte read was a CR, so a LF that starts the next chunk is part of that line end.
+    cr: bool,
+    event: String,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    /// The events completed by this chunk (name, data), and whether a line grew past the limit.
+    fn feed(&mut self, chunk: &[u8]) -> (Vec<(String, String)>, bool) {
+        let mut out = vec![];
+        for &b in chunk {
+            if self.cr && b == b'\n' {
+                self.cr = false;
+                continue;
+            }
+            self.cr = b == b'\r';
+            if b == b'\n' || b == b'\r' {
+                let line = String::from_utf8_lossy(&self.buf).into_owned();
+                self.buf.clear();
+                self.line(&line, &mut out);
+            } else {
+                self.buf.push(b);
+            }
+        }
+        (out, self.buf.len() > SSE_LINE_MAX)
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<(String, String)>) {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                out.push((if self.event.is_empty() { "message".into() } else { self.event.clone() }, self.data.join("\n")));
+            }
+            self.event.clear();
+            self.data.clear();
+            return;
+        }
+        // `field: value` (one optional space); a line with no colon is a field with an empty
+        // value; a line starting with ':' is a comment (a keep-alive).
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "data" => self.data.push(value.to_string()),
+            "event" => self.event = value.to_string(),
+            _ => {}
+        }
+    }
+}
+
 async fn run_sse(url: String, headers: Vec<(String, String)>, emit: impl Fn(Ev) + Send + Clone + 'static) {
-    let client = match reqwest::Client::builder().user_agent("DevSuite").build() {
+    // A server that never answers would leave the session "connecting" forever.
+    let client = match reqwest::Client::builder().user_agent("DevSuite").connect_timeout(std::time::Duration::from_secs(20)).build() {
         Ok(c) => c,
         Err(e) => {
             emit(Ev::Err(e.to_string()));
@@ -1806,10 +2354,16 @@ async fn run_sse(url: String, headers: Vec<(String, String)>, emit: impl Fn(Ev) 
         rq = rq.header(k.as_str(), v.as_str());
     }
     let t0 = std::time::Instant::now();
-    let mut r = match rq.send().await {
-        Ok(r) => r,
-        Err(e) => {
+    // The headers must come within 30 s (events may then take as long as they like).
+    let mut r = match tokio::time::timeout(std::time::Duration::from_secs(30), rq.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             emit(Ev::Err(e.to_string()));
+            emit(Ev::Closed(String::new()));
+            return;
+        }
+        Err(_) => {
+            emit(Ev::Err(tr("Máy chủ không trả lời trong 30 s").into()));
             emit(Ev::Closed(String::new()));
             return;
         }
@@ -1822,30 +2376,22 @@ async fn run_sse(url: String, headers: Vec<(String, String)>, emit: impl Fn(Ev) 
     }
     let warn = if ct.contains("event-stream") { String::new() } else { tf(format!(" · content-type là {ct}, không phải text/event-stream")) };
     emit(Ev::Open(tf(format!("Đã kết nối sau {} ms · {}{warn}", t0.elapsed().as_millis(), r.status()))));
-    let mut buf = String::new();
-    let (mut event, mut data): (String, Vec<String>) = (String::new(), vec![]);
+    let mut sse = SseParser::default();
     loop {
         match r.chunk().await {
             Ok(Some(c)) => {
-                buf.push_str(&String::from_utf8_lossy(&c));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].trim_end_matches('\r').to_string();
-                    buf.drain(..=nl);
-                    if line.is_empty() {
-                        if !data.is_empty() {
-                            emit(Ev::In(if event.is_empty() { "message".into() } else { event.clone() }, data.join("\n")));
-                        }
-                        event.clear();
-                        data.clear();
-                    } else if let Some(v) = line.strip_prefix("data:") {
-                        data.push(v.strip_prefix(' ').unwrap_or(v).to_string());
-                    } else if let Some(v) = line.strip_prefix("event:") {
-                        event = v.trim().to_string();
-                    }
+                let (events, overflow) = sse.feed(&c);
+                for (tag, text) in events {
+                    emit(Ev::In(tag, text));
+                }
+                if overflow {
+                    emit(Ev::Err(tf(format!("Một dòng sự kiện dài quá {} MB: đã ngắt", SSE_LINE_MAX / (1024 * 1024)))));
+                    emit(Ev::Closed(String::new()));
+                    return;
                 }
             }
             Ok(None) => {
-                emit(Ev::Closed("the server ended the stream".into()));
+                emit(Ev::Closed(tr("máy chủ đã kết thúc luồng").into()));
                 return;
             }
             Err(e) => {
@@ -3169,6 +3715,48 @@ pub struct JarCookie {
     pub host_only: bool,
     /// When it was last set (Unix ms).
     pub at: i64,
+    /// When it expires (Unix ms, from Max-Age or Expires); None for a session cookie.
+    pub expires_at: Option<i64>,
+}
+
+/// The path of a URL (`/a/b` of `https://h/a/b?q`), `/` when it has none.
+fn url_path(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |x| x.1);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    match rest.find('/') {
+        Some(i) => rest[i..].to_string(),
+        None => "/".into(),
+    }
+}
+
+/// The path a cookie set without a Path attribute gets: the request path up to its last `/`.
+fn default_cookie_path(url: &str) -> String {
+    let p = url_path(url);
+    match p.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => p[..i].to_string(),
+    }
+}
+
+/// Whether a request path falls under a cookie's Path (RFC 6265 §5.1.4).
+pub fn path_match(req_path: &str, cookie_path: &str) -> bool {
+    req_path == cookie_path || (req_path.starts_with(cookie_path) && (cookie_path.ends_with('/') || req_path[cookie_path.len()..].starts_with('/')))
+}
+
+/// An `Expires` date (`Wed, 21 Oct 2015 07:28:00 GMT`, or the old `21-Oct-2015` form) in Unix ms.
+fn cookie_date(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(d) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(d.timestamp_millis());
+    }
+    let core = s.trim_end_matches("GMT").trim_end_matches("UTC").trim();
+    let core = core.split_once(',').map_or(core, |x| x.1).trim();
+    for f in ["%d-%b-%Y %H:%M:%S", "%d-%b-%y %H:%M:%S", "%d %b %Y %H:%M:%S"] {
+        if let Ok(d) = chrono::NaiveDateTime::parse_from_str(core, f) {
+            return Some(d.and_utc().timestamp_millis());
+        }
+    }
+    None
 }
 
 fn url_host(url: &str) -> String {
@@ -3179,60 +3767,84 @@ fn url_host(url: &str) -> String {
     host.to_ascii_lowercase()
 }
 
-/// One `Set-Cookie` value read against the host that sent it. None when it deletes the cookie
-/// (Max-Age 0 or less) or has no name.
-fn set_cookie(s: &str, host: &str, at: i64) -> (Option<JarCookie>, (String, String, String)) {
+/// One `Set-Cookie` value read against the URL that sent it: the cookie (None when it deletes
+/// the cookie: Max-Age 0 or less, or an Expires date already past) and its (domain, path, name)
+/// key. The whole value is None when the cookie is refused: no `name=`, or a Domain the host
+/// does not belong to (a server cannot set cookies for another site).
+fn set_cookie(s: &str, url: &str, at: i64) -> Option<(Option<JarCookie>, (String, String, String))> {
+    let host = url_host(url);
     let mut parts = s.split(';').map(str::trim);
-    let (name, value) = parts.next().and_then(|kv| kv.split_once('=')).unwrap_or((s.trim(), ""));
-    let mut c = JarCookie { domain: host.to_string(), path: "/".into(), name: name.trim().to_string(), value: value.trim().to_string(), expires: String::new(), http_only: false, secure: false, host_only: true, at };
-    let mut gone = false;
+    let (name, value) = parts.next()?.split_once('=')?;
+    let value = value.trim();
+    let mut c = JarCookie { domain: host.clone(), path: default_cookie_path(url), name: name.trim().to_string(), value: value.to_string(), expires: String::new(), http_only: false, secure: false, host_only: true, at, expires_at: None };
+    if c.name.is_empty() {
+        return None;
+    }
+    let (mut max_age, mut expires_at) = (None::<i64>, None::<i64>);
     for a in parts {
         let (k, v) = a.split_once('=').unwrap_or((a, ""));
+        let v = v.trim();
         match k.trim().to_ascii_lowercase().as_str() {
-            "domain" if !v.trim().is_empty() => {
-                c.domain = v.trim().trim_start_matches('.').to_ascii_lowercase();
+            "domain" if !v.is_empty() => {
+                c.domain = v.trim_start_matches('.').to_ascii_lowercase();
                 c.host_only = false;
             }
-            "path" if !v.trim().is_empty() => c.path = v.trim().to_string(),
+            "path" if v.starts_with('/') => c.path = v.to_string(),
             "expires" => {
                 if c.expires.is_empty() {
-                    c.expires = v.trim().to_string();
+                    c.expires = v.to_string();
                 }
+                expires_at = expires_at.or_else(|| cookie_date(v));
             }
             "max-age" => {
-                let n: i64 = v.trim().parse().unwrap_or(1);
-                gone = n <= 0;
-                c.expires = format!("{n} s");
+                // A Max-Age that is not a number is ignored.
+                if let Ok(n) = v.parse::<i64>() {
+                    max_age = Some(n);
+                    c.expires = format!("{n} s");
+                }
             }
             "httponly" => c.http_only = true,
             "secure" => c.secure = true,
             _ => {}
         }
     }
+    if !c.host_only && !domain_match(&host, &c.domain) {
+        return None;
+    }
+    // Max-Age wins over Expires.
+    c.expires_at = match max_age {
+        Some(n) => Some(at.saturating_add(n.saturating_mul(1000))),
+        None => expires_at,
+    };
+    let gone = max_age.is_some_and(|n| n <= 0) || (max_age.is_none() && expires_at.is_some_and(|e| e <= at));
     let key = (c.domain.clone(), c.path.clone(), c.name.clone());
-    (Some(c).filter(|c| !gone && !c.name.is_empty()), key)
+    Some((Some(c).filter(|_| !gone), key))
 }
 
 /// The cookies the history's responses set, oldest first: a later Set-Cookie for the same
-/// domain, path and name replaces the earlier one, and Max-Age=0 removes it. Sorted by domain
-/// and name.
+/// domain, path and name replaces the earlier one, and Max-Age=0 (or a past Expires) removes
+/// it; cookies expired by now are left out. Sorted by domain and name.
 pub fn cookie_jar(hist: &[Hist]) -> Vec<JarCookie> {
+    cookie_jar_at(hist, now_ms())
+}
+
+fn cookie_jar_at(hist: &[Hist], now: i64) -> Vec<JarCookie> {
     let mut jar: Vec<JarCookie> = vec![];
     for h in hist {
         let Some(r) = &h.resp else { continue };
         let url = r["url"].as_str().filter(|u| !u.is_empty()).or(h.req["url"].as_str()).unwrap_or("");
-        let host = url_host(url);
         for hd in r["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             if !hd[0].as_str().unwrap_or("").eq_ignore_ascii_case("set-cookie") {
                 continue;
             }
-            let (c, key) = set_cookie(hd[1].as_str().unwrap_or(""), &host, h.at);
+            let Some((c, key)) = set_cookie(hd[1].as_str().unwrap_or(""), url, h.at) else { continue };
             jar.retain(|x| (&x.domain, &x.path, &x.name) != (&key.0, &key.1, &key.2));
             if let Some(c) = c {
                 jar.push(c);
             }
         }
     }
+    jar.retain(|c| c.expires_at.is_none_or(|e| e > now));
     jar.sort_by(|a, b| (&a.domain, &a.name, &a.path).cmp(&(&b.domain, &b.name, &b.path)));
     jar
 }
@@ -3252,10 +3864,18 @@ pub fn sent_to(c: &JarCookie, host: &str) -> bool {
     }
 }
 
-/// A `Cookie:` header value with the jar's cookies for the URL's host.
+/// A `Cookie:` header value with the jar's cookies for the URL, as a browser would send them:
+/// the host and path must match, Secure cookies go over https / wss only, and the longest path
+/// comes first. Values read back masked from the history file (`••••`) are left out: they are
+/// not the real cookie.
 pub fn jar_header(jar: &[JarCookie], url: &str) -> String {
     let host = url_host(url);
-    jar.iter().filter(|c| sent_to(c, &host)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ")
+    let path = url_path(url);
+    let lower = url.trim_start().to_ascii_lowercase();
+    let secure = lower.starts_with("https://") || lower.starts_with("wss://");
+    let mut sent: Vec<&JarCookie> = jar.iter().filter(|c| sent_to(c, &host) && path_match(&path, &c.path) && (secure || !c.secure) && !c.value.contains(MASK)).collect();
+    sent.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.at.cmp(&b.at)));
+    sent.iter().map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ")
 }
 
 pub fn host_of(url: &str) -> String {
@@ -3280,7 +3900,7 @@ mod jar_tests {
             hist(4, "https://api.test/logout", &["theme=; Max-Age=0"]),
             Hist { at: 5, req: json!({ "url": "https://none.test" }), status: "Error".into(), ms: 0, resp: None },
         ];
-        let jar = cookie_jar(&h);
+        let jar = cookie_jar_at(&h, 10);
         let names: Vec<(&str, &str, &str)> = jar.iter().map(|c| (c.domain.as_str(), c.name.as_str(), c.value.as_str())).collect();
         assert_eq!(names, vec![("api.test", "sid", "two"), ("shop.test", "cart", "3"), ("shop.test", "theme", "light")]);
         assert!(jar[0].secure && jar[0].http_only && jar[0].at == 2);
@@ -3288,7 +3908,8 @@ mod jar_tests {
         assert_eq!(jar_header(&jar, "https://www.shop.test/a"), "cart=3");
         assert_eq!(jar_header(&jar, "https://shop.test/a"), "cart=3; theme=light");
         assert!(jar[2].host_only && !jar[1].host_only);
-        assert_eq!(jar_header(&jar, "http://api.test"), "sid=two");
+        assert_eq!(jar_header(&jar, "https://api.test"), "sid=two");
+        assert_eq!(jar_header(&jar, "http://api.test"), "", "a Secure cookie never goes over plain http");
         assert_eq!(jar_header(&jar, "http://other.test"), "");
         assert!(domain_match("a.b.test", "b.test") && !domain_match("xb.test", "b.test"));
         assert_eq!(host_of("http://[::1]:80/a"), "::1");
@@ -3331,9 +3952,10 @@ mod jar_tests {
         assert_eq!(r["auth"]["oauth2"]["clientId"], "app");
         assert_eq!(r["auth"]["basic"], json!({ "username": "bob", "password": MASK }));
         assert_eq!(r["headers"][0]["value"], "Basic ••••");
-        assert_eq!(r["headers"][1]["value"], MASK);
+        // Cookies keep their names and attributes (the cookie jar still lists them).
+        assert_eq!(r["headers"][1]["value"], "sid=••••");
         assert_eq!(r["headers"][2]["value"], "*/*");
-        assert_eq!(s["headers"][0][1], MASK);
+        assert_eq!(s["headers"][0][1], "sid=••••; HttpOnly");
         assert_eq!(s["headers"][1][1], "text/plain");
         assert_eq!(s["body"], "ok");
         assert_eq!(mask_query("https://a.test/p?q=1&api_key=XYZ&key=k&c={{v}}#f", ""), "https://a.test/p?q=1&api_key=••••&key=••••&c={{v}}#f");
@@ -3344,7 +3966,7 @@ mod jar_tests {
         assert!(redact_entry(&json!({ "auth": { "type": "none" } }), None).1.is_null());
         let h = vec![Hist { at: 1, req, status: "200".into(), ms: 2, resp: Some(resp) }];
         let text = history_json(&h).to_string();
-        assert!(!text.contains("s3") && !text.contains("sid=") && !text.contains("Ym9i"), "{text}");
+        assert!(!text.contains("s3") && !text.contains("sid=1") && !text.contains("sid=2") && !text.contains("Ym9i"), "{text}");
     }
 
     #[test]
@@ -3904,5 +4526,252 @@ paths:
                 Err(e) => panic!("file {k}: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod import_more_tests {
+    use super::*;
+
+    fn requests(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| requests(x, out)),
+            Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("request") => out.push(v.clone()),
+            Value::Object(o) => {
+                if let Some(i) = o.get("items") {
+                    requests(i, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn deep_yaml_is_refused_not_a_crash() {
+        // Not JSON (serde stops at 128 levels), so the YAML reader gets it.
+        let flow = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+        assert!(import_text(&flow, "x.yaml").is_err());
+        assert!(yaml(&flow).is_err());
+        let mut block = String::new();
+        for i in 0..5_000 {
+            block.push_str(&" ".repeat(i));
+            block.push_str("k:\n");
+        }
+        assert!(yaml(&block).is_err());
+        // Ordinary nesting still reads.
+        assert_eq!(yaml("a:\n  b: [1, [2, {c: 3}]]\n").unwrap(), json!({ "a": { "b": [1, [2, { "c": 3 }]] } }));
+    }
+
+    #[test]
+    fn postman_url_parts_secret_rows_and_inherit() {
+        let j = r#"{"info":{"name":"Old","schema":"https://schema.getpostman.com/json/collection/v2.0.0/collection.json"},
+          "item":[{"name":"List","request":{"method":"get","auth":{"type":"inherit"},
+            "url":{"protocol":"https","host":["api","shop","test"],"port":"8443","path":["v1","items",{"type":"string","value":"x"}],
+                   "query":[{"key":"page","value":"2"},{"key":"off","value":"1","disabled":true},{"key":"flag","value":null}]}}}]}"#;
+        let Ok(Imported::Collection(c)) = import_text(j, "") else { panic!() };
+        let r = &c["items"][0];
+        assert_eq!(r["url"], "https://api.shop.test:8443/v1/items/x?page=2&flag");
+        assert_eq!(r["method"], "GET");
+        assert_eq!(r["auth"]["type"], "inherit");
+        assert_eq!(postman_url(&json!({ "raw": "", "host": "{{base}}", "path": "/a" })), "{{base}}/a");
+        assert_eq!(postman_url(&json!({})), "");
+        let env = r#"{"name":"Dev","values":[{"key":"tok","value":"s","type":"secret","enabled":true},{"key":"base","value":"u"}]}"#;
+        let Ok(Imported::Environment(e)) = import_text(env, "") else { panic!() };
+        assert_eq!(e["values"][0]["type"], "secret", "Relay reads type: secret");
+        assert!(e["values"][1]["type"].is_null());
+    }
+
+    #[test]
+    fn dotenv_files_become_environments() {
+        let text = "# comment\nexport BASE_URL=https://api.test # trailing\nAPI_TOKEN=\"a b\\n\\\"c\\\"\"\nEMPTY=\nSINGLE='x # y'\nMULTI=\"line1\nline2\"\n";
+        let rows = dotenv_rows(text).unwrap();
+        let pairs: Vec<(String, String)> = rows.iter().map(|r| (text_of(&r["key"]), text_of(&r["value"]))).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("BASE_URL".into(), "https://api.test".into()),
+                ("API_TOKEN".into(), "a b\n\"c\"".into()),
+                ("EMPTY".into(), String::new()),
+                ("SINGLE".into(), "x # y".into()),
+                ("MULTI".into(), "line1\nline2".into()),
+            ]
+        );
+        assert_eq!(rows[1]["type"], "secret");
+        assert!(rows[0]["type"].is_null());
+        // Round trip with the .env export.
+        let back = dotenv_rows(&dotenv_text(&Value::Array(rows.clone()))).unwrap();
+        assert_eq!(back.iter().map(|r| text_of(&r["value"])).collect::<Vec<_>>(), rows.iter().map(|r| text_of(&r["value"])).collect::<Vec<_>>());
+        let Ok(Imported::Environment(e)) = import_text(text, ".env.local") else { panic!() };
+        assert_eq!(e["name"], "env.local");
+        assert_eq!(e["values"].as_array().unwrap().len(), 5);
+        // Not .env: YAML, a sentence, an unclosed quote, a bad name.
+        assert!(dotenv_rows("openapi: 3.0.0\ninfo:\n  title: x").is_none());
+        assert!(dotenv_rows("hello world").is_none());
+        assert!(dotenv_rows("A=\"open").is_none());
+        assert!(dotenv_rows("1A=x").is_none());
+        assert!(dotenv_rows("# only a comment").is_none());
+        assert!(dotenv_rows("").is_none());
+    }
+
+    #[test]
+    fn har_files_become_collections() {
+        let har = json!({ "log": { "version": "1.2", "entries": [
+            { "_resourceType": "xhr", "request": { "method": "POST", "url": "https://api.shop.test/v1/orders?x=1",
+                "headers": [{ "name": ":authority", "value": "api.shop.test" }, { "name": "Content-Type", "value": "application/json" }, { "name": "Content-Length", "value": "9" }, { "name": "Authorization", "value": "Bearer t" }],
+                "postData": { "mimeType": "application/json", "text": "{\"id\":1}" } } },
+            { "_resourceType": "image", "request": { "method": "GET", "url": "https://cdn.shop.test/a.png", "headers": [] } },
+            { "_resourceType": "fetch", "request": { "method": "POST", "url": "https://auth.test/login", "headers": [],
+                "postData": { "mimeType": "application/x-www-form-urlencoded", "params": [{ "name": "user", "value": "bob" }] } } },
+            { "request": { "method": "POST", "url": "https://api.shop.test/upload", "headers": [],
+                "postData": { "mimeType": "multipart/form-data; boundary=x", "params": [{ "name": "f", "fileName": "a.txt" }, { "name": "n", "value": "1" }] } } },
+            { "request": { "method": "GET", "url": "data:text/plain,hi", "headers": [] } },
+            { "request": { "method": "GET", "url": "chrome-extension://abc/x", "headers": [] } }
+        ] } });
+        let Ok(Imported::Collection(c)) = import_text(&har.to_string(), "session.har") else { panic!() };
+        assert_eq!(c["name"], "session");
+        let names: Vec<&str> = c["items"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["api.shop.test", "auth.test"], "a folder per host, images and non-http left out");
+        let mut all = vec![];
+        requests(&c["items"], &mut all);
+        assert_eq!(all.len(), 3);
+        let order = &all[0];
+        assert_eq!(order["name"], "POST /v1/orders");
+        assert_eq!(order["params"][0]["key"], "x");
+        let hk: Vec<&str> = order["headers"].as_array().unwrap().iter().map(|h| h["key"].as_str().unwrap()).collect();
+        assert_eq!(hk, vec!["Content-Type", "Authorization"]);
+        assert_eq!(order["body"]["mode"], "raw");
+        assert_eq!(order["body"]["rawLang"], "json");
+        let up = &all[1];
+        assert_eq!(up["body"]["mode"], "formdata");
+        assert_eq!(up["body"]["formdata"][0]["type"], "file");
+        assert_eq!(up["body"]["formdata"][0]["fileName"], "a.txt");
+        assert_eq!(up["body"]["formdata"][1]["value"], "1");
+        assert_eq!(all[2]["body"]["mode"], "urlencoded");
+        assert_eq!(all[2]["body"]["urlencoded"][0]["value"], "bob");
+        // One host: no folder.
+        let one = json!({ "log": { "entries": [{ "request": { "method": "GET", "url": "http://localhost:3000/a", "headers": [] } }] } });
+        let Ok(Imported::Collection(c)) = import_text(&one.to_string(), "") else { panic!() };
+        assert_eq!(c["items"][0]["type"], "request");
+        assert_eq!(c["name"], "HAR import");
+        // Nothing to import.
+        let none = json!({ "log": { "entries": [{ "_resourceType": "script", "request": { "method": "GET", "url": "https://a.test/x.js" } }] } });
+        assert!(import_text(&none.to_string(), "").is_err());
+        let long = format!("https://a.test/{}", "é".repeat(200));
+        assert!(har_name("GET", &long).chars().count() <= 85);
+        assert_eq!(har_name("GET", "https://a.test?next=/x/y"), "GET /");
+        assert_eq!(har_name("GET", "https://a.test/p?next=/x"), "GET /p");
+        // Multipart with only the text recorded keeps that text.
+        let mp = json!({ "log": { "entries": [{ "request": { "method": "POST", "url": "https://a.test/u", "headers": [],
+            "postData": { "mimeType": "multipart/form-data; boundary=b", "text": "--b\r\n" } } }] } });
+        let Ok(Imported::Collection(c)) = import_text(&mp.to_string(), "") else { panic!() };
+        assert_eq!(c["items"][0]["body"]["mode"], "raw");
+    }
+
+    #[test]
+    fn insomnia_exports_become_collections() {
+        let j = json!({ "_type": "export", "__export_format": 4, "resources": [
+            { "_id": "wrk_1", "_type": "workspace", "name": "Shop API", "description": "d" },
+            { "_id": "env_base", "_type": "environment", "parentId": "wrk_1", "data": { "baseUrl": "https://api.test", "auth": { "token": "t0" } } },
+            { "_id": "env_dev", "_type": "environment", "parentId": "env_base", "data": { "baseUrl": "https://dev.test" } },
+            { "_id": "fld_1", "_type": "request_group", "parentId": "wrk_1", "name": "Users", "metaSortKey": 2 },
+            { "_id": "req_2", "_type": "request", "parentId": "fld_1", "name": "Create", "method": "POST", "url": "{{ _.baseUrl }}/users",
+              "body": { "mimeType": "application/json", "text": "{\"t\":\"{{_.auth.token}}\"}" },
+              "headers": [{ "name": "X-A", "value": "1" }, { "name": "X-Off", "value": "0", "disabled": true }],
+              "authentication": { "type": "bearer", "token": "{{ _.auth.token }}" } },
+            { "_id": "req_1", "_type": "request", "parentId": "wrk_1", "name": "Health", "method": "GET", "url": "{{ _.baseUrl }}/health?v=1",
+              "parameters": [{ "name": "q", "value": "x" }, { "name": "off", "value": "y", "disabled": true }], "metaSortKey": 1,
+              "authentication": { "type": "apikey", "key": "X-Key", "value": "k", "addTo": "queryParams" } },
+            { "_id": "req_3", "_type": "request", "parentId": "fld_1", "name": "Form", "method": "POST", "url": "/f",
+              "body": { "mimeType": "application/x-www-form-urlencoded", "params": [{ "name": "a", "value": "1" }] }, "authentication": {} },
+            { "_id": "req_4", "_type": "request", "parentId": "fld_1", "name": "Gql", "method": "POST", "url": "/g",
+              "body": { "mimeType": "application/graphql", "text": "{\"query\":\"{ me { id } }\",\"variables\":{\"a\":1}}" } },
+            // A parentId loop must not hang.
+            { "_id": "fld_a", "_type": "request_group", "parentId": "fld_b", "name": "A" },
+            { "_id": "fld_b", "_type": "request_group", "parentId": "fld_a", "name": "B" },
+            { "_id": "ws_9", "_type": "websocket_request", "parentId": "wrk_1", "name": "Live" }
+        ] });
+        let Ok(Imported::Collection(c)) = import_text(&j.to_string(), "") else { panic!() };
+        assert_eq!(c["name"], "Shop API");
+        let vars: Vec<(String, String)> = c["variables"].as_array().unwrap().iter().map(|v| (text_of(&v["key"]), text_of(&v["value"]))).collect();
+        assert_eq!(vars, vec![("baseUrl".into(), "https://api.test".into()), ("auth.token".into(), "t0".into())]);
+        assert_eq!(c["variables"][1]["type"], "secret");
+        let items = c["items"].as_array().unwrap();
+        assert_eq!(items[0]["name"], "Health", "sorted by metaSortKey");
+        assert_eq!(items[0]["url"], "{{baseUrl}}/health?v=1&q=x");
+        let pk: Vec<(&str, bool)> = items[0]["params"].as_array().unwrap().iter().map(|p| (p["key"].as_str().unwrap(), p["enabled"] == true)).collect();
+        assert_eq!(pk, vec![("v", true), ("q", true), ("off", false)]);
+        assert_eq!(items[0]["auth"]["apikey"]["in"], "query");
+        // Query rows already in the URL get Relay's `{{name}}` form too.
+        let q = insomnia_request(&json!({ "url": "{{ _.base }}/a?t={{ _.tok }}", "parameters": [{ "name": "p", "value": "1" }] }));
+        assert_eq!(q["params"][0]["value"], "{{tok}}");
+        assert_eq!(q["url"], "{{base}}/a?t={{tok}}&p=1");
+        assert_eq!(items[1]["type"], "folder");
+        let create = &items[1]["items"][0];
+        assert_eq!(create["url"], "{{baseUrl}}/users");
+        assert_eq!(create["body"]["raw"], "{\"t\":\"{{auth.token}}\"}");
+        assert_eq!(create["auth"]["bearer"]["token"], "{{auth.token}}");
+        assert_eq!(create["headers"][1]["enabled"], false);
+        assert_eq!(items[1]["items"][1]["body"]["urlencoded"][0]["key"], "a");
+        assert_eq!(items[1]["items"][1]["auth"]["type"], "inherit");
+        assert_eq!(items[1]["items"][2]["body"]["mode"], "graphql");
+        assert_eq!(items[1]["items"][2]["body"]["graphql"]["query"], "{ me { id } }");
+        let mut all = vec![];
+        requests(&c["items"], &mut all);
+        assert_eq!(all.len(), 4);
+        assert!(import_text(&json!({ "_type": "export", "resources": [{ "_id": "w", "_type": "workspace", "name": "x" }] }).to_string(), "").is_err());
+        assert_eq!(count_requests(&Value::Null), 0);
+    }
+
+    #[test]
+    fn cookies_follow_domain_path_secure_and_expiry() {
+        assert_eq!(mask_cookie("a=1; b={{v}}; c=", false), "a=••••; b={{v}}; c=");
+        assert_eq!(mask_cookie("sid=abc; Path=/; Secure", true), "sid=••••; Path=/; Secure");
+        let set = |s: &str, url: &str, at: i64| set_cookie(s, url, at);
+        // Refused: no name=, a domain the host is not part of.
+        assert!(set("justvalue", "https://a.test/", 0).is_none());
+        assert!(set("x=1; Domain=evil.test", "https://a.test/", 0).is_none());
+        assert!(set("x=1; Domain=a.test", "https://www.a.test/", 0).is_some());
+        // Default path is the request's directory.
+        let (c, _) = set("x=1", "https://a.test/api/v1/users?q", 0).unwrap();
+        assert_eq!(c.unwrap().path, "/api/v1");
+        // A past Expires deletes; a future one dates the cookie; Max-Age wins.
+        let (c, _) = set("x=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT", "https://a.test/", 1_700_000_000_000).unwrap();
+        assert!(c.is_none());
+        let (c, _) = set("x=1; Expires=Wed, 21-Oct-2099 07:28:00 GMT", "https://a.test/", 0).unwrap();
+        assert!(c.unwrap().expires_at.is_some_and(|e| e > 4_000_000_000_000));
+        let (c, _) = set("x=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=10", "https://a.test/", 1_700_000_000_000).unwrap();
+        assert_eq!(c.unwrap().expires_at, Some(1_700_000_010_000));
+        let (c, _) = set("x=1; Max-Age=abc", "https://a.test/", 0).unwrap();
+        assert!(c.unwrap().expires_at.is_none(), "a bad Max-Age is ignored");
+        assert!(path_match("/api/v1", "/api") && path_match("/api/", "/api/") && path_match("/api", "/api") && !path_match("/apix", "/api") && path_match("/a/b", "/"));
+        let h = |at: i64, url: &str, sc: &[&str]| Hist { at, req: json!({ "url": url }), status: "200".into(), ms: 1, resp: Some(json!({ "url": url, "headers": sc.iter().map(|c| json!(["Set-Cookie", c])).collect::<Vec<_>>() })) };
+        let hist = vec![
+            h(1_000, "https://a.test/login", &["root=1; Path=/", "admin=2; Path=/admin", "short=3; Max-Age=1", "masked=••••; Path=/"]),
+            h(2_000, "https://a.test/admin/x", &["deep=4"]),
+        ];
+        let jar = cookie_jar_at(&hist, 5_000);
+        assert!(!jar.iter().any(|c| c.name == "short"), "expired by now");
+        assert_eq!(jar_header(&jar, "https://a.test/admin/page"), "admin=2; deep=4; root=1");
+        assert_eq!(jar_header(&jar, "https://a.test/other"), "root=1");
+        assert!(jar.iter().any(|c| c.name == "masked"), "listed, but its value is not real");
+        assert_eq!(cookie_jar_at(&hist, 1_500).iter().filter(|c| c.name == "short").count(), 1);
+    }
+
+    #[test]
+    fn sse_parser_keeps_split_characters_and_line_ends() {
+        let mut p = SseParser::default();
+        let text = "event: note\r\ndata: Xin chào\r\n\r\n: keep-alive\ndata\ndata:x\n\ndata: a\rdata: b\r\r";
+        let bytes = text.as_bytes();
+        let mut got = vec![];
+        // Feed one byte at a time: characters and CRLF pairs are split across chunks.
+        for b in bytes {
+            let (ev, over) = p.feed(std::slice::from_ref(b));
+            assert!(!over);
+            got.extend(ev);
+        }
+        assert_eq!(got, vec![("note".to_string(), "Xin chào".to_string()), ("message".into(), "\nx".into()), ("message".into(), "a\nb".into())]);
+        let mut q = SseParser::default();
+        let (ev, over) = q.feed(&vec![b'a'; SSE_LINE_MAX + 1]);
+        assert!(ev.is_empty() && over);
     }
 }
