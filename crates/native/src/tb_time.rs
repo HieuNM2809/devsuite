@@ -8,6 +8,11 @@
 //! 2–4 cities on a 24-hour strip, with the shared hours) and generators: UUID v4 / v7,
 //! passwords with their entropy, random strings and numbers. Random bytes come from the OS
 //! CSPRNG. Settings go to native-tb-time.json.
+//!
+//! Times are read and shown in this computer's zone, UTC, a fixed offset or a city with daylight
+//! saving ([`CityTz`]): a wall time skipped by a clock change is reported, a repeated one is read
+//! as its first occurrence, days are added on the wall clock, and cron runs follow Vixie cron
+//! across clock changes.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -126,13 +131,21 @@ fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-tb-time.json")
 }
 
-fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Saved>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+/// Set while the settings file could not be read or parsed: it is kept as it is (a `.bad-<ms>`
+/// copy is made of a broken one) and not written in this run, instead of being replaced by the
+/// defaults at the first change.
+static KEEP_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The settings, and what went wrong reading them (for a toast).
+fn load_saved() -> (Saved, Option<String>) {
+    let k = crate::theme::load_or_keep::<Saved>(&saved_path(), !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+    KEEP_SAVED.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
+    (k.value, k.problem)
 }
 
 fn store_saved(s: &Saved) {
-    // A screenshot run never writes the user's settings.
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    // A screenshot run never writes the user's settings, nor is a broken file written over.
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if let Ok(t) = serde_json::to_string_pretty(s) {
@@ -172,6 +185,8 @@ pub struct State {
     diff_init: bool,
     /// The filter typed in an "add a city" menu.
     city_filter: String,
+    /// The unit a bare number in the converter is read in (None: detected by size).
+    unit: Option<Unit>,
 }
 
 impl Default for State {
@@ -202,6 +217,7 @@ impl Default for State {
             meet_day: 0,
             diff_init: false,
             city_filter: String::new(),
+            unit: None,
         }
     }
 }
@@ -322,20 +338,38 @@ fn zone_label(z: Zone) -> String {
         Zone::Local => tf(format!("Giờ máy ({})", offset_label(Local::now().offset().fix().local_minus_utc() / 60))),
         Zone::Utc => "UTC".into(),
         Zone::Fixed(m) => offset_label(m),
+        Zone::City(id) => match city_by_id(id) {
+            Some(c) => city_zone_label(c, Utc::now(), crate::i18n::english()),
+            None => "UTC".into(),
+        },
     }
 }
 
+/// "New York · UTC-05:00", with "· DST" while daylight time is on at `when`.
+fn city_zone_label(c: &City, when: DateTime<Utc>, en: bool) -> String {
+    let (off, dst) = city_offset(c, when);
+    format!("{} · {}{}", if en { c.en } else { c.vi }, offset_label(off), if dst { " · DST" } else { "" })
+}
+
 fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
-    egui::ComboBox::from_id_salt("tb-time-zone").width(170.0).selected_text(zone_label(*zone)).show_ui(ui, |ui| {
+    let (now, en) = (Utc::now(), crate::i18n::english());
+    egui::ComboBox::from_id_salt("tb-time-zone").width(190.0).height(420.0).selected_text(zone_label(*zone)).show_ui(ui, |ui| {
         ui.selectable_value(zone, Zone::Local, zone_label(Zone::Local));
         ui.selectable_value(zone, Zone::Utc, "UTC");
         ui.separator();
+        // Cities whose offset changes with daylight saving: a fixed offset is wrong half the year.
+        ui.label(RichText::new(t("Thành phố (tự đổi giờ mùa hè)")).size(11.5).weak());
+        for c in CITIES.iter().filter(|c| c.dst != Dst::None) {
+            ui.selectable_value(zone, Zone::City(c.id), city_zone_label(c, now, en));
+        }
+        ui.separator();
+        ui.label(RichText::new(t("Độ lệch cố định")).size(11.5).weak());
         for m in OFFSETS {
             ui.selectable_value(zone, Zone::Fixed(m), offset_label(m));
         }
     })
     .response
-    .on_hover_text(t("Múi giờ để đọc ngày giờ không có độ lệch và để hiển thị kết quả"));
+    .on_hover_text(t("Múi giờ để đọc ngày giờ không có độ lệch và để hiển thị kết quả. Chọn một thành phố để giờ mùa hè được tính đúng theo từng ngày."));
 }
 
 /// The "add a city" button and its menu: a search field (name or offset, Enter adds the first
@@ -393,8 +427,12 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if !self.loaded {
             self.loaded = true;
-            self.s = load_saved();
+            let (s, problem) = load_saved();
+            self.s = s;
             self.last_saved = Some(self.s.clone());
+            if let Some(m) = problem {
+                kit::toast(ui.ctx(), kit::Kind::Error, m);
+            }
         }
         let en = crate::i18n::english();
         ui.spacing_mut().interact_size.y = 30.0;
@@ -469,7 +507,7 @@ impl State {
             kv(ui, p, t("Tuần ISO · ngày trong năm"), &format!("{}-W{:02}-{} · {}", iw.year(), iw.week(), z.weekday().number_from_monday(), z.ordinal()));
         });
 
-        let typed = parse_instant(&self.input, now, zone).ok().map(|x| x.0);
+        let typed = parse_instant_as(&self.input, now, zone, self.unit).ok().map(|x| x.0);
         self.world_clock(ui, p, en, now, typed);
 
         card(ui, p, |ui| {
@@ -489,13 +527,24 @@ impl State {
                 });
                 return;
             }
-            match parse_instant(&self.input, now, zone) {
+            match parse_instant_as(&self.input, now, zone, self.unit) {
                 Ok((_, src)) => status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {}", src.label(en)))),
                 Err(e) => status(ui, "alert", kit::bad_text(p), parse_error_text(e, en)),
             }
+            // A bare number: its unit can be chosen when the guess by size is wrong (a date before
+            // 1973 in milliseconds, an 8-digit number that is not a date…).
+            if is_bare_number(&self.input) {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(t("Đọc số này theo:")).size(12.0).color(p.fg3));
+                    kit::seg(ui, p, &mut self.unit, &[(None, t("Tự động")), (Some(Unit::Seconds), t("giây")), (Some(Unit::Millis), "ms"), (Some(Unit::Micros), "µs"), (Some(Unit::Nanos), "ns")]);
+                })
+                .response
+                .on_hover_text(t("Tự động: dưới 10¹¹ là giây, dưới 10¹⁴ là mili giây, dưới 10¹⁷ là micro giây, lớn hơn là nano giây; 8 chữ số như 20240501 là ngày."));
+            }
         });
 
-        let Ok((dt, _)) = parse_instant(&self.input, now, zone) else { return };
+        let Ok((dt, _)) = parse_instant_as(&self.input, now, zone, self.unit) else { return };
         card(ui, p, |ui| {
             head(ui, p, t("Kết quả"), |ui| {
                 if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
@@ -670,7 +719,7 @@ impl State {
                     } else if terms.is_none() {
                         status(ui, "alert", kit::bad_text(p), t("Không đọc được thời lượng. Ví dụ: 1d 2h 30m, -90m, 2 tuần, P1Y2M."));
                     } else {
-                        status(ui, "ok", kit::ok_text(p), t("Năm và tháng cộng theo lịch (31/01 + 1 tháng = 28 hoặc 29/02), phần còn lại cộng đúng số giây."));
+                        status(ui, "ok", kit::ok_text(p), t("Năm, tháng, tuần, ngày cộng theo lịch (31/01 + 1 tháng = 28 hoặc 29/02; qua lúc đổi giờ mùa hè vẫn giữ giờ), giờ, phút, giây cộng đúng số giây."));
                     }
                     if terms.as_deref().and_then(whole_days).is_some() {
                         ui.checkbox(&mut self.s.vn_holidays, t("Ngày làm việc: trừ ngày lễ Việt Nam"));
@@ -968,6 +1017,11 @@ impl State {
             if runs.is_empty() {
                 status(ui, "info", p.fg3, t("Không có lần chạy nào trong 10 năm tới (ví dụ ngày 30/02)."));
             }
+            // A clock change among the runs: each shows its offset, and the change is pointed out.
+            let mixed = runs.windows(2).any(|w| w[0].offset() != w[1].offset());
+            if mixed {
+                status(ui, "info", p.fg3, t("Có lần đổi giờ trong danh sách (tính như Vixie cron): khi vặn đồng hồ lên, lịch giờ cố định rơi vào giờ bị bỏ qua chạy ngay sau lúc đổi; khi vặn lùi, lịch có * ở phút hoặc giờ chạy cả hai lượt của giờ lặp lại, lịch giờ cố định chỉ chạy một lần."));
+            }
             for (i, r) in runs.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.set_min_height(26.0);
@@ -975,7 +1029,8 @@ impl State {
                     let narrow = ui.available_width() < 420.0;
                     let rel = relative((r.with_timezone(&Utc) - now).num_seconds(), en);
                     let w = (ui.available_width() - 32.0 - if narrow { 0.0 } else { 130.0 }).max(40.0);
-                    cell(ui, w, RichText::new(human(r, en)).monospace().color(p.fg));
+                    let text = if mixed { format!("{} ({})", human(r, en), offset_label(r.offset().local_minus_utc() / 60)) } else { human(r, en) };
+                    cell(ui, w, RichText::new(text).monospace().color(p.fg));
                     if !narrow {
                         cell(ui, 126.0, RichText::new(rel).size(12.0).color(p.fg3));
                     }
@@ -1008,8 +1063,10 @@ impl State {
                 }
             }
         });
-        // The relative times and the first run move with the clock.
-        clock_tick(ui.ctx(), std::time::Duration::from_secs(1));
+        // The relative times and the first run move with the clock: every second while one of
+        // them counts seconds, else at the next whole minute.
+        let first = runs.first().map(|r| r.with_timezone(&Utc));
+        clock_tick(ui.ctx(), cron_wake(now, first, c.has_seconds));
     }
 
     // ---- generators ----
@@ -1271,12 +1328,31 @@ fn parse_line(ui: &mut egui::Ui, p: &Palette, text: &str, now: DateTime<Utc>, zo
     }
 }
 
+/// How long until the cron page must be drawn again: every second while the first run is under
+/// two minutes away (its relative time counts seconds, and the list moves on when it passes) or
+/// the expression has seconds; otherwise just after the next whole minute, when the "in n
+/// minutes" texts change.
+fn cron_wake(now: DateTime<Utc>, first: Option<DateTime<Utc>>, seconds: bool) -> std::time::Duration {
+    if seconds || first.is_some_and(|f| (f - now).num_seconds() < 120) {
+        return std::time::Duration::from_secs(1);
+    }
+    let into = u64::from(now.second()) * 1000 + u64::from(now.timestamp_subsec_millis().min(999));
+    std::time::Duration::from_millis(60_000 - into + 20)
+}
+
 fn runs_in(c: &Cron, now: DateTime<Utc>, zone: Zone, n: usize) -> Vec<DateTime<FixedOffset>> {
     match zone {
         Zone::Local => c.next_runs(&now.with_timezone(&Local), &Local, n).into_iter().map(|d| d.fixed_offset()).collect(),
         Zone::Utc => c.next_runs(&now, &Utc, n).into_iter().map(|d| d.fixed_offset()).collect(),
         Zone::Fixed(m) => match FixedOffset::east_opt(m * 60) {
             Some(tz) => c.next_runs(&now.with_timezone(&tz), &tz, n),
+            None => Vec::new(),
+        },
+        Zone::City(id) => match city_by_id(id) {
+            Some(city) => {
+                let tz = CityTz(city);
+                c.next_runs(&now.with_timezone(&tz), &tz, n).into_iter().map(|d| d.fixed_offset()).collect()
+            }
             None => Vec::new(),
         },
     }
@@ -1501,13 +1577,125 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
 // ---------- time zones ----------
 
 /// The zone that naive inputs are read in and results are shown in: this computer's local time,
-/// UTC, or a fixed offset (minutes east of UTC). No tz database: fixed offsets only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// UTC, a fixed offset (minutes east of UTC), or a city of `CITIES` with its daylight saving rule
+/// (no tz database: the rules of [`Dst`]).
+// Saved through `ZoneRepr` by hand: a serde derive would borrow the `&'static str` from the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Zone {
     #[default]
     Local,
     Utc,
     Fixed(i32),
+    /// A city id from `CITIES`.
+    City(&'static str),
+}
+
+/// How a [`Zone`] is saved (the same JSON as before cities were added); an unknown city id loads
+/// as the local zone.
+#[derive(Serialize, Deserialize)]
+enum ZoneRepr {
+    Local,
+    Utc,
+    Fixed(i32),
+    City(String),
+}
+
+impl Serialize for Zone {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ZoneRepr::from(*self).serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for Zone {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        ZoneRepr::deserialize(de).map(Zone::from)
+    }
+}
+
+impl From<ZoneRepr> for Zone {
+    fn from(r: ZoneRepr) -> Self {
+        match r {
+            ZoneRepr::Local => Zone::Local,
+            ZoneRepr::Utc => Zone::Utc,
+            ZoneRepr::Fixed(m) => Zone::Fixed(m.clamp(-14 * 60, 14 * 60)),
+            ZoneRepr::City(id) => city_by_id(&id).map_or(Zone::Local, |c| Zone::City(c.id)),
+        }
+    }
+}
+
+impl From<Zone> for ZoneRepr {
+    fn from(z: Zone) -> Self {
+        match z {
+            Zone::Local => ZoneRepr::Local,
+            Zone::Utc => ZoneRepr::Utc,
+            Zone::Fixed(m) => ZoneRepr::Fixed(m),
+            Zone::City(id) => ZoneRepr::City(id.to_string()),
+        }
+    }
+}
+
+/// A city's time zone for chrono: its standard offset and its daylight saving rule, so wall-clock
+/// times in a clock change are found to be skipped (spring) or repeated (autumn).
+#[derive(Clone, Copy, Debug)]
+pub struct CityTz(pub &'static City);
+
+/// The offset of a [`CityTz`] at one moment.
+#[derive(Clone, Copy, Debug)]
+pub struct CityOffset {
+    city: &'static City,
+    off: FixedOffset,
+}
+
+impl Offset for CityOffset {
+    fn fix(&self) -> FixedOffset {
+        self.off
+    }
+}
+
+impl std::fmt::Display for CityOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.off.fmt(f)
+    }
+}
+
+impl CityTz {
+    fn offset(&self, min: i32) -> CityOffset {
+        CityOffset { city: self.0, off: FixedOffset::east_opt(min * 60).unwrap_or(FixedOffset::east_opt(0).unwrap()) }
+    }
+}
+
+impl TimeZone for CityTz {
+    type Offset = CityOffset;
+
+    fn from_offset(o: &CityOffset) -> Self {
+        CityTz(o.city)
+    }
+
+    fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<CityOffset> {
+        self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+    }
+
+    fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<CityOffset> {
+        let c = self.0;
+        // A wall time is valid with an offset when the city has that offset at the instant it names.
+        let fits = |m: i32| local.checked_sub_signed(TimeDelta::minutes(m as i64)).is_some_and(|u| city_offset(c, Utc.from_utc_datetime(&u)).0 == m);
+        let dst = c.dst != Dst::None && fits(c.std + 60);
+        match (dst, fits(c.std)) {
+            // The earlier instant (daylight time) first, as chrono expects.
+            (true, true) => LocalResult::Ambiguous(self.offset(c.std + 60), self.offset(c.std)),
+            (true, false) => LocalResult::Single(self.offset(c.std + 60)),
+            (false, true) => LocalResult::Single(self.offset(c.std)),
+            (false, false) => LocalResult::None,
+        }
+    }
+
+    fn offset_from_utc_date(&self, utc: &NaiveDate) -> CityOffset {
+        self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+    }
+
+    fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> CityOffset {
+        self.offset(city_offset(self.0, Utc.from_utc_datetime(utc)).0)
+    }
 }
 
 /// The fixed offsets offered in the zone menu (minutes east of UTC).
@@ -1529,6 +1717,10 @@ pub fn in_zone(dt: DateTime<Utc>, z: Zone) -> DateTime<FixedOffset> {
         Zone::Local => dt.with_timezone(&Local).fixed_offset(),
         Zone::Utc => dt.fixed_offset(),
         Zone::Fixed(m) => dt.with_timezone(&FixedOffset::east_opt(m * 60).unwrap_or(FixedOffset::east_opt(0).unwrap())),
+        Zone::City(id) => match city_by_id(id) {
+            Some(c) => dt.with_timezone(&CityTz(c)).fixed_offset(),
+            None => dt.fixed_offset(),
+        },
     }
 }
 
@@ -1539,6 +1731,7 @@ pub fn from_naive(n: NaiveDateTime, z: Zone) -> Option<DateTime<Utc>> {
         Zone::Local => Local.from_local_datetime(&n).earliest().map(|d| d.with_timezone(&Utc)),
         Zone::Utc => Some(Utc.from_utc_datetime(&n)),
         Zone::Fixed(m) => FixedOffset::east_opt(m * 60)?.from_local_datetime(&n).single().map(|d| d.with_timezone(&Utc)),
+        Zone::City(id) => CityTz(city_by_id(id)?).from_local_datetime(&n).earliest().map(|d| d.with_timezone(&Utc)),
     }
 }
 
@@ -1649,6 +1842,12 @@ pub fn windows_filetime(dt: DateTime<Utc>) -> Option<i64> {
 
 /// A Unix number ("1700000000", "-86400", "1700000000123", "1700000000.25"), unit detected.
 fn parse_unix(s: &str) -> Option<(i128, Unit)> {
+    parse_unix_as(s, None)
+}
+
+/// [`parse_unix`] in a given unit (None: detected by size). Too large a number saturates, which
+/// then reads as out of range.
+fn parse_unix_as(s: &str, force: Option<Unit>) -> Option<(i128, Unit)> {
     let s: String = s.chars().filter(|c| *c != '_').collect();
     let (neg, body) = match s.strip_prefix('-') {
         Some(b) => (true, b),
@@ -1662,9 +1861,9 @@ fn parse_unix(s: &str) -> Option<(i128, Unit)> {
         return None;
     }
     let iv: u128 = int.parse().ok()?;
-    let unit = detect_unit(iv);
+    let unit = force.unwrap_or_else(|| detect_unit(iv));
     let un = unit.nanos();
-    let mut ns = iv as i128 * un;
+    let mut ns = i128::try_from(iv).unwrap_or(i128::MAX).saturating_mul(un);
     // The fraction is a fraction of the unit; digits past a nanosecond are dropped.
     let mut scale = un;
     for d in frac.bytes() {
@@ -1672,9 +1871,23 @@ fn parse_unix(s: &str) -> Option<(i128, Unit)> {
         if scale == 0 {
             break;
         }
-        ns += (d - b'0') as i128 * scale;
+        ns = ns.saturating_add((d - b'0') as i128 * scale);
     }
     Some((if neg { -ns } else { ns }, unit))
+}
+
+/// An 8-digit date such as "20240501" (years 1900–2199), which reads better as a date than as
+/// Unix seconds in 1970.
+fn compact_date(s: &str) -> Option<NaiveDate> {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y%m%d").ok().filter(|d| (1900..=2199).contains(&d.year()))
+}
+
+/// Whether the input is a bare number, which can be read in a chosen Unix unit.
+pub fn is_bare_number(s: &str) -> bool {
+    parse_unix(s.trim()).is_some()
 }
 
 const NAIVE_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S%.f", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M"];
@@ -1683,7 +1896,13 @@ const OFFSET_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z
 
 /// Reads a timestamp in any of the supported forms. Naive date / times are read in `zone`.
 pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
-    let r = parse_instant_any(input, now, zone)?;
+    parse_instant_as(input, now, zone, None)
+}
+
+/// [`parse_instant`] with a bare number read in `unit` (None: its unit is detected by size, and
+/// an 8-digit "20240501" is a date).
+pub fn parse_instant_as(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<Unit>) -> Result<(DateTime<Utc>, Source), &'static str> {
+    let r = parse_instant_any(input, now, zone, unit)?;
     if in_range(r.0) { Ok(r) } else { Err("range") }
 }
 
@@ -1694,7 +1913,7 @@ pub fn in_range(d: DateTime<Utc>) -> bool {
 }
 
 /// `parse_instant` without the year range check.
-fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
+fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<Unit>) -> Result<(DateTime<Utc>, Source), &'static str> {
     let s = input.trim();
     if s.is_empty() {
         return Err("empty");
@@ -1703,7 +1922,10 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(Dat
     if matches!(low.as_str(), "now" | "bây giờ" | "bay gio") {
         return Ok((now, Source::Now));
     }
-    if let Some((ns, unit)) = parse_unix(s) {
+    if let (None, Some(d)) = (unit, compact_date(s)) {
+        return from_naive(d.and_time(NaiveTime::MIN), zone).map(|d| (d, Source::Naive)).ok_or("gap");
+    }
+    if let Some((ns, unit)) = parse_unix_as(s, unit) {
         return from_nanos(ns).map(|d| (d, Source::Unix(unit))).ok_or("range");
     }
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
@@ -1968,19 +2190,21 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Adds a duration: years and months on the wall clock of `zone` (31 Jan + 1 month = 28/29 Feb),
-/// the rest as exact time.
+/// Adds a duration: years, months, weeks and days on the wall clock of `zone` (31 Jan + 1 month =
+/// 28/29 Feb; 10:00 + 1 day is 10:00 the next day even across a daylight saving change), then
+/// hours, minutes and seconds as exact time (as ISO 8601 / Temporal do).
 pub fn add_duration(t: DateTime<Utc>, terms: &[(i64, DurUnit)], zone: Zone, negate: bool) -> Option<DateTime<Utc>> {
     let sg = if negate { -1 } else { 1 };
     let mut months: i64 = 0;
+    let mut days: i64 = 0;
     let mut ms: i64 = 0;
     for &(n, u) in terms {
         let n = n.checked_mul(sg)?;
         match u {
             DurUnit::Year => months = months.checked_add(n.checked_mul(12)?)?,
             DurUnit::Month => months = months.checked_add(n)?,
-            DurUnit::Week => ms = ms.checked_add(n.checked_mul(604_800_000)?)?,
-            DurUnit::Day => ms = ms.checked_add(n.checked_mul(86_400_000)?)?,
+            DurUnit::Week => days = days.checked_add(n.checked_mul(7)?)?,
+            DurUnit::Day => days = days.checked_add(n)?,
             DurUnit::Hour => ms = ms.checked_add(n.checked_mul(3_600_000)?)?,
             DurUnit::Minute => ms = ms.checked_add(n.checked_mul(60_000)?)?,
             DurUnit::Second => ms = ms.checked_add(n.checked_mul(1000)?)?,
@@ -1988,11 +2212,12 @@ pub fn add_duration(t: DateTime<Utc>, terms: &[(i64, DurUnit)], zone: Zone, nega
         }
     }
     let mut t = t;
-    if months != 0 {
+    if months != 0 || days != 0 {
         let wall = in_zone(t, zone).naive_local();
         let m = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
-        let moved = if months > 0 { wall.checked_add_months(m)? } else { wall.checked_sub_months(m)? };
-        // Keep the offset the time had (fixed zones), or ask the local zone again.
+        let moved = if months >= 0 { wall.checked_add_months(m)? } else { wall.checked_sub_months(m)? };
+        let moved = moved.checked_add_signed(TimeDelta::try_days(days)?)?;
+        // The zone is asked again: a wall time skipped by a clock change moves an hour on.
         t = from_naive(moved, zone).or_else(|| from_naive(moved + TimeDelta::hours(1), zone))?;
     }
     t.checked_add_signed(TimeDelta::try_milliseconds(ms)?).filter(|d| in_range(*d))
@@ -2069,6 +2294,7 @@ pub enum Dst {
     Nz,
 }
 
+#[derive(Debug)]
 pub struct City {
     pub id: &'static str,
     pub vi: &'static str,
@@ -2646,14 +2872,70 @@ impl Cron {
         if self.dom.star || self.dow.star { dom && dow } else { dom || dow }
     }
 
-    /// The first run strictly after `after`, on the wall clock of `tz`.
+    /// Whether the minute or the hour field starts with "*": Vixie cron's "wildcard" jobs, which
+    /// clock changes treat differently from jobs at a fixed time.
+    fn wildcard(&self) -> bool {
+        self.min.star || self.hour.star
+    }
+
+    /// The first run strictly after `after`, on the wall clock of `tz`, with clock changes
+    /// handled as Vixie cron and cronie do: when the clock goes forward, a fixed-time job whose
+    /// time was skipped runs right after the change and a wildcard job just goes on; in the hour
+    /// repeated when the clock goes back, a wildcard job ("*/15 * * * *") runs in both passes and a
+    /// fixed-time job only in the first.
     pub fn next_after<Tz: TimeZone>(&self, after: &DateTime<Tz>, tz: &Tz) -> Option<DateTime<Tz>> {
-        let start = after.naive_local();
-        let mut t = start.with_nanosecond(0)? + TimeDelta::seconds(1);
+        let n = after.naive_local();
+        let wild = self.wildcard();
+        // In the first pass of a repeated hour the second pass is still to come: search the wall
+        // clock again from `fold` earlier, keeping the earliest instant after `after`.
+        let fold = match tz.from_local_datetime(&n) {
+            LocalResult::Ambiguous(a, b) if wild && a == *after => i64::from(a.offset().fix().local_minus_utc() - b.offset().fix().local_minus_utc()).max(0),
+            _ => 0,
+        };
+        let limit = n.year() + 9;
+        let mut t = n.checked_sub_signed(TimeDelta::seconds(fold))?;
+        t = t.with_nanosecond(0)? + TimeDelta::seconds(1);
         if !self.has_seconds && t.second() != 0 {
             t = t.with_second(0)? + TimeDelta::minutes(1);
         }
-        let limit = start.year() + 9;
+        let end = n + TimeDelta::seconds(fold);
+        let mut best: Option<DateTime<Tz>> = None;
+        loop {
+            let Some(w) = self.next_wall(t, limit) else { return best };
+            let single = match tz.from_local_datetime(&w) {
+                LocalResult::Single(x) => Some(x),
+                LocalResult::Ambiguous(a, b) => {
+                    let both = if wild { vec![a, b] } else { vec![a] };
+                    for x in both {
+                        if x > *after && best.as_ref().is_none_or(|b| x < *b) {
+                            best = Some(x);
+                        }
+                    }
+                    None
+                }
+                // Skipped by the clock going forward: a fixed-time job runs at the change.
+                LocalResult::None if !wild => (1..=180).find_map(|m| tz.from_local_datetime(&(w.with_second(0)? + TimeDelta::minutes(m))).earliest()),
+                LocalResult::None => None,
+            };
+            if let Some(x) = single.filter(|x| *x > *after) {
+                return Some(match best {
+                    Some(b) if b < x => b,
+                    _ => x,
+                });
+            }
+            // Outside a fold the first match is the answer; inside one, every wall time of the
+            // repeated hour has been seen once past `end`.
+            if best.is_some() && (fold == 0 || w >= end) {
+                return best;
+            }
+            // Skipped by a clock change (or not after `after`): try the next second.
+            t = w + TimeDelta::seconds(1);
+        }
+    }
+
+    /// The first wall-clock time at or after `t` that the expression matches (no later than the
+    /// year `limit`).
+    fn next_wall(&self, mut t: NaiveDateTime, limit: i32) -> Option<NaiveDateTime> {
         let midnight = |d: NaiveDate| d.and_time(NaiveTime::MIN);
         while t.year() <= limit {
             if !self.mon.has(t.month()) {
@@ -2677,20 +2959,7 @@ impl Cron {
                 t += TimeDelta::seconds(1);
                 continue;
             }
-            match tz.from_local_datetime(&t) {
-                LocalResult::Single(x) if x > *after => return Some(x),
-                LocalResult::Ambiguous(a, b) => {
-                    if a > *after {
-                        return Some(a);
-                    }
-                    if b > *after {
-                        return Some(b);
-                    }
-                }
-                _ => {}
-            }
-            // Skipped by a clock change (or not after `after`): try the next second.
-            t += TimeDelta::seconds(1);
+            return Some(t);
         }
         None
     }
@@ -4010,5 +4279,120 @@ mod tests {
         assert_eq!(short_offset(-210), "-3:30");
         let lines = clock_lines(&["tokyo".to_string(), "nowhere".to_string(), "london".to_string()], utc(2026, 7, 1, 23, 30, 0), true);
         assert_eq!(lines, vec!["Tokyo: 08:30 · Thursday 2026-07-02 · UTC+09:00".to_string(), "London: 00:30 · Thursday 2026-07-02 · UTC+01:00 DST".to_string()]);
+    }
+
+    // ---- daylight saving in named zones ----
+
+    fn ny() -> Zone {
+        Zone::City("newyork")
+    }
+
+    fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d).unwrap().and_hms_opt(h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn city_zones_know_skipped_and_repeated_hours() {
+        let tz = CityTz(city_by_id("newyork").unwrap());
+        // 2026: clocks go forward 8 March 02:00 EST and back 1 November 02:00 EDT.
+        assert!(matches!(tz.from_local_datetime(&naive(2026, 3, 8, 2, 30)), LocalResult::None));
+        assert!(matches!(tz.from_local_datetime(&naive(2026, 11, 1, 1, 30)), LocalResult::Ambiguous(..)));
+        assert!(matches!(tz.from_local_datetime(&naive(2026, 7, 1, 12, 0)), LocalResult::Single(_)));
+        assert_eq!(from_naive(naive(2026, 3, 8, 2, 30), ny()), None);
+        assert_eq!(parse_instant("2026-03-08 02:30", now(), ny()), Err("gap"));
+        // A repeated time is its first occurrence (daylight time).
+        assert_eq!(from_naive(naive(2026, 11, 1, 1, 30), ny()), Some(utc(2026, 11, 1, 5, 30, 0)));
+        assert_eq!(in_zone(utc(2026, 7, 1, 12, 0, 0), ny()).offset().local_minus_utc(), -4 * 3600);
+        assert_eq!(in_zone(utc(2026, 1, 15, 12, 0, 0), ny()).offset().local_minus_utc(), -5 * 3600);
+        assert_eq!(in_zone(utc(2026, 7, 1, 12, 0, 0), ny()).format("%H:%M").to_string(), "08:00");
+        // Southern hemisphere: Sydney's clock goes back 5 April 2026 03:00 AEDT.
+        let syd = Zone::City("sydney");
+        assert_eq!(from_naive(naive(2026, 4, 5, 2, 30), syd), Some(utc(2026, 4, 4, 15, 30, 0)));
+        assert_eq!(in_zone(utc(2026, 1, 15, 0, 0, 0), syd).offset().local_minus_utc(), 11 * 3600);
+    }
+
+    #[test]
+    fn city_zones_are_saved_by_id() {
+        let s = Saved { zone: ny(), ..Saved::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""zone":{"City":"newyork"}"#), "{json}");
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.zone, ny());
+        // Files from before cities keep their zone; an unknown city is the local zone.
+        let old: Saved = serde_json::from_str(r#"{"zone":{"Fixed":420}}"#).unwrap();
+        assert_eq!(old.zone, Zone::Fixed(420));
+        let old: Saved = serde_json::from_str(r#"{"zone":"Utc"}"#).unwrap();
+        assert_eq!(old.zone, Zone::Utc);
+        let gone: Saved = serde_json::from_str(r#"{"zone":{"City":"atlantis"}}"#).unwrap();
+        assert_eq!(gone.zone, Zone::Local);
+    }
+
+    #[test]
+    fn days_are_added_on_the_wall_clock() {
+        // 7 March 12:00 EST + 1 day is 8 March 12:00 EDT, 23 hours later; + 24 h is 13:00.
+        let t = utc(2026, 3, 7, 17, 0, 0);
+        assert_eq!(add_duration(t, &[(1, DurUnit::Day)], ny(), false), Some(utc(2026, 3, 8, 16, 0, 0)));
+        assert_eq!(add_duration(t, &[(24, DurUnit::Hour)], ny(), false), Some(utc(2026, 3, 8, 17, 0, 0)));
+        assert_eq!(add_duration(t, &[(1, DurUnit::Week)], ny(), false), Some(utc(2026, 3, 14, 16, 0, 0)));
+        assert_eq!(add_duration(utc(2026, 3, 9, 16, 0, 0), &[(1, DurUnit::Day)], ny(), true), Some(utc(2026, 3, 8, 16, 0, 0)));
+        // Landing in the skipped hour moves an hour on: 02:30 → 03:30 EDT.
+        assert_eq!(add_duration(utc(2026, 3, 7, 7, 30, 0), &[(1, DurUnit::Day)], ny(), false), Some(utc(2026, 3, 8, 7, 30, 0)));
+        // "1 day ago" across the autumn change.
+        let n = utc(2026, 11, 1, 17, 0, 0); // 12:00 EST
+        assert_eq!(parse_instant("1 day ago", n, ny()).unwrap().0, utc(2026, 10, 31, 16, 0, 0));
+        // Fixed zones are unchanged: a day is 24 hours there.
+        assert_eq!(add_duration(t, &[(1, DurUnit::Day)], Zone::Fixed(-300), false), Some(utc(2026, 3, 8, 17, 0, 0)));
+    }
+
+    fn city_runs(expr: &str, after: DateTime<Utc>, n: usize) -> Vec<String> {
+        let tz = CityTz(city_by_id("newyork").unwrap());
+        parse_cron(expr).unwrap().next_runs(&after.with_timezone(&tz), &tz, n).iter().map(|d| d.with_timezone(&Utc).format("%m-%d %H:%M").to_string()).collect()
+    }
+
+    #[test]
+    fn cron_follows_vixie_across_clock_changes() {
+        // Spring: a fixed-time job in the skipped hour runs at the change (03:00 EDT = 07:00 UTC).
+        assert_eq!(city_runs("30 2 * * *", utc(2026, 3, 7, 17, 0, 0), 2), ["03-08 07:00", "03-09 06:30"]);
+        // A wildcard job just goes on: 01:30 EST, then 03:00 EDT.
+        assert_eq!(city_runs("*/30 * * * *", utc(2026, 3, 8, 6, 15, 0), 2), ["03-08 06:30", "03-08 07:00"]);
+        // Autumn: a wildcard job runs in both passes of 01:00–02:00, every 30 minutes of real time.
+        assert_eq!(city_runs("*/30 * * * *", utc(2026, 11, 1, 4, 45, 0), 5), ["11-01 05:00", "11-01 05:30", "11-01 06:00", "11-01 06:30", "11-01 07:00"]);
+        // Starting inside the second pass.
+        assert_eq!(city_runs("*/30 * * * *", utc(2026, 11, 1, 6, 10, 0), 2), ["11-01 06:30", "11-01 07:00"]);
+        // A fixed-time job in the repeated hour runs once, in the first pass.
+        assert_eq!(city_runs("30 1 * * *", utc(2026, 10, 31, 16, 0, 0), 2), ["11-01 05:30", "11-02 06:30"]);
+        assert_eq!(city_runs("30 1 * * *", utc(2026, 11, 1, 6, 10, 0), 1), ["11-02 06:30"]);
+    }
+
+    #[test]
+    fn cron_page_wakes_only_when_its_text_changes() {
+        let n = utc(2026, 12, 12, 7, 0, 30);
+        let s = std::time::Duration::from_secs(1);
+        assert_eq!(cron_wake(n, Some(n + TimeDelta::minutes(10)), false), std::time::Duration::from_millis(30_020));
+        assert_eq!(cron_wake(n, None, false), std::time::Duration::from_millis(30_020));
+        assert_eq!(cron_wake(n, Some(n + TimeDelta::seconds(90)), false), s);
+        assert_eq!(cron_wake(n, Some(n + TimeDelta::minutes(10)), true), s);
+    }
+
+    #[test]
+    fn numbers_can_be_read_in_a_chosen_unit() {
+        let n = now();
+        // Eight digits that make a date are a date; otherwise still Unix seconds.
+        assert_eq!(parse_instant("20240501", n, Zone::Utc), Ok((utc(2024, 5, 1, 0, 0, 0), Source::Naive)));
+        assert_eq!(parse_instant("17000000", n, Zone::Utc).unwrap().1, Source::Unix(Unit::Seconds));
+        assert_eq!(parse_instant("22000101", n, Zone::Utc).unwrap().1, Source::Unix(Unit::Seconds));
+        let (d, src) = parse_instant_as("20240501", n, Zone::Utc, Some(Unit::Seconds)).unwrap();
+        assert_eq!((d.timestamp(), src), (20_240_501, Source::Unix(Unit::Seconds)));
+        let (d, src) = parse_instant_as("1700000000", n, Zone::Utc, Some(Unit::Millis)).unwrap();
+        assert_eq!((d.timestamp_millis(), src), (1_700_000_000, Source::Unix(Unit::Millis)));
+        assert_eq!(parse_instant_as("1700000000000", n, Zone::Utc, Some(Unit::Seconds)), Err("range"));
+        // A huge number in seconds saturates instead of overflowing.
+        assert_eq!(parse_instant_as(&"9".repeat(30), n, Zone::Utc, Some(Unit::Seconds)), Err("range"));
+        assert_eq!(parse_instant_as(&format!("-{}", "9".repeat(30)), n, Zone::Utc, Some(Unit::Seconds)), Err("range"));
+        // Above i128::MAX (but still a u128) it does not wrap round to a negative number.
+        assert_eq!(parse_instant_as(&"3".repeat(39), n, Zone::Utc, Some(Unit::Nanos)), Err("range"));
+        // Other inputs ignore the unit.
+        assert_eq!(parse_instant_as("2024-05-01T03:00:00Z", n, Zone::Utc, Some(Unit::Nanos)).unwrap().1, Source::Iso);
+        assert!(is_bare_number(" 1700000000 ") && is_bare_number("-1.5") && !is_bare_number("2024-05-01") && !is_bare_number(""));
     }
 }

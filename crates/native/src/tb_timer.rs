@@ -536,6 +536,19 @@ struct Timer {
     total: Duration,
     run: Run,
     done: bool,
+    /// Starts again by itself at the end (an interval timer: "stand up every 30 minutes").
+    repeat: bool,
+    /// Rounds finished while repeating.
+    rounds: u32,
+}
+
+/// A repeating timer `elapsed` into rounds of `total`: how many rounds have ended (at least one
+/// when it is called at the end; more after a sleep) and how far the current round is, so the
+/// rhythm does not drift by the frames it took to notice.
+fn next_round(elapsed: Duration, total: Duration) -> (u32, Duration) {
+    let (e, t) = (elapsed.as_nanos(), total.as_nanos().max(1));
+    let n = (e / t).max(1);
+    (u32::try_from(n).unwrap_or(u32::MAX), Duration::from_nanos((e.saturating_sub(n * t)).min(u64::MAX as u128) as u64))
 }
 
 impl Timer {
@@ -711,9 +724,16 @@ impl State {
         let mut msgs = Vec::new();
         for x in &mut self.timers {
             if x.run.running() && x.remaining(now).is_zero() {
-                x.run.stop_at(x.total);
-                x.done = true;
-                msgs.push(tf(format!("Hết giờ: {}", x.name())));
+                if x.repeat && !x.total.is_zero() {
+                    let (n, into) = next_round(x.run.elapsed(now), x.total);
+                    x.run = Run { acc: ZERO, since: Some(now.checked_sub(into).unwrap_or(now)) };
+                    x.rounds = x.rounds.saturating_add(n);
+                    msgs.push(tf(format!("Hết giờ: {} (lượt {}, đã chạy lại)", x.name(), x.rounds)));
+                } else {
+                    x.run.stop_at(x.total);
+                    x.done = true;
+                    msgs.push(tf(format!("Hết giờ: {}", x.name())));
+                }
             }
         }
         if self.pomo.run.running() && self.pomo_remaining(now).is_zero() {
@@ -975,7 +995,7 @@ impl State {
         if start {
             run.start(Instant::now());
         }
-        self.timers.push(Timer { id: self.next_id, label, total: len, run, done: false });
+        self.timers.push(Timer { id: self.next_id, label, total: len, run, done: false, repeat: false, rounds: 0 });
         self.next_id += 1;
     }
 
@@ -1103,11 +1123,20 @@ impl State {
                 ui.push_id(x.id, |ui| {
                     ui.horizontal(|ui| {
                         crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
-                        let w = (ui.available_width() - 40.0).max(60.0);
+                        let w = (ui.available_width() - 72.0).max(60.0);
                         ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).font(egui::FontId::new(14.0, crate::theme::semibold())));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if kit::icon_btn(ui, p, "trash", t("Xoá hẹn giờ")).clicked() {
                                 remove = Some(x.id);
+                            }
+                            if kit::icon_btn_on(ui, p, "refresh", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
+                                x.repeat = !x.repeat;
+                                // A finished timer set to repeat starts its next round.
+                                if x.repeat && x.done {
+                                    x.done = false;
+                                    x.run = Run::default();
+                                    x.run.start(Instant::now());
+                                }
                             }
                         });
                     });
@@ -1139,6 +1168,7 @@ impl State {
                                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đặt lại")).clicked() {
                                     let was = x.run.running();
                                     x.run = Run::default();
+                                    x.rounds = 0;
                                     if was {
                                         x.run.start(Instant::now());
                                     }
@@ -1153,8 +1183,15 @@ impl State {
                             }
                         });
                     });
-                    if x.run.running() {
-                        ui.label(RichText::new(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem)))).size(12.0).color(p.fg3));
+                    if x.run.running() || x.rounds > 0 {
+                        let mut line = Vec::new();
+                        if x.run.running() {
+                            line.push(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem))));
+                        }
+                        if x.repeat || x.rounds > 0 {
+                            line.push(tf(format!("Lặp lại · đã xong {} lượt", x.rounds)));
+                        }
+                        ui.label(RichText::new(line.join(" · ")).size(12.0).color(p.fg3));
                     }
                     let frac = if x.total.is_zero() { 0.0 } else { 1.0 - rem.as_secs_f32() / x.total.as_secs_f32() };
                     progress(ui, p, frac, if x.done { p.accent } else if x.run.running() { p.accent } else { p.fg3 });
@@ -1573,9 +1610,24 @@ mod tests {
     }
 
     #[test]
+    fn repeating_timer_rounds_keep_their_rhythm() {
+        let m = |x: u64| Duration::from_millis(x);
+        // Noticed 40 ms late: one round, and the next one is already 40 ms in.
+        assert_eq!(next_round(m(60_040), m(60_000)), (1, m(40)));
+        // Exactly at the end.
+        assert_eq!(next_round(m(60_000), m(60_000)), (1, ZERO));
+        // After a sleep of three and a half rounds.
+        assert_eq!(next_round(m(210_000), m(60_000)), (3, m(30_000)));
+        // Called early (should not happen) still counts one round and never underflows.
+        assert_eq!(next_round(m(10), m(60_000)), (1, ZERO));
+        // A zero length does not divide by zero.
+        assert_eq!(next_round(m(5), ZERO).0, 5_000_000);
+    }
+
+    #[test]
     fn timer_remaining_and_name() {
         let t0 = Instant::now();
-        let mut x = Timer { id: 1, label: "  ".into(), total: Duration::from_secs(90), run: Run::default(), done: false };
+        let mut x = Timer { id: 1, label: "  ".into(), total: Duration::from_secs(90), run: Run::default(), done: false, repeat: false, rounds: 0 };
         assert_eq!(x.name(), "1m 30s");
         x.run.start(t0);
         assert_eq!(x.remaining(t0 + Duration::from_secs(30)), Duration::from_secs(60));
