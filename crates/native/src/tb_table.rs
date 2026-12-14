@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 /// Files above this size are refused (the whole text is kept in memory).
 const MAX_FILE: u64 = 512 << 20;
+/// Texts that would split into more cells than this are refused (each cell is its own String).
+const MAX_CELLS: usize = 40_000_000;
 /// The source text box only mirrors texts up to this size (a bigger TextEdit gets slow).
 const SRC_MAX: usize = 512 * 1024;
 /// The conversion preview shows at most this many bytes; Copy and Save use the whole output.
@@ -66,6 +68,14 @@ Ctrl+S (tab Chuyển đổi)   Lưu kết quả chuyển đổi\n\
 Ctrl+Shift+C   Sao chép kết quả chuyển đổi\n\
 Nhấp tiêu đề cột để sắp xếp; kéo mép tiêu đề để đổi độ rộng, nhấp đúp để vừa khít";
 
+const FILTER_HELP: &str = "Lọc dòng\n\
+chữ   Dòng có chứa chữ này (không phân biệt hoa thường)\n\
+=giá trị   Đúng bằng giá trị (= để trống: ô trống)\n\
+!=giá trị   Khác giá trị (!= để trống: ô có dữ liệu)\n\
+>10, >=10, <10, <=10   So sánh số, ngày hoặc chữ\n\
+!chữ   Dòng không chứa chữ này\n\
+Chọn một cột ở ô bên cạnh để chỉ lọc theo cột đó";
+
 // ---------------------------------------------------------------------------------------------
 // Decoding and parsing
 
@@ -97,18 +107,34 @@ pub fn strip_bom(s: &str) -> &str {
 /// The delimiters the page knows, in order of preference on a tie.
 pub const DELIMS: [u8; 4] = [b',', b'\t', b';', b'|'];
 
-/// For each of the first `max` records of `b`: how many `d` stand outside quotes.
+/// For each of the first `max` records of `b`: how many `d` stand outside quotes. As in the
+/// parser, only a quote at the start of a field opens a quoted field, so a stray quote (15" screen)
+/// does not swallow the rest of the sample.
 fn count_per_record(b: &[u8], d: u8, max: usize) -> Vec<usize> {
     let mut out = Vec::new();
-    let (mut n, mut in_q, mut any) = (0usize, false, false);
-    for &c in b {
-        if c == b'"' {
-            in_q = !in_q;
+    let (mut n, mut in_q, mut any, mut start) = (0usize, false, false, true);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if in_q {
+            if c == b'"' {
+                if b.get(i) == Some(&b'"') {
+                    i += 1;
+                } else {
+                    in_q = false;
+                }
+            }
+            continue;
+        }
+        if c == b'"' && start {
+            in_q = true;
             any = true;
-        } else if in_q {
+            start = false;
         } else if c == d {
             n += 1;
             any = true;
+            start = true;
         } else if c == b'\n' {
             if any {
                 out.push(n);
@@ -118,8 +144,10 @@ fn count_per_record(b: &[u8], d: u8, max: usize) -> Vec<usize> {
             }
             n = 0;
             any = false;
+            start = true;
         } else if c != b'\r' {
             any = true;
+            start = false;
         }
     }
     if any {
@@ -466,6 +494,9 @@ fn sort_key(s: &str) -> SortKey {
     let s = s.trim();
     if s.is_empty() {
         SortKey::Empty
+    } else if is_long_digits(s) {
+        // As floats, long ids would tie; digit runs compare exactly as text.
+        SortKey::Text(s.to_string())
     } else if let Some(n) = parse_num(s) {
         SortKey::Num(n)
     } else {
@@ -495,18 +526,86 @@ pub fn sort_view(t: &Table, v: &mut Vec<u32>, c: usize, desc: bool) {
     *v = keyed.into_iter().map(|x| x.1).collect();
 }
 
-/// The rows to show, in order: those matching the filter, sorted when asked.
+/// A filter written as a condition on whole values rather than "contains".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    /// Does not contain.
+    Without,
+}
+
+/// A filter text as a condition: `=x`, `!=x` (or `<>x`), `>x`, `>=x`, `<x`, `<=x` compare whole
+/// values (numbers by value, dates by date, anything else as text ignoring case); `!x` keeps the
+/// rows without x. `=` alone finds empty cells, `!=` alone filled ones. None: a plain search.
+pub fn parse_cond(q: &str) -> Option<(CmpOp, String)> {
+    let q = q.trim();
+    const OPS: [(&str, CmpOp); 8] = [(">=", CmpOp::Ge), ("<=", CmpOp::Le), ("!=", CmpOp::Ne), ("<>", CmpOp::Ne), (">", CmpOp::Gt), ("<", CmpOp::Lt), ("=", CmpOp::Eq), ("!", CmpOp::Without)];
+    let (op, rest) = OPS.iter().find_map(|(p, op)| q.strip_prefix(p).map(|r| (*op, r)))?;
+    let v = rest.trim();
+    if op == CmpOp::Without && v.is_empty() {
+        return None;
+    }
+    Some((op, v.to_lowercase()))
+}
+
+/// Compares a cell with a filter value (already lower-case): numbers by value, dates by date,
+/// otherwise as text ignoring case (digit runs as numbers).
+fn cmp_value(cell: &str, v: &str) -> Ordering {
+    let a = cell.trim();
+    if let (Some(x), Some(y)) = (parse_num(a), parse_num(v)) {
+        return x.total_cmp(&y);
+    }
+    if let (Some(x), Some(y)) = (date_key(a), date_key(v)) {
+        return x.cmp(&y);
+    }
+    natural_cmp(&a.to_lowercase(), v)
+}
+
+/// Whether one cell meets a condition. Comparisons (`>` …) skip empty cells, and a comparison
+/// with no value yet (while typing) lets every cell through.
+pub fn cell_meets(cell: &str, op: CmpOp, v: &str) -> bool {
+    let empty = cell.trim().is_empty();
+    match op {
+        CmpOp::Eq if v.is_empty() => empty,
+        CmpOp::Ne if v.is_empty() => !empty,
+        CmpOp::Eq => cmp_value(cell, v) == Ordering::Equal,
+        CmpOp::Ne => cmp_value(cell, v) != Ordering::Equal,
+        CmpOp::Without => !contains_ci(cell, v),
+        _ if v.is_empty() => true,
+        _ if empty => false,
+        // A number or a date compares with numbers or dates only, not with text.
+        _ if parse_num(v).is_some() && parse_num(cell).is_none() => false,
+        _ if parse_num(v).is_none() && date_key(v).is_some() && date_key(cell).is_none() => false,
+        CmpOp::Gt => cmp_value(cell, v) == Ordering::Greater,
+        CmpOp::Ge => cmp_value(cell, v) != Ordering::Less,
+        CmpOp::Lt => cmp_value(cell, v) == Ordering::Less,
+        CmpOp::Le => cmp_value(cell, v) != Ordering::Greater,
+    }
+}
+
+/// The rows to show, in order: those matching the filter, sorted when asked. Over every column,
+/// a condition matches when any cell meets it; `!=` and `!` (negations) when every cell does.
 pub fn compute_view(t: &Table, spec: &Spec) -> Vec<u32> {
     let q = spec.query.trim().to_lowercase();
+    let cond = parse_cond(&q);
+    let w = t.cols();
     let mut v: Vec<u32> = (0..t.rows.len() as u32)
         .filter(|&r| {
             if q.is_empty() {
                 return true;
             }
             let row = &t.rows[r as usize];
-            match spec.col {
-                Some(c) => row.get(c).is_some_and(|s| contains_ci(s, &q)),
-                None => row.iter().any(|s| contains_ci(s, &q)),
+            match (cond.as_ref(), spec.col) {
+                (Some((op, val)), Some(c)) => cell_meets(t.cell(r as usize, c), *op, val),
+                (Some((op, val)), None) if matches!(op, CmpOp::Ne | CmpOp::Without) => (0..w).all(|c| cell_meets(t.cell(r as usize, c), *op, val)),
+                (Some((op, val)), None) => (0..w).any(|c| cell_meets(t.cell(r as usize, c), *op, val)),
+                (None, Some(c)) => row.get(c).is_some_and(|s| contains_ci(s, &q)),
+                (None, None) => row.iter().any(|s| contains_ci(s, &q)),
             }
         })
         .collect();
@@ -594,12 +693,21 @@ pub fn date_key(s: &str) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02} {rest}"))
 }
 
+/// A run of digits too long for a 64-bit integer (card, order or tax numbers): kept as text, since
+/// as a float it would lose its last digits in JSON and SQL.
+fn is_long_digits(s: &str) -> bool {
+    let d = s.strip_prefix(['-', '+']).unwrap_or(s);
+    d.len() > 18 && d.bytes().all(|c| c.is_ascii_digit())
+}
+
 pub fn classify(s: &str) -> CellKind {
     let s = s.trim();
     if s.is_empty() {
         CellKind::Empty
     } else if is_int(s) {
         CellKind::Int
+    } else if is_long_digits(s) {
+        CellKind::Text
     } else if parse_num(s).is_some() {
         CellKind::Float
     } else if parse_bool(s).is_some() {
@@ -730,6 +838,36 @@ pub fn col_stats(t: &Table, rows: &[u32], c: usize) -> ColStats {
 
 pub fn all_stats(t: &Table, rows: &[u32]) -> Vec<ColStats> {
     (0..t.cols()).map(|c| col_stats(t, rows, c)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clean-up
+
+/// Rows (ascending) that repeat an earlier row cell for cell; the first of each is kept.
+pub fn duplicate_rows(t: &Table) -> Vec<usize> {
+    let w = t.cols();
+    let mut seen: HashSet<Vec<&str>> = HashSet::with_capacity(t.rows.len());
+    (0..t.rows.len()).filter(|&r| !seen.insert((0..w).map(|c| t.cell(r, c)).collect())).collect()
+}
+
+/// Rows (ascending) whose cells are all empty or spaces.
+pub fn blank_rows(t: &Table) -> Vec<usize> {
+    (0..t.rows.len()).filter(|&r| (0..t.cols()).all(|c| t.cell(r, c).trim().is_empty())).collect()
+}
+
+/// Cells with spaces (or line breaks) at either end, with their trimmed value.
+pub fn trim_changes(t: &Table) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for r in 0..t.rows.len() {
+        for c in 0..t.cols() {
+            let s = t.cell(r, c);
+            let tr = s.trim();
+            if tr.len() != s.len() {
+                out.push((r, c, tr.to_string()));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1290,8 +1428,14 @@ pub fn fmt_count(n: usize) -> String {
 
 /// A statistic as text: whole numbers without decimals, others with up to 4.
 pub fn fmt_num(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
+    if v == 0.0 {
+        // -0.0 too.
+        "0".into()
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{v:.0}")
+    } else if v.abs() < 1e-4 {
+        // 0.00001 would round to "0".
+        format!("{v:.3e}")
     } else {
         let s = format!("{v:.4}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -1511,6 +1655,14 @@ struct SaveJob {
 enum Edit {
     Cell(usize, usize),
     Header(usize),
+}
+
+/// Clean-ups of the whole table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Clean {
+    Trim,
+    Blank,
+    Dupes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1851,7 +2003,7 @@ impl State {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A UTF-16 file is written back as UTF-8, with a BOM so Excel still reads it right.
             let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-            let mut l = build(Arc::new(decode_bytes(bytes)), forced, header, name, Some(path), t0);
+            let mut l = build(Arc::new(decode_bytes(bytes)), forced, header, name, Some(path.clone()), t0).map_err(err)?;
             l.bom = bom;
             Ok(l)
         }));
@@ -1860,7 +2012,8 @@ impl State {
     fn start_text(&mut self, ctx: &egui::Context, raw: Arc<String>, name: String, path: Option<PathBuf>) {
         let header = self.header;
         let forced = self.in_delim.byte();
-        self.load_job = Some(spawn(ctx, "csv-parse", move || Ok(build(raw, forced, header, name, path, Instant::now()))));
+        // A text too big to parse is not a missing file: no path, so it stays in the recent list.
+        self.load_job = Some(spawn(ctx, "csv-parse", move || build(raw, forced, header, name, path, Instant::now()).map_err(|e| (None, e))));
     }
 
     fn pick(&mut self, ctx: &egui::Context) {
@@ -2481,6 +2634,9 @@ impl State {
         }
         let on = self.header;
         if !self.tbl().set_header_row(on) {
+            // No row to take the names from: the flag stays as the table is, or turning it off
+            // later would push the made-up colN names into the data.
+            self.header = !on;
             return;
         }
         let n = self.table.rows.len();
@@ -2730,7 +2886,7 @@ impl State {
     fn replace_all(&mut self) -> usize {
         self.commit_edit();
         let needle = self.spec.query.trim().to_lowercase();
-        if needle.is_empty() {
+        if needle.is_empty() || parse_cond(&needle).is_some() {
             return 0;
         }
         let cols = self.table.cols();
@@ -2755,6 +2911,43 @@ impl State {
             self.push(Op::Cells(batch));
         }
         n
+    }
+
+    /// Runs a clean-up over the whole table (every row, whatever the filter) as one undo step.
+    fn clean(&mut self, ctx: &egui::Context, what: Clean) {
+        if !self.has_data() {
+            return;
+        }
+        self.commit_edit();
+        let msg = match what {
+            Clean::Trim => {
+                let changes = trim_changes(&self.table);
+                let mut batch = Vec::with_capacity(changes.len());
+                for (r, c, v) in changes {
+                    let old = self.set_cell_raw(r, c, v);
+                    batch.push((r, c, old));
+                }
+                let n = batch.len();
+                if n > 0 {
+                    self.push(Op::Cells(batch));
+                }
+                (n > 0).then(|| tf(format!("Đã cắt khoảng trắng ở {} ô (Ctrl+Z để hoàn tác)", fmt_count(n))))
+            }
+            Clean::Blank | Clean::Dupes => {
+                let ats = if what == Clean::Blank { blank_rows(&self.table) } else { duplicate_rows(&self.table) };
+                let items = self.remove_rows_raw(&ats);
+                let n = items.len();
+                if n > 0 {
+                    self.push(Op::DelRows(items));
+                    self.reveal = true;
+                }
+                (n > 0).then(|| if what == Clean::Blank { tf(format!("Đã xoá {} dòng trống (Ctrl+Z để hoàn tác)", fmt_count(n))) } else { tf(format!("Đã xoá {} dòng trùng lặp (Ctrl+Z để hoàn tác)", fmt_count(n))) })
+            }
+        };
+        match msg {
+            Some(m) => kit::toast(ctx, kit::Kind::Ok, m),
+            None => kit::toast(ctx, kit::Kind::Info, t("Không có gì cần dọn")),
+        }
     }
 
     fn cycle_sort(&mut self, c: usize) {
@@ -2832,7 +3025,9 @@ impl State {
                 Act::CopyRow(r) => copy(self.copy_row(r), t("Đã sao chép dòng (TSV)")),
                 Act::CopyCol(c) => copy(self.copy_col(c), t("Đã sao chép cột")),
                 Act::FilterBy(c, v) => {
-                    self.spec.query = v;
+                    // The whole value, not every cell that contains it ("=" also keeps a value
+                    // that starts with > or ! from reading as a condition).
+                    self.spec.query = format!("={}", v.trim());
                     self.spec.col = Some(c);
                     self.spec_at = -1.0;
                 }
@@ -3222,8 +3417,12 @@ impl State {
                     .min_size(egui::vec2(0.0, 30.0))
                     .align(egui::Align2::LEFT_CENTER),
             );
+            let r = r.on_hover_text(t(FILTER_HELP));
             if r.changed() {
                 self.spec_at = now;
+            }
+            if parse_cond(&self.spec.query).is_some() {
+                kit::badge(ui, p, t("Điều kiện")).on_hover_text(t(FILTER_HELP));
             }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) && !self.spec.query.is_empty() {
                 self.spec.query.clear();
@@ -3264,13 +3463,26 @@ impl State {
                 let at = self.sel.map_or(self.table.cols(), |s| s.1 + 1);
                 self.insert_col(at);
             }
+            let cb = kit::btn(ui, p, "sliders", t("Dọn dữ liệu")).on_hover_text(t("Cắt khoảng trắng, xoá dòng trống hoặc dòng trùng lặp trong cả bảng (Ctrl+Z để hoàn tác)"));
+            let mut clean: Option<Clean> = None;
+            egui::Popup::menu(&cb).show(|ui| {
+                for (what, label) in [(Clean::Trim, t("Cắt khoảng trắng đầu / cuối ô")), (Clean::Blank, t("Xoá dòng trống")), (Clean::Dupes, t("Xoá dòng trùng lặp (giữ dòng đầu)"))] {
+                    if ui.button(label).clicked() {
+                        clean = Some(what);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(what) = clean {
+                self.clean(ctx, what);
+            }
             let has_sel = self.sel.is_some();
             let del_row = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá dòng"))).inner;
-            if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).clicked() {
+            if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
                 self.delete_row(ctx);
             }
             let del_col = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá cột"))).inner;
-            if del_col.on_hover_text(t("Xoá cột đang chọn")).clicked() {
+            if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
                 if let Some((_, c)) = self.sel {
                     self.delete_col(ctx, c);
                 }
@@ -3303,9 +3515,11 @@ impl State {
             );
             let query = self.spec.query.trim().to_string();
             let ready = self.applied.as_ref() == Some(&self.spec);
-            let can = !query.is_empty() && ready && !self.view.is_empty();
+            let cond = parse_cond(&query).is_some();
+            let can = !query.is_empty() && ready && !self.view.is_empty() && !cond;
+            let tip = if cond { t("Bộ lọc đang là điều kiện (=, >, <, !…), không phải chữ cần tìm") } else { t("Thay chữ đang lọc (không phân biệt hoa thường) trong các dòng đang hiện; Ctrl+Z để hoàn tác") };
             let b = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "swap", t("Thay tất cả"))).inner;
-            if b.on_hover_text(t("Thay chữ đang lọc (không phân biệt hoa thường) trong các dòng đang hiện; Ctrl+Z để hoàn tác")).clicked() {
+            if b.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                 let n = self.replace_all();
                 if n == 0 {
                     kit::toast(ctx, kit::Kind::Info, t("Không có ô nào để thay"));
@@ -3489,7 +3703,8 @@ impl State {
         let gid = grid_id();
         if ctx.memory(|m| m.has_focus(gid)) {
             ctx.memory_mut(|m| m.set_focus_lock_filter(gid, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false }));
-            if self.edit.is_none() {
+            // Keys under the confirmation dialog (Enter, Delete) are its own, not the grid's.
+            if self.edit.is_none() && self.pending.is_none() {
                 self.grid_keys(&ctx);
             }
         }
@@ -4103,13 +4318,31 @@ fn edit_end(ui: &egui::Ui) -> Act {
     }
 }
 
-/// Decodes and parses on a worker: the delimiter is the forced one or guessed.
-fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path: Option<PathBuf>, t0: Instant) -> Loaded {
+/// Roughly how many cells `text` splits into with delimiter `d`: the first 64 KB counted, scaled
+/// to the whole text.
+pub fn estimate_cells(text: &str, d: u8) -> usize {
+    let b = text.as_bytes();
+    let n = b.len().min(64 * 1024);
+    if n == 0 {
+        return 0;
+    }
+    let cells: usize = count_per_record(&b[..n], d, usize::MAX).iter().map(|c| c + 1).sum();
+    (cells as f64 * (b.len() as f64 / n as f64)) as usize
+}
+
+/// Decodes and parses on a worker: the delimiter is the forced one or guessed. A text that would
+/// split into more than `MAX_CELLS` cells is refused before parsing (each cell costs memory
+/// besides its text; running out would close the whole app).
+fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path: Option<PathBuf>, t0: Instant) -> Result<Loaded, String> {
     let text = strip_bom(&raw);
     let delim = forced.unwrap_or_else(|| detect_delimiter(text));
+    let est = estimate_cells(text, delim);
+    if est > MAX_CELLS {
+        return Err(tf(format!("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", fmt_count(est), fmt_count(MAX_CELLS))));
+    }
     let table = Table::from_records(parse_records(text, delim), header);
     let crlf = uses_crlf(text);
-    Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf }
+    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf })
 }
 
 /// Whether the first line break of `text` (in its first 64 KB) is CRLF.
@@ -4598,5 +4831,103 @@ mod tests {
         let st = all_stats(&t, &all(&t));
         assert_eq!(st[0].kind, CellKind::Int);
         assert_eq!(st[2].distinct, 97);
+    }
+
+    #[test]
+    fn stray_quotes_do_not_fool_delimiter_detection() {
+        assert_eq!(detect_delimiter("name;inch;note\nTV;15\";a,b\nPC;17\";c,d\nX;1;e,f\n"), b';');
+        assert_eq!(detect_delimiter("a,b,c\n15\" screen,2,3\nx,y,z\n4,5,6\n"), b',');
+        // Doubled quotes inside a quoted field stay inside it.
+        assert_eq!(count_per_record(b"\"a \"\"x;y\"\" b\";c\n", b';', 10), vec![1]);
+    }
+
+    #[test]
+    fn long_digit_ids_stay_text() {
+        assert_eq!(classify("12345678901234567890"), CellKind::Text);
+        assert_eq!(classify("123456789012345678"), CellKind::Int);
+        let t = tbl("id\n12345678901234567891\n12345678901234567890\n");
+        let parsed: serde_json::Value = serde_json::from_str(&to_json(&t, &all(&t), JsonStyle::Compact, true)).unwrap();
+        assert_eq!(parsed[0]["id"], serde_json::json!("12345678901234567891"));
+        // Sorted exactly, not tied as floats.
+        assert_eq!(compute_view(&t, &Spec { sort: Some((0, false)), ..Default::default() }), vec![1, 0]);
+    }
+
+    #[test]
+    fn formats_tiny_and_negative_zero() {
+        assert_eq!(fmt_num(-0.0), "0");
+        assert_eq!(fmt_num(0.00001), "1.000e-5");
+        assert_eq!(fmt_num(-2.5), "-2.5");
+    }
+
+    #[test]
+    fn filter_conditions() {
+        assert_eq!(parse_cond(">= 10"), Some((CmpOp::Ge, "10".into())));
+        assert_eq!(parse_cond("<>X"), Some((CmpOp::Ne, "x".into())));
+        assert_eq!(parse_cond("!"), None);
+        assert_eq!(parse_cond("abc"), None);
+        assert!(cell_meets("9.5", CmpOp::Lt, "10") && !cell_meets("", CmpOp::Lt, "10"));
+        assert!(cell_meets("item10", CmpOp::Gt, "item9"));
+        assert!(cell_meets("02/01/2024", CmpOp::Gt, "2023-12-31"));
+        assert!(cell_meets(" ", CmpOp::Eq, "") && cell_meets("x", CmpOp::Ne, ""));
+        assert!(cell_meets("anything", CmpOp::Gt, ""));
+        let t = tbl("name,score\nAn,88\nBinh,92\nChi,\nDung,75\n");
+        let v = |q: &str, col: Option<usize>| compute_view(&t, &Spec { query: q.into(), col, sort: None });
+        assert_eq!(v(">80", Some(1)), vec![0, 1]);
+        assert_eq!(v("<=75", Some(1)), vec![3]);
+        assert_eq!(v("=", Some(1)), vec![2]);
+        assert_eq!(v("=an", Some(0)), vec![0]);
+        assert_eq!(v("!n", Some(0)), vec![2]);
+        // Over every column: negations need every cell, comparisons any.
+        assert_eq!(v("!n", None), vec![2]);
+        // A number compares with numbers only: names are not "greater than 90".
+        assert_eq!(v(">90", None), vec![1]);
+        assert!(!cell_meets("abc", CmpOp::Gt, "90") && !cell_meets("abc", CmpOp::Lt, "2024-01-01"));
+    }
+
+    #[test]
+    fn clean_up_finds_rows_and_cells() {
+        let t = tbl("a,b\n1,x\n , \n1,x\n2, y \n,\n1,x\n");
+        assert_eq!(duplicate_rows(&t), vec![2, 5]);
+        assert_eq!(blank_rows(&t), vec![1, 4]);
+        assert_eq!(trim_changes(&t), vec![(1, 0, String::new()), (1, 1, String::new()), (3, 1, "y".into())]);
+    }
+
+    #[test]
+    fn clean_up_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b\n1, x\n,\n1, x\n2,y\n");
+        s.clean(&ctx, Clean::Dupes);
+        assert_eq!(col0(&s), vec!["1", "", "2"]);
+        s.clean(&ctx, Clean::Blank);
+        assert_eq!(col0(&s), vec!["1", "2"]);
+        s.clean(&ctx, Clean::Trim);
+        assert_eq!(s.table.rows[0], vec!["1", "x"]);
+        assert_eq!(*s.view, vec![0, 1]);
+        s.undo_last(&ctx);
+        s.undo_last(&ctx);
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "", "1", "2"]);
+        assert_eq!(s.table.rows[0][1], " x");
+        assert_eq!(*s.view, vec![0, 1, 2, 3]);
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn header_toggle_without_rows_keeps_the_flag() {
+        let mut s = State::with_saved(Saved { header: false, ..Saved::default() });
+        s.set_table(Table { headers: vec!["col1".into()], rows: Vec::new() }, "t".into(), None, None, b',', 0);
+        s.toggle_header();
+        assert!(!s.header);
+        assert_eq!(s.table.headers, vec!["col1"]);
+    }
+
+    #[test]
+    fn estimates_cells_for_the_size_guard() {
+        assert_eq!(estimate_cells("", b','), 0);
+        assert_eq!(estimate_cells("a,b\n1,2\n", b','), 4);
+        let text = "1,2\n".repeat(200_000);
+        let e = estimate_cells(&text, b',') as f64;
+        assert!((e - 400_000.0).abs() < 4_000.0, "{e}");
+        assert!(build(Arc::new("a,b\n1,2\n".into()), None, true, "t".into(), None, Instant::now()).is_ok());
     }
 }
