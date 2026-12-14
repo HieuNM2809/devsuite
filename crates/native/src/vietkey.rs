@@ -48,6 +48,8 @@ pub struct Config {
     pub macro_case: bool,
     /// The first letter of a sentence becomes a capital (off by default).
     pub auto_cap: bool,
+    /// A word that is not Vietnamese goes back to the keys typed when it ends ("keep", not "kêp").
+    pub restore: bool,
     pub app_state: HashMap<String, bool>,
 }
 
@@ -67,6 +69,7 @@ impl Default for Config {
             macros: vec![("vn".into(), "Việt Nam".into()), ("ko".into(), "không".into())],
             macro_case: false,
             auto_cap: false,
+            restore: true,
             app_state: HashMap::new(),
         }
     }
@@ -74,7 +77,7 @@ impl Default for Config {
 
 impl Config {
     fn opts(&self) -> Opts {
-        Opts { method: self.method, modern: self.modern, spell: self.spell, auto_cap: self.auto_cap }
+        Opts { method: self.method, modern: self.modern, spell: self.spell, auto_cap: self.auto_cap, restore: self.restore }
     }
 }
 
@@ -277,6 +280,7 @@ fn merge(before: &Config, edited: &Config, current: &Config) -> Config {
         macros: pick!(macros),
         macro_case: pick!(macro_case),
         auto_cap: pick!(auto_cap),
+        restore: pick!(restore),
         app_state,
     }
 }
@@ -1079,6 +1083,15 @@ mod win {
             let (macros, case) = (&s.cfg.macros, s.cfg.macro_case);
             if let Some(text) = vnengine::expand_word(&word, s.capped, |w| vnengine::expand_abbrev(w, macros, case)) {
                 let e = vnengine::Edit { back: word.chars().count(), text };
+                s.typer.reset();
+                drop(s);
+                send(&e, Some(kb));
+                return true;
+            }
+        }
+        // A word that is not Vietnamese goes back to its keys, then the key that ended it.
+        if ends {
+            if let Some(e) = s.typer.finish(&opts) {
                 s.typer.reset();
                 drop(s);
                 send(&e, Some(kb));
@@ -1928,6 +1941,11 @@ impl VietkeyTab {
             ui.checkbox(&mut c.per_app, crate::i18n::t("Nhớ bật/tắt riêng cho từng ứng dụng"));
             ui.checkbox(&mut c.beep, crate::i18n::t("Phát âm báo khi chuyển"));
             ui.checkbox(&mut c.autostart, crate::i18n::t("Chạy bộ gõ khi mở DevSuite"));
+            ui.add_enabled_ui(c.spell, |ui| {
+                ui.checkbox(&mut c.restore, crate::i18n::t("Tự khôi phục từ không phải tiếng Việt"))
+                    .on_hover_text(crate::i18n::t("Khi hết từ (dấu cách, dấu câu, Enter), từ không thể là tiếng Việt được trả lại đúng các phím đã gõ: keep → kêp → keep, two → tưo → two. Từ có gõ phím dấu hai lần hoặc đã sửa bằng Backspace được giữ nguyên."))
+                    .on_disabled_hover_text(crate::i18n::t("Cần bật kiểm tra chính tả."));
+            });
             ui.checkbox(&mut c.auto_cap, crate::i18n::t("Tự chuyển chữ hoa đầu câu"))
                 .on_hover_text(crate::i18n::t("Chữ đầu tiên sau . ! ? và dấu cách, hoặc sau Enter, được viết hoa. Sau khi bấm chuột hay chuyển cửa sổ thì chờ đến câu sau."));
         });
@@ -2618,6 +2636,29 @@ mod tests {
         let m = merge(&before, &edited, &before);
         assert!(m.auto_cap && m.opts().auto_cap);
         assert_eq!(simulate_with("xin chaof. vn ", &m), "Xin chào. Việt Nam ");
+    }
+
+    #[test]
+    fn restoring_words_is_on_by_default_read_from_old_files_and_merged() {
+        assert!(Config::default().restore && Config::default().opts().restore);
+        // Settings saved before the option existed turn it on.
+        let old: Config = serde_json::from_str(r#"{"on":true,"spell":true}"#).unwrap();
+        assert!(old.restore);
+        assert_eq!(simulate_with("keep vieejt ", &old), "keep việt ");
+        // Turned off in the tab while the hotkey switched Vietnamese off: both stay.
+        let before = Config::default();
+        let mut edited = before.clone();
+        edited.restore = false;
+        let mut current = before.clone();
+        current.on = false;
+        let m = merge(&before, &edited, &current);
+        assert!(!m.restore && !m.on && !m.opts().restore);
+        assert_eq!(simulate_with("keep ", &m), "kêp ");
+        // Without the spelling check nothing is restored.
+        let mut c = Config::default();
+        c.spell = false;
+        assert!(!c.opts().spell);
+        assert_eq!(simulate_with("keep ", &c), "kêp ");
     }
 
     #[test]

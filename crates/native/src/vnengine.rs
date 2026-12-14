@@ -23,11 +23,14 @@ pub struct Opts {
     /// The first letter of a sentence is typed as a capital (after . ! ? and a blank, or a new
     /// line). Off by default.
     pub auto_cap: bool,
+    /// A word that ends (Space, punctuation) and is not a Vietnamese word goes back to the keys
+    /// as typed: "keep" (kêp) and "two" (tưo) are restored. Needs `spell`.
+    pub restore: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { method: Method::Telex, modern: true, spell: true, auto_cap: false }
+        Self { method: Method::Telex, modern: true, spell: true, auto_cap: false, restore: true }
     }
 }
 
@@ -338,6 +341,19 @@ enum Did {
 
 /// The text for the keys of one word.
 pub fn render(keys: &[char], o: &Opts) -> String {
+    build(keys, o).0
+}
+
+/// The keys as typed, when the word they make ends here and is not a Vietnamese word: a mark or
+/// tone was put on it while it was being typed, but as a whole it is no syllable ("keep" shows
+/// "kêp", "two" shows "tưo"). None when the word is fine, was shown as typed anyway, or a key was
+/// typed twice to take a mark off (that undo was on purpose: "ass" stays "as").
+pub fn restore_word(keys: &[char], o: &Opts) -> Option<String> {
+    build(keys, o).1.then(|| keys.iter().collect())
+}
+
+/// The text for the keys, and whether the word is restored if it ends here.
+fn build(keys: &[char], o: &Opts) -> (String, bool) {
     let mut w = Word::default();
     // What to show when the word is not Vietnamese: the keys as typed.
     let mut raw: Vec<char> = vec![];
@@ -346,12 +362,15 @@ pub fn render(keys: &[char], o: &Opts) -> String {
     let mut seen = true;
     // A tone undo (index in `raw`, key) that the next key may confirm.
     let mut pending: Option<(usize, char)> = None;
+    // A key was typed twice to take its mark off.
+    let mut undone = false;
     for &k in keys {
         let lk = k.to_ascii_lowercase();
         let did = apply(&mut w, k, o, seen);
         raw.push(k);
         match did {
             Did::Undo => {
+                undone = true;
                 if o.method == Method::Telex && matches!(lk, 's' | 'f' | 'r' | 'x' | 'j') {
                     // English doubles these letters (issue, error, offset): keep both keys
                     // unless the same key comes once more ("asss" → "ass").
@@ -382,11 +401,13 @@ pub fn render(keys: &[char], o: &Opts) -> String {
     if !seen {
         // "www" typed blind stays "www".
         if keys.len() >= 3 && keys.iter().all(|k| k.eq_ignore_ascii_case(&'w')) {
-            return keys.iter().collect();
+            return (keys.iter().collect(), false);
         }
-        return raw.iter().collect();
+        return (raw.iter().collect(), false);
     }
-    w.text(o.modern)
+    // Consonants only ("đ" for đồng) are left alone: no word to judge yet.
+    let restore = o.spell && o.restore && changed && !undone && w.has_vowel() && !check(&w.plain(), w.tone, true, true);
+    (w.text(o.modern), restore)
 }
 
 fn lit(w: &mut Word, k: char) {
@@ -525,8 +546,10 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
                 return Did::Change;
             }
         }
-        // Telex: w on its own is ư.
-        if o.method == Method::Telex && s >= e {
+        // Telex: w on its own is ư, also right after "gi" whose i belongs to the consonant
+        // ("giwx" is giữ, "giwax" giữa).
+        let gi = w.ls.len() == 2 && w.ls[0].c == 'g' && w.ls[1].c == 'i' && w.ls[1].m == Mark::None;
+        if o.method == Method::Telex && (s >= e || gi) {
             let mut c = w.clone();
             c.ls.push(L { c: 'u', up: k.is_uppercase(), m: Mark::Horn, w: true });
             if ok(&c) {
@@ -568,6 +591,9 @@ pub struct Typer {
     /// The word on screen can no longer be built from keys (an English word after a Backspace):
     /// letters go through as they are until the word ends.
     frozen: bool,
+    /// A Backspace changed the word: its keys may not be the ones typed any more, so it is not
+    /// restored when it ends.
+    edited: bool,
 }
 
 /// What to do on screen: delete `back` characters, then type `text`.
@@ -582,6 +608,17 @@ impl Typer {
         self.keys.clear();
         self.shown.clear();
         self.frozen = false;
+        self.edited = false;
+    }
+
+    /// The word ends here (Space, punctuation): the edit that puts back the keys as typed when
+    /// what is shown is not a Vietnamese word (see `restore_word`). The caller then resets.
+    pub fn finish(&self, o: &Opts) -> Option<Edit> {
+        if self.frozen || self.edited || self.keys.is_empty() {
+            return None;
+        }
+        let raw = restore_word(&self.keys, o)?;
+        (raw != self.shown).then(|| diff(&self.shown, &raw))
     }
 
     pub fn shown(&self) -> &str {
@@ -628,6 +665,7 @@ impl Typer {
             self.shown = left;
             return;
         }
+        self.edited = true;
         let mut keys = self.keys.clone();
         while keys.pop().is_some() {
             if render(&keys, o) == left {
@@ -899,12 +937,24 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
             continue;
         }
         // A digit glues ("ko1", "vn2024" are names or codes, not abbreviations).
+        let mut expanded = false;
         if !glued && !c.is_ascii_digit() {
             if let Some(text) = expand_word(ty.shown(), capped, &expand) {
                 for _ in 0..ty.shown().chars().count() {
                     out.pop();
                 }
                 out.push_str(&text);
+                expanded = true;
+            }
+        }
+        // A word that is not Vietnamese goes back to its keys. A digit does not end the word for
+        // the hook, so it does not restore one either.
+        if !expanded && !c.is_ascii_digit() {
+            if let Some(e) = ty.finish(o) {
+                for _ in 0..e.back {
+                    out.pop();
+                }
+                out.push_str(&e.text);
             }
         }
         glued = !c.is_whitespace();
@@ -1096,10 +1146,18 @@ pub fn from_viqr(s: &str) -> String {
     out
 }
 
+/// Each word with a capital first letter. An apostrophe between letters stays inside its word
+/// ("it's" → "It's", not "It'S").
 pub fn title_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut start = true;
-    for c in s.chars() {
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let inner = matches!(c, '\'' | '’') && i > 0 && chars[i - 1].is_alphabetic() && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
+        if inner {
+            out.push(c);
+            continue;
+        }
         if c.is_alphabetic() {
             if start {
                 out.extend(c.to_uppercase());
@@ -1779,7 +1837,7 @@ mod tests {
             let abc: Vec<char> = alphabet.chars().collect();
             let mut rng = Lcg(20240607);
             for round in 0..4000 {
-                let o = Opts { method: m, modern: round % 2 == 0, spell: round % 5 != 0, auto_cap: false };
+                let o = Opts { method: m, modern: round % 2 == 0, spell: round % 5 != 0, auto_cap: false, restore: true };
                 let mut ty = Typer::default();
                 let mut screen = String::new();
                 let mut typed = String::new();
@@ -2176,5 +2234,172 @@ mod tests {
         }
         assert_eq!(strip_marks(nfd), "Viet Nam dep qua, nguoi an: ac");
         assert_eq!(to_viqr("Vie\u{323}\u{302}t"), "Vie^.t");
+    }
+
+    fn restored(keys: &str, o: &Opts) -> Option<String> {
+        restore_word(&keys.chars().collect::<Vec<_>>(), o)
+    }
+
+    #[test]
+    fn real_words_are_never_restored() {
+        // Every syllable, in every key order, capitalised and in capitals, both methods and both
+        // tone styles: the word stays as Vietnamese when it ends.
+        let mut bad = vec![];
+        for syl in SYLLABLES.split_whitespace() {
+            for m in [Method::Telex, Method::Vni] {
+                for modern in [true, false] {
+                    let o = Opts { method: m, modern, ..Default::default() };
+                    for keys in orders(syl, m) {
+                        for k in [keys.clone(), title_case(&keys), keys.to_uppercase()] {
+                            if let Some(r) = restored(&k, &o) {
+                                bad.push(format!("{m:?} {k} ({syl}) -> {r}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} restored:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    #[test]
+    fn words_that_are_not_vietnamese_go_back_to_their_keys() {
+        let o = Opts::default();
+        for (k, shown) in [("keep", "kêp"), ("two", "tưo"), ("aw", "ă"), ("Keep", "Kêp"), ("TWO", "TƯO"), ("deep", "dêp"), ("vieet", "viêt"), ("tooc", "tôc")] {
+            assert_eq!(t(k), shown, "shown for {k}");
+            assert_eq!(restored(k, &o).as_deref(), Some(k), "restored {k}");
+        }
+        // Not restored: Vietnamese words, words shown as typed, undos made on purpose, and
+        // consonants only ("100đ").
+        for k in ["vieetj", "tooi", "class", "aaa", "ass", "pass", "iss", "dd", "DD", "ww", "w", "ow", "tw", "ddi", "nguwowif", "gi", "xin", "a"] {
+            assert_eq!(restored(k, &o), None, "keys {k}");
+        }
+        // VNI too.
+        let v = Opts { method: Method::Vni, ..Default::default() };
+        assert_eq!(restored("a8", &v).as_deref(), Some("a8"));
+        assert_eq!(restored("vie6t", &v).as_deref(), Some("vie6t"));
+        assert_eq!(restored("vie6t5", &v), None);
+        assert_eq!(restored("d9", &v), None);
+        assert_eq!(restored("a11", &v), None);
+        // Only with the spelling check and the option on.
+        for o in [Opts { restore: false, ..Default::default() }, Opts { spell: false, ..Default::default() }] {
+            assert_eq!(restored("keep", &o), None);
+        }
+    }
+
+    #[test]
+    fn the_typer_restores_when_the_word_ends() {
+        let o = Opts::default();
+        let mut s = Screen::new(o);
+        assert_eq!(s.keys("keep"), "kêp");
+        assert_eq!(s.ty.finish(&o), Some(Edit { back: 2, text: "eep".into() }));
+        // A Vietnamese word, or nothing typed: nothing to do.
+        let mut s = Screen::new(o);
+        s.keys("vieejt");
+        assert_eq!(s.ty.finish(&o), None);
+        assert_eq!(Typer::default().finish(&o), None);
+        // After a Backspace the keys are not the ones typed: left alone.
+        let mut s = Screen::new(o);
+        assert_eq!(s.keys("keep<p"), "kêp");
+        assert_eq!(s.ty.finish(&o), None);
+        // A word too long to be one goes through as typed already.
+        let mut s = Screen::new(o);
+        s.keys(&"keep".repeat(7));
+        assert_eq!(s.ty.finish(&o), None);
+        // A new word after reset is judged again.
+        s.ty.reset();
+        s.text.clear();
+        s.keys("two");
+        assert_eq!(s.ty.finish(&o), Some(Edit { back: 2, text: "wo".into() }));
+    }
+
+    #[test]
+    fn the_simulation_restores_at_the_end_of_a_word() {
+        let o = Opts::default();
+        let none = |_: &str| None;
+        assert_eq!(simulate("keep two vieejt, deep.", &o, none), "keep two việt, deep.");
+        // The word still being typed is not restored yet, and a digit does not end it.
+        assert_eq!(simulate("keep", &o, none), "kêp");
+        assert_eq!(simulate("aw1 ", &o, none), "ă1 ");
+        // "100dd" keeps its đ.
+        assert_eq!(simulate("100dd ", &o, none), "100đ ");
+        // An abbreviation wins over the restore.
+        let l = vec![("kêp".to_string(), "kê phiếu".to_string())];
+        assert_eq!(simulate("keep ", &o, |w| expand_abbrev(w, &l, false)), "kê phiếu ");
+        // Off: the word stays as typed by the engine.
+        assert_eq!(simulate("keep ", &Opts { restore: false, ..o }, none), "kêp ");
+    }
+
+    #[test]
+    fn w_after_gi_is_u_with_horn() {
+        all_typed(Opts::default(), &[("giw", "giư"), ("giwx", "giữ"), ("giwax", "giữa"), ("Giwx", "Giữ"), ("GIWX", "GIỮ"), ("giwowngf", "giường"), ("giwr", "giử"), ("giwf", "giừ")]);
+        // Not after other vowels, and not after a gi that is already more than gi.
+        all_typed(Opts::default(), &[("iw", "iw"), ("giaw", "giă"), ("gin", "gin")]);
+    }
+
+    #[test]
+    fn title_case_keeps_apostrophes_inside_words() {
+        assert_eq!(title_case("it's rock'n'roll"), "It's Rock'n'roll");
+        assert_eq!(title_case("don’t stop"), "Don’t Stop");
+        assert_eq!(title_case("'quoted' words"), "'Quoted' Words");
+        assert_eq!(title_case("a ' b"), "A ' B");
+        assert_eq!(title_case(""), "");
+    }
+
+    #[test]
+    fn tone_moves_as_the_word_grows() {
+        // The tone is typed early and moves to its place as letters come.
+        all_typed(
+            Opts::default(),
+            &[
+                ("hoaf", "hoà"),
+                ("hoafn", "hoàn"),
+                ("hoafng", "hoàng"),
+                ("thuyf", "thuỳ"),
+                ("tuas", "túa"),
+                ("tuaasn", "tuấn"),
+                ("thuyfnh", "thuỳnh"),
+                ("mias", "mía"),
+                ("ngoais", "ngoái"),
+                ("khuyur", "khuỷu"),
+                ("ngoeoj", "ngoẹo"),
+            ],
+        );
+        let classic = Opts { modern: false, ..Default::default() };
+        all_typed(classic, &[("hoaf", "hòa"), ("hoafn", "hoàn"), ("oaf", "òa"), ("uyr", "ủy"), ("Huyfnh", "Huỳnh"), ("Thuyr", "Thủy"), ("KHOER", "KHỎE")]);
+        all_typed(Opts::default(), &[("oaf", "oà"), ("uyr", "uỷ"), ("OAF", "OÀ")]);
+    }
+
+    #[test]
+    fn odd_keys_do_not_break_the_word() {
+        let o = Opts::default();
+        // Tone and mark keys with no vowel yet are letters.
+        for (k, want) in [("s", "s"), ("f", "f"), ("j", "j"), ("z", "z"), ("dz", "dz"), ("ddz", "ddz"), ("x", "x"), ("tr", "tr")] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        // z with no tone does nothing but type itself.
+        assert_eq!(t("az"), "az");
+        // A tone, z, then the tone again: one tone.
+        assert_eq!(t("aszs"), "á");
+        // VNI: digits with no vowel, and 0 with no tone, are digits.
+        for (k, want) in [("1", "1"), ("0", "0"), ("a0", "a0"), ("x1", "x1"), ("9", "9"), ("d9d9", "d9d9")] {
+            assert_eq!(vni(k), want, "vni keys {k}");
+        }
+        // Long runs of the same key never panic and stay as typed past the undo.
+        for k in ["ssssssss", "aaaaaaaa", "wwwwwwww", "dddddddd", "jjjjjjjj"] {
+            let got = run(k, &o);
+            assert!(got.chars().count() >= k.len() - 1, "{k} -> {got}");
+        }
+        // Non-ASCII keys (other layouts) are kept as letters.
+        assert_eq!(t("ñas"), "ñas");
+    }
+
+    #[test]
+    fn uppercase_follows_each_key() {
+        all_typed(
+            Opts::default(),
+            &[("DDi", "Đi"), ("dDi", "đi"), ("ddI", "đI"), ("VIEETJ", "VIỆT"), ("VieeJt", "Việt"), ("UWOWNG", "ƯƠNG"), ("NGHIEENG", "NGHIÊNG"), ("QUAS", "QUÁ"), ("GIAF", "GIÀ"), ("Aw", "Ă"), ("aW", "ă")],
+        );
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("VIE65T", "VIỆT"), ("D9I", "ĐI"), ("U7O7NG", "ƯƠNG"), ("A8", "Ă")]);
     }
 }
