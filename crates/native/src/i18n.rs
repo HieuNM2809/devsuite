@@ -8074,6 +8074,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chưa tải được dữ liệu của bảng", "The table's data is not loaded"),
             ("{n_tabs} tab đang mở của kết nối này sẽ đóng, kể cả nội dung truy vấn và thay đổi chưa lưu trong đó.", "{n_tabs} open tabs of this connection will close, with their query text and unsaved changes."),
             ("Mỗi thuật toán một dòng, kèm tên tệp nếu có. Ctrl+Shift+C chỉ chép SHA-256, hoặc hash đang khớp.", "One line per algorithm, under the file name when there is one. Ctrl+Shift+C copies only SHA-256, or the hash that matched."),
+            ("Alt+Shift+↑ / Alt+Shift+↓: nhân đôi các dòng đang chọn", "Alt+Shift+↑ / Alt+Shift+↓: duplicate the selected lines"),
+            ("Ctrl+Enter: đánh dấu xong / chưa xong các việc đang chọn", "Ctrl+Enter: mark the selected tasks done / not done"),
+            ("Enter sau ``` mở khối mã: tự thêm ``` đóng khối", "Enter after an opening ```: adds the closing ``` automatically"),
         ])
     })
 }
