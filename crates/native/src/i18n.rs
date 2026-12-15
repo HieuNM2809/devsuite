@@ -8197,6 +8197,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("“{k}” đã có: “{old}”. Bấm Thêm lần nữa để thay nội dung.", "“{k}” already exists: “{old}”. Press Add again to replace its text."),
             ("Bỏ loại trừ {a}", "Stop leaving out {a}"),
             ("Loại trừ {a}: bộ gõ không can thiệp vào ứng dụng này", "Leave out {a}: the input method will not touch this app"),
+            ("Nhập một biểu thức trước", "Enter an expression first"),
+            ("Sửa lỗi trong biểu thức trước", "Fix the error in the expression first"),
+            ("Dạng ký tự", "As text"),
+            ("Các byte của word theo ASCII, byte cao trước (· là byte không in được), và ký tự Unicode có mã bằng giá trị này", "The word's bytes as ASCII, high byte first (· is a non-printable byte), and the Unicode character with this value as its code point"),
+            ("Sao chép cả lịch sử (mỗi dòng: biểu thức = kết quả)", "Copy the whole history (one line each: expression = result)"),
+            ("Đã sao chép {} dòng lịch sử", "Copied {} history lines"),
         ])
     })
 }
