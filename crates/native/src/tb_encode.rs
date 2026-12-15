@@ -2363,16 +2363,20 @@ impl State {
     fn pane(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, height: f32, buttons: impl FnOnce(&mut egui::Ui), body: impl FnOnce(&mut egui::Ui, f32)) {
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(30.0);
-                ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0));
-                if !info.is_empty() {
-                    ui.label(RichText::new(info).size(11.5).color(p.fg3));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+            // Top-down whatever the caller's layout: the wide view puts the two panes in a row,
+            // and a row layout here would put the body beside the header instead of under it.
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0));
+                    if !info.is_empty() {
+                        ui.label(RichText::new(info).size(11.5).color(p.fg3));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+                });
+                ui.add_space(4.0);
+                body(ui, (height - 62.0).max(60.0));
             });
-            ui.add_space(4.0);
-            body(ui, (height - 62.0).max(60.0));
         });
     }
 
