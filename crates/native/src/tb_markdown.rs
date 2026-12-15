@@ -358,10 +358,22 @@ pub fn toc_markdown(heads: &[Heading]) -> String {
         }
         let depth = open.len();
         open.push(h.level);
-        let title = h.title.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
-        out.push_str(&format!("{}- [{title}](#{})\n", "  ".repeat(depth), h.slug));
+        out.push_str(&format!("{}- {}\n", "  ".repeat(depth), heading_link(h)));
     }
     out.trim_end().to_string()
+}
+
+/// `[title](#slug)`: a Markdown link to a heading. The title is plain text, so the Markdown marks
+/// in it (`*`, `_`, backticks, `<`…) are escaped and the link reads as the heading does.
+pub fn heading_link(h: &Heading) -> String {
+    let title: String = h.title.chars().fold(String::new(), |mut s, c| {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '~') {
+            s.push('\\');
+        }
+        s.push(c);
+        s
+    });
+    format!("[{title}](#{})", h.slug)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3015,7 +3027,8 @@ impl State {
                 None => kit::toast(ctx, kit::Kind::Info, t("Không tìm thấy việc này trong văn bản")),
             }
         } else if let Some(crate::preview::Click::Link(url)) = env.click {
-            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
                 ctx.open_url(egui::OpenUrl::new_tab(&url));
             } else if is_markdown_path(Path::new(&url)) && Path::new(&url).is_absolute() && Path::new(&url).is_file() {
                 // Absolute only: a relative link in an unsaved document would be looked up in the
@@ -3069,6 +3082,15 @@ impl State {
                 if resp.clicked() {
                     go = Some(i);
                 }
+                // Right click: a link to this heading, to paste elsewhere in the document.
+                resp.context_menu(|ui| {
+                    let link = heading_link(h);
+                    if ui.button(t("Sao chép liên kết tới tiêu đề")).on_hover_text(&link).clicked() {
+                        ctx.copy_text(link);
+                        kit::toast(ctx, kit::Kind::Info, t("Đã sao chép liên kết tới tiêu đề"));
+                        ui.close();
+                    }
+                });
             }
         });
         if let Some(i) = go {
@@ -3828,6 +3850,12 @@ mod tests {
         // The links reach the headings: the list parses as links to #anchors.
         let e = insert_block("# A\n", (4, 4), &toc_markdown(&headings("# A\n")), "");
         assert!(e.text.contains("- [A](#a)"));
+        // Marks in a title stay text in the link.
+        let hs = headings("# Dùng `*` và snake_case\n");
+        let toc = toc_markdown(&hs);
+        assert_eq!(toc, "- [Dùng \\* và snake\\_case](#dùng--và-snake_case)");
+        let shown: String = Parser::new_ext(&toc, md_options()).filter_map(|e| if let Event::Text(s) = e { Some(s.to_string()) } else { None }).collect();
+        assert_eq!(shown, hs[0].title);
     }
 
     #[test]
