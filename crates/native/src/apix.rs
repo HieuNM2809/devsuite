@@ -84,7 +84,12 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if text.is_empty() {
         return Err(tr("Không có gì để nhập").into());
     }
-    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".har").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
+    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".har").trim_end_matches(".http").trim_end_matches(".rest").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
+    let ext = file_name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
+    // A VS Code REST Client / JetBrains HTTP Client file.
+    if ext == "http" || ext == "rest" {
+        return http_file(text, stem).map(Imported::Collection);
+    }
     let j: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(je) => {
@@ -95,6 +100,8 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
             }
             match yaml(text) {
                 Ok(v) if v.is_object() => v,
+                // `.http` text saved under another name (or pasted).
+                _ if looks_like_http(text) => return http_file(text, stem).map(Imported::Collection),
                 _ => return Err(tf(format!("Không phải JSON hay YAML mà Relay đọc được ({je})"))),
             }
         }
@@ -206,6 +213,186 @@ fn closes_dq(s: &str) -> bool {
         }
     }
     false
+}
+
+const HTTP_METHODS: [&str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"];
+
+/// The method and URL of a `.http` request line (`METHOD URL [HTTP/1.1]`, or with `bare` a URL
+/// alone, which is a GET); None for any other line.
+fn http_request_line(line: &str, bare: bool) -> Option<(String, String)> {
+    let l = line.trim();
+    let (first, rest) = l.split_once(char::is_whitespace).map_or((l, ""), |(a, b)| (a, b.trim()));
+    let (method, url) = if HTTP_METHODS.contains(&first) {
+        (first, rest)
+    } else {
+        let lower = l.to_ascii_lowercase();
+        if !(bare && (lower.starts_with("http://") || lower.starts_with("https://") || l.starts_with("{{"))) {
+            return None;
+        }
+        ("GET", l)
+    };
+    let url = match url.rsplit_once(char::is_whitespace) {
+        Some((u, v)) if v.starts_with("HTTP/") => u.trim_end(),
+        _ => url,
+    };
+    (!url.is_empty()).then(|| (method.to_string(), url.to_string()))
+}
+
+/// Whether text that is neither JSON, `.env` nor a YAML document reads as a `.http` file: its
+/// first line that is not blank or a comment is `###`, an `@name = value` variable or
+/// `METHOD URL`.
+fn looks_like_http(text: &str) -> bool {
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if l.starts_with("###") {
+            return true;
+        }
+        if l.starts_with('#') || l.starts_with("//") {
+            continue;
+        }
+        return l.strip_prefix('@').is_some_and(|v| v.split_once('=').is_some_and(|(k, _)| !k.trim().is_empty())) || http_request_line(l, false).is_some();
+    }
+    false
+}
+
+/// A VS Code REST Client / JetBrains HTTP Client file: requests between `###` lines (the text
+/// after `###`, or a `# @name x` comment, names them), `@name = value` file variables as the
+/// collection's variables, query lines continued with `?` / `&`, headers, then the body after a
+/// blank line. JetBrains response handlers (`> {% … %}`, `>> file`) are left out.
+fn http_file(text: &str, stem: &str) -> Result<Value, String> {
+    let mut c = collection(if stem.trim().is_empty() { "HTTP file" } else { stem });
+    let mut vars: Vec<Value> = vec![];
+    let mut items: Vec<Value> = vec![];
+    // Blocks of (line number, line), each with the title its `###` line gave.
+    let mut blocks: Vec<(String, Vec<(usize, &str)>)> = vec![(String::new(), vec![])];
+    for (n, line) in text.lines().enumerate() {
+        if let Some(rest) = line.trim_start().strip_prefix("###") {
+            blocks.push((rest.trim().to_string(), vec![]));
+        } else if let Some(b) = blocks.last_mut() {
+            b.1.push((n + 1, line));
+        }
+    }
+    for (title, lines) in blocks {
+        if items.len() >= HAR_MAX {
+            break;
+        }
+        let mut name = title;
+        let mut i = 0;
+        let mut found = None;
+        // Before the request line: blank lines, comments and file variables.
+        while i < lines.len() {
+            let (n, raw) = lines[i];
+            let l = raw.trim();
+            i += 1;
+            if l.is_empty() {
+                continue;
+            }
+            if let Some(cm) = l.strip_prefix('#').or_else(|| l.strip_prefix("//")) {
+                if let Some(v) = cm.trim().strip_prefix("@name") {
+                    let v = v.trim().trim_start_matches('=').trim();
+                    if !v.is_empty() {
+                        name = v.to_string();
+                    }
+                }
+                continue;
+            }
+            if let Some(v) = l.strip_prefix('@') {
+                if let Some((k, val)) = v.split_once('=').filter(|(k, _)| !k.trim().is_empty()) {
+                    let k = k.trim();
+                    vars.retain(|x| x["key"] != k);
+                    vars.push(kv(k, val.trim(), "", true));
+                    continue;
+                }
+            }
+            match http_request_line(l, true) {
+                Some(rl) => found = Some(rl),
+                None => return Err(tf(format!("Dòng {n}: cần một request (METHOD URL), một biến @tên = giá trị hoặc ###"))),
+            }
+            break;
+        }
+        let Some((method, mut url)) = found else { continue };
+        // The query may go on over the next lines.
+        while let Some(t) = lines.get(i).map(|x| x.1.trim()).filter(|t| t.starts_with('?') || t.starts_with('&')) {
+            url.push_str(t);
+            i += 1;
+        }
+        // The HTTP version may close the last query line instead.
+        if let Some((u, _)) = url.rsplit_once(char::is_whitespace).filter(|(_, v)| v.starts_with("HTTP/")) {
+            url = u.trim_end().to_string();
+        }
+        let mut headers = vec![];
+        let mut ct = String::new();
+        while let Some(&(_, raw)) = lines.get(i) {
+            let t = raw.trim();
+            if t.is_empty() {
+                i += 1;
+                break;
+            }
+            if t.starts_with('#') || t.starts_with("//") {
+                i += 1;
+                continue;
+            }
+            // A line that is not `Name: value` starts the body.
+            let Some((k, v)) = t.split_once(':').filter(|(k, _)| !k.trim().is_empty() && k.trim().chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) else { break };
+            let (k, v) = (k.trim(), v.trim());
+            if k.eq_ignore_ascii_case("content-type") {
+                ct = v.to_ascii_lowercase();
+            }
+            headers.push(kv(k, v, "", true));
+            i += 1;
+        }
+        let mut body: Vec<&str> = vec![];
+        let mut script = false;
+        for &(_, l) in &lines[i.min(lines.len())..] {
+            let t = l.trim_start();
+            if script {
+                script = !t.contains("%}");
+                continue;
+            }
+            if let Some(s) = t.strip_prefix("> {%") {
+                script = !s.contains("%}");
+                continue;
+            }
+            // `>> out.json`, `<> previous.json` and a `> handler.js` file.
+            if t.starts_with(">>") || t.starts_with("<>") || t.strip_prefix("> ").is_some_and(|f| f.trim_end().to_ascii_lowercase().ends_with(".js")) {
+                continue;
+            }
+            body.push(l);
+        }
+        while body.last().is_some_and(|l| l.trim().is_empty()) {
+            body.pop();
+        }
+        while body.first().is_some_and(|l| l.trim().is_empty()) {
+            body.remove(0);
+        }
+        let name = if name.is_empty() { har_name(&method, &url) } else { name };
+        let mut r = request(&name, &method, &url);
+        r["params"] = Value::Array(query_rows(&url));
+        r["pathVars"] = Value::Array(path_vars(&url, &[]));
+        r["headers"] = Value::Array(headers);
+        if !body.is_empty() {
+            let text = body.join("\n");
+            if ct.contains("x-www-form-urlencoded") {
+                // REST Client lets a form run over lines that start with `&`.
+                let flat: String = body.iter().map(|l| l.trim()).collect();
+                r["body"]["mode"] = json!("urlencoded");
+                r["body"]["urlencoded"] = Value::Array(flat.split('&').filter(|s| !s.is_empty()).map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    kv(k, v, "", true)
+                }).collect());
+            } else {
+                r["body"]["mode"] = json!("raw");
+                r["body"]["rawLang"] = json!(if ct.contains("json") || (ct.is_empty() && text.trim_start().starts_with(['{', '['])) { "json" } else if ct.contains("xml") { "xml" } else if ct.contains("html") { "html" } else { "text" });
+                r["body"]["raw"] = json!(text);
+            }
+        }
+        items.push(r);
+    }
+    if items.is_empty() {
+        return Err(tr("Tệp .http không có request nào để nhập").into());
+    }
+    c["variables"] = Value::Array(vars);
+    c["items"] = Value::Array(items);
+    Ok(c)
 }
 
 /// Browser-only HAR entries that are not API calls (Chrome and Edge mark each entry's type).
@@ -782,8 +969,17 @@ pub fn export_postman(node: &Value) -> (Value, usize) {
 /// A file name for an export: the name without characters Windows refuses, never empty.
 pub fn export_file_name(name: &str) -> String {
     let clean: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
-    let clean = clean.trim().trim_end_matches('.').trim();
-    format!("{}.postman_collection.json", if clean.is_empty() { "collection" } else { clean })
+    // Kept short: the whole path must stay under Windows' length limit.
+    let clean: String = clean.trim().chars().take(120).collect();
+    let clean = clean.trim_end_matches(['.', ' ']).trim();
+    // CON, NUL, COM1… are devices on Windows, with any extension.
+    let device = clean.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.as_bytes()[3].is_ascii_digit());
+    match (clean.is_empty(), reserved) {
+        (true, _) => "collection.postman_collection.json".into(),
+        (false, true) => format!("_{clean}.postman_collection.json"),
+        _ => format!("{clean}.postman_collection.json"),
+    }
 }
 
 const METHODS: [&str; 8] = ["get", "post", "put", "patch", "delete", "head", "options", "trace"];
@@ -803,12 +999,23 @@ fn deref<'a>(spec: &'a Value, v: &'a Value) -> &'a Value {
     v
 }
 
+/// Most schema nodes one example is built from: in a big spec whose objects refer to other wide
+/// objects, the depth limit alone still lets an example grow to millions of values (the import
+/// would hang).
+const EXAMPLE_NODES: usize = 4000;
+
 /// An example value built from a JSON schema.
 fn example(spec: &Value, schema: &Value, depth: usize) -> Value {
+    let mut left = EXAMPLE_NODES;
+    example_in(spec, schema, depth, &mut left)
+}
+
+fn example_in(spec: &Value, schema: &Value, depth: usize, left: &mut usize) -> Value {
     let s = deref(spec, schema);
-    if depth > 6 {
+    if depth > 6 || *left == 0 {
         return Value::Null;
     }
+    *left -= 1;
     if !s["example"].is_null() {
         return s["example"].clone();
     }
@@ -826,14 +1033,14 @@ fn example(spec: &Value, schema: &Value, depth: usize) -> Value {
             if k == "allOf" {
                 let mut out = Map::new();
                 for p in parts {
-                    if let Value::Object(o) = example(spec, p, depth + 1) {
+                    if let Value::Object(o) = example_in(spec, p, depth + 1, left) {
                         out.extend(o);
                     }
                 }
                 return Value::Object(out);
             }
             if let Some(first) = parts.first() {
-                return example(spec, first, depth + 1);
+                return example_in(spec, first, depth + 1, left);
             }
         }
     }
@@ -849,12 +1056,12 @@ fn example(spec: &Value, schema: &Value, depth: usize) -> Value {
             let mut out = Map::new();
             if let Some(props) = s["properties"].as_object() {
                 for (k, v) in props {
-                    out.insert(k.clone(), example(spec, v, depth + 1));
+                    out.insert(k.clone(), example_in(spec, v, depth + 1, left));
                 }
             }
             Value::Object(out)
         }
-        "array" => json!([example(spec, &s["items"], depth + 1)]),
+        "array" => json!([example_in(spec, &s["items"], depth + 1, left)]),
         "integer" => json!(0),
         "number" => json!(0.0),
         "boolean" => json!(true),
@@ -895,31 +1102,24 @@ fn openapi(spec: &Value) -> Value {
     let mut c = collection(title);
     c["description"] = json!(desc_of(&spec["info"]["description"]));
     let mut vars = vec![kv("baseUrl", &server_url(spec), "", true)];
-    // A bearer or API-key scheme becomes the collection's auth, with a variable to fill in.
-    let schemes = spec["components"]["securitySchemes"].as_object().or_else(|| spec["securityDefinitions"].as_object());
-    if let Some(schemes) = schemes {
-        for (_, s) in schemes {
-            let s = deref(spec, s);
-            let ty = s["type"].as_str().unwrap_or("");
-            if (ty == "http" && s["scheme"].as_str().is_some_and(|x| x.eq_ignore_ascii_case("bearer"))) || ty == "oauth2" || ty == "openIdConnect" {
-                c["auth"] = json!({ "type": "bearer", "bearer": { "token": "{{token}}" } });
-                vars.push(kv("token", "", "", true));
-                break;
-            }
-            if ty == "http" && s["scheme"].as_str().is_some_and(|x| x.eq_ignore_ascii_case("basic")) || ty == "basic" {
-                c["auth"] = json!({ "type": "basic", "basic": { "username": "{{username}}", "password": "{{password}}" } });
-                vars.push(kv("username", "", "", true));
-                vars.push(kv("password", "", "", true));
-                break;
-            }
-            if ty == "apiKey" {
-                c["auth"] = json!({ "type": "apikey", "apikey": { "key": s["name"].as_str().unwrap_or("X-API-Key"), "value": "{{apiKey}}", "in": if s["in"] == "query" { "query" } else { "header" } } });
-                vars.push(kv("apiKey", "", "", true));
-                break;
-            }
-        }
+    // Security schemes Relay can send, in the file's order: (name, auth, variables to fill in).
+    let schemes: Vec<(String, Value, &[&str])> = spec["components"]["securitySchemes"]
+        .as_object()
+        .or_else(|| spec["securityDefinitions"].as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, s)| scheme_auth(deref(spec, s)).map(|(a, v)| (name.clone(), a, v)))
+        .collect();
+    let mut used: Vec<usize> = vec![];
+    // The spec's own `security`, else (as before) the first scheme Relay can send.
+    let top = match security_choice(&spec["security"], &schemes) {
+        Some(choice) => choice,
+        None => (!schemes.is_empty()).then_some(0),
+    };
+    if let Some(i) = top {
+        c["auth"] = schemes[i].1.clone();
+        used.push(i);
     }
-    c["variables"] = Value::Array(vars);
     let mut folders: Vec<(String, Value)> = vec![];
     let mut loose = vec![];
     let consumes_form = spec["consumes"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s.contains("form"))));
@@ -932,6 +1132,18 @@ fn openapi(spec: &Value) -> Value {
             let name = op["summary"].as_str().or(op["operationId"].as_str()).map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} {path}", m.to_uppercase()));
             let mut r = request(&name, &m.to_uppercase(), &url);
             r["description"] = json!(op["description"].as_str().unwrap_or(""));
+            // An operation's own `security`: `[]` (or `[{}]`) is a public endpoint, another
+            // scheme than the collection's is set on the request.
+            match security_choice(&op["security"], &schemes) {
+                Some(None) if top.is_some() => r["auth"] = json!({ "type": "none" }),
+                Some(Some(i)) if Some(i) != top => {
+                    r["auth"] = schemes[i].1.clone();
+                    if !used.contains(&i) {
+                        used.push(i);
+                    }
+                }
+                _ => {}
+            }
             let mut params: Vec<Value> = shared.clone();
             for p in op["parameters"].as_array().into_iter().flatten() {
                 let pd = deref(spec, p);
@@ -1032,7 +1244,43 @@ fn openapi(spec: &Value) -> Value {
     let mut items: Vec<Value> = folders.into_iter().map(|(_, f)| f).collect();
     items.extend(loose);
     c["items"] = Value::Array(items);
+    for i in used {
+        for v in schemes[i].2 {
+            if !vars.iter().any(|x| x["key"] == *v) {
+                vars.push(kv(v, "", "", true));
+            }
+        }
+    }
+    c["variables"] = Value::Array(vars);
     c
+}
+
+/// A security scheme as Relay's auth, with the variables it refers to; None for kinds Relay has
+/// no form for (mutual TLS, digest…).
+fn scheme_auth(s: &Value) -> Option<(Value, &'static [&'static str])> {
+    let ty = s["type"].as_str().unwrap_or("");
+    let scheme = |w: &str| ty == "http" && s["scheme"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(w));
+    if scheme("bearer") || ty == "oauth2" || ty == "openIdConnect" {
+        return Some((json!({ "type": "bearer", "bearer": { "token": "{{token}}" } }), &["token"]));
+    }
+    if scheme("basic") || ty == "basic" {
+        return Some((json!({ "type": "basic", "basic": { "username": "{{username}}", "password": "{{password}}" } }), &["username", "password"]));
+    }
+    if ty == "apiKey" {
+        let auth = json!({ "type": "apikey", "apikey": { "key": s["name"].as_str().unwrap_or("X-API-Key"), "value": "{{apiKey}}", "in": if s["in"] == "query" { "query" } else { "header" } } });
+        return Some((auth, &["apiKey"]));
+    }
+    None
+}
+
+/// What a `security` list asks for: None when there is no list (or it names only schemes Relay
+/// cannot send), Some(None) for no auth (`[]` or `[{}]`), else the first scheme Relay can send.
+fn security_choice(sec: &Value, schemes: &[(String, Value, &[&str])]) -> Option<Option<usize>> {
+    let list = sec.as_array()?;
+    if list.iter().all(|e| e.as_object().is_none_or(|o| o.is_empty())) {
+        return Some(None);
+    }
+    list.iter().flat_map(|e| e.as_object().into_iter().flat_map(|o| o.keys())).find_map(|k| schemes.iter().position(|s| s.0 == *k)).map(Some)
 }
 
 /// `/users/{id}` → `/users/:id`.
@@ -2099,8 +2347,13 @@ impl Live {
                 d2.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            // Counted before it is sent: `poll` may take it at once.
             w2.fetch_add(1, Ordering::Relaxed);
-            let _ = etx.send(e);
+            // The session is gone (its tab closed): no frame for it.
+            if etx.send(e).is_err() {
+                w2.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
             // Only while the API page is on screen, and at most ~30 times a second: a busy
             // stream in the background costs no frames (the page polls when it is shown again).
             if shown {
@@ -2110,6 +2363,16 @@ impl Live {
         let task = crate::backend::spawn_task(async move {
             let emit2 = emit.clone();
             let inner = if sse { tokio::spawn(run_sse(url2, headers, emit)) } else { tokio::spawn(run_ws(url2, headers, protos, cmd_rx, emit)) };
+            // Dropping a JoinHandle does not stop its task: when this task is aborted
+            // (Disconnect, the tab closed), the stream it runs must stop too, not go on
+            // downloading in the background.
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _stop = AbortOnDrop(inner.abort_handle());
             if let Err(e) = inner.await {
                 if e.is_panic() {
                     emit2(Ev::Err(tr("Tác vụ kết nối dừng bất ngờ (lỗi thiết lập TLS?)").into()));
@@ -2141,6 +2404,11 @@ impl Live {
         while let Ok(e) = self.rx.try_recv() {
             any = true;
             self.waiting.fetch_sub(1, Ordering::Relaxed);
+            // Closed here (`close` stopped the task): what it sent while stopping is dropped,
+            // so a late "connected" cannot reopen the session.
+            if self.task.is_none() {
+                continue;
+            }
             match e {
                 Ev::Open(info) => {
                     self.state = LiveState::Open;
@@ -2170,15 +2438,25 @@ impl Live {
     }
 
     pub fn close(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Cmd::Close);
+        // What already arrived goes into the log first.
+        self.poll();
+        if self.state == LiveState::Closed {
+            self.tx = None;
+            return;
         }
-        if self.sse {
+        // An event stream, or a WebSocket still connecting (up to 20 s), has no close
+        // handshake to wait for: stop it now.
+        if self.sse || self.state == LiveState::Connecting {
+            self.tx = None;
             if let Some(t) = self.task.take() {
                 t.abort();
             }
             self.state = LiveState::Closed;
             self.note(0, tr("Đã ngắt kết nối").into(), "");
+            return;
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Cmd::Close);
         }
     }
 
@@ -2472,9 +2750,11 @@ pub fn merge_query_params(old: &[Value], url: &str) -> Vec<Value> {
     let keys: Vec<&str> = live.iter().map(|&i| old[i]["key"].as_str().unwrap_or("")).collect();
     let (n, m) = (keys.len(), pairs.len());
     // Longest common subsequence of the keys; between two matches, unmatched rows and pairs
-    // pair up in order (a renamed key).
-    let mut t = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
+    // pair up in order (a renamed key). A URL with thousands of params on both sides would
+    // need a table of hundreds of MB on every key typed: those pair up by position only.
+    let small = n.saturating_mul(m) <= 1_000_000;
+    let mut t = vec![0u32; if small { (n + 1) * (m + 1) } else { 0 }];
+    for i in (0..if small { n } else { 0 }).rev() {
         for j in (0..m).rev() {
             t[i * (m + 1) + j] = if keys[i] == pairs[j].0 { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
         }
@@ -2489,7 +2769,7 @@ pub fn merge_query_params(old: &[Value], url: &str) -> Vec<Value> {
         adds.clear();
     };
     let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
+    while small && i < n && j < m {
         if keys[i] == pairs[j].0 {
             pair_up(&mut dels, &mut adds, &mut assign);
             assign[i] = Some(j);
@@ -2969,7 +3249,7 @@ fn path_bracket(b: &[char], i: usize) -> Result<(Step, usize), String> {
         }
         return Ok((Step::Key(key), k + 1));
     }
-    let close = (j..b.len()).find(|&k| b[k] == ']').ok_or_else(|| "Expected ]".to_string())?;
+    let close = (j..b.len()).find(|&k| b[k] == ']').ok_or_else(|| tr("Thiếu dấu ]").to_string())?;
     let inner = b[j..close].iter().collect::<String>().trim().to_string();
     let step = if inner == "*" {
         Step::All
@@ -3696,7 +3976,8 @@ pub fn time_stats(ms: &[u64]) -> Option<Stats> {
     v.sort_unstable();
     let n = v.len();
     let p95 = v[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
-    Some(Stats { min: v[0], avg: (v.iter().sum::<u64>() as f64 / n as f64).round() as u64, p95, max: v[n - 1] })
+    // Summed wide: huge times must not overflow.
+    Some(Stats { min: v[0], avg: (v.iter().map(|&x| u128::from(x)).sum::<u128>() as f64 / n as f64).round() as u64, p95, max: v[n - 1] })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4773,5 +5054,123 @@ mod import_more_tests {
         let mut q = SseParser::default();
         let (ev, over) = q.feed(&vec![b'a'; SSE_LINE_MAX + 1]);
         assert!(ev.is_empty() && over);
+    }
+
+    #[test]
+    fn http_files_become_collections() {
+        let text = "@base = https://api.test\n@token = abc\n\n### List users\nGET {{base}}/users\n    ?page=2\n    &size=10 HTTP/1.1\nAccept: application/json\n\n### \n# @name create\nPOST {{base}}/users\nContent-Type: application/json\nAuthorization: Bearer {{token}}\n\n{\n  \"name\": \"Lan\"\n}\n\n> {%\n  client.global.set(\"id\", response.body.id);\n%}\n\n###\n// a comment\nPOST {{base}}/login\nContent-Type: application/x-www-form-urlencoded\n\nuser=bob\n&pw=1\n\n###\nhttps://api.test/health\n\n###\n# only a comment, no request\n";
+        let Ok(Imported::Collection(c)) = import_text(text, "api.http") else { panic!("{:?}", http_file(text, "api").err()) };
+        assert_eq!(c["name"], "api");
+        let vars: Vec<(String, String)> = c["variables"].as_array().unwrap().iter().map(|v| (text_of(&v["key"]), text_of(&v["value"]))).collect();
+        assert_eq!(vars, vec![("base".into(), "https://api.test".into()), ("token".into(), "abc".into())]);
+        let items = c["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["name"], "List users");
+        assert_eq!(items[0]["url"], "{{base}}/users?page=2&size=10");
+        assert_eq!(items[0]["params"][1]["key"], "size");
+        assert_eq!(items[0]["headers"][0]["key"], "Accept");
+        assert_eq!(items[0]["body"]["mode"], "none");
+        let create = &items[1];
+        assert_eq!((create["name"].as_str(), create["method"].as_str()), (Some("create"), Some("POST")));
+        assert_eq!(create["headers"][1]["value"], "Bearer {{token}}");
+        assert_eq!(create["body"]["rawLang"], "json");
+        assert_eq!(create["body"]["raw"], "{\n  \"name\": \"Lan\"\n}", "the response handler is left out");
+        assert_eq!(items[2]["body"]["mode"], "urlencoded");
+        assert_eq!(items[2]["body"]["urlencoded"][1]["key"], "pw");
+        assert_eq!((items[3]["method"].as_str(), items[3]["name"].as_str()), (Some("GET"), Some("GET /health")));
+        // Without the extension it is still read, when it starts like one.
+        assert!(matches!(import_text("GET https://a.test/x\nAccept: */*\n", ""), Ok(Imported::Collection(_))));
+        assert!(looks_like_http("// c\n@h = x\nGET {{h}}"));
+        assert!(!looks_like_http("hello world") && !looks_like_http("https://a.test"));
+        // Not a request: refused with its line.
+        let e = http_file("@a = 1\nhello there\n", "x").unwrap_err();
+        assert!(e.contains('2'), "{e}");
+        assert!(http_file("@a = 1\n### nothing\n", "x").is_err());
+        assert_eq!(http_request_line("DELETE /a HTTP/2", false), Some(("DELETE".into(), "/a".into())));
+        assert_eq!(http_request_line("get /a", false), None);
+    }
+
+    #[test]
+    fn openapi_security_per_operation() {
+        let spec = json!({ "openapi": "3.0.0", "info": { "title": "S" },
+            "components": { "securitySchemes": { "mtls": { "type": "mutualTLS" }, "key": { "type": "apiKey", "in": "header", "name": "X-Key" }, "jwt": { "type": "http", "scheme": "bearer" } } },
+            "security": [{ "jwt": [] }],
+            "paths": { "/a": { "get": { "summary": "Private" }, "post": { "summary": "Public", "security": [] }, "put": { "summary": "Keyed", "security": [{ "mtls": [] }, { "key": [] }] }, "patch": { "summary": "Same", "security": [{ "jwt": [] }] } } } });
+        let c = openapi(&spec);
+        assert_eq!(c["auth"]["type"], "bearer");
+        let by = |n: &str| c["items"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap()["auth"]["type"].clone();
+        assert_eq!(by("Private"), "inherit");
+        assert_eq!(by("Public"), "none");
+        assert_eq!(by("Keyed"), "apikey");
+        assert_eq!(by("Same"), "inherit");
+        let keys: Vec<String> = c["variables"].as_array().unwrap().iter().map(|v| text_of(&v["key"])).collect();
+        assert_eq!(keys, ["baseUrl", "token", "apiKey"]);
+        // `security: []` at the top: no auth on the collection.
+        let open = json!({ "openapi": "3.0.0", "info": {}, "security": [], "components": { "securitySchemes": { "jwt": { "type": "http", "scheme": "bearer" } } }, "paths": { "/x": { "get": {} } } });
+        let c = openapi(&open);
+        assert_eq!(c["auth"]["type"], "none");
+        assert_eq!(c["variables"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wide_schemas_stay_small() {
+        // 30 schemas of 30 properties, each property another schema: 30^6 values uncapped.
+        let mut schemas = Map::new();
+        for i in 0..30 {
+            let props: Map<String, Value> = (0..30).map(|k| (format!("p{k}"), json!({ "$ref": format!("#/components/schemas/S{}", (i + k) % 30) }))).collect();
+            schemas.insert(format!("S{i}"), json!({ "type": "object", "properties": props }));
+        }
+        let spec = json!({ "components": { "schemas": schemas } });
+        let t0 = std::time::Instant::now();
+        let ex = example(&spec, &json!({ "$ref": "#/components/schemas/S0" }), 0);
+        assert!(weight(&ex, usize::MAX) <= EXAMPLE_NODES * 31, "{}", weight(&ex, usize::MAX));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn export_names_avoid_windows_devices_and_long_paths() {
+        assert_eq!(export_file_name("con"), "_con.postman_collection.json");
+        assert_eq!(export_file_name("COM3"), "_COM3.postman_collection.json");
+        assert_eq!(export_file_name("nul.v2"), "_nul.v2.postman_collection.json");
+        assert_eq!(export_file_name("console"), "console.postman_collection.json");
+        assert!(export_file_name(&"đ".repeat(500)).chars().count() <= 120 + 25);
+    }
+
+    #[test]
+    fn many_query_params_and_huge_times() {
+        let old: Vec<Value> = (0..1500).map(|i| kv(&format!("k{i}"), "1", "d", true)).collect();
+        let url = format!("http://h/?{}", (0..1500).map(|i| format!("k{i}=2")).collect::<Vec<_>>().join("&"));
+        let got = merge_query_params(&old, &url);
+        assert_eq!(got.len(), 1500);
+        assert_eq!((got[7]["key"].as_str(), got[7]["value"].as_str(), got[7]["description"].as_str()), (Some("k7"), Some("2"), Some("d")));
+        assert_eq!(time_stats(&[u64::MAX, u64::MAX]).unwrap().max, u64::MAX);
+        assert!(json_query(&json!([1]), "$[0").is_err());
+    }
+
+    #[test]
+    fn closing_while_connecting_stops_at_once() {
+        // A local server that accepts and never answers the WebSocket handshake.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let s = l.accept();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(s);
+        });
+        let ctx = egui::Context::default();
+        let mut live = Live::connect(&ctx, &format!("ws://127.0.0.1:{port}"), vec![], "");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        live.poll();
+        assert!(live.state == LiveState::Connecting);
+        live.close();
+        assert!(live.state == LiveState::Closed);
+        // Nothing the stopped task sent afterwards reopens it.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        live.poll();
+        assert!(live.state == LiveState::Closed);
+        assert_eq!(live.log.iter().filter(|m| m.kind == 0 && m.text == "Đã ngắt kết nối").count(), 1);
+        live.close();
+        assert_eq!(live.log.iter().filter(|m| m.text == "Đã ngắt kết nối").count(), 1, "a second close adds nothing");
+        let _ = hold.join();
     }
 }
