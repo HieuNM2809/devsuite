@@ -8110,6 +8110,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("… còn {n} mục nữa (dùng bộ lọc để xem)", "… {n} more (use the filter to see them)"),
             ("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*], [0:5], [0,2] hoặc ['name']", "[{inner}] is not supported: use [0], [-1], [*], [0:5], [0,2] or ['name']"),
             ("Tệp Hoppscotch không có request nào để nhập", "The Hoppscotch file has no request to import"),
+            ("Tiến trình: {name}", "Process: {name}"),
         ])
     })
 }
