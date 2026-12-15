@@ -1369,6 +1369,8 @@ fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Ve
         ("ISO 8601 (UTC)".to_string(), dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
         (format!("ISO 8601 ({})", zone_label(zone)), z.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
         ("RFC 2822".to_string(), rfc2822(&z).unwrap_or_else(|| t("— (chỉ cho năm 0–9999)").to_string())),
+        ("HTTP (RFC 7231)".to_string(), http_date(dt).unwrap_or_else(|| t("— (chỉ cho năm 0–9999)").to_string())),
+        ("Discord".to_string(), format!("<t:{}:F>", dt.timestamp())),
         (tf(format!("Giờ theo {}", zone_label(zone))), human(&z, en)),
     ];
     if zone != Zone::Utc {
@@ -1767,6 +1769,8 @@ pub enum Source {
     Now,
     /// "3 days ago", "in 2h", "yesterday", "14:30"…
     Relative,
+    /// JavaScript's `Date.toString()`: "Wed May 01 2024 10:00:00 GMT+0700 (Indochina Time)".
+    JsDate,
 }
 
 impl Source {
@@ -1788,6 +1792,7 @@ impl Source {
             (Source::Now, true) => "Now",
             (Source::Relative, false) => "Thời gian tương đối (tính từ bây giờ)",
             (Source::Relative, true) => "Relative time (from now)",
+            (Source::JsDate, _) => "JavaScript Date",
         }
     }
 }
@@ -1821,6 +1826,11 @@ pub fn to_nanos(dt: DateTime<Utc>) -> i128 {
 /// RFC 2822, which only has room for years 0 to 9999 (chrono panics outside them).
 pub fn rfc2822(d: &DateTime<FixedOffset>) -> Option<String> {
     (0..=9999).contains(&d.year()).then(|| d.to_rfc2822())
+}
+
+/// An HTTP date (RFC 7231 IMF-fixdate, for headers and cookies): "Wed, 01 May 2024 03:00:00 GMT".
+pub fn http_date(dt: DateTime<Utc>) -> Option<String> {
+    (0..=9999).contains(&dt.year()).then(|| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 /// The Excel / OLE Automation date: days since 1899-12-30, the time of day as the fraction.
@@ -1923,6 +1933,12 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     if matches!(low.as_str(), "now" | "bây giờ" | "bay gio") {
         return Ok((now, Source::Now));
     }
+    // GNU date's "@1700000000" and Discord's "<t:1700000000:R>": Unix seconds.
+    let secs = s.strip_prefix('@').or_else(|| s.strip_prefix("<t:").and_then(|b| b.strip_suffix('>')).map(|b| b.split(':').next().unwrap_or(b)));
+    if let Some(n) = secs {
+        let (ns, unit) = parse_unix_as(n.trim(), Some(Unit::Seconds)).ok_or("format")?;
+        return from_nanos(ns).map(|d| (d, Source::Unix(unit))).ok_or("range");
+    }
     if let (None, Some(d)) = (unit, compact_date(s)) {
         return from_naive(d.and_time(NaiveTime::MIN), zone).map(|d| (d, Source::Naive)).ok_or("gap");
     }
@@ -1970,6 +1986,22 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     }
     if let Some(d) = parse_relative(s, now, zone) {
         return Ok((d, Source::Relative));
+    }
+    // JavaScript's Date.toString(), with or without the zone name in brackets.
+    let js = match s.rfind(" (") {
+        Some(i) if s.ends_with(')') => &s[..i],
+        _ => s,
+    };
+    if let Ok(d) = DateTime::parse_from_str(js.trim_end(), "%a %b %d %Y %H:%M:%S GMT%z") {
+        return Ok((d.with_timezone(&Utc), Source::JsDate));
+    }
+    // Log lines (Python logging, log4j) write the milliseconds after a comma: "10:00:00,123".
+    if let Some((a, b)) = s.rsplit_once(',') {
+        let t = a.as_bytes();
+        let clock = t.len() >= 3 && t[t.len() - 3] == b':' && t[t.len() - 2..].iter().all(u8::is_ascii_digit);
+        if clock && (1..=9).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_digit()) {
+            return parse_instant_any(&format!("{a}.{b}"), now, zone, unit);
+        }
     }
     Err("format")
 }
@@ -2219,7 +2251,7 @@ pub fn add_duration(t: DateTime<Utc>, terms: &[(i64, DurUnit)], zone: Zone, nega
         let moved = if months >= 0 { wall.checked_add_months(m)? } else { wall.checked_sub_months(m)? };
         let moved = moved.checked_add_signed(TimeDelta::try_days(days)?)?;
         // The zone is asked again: a wall time skipped by a clock change moves an hour on.
-        t = from_naive(moved, zone).or_else(|| from_naive(moved + TimeDelta::hours(1), zone))?;
+        t = from_naive(moved, zone).or_else(|| from_naive(moved.checked_add_signed(TimeDelta::hours(1))?, zone))?;
     }
     t.checked_add_signed(TimeDelta::try_milliseconds(ms)?).filter(|d| in_range(*d))
 }
@@ -3387,12 +3419,9 @@ pub fn gen_password<F: FnMut(&mut [u8]) -> bool>(o: &PwOpts, rng: &mut Rng<F>) -
 
 /// `len` characters drawn uniformly from `charset` (duplicates removed).
 pub fn random_string<F: FnMut(&mut [u8]) -> bool>(charset: &str, len: usize, rng: &mut Rng<F>) -> Option<String> {
-    let mut cs: Vec<char> = Vec::new();
-    for c in charset.chars() {
-        if !cs.contains(&c) {
-            cs.push(c);
-        }
-    }
+    // In order, without repeats (a set: a pasted text of 100 000 characters must not take seconds).
+    let mut seen = std::collections::HashSet::new();
+    let cs: Vec<char> = charset.chars().filter(|c| seen.insert(*c)).collect();
     if cs.is_empty() {
         return None;
     }
@@ -4395,5 +4424,41 @@ mod tests {
         // Other inputs ignore the unit.
         assert_eq!(parse_instant_as("2024-05-01T03:00:00Z", n, Zone::Utc, Some(Unit::Nanos)).unwrap().1, Source::Iso);
         assert!(is_bare_number(" 1700000000 ") && is_bare_number("-1.5") && !is_bare_number("2024-05-01") && !is_bare_number(""));
+    }
+
+    #[test]
+    fn more_input_forms_are_read() {
+        let n = now();
+        let at = utc(2023, 11, 14, 22, 13, 20);
+        assert_eq!(parse_instant("@1700000000", n, Zone::Local), Ok((at, Source::Unix(Unit::Seconds))));
+        assert_eq!(parse_instant("<t:1700000000:R>", n, Zone::Local), Ok((at, Source::Unix(Unit::Seconds))));
+        assert_eq!(parse_instant("<t:1700000000>", n, Zone::Local).unwrap().0, at);
+        assert_eq!(parse_instant("@", n, Zone::Utc), Err("format"));
+        assert_eq!(parse_instant("@99999999999999999", n, Zone::Utc), Err("range"));
+        let js = parse_instant("Wed May 01 2024 10:00:00 GMT+0700 (Indochina Time)", n, Zone::Utc);
+        assert_eq!(js, Ok((utc(2024, 5, 1, 3, 0, 0), Source::JsDate)));
+        assert_eq!(parse_instant("Wed May 01 2024 10:00:00 GMT+0000", n, Zone::Local).unwrap().0, utc(2024, 5, 1, 10, 0, 0));
+        let log = parse_instant("2024-05-01 10:00:00,250", n, Zone::Utc).unwrap();
+        assert_eq!((log.0.timestamp_subsec_millis(), log.1), (250, Source::Naive));
+        // A comma elsewhere is not a fraction.
+        assert!(parse_instant("May 1, 2024", n, Zone::Utc).is_ok());
+        assert!(parse_instant("1,5", n, Zone::Utc).is_err());
+        let rows = stamp_rows(utc(2024, 5, 1, 3, 0, 0), n, Zone::Utc, true);
+        assert!(rows.iter().any(|(k, v)| k == "HTTP (RFC 7231)" && v == "Wed, 01 May 2024 03:00:00 GMT"));
+        assert!(rows.iter().any(|(k, v)| k == "Discord" && v == "<t:1714532400:F>"));
+        assert_eq!(http_date(from_nanos(1_000_000_000_000_000_000_000).unwrap()), None);
+    }
+
+    #[test]
+    fn adding_up_to_chronos_last_hour_does_not_panic() {
+        // 23:30 New York on the last day chrono knows: an hour later overflows; it is None, not a panic.
+        let years = i64::from(NaiveDate::MAX.year() - 2026);
+        assert_eq!(add_duration(utc(2027, 1, 1, 4, 30, 0), &[(years, DurUnit::Year)], ny(), false), None);
+        // A long custom character set is read quickly and without repeats.
+        let big: String = (0..200_000u32).filter_map(|i| char::from_u32(0x4e00 + i % 20_000)).collect();
+        let mut rng = counter();
+        let s = random_string(&big, 8, &mut rng).unwrap();
+        assert_eq!(s.chars().count(), 8);
+        assert_eq!(random_string("aab", 4, &mut counter()).unwrap().chars().filter(|c| !"ab".contains(*c)).count(), 0);
     }
 }

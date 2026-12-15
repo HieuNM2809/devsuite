@@ -65,7 +65,26 @@ struct Saved {
     presets: Vec<Preset>,
     /// Pomodoro work sessions done per day (YYYY-MM-DD), the last year.
     history: BTreeMap<String, DayStat>,
+    /// The countdowns, so they survive a restart (a running one by its wall-clock end).
+    timers: Vec<SavedTimer>,
 }
+
+/// A countdown as saved: a running one by when it ends (Unix ms, whole seconds), a paused one by
+/// what is left.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedTimer {
+    label: String,
+    total_ms: u64,
+    left_ms: u64,
+    end_ms: Option<i64>,
+    repeat: bool,
+    rounds: u32,
+    done: bool,
+}
+
+/// Countdowns kept in the settings file.
+const MAX_SAVED_TIMERS: usize = 100;
 
 /// A system sound (the ones Windows plays for message boxes; no sound file).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -114,7 +133,7 @@ const MAX_PRESETS: usize = 16;
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new() }
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new(), timers: Vec::new() }
     }
 }
 
@@ -176,7 +195,9 @@ fn clean(mut s: Saved) -> Saved {
     s.short_min = s.short_min.clamp(1, 60);
     s.long_min = s.long_min.clamp(1, 120);
     s.cycles = s.cycles.clamp(1, 12);
-    s.presets.retain(|x| parse_duration(&x.len).is_some());
+    s.presets.retain(|x| parse_len(&x.len).is_some());
+    s.timers.retain(|x| x.total_ms > 0 && x.total_ms as f64 <= MAX_SECS * 1000.0);
+    s.timers.truncate(MAX_SAVED_TIMERS);
     s.presets.truncate(MAX_PRESETS);
     s.history.retain(|k, v| chrono::NaiveDate::parse_from_str(k, "%Y-%m-%d").is_ok() && v.sessions > 0);
     prune_history(&mut s.history);
@@ -235,8 +256,11 @@ fn streak(h: &BTreeMap<String, DayStat>, today: chrono::NaiveDate) -> u32 {
 /// False when the length cannot be read or it was there already.
 fn add_preset(list: &mut Vec<Preset>, label: &str, len: &str) -> bool {
     let (label, len) = (label.trim().to_string(), len.trim().to_string());
-    let Some(d) = parse_duration(&len) else { return false };
-    if list.iter().any(|x| x.label == label && parse_duration(&x.len) == Some(d)) {
+    if parse_len(&len).is_none() {
+        return false;
+    }
+    let d = parse_duration(&len);
+    if list.iter().any(|x| x.label == label && (x.len.to_lowercase() == len.to_lowercase() || (d.is_some() && parse_duration(&x.len) == d))) {
         return false;
     }
     list.push(Preset { label, len });
@@ -370,6 +394,33 @@ fn parse_duration(text: &str) -> Option<Duration> {
     }
     let ms = (secs * 1000.0).round() as u64;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// A wall-clock time typed as a countdown's end: "@14:30", "lúc 14h30", "at 9", "đến 7:05:30".
+/// The time from `now` until it next comes (tomorrow when it has passed today).
+fn until_clock(text: &str, now: chrono::NaiveDateTime) -> Option<Duration> {
+    let s = text.trim().to_lowercase();
+    let rest = ["@", "lúc", "luc", "at", "đến", "den", "until"].iter().find_map(|p| s.strip_prefix(p))?.trim();
+    let t = rest.replace('h', ":");
+    let t = t.strip_suffix(':').unwrap_or(&t);
+    let parts: Vec<&str> = t.split(':').collect();
+    if parts.len() > 3 || parts.iter().any(|p| p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let n: Vec<u32> = parts.iter().map(|p| p.parse().unwrap_or(99)).collect();
+    let at = chrono::NaiveTime::from_hms_opt(n[0], n.get(1).copied().unwrap_or(0), n.get(2).copied().unwrap_or(0))?;
+    let mut end = now.date().and_time(at);
+    if end <= now {
+        end += chrono::Duration::days(1);
+    }
+    let ms = (end - now).num_milliseconds();
+    (ms > 0).then(|| Duration::from_millis(ms as u64))
+}
+
+/// A countdown length as typed: a length ([`parse_duration`]) or a clock time to count down to
+/// ([`until_clock`], from now).
+fn parse_len(text: &str) -> Option<Duration> {
+    parse_duration(text).or_else(|| until_clock(text, chrono::Local::now().naive_local()))
 }
 
 /// Whole seconds as "MM:SS", or "H:MM:SS" from an hour up.
@@ -551,6 +602,50 @@ fn next_round(elapsed: Duration, total: Duration) -> (u32, Duration) {
     (u32::try_from(n).unwrap_or(u32::MAX), Duration::from_nanos((e.saturating_sub(n * t)).min(u64::MAX as u128) as u64))
 }
 
+/// A countdown as it is saved; `wall_ms` is the Unix time now in ms.
+fn snapshot(x: &Timer, now: Instant, wall_ms: i64) -> SavedTimer {
+    let rem = i64::try_from(x.remaining(now).as_millis()).unwrap_or(i64::MAX);
+    let running = x.run.running() && !x.done;
+    SavedTimer {
+        label: x.label.clone(),
+        total_ms: u64::try_from(x.total.as_millis()).unwrap_or(u64::MAX),
+        left_ms: if running || x.done { 0 } else { rem as u64 },
+        // Whole seconds, so the value does not change from frame to frame (no rewrite each frame).
+        end_ms: running.then(|| wall_ms.saturating_add(rem).saturating_add(500).div_euclid(1000) * 1000),
+        repeat: x.repeat,
+        rounds: x.rounds,
+        done: x.done,
+    }
+}
+
+/// A saved countdown brought back at `wall_ms` (Unix ms) / `now`: its clock, whether it is
+/// done, and how many times it ended while the app was closed.
+fn restore_run(st: &SavedTimer, wall_ms: i64, now: Instant) -> (Run, bool, u32) {
+    let total = Duration::from_millis(st.total_ms);
+    if st.done {
+        return (Run { acc: total, since: None }, true, 0);
+    }
+    match st.end_ms {
+        Some(end) => {
+            let left = end.saturating_sub(wall_ms);
+            if left > 0 {
+                let rem = Duration::from_millis(left as u64).min(total);
+                (Run { acc: total - rem, since: Some(now) }, false, 0)
+            } else if st.repeat && !total.is_zero() {
+                // The rounds that ended while closed are counted; the current one keeps its rhythm.
+                let (n, into) = next_round(total + Duration::from_millis(left.unsigned_abs()), total);
+                (Run { acc: into, since: Some(now) }, false, n)
+            } else {
+                (Run { acc: total, since: None }, true, 1)
+            }
+        }
+        None => {
+            let rem = Duration::from_millis(st.left_ms).min(total);
+            (Run { acc: total - rem, since: None }, false, 0)
+        }
+    }
+}
+
 impl Timer {
     fn remaining(&self, now: Instant) -> Duration {
         self.total.saturating_sub(self.run.elapsed(now))
@@ -584,6 +679,8 @@ pub struct State {
     pomo: Pomo,
     /// The first click of "clear the statistics" (the second one clears), with when.
     confirm_clear: Option<Instant>,
+    /// Messages for the next frame (countdowns that ended while the app was closed).
+    pending: Vec<String>,
 }
 
 impl Default for State {
@@ -601,6 +698,7 @@ impl Default for State {
             new_len: String::new(),
             pomo: Pomo::default(),
             confirm_clear: None,
+            pending: Vec::new(),
         }
     }
 }
@@ -684,6 +782,17 @@ impl State {
                 self.s.last_len = "5m".into();
             }
             self.new_len = self.s.last_len.clone();
+            // The countdowns of the last run come back; one that ended meanwhile says so.
+            let (now, wall) = (Instant::now(), chrono::Utc::now().timestamp_millis());
+            for st in self.s.timers.clone() {
+                let (run, done, ended) = restore_run(&st, wall, now);
+                let x = Timer { id: self.next_id, label: st.label, total: Duration::from_millis(st.total_ms), run, done, repeat: st.repeat, rounds: st.rounds.saturating_add(if st.repeat { ended } else { 0 }) };
+                self.next_id += 1;
+                if ended > 0 {
+                    self.pending.push(if x.repeat { tf(format!("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", ended, x.name())) } else { tf(format!("Hết giờ khi ứng dụng đang đóng: {}", x.name())) });
+                }
+                self.timers.push(x);
+            }
         }
     }
 
@@ -720,6 +829,9 @@ impl State {
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.ensure_loaded();
         show_load_problems(ctx);
+        for m in std::mem::take(&mut self.pending) {
+            kit::toast(ctx, kit::Kind::Info, m);
+        }
         let now = Instant::now();
         let mut msgs = Vec::new();
         for x in &mut self.timers {
@@ -776,6 +888,8 @@ impl State {
     }
 
     fn persist(&mut self, ctx: &egui::Context) {
+        let (now, wall) = (Instant::now(), chrono::Utc::now().timestamp_millis());
+        self.s.timers = self.timers.iter().take(MAX_SAVED_TIMERS).map(|x| snapshot(x, now, wall)).collect();
         if self.last_saved.as_ref() == Some(&self.s) {
             self.dirty_at = None;
             return;
@@ -1001,18 +1115,21 @@ impl State {
 
     fn countdown_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
-        let parsed = parse_duration(&self.new_len);
+        let parsed = parse_len(&self.new_len);
+        let to_clock = parsed.is_some() && parse_duration(&self.new_len).is_none();
         card(ui, p, |ui| {
             head(ui, p, t("Hẹn giờ mới"), |_| {});
             let narrow = ui.available_width() < 520.0;
             let mut submit = false;
             let mut row = |ui: &mut egui::Ui, w_label: f32, w_len: f32| {
                 ui.add(egui::TextEdit::singleline(&mut self.new_label).hint_text(t("Nhãn (tuỳ chọn)")).desired_width(w_label).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.new_len).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, 1:30")).desired_width(w_len).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.new_len).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(w_len).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
+                    // The field keeps the keyboard, for the next one.
+                    r.request_focus();
                 }
-                r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút"));
+                r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút · @14:30 hoặc lúc 14h30: đếm đến giờ đó"));
                 if ui.add_enabled(parsed.is_some(), kit::primary(t("Thêm và chạy"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
                     submit = true;
                 }
@@ -1029,7 +1146,8 @@ impl State {
             ui.add_space(2.0);
             match (parsed, self.new_len.trim().is_empty()) {
                 (Some(d), _) => {
-                    ui.label(RichText::new(format!("= {}", fmt_hms(ceil_secs(d)))).monospace().size(12.5).color(p.fg2));
+                    let end = tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), d)));
+                    ui.label(RichText::new(format!("= {} · {end}", fmt_hms(ceil_secs(d)))).monospace().size(12.5).color(p.fg2));
                 }
                 (None, false) => {
                     ui.label(RichText::new(t("Không đọc được thời lượng (tối đa 99 giờ)")).size(12.5).color(red(p)));
@@ -1037,8 +1155,12 @@ impl State {
                 (None, true) => {}
             }
             if let (true, Some(d)) = (submit, parsed) {
-                let label = std::mem::take(&mut self.new_label).trim().to_string();
+                let mut label = std::mem::take(&mut self.new_label).trim().to_string();
                 self.s.last_len = self.new_len.trim().to_string();
+                // A countdown to a clock time is named after it.
+                if label.is_empty() && to_clock {
+                    label = self.s.last_len.clone();
+                }
                 self.add_timer(label, d, true);
             }
             ui.add_space(6.0);
@@ -1081,8 +1203,9 @@ impl State {
                 });
                 if let Some(i) = run {
                     let x = self.s.presets[i].clone();
-                    if let Some(d) = parse_duration(&x.len) {
-                        self.add_timer(x.label, d, true);
+                    if let Some(d) = parse_len(&x.len) {
+                        let label = if x.label.is_empty() && parse_duration(&x.len).is_none() { x.len } else { x.label };
+                        self.add_timer(label, d, true);
                     }
                 }
                 if let Some(i) = remove {
@@ -1175,7 +1298,7 @@ impl State {
                                 }
                             }
                             if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút")).clicked() {
-                                x.total += Duration::from_secs(60);
+                                x.total = (x.total + Duration::from_secs(60)).min(Duration::from_secs(MAX_SECS as u64));
                                 if x.done {
                                     x.done = false;
                                     x.run.start(Instant::now());
@@ -1832,5 +1955,78 @@ mod tests {
         assert_eq!(lines[1], "1,00:10.00,00:10.00,,10000,10000,");
         assert_eq!(lines[3], "3,00:09.50,00:31.50,-2.50,9500,31500,-2500");
         assert_eq!(lines[4], "");
+    }
+
+    #[test]
+    fn countdown_to_a_clock_time() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap().and_hms_opt(14, 10, 30).unwrap();
+        let secs = |x: &str| until_clock(x, now).map(|d| d.as_secs());
+        assert_eq!(secs("@14:30"), Some(19 * 60 + 30));
+        assert_eq!(secs(" Lúc 14h30 "), Some(19 * 60 + 30));
+        assert_eq!(secs("at 15"), Some(49 * 60 + 30));
+        assert_eq!(secs("đến 15h"), Some(49 * 60 + 30));
+        assert_eq!(secs("@14:10:45"), Some(15));
+        // Passed today: tomorrow.
+        assert_eq!(secs("@9:00"), Some(24 * 3600 - (5 * 3600 + 10 * 60 + 30)));
+        assert_eq!(secs("@14:10:30"), Some(24 * 3600));
+        for bad in ["14:30", "@", "@24:00", "@12:60", "@1:2:3:4", "@ab", "lúc 7pm", "@123", "at"] {
+            assert_eq!(until_clock(bad, now), None, "{bad:?}");
+        }
+        // A plain length is still a length.
+        assert_eq!(parse_len("1:30"), Some(Duration::from_secs(90)));
+        assert!(parse_len("@7:00").is_some());
+    }
+
+    #[test]
+    fn clock_presets_are_kept() {
+        let mut v = Vec::new();
+        assert!(add_preset(&mut v, "Họp", "@14:30"));
+        assert!(!add_preset(&mut v, "Họp", " @14:30 "));
+        assert!(!add_preset(&mut v, "x", "@25:00"));
+        assert_eq!(preset_text(&v[0]), "Họp · @14:30");
+        let c = clean(Saved { presets: v, ..Saved::default() });
+        assert_eq!(c.presets.len(), 1);
+    }
+
+    #[test]
+    fn countdowns_survive_a_restart() {
+        let t0 = Instant::now();
+        let wall = 1_800_000_000_000i64;
+        let s = Duration::from_secs;
+        let mut x = Timer { id: 1, label: "Trà".into(), total: s(300), run: Run::default(), done: false, repeat: false, rounds: 0 };
+        // Running, 60 s in: it ends 240 s from now, on a whole second.
+        x.run.start(t0);
+        let st = snapshot(&x, t0 + s(60), wall + 400);
+        assert_eq!(st.end_ms, Some(wall + 240_000));
+        assert_eq!(st.left_ms, 0);
+        // The same frame after frame, so it is not written again and again.
+        assert_eq!(snapshot(&x, t0 + Duration::from_millis(60_016), wall + 416), st);
+        // Back 100 s later: 140 s left, running.
+        let (run, done, ended) = restore_run(&st, wall + 100_000, t0);
+        assert!(run.running() && !done && ended == 0);
+        assert_eq!(s(300).saturating_sub(run.elapsed(t0)), s(140));
+        // Back after its end: done, and said once.
+        let (run, done, ended) = restore_run(&st, wall + 900_000, t0);
+        assert!(!run.running() && done && ended == 1);
+        // A repeating one counts the rounds missed and keeps its rhythm.
+        let rep = SavedTimer { repeat: true, ..st.clone() };
+        let (run, done, ended) = restore_run(&rep, wall + 240_000 + 650_000, t0);
+        assert!(run.running() && !done);
+        assert_eq!(ended, 3);
+        assert_eq!(run.elapsed(t0), s(50));
+        // Paused: what was left stays left.
+        x.run.pause(t0 + s(100));
+        let st = snapshot(&x, t0 + s(500), wall);
+        assert_eq!((st.end_ms, st.left_ms), (None, 200_000));
+        let (run, done, _) = restore_run(&st, wall + 5_000_000, t0);
+        assert!(!run.running() && !done);
+        assert_eq!(run.elapsed(t0), s(100));
+        // Done stays done.
+        let st = SavedTimer { total_ms: 1000, done: true, ..SavedTimer::default() };
+        assert_eq!(restore_run(&st, wall, t0), (Run { acc: s(1), since: None }, true, 0));
+        // Saved and read back; a bad entry is dropped.
+        let sv = Saved { timers: vec![snapshot(&x, t0, wall), SavedTimer::default()], ..Saved::default() };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
+        assert_eq!(clean(back).timers.len(), 1);
     }
 }
