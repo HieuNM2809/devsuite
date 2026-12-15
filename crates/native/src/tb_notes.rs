@@ -3,7 +3,8 @@
 //! Notes: a list (pinned first, then the latest edit), search across titles, contents and tags
 //! that ignores case and Vietnamese marks ("#tag" and the tag chips filter by tag), a Markdown
 //! editor with a rendered view whose checkboxes can be ticked and whose `[[title]]` links open (or
-//! create) another note (renaming a note updates the links to it), backlinks, a word count, a sort menu (latest edit / newest / title), and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
+//! create) another note (renaming a note updates the links to it), backlinks, a word count, a sort menu (latest edit / newest / title), duplicate (Ctrl+D), the matching line shown
+//! (highlighted) in the list while searching, and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
 //! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
 //! to "Thùng rác", where they can be restored, deleted one by one or emptied for good (each
 //! after a confirmation); right after a delete a "Hoàn tác" bar (or Ctrl+Z) puts it back. Markdown
@@ -332,8 +333,12 @@ impl Saver {
         Saver { tx: Some(tx), handle, result }
     }
 
-    fn send(&self, path: PathBuf, text: String) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send((path, text)).is_ok())
+    /// Queues a write; gives the text back when the writer thread is not running.
+    fn send(&self, path: PathBuf, text: String) -> Result<(), String> {
+        match &self.tx {
+            Some(tx) => tx.send((path, text)).map_err(|e| (e.0).1),
+            None => Err(text),
+        }
     }
 
     /// Lets the queue drain and waits for the thread.
@@ -571,6 +576,32 @@ fn t_untitled() -> &'static str {
 fn snippet(n: &Note) -> String {
     let title = display_title(n);
     n.body.lines().map(plain_line).find(|l| !l.is_empty() && *l != title).unwrap_or_default()
+}
+
+/// While searching: the first body line holding a search word (marks and case ignored; "#tag"
+/// words are left out), shortened to start a little before the match so the match stays in view.
+/// `None` when no body line matches (the title or the tags did).
+pub fn search_line(n: &Note, query: &str) -> Option<String> {
+    let q = query.split_whitespace().filter(|w| !w.starts_with('#')).collect::<Vec<_>>().join(" ");
+    if q.is_empty() {
+        return None;
+    }
+    for line in n.body.lines() {
+        let l = plain_line(line);
+        let Some(r) = crate::tb_snippets::match_ranges(&l, &q).into_iter().next() else { continue };
+        let before = l[..r.start].chars().count();
+        if before <= 24 {
+            return Some(l);
+        }
+        let rest: String = l.chars().skip(before - 12).collect();
+        return Some(format!("…{}", rest.trim_start()));
+    }
+    None
+}
+
+/// A copy of a note: new id, " (bản sao)" after the shown title, not pinned, made `now`.
+pub fn duplicate_of(n: &Note, id: u64, now: i64) -> Note {
+    Note { id, title: format!("{}{}", display_title(n), t(" (bản sao)")), body: n.body.clone(), pinned: false, created: now, updated: now, tags: n.tags.clone() }
 }
 
 fn local(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
@@ -1253,8 +1284,9 @@ pub struct State {
     edit_due: Option<(u64, String)>,
     drag: Option<u64>,
     confirm_empty: bool,
-    /// A trash entry to delete for good, after a confirmation.
-    purge_one: Option<usize>,
+    /// The id of a trash entry to delete for good, after a confirmation (by id, so an undo or a
+    /// restore meanwhile can never make it delete another entry).
+    purge_one: Option<u64>,
     /// The note whose title is being edited and its shown title before: when the field loses
     /// focus, [[links]] to the old title are pointed at the new one.
     rename_from: Option<(u64, String)>,
@@ -1308,6 +1340,10 @@ impl Drop for State {
     fn drop(&mut self) {
         if let Some(mut s) = self.saver.take() {
             s.finish();
+            // The last background write failed and the page never read it: write once more.
+            if matches!(s.result.lock().ok().and_then(|mut g| g.take()), Some(Err(_))) {
+                self.save_failed = true;
+            }
         }
         if (self.dirty || self.save_failed) && self.loaded && !no_write() {
             // An unreadable file is only written over once a copy of it has been kept.
@@ -1410,7 +1446,24 @@ impl State {
         }
         let Ok(text) = serde_json::to_string_pretty(&self.data) else { return };
         let saver = self.saver.get_or_insert_with(Saver::start);
-        self.saving = saver.send(self.path.clone(), text);
+        match saver.send(self.path.clone(), text) {
+            Ok(()) => self.saving = true,
+            // The writer thread could not start (or died): write here instead of dropping the change.
+            Err(text) => {
+                self.saving = false;
+                match write_atomic(&self.path, &text) {
+                    Ok(()) => self.save_failed = false,
+                    Err(e) => {
+                        if !self.save_failed {
+                            kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
+                        }
+                        self.save_failed = true;
+                        self.dirty = true;
+                        self.last_change = now + 4.0;
+                    }
+                }
+            }
+        }
     }
 
     /// Note ids in list order: pinned first, then by the chosen sort.
@@ -1449,6 +1502,21 @@ impl State {
         self.search.clear();
         self.focus_title = true;
         self.narrow_editor = true;
+        self.touch(ctx);
+    }
+
+    /// Makes a copy of a note and opens it with the focus in its title.
+    fn duplicate_note(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(i) = self.note_idx(Some(id)) else { return };
+        let new_id = self.data.new_id();
+        let copy = duplicate_of(&self.data.notes[i], new_id, now_ms());
+        self.data.notes.push(copy);
+        self.select(Some(new_id));
+        self.view = View::Notes;
+        self.rendered = false;
+        self.focus_title = true;
+        self.narrow_editor = true;
+        kit::toast(ctx, kit::Kind::Ok, t("Đã nhân bản ghi chú"));
         self.touch(ctx);
     }
 
@@ -1643,7 +1711,8 @@ impl State {
         });
         ui.allocate_rect(body, Sense::hover());
         self.status_ui(ui, p);
-        if let Some((msg, _, until)) = &self.undo {
+        let asking = self.confirm_empty || self.purge_one.is_some();
+        if let Some((msg, _, until)) = self.undo.as_ref().filter(|_| !asking) {
             let (msg, until) = (msg.clone(), *until);
             match undo_bar(&ctx, p, body, "notes", &msg, until) {
                 UndoAct::Undo => self.undo_delete(&ctx),
@@ -1675,6 +1744,11 @@ impl State {
                 self.touch(&ctx);
             }
         }
+        if self.view == View::Notes && self.note_idx(self.sel).is_some() && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D))) {
+            if let Some(id) = self.sel {
+                self.duplicate_note(&ctx, id);
+            }
+        }
         if self.view == View::Notes && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))) {
             if let Some(i) = self.note_idx(self.sel) {
                 export_note(&ctx, &self.data.notes[i]);
@@ -1696,7 +1770,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -1760,14 +1834,16 @@ impl State {
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
-        if self.purge_one.is_some_and(|i| i >= self.data.trash.len()) {
+        // The entry to delete may have left the trash (undone, restored) since it was picked.
+        let purge_at = self.purge_one.and_then(|id| self.data.trash.iter().position(|t| trashed_id(&t.item) == id));
+        if purge_at.is_none() {
             self.purge_one = None;
         }
         if !self.confirm_empty && self.purge_one.is_none() {
             return;
         }
         let n = self.data.trash.len();
-        let one = self.purge_one.map(|i| match &self.data.trash[i].item {
+        let one = purge_at.map(|i| match &self.data.trash[i].item {
             Trashed::Note(x) => display_title(x),
             Trashed::Task(x) => x.text.clone(),
         });
@@ -1788,7 +1864,7 @@ impl State {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let del = kit::danger_btn(ui, p, "trash", t("Xoá vĩnh viễn"));
                         if del.clicked() {
-                            match self.purge_one {
+                            match purge_at {
                                 Some(i) => {
                                     self.data.trash.remove(i);
                                     kit::toast(ctx, kit::Kind::Ok, t("Đã xoá vĩnh viễn"));
@@ -1958,7 +2034,8 @@ impl State {
         }
         let now = now_ms();
         let mut pick = None;
-        let mut action: Option<(u64, bool)> = None; // (id, true = delete / false = pin toggle)
+        let mut action: Option<(u64, u8)> = None; // (id, 0 = pin toggle / 1 = delete / 2 = duplicate)
+        let searching = !self.search.trim().is_empty();
         egui::ScrollArea::vertical().id_salt("tb-notes-list").auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for id in order {
@@ -1992,19 +2069,32 @@ impl State {
                     ui.painter().text(egui::pos2(sx, row.top() + 33.0), egui::Align2::RIGHT_CENTER, tg, egui::FontId::proportional(11.0), p.accent);
                     sx -= tw + 8.0;
                 }
-                let sn = kit::elide(ui, &snippet(n), (sx - x).max(0.0), 12.0);
-                ui.painter().text(egui::pos2(x, row.top() + 33.0), egui::Align2::LEFT_CENTER, sn, egui::FontId::proportional(12.0), p.fg2);
+                // While searching, the line that matched (highlighted) instead of the first one.
+                let hit = if searching { search_line(n, &self.search) } else { None };
+                let sn = kit::elide(ui, hit.as_deref().unwrap_or(&snippet(n)), (sx - x).max(0.0), 12.0);
+                let mut job = egui::text::LayoutJob::single_section(sn.clone(), egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: p.fg2, ..Default::default() });
+                if hit.is_some() {
+                    let q = self.search.split_whitespace().filter(|w| !w.starts_with('#')).collect::<Vec<_>>().join(" ");
+                    let bg = Color32::from_rgb(0xf2, 0xc9, 0x4c).gamma_multiply(if p.dark { 0.38 } else { 0.55 });
+                    crate::tb_snippets::mark_job(&mut job, &crate::tb_snippets::match_ranges(&sn, &q), bg);
+                }
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(egui::pos2(x, row.top() + 33.0 - g.size().y / 2.0), g, p.fg2);
                 if resp.clicked() {
                     pick = Some(id);
                 }
                 let pinned = n.pinned;
                 resp.context_menu(|ui| {
                     if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
-                        action = Some((id, false));
+                        action = Some((id, 0));
+                        ui.close();
+                    }
+                    if ui.button(t("Nhân bản (Ctrl+D)")).clicked() {
+                        action = Some((id, 2));
                         ui.close();
                     }
                     if ui.button(t("Chuyển vào Thùng rác")).clicked() {
-                        action = Some((id, true));
+                        action = Some((id, 1));
                         ui.close();
                     }
                 });
@@ -2015,8 +2105,9 @@ impl State {
             self.narrow_editor = true;
         }
         match action {
-            Some((id, true)) => self.delete_note(&ctx, id),
-            Some((id, false)) => {
+            Some((id, 1)) => self.delete_note(&ctx, id),
+            Some((id, 2)) => self.duplicate_note(&ctx, id),
+            Some((id, _)) => {
                 if let Some(i) = self.note_idx(Some(id)) {
                     self.data.notes[i].pinned ^= true;
                     self.touch(&ctx);
@@ -2523,7 +2614,7 @@ impl State {
                             restore = Some(i);
                         }
                         if kit::icon_btn(ui, p, "trash", t("Xoá vĩnh viễn…")).clicked() {
-                            purge = Some(i);
+                            purge = Some(trashed_id(&it.item));
                         }
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             let w = ui.available_width();
@@ -2930,6 +3021,32 @@ mod tests {
         assert_eq!(unique_name("Kế hoạch.md", &mut taken), "Kế hoạch.md");
         assert_eq!(unique_name("noext", &mut taken), "noext");
         assert_eq!(unique_name("noext", &mut taken), "noext (2)");
+    }
+
+    #[test]
+    fn search_line_shows_the_matching_line_near_its_match() {
+        let n = note("Kế hoạch", "# Kế hoạch\n- [ ] gọi **Hiếu** về báo cáo\n\nmột dòng rất dài ở đây với nhiều chữ trước khi tới chỗ cần tìm là Docker compose");
+        assert_eq!(search_line(&n, "hieu").as_deref(), Some("gọi Hiếu về báo cáo"));
+        let far = search_line(&n, "docker").unwrap();
+        assert!(far.starts_with('…') && far.contains("Docker compose"), "{far}");
+        assert!(far.chars().count() < 40, "{far}");
+        assert_eq!(search_line(&n, "khong co"), None);
+        assert_eq!(search_line(&n, "#viec"), None, "tag words are not searched in the body");
+        assert_eq!(search_line(&n, "  "), None);
+        // A line of only marks and an empty body never panic.
+        assert_eq!(search_line(&note("", ""), "a"), None);
+        assert_eq!(search_line(&note("", "\u{301}\u{301}x"), "x").as_deref(), Some("\u{301}\u{301}x"));
+    }
+
+    #[test]
+    fn duplicates_copy_text_and_tags_but_not_the_pin() {
+        let mut n = note("", "# Nhật ký\nnội dung");
+        n.pinned = true;
+        n.tags = vec!["việc".into()];
+        let d = duplicate_of(&n, 9, 123);
+        assert_eq!((d.id, d.created, d.updated, d.pinned), (9, 123, 123, false));
+        assert!(d.title.starts_with("Nhật ký") && d.title.len() > "Nhật ký".len());
+        assert_eq!((d.body.as_str(), d.tags.clone()), (n.body.as_str(), n.tags.clone()));
     }
 
     #[test]

@@ -160,7 +160,7 @@ pub fn parse_import(text: &str) -> Result<Vec<Custom>, String> {
 
 /// The export file of the user's entries (the data file's shape, without the favourites).
 pub fn export_json(custom: &[Custom]) -> String {
-    to_json(&Saved { version: 2, favorites: Vec::new(), sheet: String::new(), custom: custom.to_vec() })
+    to_json(&Saved { version: 2, favorites: Vec::new(), sheet: String::new(), custom: custom.to_vec(), recent: Vec::new() })
 }
 
 /// Adds an entry (`key` None) or changes one; returns its key. The snippet is trimmed and must not
@@ -347,6 +347,8 @@ fn hl_job(text: &str, ws: &[String], font: egui::FontId, color: Color32, hl: Col
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pick {
     Favorites,
+    /// The entries copied last, newest first.
+    Recent,
     Custom,
     Sheet(usize),
 }
@@ -360,8 +362,25 @@ pub fn view(pick: Pick, query: &str, favs: &[String], custom: &[Custom]) -> Vec<
     match pick {
         Pick::Favorites => favs.iter().filter_map(|id| find(id, custom)).collect(),
         Pick::Custom => (0..custom.len()).map(|ei| (custom_si(), ei)).collect(),
+        // Listed from the page's own history (see `recent_view`).
+        Pick::Recent => Vec::new(),
         Pick::Sheet(si) => SHEETS.get(si).map_or(Vec::new(), |s| (0..s.entries.len()).map(|ei| (si, ei)).collect()),
     }
+}
+
+/// How many copied entries "Gần đây" keeps.
+pub const RECENT_MAX: usize = 30;
+
+/// Puts `id` first in the history of copied entries (once), keeping at most `cap` of them.
+pub fn push_recent(recent: &mut Vec<String>, id: &str, cap: usize) {
+    recent.retain(|r| r != id);
+    recent.insert(0, id.to_string());
+    recent.truncate(cap);
+}
+
+/// The "Gần đây" list: the copied entries that still exist, newest first.
+pub fn recent_view(recent: &[String], custom: &[Custom]) -> Vec<(usize, usize)> {
+    recent.iter().filter_map(|id| find(id, custom)).collect()
 }
 
 /// Stars or unstars an entry; returns whether it is now a favourite.
@@ -398,6 +417,8 @@ pub struct Saved {
     pub sheet: String,
     /// The user's own entries.
     pub custom: Vec<Custom>,
+    /// Ids of the entries copied last, newest first ("Gần đây").
+    pub recent: Vec<String>,
 }
 
 pub fn to_json(s: &Saved) -> String {
@@ -412,6 +433,9 @@ pub fn from_json(text: &str) -> Result<Saved, String> {
 fn tidy(mut s: Saved) -> Saved {
     let mut seen = std::collections::HashSet::new();
     s.favorites.retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
+    let mut seen = std::collections::HashSet::new();
+    s.recent.retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
+    s.recent.truncate(RECENT_MAX);
     // A hand-edited file: no empty snippets, every key present and unique. A new key never takes
     // one a later entry already has (its star would move to the wrong entry).
     let taken: std::collections::HashSet<String> = s.custom.iter().filter(|c| valid_key(&c.key)).map(|c| c.key.clone()).collect();
@@ -486,6 +510,7 @@ struct ViewKey {
     query: String,
     fav_rev: u64,
     custom_rev: u64,
+    recent_rev: u64,
     english: bool,
 }
 
@@ -533,6 +558,11 @@ pub struct State {
     pending_toast: Option<String>,
     /// The data file exists but could not be read: saving would replace the user's entries.
     save_blocked: bool,
+    /// A copy of the damaged data file was kept (so "Ghi đè" needs no new one).
+    bad_copy: bool,
+    /// Ids of the entries copied last, newest first.
+    recent: Vec<String>,
+    recent_rev: u64,
 }
 
 impl Default for State {
@@ -560,6 +590,9 @@ impl Default for State {
             undo: None,
             pending_toast: None,
             save_blocked: false,
+            bad_copy: false,
+            recent: Vec::new(),
+            recent_rev: 0,
         }
     }
 }
@@ -593,18 +626,32 @@ impl State {
         // copied to `.bad-<ms>`) and never saved over in this run.
         let k = crate::theme::load_or_keep::<Saved>(&data_path(), !cfg!(test));
         self.save_blocked = k.blocked;
+        self.bad_copy = k.copy.is_some();
         self.pending_toast = k.problem;
         if k.blocked {
             return;
         }
-        let s = tidy(k.value);
+        self.apply(k.value, true);
+    }
+
+    /// Takes over what the data file holds (and the sheet open last, with `pick`).
+    fn apply(&mut self, s: Saved, pick: bool) {
+        let s = tidy(s);
+        self.recent = s.recent;
         self.custom = s.custom;
         let custom = &self.custom;
         let (known, unknown): (Vec<String>, Vec<String>) = s.favorites.into_iter().partition(|f| find(f, custom).is_some());
         self.favs = known;
         self.unknown_favs = unknown;
+        self.fav_rev += 1;
+        self.custom_rev += 1;
+        self.recent_rev += 1;
+        if !pick {
+            return;
+        }
         self.pick = match s.sheet.as_str() {
             "fav" => Pick::Favorites,
+            "recent" => Pick::Recent,
             CUSTOM_ID => Pick::Custom,
             id => SHEETS.iter().position(|x| x.id == id).map_or(Pick::Sheet(0), Pick::Sheet),
         };
@@ -614,12 +661,91 @@ impl State {
     fn saved_text(&self) -> String {
         let sheet = match self.pick {
             Pick::Favorites => "fav".to_string(),
+            Pick::Recent => "recent".to_string(),
             Pick::Custom => CUSTOM_ID.to_string(),
             Pick::Sheet(si) => SHEETS.get(si).map_or("", |s| s.id).to_string(),
         };
         let mut favorites = self.favs.clone();
         favorites.extend(self.unknown_favs.iter().cloned());
-        to_json(&Saved { version: 2, favorites, sheet, custom: self.custom.clone() })
+        to_json(&Saved { version: 2, favorites, sheet, custom: self.custom.clone(), recent: self.recent.clone() })
+    }
+
+    /// Reads the data file again (after the user fixed or unlocked it). What was added while it
+    /// could not be read is kept: the user's new entries are merged in, stars and history of the
+    /// built-in entries too.
+    fn reload(&mut self, ctx: &egui::Context) {
+        let k = crate::theme::load_or_keep::<Saved>(&data_path(), !self.bad_copy && !cfg!(test));
+        self.bad_copy |= k.copy.is_some();
+        if k.blocked {
+            kit::toast(ctx, kit::Kind::Error, k.problem.unwrap_or_default());
+            return;
+        }
+        let (mine, favs, recent) = (std::mem::take(&mut self.custom), std::mem::take(&mut self.favs), std::mem::take(&mut self.recent));
+        self.apply(k.value, false);
+        merge_custom(&mut self.custom, mine, now_seed());
+        // The user's own entries were renumbered by the merge: only built-in ids carry over.
+        let builtin = |id: &String| !id.starts_with(&format!("{CUSTOM_ID}:")) && find(id, &[]).is_some();
+        for f in favs.into_iter().filter(builtin) {
+            if !self.favs.contains(&f) {
+                self.favs.push(f);
+            }
+        }
+        for r in recent.into_iter().rev().filter(builtin) {
+            if !self.recent.contains(&r) {
+                push_recent(&mut self.recent, &r, RECENT_MAX);
+            }
+        }
+        self.save_blocked = false;
+        self.save();
+        kit::toast(ctx, kit::Kind::Ok, t("Đã đọc lại"));
+    }
+
+    /// Writes the current state over a data file that could not be read, after keeping a copy of
+    /// it (nothing is written when no copy can be made).
+    fn overwrite(&mut self, ctx: &egui::Context) {
+        if !self.bad_copy && !cfg!(test) {
+            match crate::tb_notes::copy_aside(&data_path()) {
+                Ok(_) => self.bad_copy = true,
+                Err(e) => {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không tạo được bản sao của tệp cũ nên chưa ghi đè: {}", e)));
+                    return;
+                }
+            }
+        }
+        self.save_blocked = false;
+        self.save();
+        kit::toast(ctx, kit::Kind::Ok, t("Đã lưu"));
+    }
+
+    /// Above the list while the data file cannot be written: why, and the two ways out.
+    fn blocked_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let (mut reload, mut over) = (false, false);
+        egui::Frame::new().fill(kit::warn_text(p).gamma_multiply(0.12)).stroke(Stroke::new(1.0, kit::warn_text(p).gamma_multiply(0.5))).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().interact_size.y = 30.0;
+                crate::icons::show(ui, "alert", 15.0, kit::warn_text(p));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    over = kit::btn(ui, p, "save", t("Ghi đè")).on_hover_text(t("Lưu trạng thái hiện tại đè lên tệp (bản gốc được sao lưu trước)")).clicked();
+                    reload = kit::btn(ui, p, "refresh", t("Đọc lại")).on_hover_text(t("Đọc lại tệp sau khi đã sửa; mục bạn thêm lúc này được giữ")).clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let msg = t("Không đọc được tệp lưu của trang này nên thay đổi (yêu thích, mục riêng) chưa được lưu.");
+                        let shown = kit::elide(ui, msg, ui.available_width(), 12.5);
+                        let r = ui.label(RichText::new(&shown).size(12.5).color(p.fg));
+                        if shown != msg {
+                            r.on_hover_text(msg);
+                        }
+                    });
+                });
+            });
+        });
+        if reload {
+            self.reload(&ctx);
+        } else if over {
+            self.overwrite(&ctx);
+        }
     }
 
     fn save(&mut self) {
@@ -658,12 +784,12 @@ impl State {
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, custom_rev: self.custom_rev, english: crate::i18n::english() };
+        let key = ViewKey { pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, custom_rev: self.custom_rev, recent_rev: self.recent_rev, english: crate::i18n::english() };
         if self.view_key.as_ref() == Some(&key) {
             return;
         }
         let query_changed = self.view_key.as_ref().is_none_or(|k| k.query != key.query || k.pick != key.pick);
-        self.view = view(self.pick, &self.query, &self.favs, &self.custom);
+        self.view = if self.pick == Pick::Recent && words(&self.query).is_empty() { recent_view(&self.recent, &self.custom) } else { view(self.pick, &self.query, &self.favs, &self.custom) };
         self.view_key = Some(key);
         // A new search or sheet starts at its first entry; otherwise the selection stays if it is
         // still listed.
@@ -698,7 +824,13 @@ impl State {
         ctx.copy_text(it.code.to_string());
         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {}", short(it.code))));
         self.copied = Some((it.id.clone(), now));
+        push_recent(&mut self.recent, &it.id, RECENT_MAX);
+        // The "Gần đây" list is not re-ordered under the pointer while it is open.
+        if self.pick != Pick::Recent {
+            self.recent_rev += 1;
+        }
         self.selected = Some(it.id);
+        self.save();
     }
 
     fn sel_pos(&self) -> Option<usize> {
@@ -833,6 +965,9 @@ impl State {
         self.toolbar(ui, p, narrow);
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        if self.save_blocked {
+            self.blocked_bar(ui, p);
+        }
 
         if narrow {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(8, 8))).show(ui, |ui| self.entries(ui, p, now, true));
@@ -997,6 +1132,7 @@ impl State {
                 if narrow {
                     let label = match self.pick {
                         Pick::Favorites => format!("★ {}", t("Yêu thích")),
+                        Pick::Recent => t("Gần đây").to_string(),
                         Pick::Custom => t(CUSTOM_NAME).to_string(),
                         Pick::Sheet(si) => t(SHEETS[si].name).to_string(),
                     };
@@ -1004,6 +1140,9 @@ impl State {
                     egui::ComboBox::from_id_salt("tb-cheat-picker").selected_text(label).width(picker_w - 8.0).height(420.0).show_ui(ui, |ui| {
                         if ui.selectable_label(self.pick == Pick::Favorites, format!("★ {} ({})", t("Yêu thích"), self.favs.len())).clicked() {
                             pick = Some(Pick::Favorites);
+                        }
+                        if ui.selectable_label(self.pick == Pick::Recent, format!("{} ({})", t("Gần đây"), recent_view(&self.recent, &self.custom).len())).clicked() {
+                            pick = Some(Pick::Recent);
                         }
                         if ui.selectable_label(self.pick == Pick::Custom, format!("{} ({})", t(CUSTOM_NAME), self.custom.len())).clicked() {
                             pick = Some(Pick::Custom);
@@ -1038,6 +1177,11 @@ impl State {
             let r = kit::tree_row(ui, p, "star", t("Yêu thích"), &fav_n, false, !searching && self.pick == Pick::Favorites);
             if r.clicked() {
                 pick = Some(Pick::Favorites);
+            }
+            let recent_n = if searching { String::new() } else { recent_view(&self.recent, &self.custom).len().to_string() };
+            let r = kit::tree_row(ui, p, "history", t("Gần đây"), &recent_n, false, !searching && self.pick == Pick::Recent);
+            if r.on_hover_text(t("Các mục bạn sao chép gần đây, mới nhất trước")).clicked() {
+                pick = Some(Pick::Recent);
             }
             let own_n = if searching { counts[custom_si()] } else { self.custom.len() };
             let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &own_n.to_string(), false, !searching && self.pick == Pick::Custom);
@@ -1121,6 +1265,7 @@ impl State {
             } else {
                 match self.pick {
                     Pick::Favorites => ("star", t("Yêu thích")),
+                    Pick::Recent => ("history", t("Gần đây")),
                     Pick::Custom => (CUSTOM_ICON, t(CUSTOM_NAME)),
                     Pick::Sheet(si) => (SHEETS[si].icon, t(SHEETS[si].name)),
                 }
@@ -1135,6 +1280,11 @@ impl State {
                 let add = kit::btn(ui, p, "plus", if narrow { "" } else { t("Thêm mục") });
                 if add.on_hover_text(t("Thêm một mục của riêng bạn (Ctrl+N)")).clicked() {
                     self.start_new();
+                }
+                if self.pick == Pick::Recent && !searching && !self.recent.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá lịch sử")).clicked() {
+                    self.recent.clear();
+                    self.recent_rev += 1;
+                    self.save();
                 }
                 if self.pick == Pick::Custom && !searching {
                     if kit::icon_btn(ui, p, "import", t("Nhập mục riêng từ tệp JSON (mục đã có được bỏ qua)")).clicked() {
@@ -1173,6 +1323,8 @@ impl State {
                         self.start_new();
                     }
                 }
+            } else if self.pick == Pick::Recent {
+                kit::empty_state(ui, p, "history", RichText::new(t("Chưa sao chép mục nào")).family(crate::theme::semibold()), t("Các mục bạn sao chép gần đây sẽ hiện ở đây để dùng lại nhanh."), |_| {});
             } else {
                 kit::empty_state(ui, p, "star", RichText::new(t("Chưa có mục yêu thích")).family(crate::theme::semibold()), t("Bấm ngôi sao cạnh một mục để ghim nó vào đây."), |_| {});
             }
@@ -1187,7 +1339,7 @@ impl State {
         let mut edit = None;
         let mut delete = None;
         let mut mine = None;
-        let show_sheet = searching || self.pick == Pick::Favorites;
+        let show_sheet = searching || matches!(self.pick, Pick::Favorites | Pick::Recent);
         egui::ScrollArea::vertical().id_salt("tb-cheat-entries").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut last_sheet = None;
@@ -2059,6 +2211,29 @@ mod tests {
     }
 
     #[test]
+    fn recent_history_is_newest_first_unique_and_capped() {
+        let mut r = Vec::new();
+        push_recent(&mut r, "git:status", 3);
+        push_recent(&mut r, "ssh:connect", 3);
+        push_recent(&mut r, "git:status", 3);
+        assert_eq!(r, vec!["git:status".to_string(), "ssh:connect".to_string()]);
+        push_recent(&mut r, "a:1", 3);
+        push_recent(&mut r, "a:2", 3);
+        assert_eq!(r, vec!["a:2".to_string(), "a:1".to_string(), "git:status".to_string()]);
+        // Ids no longer there are skipped in the list (and kept in the file).
+        let r = vec!["no:such".to_string(), "ssh:connect".to_string(), "custom:k".to_string()];
+        let mine = vec![Custom { key: "k".into(), code: "ls".into(), desc: String::new() }];
+        assert_eq!(recent_view(&r, &mine), vec![find("ssh:connect", &[]).unwrap(), (custom_si(), 0)]);
+        // Old files have no history; a saved one is cleaned and comes back.
+        assert!(from_json("{}").unwrap().recent.is_empty());
+        let s = from_json(r#"{"recent":["a:b","a:b","","c:d"],"sheet":"recent"}"#).unwrap();
+        assert_eq!(s.recent, vec!["a:b".to_string(), "c:d".to_string()]);
+        assert_eq!(from_json(&to_json(&s)).unwrap(), s);
+        let long = Saved { recent: (0..100).map(|i| format!("x:{i}")).collect(), ..Default::default() };
+        assert_eq!(from_json(&to_json(&long)).unwrap().recent.len(), RECENT_MAX);
+    }
+
+    #[test]
     fn toggle_adds_and_removes() {
         let mut f = Vec::new();
         assert!(toggle(&mut f, "git:status"));
@@ -2069,7 +2244,7 @@ mod tests {
 
     #[test]
     fn saved_round_trips_and_cleans_up() {
-        let s = Saved { version: 2, favorites: vec!["git:status".into(), "future:entry".into()], sheet: "fav".into(), custom: vec![Custom { key: "a1".into(), code: "ls".into(), desc: "x".into() }] };
+        let s = Saved { version: 2, favorites: vec!["git:status".into(), "future:entry".into()], sheet: "fav".into(), custom: vec![Custom { key: "a1".into(), code: "ls".into(), desc: "x".into() }], ..Default::default() };
         assert_eq!(from_json(&to_json(&s)).unwrap(), s);
         let s = from_json("\u{feff}{\"favorites\":[\"a:b\",\"a:b\",\"\",\"c:d\"]}").unwrap();
         assert_eq!(s.favorites, vec!["a:b".to_string(), "c:d".to_string()]);

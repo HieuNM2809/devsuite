@@ -3,7 +3,8 @@
 //! highlighted editor, one-click copy, `${name}` / `${name:default}` and VS Code style `${1:text}`
 //! placeholders filled in a small form before copying, a usage count with "recently used" /
 //! "most used" / title sorting, search matches highlighted in the code and the list, duplicate
-//! (Ctrl+D), stars with a "Yêu thích" filter (Ctrl+Shift+S), JSON import / export, a library file
+//! (Ctrl+D), stars with a "Yêu thích" filter (Ctrl+Shift+S), a right-click menu on each row,
+//! Delete to delete the selected snippet (after asking), JSON import / export, a library file
 //! that cannot be read is backed up and never saved over until the user starts a new one, and atomic persistence in native-tb-snippets.json.
 //! A delete can be undone for a few seconds ("Hoàn tác" bar or Ctrl+Z); a failed save is retried
 //! and the library is written once more when the page closes.
@@ -186,6 +187,10 @@ fn normalize(s: &mut Snippet) {
         })
         .collect();
     s.folder = clean_folder(&s.folder);
+    // A title is one line (a hand-written import may hold line breaks, which the list cannot draw).
+    if s.title.contains(['\r', '\n']) {
+        s.title = s.title.split(['\r', '\n']).map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+    }
     if s.lang.trim().is_empty() {
         s.lang = Lang::Plain.name().to_string();
     } else if lang_of(&s.lang) != Lang::Plain || s.lang.eq_ignore_ascii_case("plain text") {
@@ -1157,15 +1162,21 @@ impl State {
                 self.toggle_favorite(id, now);
             }
         }
-        let (find, new, copy, up, down) = ctx.input_mut(|i| {
+        let (find, new, copy, up, down, del) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
                 free && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                 free && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                // Only with no text box focused, so it never eats a key meant for a field.
+                focused.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
             )
         });
+        if del {
+            // Asks first, like the trash button.
+            self.confirm_delete = self.selected.filter(|id| self.index_of(*id).is_some());
+        }
         if find {
             self.focus_search = true;
             if narrow {
@@ -1248,7 +1259,7 @@ impl State {
                 if r.clicked() && !busy && !self.snippets.is_empty() {
                     self.start_export(ui.ctx());
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nEsc trong ô tìm — xoá tìm kiếm\nNhấn đúp một dòng — sao chép\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nDelete — xoá đoạn đang chọn (có hỏi lại)\nEsc trong ô tìm — xoá tìm kiếm\nNhấn đúp một dòng — sao chép · chuột phải — thêm lựa chọn\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật"));
             });
         });
     }
@@ -1379,6 +1390,8 @@ impl State {
         let scroll_to = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::NULL.with("tb-snip-scroll"))).unwrap_or(false);
         let mut pick = None;
         let mut copy = None;
+        // From a row's right-click menu: duplicate, star, delete (after asking).
+        let (mut dup, mut fav, mut del) = (None, None, None);
         egui::ScrollArea::vertical().id_salt("tb-snip-scroll-area").auto_shrink(false).show(ui, |ui| {
             for &i in &self.view {
                 let s = &self.snippets[i];
@@ -1393,6 +1406,26 @@ impl State {
                 if sel && scroll_to {
                     resp.scroll_to_me(None);
                 }
+                let (id, starred) = (s.id, s.favorite);
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép")).clicked() {
+                        copy = Some(id);
+                        ui.close();
+                    }
+                    if ui.button(t("Nhân bản (Ctrl+D)")).clicked() {
+                        dup = Some(id);
+                        ui.close();
+                    }
+                    if ui.button(if starred { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao (Ctrl+Shift+S)") }).clicked() {
+                        fav = Some(id);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(t("Xoá… (Delete)")).clicked() {
+                        del = Some(id);
+                        ui.close();
+                    }
+                });
             }
         });
         if let Some(id) = pick {
@@ -1401,6 +1434,18 @@ impl State {
         }
         if let Some(id) = copy {
             self.copy(&ctx, id);
+        }
+        let now = ui.input(|i| i.time);
+        if let Some(id) = dup {
+            self.duplicate(id, now);
+            self.narrow_editor = true;
+        }
+        if let Some(id) = fav {
+            self.toggle_favorite(id, now);
+        }
+        if let Some(id) = del {
+            self.selected = Some(id);
+            self.confirm_delete = Some(id);
         }
     }
 
@@ -2162,6 +2207,13 @@ mod tests {
 
     fn gone_with(id: u64) -> Snippet {
         snip(id, "x", "SQL", &[], "")
+    }
+
+    #[test]
+    fn imported_titles_are_one_line() {
+        let list = from_json(r#"[{"title":"  Tạo nhánh\r\n\n  mới ","code":"x"},{"title":"a  b","code":"y"}]"#).unwrap();
+        assert_eq!(list[0].title, "Tạo nhánh mới");
+        assert_eq!(list[1].title, "a  b", "a title without line breaks is kept as written");
     }
 
     #[test]
