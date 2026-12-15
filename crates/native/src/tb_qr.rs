@@ -1494,9 +1494,25 @@ pub mod scan {
         }
     }
 
+    /// The picture in gray, transparent parts laid on white: a black code on a transparent
+    /// background (a common PNG export) would otherwise turn all black.
+    pub fn gray_on_white(img: &image::DynamicImage) -> image::GrayImage {
+        if !img.color().has_alpha() {
+            return img.to_luma8();
+        }
+        let rgba = img.to_rgba8();
+        let px = rgba.pixels().map(|p| {
+            let [r, g, b, a] = p.0;
+            let l = (r as u32 * 2126 + g as u32 * 7152 + b as u32 * 722 + 5000) / 10000;
+            let a = a as u32;
+            ((l * a + 255 * (255 - a) + 127) / 255) as u8
+        });
+        image::GrayImage::from_raw(rgba.width(), rgba.height(), px.collect()).unwrap_or_else(|| img.to_luma8())
+    }
+
     /// Reads a code from a picture; large pictures are scaled down first.
     pub fn scan_image(img: &image::DynamicImage) -> Result<String, String> {
-        let g = img.to_luma8();
+        let g = gray_on_white(img);
         let max = g.width().max(g.height());
         let mut err = String::from("image too small");
         for side in scan_sides(max) {
@@ -2520,6 +2536,12 @@ fn load_picture(path: &std::path::Path) -> Result<image::DynamicImage, String> {
     crate::tb_image::read_image_file(path).and_then(|b| crate::tb_image::decode_image(&b))
 }
 
+/// Reads a picture file to scan: like `load_picture`, and an SVG or SVGZ is drawn on white.
+fn load_scan_picture(path: &std::path::Path) -> Result<image::DynamicImage, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    crate::tb_image::read_image_file(path).and_then(|b| crate::tb_image::decode_picture(&b, &name))
+}
+
 /// The password of a WIFI: text, unescaped (None when it has none).
 fn wifi_password(payload: &str) -> Option<String> {
     let body = payload.get(..5).filter(|h| h.eq_ignore_ascii_case("WIFI:")).map(|_| &payload[5..])?;
@@ -2656,7 +2678,7 @@ impl State {
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
                 // Scrolls in a short window instead of cutting off the rows under the code.
                 ui.painter().rect_filled(right, 0.0, p.bg2);
-                let h = right.height() - 28.0;
+                let h = (right.height() - 28.0).max(0.0);
                 egui::ScrollArea::vertical().id_salt("tb-qr-preview").auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2862,6 +2884,7 @@ impl State {
             }
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let path = f.path().to_path_buf();
+            let file = name.clone();
             self.scan_with(ctx, name, move || {
                 // A huge file is refused before it is read.
                 if let Some(e) = std::fs::metadata(&path).ok().and_then(|m| crate::tb_image::file_size_problem(m.len())) {
@@ -2871,7 +2894,7 @@ impl State {
                     Ok(b) => b,
                     Err(_) => crate::tb_image::read_image_file(&path)?,
                 };
-                crate::tb_image::decode_image(&bytes)
+                crate::tb_image::decode_picture(&bytes, &file)
             });
         }
         if let Some(c) = pasted {
@@ -2892,9 +2915,9 @@ impl State {
         if self.scan_rx.is_some() {
             return;
         }
-        let Some(path) = rfd::FileDialog::new().set_title(t("Quét mã QR từ ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().set_title(t("Quét mã QR từ ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "svgz"]).pick_file() else { return };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.scan_with(ctx, name, move || load_picture(&path));
+        self.scan_with(ctx, name, move || load_scan_picture(&path));
     }
 
     /// Decodes a picture and scans it on a worker thread.
@@ -3555,7 +3578,7 @@ impl State {
                 }
                 Err(ScanErr::Open(e)) => {
                     ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.fg2)).wrap());
-                    hint(ui, p, t("Hỗ trợ PNG, JPEG, GIF, WebP, BMP và ICO."));
+                    hint(ui, p, t("Hỗ trợ PNG, JPEG, GIF, WebP, BMP, ICO và SVG."));
                 }
                 Err(ScanErr::NoCode(e)) => {
                     hint(ui, p, t("Hãy dùng ảnh rõ nét, mã nằm trọn trong khung, đủ lề sáng xung quanh và không bị méo phối cảnh nhiều."));
@@ -4315,6 +4338,33 @@ mod scan_ui_tests {
         assert_eq!(wifi_password(""), None);
         let w = wifi_from_payload("wifi:S:Quán cà phê;T:WPA;;").unwrap();
         assert_eq!((w.ssid.as_str(), w.sec), ("Quán cà phê", WifiSec::Wpa));
+    }
+
+    #[test]
+    fn transparent_parts_count_as_white() {
+        let mut img = image::RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(2, 0, image::Rgba([0, 0, 0, 128]));
+        let g = scan::gray_on_white(&image::DynamicImage::ImageRgba8(img));
+        assert_eq!(g.as_raw()[..2], [255, 0]);
+        assert!((120..=135).contains(&g.as_raw()[2]));
+        let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([255, 255, 255])));
+        assert_eq!(scan::gray_on_white(&rgb).as_raw(), &vec![255u8; 4]);
+    }
+
+    #[test]
+    fn a_code_on_a_transparent_background_and_a_saved_svg_scan() {
+        let code = qr::encode(b"https://example.com/qr", Ecl::M).unwrap();
+        // Black modules on a fully transparent background.
+        let (side, rgb) = render_rgb(&code, 4, 4, [0, 0, 0], [255, 255, 255]);
+        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| if c[0] > 127 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }).collect();
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(side as u32, side as u32, rgba).unwrap());
+        assert_eq!(scan::scan_image(&img).unwrap(), "https://example.com/qr");
+        // The SVG this tool saves, at 1 px per module, scans back.
+        let svg = render_svg(&code, 4, 1, [0, 0, 0], [255, 255, 255], None);
+        let img = crate::tb_image::decode_picture(svg.as_bytes(), "qr.svg").unwrap();
+        assert_eq!(scan::scan_image(&img).unwrap(), "https://example.com/qr");
     }
 
     #[test]

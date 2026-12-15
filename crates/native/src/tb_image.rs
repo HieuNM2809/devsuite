@@ -565,6 +565,28 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Result<DynamicImage, String> {
     reader(bytes)?.decode().map_err(decode_error)
 }
 
+/// The size an SVG of natural size `nat` is drawn at to be scanned: its longest side between
+/// 800 and 2000 px, so a QR code saved as a small SVG still has several pixels per module.
+pub fn svg_scan_size(nat: (f32, f32)) -> (u32, u32) {
+    let (w, h) = (nat.0.max(0.0), nat.1.max(0.0));
+    let long = w.max(h);
+    if !long.is_finite() || long < 0.001 {
+        return (800, 800);
+    }
+    let k = long.clamp(800.0, 2000.0) / long;
+    (((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1))
+}
+
+/// Decodes a picture to scan (QR): raster formats with the memory limit, SVG/SVGZ drawn on white.
+pub(crate) fn decode_picture(bytes: &[u8], name: &str) -> Result<DynamicImage, String> {
+    if !bytes.is_empty() && looks_like_svg(bytes, name) {
+        let (_, nat) = rasterise_svg(bytes, 1, 1, None)?;
+        let (w, h) = svg_scan_size(nat);
+        return rasterise_svg(bytes, w, h, Some([255, 255, 255, 255])).map(|(img, _)| img);
+    }
+    decode_image(bytes)
+}
+
 /// The SVG source of `bytes`: SVGZ (gzip) is unpacked so the SVG tab shows text, not binary.
 fn svg_source(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -1717,7 +1739,9 @@ impl State {
                 _ => {}
             }
         }
-        if typing {
+        // A question on screen (overwrite, favicon, replace) holds the shortcuts: Ctrl+Z behind
+        // "overwrite the original?" would change the image about to be saved.
+        if typing || self.confirm_over.is_some() || self.fav_confirm.is_some() || self.pending_open.is_some() {
             return;
         }
         use egui::{Key, Modifiers};
@@ -3520,6 +3544,23 @@ mod limit_tests {
         DynamicImage::new_rgb8(64, 64).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(decode_image(&png).unwrap().dimensions(), (64, 64));
         assert!(decode_image(&png[..png.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn svgs_are_scanned_at_a_readable_size_on_white() {
+        assert_eq!(svg_scan_size((100.0, 50.0)), (800, 400));
+        assert_eq!(svg_scan_size((1000.0, 1000.0)), (1000, 1000));
+        assert_eq!(svg_scan_size((10_000.0, 5000.0)), (2000, 1000));
+        assert_eq!(svg_scan_size((0.0, 0.0)), (800, 800));
+        assert_eq!(svg_scan_size((f32::NAN, 3.0)), (800, 800));
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="5" width="5" height="10" fill="#000"/></svg>"##;
+        let img = decode_picture(svg, "code.svg").unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (800, 800));
+        // The empty half is white, not transparent black.
+        assert_eq!(img.get_pixel(10, 400).0, [255, 255, 255, 255]);
+        assert_eq!(img.get_pixel(790, 400).0[..3], [0, 0, 0]);
+        assert!(decode_picture(b"<svg", "bad.svg").is_err());
+        assert!(decode_picture(b"", "empty.svg").is_err());
     }
 
     #[test]
