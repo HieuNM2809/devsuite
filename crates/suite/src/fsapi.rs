@@ -303,6 +303,20 @@ fn encode(text: &str, encoding: &str) -> Vec<u8> {
     }
 }
 
+/// `new_text` encoded as `enc`, only if that is lossless: `old_text` (decoded from `old_bytes`)
+/// must encode back to exactly `old_bytes`, and every character of `new_text` must exist in `enc`.
+/// None means a rewrite would change the file beyond the edit (replace in files skips it).
+fn encode_exact(old_bytes: &[u8], old_text: &str, new_text: &str, enc: &str) -> Option<Vec<u8>> {
+    if encode(old_text, enc) != old_bytes {
+        return None;
+    }
+    if enc == "windows-1252" {
+        let (bytes, _, unmappable) = encoding_rs::WINDOWS_1252.encode(new_text);
+        return (!unmappable).then(|| bytes.into_owned());
+    }
+    Some(encode(new_text, enc))
+}
+
 fn base64_decode(s: &str) -> Vec<u8> {
     let val = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -439,7 +453,8 @@ async fn rename(Json(r): Json<RenameReq>) -> Response {
         return err(StatusCode::BAD_REQUEST, "cannot move a drive root or the home folder");
     }
     blocking(move || {
-        if to.exists() {
+        // On Windows "a.txt" -> "A.txt" names the same file, which already "exists".
+        if to.exists() && !case_only_rename(&from, &to, cfg!(windows)) {
             return err(StatusCode::CONFLICT, "target already exists");
         }
         match std::fs::rename(&from, &to) {
@@ -448,6 +463,14 @@ async fn rename(Json(r): Json<RenameReq>) -> Response {
         }
     })
     .await
+}
+
+/// Is renaming `from` to `to` only a change of letter case, on a file system that ignores case
+/// (`insensitive`, i.e. Windows)? Then `to` "exists" because it is `from` itself.
+fn case_only_rename(from: &Path, to: &Path, insensitive: bool) -> bool {
+    let norm = |p: &Path| lexical(p).to_string_lossy().replace('/', "\\");
+    let (a, b) = (norm(from), norm(to));
+    insensitive && a != b && a.to_lowercase() == b.to_lowercase()
 }
 
 /// Drive roots ("C:\", "/") and the user's home folder are never deleted or moved.
@@ -633,7 +656,10 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
             }
             // Literal replacement unless regex mode (where $1 group references are allowed).
             let out = if r.regex { re.replace_all(&text, r.replacement.as_str()) } else { re.replace_all(&text, regex::NoExpand(&r.replacement)) };
-            if write_atomic(&path, &encode(&out, enc)).is_ok() {
+            // Never rewrite a file whose bytes would change outside the replaced text: invalid
+            // UTF-8 after a BOM, a broken UTF-16 pair, or a replacement Windows-1252 cannot store.
+            let Some(new_bytes) = encode_exact(&bytes, &text, &out, enc) else { errors.push(p.clone()); continue };
+            if write_atomic(&path, &new_bytes).is_ok() {
                 files += 1;
                 count += n;
             } else {
@@ -660,6 +686,10 @@ struct SearchQ {
 }
 
 async fn search(Query(q): Query<SearchQ>) -> Response {
+    // An empty pattern matches every line of every file.
+    if q.q.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "empty search text");
+    }
     let re = match build_regex(&q.q, q.regex, q.case, q.word) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
@@ -901,6 +931,59 @@ mod tests {
         assert_eq!(decode(b"a\0b"), None);
         assert_eq!(base64_decode("aGk="), b"hi");
         assert_eq!(base64_decode("!!"), b"");
+    }
+
+    #[test]
+    fn case_only_renames() {
+        let (a, b) = if cfg!(windows) { (r"C:\x\a.txt", r"C:\x\A.txt") } else { ("/x/a.txt", "/x/A.txt") };
+        assert!(case_only_rename(Path::new(a), Path::new(b), true));
+        assert!(case_only_rename(Path::new("C:/x/ghi chú.md"), Path::new(r"C:\x\Ghi Chú.md"), true));
+        assert!(!case_only_rename(Path::new(a), Path::new(b), false), "case-sensitive file systems keep the check");
+        assert!(!case_only_rename(Path::new(a), Path::new(a), true), "same name is not a rename");
+        assert!(!case_only_rename(Path::new(a), Path::new(if cfg!(windows) { r"C:\x\b.txt" } else { "/x/b.txt" }), true));
+    }
+
+    #[test]
+    fn exact_encoding_for_replace() {
+        // Lossless files are re-encoded.
+        let old = encode("alpha", "utf-16le");
+        assert_eq!(encode_exact(&old, "alpha", "gamma", "utf-16le"), Some(encode("gamma", "utf-16le")));
+        let old = encode("café", "windows-1252");
+        assert_eq!(encode_exact(&old, "café", "thé €", "windows-1252"), Some(vec![b't', b'h', 0xE9, b' ', 0x80]));
+        // A character Windows-1252 lacks is not turned into "&#417;".
+        assert_eq!(encode_exact(&old, "café", "cơm", "windows-1252"), None);
+        // Invalid UTF-8 after a BOM was decoded lossily: writing it back would destroy bytes.
+        let bad = [0xEF, 0xBB, 0xBF, b'a', 0xFF, b'b'];
+        let (text, enc) = decode(&bad).unwrap();
+        assert_eq!(enc, "utf-8-bom");
+        assert_eq!(encode_exact(&bad, &text, "x", enc), None);
+        // A lone UTF-16 surrogate, likewise.
+        let lone = [0xFF, 0xFE, 0x00, 0xD8, b'a', 0];
+        let (text, enc) = decode(&lone).unwrap();
+        assert_eq!(encode_exact(&lone, &text, "x", enc), None);
+    }
+
+    #[tokio::test]
+    async fn replace_skips_files_it_cannot_write_back_exactly() {
+        let dir = temp_dir("replace-exact");
+        let f = dir.join("w.txt");
+        let original = encode("café au lait", "windows-1252");
+        std::fs::write(&f, &original).unwrap();
+        let path = f.to_string_lossy().into_owned();
+        let req = ReplaceReq { q: "café".into(), replacement: "cà phê sữa".into(), paths: vec![path.clone()], regex: false, case: true, word: false };
+        let res = replace(Json(req)).await;
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(v["files"], 0);
+        assert_eq!(v["errors"][0], path.as_str());
+        assert_eq!(std::fs::read(&f).unwrap(), original, "file left untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_search_is_refused() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let res = search(Query(SearchQ { root: root.into(), q: String::new(), regex: false, case: false, word: false })).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
