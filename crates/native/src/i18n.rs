@@ -7711,6 +7711,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các mục bạn sao chép gần đây, mới nhất trước", "Entries you copied recently, newest first"),
             ("Chưa sao chép mục nào", "Nothing copied yet"),
             ("Các mục bạn sao chép gần đây sẽ hiện ở đây để dùng lại nhanh.", "Entries you copy will show up here for quick reuse."),
+            ("Từ tắt có ký tự không phải chữ (dấu câu, hoặc chữ số khi gõ Telex): gõ tới đó là hết từ, nên dòng này không bao giờ được thay.", "The abbreviation has a character that is not a letter (punctuation, or a digit when typing Telex): typing it ends the word, so this row never expands."),
+            ("Đặt lại dấu thanh theo kiểu mới: hòa → hoà, thúy → thuý, khỏe → khoẻ. Từ không phải tiếng Việt giữ nguyên.", "Move tone marks to the modern place: hòa → hoà, thúy → thuý, khỏe → khoẻ. Non-Vietnamese words stay as they are."),
+            ("Đặt lại dấu thanh theo kiểu cũ: hoà → hòa, thuý → thúy, khoẻ → khỏe. Từ không phải tiếng Việt giữ nguyên.", "Move tone marks to the classic place: hoà → hòa, thuý → thúy, khoẻ → khỏe. Non-Vietnamese words stay as they are."),
+            ("Nội dung có thể chứa {date}, {time}, {year}, {weekday}: điền ngày, giờ, năm, thứ lúc gõ.", "The text may contain {date}, {time}, {year}, {weekday}: filled with the date, time, year and weekday when typed."),
         ])
     })
 }
