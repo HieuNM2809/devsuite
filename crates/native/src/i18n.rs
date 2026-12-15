@@ -7738,6 +7738,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các ô cách nhau bởi Tab, dán thẳng vào bảng tính", "Cells separated by tabs, paste straight into a spreadsheet"),
             ("Sao chép dòng kèm tiêu đề", "Copy row with headers"),
             ("Chuột phải vào một ô để sao chép ô hoặc cả dòng", "Right-click a cell to copy it or its whole row"),
+            ("Thả tệp .mmd để mở", "Drop a .mmd file to open it"),
+            ("Chỉ mở được tệp .mmd, .mermaid, .md hoặc .txt", "Only .mmd, .mermaid, .md or .txt files can be opened"),
+            ("Bỏ ghim trước khi xoá", "Unpin it before deleting"),
+            ("{} ký tự đã chọn", "{} characters selected"),
         ])
     })
 }
