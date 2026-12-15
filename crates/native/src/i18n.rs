@@ -7776,6 +7776,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lồng nhau quá sâu: tối đa {MAX_DEPTH} tầng ngoặc", "Nested too deeply: at most {MAX_DEPTH} levels of brackets"),
             ("Dung lượng không được âm", "Size cannot be negative"),
             ("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Nhiều số cùng loại được cộng lại: 5 ft 11 in to cm, 1 h 30 min in min. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị", "Type a conversion: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Several quantities of one kind add up: 5 ft 11 in to cm, 1 h 30 min in min. Download time: 5 GB at 100 Mbps.\n\nShortcuts:\nCtrl+K: go to the quick box\nEnter: open in the table\nCtrl+Enter: pin the conversion\nEsc: clear the box\nAlt+↑ / Alt+↓: change unit category"),
+            ("Làm lại lựa chọn vừa hoàn tác", "Redo the undone pick"),
+            ("Tự gộp", "Auto-merge"),
+            ("Làm lại lựa chọn vừa hoàn tác (Ctrl+Y)", "Redo the undone pick (Ctrl+Y)"),
+            ("Chưa hoàn tác gì để làm lại", "Nothing undone to redo"),
+            ("Tự gộp {} xung đột", "Auto-merge {} conflicts"),
+            ("Gộp từng dòng các xung đột mà hai bên giống nhau, một bên không đổi so với bản gốc, hoặc hai bên sửa các dòng khác nhau. Các xung đột còn lại để bạn chọn.", "Merges line by line the conflicts where both sides are the same, one side is unchanged from the base, or the sides changed different lines. The rest are left for you to pick."),
+            ("Dòng bắt đầu xung đột trong file lúc mở", "Line where the conflict starts in the file as opened"),
+            ("Lấy cả thay đổi của hai bên: chúng sửa các dòng khác nhau (hoặc giống nhau)", "Take both sides' changes: they touch different lines (or are the same)"),
+            ("Kết quả tự gộp", "Auto-merged result"),
         ])
     })
 }
