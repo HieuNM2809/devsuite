@@ -7847,6 +7847,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các tab có thay đổi chưa lưu vẫn mở", "Tabs with unsaved changes stay open"),
             ("Ẩn thông báo", "Dismiss message"),
             ("{} tab có thay đổi chưa lưu vẫn mở dạng request mới", "{} tab(s) with unsaved changes stay open as new requests"),
+            ("Kết quả là data:<kiểu MIME>;base64,… để dán vào src của <img>, CSS url(…) hoặc HTML", "Output a data:<MIME type>;base64,… URL to paste into an <img> src, CSS url(…) or HTML"),
+            ("Data URL luôn dùng Base64 chuẩn, có dấu =, trên một dòng", "A data URL always uses standard Base64 with = padding on one line"),
+            ("Tệp trên Windows thường xuống dòng bằng CRLF, trên Linux / macOS bằng LF: chọn đúng để hash của văn bản khớp với hash của tệp", "Files on Windows usually end lines with CRLF, on Linux / macOS with LF: pick the right one so the text's hash matches the file's hash"),
+            ("Mở tệp văn bản", "Open text file"),
+            ("Mở tệp văn bản vào ô này (Ctrl+O, hoặc kéo thả)", "Open a text file into this box (Ctrl+O, or drag and drop)"),
+            ("Đang đọc tệp…", "Reading file…"),
+            ("Tệp quá lớn ({}) để đọc làm văn bản: tối đa 10 MB", "File too large ({}) to read as text: 10 MB at most"),
+            ("Đã nạp {} vào đầu vào", "Loaded {} into the input"),
+            ("Tệp không phải văn bản UTF-8 (byte lỗi ở vị trí {}): dùng Base64 / Hex mã hoá cho tệp nhị phân", "The file is not UTF-8 text (bad byte at position {}): use Base64 / Hex encode for binary files"),
+            ("Mở tệp: dữ liệu (Base64 / Hex mã hoá, Hash) hoặc văn bản (các chế độ khác)", "Open file: data (Base64 / Hex encode, Hash) or text (other modes)"),
         ])
     })
 }
