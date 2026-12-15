@@ -127,6 +127,10 @@ struct Opts {
     jwt_build: bool,
     /// The HMAC hash the builder signs with (SHA-256 / 384 / 512).
     jwt_alg: HmacAlgo,
+    /// Base64 encode gives a whole `data:<mime>;base64,…` URL.
+    b64_data_url: bool,
+    /// Line breaks of the text hashed (Hash) or signed (HMAC).
+    eol: Eol,
 }
 
 impl Default for Opts {
@@ -154,6 +158,8 @@ impl Default for Opts {
             inflate: Inflate::Auto,
             jwt_build: false,
             jwt_alg: HmacAlgo::Sha256,
+            b64_data_url: false,
+            eol: Eol::Keep,
         }
     }
 }
@@ -319,10 +325,15 @@ pub fn html_decode(s: &str) -> String {
         let decoded = end.and_then(|e| {
             let name = &rest[1..e];
             if let Some(num) = name.strip_prefix('#') {
-                let v = match num.strip_prefix(['x', 'X']) {
-                    Some(h) => u32::from_str_radix(h, 16).ok(),
-                    None => num.parse::<u32>().ok(),
-                }?;
+                let (digits, radix) = match num.strip_prefix(['x', 'X']) {
+                    Some(h) => (h, 16),
+                    None => (num, 10),
+                };
+                if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                    return None;
+                }
+                // A number too big for any character (&#99999999999;) is U+FFFD, as in browsers.
+                let v = u32::from_str_radix(digits, radix).unwrap_or(u32::MAX);
                 Some((char::from_u32(v).filter(|c| *c != '\0').unwrap_or('\u{fffd}'), e))
             } else {
                 NAMED.iter().find(|(n, _)| *n == name).map(|(_, c)| (*c, e))
@@ -562,21 +573,43 @@ pub fn b32_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 58^5: Base58 is worked in limbs of five digits, so the quadratic loops below run on
+/// 4-byte words and 5-digit limbs instead of single bytes and digits (about 20 times fewer steps).
+const B58_LIMB: u64 = 58 * 58 * 58 * 58 * 58;
+
 /// Base58 with the Bitcoin alphabet; each leading zero byte becomes a `1`.
 pub fn b58_encode(data: &[u8]) -> String {
     let zeros = data.iter().take_while(|&&b| b == 0).count();
-    let mut digits: Vec<u8> = Vec::new();
-    for &b in &data[zeros..] {
-        let mut carry = b as u32;
-        for d in digits.iter_mut() {
-            carry += (*d as u32) << 8;
-            *d = (carry % 58) as u8;
-            carry /= 58;
+    let rest = &data[zeros..];
+    // Little-endian limbs in base 58^5.
+    let mut limbs: Vec<u64> = Vec::with_capacity(rest.len() * 138 / 500 + 2);
+    let mut i = 0;
+    while i < rest.len() {
+        // The first word takes the odd bytes so every later one is a whole 4 bytes.
+        let n = if i == 0 { match rest.len() % 4 { 0 => 4, k => k } } else { 4 };
+        let mut carry = rest[i..i + n].iter().fold(0u64, |a, &b| a << 8 | b as u64);
+        let shift = 8 * n as u32;
+        for l in limbs.iter_mut() {
+            // l < 58^5 < 2^30, so l·2^32 + carry stays far below 2^64.
+            let v = (*l << shift) + carry;
+            *l = v % B58_LIMB;
+            carry = v / B58_LIMB;
         }
         while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
+            limbs.push(carry % B58_LIMB);
+            carry /= B58_LIMB;
         }
+        i += n;
+    }
+    let mut digits: Vec<u8> = Vec::with_capacity(limbs.len() * 5);
+    for mut l in limbs {
+        for _ in 0..5 {
+            digits.push((l % 58) as u8);
+            l /= 58;
+        }
+    }
+    while digits.last() == Some(&0) {
+        digits.pop();
     }
     let mut out = "1".repeat(zeros);
     out.extend(digits.iter().rev().map(|&d| B58[d as usize] as char));
@@ -588,23 +621,36 @@ pub fn b58_decode(s: &str) -> Result<Vec<u8>, String> {
     if s.len() > MAX_B58 * 2 {
         return Err(t("Base58 chỉ dùng cho dữ liệu ngắn (tối đa 64 KB)").to_string());
     }
-    let zeros = s.chars().take_while(|&c| c == '1').count();
-    let mut bytes: Vec<u8> = Vec::new();
-    for (i, c) in s.chars().enumerate() {
-        let v = B58.iter().position(|&b| b as char == c).ok_or_else(|| tf(format!("Ký tự không hợp lệ '{}' ở vị trí {}", c.escape_default(), i + 1)))?;
-        let mut carry = v as u32;
-        for b in bytes.iter_mut() {
-            carry += (*b as u32) * 58;
-            *b = (carry & 0xff) as u8;
-            carry >>= 8;
+    let vals = s
+        .chars()
+        .enumerate()
+        .map(|(i, c)| B58.iter().position(|&b| b as char == c).map(|v| v as u64).ok_or_else(|| tf(format!("Ký tự không hợp lệ '{}' ở vị trí {}", c.escape_default(), i + 1))))
+        .collect::<Result<Vec<u64>, String>>()?;
+    let zeros = vals.iter().take_while(|&&v| v == 0).count();
+    let body = &vals[zeros..];
+    // Little-endian limbs in base 2^32, fed five digits at a time.
+    let mut limbs: Vec<u64> = Vec::with_capacity(body.len() * 733 / 4000 + 2);
+    let mut i = 0;
+    while i < body.len() {
+        let n = if i == 0 { match body.len() % 5 { 0 => 5, k => k } } else { 5 };
+        let mut carry = body[i..i + n].iter().fold(0u64, |a, &d| a * 58 + d);
+        let mul = 58u64.pow(n as u32);
+        for l in limbs.iter_mut() {
+            // l < 2^32 and mul ≤ 58^5 < 2^30: no overflow.
+            let v = *l * mul + carry;
+            *l = v & 0xffff_ffff;
+            carry = v >> 32;
         }
         while carry > 0 {
-            bytes.push((carry & 0xff) as u8);
-            carry >>= 8;
+            limbs.push(carry & 0xffff_ffff);
+            carry >>= 32;
         }
+        i += n;
     }
     let mut out = vec![0u8; zeros];
-    out.extend(bytes.iter().rev());
+    let bytes: Vec<u8> = limbs.iter().rev().flat_map(|&l| (l as u32).to_be_bytes()).collect();
+    let lead = bytes.iter().take_while(|&&b| b == 0).count();
+    out.extend_from_slice(&bytes[lead..]);
     Ok(out)
 }
 
@@ -1574,6 +1620,88 @@ pub fn query_json(q: &[(String, String)]) -> String {
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
 }
 
+/// The MIME type a `data:` URL of these bytes carries: sniffed for images, else from the file
+/// extension, else text or octet-stream.
+pub fn data_url_mime(bytes: &[u8], file_name: Option<&str>) -> &'static str {
+    if let Some((_, ext)) = image_kind(bytes) {
+        return match ext {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            _ => "image/x-icon",
+        };
+    }
+    let ext = file_name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let by_ext = match ext.as_str() {
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "pdf" => Some("application/pdf"),
+        "json" => Some("application/json"),
+        "js" | "mjs" => Some("text/javascript"),
+        "css" => Some("text/css"),
+        "html" | "htm" => Some("text/html"),
+        "csv" => Some("text/csv"),
+        "xml" => Some("application/xml"),
+        "woff2" => Some("font/woff2"),
+        "woff" => Some("font/woff"),
+        "ttf" => Some("font/ttf"),
+        "otf" => Some("font/otf"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "wasm" => Some("application/wasm"),
+        "zip" => Some("application/zip"),
+        _ => None,
+    };
+    match by_ext {
+        Some(m) => m,
+        None if std::str::from_utf8(bytes).is_ok() => "text/plain;charset=utf-8",
+        None => "application/octet-stream",
+    }
+}
+
+/// How line breaks of typed text are hashed / signed.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
+pub enum Eol {
+    /// As typed or pasted.
+    #[default]
+    Keep,
+    Lf,
+    Crlf,
+}
+
+/// The text with its line breaks made LF or CRLF (a mix of both included).
+pub fn apply_eol(s: &str, eol: Eol) -> std::borrow::Cow<'_, str> {
+    match eol {
+        Eol::Keep => s.into(),
+        Eol::Lf if !s.contains('\r') => s.into(),
+        Eol::Lf => s.replace("\r\n", "\n").into(),
+        Eol::Crlf if !s.contains('\n') => s.into(),
+        Eol::Crlf => s.replace("\r\n", "\n").replace('\n', "\r\n").into(),
+    }
+}
+
+/// The text of a file loaded into the input: UTF-8 (a BOM is dropped) or UTF-16 with a BOM, as
+/// Notepad and Windows PowerShell write it.
+pub fn text_from_file(b: &[u8]) -> Result<String, String> {
+    let utf16 = |rest: &[u8], le: bool| {
+        let units = rest.chunks(2).map(|c| if c.len() < 2 { 0xfffd } else if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+        char::decode_utf16(units).map(|r| r.unwrap_or('\u{fffd}')).collect::<String>()
+    };
+    match b {
+        [0xff, 0xfe, rest @ ..] => Ok(utf16(rest, true)),
+        [0xfe, 0xff, rest @ ..] => Ok(utf16(rest, false)),
+        _ => {
+            let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(b);
+            std::str::from_utf8(b).map(str::to_string).map_err(|e| tf(format!("Tệp không phải văn bản UTF-8 (byte lỗi ở vị trí {}): dùng Base64 / Hex mã hoá cho tệp nhị phân", e.valid_up_to() + 1)))
+        }
+    }
+}
+
 // ---------- background jobs ----------
 
 struct Job<T> {
@@ -1642,6 +1770,9 @@ pub struct State {
     file: Option<FileSrc>,
     load_job: Option<Job<Vec<u8>>>,
     hash_job: Option<Job<Hashes>>,
+    /// A text file being read into the input (the modes that take text), and its name.
+    text_job: Option<Job<Vec<u8>>>,
+    text_name: String,
     dirty: bool,
     out: Out,
     /// The decoded bytes behind `out` (Base64 / Hex decode), for "Save file".
@@ -1682,6 +1813,8 @@ impl Default for State {
             file: None,
             load_job: None,
             hash_job: None,
+            text_job: None,
+            text_name: String::new(),
             dirty: true,
             out: Out::Empty,
             decoded: None,
@@ -1713,7 +1846,7 @@ impl State {
     }
 
     fn busy(&self) -> bool {
-        self.load_job.is_some() || self.hash_job.is_some()
+        self.load_job.is_some() || self.hash_job.is_some() || self.text_job.is_some()
     }
 
     fn open_file(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -1740,12 +1873,42 @@ impl State {
         }
     }
 
+    /// Whether the current mode reads a dropped / opened file as text into its input (the decode
+    /// directions, URL / HTML / Unicode, the JWT reader and HMAC).
+    fn text_file_ok(&self) -> bool {
+        !self.file_mode() && self.o.mode != Mode::Hash && !(self.o.mode == Mode::Jwt && self.o.jwt_build)
+    }
+
+    /// Reads a text file (≤ 10 MB) into the input on a worker thread.
+    fn open_text_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let size = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return kit::toast(ctx, kit::Kind::Error, t("Hãy chọn một tệp, không phải thư mục")),
+            Err(e) => return kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
+        };
+        if size > MAX_TEXT_FILE {
+            return kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp quá lớn ({}) để đọc làm văn bản: tối đa 10 MB", human_size(size))));
+        }
+        if let Some(j) = self.text_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        self.text_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.text_job = Some(Job::spawn(ctx, path, size, read_all));
+    }
+
+    fn pick_text_file(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
+            self.open_text_file(ctx, path);
+        }
+    }
+
     fn cancel_jobs(&mut self) {
-        for c in [self.load_job.as_ref().map(|j| &j.cancel), self.hash_job.as_ref().map(|j| &j.cancel)].into_iter().flatten() {
+        for c in [self.load_job.as_ref().map(|j| &j.cancel), self.hash_job.as_ref().map(|j| &j.cancel), self.text_job.as_ref().map(|j| &j.cancel)].into_iter().flatten() {
             c.store(true, Ordering::Relaxed);
         }
         self.load_job = None;
         self.hash_job = None;
+        self.text_job = None;
     }
 
     fn clear(&mut self) {
@@ -1777,6 +1940,17 @@ impl State {
             self.hash_job = None;
             self.hashes = Some(r);
         }
+        if let Some(r) = self.text_job.as_ref().and_then(|j| j.take()) {
+            self.text_job = None;
+            match r.and_then(|b| text_from_file(&b)) {
+                Ok(s) => {
+                    self.input = s;
+                    self.dirty = true;
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nạp {} vào đầu vào", self.text_name)));
+                }
+                Err(e) => kit::toast(ctx, kit::Kind::Error, e),
+            }
+        }
         if self.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
@@ -1786,6 +1960,12 @@ impl State {
             let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()));
             if let Some(path) = dropped {
                 self.open_file(ctx, path);
+            }
+        } else if self.text_file_ok() {
+            // The text modes read a dropped file as text (a .b64 / .hex / token file…).
+            let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()));
+            if let Some(path) = dropped {
+                self.open_text_file(ctx, path);
             }
         }
         self.ensure_jobs(ctx);
@@ -1819,6 +1999,12 @@ impl State {
                 }
                 let src = |s: &String| file_bytes.as_ref().map_or(s.as_bytes().to_vec(), |b| b.to_vec());
                 self.out = match (m, o.dir) {
+                    (Mode::Base64, Dir::Encode) if o.b64_data_url => {
+                        // A data URL is standard Base64 with padding on one line (RFC 2397).
+                        let data = src(&self.input);
+                        let name = file_bytes.as_ref().and_then(|_| self.file.as_ref()).map(|f| f.name.as_str());
+                        Out::Text(format!("data:{};base64,{}", data_url_mime(&data, name), b64_encode(&data, false, true)))
+                    }
                     (Mode::Base64, Dir::Encode) => Out::Text(wrap_lines(&b64_encode(&src(&self.input), o.b64_url, o.b64_pad), o.b64_wrap)),
                     (Mode::Base64, Dir::Decode) => self.bytes_out(b64_decode(&self.input)),
                     (Mode::Url, Dir::Encode) => Out::Text(url_encode(&self.input, o.url_full)),
@@ -1852,12 +2038,12 @@ impl State {
             Mode::Jwt => self.jwt = if self.input.trim().is_empty() { None } else { Some(jwt_decode(&self.input)) },
             Mode::Hash => {
                 if !o.hash_file {
-                    self.hashes = Some(Ok(hash_all(self.input.as_bytes())));
+                    self.hashes = Some(Ok(hash_all(apply_eol(&self.input, o.eol).as_bytes())));
                 }
             }
             Mode::Hmac => {
                 let key = if o.hmac_key_hex { hex_decode(&self.key).map_err(|e| tf(format!("Khoá hex không hợp lệ: {e}"))) } else { Ok(self.key.as_bytes().to_vec()) };
-                self.hmac = Some(key.map(|k| hmac(o.hmac_algo, &k, self.input.as_bytes())));
+                self.hmac = Some(key.map(|k| hmac(o.hmac_algo, &k, apply_eol(&self.input, o.eol).as_bytes())));
             }
             _ => {}
         }
@@ -2013,6 +2199,8 @@ impl State {
             }
             if self.file_mode() {
                 self.pick_file(&ctx);
+            } else if self.text_file_ok() {
+                self.pick_text_file(&ctx);
             } else {
                 kit::toast(&ctx, kit::Kind::Info, t("Chế độ này không nhận tệp: dùng Base64 / Hex / Base32 khi mã hoá, hoặc Hash"));
             }
@@ -2089,10 +2277,17 @@ impl State {
         let enc = o.dir == Dir::Encode;
         match o.mode {
             Mode::Base64 if enc => {
-                kit::seg(ui, p, &mut o.b64_url, &[(false, t("Chuẩn")), (true, "URL-safe")]);
-                ui.checkbox(&mut o.b64_pad, t("Có dấu = ở cuối"));
-                ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
-                kit::seg(ui, p, &mut o.b64_wrap, &[(0, t("Không")), (64, "64 · PEM"), (76, "76 · MIME")]);
+                ui.checkbox(&mut o.b64_data_url, "Data URL").on_hover_text(t("Kết quả là data:<kiểu MIME>;base64,… để dán vào src của <img>, CSS url(…) hoặc HTML"));
+                let plain = !o.b64_data_url;
+                let why = t("Data URL luôn dùng Base64 chuẩn, có dấu =, trên một dòng");
+                ui.add_enabled_ui(plain, |ui| kit::seg(ui, p, &mut o.b64_url, &[(false, t("Chuẩn")), (true, "URL-safe")])).response.on_disabled_hover_text(why);
+                ui.add_enabled(plain, egui::Checkbox::new(&mut o.b64_pad, t("Có dấu = ở cuối"))).on_disabled_hover_text(why);
+                ui.add_enabled_ui(plain, |ui| {
+                    ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
+                    kit::seg(ui, p, &mut o.b64_wrap, &[(0, t("Không")), (64, "64 · PEM"), (76, "76 · MIME")]);
+                })
+                .response
+                .on_disabled_hover_text(why);
             }
             Mode::Base64 => {
                 ui.label(RichText::new(t("Nhận cả hai bảng chữ, có hoặc không có dấu =")).size(12.0).color(p.fg3));
@@ -2139,6 +2334,9 @@ impl State {
                 let before = o.hash_file;
                 kit::seg(ui, p, &mut o.hash_file, &[(false, t("Văn bản")), (true, t("Tệp"))]);
                 ui.checkbox(&mut o.hash_upper, t("Chữ hoa"));
+                if !o.hash_file {
+                    eol_ui(ui, p, &mut o.eol);
+                }
                 if before != o.hash_file {
                     self.cancel_jobs();
                     self.hashes = None;
@@ -2149,6 +2347,7 @@ impl State {
                 kit::seg(ui, p, &mut o.hmac_algo, &[(HmacAlgo::Md5, "MD5"), (HmacAlgo::Sha1, "SHA-1"), (HmacAlgo::Sha256, "SHA-256"), (HmacAlgo::Sha384, "SHA-384"), (HmacAlgo::Sha512, "SHA-512")]);
                 ui.label(RichText::new(t("Khoá:")).color(p.fg2));
                 kit::seg(ui, p, &mut o.hmac_key_hex, &[(false, t("Văn bản")), (true, "Hex")]);
+                eol_ui(ui, p, &mut o.eol);
             }
             _ => {}
         }
@@ -2233,6 +2432,8 @@ impl State {
             _ => self.in_info.clone(),
         };
         let mut pick = false;
+        let mut pick_text = false;
+        let text_busy = self.text_job.is_some();
         let mut clear = false;
         Self::pane(
             ui,
@@ -2246,6 +2447,9 @@ impl State {
                 }
                 if file_mode && kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
                     pick = true;
+                }
+                if !file_mode && text_file_btn(ui, p, text_busy) {
+                    pick_text = true;
                 }
             },
             |ui, bh| {
@@ -2273,6 +2477,9 @@ impl State {
         );
         if pick {
             self.pick_file(ctx);
+        }
+        if pick_text {
+            self.pick_text_file(ctx);
         }
         if clear {
             self.clear();
@@ -2616,6 +2823,7 @@ impl State {
         egui::ScrollArea::vertical().id_salt("tb-enc-jwt").show(ui, |ui| {
             let info = self.in_info.clone();
             let mut clear = false;
+            let (text_busy, mut pick_text) = (self.text_job.is_some(), false);
             Self::pane(
                 ui,
                 p,
@@ -2625,6 +2833,9 @@ impl State {
                 |ui| {
                     if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
                         clear = true;
+                    }
+                    if text_file_btn(ui, p, text_busy) {
+                        pick_text = true;
                     }
                 },
                 |ui, bh| {
@@ -2637,6 +2848,9 @@ impl State {
             );
             if clear {
                 self.clear();
+            }
+            if pick_text {
+                self.pick_text_file(ui.ctx());
             }
             ui.add_space(10.0);
             match &self.jwt {
@@ -2792,7 +3006,7 @@ impl State {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("So với hash mong đợi")).color(p.fg2));
-                ui.add(egui::TextEdit::singleline(&mut self.expected).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 26.0)).hint_text(t("Dán hash, ví dụ từ trang tải về…")));
+                ui.add(egui::TextEdit::singleline(&mut self.expected).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán hash, ví dụ từ trang tải về…")));
             });
             ui.add_space(8.0);
             match &self.hashes {
@@ -2833,7 +3047,7 @@ impl State {
                 ui.label(RichText::new(t("Khoá bí mật")).color(p.fg2));
                 let hint = if self.o.hmac_key_hex { t("Khoá dạng hex, ví dụ 0b0b0b…") } else { t("Khoá dạng văn bản") };
                 let w = (ui.available_width() - 40.0).max(80.0);
-                if ui.add(egui::TextEdit::singleline(&mut self.key).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 26.0)).hint_text(hint)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut self.key).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
                     self.dirty = true;
                 }
                 if kit::icon_btn_on(ui, p, "eye", if self.show_key { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_key).clicked() {
@@ -2844,6 +3058,7 @@ impl State {
             ui.add_space(8.0);
             let info = self.in_info.clone();
             let mut clear = false;
+            let (text_busy, mut pick_text) = (self.text_job.is_some(), false);
             Self::pane(
                 ui,
                 p,
@@ -2853,6 +3068,9 @@ impl State {
                 |ui| {
                     if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
                         clear = true;
+                    }
+                    if text_file_btn(ui, p, text_busy) {
+                        pick_text = true;
                     }
                 },
                 |ui, bh| {
@@ -2865,6 +3083,9 @@ impl State {
             );
             if clear {
                 self.clear();
+            }
+            if pick_text {
+                self.pick_text_file(&ctx);
             }
             ui.add_space(10.0);
             match &self.hmac {
@@ -2893,13 +3114,29 @@ impl State {
     }
 }
 
+/// The "open a text file into the input" button of a pane header; true when clicked.
+fn text_file_btn(ui: &mut egui::Ui, p: &Palette, busy: bool) -> bool {
+    ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", ""))
+        .inner
+        .on_hover_text(t("Mở tệp văn bản vào ô này (Ctrl+O, hoặc kéo thả)"))
+        .on_disabled_hover_text(t("Đang đọc tệp…"))
+        .clicked()
+}
+
+/// The line-break choice of the text hashed or signed.
+fn eol_ui(ui: &mut egui::Ui, p: &Palette, eol: &mut Eol) {
+    ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
+    kit::seg(ui, p, eol, &[(Eol::Keep, t("Giữ nguyên")), (Eol::Lf, "LF"), (Eol::Crlf, "CRLF")]);
+    crate::icons::show(ui, "info", 14.0, p.fg3).on_hover_text(t("Tệp trên Windows thường xuống dòng bằng CRLF, trên Linux / macOS bằng LF: chọn đúng để hash của văn bản khớp với hash của tệp"));
+}
+
 fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
     egui::Grid::new("tb-enc-keys").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
         for (k, d) in [
             ("Ctrl+Shift+C", t("Sao chép kết quả chính")),
-            ("Ctrl+O", t("Mở tệp (Base64 / Hex mã hoá, Hash)")),
+            ("Ctrl+O", t("Mở tệp: dữ liệu (Base64 / Hex mã hoá, Hash) hoặc văn bản (các chế độ khác)")),
             ("sha384-…", t("Dán giá trị SRI vào ô so sánh để kiểm tra")),
             (t("Kéo thả"), t("Thả một tệp vào cửa sổ để dùng làm đầu vào")),
         ] {
@@ -3517,6 +3754,89 @@ mod tests {
         assert_eq!(progress_text(512 << 20, 1 << 30, 2.0), "512.0 MB / 1.00 GB · 256.0 MB/s · ~2 s");
         assert_eq!(progress_text(1 << 20, 121 << 20, 1.0), "1.0 MB / 121.0 MB · 1.0 MB/s · ~2:00");
         assert_eq!(progress_text(100, 100, 1.0), "100 B / 100 B · 100 B/s");
+    }
+
+    /// The plain byte-at-a-time Base58, kept to check the limb version against.
+    fn b58_ref_encode(data: &[u8]) -> String {
+        let zeros = data.iter().take_while(|&&b| b == 0).count();
+        let mut digits: Vec<u8> = Vec::new();
+        for &b in &data[zeros..] {
+            let mut carry = b as u32;
+            for d in digits.iter_mut() {
+                carry += (*d as u32) << 8;
+                *d = (carry % 58) as u8;
+                carry /= 58;
+            }
+            while carry > 0 {
+                digits.push((carry % 58) as u8);
+                carry /= 58;
+            }
+        }
+        let mut out = "1".repeat(zeros);
+        out.extend(digits.iter().rev().map(|&d| B58[d as usize] as char));
+        out
+    }
+
+    #[test]
+    fn base58_limbs_match_the_plain_algorithm() {
+        let mut x: u64 = 7;
+        for len in (0..80).chain([255, 256, 257, 1000]) {
+            for lead in [0usize, 1, 3] {
+                let mut data = vec![0u8; lead];
+                data.extend((0..len).map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (x >> 56) as u8
+                }));
+                let enc = b58_encode(&data);
+                assert_eq!(enc, b58_ref_encode(&data), "len {len} lead {lead}");
+                assert_eq!(b58_decode(&enc).unwrap(), data, "len {len} lead {lead}");
+            }
+        }
+        assert_eq!(b58_encode(&[0xff; 4]), b58_ref_encode(&[0xff; 4]));
+        assert_eq!(b58_decode("111").unwrap(), vec![0, 0, 0]);
+        // A longer input round-trips too.
+        let big: Vec<u8> = (0..8192usize).map(|i| (i * 131 % 251) as u8).collect();
+        assert_eq!(b58_decode(&b58_encode(&big)).unwrap(), big);
+    }
+
+    #[test]
+    fn html_numeric_overflow_is_replacement_char() {
+        assert_eq!(html_decode("a&#99999999999;b&#xFFFFFFFFFF;c"), "a\u{fffd}b\u{fffd}c");
+        assert_eq!(html_decode("&#x;&#;&#12a;"), "&#x;&#;&#12a;");
+        assert_eq!(html_decode("&#65;&#x42;"), "AB");
+    }
+
+    #[test]
+    fn data_url_mimes() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d];
+        assert_eq!(data_url_mime(&png, Some("x.bin")), "image/png");
+        assert_eq!(data_url_mime(b"<svg/>", Some("Logo.SVG")), "image/svg+xml");
+        assert_eq!(data_url_mime(b"hi", None), "text/plain;charset=utf-8");
+        assert_eq!(data_url_mime(&[0xff, 0xfe, 0], Some("noext")), "application/octet-stream");
+        assert_eq!(data_url_mime(b"{}", Some("a.json")), "application/json");
+    }
+
+    #[test]
+    fn line_endings() {
+        assert_eq!(apply_eol("a\r\nb\nc", Eol::Keep), "a\r\nb\nc");
+        assert_eq!(apply_eol("a\r\nb\nc", Eol::Lf), "a\nb\nc");
+        assert_eq!(apply_eol("a\r\nb\nc", Eol::Crlf), "a\r\nb\r\nc");
+        assert_eq!(apply_eol("abc", Eol::Crlf), "abc");
+        // Hashing "abc\n" as CRLF gives the hash of "abc\r\n".
+        assert_eq!(hash_all(apply_eol("abc\n", Eol::Crlf).as_bytes()), hash_all(b"abc\r\n"));
+    }
+
+    #[test]
+    fn text_files_in_common_encodings() {
+        assert_eq!(text_from_file(b"\xef\xbb\xbfZm9v").unwrap(), "Zm9v");
+        assert_eq!(text_from_file("Tiếng Việt".as_bytes()).unwrap(), "Tiếng Việt");
+        // UTF-16 LE with a BOM, as Windows PowerShell 5 `>` writes.
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("é😀\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(text_from_file(&le).unwrap(), "é😀\r\n");
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("ab".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(text_from_file(&be).unwrap(), "ab");
+        assert!(text_from_file(&[b'a', 0xc3]).unwrap_err().contains('2'));
+        assert_eq!(text_from_file(b"").unwrap(), "");
     }
 
     #[test]
