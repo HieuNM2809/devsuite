@@ -8077,6 +8077,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Alt+Shift+↑ / Alt+Shift+↓: nhân đôi các dòng đang chọn", "Alt+Shift+↑ / Alt+Shift+↓: duplicate the selected lines"),
             ("Ctrl+Enter: đánh dấu xong / chưa xong các việc đang chọn", "Ctrl+Enter: mark the selected tasks done / not done"),
             ("Enter sau ``` mở khối mã: tự thêm ``` đóng khối", "Enter after an opening ```: adds the closing ``` automatically"),
+            ("Chỉnh màu chưa áp dụng không có trong ảnh này — bấm Áp dụng ở tab Sửa để giữ", "Colour adjustments not applied are not in this image — click Apply on the Edit tab to keep them"),
+            ("Phím tắt: {tip}", "Shortcut: {tip}"),
+            ("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nAlt+1 … Alt+6  đổi tab công cụ", "Shortcuts\nCtrl+O  open image · Ctrl+V  paste image, data URI or SVG\nCtrl+S  save as… · Ctrl+Shift+C  copy image\nCtrl+Z  undo · Ctrl+Y / Ctrl+Shift+Z  redo\n0  fit · 1  100% · + / −  zoom in, zoom out\nR / Shift+R  rotate right, rotate left\nAlt+1 … Alt+6  switch tool tab"),
         ])
     })
 }
