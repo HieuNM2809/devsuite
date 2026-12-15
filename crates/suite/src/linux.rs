@@ -89,8 +89,12 @@ fn write_atomic(path: &std::path::Path, data: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let res = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        // A full disk must not leave a half-written temp file behind.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn save_hosts(st: &AppState, hosts: &[Host]) -> std::io::Result<()> {
@@ -142,6 +146,10 @@ struct SaveReq {
 async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Response {
     if r.host.trim().is_empty() || r.user.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "host and user are required");
+    }
+    if r.port == 0 {
+        // Saved as is, it would only fail later as a confusing connection error.
+        return err(StatusCode::BAD_REQUEST, "Cổng SSH phải từ 1 đến 65535");
     }
     let _guard = store_lock().lock().await;
     let mut hosts = match load_hosts_strict(&st) {
@@ -334,7 +342,7 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
         let path = if h.key_path.is_empty() {
             dirs::home_dir().map(|d| d.join(".ssh").join("id_ed25519")).filter(|p| p.is_file()).or_else(|| dirs::home_dir().map(|d| d.join(".ssh").join("id_rsa")))
         } else {
-            Some(PathBuf::from(&h.key_path))
+            Some(expand_home(&h.key_path))
         }
         .ok_or("Không tìm thấy private key")?;
         let key = russh::keys::load_secret_key(&path, secret.as_deref()).map_err(|e| format!("Không đọc được key {}: {e}", path.display()))?;
@@ -352,6 +360,17 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
         return Err(format!("Đăng nhập SSH thất bại cho {}@{}", h.user, h.host));
     }
     Ok(Arc::new(session))
+}
+
+/// A key path as users type it: `~/.ssh/id_ed25519` (or `~\.ssh\…`) is under the home folder.
+fn expand_home(p: &str) -> PathBuf {
+    let p = p.trim().trim_matches('"');
+    let rest = if p == "~" { Some("") } else { p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) };
+    match (rest, dirs::home_dir()) {
+        (Some(r), Some(h)) if r.is_empty() => h,
+        (Some(r), Some(h)) => h.join(r),
+        _ => PathBuf::from(p),
+    }
 }
 
 async fn handle_for(st: &AppState, id: &str) -> Result<(Host, Handle), String> {
@@ -397,8 +416,7 @@ fn push_capped(buf: &mut Vec<u8>, data: &[u8], max: usize) -> bool {
     data.len() <= room
 }
 
-async fn run(handle: &Handle, cmd: &str, stdin: Option<String>, timeout: Duration) -> Result<ExecOut, String> {
-    let mut ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+async fn run(mut ch: russh::Channel<russh::client::Msg>, cmd: &str, stdin: Option<String>, timeout: Duration) -> Result<ExecOut, String> {
     ch.exec(true, cmd.as_bytes()).await.map_err(|e| e.to_string())?;
     if let Some(input) = stdin {
         ch.data(input.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -448,7 +466,9 @@ fn sudo_command(cmd: &str, password: bool) -> String {
     }
 }
 
-/// Runs `cmd` on host `id`; retries once on a fresh connection if the pooled one died.
+/// Runs `cmd` on host `id`; retries once on a fresh connection if the pooled one died before the
+/// command was sent. A command that may have started is never sent twice (a lost connection
+/// after `systemctl restart` or `rm` must not run it again).
 async fn exec_on(st: &AppState, id: &str, cmd: &str, sudo: bool, timeout: Duration) -> Result<ExecOut, String> {
     for attempt in 0..2 {
         let (h, handle) = handle_for(st, id).await?;
@@ -460,13 +480,13 @@ async fn exec_on(st: &AppState, id: &str, cmd: &str, sudo: bool, timeout: Durati
         } else {
             (cmd.to_string(), None)
         };
-        match run(&handle, &cmd, input, timeout).await {
-            Ok(o) => return Ok(o),
-            Err(e) if attempt == 0 && handle.is_closed() => {
+        match handle.channel_open_session().await {
+            Ok(ch) => return run(ch, &cmd, input, timeout).await,
+            Err(e) if attempt == 0 => {
                 pool().lock().await.remove(id);
                 tracing::debug!("ssh reconnect after: {e}");
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.to_string()),
         }
     }
     Err("SSH connection lost".into())
@@ -915,6 +935,18 @@ mod tests {
         assert_eq!(b, b"abcde");
         assert_eq!(super::pty_dim(0), 2);
         assert_eq!(super::pty_dim(u64::MAX), 1000);
+    }
+
+    #[test]
+    fn key_paths_expand_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(super::expand_home("~/.ssh/id_rsa"), home.join(".ssh/id_rsa"));
+        assert_eq!(super::expand_home("~\\.ssh\\id_rsa"), home.join(".ssh\\id_rsa"));
+        assert_eq!(super::expand_home(" ~ "), home);
+        assert_eq!(super::expand_home("\"C:\\keys\\a b\""), std::path::PathBuf::from("C:\\keys\\a b"));
+        // Only a leading "~/" is the home folder.
+        assert_eq!(super::expand_home("/opt/~/k"), std::path::PathBuf::from("/opt/~/k"));
+        assert_eq!(super::expand_home("~user/k"), std::path::PathBuf::from("~user/k"));
     }
 
     #[test]

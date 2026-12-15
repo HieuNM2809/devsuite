@@ -21,7 +21,7 @@ pub fn routes() -> Router<AppState> {
 fn onedrive_roots() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut add = |label: String, p: PathBuf| {
-        if p.is_dir() && !out.iter().any(|(_, x)| x.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+        if p.is_dir() && !out.iter().any(|(_, x)| same_dir(x, &p)) {
             out.push((label, p));
         }
     };
@@ -43,6 +43,13 @@ fn onedrive_roots() -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+/// Same folder spelled differently: case, a trailing separator (`OneDrive=C:\Users\me\OneDrive\`
+/// used to list the folder twice) or `/` for `\`.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| -> Vec<String> { p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect() };
+    key(a) == key(b)
 }
 
 async fn roots() -> Json<Value> {
@@ -362,6 +369,15 @@ mod tests {
         // A file (or empty folder) is one call, never /S (which would match the name in subfolders).
         let calls = s(attrib_calls(Path::new("C:\\OneDrive\\a.txt"), false, false));
         assert_eq!(calls, [["-P", "+U", "C:\\OneDrive\\a.txt"]]);
+    }
+
+    #[test]
+    fn same_dir_ignores_case_and_trailing_separator() {
+        if cfg!(windows) {
+            assert!(same_dir(Path::new("C:\\Users\\me\\OneDrive\\"), Path::new("C:\\Users\\me\\onedrive")));
+        }
+        assert!(same_dir(Path::new("/home/me/OneDrive/"), Path::new("/home/me/OneDrive")));
+        assert!(!same_dir(Path::new("C:\\Users\\me\\OneDrive - Work"), Path::new("C:\\Users\\me\\OneDrive")));
     }
 
     #[test]

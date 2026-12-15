@@ -47,7 +47,8 @@ mod imp {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard, TryLockError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -66,6 +67,40 @@ mod imp {
     }
 
     static DOCK: Mutex<Option<Docked>> = Mutex::new(None);
+    /// Serialises starting Arke. Starting takes seconds, so it is not done under DOCK: closing
+    /// DevSuite used to wait up to ~24 s on DOCK for a start that was still looking for a window.
+    static START: Mutex<()> = Mutex::new(());
+    /// DevSuite is closing: a start in progress gives up and no new one begins.
+    static CLOSING: AtomicBool = AtomicBool::new(false);
+
+    fn closing() -> bool {
+        CLOSING.load(Ordering::SeqCst)
+    }
+
+    fn lock_dock() -> MutexGuard<'static, Option<Docked>> {
+        DOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes `m`, waiting at most until `deadline` (a poisoned lock is still taken).
+    fn lock_until<T>(m: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+        loop {
+            match m.try_lock() {
+                Ok(g) => return Some(g),
+                Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
+    }
+
+    /// Forgets an Arke window the user closed (its close button) or that crashed.
+    fn forget_dead(g: &mut Option<Docked>) {
+        if g.as_ref().is_some_and(|d| unsafe { IsWindow(d.hwnd as HWND) } == 0) {
+            if let Some(mut c) = g.take().and_then(|d| d.child) {
+                let _ = c.kill();
+            }
+        }
+    }
     /// Arke pop-ups (dialogs, update notices) already brought over the docked area: moved once, so
     /// the user can still drag them elsewhere.
     static MOVED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -74,11 +109,11 @@ mod imp {
     /// places its dialogs relative to the screen, not to it; one can end up off the visible area
     /// while Arke greys itself out waiting for it. Bring such pop-ups over the docked area.
     pub fn tick() {
-        let g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = lock_dock();
         let Some(d) = g.as_ref() else { return };
         unsafe {
             let h = d.hwnd as HWND;
-            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 {
+            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsHungAppWindow(h) != 0 {
                 return;
             }
             let mut area: RECT = std::mem::zeroed();
@@ -102,7 +137,8 @@ mod imp {
                 }
                 let x = area.left + ((area.right - area.left) - pw).max(0) / 2;
                 let y = area.top + ((area.bottom - area.top) - ph).max(0) / 2;
-                SetWindowPos(w as HWND, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+                // Async: a pop-up of a busy Arke must not stall this (and DOCK) until it answers.
+                SetWindowPos(w as HWND, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
                 moved.push(w);
             }
         }
@@ -130,37 +166,12 @@ mod imp {
     }
 
     pub fn dock(exe: &Path, r: &DockReq) -> Result<Value, String> {
-        let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Forget an Arke window the user closed (its close button) or that crashed.
-        if g.as_ref().is_some_and(|d| unsafe { IsWindow(d.hwnd as HWND) } == 0) {
-            if let Some(mut c) = g.take().and_then(|d| d.child) {
-                let _ = c.kill();
-            }
+        if r.action == "show" {
+            return show(exe, r);
         }
+        let mut g = lock_dock();
+        forget_dead(&mut g);
         match r.action.as_str() {
-            "show" => {
-                let want = r.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
-                if let Some(p) = &want {
-                    if !p.exists() {
-                        return Err(format!("{} not found", p.display()));
-                    }
-                }
-                let folder = want.map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or(p) });
-                if g.is_some() {
-                    // Already docked: Arke hands the folder to its running window.
-                    if let Some(f) = &folder {
-                        run_arke(exe, Some(f))?;
-                    }
-                } else {
-                    *g = Some(start(exe, folder.as_deref())?);
-                }
-                let d = g.as_ref().unwrap();
-                place(d, r);
-                let adopted = d.child.is_none();
-                drop(g);
-                tick();
-                Ok(json!({ "ok": true, "adopted": adopted }))
-            }
             "bounds" => {
                 if let Some(d) = g.as_ref() {
                     place(d, r);
@@ -169,7 +180,7 @@ mod imp {
             }
             "hide" => {
                 if let Some(d) = g.as_ref() {
-                    unsafe { ShowWindow(d.hwnd as HWND, SW_HIDE) };
+                    unsafe { ShowWindowAsync(d.hwnd as HWND, SW_HIDE) };
                 }
                 Ok(json!({ "ok": true }))
             }
@@ -183,11 +194,56 @@ mod imp {
         }
     }
 
+    fn show(exe: &Path, r: &DockReq) -> Result<Value, String> {
+        let want = r.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+        if let Some(p) = &want {
+            if !p.exists() {
+                return Err(format!("{} not found", p.display()));
+            }
+        }
+        let folder = want.map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or(p) });
+        let _starting = START.lock().unwrap_or_else(|e| e.into_inner());
+        if closing() {
+            return Err("DevSuite is closing".into());
+        }
+        let mut g = lock_dock();
+        forget_dead(&mut g);
+        if g.is_some() {
+            // Already docked: Arke hands the folder to its running window.
+            if let Some(f) = &folder {
+                run_arke(exe, Some(f))?;
+            }
+        } else {
+            drop(g);
+            let d = start(exe, folder.as_deref())?;
+            g = lock_dock();
+            if closing() {
+                // DevSuite began closing while Arke started: give the window straight back.
+                drop(g);
+                undock(d, true);
+                return Err("DevSuite is closing".into());
+            }
+            *g = Some(d);
+        }
+        let Some(d) = g.as_ref() else { return Err("Arke window lost".into()) };
+        place(d, r);
+        let adopted = d.child.is_none();
+        drop(g);
+        tick();
+        Ok(json!({ "ok": true, "adopted": adopted }))
+    }
+
     /// DevSuite is closing: give Arke's window back before the DevSuite window goes away.
+    /// Bounded (about a second at worst) so closing DevSuite never hangs on a slow or busy Arke.
     pub fn shutdown() {
+        CLOSING.store(true, Ordering::SeqCst);
+        // A start in progress sees CLOSING within ~80 ms and stops before docking; wait for it
+        // briefly so it cannot dock into the window that is going away.
+        let start_deadline = Instant::now() + Duration::from_millis(700);
+        let _starting = lock_until(&START, start_deadline);
         // Even when a panic elsewhere poisoned the lock: an Arke window left inside a closing DevSuite
         // window is lost (Arke keeps running with nothing on screen).
-        let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut g) = lock_until(&DOCK, Instant::now() + Duration::from_millis(500)) else { return };
         if let Some(d) = g.take() {
             undock(d, true);
         }
@@ -198,7 +254,8 @@ mod imp {
     fn undock(d: Docked, keep_open: bool) {
         unsafe {
             let h = d.hwnd as HWND;
-            if IsWindow(h) == 0 {
+            // A hung Arke would block every call below (they wait for its window to answer).
+            if IsWindow(h) == 0 || IsHungAppWindow(h) != 0 {
                 return;
             }
             ShowWindow(h, SW_HIDE);
@@ -271,6 +328,13 @@ mod imp {
                     handed_off = None;
                 }
             }
+            if closing() {
+                // DevSuite is closing: an Arke with no window yet is not wanted any more.
+                if let Some(mut c) = child {
+                    let _ = c.kill();
+                }
+                return Err("DevSuite is closing".into());
+            }
             if t0.elapsed() > Duration::from_secs(20) {
                 if let Some(mut c) = child {
                     let _ = c.kill();
@@ -288,6 +352,10 @@ mod imp {
         if child.is_some() {
             // Let a freshly started Arke finish setting up its window before it is re-parented.
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if closing() {
+            // Leave the window where it is, a normal window, instead of docking it into a closing DevSuite.
+            return Err("DevSuite is closing".into());
         }
         unsafe {
             let h = hwnd as HWND;
@@ -316,6 +384,10 @@ mod imp {
         let (w, h) = (r.w.round().max(1.0) as i32, r.h.round().max(1.0) as i32);
         unsafe {
             let hw = d.hwnd as HWND;
+            // Calls on a hung Arke's window wait for it: skip until it answers again.
+            if IsHungAppWindow(hw) != 0 {
+                return;
+            }
             // If Arke maximised itself, put it back in its docked state.
             if IsZoomed(hw) != 0 || IsIconic(hw) != 0 {
                 ShowWindow(hw, SW_RESTORE);
@@ -422,9 +494,10 @@ mod imp {
                 if p.is_null() {
                     continue;
                 }
-                if WaitForSingleObject(p, 1500) != 0 {
+                // Closing DevSuite does not wait for a polite exit.
+                if WaitForSingleObject(p, if closing() { 0 } else { 1500 }) != 0 {
                     TerminateProcess(p, 1);
-                    WaitForSingleObject(p, 2000);
+                    WaitForSingleObject(p, if closing() { 200 } else { 2000 });
                 }
                 CloseHandle(p);
             }
