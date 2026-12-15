@@ -1234,6 +1234,12 @@ pub mod engine {
 
     /// A byte count in the largest unit that keeps it ≥ 1: KiB… (IEC) or KB… (SI).
     pub fn human_bytes(b: f64, iec: bool) -> String {
+        let (x, unit) = bytes_scaled(b, iec);
+        format!("{}{} {unit}", if b < 0.0 { "-" } else { "" }, short(x, 2))
+    }
+
+    /// |b| in the unit `human_bytes` picks, and that unit.
+    fn bytes_scaled(b: f64, iec: bool) -> (f64, &'static str) {
         let (base, units): (f64, [&str; 7]) = if iec { (1024.0, ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]) } else { (1000.0, ["B", "KB", "MB", "GB", "TB", "PB", "EB"]) };
         let mut x = b.abs();
         let mut i = 0;
@@ -1241,7 +1247,7 @@ pub mod engine {
             x /= base;
             i += 1;
         }
-        format!("{}{} {}", if b < 0.0 { "-" } else { "" }, short(x, 2), units[i])
+        (x, units[i])
     }
 
     /// (negative, days, hours, minutes, seconds, nanoseconds) of a duration, or None when it is
@@ -1664,6 +1670,34 @@ pub mod engine {
             (None, Dim::Data) => human_bytes(base, u.iec),
             (None, Dim::Time) => humanize(base),
         }
+    }
+
+    /// `unit_text` without its 2-decimal rounding of sizes ("1.536 KB", not "1.54 KB"): what
+    /// copying and re-inserting a result use, so they do not lose precision.
+    pub fn unit_text_full(base: f64, u: &UnitInfo) -> String {
+        match (u.target, u.dim) {
+            (None, Dim::Data) => {
+                let (x, unit) = bytes_scaled(base, u.iec);
+                format!("{} {unit}", fmt_float(if base < 0.0 { -x } else { x }))
+            }
+            _ => unit_text(base, u),
+        }
+    }
+
+    /// The bytes of a `bits`-bit word as ASCII, most significant first, leading zero bytes
+    /// dropped (0x4142 → "AB"); bytes outside printable ASCII show as '·'.
+    pub fn ascii_view(u: u128, bits: u32) -> String {
+        let n = (bits / 8).clamp(1, 16) as usize;
+        let bytes = &u.to_be_bytes()[16 - n..];
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(n - 1);
+        bytes[first..].iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '·' }).collect()
+    }
+
+    /// `v` as a Unicode code point, "U+00E9 é", when it is one; control characters, surrogates
+    /// and values past U+10FFFF give None.
+    pub fn char_view(v: i128) -> Option<String> {
+        let c = u32::try_from(v).ok().and_then(char::from_u32).filter(|c| !c.is_control())?;
+        Some(format!("U+{:04X} {c}", c as u32))
     }
 
     /// The same value as an input line the calculator reads back exactly.
@@ -2516,6 +2550,31 @@ pub mod engine {
             assert_eq!(iso8601(3600.0), "PT1H");
             assert_eq!(short(2.500, 3), "2.5");
         }
+
+        #[test]
+        fn full_unit_text_and_char_views() {
+            let si = UnitInfo { dim: Dim::Data, iec: false, target: None };
+            assert_eq!(unit_text(1536.0, &si), "1.54 KB");
+            assert_eq!(unit_text_full(1536.0, &si), "1.536 KB");
+            assert_eq!(unit_text_full(-1536.0, &si), "-1.536 KB");
+            assert_eq!(unit_text_full(1152.0, &UnitInfo { dim: Dim::Data, iec: true, target: None }), "1.125 KiB");
+            assert_eq!(unit_text_full(5400.0, &UnitInfo { dim: Dim::Time, iec: false, target: None }), "1h 30m");
+            // The full text reads back to the same bytes.
+            let vars = Vars::new();
+            assert_eq!(run_units(&unit_text_full(1536.0, &si), None, &vars).unwrap().1.as_f64(), 1536.0);
+            assert_eq!(ascii_view(0x4142, 64), "AB");
+            assert_eq!(ascii_view(0x8950_4E47, 32), "·PNG");
+            assert_eq!(ascii_view(0x0041_0042, 32), "A·B");
+            assert_eq!(ascii_view(0x41, 8), "A");
+            assert_eq!(ascii_view(0, 16), "·");
+            assert_eq!(char_view(0x41), Some("U+0041 A".into()));
+            assert_eq!(char_view(0xE9), Some("U+00E9 é".into()));
+            assert_eq!(char_view(0x1F600), Some("U+1F600 😀".into()));
+            assert_eq!(char_view(10), None);
+            assert_eq!(char_view(0xD800), None);
+            assert_eq!(char_view(-1), None);
+            assert_eq!(char_view(0x11_0000), None);
+        }
     }
 }
 
@@ -2566,6 +2625,22 @@ impl Radix {
 struct HistItem {
     expr: String,
     result: String,
+    /// The result at full precision when `result` is rounded for display ("1.536 KB" for
+    /// "1.54 KB"); empty when they are the same, and in files from before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    exact: String,
+}
+
+impl HistItem {
+    /// What copying or re-inserting the result uses.
+    fn full(&self) -> &str {
+        if self.exact.is_empty() { &self.result } else { &self.exact }
+    }
+}
+
+/// History as plain text, oldest first, one "expr = result" per line.
+fn history_text(h: &[HistItem]) -> String {
+    h.iter().rev().map(|x| format!("{} = {}", x.expr, x.full())).collect::<Vec<_>>().join("\n")
 }
 
 /// What the page keeps between runs (native-tb-calc.json).
@@ -2594,6 +2669,10 @@ struct Saved {
     base_in: String,
     pct_a: String,
     pct_b: String,
+    /// The calculator line and `ans` (saved with `engine::val_store`, empty: none), so a restart
+    /// does not lose the expression being worked on.
+    input: String,
+    ans: String,
 }
 
 impl Default for Saved {
@@ -2618,6 +2697,8 @@ impl Default for Saved {
             base_in: "255".into(),
             pct_a: "45".into(),
             pct_b: "60".into(),
+            input: String::new(),
+            ans: String::new(),
         }
     }
 }
@@ -2845,6 +2926,8 @@ impl State {
             if self.s.fl_single {
                 self.set_float_bits(engine::float_to_bits(0.1, true));
             }
+            self.input = self.s.input.clone();
+            self.ans = engine::val_load(&self.s.ans);
         }
         // Alt+1…6 switch the tabs (Ctrl+digits belong to the app's tool switcher).
         let alt_tab = ui.input_mut(|i| {
@@ -2857,19 +2940,24 @@ impl State {
             self.s.tab = tab;
         }
         let before_tab = self.s.tab;
+        let line_before = (self.input.clone(), self.ans);
 
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = CONTROL_H;
-                kit::tabs(
-                    ui,
-                    p,
-                    &mut self.s.tab,
-                    &[(Tab::Calc, t("Máy tính")), (Tab::Float, "IEEE-754"), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số")), (Tab::Pct, t("Phần trăm"))],
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt")).on_hover_ui(|ui| shortcuts_card(ui, p));
+            // The keyboard button first, from the right; the six tabs get the rest and scroll
+            // sideways when the pane is narrower than them (they ran past the edge, hiding it).
+            // 32 px: the tab bar's height, so the 24 px button centres on it.
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| shortcuts_card(ui, p));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    egui::ScrollArea::horizontal().id_salt("tb-calc-tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                        kit::tabs(
+                            ui,
+                            p,
+                            &mut self.s.tab,
+                            &[(Tab::Calc, t("Máy tính")), (Tab::Float, "IEEE-754"), (Tab::Data, t("Dung lượng")), (Tab::Time, t("Thời gian")), (Tab::Base, t("Hệ cơ số")), (Tab::Pct, t("Phần trăm"))],
+                        );
+                    });
                 });
             });
         });
@@ -2896,12 +2984,14 @@ impl State {
                 }
             });
         });
-        if fields(&self.s) != fields_before {
+        if fields(&self.s) != fields_before || (self.input.as_str(), self.ans) != (line_before.0.as_str(), line_before.1) {
             self.dirty = true;
         }
 
         if self.dirty {
             self.dirty = false;
+            self.s.input = self.input.clone();
+            self.s.ans = self.ans.map(engine::val_store).unwrap_or_default();
             self.save();
         }
     }
@@ -2973,11 +3063,12 @@ impl State {
         let Some(Ok(v)) = self.result.clone() else { return };
         let expr = self.input.trim().to_string();
         let unit = self.unit;
-        let shown = match &unit {
-            Some(u) => engine::unit_text(v.as_f64(), u),
-            None => engine::fmt_val(v),
+        let (shown, full) = match &unit {
+            Some(u) => (engine::unit_text(v.as_f64(), u), engine::unit_text_full(v.as_f64(), u)),
+            None => (engine::fmt_val(v), String::new()),
         };
-        let item = HistItem { expr: expr.clone(), result: shown };
+        let exact = if full == shown { String::new() } else { full };
+        let item = HistItem { expr: expr.clone(), result: shown, exact };
         self.s.history.retain(|h| *h != item);
         self.s.history.insert(0, item);
         self.s.history.truncate(HISTORY_MAX);
@@ -3070,6 +3161,9 @@ impl State {
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     commit = true;
+                    // Enter drops the focus; a line with an error is not committed, so take it
+                    // back here or the user has to click the field to fix it.
+                    self.focus_input = true;
                 }
                 if r.has_focus() || r.lost_focus() {
                     let (up, down, esc) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Escape)));
@@ -3080,13 +3174,17 @@ impl State {
                         clear = true;
                     }
                 }
-                if ui.add_sized([60.0, CONTROL_H], kit::primary("=", p)).on_hover_text(t("Tính và lưu vào lịch sử (Enter)")).clicked() {
+                let ok = matches!(self.result, Some(Ok(_)));
+                let why = if self.input.trim().is_empty() { t("Nhập một biểu thức trước") } else { t("Sửa lỗi trong biểu thức trước") };
+                if ui.add_enabled_ui(ok, |ui| ui.add_sized([60.0, CONTROL_H], kit::primary("=", p))).inner.on_hover_text(t("Tính và lưu vào lịch sử (Enter)")).on_disabled_hover_text(why).clicked() {
                     commit = true;
                 }
-                if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép kết quả")).clicked() {
+                let cr = ui.add_enabled_ui(ok, |ui| kit::btn(ui, p, "copy", "")).inner.on_hover_text(t("Sao chép kết quả")).on_disabled_hover_text(t("Chưa có kết quả để sao chép"));
+                if cr.clicked() {
                     if let Some(Ok(v)) = &self.result {
+                        // Full precision: "1.536 KB", not the "1.54 KB" shown.
                         match &self.unit {
-                            Some(u) => copy(ui, &engine::unit_text(v.as_f64(), u)),
+                            Some(u) => copy(ui, &engine::unit_text_full(v.as_f64(), u)),
                             None => copy(ui, &engine::fmt_val(*v)),
                         }
                     }
@@ -3265,6 +3363,19 @@ impl State {
                 }
             });
         }
+        // Magic numbers read as text: 0x89504E47 is "·PNG", 0xE9 is "é".
+        if let Some((i, _)) = iv {
+            let u = (i as u128) & engine::mask(bits);
+            let mut text = format!("ASCII \"{}\"", engine::ascii_view(u, bits));
+            if let Some(c) = engine::char_view(engine::word_value(i, bits, signed)) {
+                text.push_str(&format!("  ·  {c}"));
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, p, t("Dạng ký tự"));
+                ui.label(RichText::new(text).font(mono(12.5)).color(p.fg2)).on_hover_text(t("Các byte của word theo ASCII, byte cao trước (· là byte không in được), và ký tự Unicode có mã bằng giá trị này"));
+            });
+        }
         if let Some(r) = pick {
             self.s.primary = r;
             self.dirty = true;
@@ -3395,8 +3506,14 @@ impl State {
                             Some(false) => self.confirm = None,
                             None => {}
                         }
-                    } else if !self.s.history.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá lịch sử")).clicked() {
-                        self.confirm = Some(Confirm::History);
+                    } else if !self.s.history.is_empty() {
+                        if kit::icon_btn(ui, p, "trash", t("Xoá lịch sử")).clicked() {
+                            self.confirm = Some(Confirm::History);
+                        }
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép cả lịch sử (mỗi dòng: biểu thức = kết quả)")).clicked() {
+                            ui.ctx().copy_text(history_text(&self.s.history));
+                            kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng lịch sử", self.s.history.len())));
+                        }
                     }
                 });
             });
@@ -3459,7 +3576,9 @@ impl State {
                     ui.painter().text(rect.left_top() + egui::vec2(8.0, 5.0), egui::Align2::LEFT_TOP, expr, mono(12.0), p.fg2);
                     ui.painter().text(rect.left_top() + egui::vec2(8.0, 22.0), egui::Align2::LEFT_TOP, res, mono(13.5), p.fg);
                     let mut copied = false;
-                    if resp.hovered() {
+                    // contains_pointer, not hovered: over its own buttons the row is not the
+                    // hovered widget, so they vanished under the pointer and flickered.
+                    if resp.contains_pointer() {
                         let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
                         if kit::icon_btn(&mut child, p, "close", t("Xoá dòng này")).clicked() {
@@ -3468,7 +3587,7 @@ impl State {
                         let cr = cr.translate(egui::vec2(-26.0, 0.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
                         if kit::icon_btn(&mut child, p, "copy", t("Sao chép kết quả")).clicked() {
-                            copy(&child, &h.result);
+                            copy(&child, h.full());
                             copied = true;
                         }
                     }
@@ -3476,8 +3595,9 @@ impl State {
                     if remove.is_none() && !copied && resp.clicked() {
                         load = Some(h.expr.clone());
                     } else if remove.is_none() && !copied && resp.secondary_clicked() {
-                        // After a number, "* result" rather than gluing digits together.
-                        load = Some(insert_name(&self.input, &h.result));
+                        // After a number, "* result" rather than gluing digits together; the full
+                        // value, not the 2-decimal one shown.
+                        load = Some(insert_name(&self.input, h.full()));
                     }
                 }
             });
@@ -3486,6 +3606,8 @@ impl State {
             self.s.history.clear();
             self.hist_cursor = None;
             self.confirm = None;
+            // Else the old filter hides entries again once the list is long enough to show it.
+            self.hist_filter.clear();
             self.dirty = true;
         }
         if let Some(i) = remove {
@@ -3540,7 +3662,7 @@ impl State {
                     let text = format!("{name} = {}", engine::fmt_val(*v));
                     let shown = kit::elide_with(&text, w - 44.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(13.0), p.fg).size().x));
                     ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, mono(13.0), p.fg);
-                    if resp.hovered() {
+                    if resp.contains_pointer() {
                         let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
                         if kit::icon_btn(&mut child, p, "close", t("Xoá biến này")).clicked() {
@@ -4174,7 +4296,7 @@ mod page_tests {
 
     #[test]
     fn history_filter() {
-        let h = HistItem { expr: "5 MB + 300 KB".into(), result: "5.3 MB".into() };
+        let h = HistItem { expr: "5 MB + 300 KB".into(), result: "5.3 MB".into(), exact: String::new() };
         assert!(hist_matches(&h, ""));
         assert!(hist_matches(&h, "   "));
         assert!(hist_matches(&h, "mb"));
@@ -4183,7 +4305,33 @@ mod page_tests {
         assert!(!hist_matches(&h, "300 gb"));
         // Words are not matched across the expression and the result.
         assert!(!hist_matches(&h, "kb5.3"));
-        let v = HistItem { expr: "Tốc_ĐỘ * 2".into(), result: "10".into() };
+        let v = HistItem { expr: "Tốc_ĐỘ * 2".into(), result: "10".into(), exact: String::new() };
         assert!(hist_matches(&v, "tốc_độ"));
+    }
+
+    #[test]
+    fn history_full_values_and_text() {
+        let rounded = HistItem { expr: "1536 B".into(), result: "1.54 KB".into(), exact: "1.536 KB".into() };
+        let plain = HistItem { expr: "1 + 1".into(), result: "2".into(), exact: String::new() };
+        assert_eq!(rounded.full(), "1.536 KB");
+        assert_eq!(plain.full(), "2");
+        // Newest first in the list, oldest first in the text.
+        assert_eq!(history_text(&[plain.clone(), rounded.clone()]), "1536 B = 1.536 KB\n1 + 1 = 2");
+        assert_eq!(history_text(&[]), "");
+        // `exact` is left out when empty and read back as empty from older files.
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"expr":"1 + 1","result":"2"}"#);
+        let back: HistItem = serde_json::from_str(&serde_json::to_string(&rounded).unwrap()).unwrap();
+        assert!(back == rounded);
+    }
+
+    #[test]
+    fn saved_line_and_ans() {
+        let s = Saved::default();
+        assert!(s.input.is_empty() && s.ans.is_empty());
+        let s: Saved = serde_json::from_str(r#"{"input":"ans * 2","ans":"21"}"#).unwrap();
+        assert_eq!(s.input, "ans * 2");
+        let ans = engine::val_load(&s.ans);
+        assert_eq!(engine::eval(&s.input, ans), Ok(Val::Int(42)));
+        assert_eq!(engine::val_load(&Saved::default().ans), None);
     }
 }
