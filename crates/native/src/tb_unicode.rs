@@ -1477,6 +1477,19 @@ impl<R: Send + 'static> Default for Newest<R> {
 }
 // ----- lengths: graphemes, code points, UTF-16, UTF-8 -----
 
+/// How many code points of one visible character the length tab lists.
+const GRAPHEME_CPS_SHOWN: usize = 12;
+
+/// "U+0065 U+0301" for the first code points of a visible character of `total` code points;
+/// "+N" says how many more there are.
+fn cluster_codes(shown: &[char], total: usize) -> String {
+    let mut s = shown.iter().map(|&c| ucode(c)).collect::<Vec<_>>().join(" ");
+    if total > shown.len() {
+        s.push_str(&format!(" +{}", total - shown.len()));
+    }
+    s
+}
+
 /// The byte range of each visible character (grapheme cluster), split as `grapheme_count`
 /// counts them.
 pub fn grapheme_spans(s: &str) -> Vec<std::ops::Range<usize>> {
@@ -3239,7 +3252,10 @@ impl State {
                 for k in range {
                     let i = &span_at(k);
                     let g = &text[spans[*i].clone()];
-                    let cps: Vec<char> = g.chars().collect();
+                    // Only the first code points are shown: one "zalgo" cluster can hold
+                    // thousands of marks, and naming each of them every frame froze the page.
+                    let n_cp = g.chars().count();
+                    let cps: Vec<char> = g.chars().take(GRAPHEME_CPS_SHOWN).collect();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
                     if !ui.is_rect_visible(rect) {
                         continue;
@@ -3248,32 +3264,41 @@ impl State {
                     if h > 0.0 {
                         ui.painter().rect_filled(rect, 0.0, p.bg2.gamma_multiply(h));
                     }
-                    if cps.len() > 1 {
+                    if n_cp > 1 {
                         ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 0.0, AMBER);
                     }
                     let y = rect.center().y;
                     let at = |x: f32| egui::pos2(rect.left() + x + 6.0, y);
                     let painter = ui.painter();
                     painter.text(at(cols[0]), egui::Align2::LEFT_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), p.fg3);
-                    let shown = if cps.len() == 1 {
+                    let shown = if n_cp == 1 {
                         match glyph(cps[0], odd(None, cps[0], None)) {
                             Glyph::Tag(s) | Glyph::Text(s) => s,
                         }
                     } else {
-                        g.to_string()
+                        cps.iter().collect()
                     };
-                    painter.text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(17.0), p.fg);
+                    // Kept in its column: a wide cluster no longer paints over the counts.
+                    let glyph_col = egui::Rect::from_x_y_ranges(rect.left() + cols[1]..=rect.left() + cols[2], rect.y_range()).intersect(rect);
+                    painter.with_clip_rect(glyph_col.intersect(painter.clip_rect())).text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(17.0), p.fg);
                     let strong = |n: usize| if n > 1 { kit::warn_text(p) } else { p.fg2 };
                     let mono = egui::FontId::monospace(12.5);
-                    painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, cps.len().to_string(), mono.clone(), strong(cps.len()));
+                    painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, n_cp.to_string(), mono.clone(), strong(n_cp));
                     painter.text(at(cols[3]), egui::Align2::LEFT_CENTER, g.len().to_string(), mono.clone(), p.fg2);
                     let u16n = len_in(g, LenUnit::Utf16);
                     painter.text(at(cols[4]), egui::Align2::LEFT_CENTER, u16n.to_string(), mono.clone(), p.fg2);
-                    let codes = cps.iter().map(|&c| ucode(c)).collect::<Vec<_>>().join(" ");
+                    let codes = cluster_codes(&cps, n_cp);
                     let shown = kit::elide(ui, &codes, (rect.width() - 300.0).max(20.0), 12.0);
                     ui.painter().text(egui::pos2(rect.left() + 296.0, y), egui::Align2::LEFT_CENTER, shown, mono, p.fg);
-                    let tip = cps.iter().map(|&c| format!("{}  {}", ucode(c), name(c).unwrap_or_else(|| block(c).to_string()))).collect::<Vec<_>>().join("\n");
-                    if resp.on_hover_text(format!("{tip}\n\n{}", t("Bấm để sao chép ký tự này"))).clicked() {
+                    // The names are looked up only while the row is hovered.
+                    let resp = resp.on_hover_ui(|ui| {
+                        let mut tip = cps.iter().map(|&c| format!("{}  {}", ucode(c), name(c).unwrap_or_else(|| block(c).to_string()))).collect::<Vec<_>>();
+                        if n_cp > cps.len() {
+                            tip.push(tf(format!("… và {} điểm mã nữa", n_cp - cps.len())));
+                        }
+                        ui.label(format!("{}\n\n{}", tip.join("\n"), t("Bấm để sao chép ký tự này")));
+                    });
+                    if resp.clicked() {
                         ui.ctx().copy_text(g.to_string());
                         kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép ký tự"));
                     }
@@ -3911,6 +3936,16 @@ mod tests {
         let s = "👨\u{200D}👩\u{200D}👧🇻🇳🇺🇸🇻\u{1100}\u{1161}x\r\n";
         assert_eq!(graphemes(s).count(), grapheme_count(s));
         assert_eq!(graphemes(s).map(|r| r.len()).sum::<usize>(), s.len());
+    }
+
+    #[test]
+    fn cluster_codes_are_capped() {
+        assert_eq!(cluster_codes(&['e', '\u{301}'], 2), "U+0065 U+0301");
+        assert_eq!(cluster_codes(&['a', '\u{301}'], 5000), "U+0061 U+0301 +4998");
+        assert_eq!(cluster_codes(&[], 0), "");
+        // A huge "zalgo" cluster is still one visible character.
+        let z: String = std::iter::once('a').chain(std::iter::repeat_n('\u{301}', 5000)).chain(std::iter::once('b')).collect();
+        assert_eq!(grapheme_count(&z), 2);
     }
 
     #[test]
