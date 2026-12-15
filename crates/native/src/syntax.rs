@@ -2683,7 +2683,6 @@ impl Cache {
 
     /// `get` for callers that count their edits: the same `version` (and length) means the same
     /// text, so it is not even compared. A new version is checked against the cached text.
-    #[allow(dead_code)]
     pub fn get_versioned(&mut self, version: u64, text: &str, lang: Lang, dark: bool, fg: Color32, font: &FontId) -> LayoutJob {
         let same = self.version == Some(version) && self.key == Self::key(lang, dark, fg, font) && self.job.as_ref().is_some_and(|j| j.text.len() == text.len());
         if !same {
