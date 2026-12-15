@@ -7715,6 +7715,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đặt lại dấu thanh theo kiểu mới: hòa → hoà, thúy → thuý, khỏe → khoẻ. Từ không phải tiếng Việt giữ nguyên.", "Move tone marks to the modern place: hòa → hoà, thúy → thuý, khỏe → khoẻ. Non-Vietnamese words stay as they are."),
             ("Đặt lại dấu thanh theo kiểu cũ: hoà → hòa, thuý → thúy, khoẻ → khỏe. Từ không phải tiếng Việt giữ nguyên.", "Move tone marks to the classic place: hoà → hòa, thuý → thúy, khoẻ → khỏe. Non-Vietnamese words stay as they are."),
             ("Nội dung có thể chứa {date}, {time}, {year}, {weekday}: điền ngày, giờ, năm, thứ lúc gõ.", "The text may contain {date}, {time}, {year}, {weekday}: filled with the date, time, year and weekday when typed."),
+            ("vd. 90s, 1h 5m, @14:30", "e.g. 90s, 1h 5m, @14:30"),
+            ("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút · @14:30 hoặc lúc 14h30: đếm đến giờ đó", "Examples: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (min:sec) · 1:02:03 · a bare number is minutes · @14:30 or at 14h30: count down to that time"),
+            ("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", "{} rounds of \"{}\" ended while the app was closed"),
+            ("Hết giờ khi ứng dụng đang đóng: {}", "Time's up while the app was closed: {}"),
         ])
     })
 }
