@@ -575,6 +575,17 @@ fn svg_source(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The bytes a data URI of the original file holds: an SVGZ is unpacked, as browsers do not
+/// gunzip a data URI (its gzip bytes labelled image/svg+xml show nothing).
+fn uri_bytes<'a>(bytes: &'a [u8], mime: &str) -> std::borrow::Cow<'a, [u8]> {
+    if mime == "image/svg+xml" && bytes.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(d) = usvg::decompress_svgz(bytes) {
+            return std::borrow::Cow::Owned(d);
+        }
+    }
+    std::borrow::Cow::Borrowed(bytes)
+}
+
 /// How many of the oldest undo steps to drop so that at most `max_n` steps and `max_bytes` bytes
 /// stay (`sizes` oldest first). The newest step is always kept.
 pub fn undo_overflow(sizes: &[u64], max_n: usize, max_bytes: u64) -> usize {
@@ -1201,6 +1212,10 @@ pub struct State {
     pending_open: Option<Box<Opened>>,
     /// The QR code found in the current image (Info tab): its text, or None when there is none.
     qr: Option<Option<String>>,
+    /// The export settings as last seen (JSON), and when they changed without being written yet:
+    /// they are saved ~0.6 s after a change, not only when a file is saved.
+    settings_seen: Option<String>,
+    settings_dirty: Option<std::time::Instant>,
 }
 
 impl Default for State {
@@ -1257,6 +1272,17 @@ impl Default for State {
             fav_confirm: None,
             pending_open: None,
             qr: None,
+            settings_seen: None,
+            settings_dirty: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A setting changed just before the page went away is not lost.
+        if self.settings_dirty.is_some() {
+            self.save_settings();
         }
     }
 }
@@ -1292,9 +1318,37 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let s = Saved { fmt: self.fmt, quality: self.quality, ico: self.ico_selected(), keep: self.keep, hq: self.hq, batch_max: self.batch_max };
-        if let Ok(text) = serde_json::to_string(&s) {
+        let text = self.settings_text();
+        if !text.is_empty() {
             let _ = crate::theme::write_atomic(&saved_path(), &text);
+        }
+    }
+
+    fn settings_text(&self) -> String {
+        let s = Saved { fmt: self.fmt, quality: self.quality, ico: self.ico_selected(), keep: self.keep, hq: self.hq, batch_max: self.batch_max };
+        serde_json::to_string(&s).unwrap_or_default()
+    }
+
+    /// Writes the settings a moment after they change (a slider drag is not written every frame).
+    fn autosave_settings(&mut self, ctx: &egui::Context) {
+        let now = self.settings_text();
+        match &self.settings_seen {
+            // The first frame only notes what was loaded.
+            None => self.settings_seen = Some(now),
+            Some(seen) if *seen != now => {
+                self.settings_seen = Some(now);
+                self.settings_dirty = Some(std::time::Instant::now());
+            }
+            _ => {}
+        }
+        if let Some(at) = self.settings_dirty {
+            let wait = std::time::Duration::from_millis(600);
+            if at.elapsed() >= wait {
+                self.settings_dirty = None;
+                self.save_settings();
+            } else {
+                ctx.request_repaint_after(wait - at.elapsed());
+            }
         }
     }
 
@@ -1392,8 +1446,16 @@ impl State {
         self.restore(ctx, orig);
     }
 
+    /// Colour sliders moved but not applied are only a preview: say so before the image leaves.
+    fn warn_pending_adjust(&self, ctx: &egui::Context) {
+        if !self.adj.is_identity() {
+            kit::toast(ctx, kit::Kind::Info, t("Chỉnh màu chưa áp dụng không có trong ảnh này — bấm Áp dụng ở tab Sửa để giữ"));
+        }
+    }
+
     fn copy_image(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
+        self.warn_pending_adjust(ctx);
         let img = doc.img.clone();
         self.spawn(ctx, t("Đang sao chép…"), move || Msg::Copy(full_color_image(&img)));
     }
@@ -1414,6 +1476,7 @@ impl State {
             return;
         }
         self.save_settings();
+        self.warn_pending_adjust(ctx);
         let fmt = self.fmt;
         let mut d = rfd::FileDialog::new().set_title(t("Lưu ảnh")).set_file_name(self.default_name(fmt.ext())).add_filter(fmt.label(), &[fmt.ext()]);
         let src = self.doc.as_ref().and_then(|d| d.info.path.clone());
@@ -1448,7 +1511,7 @@ impl State {
         let (img, fmt, q) = (doc.img.clone(), self.uri_fmt, self.quality);
         self.spawn(ctx, t("Đang mã hoá…"), move || {
             if let Some((b, mime)) = original {
-                return Msg::Uri(Ok(to_data_uri(&mime, &b)));
+                return Msg::Uri(Ok(to_data_uri(&mime, &uri_bytes(&b, &mime))));
             }
             let f = match fmt {
                 UriFmt::Jpeg => OutFmt::Jpeg,
@@ -1696,6 +1759,14 @@ impl State {
         if undo {
             self.undo(ctx);
         }
+        // R turns right, Shift+R left (Shift+R first: a plain R check ignores Shift).
+        let (rot_l, rot_r) = ctx.input_mut(|i| {
+            let l = i.consume_key(Modifiers::SHIFT, Key::R);
+            (l, !l && i.consume_key(Modifiers::NONE, Key::R))
+        });
+        if self.doc.is_some() && (rot_l || rot_r) {
+            self.edit(ctx, if rot_l { Op::RotL } else { Op::RotR });
+        }
         if fit {
             self.zoom = None;
             self.pan = Vec2::ZERO;
@@ -1780,6 +1851,7 @@ impl State {
         self.overwrite_modal(&ctx, p);
         self.favicon_modal(&ctx, p);
         self.replace_modal(&ctx, p);
+        self.autosave_settings(&ctx);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1843,7 +1915,7 @@ impl State {
                 }
             });
             // The page's keyboard shortcuts.
-            crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nAlt+1 … Alt+6  đổi tab công cụ"));
+            crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nAlt+1 … Alt+6  đổi tab công cụ"));
             if let Some(b) = &self.busy {
                 ui.add_space(6.0);
                 ui.add(egui::Spinner::new().size(14.0).color(p.accent));
@@ -2318,8 +2390,10 @@ impl State {
         heading(ui, p, t("Xoay và lật"));
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (label, op) in [(t("Xoay trái"), Op::RotL), (t("Xoay phải"), Op::RotR), ("180°", Op::Rot180), (t("Lật ngang"), Op::FlipH), (t("Lật dọc"), Op::FlipV)] {
-                    if kit::btn(ui, p, "", label).clicked() {
+                for (label, tip, op) in [(t("Xoay trái"), "Shift+R", Op::RotL), (t("Xoay phải"), "R", Op::RotR), ("180°", "", Op::Rot180), (t("Lật ngang"), "", Op::FlipH), (t("Lật dọc"), "", Op::FlipV)] {
+                    let r = kit::btn(ui, p, "", label);
+                    let r = if tip.is_empty() { r } else { r.on_hover_text(tf(format!("Phím tắt: {tip}"))) };
+                    if r.clicked() {
                         self.edit(&ctx, op);
                     }
                 }
@@ -3515,5 +3589,42 @@ mod pass9_tests {
         assert_eq!(uri_snippet(u, 2), "background-image: url(\"data:image/png;base64,QUJD\");");
         assert_eq!(uri_snippet(u, 3), "<img src=\"data:image/png;base64,QUJD\" alt=\"\">");
         assert_eq!(uri_snippet("no-comma", 1), "");
+    }
+}
+
+#[cfg(test)]
+mod pass10_tests {
+    use super::*;
+
+    /// `data` as a gzip file with one stored (uncompressed) deflate block.
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        let n = data.len() as u16;
+        let mut g = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+        g.extend(n.to_le_bytes());
+        g.extend((!n).to_le_bytes());
+        g.extend(data);
+        g.extend((!crc).to_le_bytes());
+        g.extend((data.len() as u32).to_le_bytes());
+        g
+    }
+
+    #[test]
+    fn svgz_data_uris_hold_the_svg_text() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"##;
+        let gz = gzip_stored(svg);
+        assert_eq!(&*uri_bytes(&gz, "image/svg+xml"), &svg[..]);
+        // Other files, and bytes that only look like gzip, are kept as they are.
+        assert_eq!(&*uri_bytes(&gz, "image/png"), &gz[..]);
+        assert_eq!(&*uri_bytes(&[0x1f, 0x8b, 1], "image/svg+xml"), &[0x1f, 0x8b, 1][..]);
+        assert_eq!(&*uri_bytes(svg, "image/svg+xml"), &svg[..]);
+        // The SVGZ itself opens.
+        assert_eq!(rasterise_svg(&gz, 0, 0, None).unwrap().0.dimensions(), (4, 2));
     }
 }
