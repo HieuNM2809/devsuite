@@ -13,12 +13,16 @@ pub enum Pick {
     Theirs,
     Both,
     BothRev,
+    /// The block's own three-way merge (see `auto_merge`): both sides' changes, when they touch
+    /// different lines of the base.
+    Auto,
 }
 
 #[derive(Debug)]
 pub enum Seg {
     Same(String),
-    Conflict { ours: String, base: Option<String>, theirs: String, ours_name: String, theirs_name: String, pick: Pick },
+    /// `merged`: the block merged line by line when that is safe (see `auto_merge`).
+    Conflict { ours: String, base: Option<String>, theirs: String, ours_name: String, theirs_name: String, pick: Pick, merged: Option<String> },
 }
 
 /// A change that throws work away, waiting for the user to confirm it.
@@ -32,6 +36,8 @@ enum Ask {
     Back,
     /// Save over a file that changed on disk since it was opened.
     Disk,
+    /// Take the line-by-line merge for every open conflict that has one, over a hand-edited result.
+    Simple,
 }
 
 pub struct Merge {
@@ -56,6 +62,10 @@ pub struct Merge {
     base_marks: [usize; 4],
     /// Picks before each change, newest last, for Ctrl+Z.
     undo: Vec<Snap>,
+    /// States stepped back from with Ctrl+Z (a hand-edited result included), for Ctrl+Y.
+    redo: Vec<Snap>,
+    /// Each conflict's first line ("<<<<<<<") in the file as opened, 1-based.
+    lines: Vec<usize>,
 }
 
 /// The picks (and a hand-edited result they replaced) before one change.
@@ -107,7 +117,8 @@ pub fn parse(text: &str) -> Vec<Seg> {
             1 => ours.push_str(line),
             2 => base.get_or_insert_with(String::new).push_str(line),
             _ if marker(line, ">>>>>>>") => {
-                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None });
+                let merged = auto_merge(&ours, base.as_deref(), &theirs);
+                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged });
                 stage = 0;
             }
             _ => theirs.push_str(line),
@@ -137,7 +148,8 @@ pub fn build(segs: &[Seg]) -> String {
     for s in segs {
         match s {
             Seg::Same(t) => out.push_str(t),
-            Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick } => match pick {
+            Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick, merged } => match pick {
+                Pick::Auto if merged.is_some() => out.push_str(merged.as_deref().unwrap_or_default()),
                 Pick::Ours => out.push_str(ours),
                 Pick::Theirs => out.push_str(theirs),
                 Pick::Both => {
@@ -148,7 +160,7 @@ pub fn build(segs: &[Seg]) -> String {
                     out.push_str(&ensure_nl(theirs));
                     out.push_str(ours);
                 }
-                Pick::None => {
+                Pick::None | Pick::Auto => {
                     out.push_str(&format!("<<<<<<< {ours_name}\n{}", ensure_nl(ours)));
                     if let Some(b) = base {
                         out.push_str(&format!("||||||| base\n{}", ensure_nl(b)));
@@ -229,6 +241,113 @@ fn next_open(picks: &[Pick], from: usize) -> Option<usize> {
     (1..n).map(|k| (from + k) % n).find(|&i| picks[i] == Pick::None)
 }
 
+/// Line ranges of `a` replaced in `b`: (a start, a end, b start, b end), in order, from a
+/// longest-common-subsequence walk. None when the sides are too long to compare cheaply.
+fn hunks(a: &[&str], b: &[&str]) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let (n, m) = (a.len(), b.len());
+    if (n + 1).saturating_mul(m + 1) > 1_000_000 {
+        return None;
+    }
+    // lcs[i][j]: the longest common run of a[i..] and b[j..].
+    let w = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * w + j] = if a[i] == b[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    let mut open: Option<(usize, usize)> = None;
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            if let Some((si, sj)) = open.take() {
+                out.push((si, i, sj, j));
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        open.get_or_insert((i, j));
+        if j >= m || (i < n && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    if let Some((si, sj)) = open {
+        out.push((si, n, sj, m));
+    }
+    Some(out)
+}
+
+/// A conflict block merged line by line: the same text on both sides, one side unchanged from
+/// the base, or (with a base section, as diff3 / zdiff3 write) changes on each side that touch
+/// different base lines. None when the changes overlap, or meet at an insertion where the order
+/// would be a guess.
+pub fn auto_merge(ours: &str, base: Option<&str>, theirs: &str) -> Option<String> {
+    if ours == theirs {
+        return Some(ours.to_string());
+    }
+    let b = base?;
+    if ours == b {
+        return Some(theirs.to_string());
+    }
+    if theirs == b {
+        return Some(ours.to_string());
+    }
+    let (bl, ol, tl): (Vec<&str>, Vec<&str>, Vec<&str>) = (b.split_inclusive('\n').collect(), ours.split_inclusive('\n').collect(), theirs.split_inclusive('\n').collect());
+    let ho = hunks(&bl, &ol)?;
+    let ht = hunks(&bl, &tl)?;
+    // Each change as (base start, base end, new lines).
+    let mut all: Vec<(usize, usize, &[&str])> = ho.iter().map(|&(s, e, x, y)| (s, e, &ol[x..y])).collect();
+    for &(s2, e2, x, y) in &ht {
+        let new = &tl[x..y];
+        let mut same = false;
+        for &(s1, e1, other) in &all[..ho.len()] {
+            if (s1, e1) == (s2, e2) && other == new {
+                same = true;
+            } else if s1 == e1 || s2 == e2 {
+                // An insertion next to or inside the other side's change: order unknown.
+                if s1 <= e2 && s2 <= e1 {
+                    return None;
+                }
+            } else if s1 < e2 && s2 < e1 {
+                return None;
+            }
+        }
+        if !same {
+            all.push((s2, e2, new));
+        }
+    }
+    all.sort_by_key(|&(s, e, _)| (s, e));
+    let mut out = String::new();
+    let mut pos = 0;
+    for (s, e, new) in all {
+        out.extend(bl[pos..s].iter().copied());
+        out.extend(new.iter().copied());
+        pos = e;
+    }
+    out.extend(bl[pos..].iter().copied());
+    Some(out)
+}
+
+/// Each conflict's opening line in the text `segs` came from (1-based).
+fn conflict_lines(segs: &[Seg]) -> Vec<usize> {
+    let count = |t: &str| t.matches('\n').count();
+    let mut line = 1;
+    let mut out = Vec::new();
+    for s in segs {
+        match s {
+            Seg::Same(t) => line += count(t),
+            Seg::Conflict { ours, base, theirs, .. } => {
+                out.push(line);
+                line += 3 + count(ours) + count(theirs) + base.as_deref().map_or(0, |b| 1 + count(b));
+            }
+        }
+    }
+    out
+}
+
 impl Merge {
     pub fn open(repo: &str, path: &str) -> Result<Self, String> {
         let full = std::path::Path::new(repo).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -249,21 +368,43 @@ impl Merge {
         let segs = parse(&text);
         let result = build(&segs);
         let base_marks = own_marks(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new() }
+        let lines = conflict_lines(&segs);
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines }
     }
 
-    /// Remembers the picks (and a hand-edited result) before a change, for Ctrl+Z.
+    /// The picks now, with the result text when it was edited by hand.
+    fn snap(&self) -> Snap {
+        Snap { picks: self.picks(), manual: self.manual.then(|| self.result.clone()), cur: self.cur }
+    }
+
+    /// Remembers the picks (and a hand-edited result) before a change, for Ctrl+Z. A new change
+    /// ends the redo chain.
     fn push_undo(&mut self) {
-        let snap = Snap { picks: self.picks(), manual: self.manual.then(|| self.result.clone()), cur: self.cur };
-        self.undo.push(snap);
-        if self.undo.len() > UNDO_MAX {
-            self.undo.remove(0);
-        }
+        let snap = self.snap();
+        push_capped(&mut self.undo, snap);
+        self.redo.clear();
     }
 
-    /// Steps back one pick change (bringing back a hand-edited result it replaced).
+    /// Steps back one pick change (bringing back a hand-edited result it replaced). The state
+    /// left, hand edits included, goes to Ctrl+Y so nothing typed is lost.
     fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop() else { return false };
+        let now = self.snap();
+        push_capped(&mut self.redo, now);
+        self.restore(s);
+        true
+    }
+
+    /// Steps forward again after Ctrl+Z.
+    fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else { return false };
+        let now = self.snap();
+        push_capped(&mut self.undo, now);
+        self.restore(s);
+        true
+    }
+
+    fn restore(&mut self, s: Snap) {
         let mut it = s.picks.into_iter();
         for seg in &mut self.segs {
             if let Seg::Conflict { pick, .. } = seg {
@@ -279,7 +420,33 @@ impl Merge {
         }
         self.cur = s.cur;
         self.scroll = true;
-        true
+    }
+
+    /// Open conflicts that merge cleanly line by line (see `auto_merge`).
+    fn simple_count(&self) -> usize {
+        self.segs.iter().filter(|s| matches!(s, Seg::Conflict { pick: Pick::None, merged: Some(_), .. })).count()
+    }
+
+    /// Takes the line-by-line merge for every open conflict that has one, as one undo step.
+    fn set_simple(&mut self) -> usize {
+        let n = self.simple_count();
+        if n == 0 {
+            return 0;
+        }
+        self.push_undo();
+        for s in &mut self.segs {
+            if let Seg::Conflict { pick: pick @ Pick::None, merged: Some(_), .. } = s {
+                *pick = Pick::Auto;
+            }
+        }
+        self.rebuild();
+        if self.picks().get(self.cur) != Some(&Pick::None) {
+            if let Some(n) = next_open(&self.picks(), self.cur) {
+                self.cur = n;
+                self.scroll = true;
+            }
+        }
+        n
     }
 
     /// The next conflict without a pick, after the current one.
@@ -356,6 +523,11 @@ impl Merge {
     /// conflict still open.
     fn set_one(&mut self, i: usize, p: Pick) {
         let mut picked = false;
+        // Only a block that merges cleanly has an automatic result to take.
+        let ok = self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i).is_some_and(|s| p != Pick::Auto || matches!(s, Seg::Conflict { merged: Some(_), .. }));
+        if !ok {
+            return;
+        }
         self.push_undo();
         if let Some(Seg::Conflict { pick, .. }) = self.segs.iter_mut().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i) {
             *pick = if *pick == p { Pick::None } else { p };
@@ -391,6 +563,9 @@ impl Merge {
             Ask::One(i, p) => self.set_one(i, p),
             Ask::Back => return Some(Out::Close),
             Ask::Disk => return Some(Out::Save(self.final_text())),
+            Ask::Simple => {
+                self.set_simple();
+            }
         }
         None
     }
@@ -418,16 +593,24 @@ impl Merge {
     }
 }
 
+fn push_capped(stack: &mut Vec<Snap>, s: Snap) {
+    stack.push(s);
+    if stack.len() > UNDO_MAX {
+        stack.remove(0);
+    }
+}
+
 /// Alt+digit picks for the current conflict.
 const PICK_KEYS: [(egui::Key, Pick); 4] = [(egui::Key::Num1, Pick::Ours), (egui::Key::Num2, Pick::Theirs), (egui::Key::Num3, Pick::Both), (egui::Key::Num4, Pick::BothRev)];
 
 /// The editor's shortcuts: (keys, what they do).
-fn key_help() -> [(&'static str, &'static str); 7] {
+fn key_help() -> [(&'static str, &'static str); 8] {
     [
         ("F7 / Alt+↓", crate::i18n::t("Xung đột sau")),
         ("Shift+F7 / Alt+↑", crate::i18n::t("Xung đột trước")),
         ("F8", crate::i18n::t("Xung đột chưa chọn tiếp theo")),
         ("Ctrl+Z", crate::i18n::t("Hoàn tác lựa chọn vừa rồi")),
+        ("Ctrl+Y / Ctrl+Shift+Z", crate::i18n::t("Làm lại lựa chọn vừa hoàn tác")),
         ("Alt+1 / Alt+2", crate::i18n::t("Lấy của mình / của họ cho xung đột đang chọn")),
         ("Alt+3 / Alt+4", crate::i18n::t("Lấy cả hai (mình trước / họ trước)")),
         ("Ctrl+S", crate::i18n::t("Lưu & đánh dấu đã giải quyết")),
@@ -450,12 +633,14 @@ const OURS: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 const THEIRS: Color32 = Color32::from_rgb(0x38, 0x8b, 0xfd);
 const BOTH: Color32 = Color32::from_rgb(0x89, 0x57, 0xe5);
 const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
+const AUTO: Color32 = Color32::from_rgb(0x1f, 0x9e, 0x9e);
 
 fn pick_color(p: Pick) -> Color32 {
     match p {
         Pick::Ours => OURS,
         Pick::Theirs => THEIRS,
         Pick::Both | Pick::BothRev => BOTH,
+        Pick::Auto => AUTO,
         Pick::None => AMBER,
     }
 }
@@ -466,6 +651,7 @@ fn pick_label(p: Pick) -> &'static str {
         Pick::Theirs => crate::i18n::t("Của họ"),
         Pick::Both => crate::i18n::t("Cả hai"),
         Pick::BothRev => crate::i18n::t("Cả hai (họ trước)"),
+        Pick::Auto => crate::i18n::t("Tự gộp"),
         Pick::None => crate::i18n::t("Chưa chọn"),
     }
 }
@@ -510,7 +696,7 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
             crate::i18n::tf(format!("Bạn đã sửa tay tab Kết quả. Lấy hết {} sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.", pick_label(pk).to_lowercase())),
             crate::i18n::t("Ghi đè"),
         ),
-        Ask::One(..) => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
+        Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
         Ask::Disk => (crate::i18n::t("File đã đổi trên đĩa"), crate::i18n::tf(format!("{} đã bị sửa (hoặc xoá) bên ngoài từ lúc mở trình gộp. Lưu sẽ ghi đè các thay đổi đó.", m.path)), crate::i18n::t("Vẫn lưu")),
     };
@@ -570,6 +756,10 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chọn hết các xung đột"));
         }
         // Ctrl+Z steps back a pick on the conflicts tab (the result editor keeps its own undo).
+        // Ctrl+Shift+Z first: Ctrl+Z alone would also match it.
+        if !m.result_tab && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)) {
+            m.redo();
+        }
         if !m.result_tab && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
             m.undo();
         }
@@ -610,6 +800,12 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 }
                 kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p));
                 if total > 0 {
+                    let can = !m.redo.is_empty();
+                    let r = ui.add_enabled_ui(can, |ui| kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm lại lựa chọn vừa hoàn tác (Ctrl+Y)"))).inner;
+                    let r = if can { r } else { r.on_disabled_hover_text(crate::i18n::t("Chưa hoàn tác gì để làm lại")) };
+                    if r.clicked() {
+                        m.redo();
+                    }
                     let can = !m.undo.is_empty();
                     let r = ui.add_enabled_ui(can, |ui| kit::icon_btn(ui, p, "history", crate::i18n::t("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)"))).inner;
                     let r = if can { r } else { r.on_disabled_hover_text(crate::i18n::t("Chưa có lựa chọn nào để hoàn tác")) };
@@ -618,6 +814,10 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     }
                 }
                 if total > 0 {
+                    let simple = m.simple_count();
+                    if simple > 0 && pick_btn(ui, p, &crate::i18n::tf(format!("Tự gộp {simple} xung đột")), AUTO, false).on_hover_text(crate::i18n::t("Gộp từng dòng các xung đột mà hai bên giống nhau, một bên không đổi so với bản gốc, hoặc hai bên sửa các dòng khác nhau. Các xung đột còn lại để bạn chọn.")).clicked() {
+                        let _ = m.request(Ask::Simple);
+                    }
                     if done > 0 && pick_btn(ui, p, crate::i18n::t("Bỏ chọn hết"), AMBER, false).on_hover_text(crate::i18n::t("Bỏ mọi lựa chọn, trả các xung đột về chưa chọn")).clicked() {
                         let _ = m.request(Ask::All(Pick::None));
                     }
@@ -719,7 +919,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         show(ui, &lines[lines.len() - 3..]);
                     }
                 }
-                Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick } => {
+                Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick, merged } => {
                     let i = n;
                     n += 1;
                     let here = i == cur;
@@ -730,8 +930,17 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", i + 1))).family(crate::theme::semibold()));
                             chip(ui, pick_label(*pick), pick_color(*pick));
+                            if let Some(l) = m.lines.get(i) {
+                                ui.label(RichText::new(crate::i18n::tf(format!("dòng {l}"))).size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Dòng bắt đầu xung đột trong file lúc mở"));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // Right to left: the reading order is ours, theirs, both, both (theirs first).
+                                // Right to left: the reading order is ours, theirs, both, both (theirs first), auto.
+                                if merged.is_some() {
+                                    let tip = if *pick == Pick::Auto { crate::i18n::t("Nhấp lần nữa để bỏ chọn") } else { crate::i18n::t("Lấy cả thay đổi của hai bên: chúng sửa các dòng khác nhau (hoặc giống nhau)") };
+                                    if pick_btn(ui, p, crate::i18n::t("Tự gộp"), AUTO, *pick == Pick::Auto).on_hover_text(tip).clicked() {
+                                        chosen = Some((i, Pick::Auto));
+                                    }
+                                }
                                 for (label, v, c) in [(crate::i18n::t("Cả hai (họ trước)"), Pick::BothRev, BOTH), (crate::i18n::t("Cả hai"), Pick::Both, BOTH), (crate::i18n::t("Của họ"), Pick::Theirs, THEIRS), (crate::i18n::t("Của mình"), Pick::Ours, OURS)] {
                                     let tip = if *pick == v { crate::i18n::t("Nhấp lần nữa để bỏ chọn") } else { crate::i18n::t("Dùng phần này trong kết quả") };
                                     if pick_btn(ui, p, label, c, *pick == v).on_hover_text(tip).clicked() {
@@ -765,6 +974,11 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs);
                             code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs));
                         });
+                        if let (Pick::Auto, Some(t)) = (*pick, merged) {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(crate::i18n::t("Kết quả tự gộp")).size(12.0).color(AUTO).family(crate::theme::semibold()));
+                            code_block(ui, p, t, AUTO, true);
+                        }
                         if let Some(b) = base {
                             ui.add_space(4.0);
                             ui.collapsing(RichText::new(crate::i18n::t("Bản gốc (base)")).size(12.0).color(p.fg2), |ui| code_block(ui, p, b, p.fg3, false));
@@ -1053,6 +1267,88 @@ mod tests {
         assert!(Merge::open(&repo, "b.txt").is_err());
         assert!(Merge::open(&repo, "missing.txt").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redo_brings_back_what_undo_stepped_over() {
+        let mut m = Merge::from_text("f.txt", TWO);
+        assert!(!m.redo());
+        m.set_one(0, Pick::Ours);
+        // Hand edits after the last pick are not lost by Ctrl+Z: Ctrl+Y brings them back.
+        m.result = "typed by hand\n".into();
+        m.manual = true;
+        assert!(m.undo());
+        assert_eq!((m.picks(), m.manual), (vec![Pick::None, Pick::None], false));
+        assert!(m.redo());
+        assert_eq!((m.result.as_str(), m.manual, m.picks()), ("typed by hand\n", true, vec![Pick::Ours, Pick::None]));
+        assert!(!m.redo());
+        // Undo, then a new pick: the redo chain ends.
+        assert!(m.undo());
+        m.set_one(1, Pick::Theirs);
+        assert!(!m.redo());
+        assert!(m.undo());
+        assert!(m.redo());
+        assert_eq!(m.picks(), vec![Pick::None, Pick::Theirs]);
+    }
+
+    #[test]
+    fn merges_blocks_whose_sides_touch_different_lines() {
+        // Same text on both sides, or one side as the base.
+        assert_eq!(auto_merge("x\n", None, "x\n").as_deref(), Some("x\n"));
+        assert_eq!(auto_merge("x\n", None, "y\n"), None);
+        assert_eq!(auto_merge("b\n", Some("b\n"), "t\n").as_deref(), Some("t\n"));
+        assert_eq!(auto_merge("o\n", Some("b\n"), "b\n").as_deref(), Some("o\n"));
+        // Different lines changed on each side, apart and next to each other.
+        assert_eq!(auto_merge("A\nb\nc\n", Some("a\nb\nc\n"), "a\nb\nC\n").as_deref(), Some("A\nb\nC\n"));
+        assert_eq!(auto_merge("A\nb\n", Some("a\nb\n"), "a\nB\n").as_deref(), Some("A\nB\n"));
+        // A deletion on one side, an edit elsewhere on the other.
+        assert_eq!(auto_merge("b\nc\n", Some("a\nb\nc\n"), "a\nb\nC\n").as_deref(), Some("b\nC\n"));
+        // The same change on both sides is taken once.
+        assert_eq!(auto_merge("A\nb\nX\n", Some("a\nb\nc\n"), "A\nb\nc\n").as_deref(), Some("A\nb\nX\n"));
+        // The same line changed differently: a real conflict.
+        assert_eq!(auto_merge("X\nb\n", Some("a\nb\n"), "Y\nb\n"), None);
+        // Insertions at the same place, or next to the other side's change: order unknown.
+        assert_eq!(auto_merge("a\n1\nb\n", Some("a\nb\n"), "a\n2\nb\n"), None);
+        assert_eq!(auto_merge("a\n1\nb\n", Some("a\nb\n"), "a\nB\n"), None);
+        // Empty sides and no trailing newline do not panic.
+        assert_eq!(auto_merge("", Some(""), "").as_deref(), Some(""));
+        assert_eq!(auto_merge("", Some("a\nb\n"), "a\nB\n"), None);
+        assert_eq!(auto_merge("A\nb", Some("a\nb"), "a\nB").as_deref(), Some("A\nB"));
+        assert_eq!(auto_merge("A\nb\nc", Some("a\nb\nc"), "a\nb\nC").as_deref(), Some("A\nb\nC"));
+        // Too long to compare: left for the user.
+        let big: String = (0..1200).map(|i| format!("{i}\n")).collect();
+        assert_eq!(auto_merge(&format!("x\n{big}"), Some(&big), &format!("{big}y\n")), None);
+    }
+
+    #[test]
+    fn takes_simple_merges_as_one_step() {
+        let t = "<<<<<<< HEAD\nA\nb\nc\n||||||| base\na\nb\nc\n=======\na\nb\nC\n>>>>>>> x\nmid\n<<<<<<< HEAD\nX\n||||||| base\na\n=======\nY\n>>>>>>> x\n";
+        let mut m = Merge::from_text("f.txt", t);
+        assert_eq!(m.simple_count(), 1);
+        assert_eq!(m.lines, vec![1, 15]);
+        assert_eq!(m.set_simple(), 1);
+        assert_eq!(m.picks(), vec![Pick::Auto, Pick::None]);
+        assert_eq!((m.remaining(), m.cur), (1, 1));
+        assert!(m.result.starts_with("A\nb\nC\nmid\n<<<<<<< HEAD\n"));
+        assert_eq!(m.set_simple(), 0);
+        assert!(m.undo());
+        assert_eq!(m.picks(), vec![Pick::None, Pick::None]);
+        // No merge to take for the second block.
+        m.set_one(1, Pick::Auto);
+        assert_eq!(m.picks(), vec![Pick::None, Pick::None]);
+        m.set_one(0, Pick::Auto);
+        assert_eq!(m.picks(), vec![Pick::Auto, Pick::None]);
+        // Over a hand edit it asks first.
+        m.manual = true;
+        assert!(m.request(Ask::Simple).is_none());
+        assert_eq!(m.ask, Some(Ask::Simple));
+    }
+
+    #[test]
+    fn conflict_lines_count_every_marker() {
+        let m = Merge::from_text("f.txt", TWO);
+        assert_eq!(m.lines, vec![2, 8]);
+        assert!(Merge::from_text("f.txt", "").lines.is_empty());
     }
 
     #[test]
