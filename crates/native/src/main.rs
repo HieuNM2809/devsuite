@@ -325,6 +325,19 @@ fn popout_target(active: Tool) -> Option<Tool> {
     splittable(active).then_some(active)
 }
 
+/// The tool to keep on the left when `t` opens on the right: the one there now if it can share
+/// the window and is not `t`, else the one on the right now (the two swap), else the first of
+/// `others` (sidebar order, not in their own window) that can. None: nothing can sit beside `t`.
+fn split_left(left: Tool, right: Option<Tool>, t: Tool, others: &[Tool]) -> Option<Tool> {
+    if splittable(left) && left != t {
+        return Some(left);
+    }
+    if let Some(r) = right.filter(|r| splittable(*r) && *r != t) {
+        return Some(r);
+    }
+    others.iter().copied().find(|x| splittable(*x) && *x != t)
+}
+
 /// Below this window width (points) a wide sidebar shows as the icon-over-label rail, so the
 /// tools keep their room; the saved choice is kept and comes back when the window is wider.
 const WIDE_SIDEBAR_MIN: f32 = 1000.0;
@@ -692,12 +705,13 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        // A restore picked last time is applied before any setting is read (Gõ Việt's too: its
+        // config, read just below, is saved back and would overwrite a restored copy).
+        let restored = secure::apply_pending();
         // Gõ Việt runs from the start (keyboard hook and tray icon) unless turned off.
         if vietkey::config().autostart && vietkey::other_ime().is_none() {
             vietkey::start(&cc.egui_ctx);
         }
-        // A restore picked last time is applied before any setting is read.
-        let restored = secure::apply_pending();
         // A file that cannot be read is copied aside and never replaced by defaults behind the
         // user's back (no copy in screenshot mode, which writes nothing).
         let kept = theme::load_or_keep::<Settings>(&settings_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
@@ -899,15 +913,20 @@ impl App {
         }
         if self.settings.tool != t {
             self.fade = true;
-            if self.settings.tool == Tool::Arke {
-                self.arke.hide();
-            }
-            if let Some(c) = self.calendar.as_mut() {
-                c.hide();
-            }
+            self.leave_tool();
             self.settings.tool = t;
             self.right_active = false;
             self.save_settings();
+        }
+    }
+
+    /// The native child windows (Arke, Calendar) go away with the left tool.
+    fn leave_tool(&mut self) {
+        if self.settings.tool == Tool::Arke {
+            self.arke.hide();
+        }
+        if let Some(c) = self.calendar.as_mut() {
+            c.hide();
         }
     }
 
@@ -915,10 +934,16 @@ impl App {
         if !splittable(t) || self.popped(t) {
             return;
         }
-        if !splittable(self.settings.tool) || self.settings.tool == t {
-            // Keep a tool that can share on the left.
-            let left = self.settings.visible().into_iter().find(|x| splittable(*x) && *x != t && !self.popped(*x)).unwrap_or(Tool::Code);
-            self.select(left);
+        // Set directly, not through `select`: with split view on, that would move the right pane
+        // (Ctrl+click on the left tool used to leave the same tool on both sides: no split).
+        let others: Vec<Tool> = self.settings.visible().into_iter().chain(self.settings.hidden.iter().copied()).filter(|x| !self.popped(*x)).collect();
+        let Some(left) = split_left(self.settings.tool, self.settings.split.filter(|s| !self.popped(*s)), t, &others) else {
+            self.select(t);
+            return;
+        };
+        if left != self.settings.tool {
+            self.leave_tool();
+            self.settings.tool = left;
         }
         self.settings.split = Some(t);
         self.right_active = true;
@@ -1121,7 +1146,7 @@ impl App {
                         ui.painter().circle_filled(rect.right_top() + egui::vec2(-7.0, 7.0), 3.0, p.accent);
                     }
                     let key = if i < 10 { format!(" (Ctrl+{})", (i + 1) % 10) } else { String::new() };
-                    let how = if splittable(t) { crate::i18n::t("Kéo để đổi thứ tự · Ctrl+bấm: chia đôi · Shift+bấm: cửa sổ riêng · chuột phải: thêm") } else { crate::i18n::t("Kéo để đổi thứ tự · chuột phải: chia đôi, cửa sổ riêng, ẩn") };
+                    let how = if splittable(t) { crate::i18n::t("Kéo để đổi thứ tự · Ctrl+bấm: chia đôi · Shift+bấm: cửa sổ riêng · chuột phải: thêm") } else { crate::i18n::t("Kéo để đổi thứ tự · chuột phải: ẩn") };
                     let resp = resp.on_hover_text(format!("{}{key}\n{how}", t.display()));
                     if resp.drag_started() {
                         self.drag = Some(t);
@@ -1150,7 +1175,7 @@ impl App {
                         }
                         // The last tool on the sidebar stays.
                         let can_hide = tools.len() > 1;
-                        if ui.add_enabled(can_hide, egui::Button::new(crate::i18n::t("Ẩn khỏi thanh bên"))).on_hover_text(crate::i18n::t("Vẫn mở được bằng Ctrl+K; hiện lại trong Cài đặt")).clicked() {
+                        if ui.add_enabled(can_hide, egui::Button::new(crate::i18n::t("Ẩn khỏi thanh bên"))).on_hover_text(crate::i18n::t("Vẫn mở được bằng Ctrl+K; hiện lại trong Cài đặt")).on_disabled_hover_text(crate::i18n::t("Thanh bên cần ít nhất một tool")).clicked() {
                             menu_act = Some((t, "hide"));
                             ui.close();
                         }
@@ -1164,7 +1189,11 @@ impl App {
                             let idx = rects.iter().filter(|(_, r)| r.center().y < pos.y).count();
                             let y = if idx == 0 { rects[0].1.top() - 1.0 } else { rects[idx - 1].1.bottom() + 1.0 };
                             ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, egui::Stroke::new(2.0, p.accent));
-                            if ctx.input(|i| i.pointer.any_released()) {
+                            let (released, down) = ctx.input(|i| (i.pointer.any_released(), i.pointer.any_down()));
+                            // Released where no frame saw it (e.g. while locked): the drag just ends.
+                            if !released && !down {
+                                self.drag = None;
+                            } else if released {
                                 let vis: Vec<Tool> = rects.iter().map(|(t, _)| *t).collect();
                                 // Hidden tools keep their places at the end.
                                 let mut order = reorder(&vis, d, idx);
@@ -1404,17 +1433,37 @@ impl App {
             if sb == "wide" && self.side_mode() != "wide" {
                 ui.add(egui::Label::new(RichText::new(crate::i18n::t("Cửa sổ đang hẹp: thanh bên tạm hiện kiểu Icon + chữ.")).size(11.5).color(p.fg3)).wrap());
             }
-            ui.label(RichText::new(crate::i18n::t("Công cụ hiện trên thanh bên (kéo để đổi thứ tự):")).size(11.5).color(p.fg3));
-            for t in self.settings.order.clone() {
+            ui.label(RichText::new(crate::i18n::t("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):")).size(11.5).color(p.fg3));
+            let order = self.settings.order.clone();
+            let mut moved: Option<(usize, usize)> = None;
+            for (i, t) in order.iter().copied().enumerate() {
                 let mut on = !self.settings.hidden.contains(&t);
-                if ui.checkbox(&mut on, t.display()).changed() {
-                    if on {
-                        self.settings.hidden.retain(|x| *x != t);
-                    } else if self.settings.visible().len() > 1 {
-                        self.settings.hidden.push(t);
+                let last = on && self.settings.visible().len() <= 1;
+                ui.horizontal(|ui| {
+                    // Arrows first (a right-aligned group would widen the popup): order without a
+                    // mouse drag on the sidebar, and for hidden tools too.
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if ui.add_enabled_ui(i > 0, |ui| kit::icon_btn(ui, &p, "arrow-up", crate::i18n::t("Lên trên"))).inner.clicked() {
+                        moved = Some((i, i - 1));
                     }
-                    changed = true;
-                }
+                    if ui.add_enabled_ui(i + 1 < order.len(), |ui| kit::icon_btn(ui, &p, "arrow-down", crate::i18n::t("Xuống dưới"))).inner.clicked() {
+                        moved = Some((i, i + 1));
+                    }
+                    ui.add_space(4.0);
+                    let r = ui.add_enabled(!last, egui::Checkbox::new(&mut on, t.display())).on_disabled_hover_text(crate::i18n::t("Thanh bên cần ít nhất một tool"));
+                    if r.changed() {
+                        if on {
+                            self.settings.hidden.retain(|x| *x != t);
+                        } else {
+                            self.settings.hidden.push(t);
+                        }
+                        changed = true;
+                    }
+                });
+            }
+            if let Some((a, b)) = moved {
+                self.settings.order.swap(a, b);
+                changed = true;
             }
             if ui.button(crate::i18n::t("Khôi phục thứ tự mặc định")).clicked() {
                 self.settings.order = Tool::ALL.to_vec();
@@ -1777,7 +1826,7 @@ impl App {
         }
         // Splitter.
         let sr = egui::Rect::from_center_size(egui::pos2(area.min.x + lw, area.center().y), egui::vec2(7.0, area.height()));
-        let resp = ui.interact(sr, egui::Id::NULL.with("split-handle"), egui::Sense::drag());
+        let resp = ui.interact(sr, egui::Id::NULL.with("split-handle"), egui::Sense::click_and_drag()).on_hover_text(crate::i18n::t("Kéo để đổi độ rộng · bấm đúp: chia đều"));
         let hot = resp.hovered() || resp.dragged();
         ui.painter().vline(sr.center().x, area.y_range(), egui::Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
         if hot {
@@ -1787,6 +1836,10 @@ impl App {
             self.settings.split_frac = ((pos.x - area.min.x) / area.width()).clamp(0.2, 0.8);
         }
         if resp.drag_stopped() {
+            self.save_settings();
+        }
+        if resp.double_clicked() && (self.settings.split_frac - 0.5).abs() > 0.001 {
+            self.settings.split_frac = 0.5;
             self.save_settings();
         }
         match act {
@@ -2372,6 +2425,23 @@ mod shell_tests {
         // "No window to dock into yet" is not an error the user can act on.
         assert_eq!(arke_view(true, ARKE_FAILED, false, "DevSuite window not found"), ArkeView::NotRunning { closed: false, detail: None });
         assert_eq!(arke_view(true, ARKE_FAILED, false, "Could not start Arke: denied"), ArkeView::NotRunning { closed: false, detail: Some("Could not start Arke: denied".into()) });
+    }
+
+    #[test]
+    fn opening_a_tool_on_the_right_keeps_another_on_the_left() {
+        let others = [Tool::Arke, Tool::Code, Tool::Git, Tool::Api];
+        // The left tool stays.
+        assert_eq!(split_left(Tool::Code, None, Tool::Git, &others), Some(Tool::Code));
+        assert_eq!(split_left(Tool::Code, Some(Tool::Api), Tool::Git, &others), Some(Tool::Code));
+        // The left tool itself goes right: the right one comes left (swap), else the first other.
+        assert_eq!(split_left(Tool::Git, Some(Tool::Api), Tool::Git, &others), Some(Tool::Api));
+        assert_eq!(split_left(Tool::Code, None, Tool::Code, &others), Some(Tool::Git));
+        // Arke cannot share the window: the saved right tool, else the first that can.
+        assert_eq!(split_left(Tool::Arke, Some(Tool::Api), Tool::Git, &others), Some(Tool::Api));
+        assert_eq!(split_left(Tool::Arke, None, Tool::Git, &others), Some(Tool::Code));
+        assert_eq!(split_left(Tool::Arke, Some(Tool::Git), Tool::Git, &others), Some(Tool::Code));
+        // Nothing else can share.
+        assert_eq!(split_left(Tool::Git, None, Tool::Git, &[Tool::Git, Tool::Calendar]), None);
     }
 
     #[test]
