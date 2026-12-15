@@ -2031,8 +2031,14 @@ impl Api {
                                 }
                                 Err(err) => sections.push((tr("Lỗi").into(), err.clone())),
                             }
-                            for (t, s) in sections {
-                                ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                            for (k, (t, s)) in sections.into_iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+                                    // Copies what shows (credentials stay hidden while masked).
+                                    if !s.is_empty() && ui.push_id(k, |ui| kit::icon_btn(ui, p, "copy", tr("Chép phần này"))).inner.clicked() {
+                                        ui.ctx().copy_text(s.clone());
+                                    }
+                                });
                                 ui.add(egui::Label::new(RichText::new(s).monospace().size(11.5)).wrap());
                                 ui.add_space(4.0);
                             }
@@ -4085,7 +4091,8 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             let n = t.view.as_ref().map_or(0, |v| v.found[t.res_view.min(3)]);
             let mut pick = None;
             let mut step: Option<bool> = None;
-            ui.horizontal(|ui| {
+            // Wraps in a narrow window instead of pushing the JSON filter out of sight.
+            ui.horizontal_wrapped(|ui| {
                 let names: Vec<&str> = views.iter().map(|v| v.1).collect();
                 let sel = views.iter().position(|v| v.0 == t.res_view).unwrap_or(0);
                 pick = kit::segmented(ui, p, "res-view", sel, &names).map(|k| views[k].0);
@@ -4151,9 +4158,10 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                         ui.label(RichText::new(n).size(12.0).color(kit::bad_text(p)));
                     }
                 }
-                if !ct.is_empty() {
+                // Left out when the row has no room left for more than "…".
+                if !ct.is_empty() && ui.available_width() > 60.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&ct).size(11.5).color(p.fg3)).truncate());
+                        ui.add(egui::Label::new(RichText::new(&ct).size(11.5).color(p.fg3)).truncate()).on_hover_text(&ct);
                     });
                 }
             });
@@ -5704,7 +5712,7 @@ fn build_with(req: &Value, vars: &HashMap<String, String>, auth: &Value, templat
     }
     let mut headers: Vec<(String, String)> = req["headers"]
         .as_array()
-        .map(|a| a.iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.is_empty())).map(|h| (r(h["key"].as_str().unwrap()), r(h["value"].as_str().unwrap_or("")))).collect())
+        .map(|a| a.iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.trim().is_empty())).map(|h| (r(h["key"].as_str().unwrap()).trim().to_string(), r(h["value"].as_str().unwrap_or("")))).collect())
         .unwrap_or_default();
     let has = |hs: &Vec<(String, String)>, k: &str| hs.iter().any(|(x, _)| x.eq_ignore_ascii_case(k));
     match auth["type"].as_str().unwrap_or("none") {
@@ -5898,6 +5906,14 @@ fn wait_label(secs: f64) -> String {
 /// The most of a response body kept in memory (Postman's default limit too); the rest is not read.
 const MAX_BODY: usize = 50 * 1024 * 1024;
 
+/// The length of `b` without a UTF-8 character cut short at its very end (at most 3 bytes go).
+fn utf8_whole_len(b: &[u8]) -> usize {
+    match std::str::from_utf8(b) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => b.len(),
+    }
+}
+
 /// Adds a body chunk to `buf` without going past `max` bytes; true when the chunk did not fit.
 fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], max: usize) -> bool {
     let room = max.saturating_sub(buf.len());
@@ -5998,6 +6014,10 @@ async fn send_request_now(spec: Value) -> Result<Value, String> {
     // An image keeps its bytes (base64) for the Preview and Save; its text would be noise.
     let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map_or("", |(_, v)| v.as_str());
     let image = crate::apix::is_image(ct, &bytes);
+    if truncated && !image {
+        // The cut may fall inside a character: drop its first bytes rather than show "�".
+        bytes.truncate(utf8_whole_len(&bytes));
+    }
     let mut out = json!({ "status": status.as_u16(), "reason": status.canonical_reason().unwrap_or(""), "url": url, "headers": headers,
                "body": if image { String::new() } else { String::from_utf8_lossy(&bytes).into_owned() }, "size": bytes.len(), "ms": ms,
                "timing": { "dns": dns, "wait": wait, "download": (total - wait).max(0.0) } });
@@ -7643,5 +7663,34 @@ mod pass10_tests {
         assert!(!run.busy() && run.delay == 250 && run.next == 0 && run.rows.is_empty());
         run.wait_until = Some(std::time::Instant::now());
         assert!(run.busy());
+    }
+}
+
+#[cfg(test)]
+mod send_tests2 {
+    use super::*;
+
+    #[test]
+    fn a_cut_body_drops_only_a_half_character() {
+        let s = "Xin chào Việt".as_bytes();
+        assert_eq!(utf8_whole_len(s), s.len());
+        // "ệ" is 3 bytes: cut after its first byte or two, those go.
+        let at = "Xin chào Vi".len();
+        assert_eq!(utf8_whole_len(&s[..at + 1]), at);
+        assert_eq!(utf8_whole_len(&s[..at + 2]), at);
+        assert_eq!(utf8_whole_len(&s[..at + 3]), at + 3);
+        // Bad bytes in the middle are not a cut: nothing goes.
+        assert_eq!(utf8_whole_len(b"a\xffb"), 3);
+        assert_eq!(utf8_whole_len(b""), 0);
+    }
+
+    #[test]
+    fn header_names_lose_stray_spaces() {
+        let req = json!({ "method": "GET", "url": "http://x.test", "headers": [
+            { "key": " X-Trace ", "value": "1" }, { "key": "   ", "value": "dropped" }, { "key": "Accept", "value": "*/*" } ] });
+        let spec = build(&req, &HashMap::new(), &Value::Null);
+        let names: Vec<&str> = spec["headers"].as_array().unwrap().iter().filter_map(|h| h[0].as_str()).collect();
+        assert!(names.contains(&"X-Trace") && names.contains(&"Accept"), "{names:?}");
+        assert!(!names.iter().any(|n| n.trim().is_empty() || n.trim() != *n), "{names:?}");
     }
 }
