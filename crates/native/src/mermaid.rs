@@ -1458,6 +1458,43 @@ pub struct Mermaid {
     goto_q: Option<(String, bool)>,
     /// When the open file's time on disk was last looked at (auto reload).
     disk_check: Option<Instant>,
+    /// The open file read at start on a worker (a slow or network drive must not hold up the
+    /// window); until it is in, unsaved and changed-on-disk are not known.
+    boot: Option<Boot>,
+}
+
+/// The start-up read of the open file: (its text, modified time), None when it cannot be read.
+type BootRead = Option<(String, Option<std::time::SystemTime>)>;
+
+struct Boot {
+    rx: Receiver<BootRead>,
+    /// The file read, the text shown at start and whether that text is a sample (none was kept).
+    path: PathBuf,
+    start: String,
+    blank: bool,
+    at: Instant,
+}
+
+/// How long Save or opening another file waits for the start-up read before asking anyway.
+const BOOT_WAIT: Duration = Duration::from_secs(2);
+
+/// The open file's text, read after start, against the text shown since: (text to show instead,
+/// unsaved). A sample shown because nothing was kept gives way to the file's own text when
+/// nothing was typed since, and never counts as unsaved (Save would write it over the file).
+fn boot_merge(start: &str, now: &str, blank: bool, file: &str) -> (Option<String>, bool) {
+    if blank && now == start {
+        return (Some(file.to_string()).filter(|f| !f.trim().is_empty()), false);
+    }
+    (None, file != now)
+}
+
+/// Reads the open file for [`Boot`] (one too large to open counts as unreadable).
+fn boot_read(p: &std::path::Path) -> BootRead {
+    let n = std::fs::metadata(p).ok()?.len();
+    if n > OPEN_MAX_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(p).ok().map(|f| (f, mtime(p)))
 }
 
 /// What replaces the text once the user agrees.
@@ -1519,25 +1556,9 @@ impl Mermaid {
     pub fn new() -> Self {
         let saved: crate::theme::Kept<Saved> = load_json(&saved_path(), !shot_mode() && !cfg!(test));
         let (s, saved_blocked) = (saved.value, saved.blocked);
-        // The open file as it is on disk now (None: no file, or one that cannot be read).
-        let file = match s.path.as_deref().map(|p| (std::fs::metadata(p).map(|m| m.len()), p)) {
-            Some((Ok(n), p)) if n <= OPEN_MAX_BYTES => std::fs::read_to_string(p).ok().map(|f| (f, mtime(p))),
-            _ => None,
-        };
-        // No text kept (a lost or cleared store): the open file's own text, else a sample. The
-        // sample must not count as an unsaved edit of the file, or Save would write it there.
+        // No text kept (a lost or cleared store): a sample until the open file's own text is in.
         let blank = s.code.trim().is_empty();
-        let code = match &file {
-            _ if !blank => s.code,
-            Some((f, _)) if !f.trim().is_empty() => f.clone(),
-            _ => tpl_text(&TEMPLATES[0]).to_string(),
-        };
-        // The restored text may hold edits that were never saved to the open file: compare, so
-        // they count as unsaved and later disk changes are noticed.
-        let (dirty, disk_mtime) = match file {
-            Some((f, m)) => (!blank && f != code, m),
-            None => (false, None),
-        };
+        let code = if blank { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
         let restored = code.clone();
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
         let hist: crate::theme::Kept<Vec<Snap>> = load_json(&history_path(), !shot_mode() && !cfg!(test));
@@ -1553,12 +1574,21 @@ impl Mermaid {
             Ok("outline") => Side::Outline,
             _ => Side::Code,
         };
-        // A test switch replaced the text: it is not the file's.
-        let (dirty, disk_mtime) = if code == restored { (dirty, disk_mtime) } else { (false, None) };
+        // The restored text may hold edits never saved to the open file: the file is read on a
+        // worker and compared (see settle_boot), so they count as unsaved and later disk changes
+        // are noticed. A test switch replaced the text: it is not the file's.
+        let boot = s.path.clone().filter(|_| code == restored).map(|path| {
+            let (tx, rx) = channel();
+            let p = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(boot_read(&p));
+            });
+            Boot { rx, path, start: code.clone(), blank, at: Instant::now() }
+        });
         Self {
             code,
             path: s.path,
-            dirty,
+            dirty: false,
             // A hand-edited or broken value would push the preview off screen.
             split: s.split.filter(|x| (0.15..=0.8).contains(x)).unwrap_or(0.4),
             changed_at: Some(Instant::now() - Duration::from_secs(1)),
@@ -1599,9 +1629,10 @@ impl Mermaid {
             outline_cache: None,
             outline_hover: None,
             confirm: None,
-            disk_mtime,
+            disk_mtime: None,
             goto_q: None,
             disk_check: None,
+            boot,
             saved_blocked,
             hist_blocked,
             render_at: None,
@@ -1618,6 +1649,39 @@ impl Mermaid {
             ai_rx: None,
             ai_at: None,
         }
+    }
+
+    /// Takes the start-up read of the open file once it is in (waiting up to `wait`): the text
+    /// counts as unsaved when it differs from the file, a sample gives way to the file's text,
+    /// and the file's time is known for auto reload and the overwrite check.
+    fn settle_boot(&mut self, wait: Duration) {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let Some(b) = &self.boot else { return };
+        let got = if wait.is_zero() {
+            match b.rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        } else {
+            match b.rx.recv_timeout(wait) {
+                Ok(r) => r,
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => None,
+            }
+        };
+        let Some(b) = self.boot.take() else { return };
+        // Another file or a new diagram since: the read no longer speaks for the text.
+        let Some((file, m)) = got.filter(|_| self.path.as_ref() == Some(&b.path)) else { return };
+        let (text, dirty) = boot_merge(&b.start, &self.code, b.blank, &file);
+        if let Some(text) = text {
+            self.code = text;
+            self.fit = true;
+            self.changed_at = Some(Instant::now() - Duration::from_secs(1));
+            self.persist();
+        }
+        self.dirty = dirty;
+        self.disk_mtime = m;
     }
 
     /// Saves the state soon (debounced, on a worker thread): this runs on every keystroke.
@@ -1804,7 +1868,9 @@ impl Mermaid {
 
     /// Replaces the text, after asking when the open file has unsaved changes.
     fn request(&mut self, what: Pending) {
-        if self.dirty && self.path.is_some() {
+        // Still reading the open file at start: unsaved is not known, so ask.
+        self.settle_boot(BOOT_WAIT);
+        if (self.dirty || self.boot.is_some()) && self.path.is_some() {
             self.confirm = Some(Confirm::Replace(what));
         } else {
             self.apply(what);
@@ -1838,6 +1904,8 @@ impl Mermaid {
                 false
             }
             Ok(t) => {
+                // This read is newer than the start-up one.
+                self.boot = None;
                 self.set_code(&t, false);
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
@@ -1882,7 +1950,9 @@ impl Mermaid {
 
     /// Saves to `p`; asks first when `p` is the open file and it changed on disk meanwhile.
     fn save_to(&mut self, p: PathBuf) {
-        if self.path.as_ref() == Some(&p) && changed_on_disk(self.disk_mtime, mtime(&p)) {
+        // The start-up read not in yet: whether the file changed is not known, so ask.
+        self.settle_boot(BOOT_WAIT);
+        if self.path.as_ref() == Some(&p) && (changed_on_disk(self.disk_mtime, mtime(&p)) || self.boot.as_ref().is_some_and(|b| b.path == p)) {
             self.confirm = Some(Confirm::Overwrite(p));
             return;
         }
@@ -1893,6 +1963,9 @@ impl Mermaid {
     fn write_file(&mut self, p: PathBuf) {
         match crate::theme::write_atomic(&p, &self.code) {
             Ok(()) => {
+                if self.boot.as_ref().is_some_and(|b| b.path == p) {
+                    self.boot = None;
+                }
                 self.status = Some((crate::i18n::tf(format!("Đã lưu {}", p.display())), false));
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
@@ -2087,8 +2160,9 @@ impl Mermaid {
                         if let Some(h) = j.hits {
                             self.hits = h;
                             self.error = None;
-                            // A good diagram is worth a version, at most one a minute while typing.
-                            if self.last_snap.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                            // A good diagram is worth a version, at most one a minute while typing
+                            // (not a sample shown while the open file is still being read).
+                            if self.boot.is_none() && self.last_snap.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                                 self.snapshot(false);
                             }
                         }
@@ -2131,6 +2205,11 @@ impl Mermaid {
             // The dialog thread died: let the next Open/Save ask again.
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.dialog = None,
             _ => {}
+        }
+        self.settle_boot(Duration::ZERO);
+        // Looked at again soon, slower once the read hangs (a drive gone to sleep or offline).
+        if let Some(b) = &self.boot {
+            ctx.request_repaint_after(Duration::from_millis(if b.at.elapsed() < BOOT_WAIT { 50 } else { 1000 }));
         }
         self.reload_if_changed();
         if self.look.as_ref() != Some(&look) {
@@ -5317,6 +5396,27 @@ mod tests {
         assert_eq!(duplicate_lines("a\nb", 0, 1, true), ("a\na\nb".to_string(), 2, 3));
         assert_eq!(duplicate_lines("a\nb", 0, 1, false), ("a\na\nb".to_string(), 0, 1));
         assert_eq!(duplicate_lines("", 0, 0, true), ("\n".to_string(), 1, 1));
+    }
+
+    #[test]
+    fn start_up_read_decides_unsaved() {
+        // Kept text: unsaved when it differs from the file (also after typing back to it).
+        assert_eq!(boot_merge("a", "a", false, "a"), (None, false));
+        assert_eq!(boot_merge("a", "a", false, "b"), (None, true));
+        assert_eq!(boot_merge("a", "b", false, "b"), (None, false));
+        // A sample shown for lost text gives way to the file, never counted as unsaved.
+        assert_eq!(boot_merge("S", "S", true, "f"), (Some("f".to_string()), false));
+        assert_eq!(boot_merge("S", "S", true, " \n"), (None, false));
+        // Typed into the sample meanwhile: kept, and it differs from the file.
+        assert_eq!(boot_merge("S", "S2", true, "f"), (None, true));
+        let dir = std::env::temp_dir().join(format!("mm-boot-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mmd"), "pie\n").unwrap();
+        assert_eq!(boot_read(&dir.join("a.mmd")).map(|r| r.0), Some("pie\n".to_string()));
+        assert!(boot_read(&dir.join("none.mmd")).is_none());
+        std::fs::write(dir.join("bin.mmd"), [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(boot_read(&dir.join("bin.mmd")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
