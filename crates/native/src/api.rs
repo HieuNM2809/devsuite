@@ -18,6 +18,9 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Files the import dialog offers: everything apix::import_text reads.
+const IMPORT_EXTS: &[&str] = &["json", "yaml", "yml", "http", "rest", "har", "env", "insomnia", "postman_collection", "postman_environment"];
+
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// The colour of a method label: a darker shade on light themes and a brighter one on dark
@@ -318,6 +321,8 @@ pub struct Api {
     env_mask: bool,
     /// A history entry (its time) picked as the first side of a comparison.
     hist_mark: Option<i64>,
+    /// Day headings of the history list, worked out when the history (or the day) changes.
+    hist_days: HistDays,
     /// Runner: show only the requests that failed.
     run_failed_only: bool,
     /// Why the workspace could not be loaded (shown with Retry instead of a spinner).
@@ -369,6 +374,34 @@ fn new_id() -> String {
     format!("{:x}{n:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())
 }
 
+/// The day label of each history entry, so the list does not call day_label for every row
+/// (and count every day again) on every frame.
+#[derive(Default)]
+struct HistDays {
+    key: Option<(usize, i64, i64, chrono::NaiveDate, bool)>,
+    labels: Vec<String>,
+}
+
+impl HistDays {
+    fn update(&mut self, hist: &[crate::apix::Hist], now: i64) {
+        // "Today" / "Yesterday" move at midnight and follow the language.
+        let key = (hist.len(), hist.first().map_or(0, |h| h.at), hist.last().map_or(0, |h| h.at), chrono::Local::now().date_naive(), crate::i18n::english());
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self.labels = hist.iter().map(|h| crate::apix::day_label(h.at, now)).collect();
+    }
+}
+
+/// How many of the leading `rows` (indices into `labels`) share the first one's label: the
+/// count shown on a day heading, of the entries the filter lets through.
+fn day_run(labels: &[String], rows: &[usize]) -> usize {
+    let label = |k: usize| labels.get(k).map_or("", String::as_str);
+    let Some(&first) = rows.first() else { return 0 };
+    rows.iter().take_while(|&&k| label(k) == label(first)).count()
+}
+
 fn blank_request(name: &str) -> Value {
     json!({ "type": "request", "name": name, "method": "GET", "url": "", "headers": [], "params": [], "pathVars": [],
             "body": { "mode": "none", "raw": "", "rawLang": "json", "formdata": [], "urlencoded": [], "graphql": { "query": "", "variables": "" } },
@@ -405,6 +438,7 @@ impl Api {
             hist_status: 0,
             env_mask: true,
             hist_mark: None,
+            hist_days: HistDays::default(),
             run_failed_only: false,
             load_err: None,
             save_again: false,
@@ -1823,24 +1857,25 @@ impl Api {
         let f = self.filter.to_lowercase();
         let now = crate::apix::now_ms();
         let class = self.hist_status;
+        self.hist_days.update(&self.history, now);
+        let days = &self.hist_days;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let mut day = String::new();
-            let mut shown = 0;
-            for (k, h) in self.history.iter().enumerate().rev() {
+            let rows: Vec<usize> = self.history.iter().enumerate().rev().filter(|(_, h)| {
                 let url = h.req["url"].as_str().unwrap_or("");
-                if !f.is_empty() && !url.to_lowercase().contains(&f) && !h.req["name"].as_str().unwrap_or("").to_lowercase().contains(&f) && !h.req["method"].as_str().unwrap_or("").eq_ignore_ascii_case(&f) && !h.status.starts_with(&f) {
-                    continue;
-                }
-                if !hist_status_match(&h.status, class) {
-                    continue;
-                }
-                shown += 1;
-                let d = crate::apix::day_label(h.at, now);
+                (f.is_empty() || url.to_lowercase().contains(&f) || h.req["name"].as_str().unwrap_or("").to_lowercase().contains(&f) || h.req["method"].as_str().unwrap_or("").eq_ignore_ascii_case(&f) || h.status.starts_with(&f)) && hist_status_match(&h.status, class)
+            }).map(|(k, _)| k).collect();
+            let shown = rows.len();
+            let mut day = "";
+            for (pos, &k) in rows.iter().enumerate() {
+                let h = &self.history[k];
+                let url = h.req["url"].as_str().unwrap_or("");
+                let d = days.labels.get(k).map_or("", String::as_str);
                 if d != day {
                     ui.add_space(if day.is_empty() { 0.0 } else { 6.0 });
-                    let n = self.history.iter().filter(|x| crate::apix::day_label(x.at, now) == d).count();
+                    // Entries of this day that the filter shows (not the whole day).
+                    let n = day_run(&days.labels, &rows[pos..]);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&d).size(11.5).family(crate::theme::semibold()).color(p.fg2));
+                        ui.label(RichText::new(d).size(11.5).family(crate::theme::semibold()).color(p.fg2));
                         ui.label(RichText::new(n.to_string()).size(10.5).color(p.fg3));
                     });
                     day = d;
@@ -1859,9 +1894,11 @@ impl Api {
                 let sc = h.status.parse::<u64>().map_or(kit::bad_text(p), |s| status_color(s, p));
                 let st = if h.status == "Error" { tr("Lỗi") } else { h.status.as_str() };
                 ui.painter().text(egui::pos2(r.right() - 6.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("{st} · {} ms", h.ms), egui::FontId::proportional(11.0), sc);
-                let url: String = if url.chars().count() > 40 { url.chars().take(39).chain(['…']).collect() } else { url.to_string() };
-                ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 29.0), egui::Align2::LEFT_CENTER, url, egui::FontId::proportional(12.0), p.fg2);
-                let resp = resp.on_hover_text(tr("Mở trong tab mới cùng phản hồi của nó"));
+                // Cut to the row width (a fixed 40 chars ran past a narrow list or wasted a wide one).
+                let shown_url = if ui.is_rect_visible(r) { kit::elide(ui, url, r.width() - 12.0, 12.0) } else { String::new() };
+                let cut = shown_url != url;
+                ui.painter().text(egui::pos2(r.left() + 6.0, r.top() + 29.0), egui::Align2::LEFT_CENTER, shown_url, egui::FontId::proportional(12.0), p.fg2);
+                let resp = if cut && !url.is_empty() { resp.on_hover_text(format!("{url}\n{}", tr("Mở trong tab mới cùng phản hồi của nó"))) } else { resp.on_hover_text(tr("Mở trong tab mới cùng phản hồi của nó")) };
                 if resp.clicked() {
                     reopen = Some(k);
                 }
@@ -2247,9 +2284,9 @@ impl Api {
                 ui.painter().rect(r, 10.0, if hovering || resp.hovered() { p.sel } else { p.bg2 }, Stroke::new(1.0, if hovering { p.accent } else { crate::theme::border2(p) }), egui::StrokeKind::Inside);
                 crate::icons::paint(ui, egui::Rect::from_center_size(r.center() - egui::vec2(0.0, 22.0), egui::vec2(20.0, 20.0)), "import", 20.0, p.accent);
                 ui.painter().text(r.center() + egui::vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, tr("Thả tệp vào đây hoặc bấm để chọn"), egui::FontId::new(13.5, crate::theme::semibold()), p.fg);
-                ui.painter().text(r.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, tr("Collection Postman v2.0 / v2.1 hoặc môi trường · OpenAPI 3 / Swagger 2 (JSON hoặc YAML)"), egui::FontId::proportional(11.5), p.fg3);
+                ui.painter().text(r.center() + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, tr("Postman · OpenAPI / Swagger · Insomnia · HAR · .http / .rest · .env"), egui::FontId::proportional(11.5), p.fg3);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    if let Some(files) = rfd::FileDialog::new().set_title(tr("Nhập vào Relay")).add_filter(tr("Collection và đặc tả API"), &["json", "yaml", "yml"]).add_filter(tr("Mọi tệp"), &["*"]).pick_files() {
+                    if let Some(files) = rfd::FileDialog::new().set_title(tr("Nhập vào Relay")).add_filter(tr("Collection và đặc tả API"), IMPORT_EXTS).add_filter(tr("Mọi tệp"), &["*"]).pick_files() {
                         for path in files {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             match std::fs::read(&path) {
@@ -4141,7 +4178,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 if is_json {
                     ui.add_space(8.0);
                     crate::icons::show(ui, "filter", 13.0, p.fg3);
-                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text(tr("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']"));
+                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text(tr("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']\nLát cắt: $.items[0:10] (10 phần tử đầu), $.items[-3:] (3 phần tử cuối)\nNhiều trường: $.items[*]['id','name']"));
                     if fr.changed() {
                         ui.ctx().request_repaint();
                     }
@@ -6538,6 +6575,31 @@ mod curl_tests {
         let r = json!({ "method": "GET", "url": "{{base}}/x", "headers": [{ "key": "X-Id", "value": "{{id}}" }], "auth": { "type": "none" }, "body": { "mode": "none" } });
         let c = gen_code(&build(&r, &vars, &r["auth"]), "cURL");
         assert!(c.contains("'https://api.test/v1/x'") && c.contains("'X-Id: 42'"), "{c}");
+    }
+
+    #[test]
+    fn history_day_headings() {
+        let labels: Vec<String> = ["a", "a", "b", "b", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(day_run(&labels, &[5, 4, 3, 2, 1, 0]), 1);
+        assert_eq!(day_run(&labels, &[4, 3, 2, 1, 0]), 3);
+        assert_eq!(day_run(&labels, &[4, 2, 0]), 2, "filtered out rows are not counted");
+        assert_eq!(day_run(&labels, &[]), 0);
+        assert_eq!(day_run(&labels, &[9, 8, 0]), 2, "rows past the labels read as one blank day");
+        let now = crate::apix::now_ms();
+        let mk = |at| crate::apix::Hist { at, req: json!({}), status: "200".into(), ms: 1, resp: None };
+        let mut hist = vec![mk(now - 1000), mk(now)];
+        let mut d = HistDays::default();
+        d.update(&hist, now);
+        assert_eq!(d.labels.len(), 2);
+        assert_eq!(d.labels[1], crate::apix::day_label(now, now));
+        // The same history is not worked out again.
+        d.labels[0] = "stale".into();
+        d.update(&hist, now);
+        assert_eq!(d.labels[0], "stale");
+        hist.push(mk(now));
+        d.update(&hist, now);
+        assert_eq!(d.labels.len(), 3);
+        assert_ne!(d.labels[0], "stale");
     }
 
     #[test]
