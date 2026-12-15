@@ -8080,6 +8080,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chỉnh màu chưa áp dụng không có trong ảnh này — bấm Áp dụng ở tab Sửa để giữ", "Colour adjustments not applied are not in this image — click Apply on the Edit tab to keep them"),
             ("Phím tắt: {tip}", "Shortcut: {tip}"),
             ("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nAlt+1 … Alt+6  đổi tab công cụ", "Shortcuts\nCtrl+O  open image · Ctrl+V  paste image, data URI or SVG\nCtrl+S  save as… · Ctrl+Shift+C  copy image\nCtrl+Z  undo · Ctrl+Y / Ctrl+Shift+Z  redo\n0  fit · 1  100% · + / −  zoom in, zoom out\nR / Shift+R  rotate right, rotate left\nAlt+1 … Alt+6  switch tool tab"),
+            ("Thay trong văn bản", "Replace in text"),
+            ("Liệt kê", "List"),
+            ("Mỗi kết quả một dòng theo chuỗi thay thế (để trống = cả kết quả); phần còn lại của văn bản bị bỏ.", "One line per match, built from the replacement (empty = the whole match); the rest of the text is dropped."),
+            ("Văn bản thử giờ là danh sách {} kết quả", "The test text is now the list of {} matches"),
+            ("Đã sao chép thay đổi sang bên trái (Ctrl+Z để hoàn tác)", "Copied the change to the left (Ctrl+Z to undo)"),
+            ("Đã sao chép thay đổi sang bên phải (Ctrl+Z để hoàn tác)", "Copied the change to the right (Ctrl+Z to undo)"),
+            ("Đã hoàn tác lần sao chép thay đổi", "Undid the copied change"),
+            ("Không có gì để hoàn tác", "Nothing to undo"),
+            ("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất", "Ctrl+Z (while comparing) — undo the last copied change"),
         ])
     })
 }
