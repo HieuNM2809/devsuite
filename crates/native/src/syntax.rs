@@ -249,14 +249,56 @@ impl Lang {
         })
     }
 
-    /// `from_path`, then the shebang line for files the name says nothing about.
+    /// `from_path`, then the shebang line, then the start of the text for files the name says
+    /// nothing about (`LICENSE`, `response`, `notes.txt` holding JSON).
     // For the Code tab's file open (code.rs), which still calls `from_path`.
     #[allow(dead_code)]
     pub fn detect(path: Option<&std::path::Path>, text: &str) -> Lang {
         match path.map(Lang::from_path).unwrap_or(Lang::Plain) {
-            Lang::Plain => Lang::from_shebang(text).unwrap_or(Lang::Plain),
+            Lang::Plain => Lang::from_shebang(text).or_else(|| Lang::from_content(text)).unwrap_or(Lang::Plain),
             l => l,
         }
+    }
+
+    /// The language the start of a text plainly shows: `<?xml`, `<?php`, `<!DOCTYPE html>`, a
+    /// diff or patch, a JSON object or array, an Emacs `-*- mode: x -*-` first line. Only sure
+    /// signs: a wrong guess colors a plain note.
+    pub fn from_content(text: &str) -> Option<Lang> {
+        let t = text.trim_start_matches('\u{feff}').trim_start();
+        let first = t.lines().next().unwrap_or("");
+        // `# -*- mode: python -*-`, `-*- coding: utf-8; mode: ruby -*-`.
+        if let Some(m) = first.split_once("-*-").and_then(|(_, r)| r.split_once("-*-")).map(|(m, _)| m) {
+            let mode = m.split(';').find_map(|kv| kv.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("mode")).map(|(_, v)| v.trim().to_string())).or_else(|| (!m.contains(':')).then(|| m.trim().to_string()));
+            if let Some(l) = mode.filter(|v| !v.is_empty()).map(|v| Lang::from_fence(&v.to_ascii_lowercase())).filter(|l| *l != Lang::Plain) {
+                return Some(l);
+            }
+        }
+        let head = first.char_indices().nth(16).map_or(first, |(i, _)| &first[..i]).to_ascii_lowercase();
+        if head.starts_with("<?xml") {
+            return Some(Lang::Xml);
+        }
+        if head.starts_with("<?php") {
+            return Some(Lang::Php);
+        }
+        if head.starts_with("<!doctype html") || head.starts_with("<html") {
+            return Some(Lang::Html);
+        }
+        // `git diff`, a unified diff, a `git format-patch` mail.
+        let second = t.lines().nth(1).unwrap_or("");
+        if first.starts_with("diff --git ") || (first.starts_with("--- ") && second.starts_with("+++ ")) || (first.starts_with("From ") && first.ends_with(" Mon Sep 17 00:00:00 2001")) {
+            return Some(Lang::Diff);
+        }
+        // `{"…` / `{}` and `[{`, `["`, `[1`, `[]`, closed by the matching bracket at the end
+        // (an INI `[section]` starts with a letter).
+        let b = t.as_bytes();
+        let next = t.get(1..).map(|r| r.trim_start().bytes().next());
+        let last = t.trim_end().bytes().last();
+        let json = match (b.first(), next.flatten()) {
+            (Some(b'{'), Some(b'"' | b'}')) => last == Some(b'}'),
+            (Some(b'['), Some(x)) if matches!(x, b'{' | b'[' | b'"' | b']' | b'-') || x.is_ascii_digit() => last == Some(b']'),
+            _ => false,
+        };
+        json.then_some(Lang::Json)
     }
 
     /// The language of a Markdown code fence info string (`rust`, `js {1,3}`, `python title="x"`).
@@ -566,6 +608,19 @@ pub fn job(text: &str, lang: Lang, c: &Colors, font: &FontId) -> LayoutJob {
     }
     out.push(text.len(), text.len(), c.plain);
     out.flush(text.len());
+    // A safety net: a section ending inside a multi-byte character would panic in the layout
+    // (the whole app goes down), so ends are moved to the next boundary and emptied ones dropped.
+    let mut at = 0;
+    out.sections.retain_mut(|s| {
+        let mut e = s.byte_range.end.0.max(at);
+        while !text.is_char_boundary(e) {
+            e += 1;
+        }
+        s.byte_range = at.into()..e.into();
+        let keep = e > at;
+        at = e;
+        keep
+    });
     let mut job = LayoutJob { text: text.to_string(), sections: out.sections, ..Default::default() };
     if job.sections.is_empty() {
         job.sections.push(LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: 0.into()..0.into(), format: TextFormat { font_id: font.clone(), color: c.plain, ..Default::default() } });
@@ -3491,6 +3546,41 @@ mod tests {
         assert_eq!(color("a { b: url(x.png) }", Lang::Css, "x.png"), c.string);
         assert_eq!(color("k: |  # c\n  text\n", Lang::Yaml, "text"), c.string);
         assert_eq!(color("k: > x\n", Lang::Yaml, "x"), c.string);
+    }
+
+    #[test]
+    fn content_shows_the_language_of_unnamed_files() {
+        for (text, l) in [
+            ("<?xml version=\"1.0\"?>\n<a/>", Some(Lang::Xml)),
+            ("\u{feff}  <!DOCTYPE html>\n<html></html>", Some(Lang::Html)),
+            ("<html lang=\"vi\">", Some(Lang::Html)),
+            ("<?php echo 1;", Some(Lang::Php)),
+            ("diff --git a/x b/x\nindex 1..2\n", Some(Lang::Diff)),
+            ("--- a/x\n+++ b/x\n@@ -1 +1 @@\n", Some(Lang::Diff)),
+            ("From 0123abcd Mon Sep 17 00:00:00 2001\nFrom: A\n", Some(Lang::Diff)),
+            ("{\n  \"a\": 1\n}\n", Some(Lang::Json)),
+            ("{}", Some(Lang::Json)),
+            ("[{\"a\": 1}]", Some(Lang::Json)),
+            ("[ 1, 2 ]", Some(Lang::Json)),
+            ("# -*- mode: python -*-\nx = 1", Some(Lang::Python)),
+            ("// -*- C++ -*-\n", Some(Lang::Cpp)),
+            ("; -*- coding: utf-8; mode: sh -*-\n", Some(Lang::Shell)),
+            // Not sure signs: INI sections, Markdown, prose, a JSON start that is not closed.
+            ("[section]\nkey = 1\n", None),
+            ("[ ] todo\n- [x] done", None),
+            ("{ not json }", None),
+            ("{\"a\": 1,\n", None),
+            ("--- a\nb", None),
+            ("-*- coding: utf-8 -*-", None),
+            ("Xin chào thế giới — ghi chú", None),
+            ("é", None),
+            ("", None),
+        ] {
+            assert_eq!(Lang::from_content(text), l, "{text:?}");
+        }
+        assert_eq!(Lang::detect(Some(Path::new("LICENSE")), "{\"a\": 1}"), Lang::Json);
+        assert_eq!(Lang::detect(Some(Path::new("x.rs")), "{\"a\": 1}"), Lang::Rust);
+        assert_eq!(Lang::detect(None, "#!/bin/sh\n<?xml"), Lang::Shell);
     }
 
     #[test]
