@@ -473,6 +473,9 @@ struct Find {
     seed: Option<(usize, usize)>,
     /// The document `scope` and `seed` belong to: another one drops them.
     scope_doc: Option<u64>,
+    /// The document's length in chars when `scope` was last placed: an edit since then moves
+    /// or stretches the scope.
+    scope_len: usize,
 }
 
 /// At most this many matches are listed in the find bar.
@@ -3070,14 +3073,24 @@ impl Code {
                 if let Some(s) = seed {
                     f.q = s;
                 }
-                // The bar's own matches select text too: only a selection that is not one of them is new.
-                if scope_seed.is_some() {
-                    f.seed = scope_seed;
+                // A scope or seed of another document means nothing here.
+                if f.scope_doc != Some(d.id) {
+                    f.scope = None;
+                    f.seed = None;
                     f.scope_doc = Some(d.id);
+                }
+                // The bar's own matches select text too: only a selection that is not one of them is new.
+                if let Some(r) = scope_seed.filter(|r| !f.matches.contains(r)) {
+                    f.seed = Some(r);
+                    // Find in selection already on: it moves to the new selection.
+                    if f.scope.is_some() {
+                        f.scope = scope_seed;
+                        f.scope_len = d.text.chars().count();
+                    }
                 }
                 f
             }
-            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), ..Default::default() },
+            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), scope_len: d.text.chars().count(), ..Default::default() },
         })
     }
 
@@ -4656,12 +4669,10 @@ impl Code {
             });
         });
         if let Some(crate::preview::Click::Link(url)) = env.click {
-            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            if is_web_link(&url) {
                 let _ = std::process::Command::new("explorer").arg(&url).spawn();
             } else if !url.starts_with('#') {
-                let rel = url.split('#').next().unwrap_or("").replace('/', "\\");
-                if let Some(b) = base {
-                    let target = b.join(rel);
+                if let Some(target) = base.as_deref().and_then(|b| local_link(b, &url)) {
                     if target.is_file() {
                         self.open_file(ctx, &target, false, None);
                     }
@@ -4927,6 +4938,8 @@ impl Code {
         }
         let find_ranges: Vec<(usize, usize)> = self.find.as_ref().filter(|_| is_fg).map(|f| f.matches.clone()).unwrap_or_default();
         let find_cur = self.find.as_ref().map(|f| f.cur);
+        // Find in selection: its lines are shaded.
+        let find_scope = self.find.as_ref().filter(|f| is_fg && f.scope_doc == Some(doc.id)).and_then(|f| f.scope).filter(|(a, b)| a < b);
         // Sticky scroll uses the symbols the breadcrumbs found (same text, same cache).
         let doc_id = doc.id;
         let sticky_syms: &[Sym] = if self.sticky { self.crumb_syms.iter().find(|c| c.0 == doc_id).map(|c| c.2.as_slice()).unwrap_or(&[]) } else { &[] };
@@ -4999,6 +5012,17 @@ impl Code {
                 let (a, b) = (cr.primary.index.0, cr.secondary.index.0);
                 if is_fg || has_focus {
                     *last_cursor = Some((a, b));
+                }
+            }
+            if let Some((a, b)) = find_scope {
+                let n = text.chars().count();
+                // A scope ending at the start of a line does not take that line.
+                let b = if text.chars().nth(b.saturating_sub(1)) == Some('\n') { b - 1 } else { b };
+                let ra = galley.pos_from_cursor(CCursor::new(a.min(n))).translate(gp.to_vec2());
+                let rb = galley.pos_from_cursor(CCursor::new(b.min(n))).translate(gp.to_vec2());
+                let r = egui::Rect::from_min_max(egui::pos2(clip.left(), ra.top()), egui::pos2(clip.right(), rb.top() + row_h)).intersect(clip);
+                if r.is_positive() {
+                    under.push(egui::Shape::rect_filled(r, 0.0, if dark { Color32::from_rgba_unmultiplied(0x4c, 0x8b, 0xf5, 22) } else { Color32::from_rgba_unmultiplied(0x1a, 0x6f, 0xe0, 18) }));
                 }
             }
             if !find_ranges.is_empty() {
@@ -5263,6 +5287,16 @@ impl Code {
             f.seed = None;
             f.scope_doc = Some(doc.id);
         }
+        // Typing since the scope was placed: it moves with the text before it and stretches
+        // with the text inside it.
+        if let Some(s) = f.scope {
+            let n = doc.text.chars().count();
+            if n != f.scope_len {
+                let caret = doc.last_cursor.map(|c| c.0).unwrap_or(n);
+                f.scope = Some(shift_scope(s, f.scope_len, n, caret));
+                f.scope_len = n;
+            }
+        }
         // Recompute matches when the query, options or text change.
         {
             use std::hash::{Hash, Hasher};
@@ -5302,6 +5336,8 @@ impl Code {
         // The two boxes take what the buttons leave, so a narrow bar keeps its buttons inside.
         let box_w = (w - 300.0).clamp(70.0, 180.0);
         let seed_ok = f.seed.is_some_and(|(a, b)| a < b);
+        // A narrow bar: a short status ("0 / 0", "⚠"; the words on hover), so the buttons stay inside it.
+        let narrow = w < 430.0;
         egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_width(w);
@@ -5348,11 +5384,12 @@ impl Code {
                         toggle_scope = true;
                     }
                     let (info, full) = if let Some(e) = &f.error {
-                        (RichText::new(crate::i18n::t("Regex lỗi")).color(crate::kit::bad_text(p)), Some(e.clone()))
+                        (RichText::new(if narrow { "⚠" } else { crate::i18n::t("Regex lỗi") }).color(crate::kit::bad_text(p)), Some(e.clone()))
                     } else if f.q.is_empty() {
                         (RichText::new("").color(p.fg3), None)
                     } else if f.matches.is_empty() {
-                        (RichText::new(crate::i18n::t("Không có kết quả")).color(crate::kit::bad_text(p)), None)
+                        let none = crate::i18n::t("Không có kết quả");
+                        (RichText::new(if narrow { "0 / 0" } else { none }).color(crate::kit::bad_text(p)), narrow.then(|| none.to_string()))
                     } else if f.matches.len() >= FIND_MAX {
                         (RichText::new(format!("{} / {}+", f.cur + 1, f.matches.len())).color(p.fg2), Some(crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu"))))
                     } else {
@@ -5413,6 +5450,7 @@ impl Code {
                 Some(_) => None,
                 None => f.seed.filter(|(a, b)| a < b),
             };
+            f.scope_len = doc.text.chars().count();
         }
         if step != 0 && !f.matches.is_empty() {
             let n = f.matches.len() as i32;
@@ -5437,6 +5475,7 @@ impl Code {
                         if let Some((a, b)) = f.scope {
                             f.scope = Some((a, (b + new_chars).saturating_sub(old_chars).max(a)));
                         }
+                        f.scope_len = new_chars;
                     }
                     self.toast = Some((crate::i18n::tf(format!("Đã thay {n} chỗ")), true, Instant::now()));
                 } else {
@@ -5452,6 +5491,7 @@ impl Code {
                         if let Some((sa, sb)) = f.scope {
                             f.scope = Some((sa, (sb + new_chars).saturating_sub(old_chars).max(sa)));
                         }
+                        f.scope_len = new_chars;
                     }
                 }
             }
@@ -7830,6 +7870,48 @@ fn find_matches(text: &str, re: &regex::Regex, scope: Option<(usize, usize)>, ma
     v
 }
 
+/// A preview link the browser (or mail app) opens: http, https or mailto, in any case.
+fn is_web_link(url: &str) -> bool {
+    let u = url.trim_start().to_ascii_lowercase();
+    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
+}
+
+/// The file a relative preview link points at, next to the previewed file. None for anything
+/// that is not a plain relative path: a scheme or drive (`file://`, `C:`), or a path from the
+/// root or a server (`/x`, `\\server\x`, `//server/x`), which Windows would reach over the
+/// network with the user's login.
+fn local_link(base: &Path, url: &str) -> Option<PathBuf> {
+    let rel = url.split(['#', '?']).next().unwrap_or("").trim().replace('/', "\\");
+    if rel.is_empty() || rel.starts_with('\\') || rel.contains(':') {
+        return None;
+    }
+    Some(base.join(rel))
+}
+
+/// The find-in-selection char range `(a, b)` after an edit took the text from `old_n` to `new_n`
+/// chars, with the caret at `caret` afterwards: an insertion ended at the caret, a deletion
+/// started there. Text added before the scope moves it, text added inside it (or at either
+/// end) stretches it, text removed shrinks it; always inside the new text.
+fn shift_scope((a, b): (usize, usize), old_n: usize, new_n: usize, caret: usize) -> (usize, usize) {
+    let (a, b) = if new_n >= old_n {
+        let d = new_n - old_n;
+        let at = caret.saturating_sub(d);
+        if at < a {
+            (a + d, b + d)
+        } else if at <= b {
+            (a, b + d)
+        } else {
+            (a, b)
+        }
+    } else {
+        let d = old_n - new_n;
+        let f = |x: usize| if x <= caret { x } else if x >= caret + d { x - d } else { caret };
+        (f(a), f(b))
+    };
+    let b = b.min(new_n);
+    (a.min(b), b)
+}
+
 /// Replace All in the editor: every match `find_matches` would list (no limit), in the byte
 /// range `scope`. Returns the new text and how many were replaced.
 fn replace_matches(text: &str, re: &regex::Regex, tpl: &str, regex: bool, keep_case: bool, scope: Option<(usize, usize)>) -> (String, usize) {
@@ -9406,5 +9488,97 @@ mod pass10_tests {
         assert_eq!(n.back.len(), NAV_MAX);
         assert_eq!(n.back[0], (9, 0));
         assert_eq!(n.back.last(), Some(&(NAV_MAX as u64 + 8, 0)));
+    }
+}
+
+#[cfg(test)]
+mod find_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_follows_typing() {
+        // Scope 10..20 of a 30-char text.
+        // Typed 3 chars before it (caret after the insertion at 5): moves.
+        assert_eq!(shift_scope((10, 20), 30, 33, 5), (13, 23));
+        // Typed inside it, or at either end: stretches.
+        assert_eq!(shift_scope((10, 20), 30, 31, 16), (10, 21));
+        assert_eq!(shift_scope((10, 20), 30, 32, 12), (10, 22));
+        assert_eq!(shift_scope((10, 20), 30, 31, 21), (10, 21));
+        // Typed after it: stays.
+        assert_eq!(shift_scope((10, 20), 30, 31, 26), (10, 20));
+        // Deleted before it, inside it, across its start, after it.
+        assert_eq!(shift_scope((10, 20), 30, 28, 3), (8, 18));
+        assert_eq!(shift_scope((10, 20), 30, 28, 14), (10, 18));
+        assert_eq!(shift_scope((10, 20), 30, 25, 8), (8, 15));
+        assert_eq!(shift_scope((10, 20), 30, 29, 25), (10, 20));
+        // Everything deleted: an empty scope at the top, inside the text.
+        assert_eq!(shift_scope((10, 20), 30, 0, 0), (0, 0));
+        // A stale caret past the end cannot push the scope out of the text.
+        assert_eq!(shift_scope((10, 20), 30, 22, 40), (10, 20));
+        assert_eq!(shift_scope((25, 30), 30, 22, 40), (22, 22));
+    }
+
+    #[test]
+    fn reopening_on_another_doc_drops_the_old_scope() {
+        let mut a = Doc::new(1, None, "a".into());
+        a.body = Body::Text;
+        a.text = "one\ntwo\nthree\nfour".into();
+        a.last_cursor = Some((9, 0));
+        let mut f = Code::open_find(None, Some(&a), false).unwrap();
+        f.scope = f.seed;
+        assert_eq!(f.scope, Some((0, 9)));
+        // Ctrl+F in another document with a one-line selection: nothing of the first stays.
+        let mut b = Doc::new(2, None, "b".into());
+        b.body = Body::Text;
+        b.text = "x\ny".into();
+        b.last_cursor = Some((1, 0));
+        let f = Code::open_find(Some(f), Some(&b), false).unwrap();
+        assert_eq!((f.scope, f.seed, f.scope_doc, f.q.as_str()), (None, None, Some(2), "x"));
+    }
+
+    #[test]
+    fn a_new_selection_moves_an_active_scope() {
+        let mut d = Doc::new(1, None, "a".into());
+        d.body = Body::Text;
+        d.text = "one\ntwo\nthree\nfour".into();
+        d.last_cursor = Some((7, 0));
+        let mut f = Code::open_find(None, Some(&d), false).unwrap();
+        f.scope = f.seed;
+        // Lines two to four selected, Ctrl+F again: the scope moves there.
+        d.last_cursor = Some((18, 4));
+        let f = Code::open_find(Some(f), Some(&d), false).unwrap();
+        assert_eq!((f.seed, f.scope), (Some((4, 18)), Some((4, 18))));
+        // A multi-line regex match selected by the bar itself is not a new selection.
+        let mut f = f;
+        f.matches = vec![(0, 7)];
+        d.last_cursor = Some((7, 0));
+        let f = Code::open_find(Some(f), Some(&d), false).unwrap();
+        assert_eq!(f.scope, Some((4, 18)));
+    }
+}
+
+#[cfg(test)]
+mod preview_link_tests {
+    use super::*;
+
+    #[test]
+    fn web_links_in_any_case() {
+        assert!(is_web_link("https://example.com"));
+        assert!(is_web_link("HTTPS://EXAMPLE.COM"));
+        assert!(is_web_link("Http://x"));
+        assert!(is_web_link("MailTo:a@b.c"));
+        assert!(!is_web_link("file://server/x"));
+        assert!(!is_web_link("docs/a.md"));
+        assert!(!is_web_link("httpx://a"));
+    }
+
+    #[test]
+    fn local_links_stay_local() {
+        let base = Path::new(r"C:\proj\docs");
+        assert_eq!(local_link(base, "a/b.md#top"), Some(PathBuf::from(r"C:\proj\docs\a\b.md")));
+        assert_eq!(local_link(base, "../README.md"), Some(PathBuf::from(r"C:\proj\docs\..\README.md")));
+        for bad in ["", "#x", r"\\server\share\x.md", "//server/share/x.md", "/x.md", "file://server/x.md", "file:////server/x.md", "FILE:///C:/x.md", r"C:\x.md", "smb://h/x"] {
+            assert_eq!(local_link(base, bad), None, "{bad:?}");
+        }
     }
 }
