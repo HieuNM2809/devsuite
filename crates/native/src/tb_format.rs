@@ -3991,6 +3991,39 @@ pub fn size_delta_pct(input: usize, output: usize) -> Option<i64> {
     Some(((output as f64 - input as f64) / input as f64 * 100.0).round() as i64)
 }
 
+/// Lines and characters of a pane's text, as the pane header shows them (0 lines when empty;
+/// a final newline does not start a line). Counts bytes for the lines: fast on 20 MB.
+pub fn text_stats(s: &str) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let nl = s.bytes().filter(|&b| b == b'\n').count();
+    (nl + usize::from(!s.ends_with('\n')), s.chars().count())
+}
+
+/// `text_stats` of a pane, recounted only when its text changed: the header is drawn every
+/// frame and a 20 MB text took milliseconds to count each time.
+#[derive(Default)]
+struct Counts {
+    rev: u64,
+    len: usize,
+    val: Option<(usize, usize)>,
+}
+
+impl Counts {
+    fn get(&mut self, rev: u64, s: &str) -> (usize, usize) {
+        match self.val {
+            // The length too, in case an edit ever slips past the revision.
+            Some(v) if self.rev == rev && self.len == s.len() => v,
+            _ => {
+                let v = text_stats(s);
+                (self.rev, self.len, self.val) = (rev, s.len(), Some(v));
+                v
+            }
+        }
+    }
+}
+
 /// The line of an error for showing under it: at most `width` chars around the column (a
 /// minified file is one long line), tabs as one space, with "…" where it was cut; and how many
 /// chars in the caret goes.
@@ -4092,6 +4125,11 @@ pub struct State {
     excerpt: Option<(String, usize)>,
     /// Text was just pasted into a blank input (see `paste_mode`).
     pasted: bool,
+    /// Bumped on every change of the input / output, so per-frame work need not rescan them.
+    in_rev: u64,
+    out_rev: u64,
+    in_counts: Counts,
+    out_counts: Counts,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -4188,6 +4226,10 @@ impl Default for State {
             undo_input: None,
             excerpt: None,
             pasted: false,
+            in_rev: 0,
+            out_rev: 0,
+            in_counts: Counts::default(),
+            out_counts: Counts::default(),
         }
     }
 }
@@ -4241,6 +4283,7 @@ impl State {
             match d.res {
                 Ok(s) => {
                     self.output = s;
+                    self.out_rev += 1;
                     self.error = None;
                     self.diff = None;
                 }
@@ -4341,7 +4384,8 @@ impl State {
     fn kick(&mut self, ctx: &egui::Context) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.input.hash(&mut h);
+        // The revision, not the text: hashing a 20 MB input every frame cost milliseconds.
+        (self.in_rev, self.input.len()).hash(&mut h);
         Opts { wrap: false, ..self.opts }.hash(&mut h);
         let key = h.finish();
         if self.key == Some(key) {
@@ -4351,6 +4395,7 @@ impl State {
         self.gen += 1;
         if self.input.trim().is_empty() {
             self.output.clear();
+            self.out_rev += 1;
             self.error = None;
             self.pending = false;
             return;
@@ -4387,6 +4432,7 @@ impl State {
             return;
         }
         let old = std::mem::replace(&mut self.input, text);
+        self.in_rev += 1;
         if !old.trim().is_empty() {
             self.undo_input = Some(old);
         }
@@ -4396,6 +4442,7 @@ impl State {
     fn undo_input(&mut self, ctx: &egui::Context) {
         let Some(old) = self.undo_input.take() else { return };
         let cur = std::mem::replace(&mut self.input, old);
+        self.in_rev += 1;
         if !cur.trim().is_empty() {
             self.undo_input = Some(cur);
         }
@@ -4420,6 +4467,7 @@ impl State {
             return;
         }
         let out = std::mem::take(&mut self.output);
+        self.out_rev += 1;
         self.replace_input(out);
         match self.opts.fmt {
             Fmt::Yaml => self.opts.yaml_dir = self.opts.yaml_dir.flip(),
@@ -4685,8 +4733,7 @@ impl State {
     }
 
     fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
-        let lines = if self.input.is_empty() { 0 } else { self.input.lines().count().max(1) };
-        let chars = self.input.chars().count();
+        let (lines, chars) = self.in_counts.get(self.in_rev, &self.input);
         let file = self.file_name.clone();
         let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
             ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự"))).size(11.5).color(p.fg3));
@@ -4727,6 +4774,9 @@ impl State {
                     .layouter(&mut lay),
             )
         });
+        if resp.inner.changed() {
+            self.in_rev += 1;
+        }
         // A paste into the blank input picks the mode (see `paste_mode`, run in `ui`).
         if was_blank && resp.inner.changed() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
             self.pasted = true;
@@ -4736,8 +4786,7 @@ impl State {
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
         let ctx = ui.ctx().clone();
         let ok = self.has_output();
-        let lines = self.output.lines().count();
-        let chars = self.output.chars().count();
+        let (lines, chars) = self.out_counts.get(self.out_rev, &self.output);
         let (pending, ms) = (self.pending, self.ms);
         let (in_bytes, out_bytes) = (self.input.len(), self.output.len());
         let mut copy = false;
@@ -5682,5 +5731,21 @@ a: 1"), Some("YAML → JSON"));
         assert_eq!(decode_text(vec![0xff, 0xfe, 0x00, 0xd8, 0x61, 0x00]), None);
         assert_eq!(decode_text(vec![0xff, 0xfe, 0x01, 0x00, 0x61, 0x00]), None);
         assert_eq!(decode_text(vec![0x80]), None);
+    }
+
+    #[test]
+    fn text_stats_match_lines_and_chars() {
+        for s in ["", "a", "a\n", "\n", "\n\n", "a\nb", "a\r\nb\r\n", "é😀\nx", "  \n  "] {
+            assert_eq!(text_stats(s), (s.lines().count(), s.chars().count()), "{s:?}");
+        }
+        // Recounted only when the revision or the length changes.
+        let mut c = Counts::default();
+        assert_eq!(c.get(1, "ab\nc"), (2, 4));
+        assert_eq!(c.get(1, "xy\nz"), (2, 4));
+        assert_eq!(c.get(2, "xyz"), (1, 3));
+        assert_eq!(c.get(2, "xyzw"), (1, 4));
+        // 20 MB of short lines.
+        let big = "select 1;\n".repeat(2 * 1024 * 1024);
+        assert_eq!(text_stats(&big), (2 * 1024 * 1024, 20 * 1024 * 1024));
     }
 }
