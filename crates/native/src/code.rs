@@ -315,6 +315,8 @@ struct Doc {
     gutter: Vec<[u32; 3]>,
     body: Body,
     hl: syntax::Cache,
+    /// Bumped on every change of `text` (edit, undo, reload): lets the highlighter skip comparing it.
+    ver: u64,
     edited: Option<Instant>,
     /// Select this char range and scroll to it on the next frame; `bool`: also focus the editor.
     reveal: Option<(usize, usize, bool)>,
@@ -353,6 +355,7 @@ impl Doc {
             gutter: vec![],
             body: Body::Loading,
             hl: syntax::Cache::default(),
+            ver: 0,
             edited: None,
             reveal: None,
             pos: (1, 1, 0),
@@ -2375,6 +2378,7 @@ impl Code {
                             d.text = t;
                             d.dirty = true;
                         }
+                        d.ver = d.ver.wrapping_add(1);
                         let focus = !d.preview;
                         d.reveal = Some(match sel {
                             Some((l, c, n)) => {
@@ -2465,6 +2469,7 @@ impl Code {
                             let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
                             if t != d.text {
                                 d.text = t.clone();
+                                d.ver = d.ver.wrapping_add(1);
                                 // They pointed into the old text.
                                 d.extra.clear();
                                 changed = d.path.clone();
@@ -4944,7 +4949,8 @@ impl Code {
         let doc_id = doc.id;
         let sticky_syms: &[Sym] = if self.sticky { self.crumb_syms.iter().find(|c| c.0 == doc_id).map(|c| c.2.as_slice()).unwrap_or(&[]) } else { &[] };
         let mut sticky_jump: Option<usize> = None;
-        let Doc { text, hl, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
+        let Doc { text, hl, ver, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
+        let ver0 = *ver;
         let lang = *lang;
         let (dark, fg) = (p.dark, p.fg);
         let mut changed = false;
@@ -4957,8 +4963,11 @@ impl Code {
         let sa_o = sa.show(ui, |ui| {
             let bg_slot = ui.painter().add(egui::Shape::Noop);
             let font2 = font.clone();
+            // The first layout of a frame is of the text as it came in (version `ver0`); a later one
+            // follows an edit the TextEdit just made, so that one compares the text.
+            let mut first = true;
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
-                let mut job = hl.get(buf.as_str(), lang, dark, fg, &font2);
+                let mut job = if std::mem::take(&mut first) { hl.get_versioned(ver0, buf.as_str(), lang, dark, fg, &font2) } else { hl.get(buf.as_str(), lang, dark, fg, &font2) };
                 job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
                 ui.fonts_mut(|f| f.layout_job(job))
             };
@@ -5258,6 +5267,7 @@ impl Code {
             *pos = (l, col, a.abs_diff(b));
         }
         if changed {
+            *ver = ver.wrapping_add(1);
             *dirty = *text != *saved;
             *preview = false;
             *edited = Some(Instant::now());
@@ -6384,6 +6394,7 @@ fn set_sel(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
 }
 
 fn mark_edit(d: &mut Doc) {
+    d.ver = d.ver.wrapping_add(1);
     d.dirty = d.text != d.saved;
     d.edited = Some(Instant::now());
     d.preview = false;
@@ -9580,5 +9591,32 @@ mod preview_link_tests {
         for bad in ["", "#x", r"\\server\share\x.md", "//server/share/x.md", "/x.md", "file://server/x.md", "file:////server/x.md", "FILE:///C:/x.md", r"C:\x.md", "smb://h/x"] {
             assert_eq!(local_link(base, bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hl_version_tests {
+    use super::*;
+
+    #[test]
+    fn every_edit_path_bumps_the_version() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("hl-ver");
+        let font = egui::FontId::monospace(13.0);
+        let fg = Color32::from_rgb(1, 2, 3);
+        let mut d = Doc::new(1, None, "a".into());
+        d.body = Body::Text;
+        d.text = "let".into();
+        assert_eq!(d.hl.get_versioned(d.ver, &d.text, Lang::Rust, true, fg, &font).text, "let");
+        // Same length, other text: a stale version would keep the old layout.
+        let v = d.ver;
+        commit_edit(&ctx, id, &mut d, (0, 0), "abc".into(), (3, 3));
+        assert_ne!(d.ver, v);
+        assert_eq!(d.hl.get_versioned(d.ver, &d.text, Lang::Rust, true, fg, &font).text, "abc");
+        let v = d.ver;
+        d.text = "xyz".into();
+        mark_edit(&mut d);
+        assert_ne!(d.ver, v);
+        assert_eq!(d.hl.get_versioned(d.ver, &d.text, Lang::Rust, true, fg, &font).text, "xyz");
     }
 }
