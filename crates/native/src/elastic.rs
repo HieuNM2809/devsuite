@@ -219,6 +219,9 @@ pub struct EsView {
     s_hist: Option<Result<Hist, String>>,
     /// The mapping request of an index comparison: (a, b, request).
     cmp_req: Option<(String, String, Pending)>,
+    /// Discover's live tail: the interval (0 off, for this session only) and the last search sent.
+    s_auto: u64,
+    s_auto_last: std::time::Instant,
 }
 
 /// A JSON modal for a value, shown as a tree (two levels open) when it has members.
@@ -1561,6 +1564,61 @@ fn confirm_ok(need: &str, typed: &str) -> bool {
     need.is_empty() || typed.trim() == need
 }
 
+/// What is wrong with an index name (`index`) or an alias name, by Elasticsearch's rules; None
+/// when it is valid. A name with `/` or `?` would otherwise send another request than the one
+/// meant (`PUT /a/_doc` indexes a document).
+fn name_error(name: &str, index: bool) -> Option<&'static str> {
+    let t = crate::i18n::t;
+    if name.is_empty() {
+        Some(if index { t("Nhập tên index") } else { t("Nhập tên alias") })
+    } else if name.chars().any(|c| c.is_whitespace() || "\\/*?\"<>|,#:".contains(c)) {
+        Some(t("Tên không được chứa dấu cách hay \\ / * ? \" < > | , # :"))
+    } else if name.starts_with(['-', '_', '+']) {
+        Some(t("Tên không được bắt đầu bằng - _ +"))
+    } else if name == "." || name == ".." {
+        Some(t("Tên không được là . hoặc .."))
+    } else if name.len() > 255 {
+        Some(t("Tên dài quá 255 byte."))
+    } else if index && name.to_lowercase() != name {
+        Some(t("Tên index phải là chữ thường."))
+    } else {
+        None
+    }
+}
+
+/// Discover's index target: the names of a list (`logs-*, metrics-*`) without the spaces a URL
+/// cannot carry; every index when empty.
+fn index_target(s: &str) -> String {
+    let parts: Vec<&str> = s.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+    if parts.is_empty() { "_all".to_string() } else { parts.join(",") }
+}
+
+/// The selected indices that still exist in a `_cat/indices` answer (deleted ones drop out, so a
+/// bulk action never names an index that is gone).
+fn prune_selected(sel: &mut BTreeSet<String>, list: &Value) {
+    let Some(a) = list.as_array() else { return };
+    let names: std::collections::HashSet<&str> = a.iter().filter_map(|i| i["index"].as_str()).collect();
+    sel.retain(|n| names.contains(n.as_str()));
+}
+
+/// Documents and bytes of some `_cat/indices` rows.
+fn index_totals<'a>(rows: impl IntoIterator<Item = &'a Value>) -> (u64, u64) {
+    rows.into_iter().fold((0, 0), |(d, b), i| (d.saturating_add(num(&i["docs.count"])), b.saturating_add(num(&i["store.size"]))))
+}
+
+/// A count with its thousands apart: `1 234 567`.
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 // ---------- index list ----------
 
 /// The health filter of the index list.
@@ -1745,7 +1803,8 @@ fn val_text(v: &Value) -> String {
 fn fmt_time(v: &Value) -> String {
     match v {
         Value::String(s) => s.replacen('T', " ", 1).trim_end_matches('Z').to_string(),
-        Value::Number(n) => n.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S%.3f").to_string()).unwrap_or_else(|| n.to_string()),
+        // Epoch milliseconds may come as a float (`1.7e12`, scripted fields).
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite() && f.abs() < 9.0e15).map(|f| f as i64)).and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S%.3f").to_string()).unwrap_or_else(|| n.to_string()),
         other => val_text(other),
     }
 }
@@ -2330,6 +2389,12 @@ fn auto_due(elapsed: std::time::Duration, secs: u64, busy: bool) -> bool {
     secs > 0 && !busy && elapsed >= std::time::Duration::from_secs(secs)
 }
 
+/// Whether Discover searches again by itself (a live tail): on, the interval passed, nothing
+/// loading, and not `paused` (a later page or an open document would move under the reader).
+fn tail_due(elapsed: std::time::Duration, secs: u64, busy: bool, paused: bool) -> bool {
+    !paused && auto_due(elapsed, secs, busy)
+}
+
 // ---------- JSON tree ----------
 
 /// What a right-click in Discover's document tree asks for.
@@ -2462,6 +2527,10 @@ fn json_root(ui: &mut egui::Ui, o: &TreeOpts, id: egui::Id, v: &Value, act: &mut
             for (i, x) in a.iter().enumerate().take(500) {
                 json_tree(ui, o, id.with(i), &i.to_string(), "", x, 0, act);
             }
+            // As inside the tree: the items past the 500 shown are counted, not dropped silently.
+            if a.len() > 500 {
+                ui.label(RichText::new(crate::i18n::tf(format!("… và {} mục nữa", a.len() - 500))).color(o.p.fg3));
+            }
         }
         other => json_tree(ui, o, id, "", "", other, 0, act),
     }
@@ -2578,6 +2647,8 @@ impl EsView {
             s_hist_req: None,
             s_hist: None,
             cmp_req: None,
+            s_auto: 0,
+            s_auto_last: std::time::Instant::now(),
         };
         v.reload(ctx);
         v
@@ -2663,7 +2734,13 @@ impl EsView {
         }
         take(&mut self.stats_req, &mut self.stats, &mut self.note);
         take(&mut self.nodes_req, &mut self.nodes, &mut self.note);
+        let idx_loading = self.indices_req.is_some();
         take(&mut self.indices_req, &mut self.indices, &mut self.note);
+        if idx_loading && self.indices_req.is_none() {
+            if let Some(list) = &self.indices {
+                prune_selected(&mut self.selected, list);
+            }
+        }
         take(&mut self.aliases_req, &mut self.aliases, &mut self.note);
         if let Some(r) = self.s_req.as_ref().and_then(Pending::poll) {
             self.s_req = None;
@@ -2881,6 +2958,21 @@ impl EsView {
             let left = std::time::Duration::from_secs(self.auto_secs).saturating_sub(self.auto_last.elapsed());
             ctx.request_repaint_after(left.max(std::time::Duration::from_millis(250)));
         }
+        // Discover's live tail: the first page searched again on its interval. Paused on a later
+        // page, with a document open or a dialog shown (the rows would move under the reader),
+        // and while minimised; nothing is scheduled while paused, so it costs no idle frames.
+        if self.view == View::Search && self.s_auto > 0 && !minimised && self.s_res.is_some() {
+            let paused = self.s_from > 0 || self.s_doc.is_some() || self.modal.is_some();
+            if !paused {
+                let busy = self.s_req.is_some() || self.s_fields_req.is_some() || self.s_hist_req.is_some();
+                if tail_due(self.s_auto_last.elapsed(), self.s_auto, busy, paused) {
+                    self.s_hist_want = self.s_hist_on;
+                    self.search(ctx);
+                }
+                let left = std::time::Duration::from_secs(self.s_auto).saturating_sub(self.s_auto_last.elapsed());
+                ctx.request_repaint_after(left.max(std::time::Duration::from_millis(250)));
+            }
+        }
         // Ctrl+B opens / closes Discover's query builder.
         if self.view == View::Search && self.modal.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.s_qb_open = !self.s_qb_open;
@@ -3000,7 +3092,7 @@ impl EsView {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                 card(ui, p, t("Node"), &num(&h["number_of_nodes"]).to_string(), &crate::i18n::tf(format!("{} node dữ liệu", num(&h["number_of_data_nodes"]))), None);
                 card(ui, p, t("Index"), &num(&s["indices"]["count"]).to_string(), &crate::i18n::tf(format!("{} shard", num(&s["indices"]["shards"]["total"]))), None);
-                card(ui, p, t("Document"), &num(&s["indices"]["docs"]["count"]).to_string(), &crate::i18n::tf(format!("{} đã xoá", num(&s["indices"]["docs"]["deleted"]))), None);
+                card(ui, p, t("Document"), &group(num(&s["indices"]["docs"]["count"])), &crate::i18n::tf(format!("{} đã xoá", group(num(&s["indices"]["docs"]["deleted"])))), None);
                 card(ui, p, t("Dung lượng"), &size(num(&s["indices"]["store"]["size_in_bytes"])), "", None);
                 let heap_used = num(&s["nodes"]["jvm"]["mem"]["heap_used_in_bytes"]);
                 let heap_max = num(&s["nodes"]["jvm"]["mem"]["heap_max_in_bytes"]).max(1);
@@ -3256,6 +3348,9 @@ impl EsView {
             kit::seg(ui, p, &mut self.idx_health, &[(HealthF::All, crate::i18n::t("Tất cả")), (HealthF::Green, "green"), (HealthF::Yellow, "yellow"), (HealthF::Red, "red")]);
             ui.checkbox(&mut self.show_hidden, crate::i18n::t("Hiện index ẩn (.)"));
             ui.label(RichText::new(crate::i18n::tf(format!("{} / {} index", list.len(), all.len()))).size(12.0).color(p.fg3));
+            // What the shown indices hold together.
+            let (docs, bytes) = index_totals(&list);
+            ui.label(RichText::new(crate::i18n::tf(format!("· {} document · {}", group(docs), size(bytes)))).size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Tổng của các index đang hiện (dung lượng gồm cả replica)"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(kit::primary(crate::i18n::t("+ Index mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                     self.modal = Some(Modal::Create { name: String::new(), shards: "1".into(), replicas: "1".into(), mappings: String::new() });
@@ -3263,8 +3358,16 @@ impl EsView {
                 let n = self.selected.len();
                 if n > 0 {
                     let sel = self.selected.iter().cloned().collect::<Vec<_>>().join(",");
+                    let (sd, sb) = index_totals(all.iter().filter(|i| i["index"].as_str().is_some_and(|x| self.selected.contains(x))));
                     let b = kit::btn(ui, p, "chevron-down", &crate::i18n::tf(format!("{n} đã chọn")));
+                    let b = b.on_hover_text(crate::i18n::tf(format!("{} document · {}", group(sd), size(sb))));
                     egui::Popup::menu(&b).show(|ui| {
+                        if ui.button(crate::i18n::t("Sao chép tên")).on_hover_text(crate::i18n::t("Tên các index đã chọn, mỗi tên một dòng")).clicked() {
+                            ui.ctx().copy_text(self.selected.iter().cloned().collect::<Vec<_>>().join("\n"));
+                            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đã sao chép"));
+                            ui.close();
+                        }
+                        ui.separator();
                         if n == 2 {
                             let two: Vec<String> = self.selected.iter().cloned().collect();
                             if ui.button(crate::i18n::t("So sánh 2 index")).on_hover_text(crate::i18n::t("Số document, dung lượng và khác biệt mapping (chỉ đọc)")).clicked() {
@@ -3311,6 +3414,10 @@ impl EsView {
         let mut menu_run: Option<(String, String, String, Option<String>, bool)> = None;
         let mut open_index: Option<String> = None;
         let mut search_in: Option<String> = None;
+        // The header's box selects (or clears) every index shown by the filters.
+        let shown: Vec<String> = list.iter().filter_map(|i| i["index"].as_str().map(str::to_string)).collect();
+        let picked = shown.iter().filter(|n| self.selected.contains(*n)).count();
+        let mut select_all: Option<bool> = None;
         TableBuilder::new(ui)
             .id_salt("es-indices")
             .striped(true)
@@ -3328,8 +3435,17 @@ impl EsView {
             .column(Column::initial(180.0).clip(true))
             .column(Column::remainder())
             .header(26.0, |mut h| {
-                for (k, t) in cols {
+                for (ci, (k, t)) in cols.into_iter().enumerate() {
                     h.col(|ui| {
+                        if ci == 0 {
+                            let mut all_on = picked > 0 && picked == shown.len();
+                            let tip = if all_on { crate::i18n::t("Bỏ chọn các index đang hiện") } else { crate::i18n::t("Chọn mọi index đang hiện") };
+                            let r = ui.add(egui::Checkbox::new(&mut all_on, "").indeterminate(picked > 0 && picked < shown.len())).on_hover_text(tip);
+                            if r.changed() {
+                                select_all = Some(picked < shown.len());
+                            }
+                            return;
+                        }
                         if k.is_empty() {
                             return;
                         }
@@ -3373,7 +3489,7 @@ impl EsView {
                         ui.label(RichText::new(i["status"].as_str().unwrap_or("")).color(if closed { health_color(p, "yellow") } else { p.fg2 }));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(num(&i["docs.count"]).to_string()).monospace());
+                        ui.label(RichText::new(group(num(&i["docs.count"]))).monospace());
                     });
                     row.col(|ui| {
                         ui.label(size(num(&i["store.size"])));
@@ -3453,6 +3569,15 @@ impl EsView {
                     });
                 });
             });
+        match select_all {
+            Some(true) => self.selected.extend(shown.iter().cloned()),
+            Some(false) => {
+                for n in &shown {
+                    self.selected.remove(n);
+                }
+            }
+            None => {}
+        }
         if let Some(k) = sort_click {
             self.idx_sort = if self.idx_sort.0 == k { (k, !self.idx_sort.1) } else { (k.clone(), matches!(k.as_str(), "docs.count" | "store.size" | "creation.date.string")) };
         }
@@ -3479,7 +3604,9 @@ impl EsView {
     }
 
     fn search(&mut self, ctx: &egui::Context) {
-        let idx = if self.s_index.trim().is_empty() { "_all".to_string() } else { self.s_index.trim().to_string() };
+        // Any search restarts the live tail's interval.
+        self.s_auto_last = std::time::Instant::now();
+        let idx = index_target(&self.s_index);
         // The index's fields first: they give the time field, the sort and the field list.
         if self.s_fields_for.as_deref() != Some(idx.as_str()) {
             if self.s_fields_req.as_ref().is_none_or(|(i, _)| *i != idx) {
@@ -3503,7 +3630,7 @@ impl EsView {
     /// The index and the `_search` body of the page shown (time range, sort, page), as
     /// `search` sends it; also what Discover copies as cURL or opens in the console.
     fn search_request(&self) -> Result<(String, Value), String> {
-        let idx = if self.s_index.trim().is_empty() { "_all".to_string() } else { self.s_index.trim().to_string() };
+        let idx = index_target(&self.s_index);
         let size = page_size(self.s_from, self.s_size.trim().parse().unwrap_or(50));
         let since = RANGES.get(self.s_range).map(|r| r.1).filter(|s| !s.is_empty());
         let sort = self.s_sort.as_ref().map(|(f, d)| {
@@ -3535,7 +3662,7 @@ impl EsView {
 
     /// The histogram of the current search, without searching again (the histogram turned on).
     fn hist_refresh(&mut self, ctx: &egui::Context) {
-        let idx = if self.s_index.trim().is_empty() { "_all".to_string() } else { self.s_index.trim().to_string() };
+        let idx = index_target(&self.s_index);
         let since = RANGES.get(self.s_range).map(|r| r.1).filter(|s| !s.is_empty());
         if let Ok(body) = search_body(&self.s_query, self.s_time.as_deref(), since, None, 0, 0) {
             self.hist_fetch(ctx, &idx, &body);
@@ -3581,7 +3708,7 @@ impl EsView {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("THEO THỜI GIAN")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
-            ui.label(RichText::new(crate::i18n::tf(format!("{total} document · {} cột", h.buckets.len()))).size(11.5).color(p.fg3));
+            ui.label(RichText::new(crate::i18n::tf(format!("{} document · {} cột", group(total), h.buckets.len()))).size(11.5).color(p.fg3));
             let iv = hist_interval(RANGES.get(self.s_range).map_or("", |r| r.1)).map_or(h.interval.as_str(), |x| x.1);
             if !iv.is_empty() {
                 ui.label(RichText::new(crate::i18n::tf(format!("mỗi cột {iv}"))).size(11.5).color(p.fg3));
@@ -3782,6 +3909,25 @@ impl EsView {
                     }
                 }
             }
+            // Live tail: the first page searched again on an interval (read-only _search).
+            let paused = self.s_from > 0 || self.s_doc.is_some();
+            let tail_c = if self.s_auto == 0 { p.fg3 } else if paused { health_color(p, "yellow") } else { p.accent };
+            crate::icons::show(ui, "timer", 14.0, tail_c);
+            let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.s_auto).map_or("", |a| a.1);
+            let r = egui::ComboBox::from_id_salt("es-s-auto").width(84.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
+                for &(secs, label) in AUTO_REFRESH {
+                    if ui.selectable_label(self.s_auto == secs, crate::i18n::t(label)).clicked() {
+                        self.s_auto = secs;
+                        self.s_auto_last = std::time::Instant::now();
+                    }
+                }
+            });
+            let tip = if self.s_auto > 0 && paused {
+                crate::i18n::t("Tự tìm lại đang tạm dừng: về trang đầu và đóng document đang mở để chạy tiếp.")
+            } else {
+                crate::i18n::t("Tự tìm lại trang đầu theo chu kỳ, như theo dõi log (chỉ đọc; tạm dừng ở trang sau hoặc khi mở một document)")
+            };
+            r.response.on_hover_text(tip);
             if self.s_req.is_some() || self.s_fields_req.is_some() {
                 kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
@@ -4085,7 +4231,7 @@ impl EsView {
         }
         let Ok(q) = query else { return false };
         if to_console {
-            let idx = if self.s_index.trim().is_empty() { "_search".to_string() } else { format!("{}/_search", self.s_index.trim()) };
+            let idx = if self.s_index.trim().is_empty() { "_search".to_string() } else { format!("{}/_search", index_target(&self.s_index)) };
             let body = serde_json::to_string_pretty(&json!({ "query": q, "size": 20 })).unwrap_or_default();
             if !self.r_text.ends_with('\n') {
                 self.r_text.push('\n');
@@ -4879,7 +5025,7 @@ impl EsView {
                     Mg::Streams => None,
                 };
                 if let Some((title, m, path, body)) = new {
-                    if ui.add(kit::primary(format!("+ {title}"), p)).clicked() {
+                    if ui.add(kit::primary(format!("+ {title}"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                         self.modal = Some(Modal::Editor { title: title.to_string(), method: m.into(), path: path.into(), body: body.into() });
                     }
                 }
@@ -5355,13 +5501,18 @@ impl EsView {
                     ui.label(RichText::new(crate::i18n::t("Mappings (JSON, không bắt buộc)")).size(12.0).color(p.fg3));
                     ui.add(egui::TextEdit::multiline(mappings).font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("{ \"properties\": { \"title\": { \"type\": \"text\" } } }"));
                     let body = create_body(shards, replicas, mappings);
+                    let name_err = name_error(name.trim(), true);
+                    // The name's problem once something is typed (an empty name only disables the button).
+                    if let Some(e) = name_err.filter(|_| !name.trim().is_empty()) {
+                        ui.label(RichText::new(e).size(12.0).color(health_color(p, "red")));
+                    }
                     if let Err(e) = &body {
                         ui.label(RichText::new(e).size(12.0).color(health_color(p, "red")));
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let why = if name.trim().is_empty() { crate::i18n::t("Nhập tên index") } else { crate::i18n::t("Sửa lỗi ở trên trước") };
-                        let b = ui.add_enabled(!name.trim().is_empty() && body.is_ok(), kit::primary(crate::i18n::t("Tạo"), p).min_size(egui::vec2(0.0, 30.0))).on_disabled_hover_text(why);
+                        let why = name_err.unwrap_or(crate::i18n::t("Sửa lỗi ở trên trước"));
+                        let b = ui.add_enabled(name_err.is_none() && body.is_ok(), kit::primary(crate::i18n::t("Tạo"), p).min_size(egui::vec2(0.0, 30.0))).on_disabled_hover_text(why);
                         if let (true, Ok(body)) = (b.clicked(), &body) {
                             run = Some((crate::i18n::tf(format!("Tạo {}", name.trim())), "PUT".into(), format!("/{}", name.trim()), Some(body.to_string())));
                             close = true;
@@ -5699,9 +5850,14 @@ impl EsView {
                     ui.label(RichText::new(crate::i18n::tf(format!("Thêm alias cho {index}"))).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     ui.add(field(egui::TextEdit::singleline(alias)).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
+                    let alias_err = name_error(alias.trim(), false);
+                    if let Some(e) = alias_err.filter(|_| !alias.trim().is_empty()) {
+                        ui.label(RichText::new(e).size(12.0).color(health_color(p, "red")));
+                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!alias.trim().is_empty(), kit::primary(crate::i18n::t("Thêm"), p)).clicked() {
+                        let b = ui.add_enabled(alias_err.is_none(), kit::primary(crate::i18n::t("Thêm"), p).min_size(egui::vec2(0.0, 30.0)));
+                        if b.on_disabled_hover_text(alias_err.unwrap_or("")).clicked() {
                             let body = json!({ "actions": [ { "add": { "index": index, "alias": alias.trim() } } ] });
                             run = Some((format!("Alias {}", alias.trim()), "POST".into(), "/_aliases".into(), Some(body.to_string())));
                             close = true;
@@ -6565,5 +6721,71 @@ mod tests {
     #[test]
     fn filter_wraps_or_queries() {
         assert_eq!(add_filter("a:1 || b:2", "c", &json!(3), false), "(a:1 || b:2) AND c:3");
+    }
+
+    #[test]
+    fn index_and_alias_names_are_checked() {
+        assert_eq!(name_error("logs-2024.01", true), None);
+        assert_eq!(name_error(".hidden", true), None);
+        assert_eq!(name_error("nhật-ký", true), None);
+        // `a/_doc` would index a document instead of creating an index.
+        for bad in ["", "My", "a b", "a/_doc", "a?x", "a,b", "a*", "a#b", "a:b", "-a", "_a", "+a", ".", ".."] {
+            assert!(name_error(bad, true).is_some(), "{bad}");
+        }
+        assert!(name_error(&"a".repeat(256), true).is_some());
+        assert_eq!(name_error(&"a".repeat(255), true), None);
+        // Aliases may have capitals, not the rest.
+        assert_eq!(name_error("Current", false), None);
+        assert!(name_error("cur rent", false).is_some());
+        assert!(name_error("", false).is_some());
+    }
+
+    #[test]
+    fn discover_target_drops_spaces() {
+        assert_eq!(index_target(""), "_all");
+        assert_eq!(index_target("  , "), "_all");
+        assert_eq!(index_target(" logs "), "logs");
+        assert_eq!(index_target("logs-*, metrics-* ,"), "logs-*,metrics-*");
+    }
+
+    #[test]
+    fn selection_follows_index_list() {
+        let mut sel: BTreeSet<String> = ["a", "gone", "b"].iter().map(|s| s.to_string()).collect();
+        prune_selected(&mut sel, &json!([{ "index": "a" }, { "index": "b" }, { "index": "c" }]));
+        assert_eq!(sel.into_iter().collect::<Vec<_>>(), ["a", "b"]);
+        // No list (an error answer): the selection stays.
+        let mut sel: BTreeSet<String> = ["a".to_string()].into();
+        prune_selected(&mut sel, &Value::Null);
+        assert_eq!(sel.len(), 1);
+    }
+
+    #[test]
+    fn index_totals_and_grouping() {
+        let rows = [json!({ "docs.count": "1200", "store.size": "2048" }), json!({ "docs.count": null, "store.size": "10" }), json!({ "docs.count": "5" })];
+        assert_eq!(index_totals(&rows), (1205, 2058));
+        assert_eq!(index_totals(std::iter::empty::<&Value>()), (0, 0));
+        assert_eq!(group(0), "0");
+        assert_eq!(group(999), "999");
+        assert_eq!(group(1000), "1 000");
+        assert_eq!(group(1234567), "1 234 567");
+        assert_eq!(group(u64::MAX), "18 446 744 073 709 551 615");
+    }
+
+    #[test]
+    fn live_tail_timing() {
+        use std::time::Duration;
+        assert!(tail_due(Duration::from_secs(10), 10, false, false));
+        assert!(!tail_due(Duration::from_secs(9), 10, false, false));
+        assert!(!tail_due(Duration::from_secs(99), 0, false, false));
+        // Never over a request in flight, a later page or an open document.
+        assert!(!tail_due(Duration::from_secs(99), 10, true, false));
+        assert!(!tail_due(Duration::from_secs(99), 10, false, true));
+    }
+
+    #[test]
+    fn float_epoch_times() {
+        let a = fmt_time(&json!(1714979289123u64));
+        assert_eq!(fmt_time(&json!(1714979289123.0f64)), a);
+        assert_eq!(fmt_time(&json!(1.0e300)), "1e300");
     }
 }
