@@ -1086,6 +1086,14 @@ pub fn sri(algo: usize, hex: &str) -> Option<String> {
     Some(format!("{name}-{}", b64_encode(&hex_decode(hex).ok()?, false, true)))
 }
 
+/// Every hash as an "ALGO: hex" line, under the file's name when there is one: the block a
+/// release note or a ticket wants.
+pub fn hashes_text(hs: &Hashes, upper: bool, name: Option<&str>) -> String {
+    let mut lines: Vec<String> = name.filter(|n| !n.is_empty()).map(str::to_string).into_iter().collect();
+    lines.extend(hs.iter().zip(ALGOS).map(|(h, a)| format!("{a}: {}", if upper { h.to_uppercase() } else { h.clone() })));
+    lines.join("\n")
+}
+
 /// Every hash (lower-case hex) of `data`, in `ALGOS` order.
 pub fn hash_all(data: &[u8]) -> Hashes {
     let mut h = Hashers::default();
@@ -2165,7 +2173,15 @@ impl State {
             Mode::Jwt if self.o.jwt_build => self.jwt_secret_bytes().ok().and_then(|k| jwt_sign(&self.jwt_header, &self.jwt_payload, self.o.jwt_alg, &k).ok()),
             Mode::Jwt => self.jwt.as_ref().and_then(|j| j.as_ref().ok()).map(|v| v.payload.clone()),
             Mode::Hmac => self.hmac.as_ref().and_then(|m| m.as_ref().ok()).map(|m| hex_encode(m, false, false)),
-            Mode::Hash => None,
+            // SHA-256, or the hash the pasted value matched.
+            Mode::Hash if !self.o.hash_file && self.input.is_empty() => None,
+            Mode::Hash => self.hashes.as_ref().and_then(|h| h.as_ref().ok()).map(|hs| {
+                let i = match compare(&self.expected, hs) {
+                    Cmp::Match(i) => i,
+                    _ => 2,
+                };
+                if self.o.hash_upper { hs[i].to_uppercase() } else { hs[i].clone() }
+            }),
             _ => if let Out::Text(s) = &self.out { Some(s.clone()) } else { None },
         }
     }
@@ -2594,8 +2610,10 @@ impl State {
                 Out::Empty => {
                     ui.allocate_ui(egui::vec2(ui.available_width(), bh), |ui| {
                         ui.set_min_height(bh);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(t("Kết quả hiện ngay khi bạn gõ.")).color(p.fg3));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((bh * 0.4 - 10.0).max(8.0));
+                            ui.label(RichText::new(t("Kết quả hiện ngay khi bạn gõ.")).color(p.fg3));
+                        });
                     });
                 }
                 Out::Text(s) => {
@@ -3026,6 +3044,17 @@ impl State {
                     if cmp != Cmp::Empty {
                         ui.add_space(8.0);
                     }
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Mỗi thuật toán một dòng, kèm tên tệp nếu có. Ctrl+Shift+C chỉ chép SHA-256, hoặc hash đang khớp.")).clicked() {
+                                let name = if self.o.hash_file { self.file.as_ref().map(|f| f.name.as_str()) } else { None };
+                                ctx.copy_text(hashes_text(&hs, self.o.hash_upper, name));
+                                kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép"));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
                     for (i, h) in hs.iter().enumerate() {
                         let v = if self.o.hash_upper { h.to_uppercase() } else { h.clone() };
                         result_row(ui, p, ALGOS[i], &v, cmp == Cmp::Match(i), ctx);
@@ -3179,16 +3208,15 @@ fn url_parts_ui(ui: &mut egui::Ui, p: &Palette, u: &UrlParts) {
         if !u.fragment.is_empty() {
             rows.push(("Fragment", u.fragment.clone()));
         }
-        egui::Grid::new("tb-enc-url-parts").num_columns(3).spacing([14.0, 4.0]).min_row_height(28.0).show(ui, |ui| {
-            for (label, value) in &rows {
-                ui.label(RichText::new(*label).color(p.fg2));
-                ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
-                if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
-                    copy(label, value);
-                }
-                ui.end_row();
+        // Rows, not a Grid: a Grid gives a wrapped middle column only its minimum width (about
+        // 40 px), so a long path or host came out a few characters per line.
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let key_w = rows.iter().map(|(l, _)| text_width(ui, l, &body)).fold(0.0, f32::max).min(ui.available_width() * 0.35) + 8.0;
+        for (label, value) in &rows {
+            if kv_row(ui, p, key_w, RichText::new(*label).color(p.fg2), value).0 {
+                copy(label, value);
             }
-        });
+        }
         if u.query.is_empty() {
             return;
         }
@@ -3204,18 +3232,50 @@ fn url_parts_ui(ui: &mut egui::Ui, p: &Palette, u: &UrlParts) {
         });
         egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Grid::new("tb-enc-url-query").num_columns(3).striped(true).spacing([14.0, 4.0]).min_row_height(26.0).show(ui, |ui| {
-                for (k, v) in &u.query {
-                    ui.label(RichText::new(k).monospace().size(12.5).color(p.accent));
-                    ui.add(egui::Label::new(RichText::new(if v.is_empty() { "—" } else { v.as_str() }).monospace().size(12.5)).wrap().selectable(true));
-                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
-                        copy(k, v);
-                    }
-                    ui.end_row();
+            let mono = egui::FontId::monospace(12.5);
+            let key_w = u.query.iter().map(|(k, _)| text_width(ui, k, &mono)).fold(0.0, f32::max).min(ui.available_width() * 0.4) + 8.0;
+            let key_color = crate::theme::readable(p.accent, p.bg2, p.fg, 4.5);
+            for (i, (k, v)) in u.query.iter().enumerate() {
+                // Striped as the Grid was: the stripe is painted under the row once its height is known.
+                let stripe = ui.painter().add(egui::Shape::Noop);
+                let (clicked, rect) = kv_row(ui, p, key_w, RichText::new(k).monospace().size(12.5).color(key_color), if v.is_empty() { "—" } else { v.as_str() });
+                if i % 2 == 1 {
+                    ui.painter().set(stripe, egui::Shape::rect_filled(rect.expand2(egui::vec2(4.0, 1.0)), 4.0, p.bg));
                 }
+                if clicked {
+                    copy(k, v);
+                }
+            }
+        });
+    });
+}
+
+fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x)
+}
+
+/// One row of a key / value table: the key in a column `key_w` wide (cut with "…", whole on
+/// hover), the value wrapped in the space left, and a copy button kept at the right edge.
+/// Returns whether copy was clicked, and the row's rect.
+fn kv_row(ui: &mut egui::Ui, p: &Palette, key_w: f32, key: RichText, value: &str) -> (bool, egui::Rect) {
+    let mut copy = false;
+    let r = ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.allocate_ui_with_layout(egui::vec2(key_w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_size(egui::vec2(key_w, 28.0));
+            ui.add(egui::Label::new(key).truncate());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.add_space(2.0);
+            copy = kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                // Level with the key, which is centred in a 28 px line.
+                ui.add_space(5.0);
+                ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
             });
         });
     });
+    (copy, r.response.rect)
 }
 
 /// A tinted box with an icon and wrapped text.
@@ -3243,19 +3303,31 @@ fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, ok: bool
     let stroke = if ok { kit::GREEN } else { p.border };
     egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
-            if ok {
-                crate::icons::show(ui, "check", 15.0, kit::GREEN);
-            }
-            ui.label(RichText::new(label).family(crate::theme::semibold()).size(12.5).color(p.fg2));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
-                    ctx.copy_text(value.to_string());
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
+        // Narrow: the value goes under its label, or a long label ("HMAC-SHA-512 (Base64URL)")
+        // would leave the hash a column a few characters wide.
+        let stacked = ui.available_width() < 460.0;
+        let value_label = || egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true).halign(egui::Align::LEFT);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                if ok {
+                    crate::icons::show(ui, "check", 15.0, kit::GREEN);
                 }
-                ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
+                ui.label(RichText::new(label).family(crate::theme::semibold()).size(12.5).color(p.fg2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                        ctx.copy_text(value.to_string());
+                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
+                    }
+                    if !stacked {
+                        ui.add(value_label());
+                    }
+                });
             });
+            if stacked {
+                ui.add(value_label());
+                ui.add_space(4.0);
+            }
         });
     });
     ui.add_space(6.0);
@@ -3852,5 +3924,13 @@ mod tests {
         assert!(!o.jwt_key_b64);
         let back: Opts = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
         assert_eq!(back, o);
+    }
+
+    #[test]
+    fn hashes_as_text_block() {
+        let hs: Hashes = ["a1".into(), "b2".into(), "c3".into(), "d4".into(), "e5".into(), "f6".into()];
+        assert_eq!(hashes_text(&hs, false, Some("x.zip")), "x.zip\nMD5: a1\nSHA-1: b2\nSHA-256: c3\nSHA-384: d4\nSHA-512: e5\nCRC-32: f6");
+        assert_eq!(hashes_text(&hs, true, None), "MD5: A1\nSHA-1: B2\nSHA-256: C3\nSHA-384: D4\nSHA-512: E5\nCRC-32: F6");
+        assert_eq!(hashes_text(&hs, false, Some("")), hashes_text(&hs, false, None));
     }
 }
