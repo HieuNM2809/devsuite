@@ -2,6 +2,80 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 9 and pass 10
+
+Changes from passes 9 and 10 of the native app. The version number has not been raised yet.
+
+### Native app: command palette
+- **New:** a query that is a sum (`2*(3+4)`, `0xff+1`, `= sqrt(2)`) shows its value on top; Enter or Ctrl+Shift+C copies it. Entries cut short show their whole title and description on hover.
+- **Fixed:** syntax colouring of long lines (Swift `#`, CSS `-` runs and `url(`, YAML `>`, nginx tags) no longer rescans the line per byte, which took seconds to minutes on 200 KB; no more panics cutting multi-byte characters in `.gitignore` escapes and unclosed Vue directives.
+
+### Native app: Terminal
+- **New:** programs that ask for the mouse (vim `mouse=a`, htop, lazygit, fzf) get clicks, drags and the wheel; Shift still selects text. An ended shell shows its exit code, and Enter or the button starts it again. Ctrl+Shift+Home / End scroll to the top / end. Tab menu: **Copy folder path**, **Open folder in Explorer**.
+- **Fixed:** restarting a tab keeps its name and colour; tab shortcuts wait while a dialog is open; with many tabs, titles are cut to share the strip (full title in the tooltip).
+
+### Native app: Code
+- **New:** **Go Back / Go Forward** (Alt+← / Alt+→) over jumps of 10+ lines and tab switches. **File: Revert File** (one undo step; asks first when the file is too big to undo). Sort lines ascending / descending, delete duplicate lines, UPPER / lower / Title Case. Ctrl+G takes `line:column`.
+- **Fixed:** reloading a file changed on disk takes its line endings and encoding, drops stale extra cursors and refreshes the change bars. The terminal panel's stop button asks before closing a busy tab. No panic in fuzzy matching on `İ`; new-file names are checked; Quick open `@` reuses the cached symbols; the find bar no longer steals Esc from dialogs; the Markdown / SVG preview is centred; dialogs fit narrow windows.
+
+### Native app: Git
+- **New:** diff options: context lines (3 / 10 / 30 / whole file), ignore whitespace for read-only diffs, **Copy diff** as a patch; saved. Merge editor: **Auto-merge** of simple conflicts line by line, redo (**Ctrl+Y**) so undo never loses hand edits, and the line each conflict starts at.
+- **Fixed:** the diff pane draws only the rows in view and scrolls sideways for long lines; file lists are virtualised, so big diffs stay smooth. Clicking a Review finding scrolls to its line. Clone takes its folder name from local paths and `user@host:path` URLs and is disabled with a reason; Merge from a branch or remote menu asks first; Push all tags is disabled without a remote.
+
+### Native app: Database and Elasticsearch
+- **Database, new:** **Duplicate connection…**, **SQL** (open the page shown as a SELECT in a new tab), **Copy column names** (quoted), close tabs to the right, a retry button when data fails to load. History and saved queries open in a new tab instead of replacing other editor text (Ctrl+click: always). Plans: MySQL / MariaDB costs, PostgreSQL notes for row misestimates and sorts spilled to disk, the costliest step in the summary, expand / collapse all. Completion puts tables first after FROM / JOIN / INTO / UPDATE and the statement's own columns first elsewhere.
+- **Database, fixed (data loss):** import into a table with unsaved edits or a save running is refused (it cleared the edits); no edits while the next page loads (they landed on the new page's rows); `BIGINT UNSIGNED` above i64 and numbers with more than 15 digits are sent as typed instead of rounded.
+- **Database, fixed:** LIKE filters escape `%`, `_` and `!` (and `[` on SQL Server), MySQL literals double backslashes. A tree node left open with nothing loaded loads instead of showing a skeleton for ever. Schema compare results belong to the pair that was compared. A delete or save failure is shown. Import reads UTF-16 and UTF-8 BOM files, and CSV cells past the header get a column. MySQL `$a$` is a name, PostgreSQL `$$it's$$` is not an open quote, and a plain EXPLAIN is not doubled. Toolbars, filter rows and the connection form fit narrow windows.
+- **Elasticsearch, new:** Discover live tail (searches page 1 again on an interval; paused on later pages or with a document open). Index list: select all shown, totals of shown and selected indices, copy selected names.
+- **Elasticsearch, fixed:** index and alias names are checked by Elasticsearch's rules (a name with `/` or `?` sent another request); Discover index lists with spaces are trimmed; deleted indices drop out of the selection; JSON arrays over 500 items say how many are hidden; float epoch-ms times show as dates.
+
+### Native app: API
+- **New:** import `.http` / `.rest` files (VS Code REST Client, JetBrains). New generated variables `$randomAlphaNumeric`, `$randomBoolean`, `$randomEmail`. Tab menu: close tabs to the right, close tabs without changes. Environment menu: duplicate, delete. Runner: **Run failed requests again** and a **Pause** between requests. Right-click a value in the JSON tree to add a check or set a variable from it.
+- **Fixed:** `{{$guid}}` repeated and `{{$randomInt}}` was a multiple of 100; both are random now, and an unknown `{{$name}}` shows red. The chosen environment is saved. Inside one scope the last enabled row of a name wins, as the duplicate warning said. Deleting a folder no longer leaves tabs pointing at nothing or closes an unsaved tab. Closing a tab stops its request. `$..id` in checks is a recursive path. Only a paste into the URL box is read as cURL, and options with a value no longer become the URL. GraphQL variables that are not JSON are flagged. OpenAPI import honours per-operation `security`. A proxy's HTML error page shows its status. Export names avoid Windows device names.
+
+### Native app: Linux, OneDrive, Mermaid, Calendar
+- **Linux, new:** paste `user@host:port` or a whole `ssh` command into the host field; lost servers are retried with growing waits; run the last command again; totals of the processes shown.
+- **Linux, fixed:** a new server no longer shows the previous one's overview; a dropped read no longer leaves an amber dot; deleting a server also deletes its command history.
+- **OneDrive, new:** **Go to path** (Ctrl+L), **Properties…** (Alt+Enter), a sync-state filter in the kind menu, free new-folder names (*Thư mục mới (2)*).
+- **OneDrive, fixed:** renaming keeps pinned folders, recent files, history, the cut and search results in step; F5 on a folder gone elsewhere opens its nearest parent; search, paste and report workers never spin for ever; the toolbar, list and dialogs fit narrow tabs.
+- **Mermaid, new:** Ctrl+G go to line or line:column; drop a file to open it; line / column in the status line; the caret line's shapes are outlined in the preview; History rows show +/− lines; the open file reloads when it changes on disk and nothing is unsaved.
+- **Mermaid, fixed:** History is capped at 8 MB; renders no longer pile up; pinned versions cannot be deleted; a zoom no longer clears the error banner or saves broken text as a version; text restored at start shows as unsaved when it differs from the file.
+- **Calendar, new:** saved yearly lunar dates (death anniversaries, lunar birthdays; up to 100) marked in the grid, listed in tooltips and the day panel, counted down in **Upcoming**, and exported for the next 10 years as an `.ics` file for Google Calendar. The day panel shows the ISO week and the distance from today.
+- **Calendar, fixed:** the wheel turns the month only over the grid; everything under the grid scrolls inside the popup instead of running off the screen.
+
+### Native app: Gõ Việt
+- **New:** `{date}`, `{time}`, `{year}`, `{weekday}` in abbreviations; Enter and Tab in an abbreviation are sent as keys; the converter moves tone marks to the modern or classic place.
+- **Fixed:** abbreviations whose letters are mark keys expand (`sw` shown as *sư*); rows that can never expand are flagged.
+
+### Native app: Toolbox pages
+- **JSON:** JSON Lines ⇄ array, the path at the cursor (click to copy), JSONPath slices with a step; Repair fixes escapes and `1_000`. Fixed: `uniqueItems` checks in linear time, and edits typed during a running action are kept.
+- **Regex:** recent patterns, insert the selected test text as an escaped literal, a **List** output in Replace. Fixed: a panic in the Explain tab after shortening the pattern; leaving the pattern field no longer compiles a huge pattern on the UI thread.
+- **Text compare:** undo for clear, paste and open; click a changed row to select it and right-click it for copy actions; the **·→** whitespace chip. Fixed (data loss): copying a change to one side keeps what was there as an undo step (Ctrl+Z).
+- **Programmer calculator:** compound quantities (`1h 30min`, `5 MB 300 KB`), copy button in history. Fixed: brackets nested over 64 deep gave a stack overflow that closed the app.
+- **Units:** compound quick conversions (`5 ft 11 in to cm`). Fixed: Esc clears the quick box.
+- **Code formatter:** multi-document YAML, detect on paste, size change in the output header, reasons on disabled buttons. Fixed: a worker that cannot take a job no longer spins for ever.
+- **Encoding and hashes:** `data:` URL output, line-ending choice for text hashes and HMAC, open text files into the input, **Copy all** hashes. Fixed: Base58 is ~20× faster (64 KB no longer freezes the page), oversized HTML entities decode to U+FFFD, URL parts and hash rows wrap at full width.
+- **Time:** reads `@1700000000`, Discord tags, JavaScript dates and comma milliseconds; shows an HTTP date and a Discord timestamp. Fixed: adding years in a daylight-saving city near the last representable hour no longer panics.
+- **Timers:** countdowns and the Pomodoro survive a restart; count down to a clock time (`@14:30`, `lúc 14h30`); deleting a started countdown takes a second click. Fixed: layouts that ran past the right edge.
+- **Text:** extract matches with ready-made patterns; undo for clear, sample, swap, dropped files and list changes. Fixed: big-input counts run off the UI thread; a column range like `1-9999` stops at the last column; Ctrl+Shift+S no longer replaces the input with an empty or failed result; faster sorting.
+- **Unicode:** remove a character everywhere (undoable), copy all notations. Fixed: a single hex digit looks itself up; UTF-8 byte lists and UTF-16 surrogates decode.
+- **Markdown:** link check, wrap the selection with typed pairs, Ctrl+Enter task toggle, closing fence on Enter, Alt+Shift+↑ / ↓ duplicate lines. Fixed (data loss): Windows line endings are kept, files changed on disk are noticed and saves over them ask first. Fixed: the find bar, toolbar and status bar fit narrow panes; preview links to relative `.md` files in an unsaved document no longer open files from the app's folder.
+- **CSV table:** legacy code pages (Windows-1258 / 1252), Ctrl+D fill down, frequent values in column stats, copy a column as an SQL `IN` list, full text of cut cells on hover. Fixed (data loss): renamed headers are kept on save; hidden cell edits are ended; deleting the only column is refused. Fixed: paste into a table with no rows; huge sums print in exponent form.
+- **Notes:** duplicate (Ctrl+D), the matching line in search results, Enter continues lists and Ctrl+B / Ctrl+I in the editor. Fixed (data loss): **Delete forever** targets the right trash entry even after an undo; a failed background write is redone on close.
+- **Snippets:** right-click menu, Delete asks. Fixed (data loss): **Start a new library** no longer writes over an unreadable file when no copy of it could be made.
+- **Cheat sheets:** a **Recent** list of copied entries. Fixed (data loss): an unreadable data file is never overwritten (banner with Reload / Overwrite); Ctrl+N, F2 and Edit no longer replace a form with unsaved text.
+- **Log viewer:** exclude filter, open folder, filter from / to a line's time, show a match in the whole file, filter history, time span of the selection. Fixed: a time of day takes the date of the stamp before it; a locked file head waits instead of re-indexing with a wrong encoding; background tabs stop working until picked; clearing all bookmarks takes a second click; huge lines stream on export.
+- **Environment variables:** variables pointing to missing paths, a tools report, a find-on-PATH button per tool. Fixed (data loss): an unclosed quote in a `.env` no longer swallows the rest of the file; `.env` export is atomic. Fixed: UTF-16 `.env` import, `PWD` / `OLDPWD` not masked, only the newest 10 PATH backups kept, each tab keeps its own scroll.
+- **System monitor:** group processes by app, open a listening port in the browser, process age on hover. Fixed: Delete only ends a visible process; toolbars and top lists no longer clip.
+- **Network:** VLSM planner, overlap check in the merge list, `!` exclusions, clean links without tracking parameters, TSV copy of port results, copy the CIDR card. Tab keys moved from Ctrl+1–7 to **Alt+1–7**. Fixed: a `\` before the query is read as `/` as browsers do, so `https://good.com\@evil.com` shows its real host; IPv6 zones are accepted; IDN names go to the resolver in `xn--` form; a cancelled DNS lookup no longer leaves the old answer; Esc clears the HTTP code search.
+- **Colours:** APCA contrast, Android / Flutter-Compose / SwiftUI codes, `0xAARRGGBB` parsing. Fixed: the gradient preview no longer sorts its stops once per pixel.
+- **Fake data:** Gender and Username columns that match the row's person, copy a cell or row. Fixed: a broken `native-tb-fake.json` is kept, not overwritten; step-0 sequences are not a primary key.
+- **Images:** drag-to-crop and ratio crops, R / Shift+R rotate. Fixed: saves add the right extension and never silently replace another file; export settings are saved; SVGZ data URIs hold the SVG text; saving with unapplied colour adjustments says so.
+- **QR codes:** two-column batch lines name the files, import batch lines from `.txt` / `.csv` / `.tsv`, save names from the content. Fixed: the preset switch and wide preview fit short and narrow windows.
+
+### How this was checked
+Every change was compile-checked against its branch, and new pure logic has unit tests. The UI changes in this entry have not all been tried in a running app.
+
 ## Unreleased: pass 6 and the audit fixes
 
 Changes made after the build described in the next entry. The version number has not been raised yet.
