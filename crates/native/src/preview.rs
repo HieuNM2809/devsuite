@@ -840,7 +840,7 @@ impl Parse {
         let at = attrs(rest);
         let get = |k: &str| at.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let Some(src) = get("src") else { return };
-        let width = get("width").filter(|w| !w.contains('%')).and_then(|w| w.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f32>().ok()).filter(|w| *w > 0.0);
+        let width = get("width").filter(|w| !w.contains('%')).and_then(|w| w.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f32>().ok()).filter(|w| w.is_finite() && *w > 0.0);
         self.runs.push(Run { text: get("alt").unwrap_or_default(), image: Some(src), width, link: self.style.link.clone(), title: get("title"), ..Default::default() });
     }
 
@@ -1711,8 +1711,13 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     });
     // Floating over the top-right corner of the visible part: contents and web images.
     toolbar_ui(ui, &outline, env, egui::Rect::from_x_y_ranges(l..=r, clip.y_range()));
+    let ctx = ui.ctx().clone();
+    // A bare `#` link goes back to the top of the document, as in a browser.
+    if pending_anchor(&ctx).is_some_and(|a| a.is_empty()) {
+        ctx.data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
+        ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, 1.0)).expand2(egui::vec2(0.0, 40.0)), Some(egui::Align::TOP));
+    }
     // An anchor clicked in an earlier pass matched nothing: forget it.
-    let ctx = ui.ctx();
     let pass = ctx.cumulative_pass_nr();
     if ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).is_some_and(|(_, at)| at < pass) {
         ctx.data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
@@ -2700,7 +2705,8 @@ pub fn goto_anchor(ctx: &egui::Context, name: &str) {
 
 /// Scrolls `rect` into view when it is the pending anchor.
 fn reveal(ui: &egui::Ui, name: &str, rect: egui::Rect, align: egui::Align) {
-    if pending_anchor(ui.ctx()).as_deref() == Some(name) {
+    // The empty anchor (`#`) is the top of the document (`markdown`), not a heading with no text.
+    if !name.is_empty() && pending_anchor(ui.ctx()).as_deref() == Some(name) {
         ui.ctx().data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
         ui.scroll_to_rect(rect, Some(align));
     }

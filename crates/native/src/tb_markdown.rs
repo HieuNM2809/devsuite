@@ -786,12 +786,7 @@ pub fn format_table(text: &str, at: usize) -> Option<Edited> {
 /// Whether byte `at` (a line start) is inside a fenced code block: an odd number of fence lines
 /// (``` or ~~~) comes before it.
 fn in_fence(text: &str, at: usize) -> bool {
-    text[..at].split('\n').filter(|l| {
-        let s = l.trim_start();
-        s.starts_with("```") || s.starts_with("~~~")
-    }).count()
-        % 2
-        == 1
+    text[..at].split('\n').filter(|l| is_fence_line(l)).count() % 2 == 1
 }
 
 /// Width of a bullet (`- `) or number (`12. `) marker at the start of `s`.
@@ -1078,6 +1073,122 @@ pub fn wrap_typed(text: &str, sel: (usize, usize), typed: &str) -> Option<Edited
     }
     let out = format!("{}{typed}{}{close}{}", &text[..a], &text[a..b], &text[b..]);
     Some(edited(out, a + typed.len(), b + typed.len()))
+}
+
+fn is_fence_line(l: &str) -> bool {
+    let s = l.trim_start();
+    s.starts_with("```") || s.starts_with("~~~")
+}
+
+/// Byte offset of the mark inside the task box of `line` (`- [ ] x`, `> 1. [x] y`), if it is one.
+fn task_box(line: &str) -> Option<usize> {
+    let mut i = line.len() - line.trim_start_matches([' ', '\t']).len();
+    while line[i..].starts_with('>') {
+        i += 1;
+        i += line[i..].len() - line[i..].trim_start_matches([' ', '\t']).len();
+    }
+    let w = marker_width(&line[i..])?;
+    let after = &line[i + w..];
+    let boxed = ["[ ]", "[x]", "[X]"].iter().any(|m| after.starts_with(m)) && (after.len() == 3 || after[3..].starts_with([' ', '\t']));
+    boxed.then_some(i + w + 1)
+}
+
+/// Ctrl+Enter: checks the task boxes on the selected lines, or unchecks them when all are checked
+/// already. Other lines and lines in a fenced code block stay as they are; None when no selected
+/// line is a task (the caller then makes the lines tasks). The selection does not move.
+pub fn check_tasks(text: &str, sel: (usize, usize)) -> Option<Edited> {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let mut fenced = in_fence(text, start);
+    let mut boxes = vec![];
+    let mut ls = start;
+    for line in text[start..end].split('\n') {
+        if is_fence_line(line) {
+            fenced = !fenced;
+        } else if !fenced {
+            if let Some(k) = task_box(line) {
+                boxes.push(ls + k);
+            }
+        }
+        ls += line.len() + 1;
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+    let check = boxes.iter().any(|&i| text.as_bytes()[i] == b' ');
+    let mut out = text.to_string();
+    for i in boxes {
+        // ASCII for ASCII: char indices and the selection stay valid.
+        out.replace_range(i..i + 1, if check { "x" } else { " " });
+    }
+    Some(Edited { text: out, sel })
+}
+
+/// Enter at the end of an opening code fence (```` ```lang ```` or `~~~`) that nothing closes
+/// yet: the closing fence is put in too and the cursor goes on the empty line between them.
+pub fn enter_fence(text: &str, sel: (usize, usize)) -> Option<Edited> {
+    if sel.0 != sel.1 {
+        return None;
+    }
+    let b = char_to_byte(text, sel.0);
+    let ls = text[..b].rfind('\n').map_or(0, |i| i + 1);
+    let le = text[b..].find('\n').map_or(text.len(), |i| b + i);
+    if b != le {
+        return None;
+    }
+    let line = &text[ls..le];
+    let s = line.trim_start_matches(' ');
+    let indent = &line[..line.len() - s.len()];
+    let ch = s.chars().next()?;
+    if indent.len() > 3 || !matches!(ch, '`' | '~') {
+        return None;
+    }
+    let n = s.len() - s.trim_start_matches(ch).len();
+    if n < 3 || (ch == '`' && s[n..].contains('`')) || in_fence(text, ls) {
+        return None;
+    }
+    // An odd number of fences after this one: one of them closes it.
+    if text[le..].split('\n').skip(1).filter(|l| is_fence_line(l)).count() % 2 == 1 {
+        return None;
+    }
+    let out = format!("{}\n{indent}\n{indent}{}{}", &text[..b], &s[..n], &text[b..]);
+    let at = b + 1 + indent.len();
+    Some(edited(out, at, at))
+}
+
+/// Alt+Shift+Down / Alt+Shift+Up: a copy of the selected lines goes under (above) them; the
+/// selection goes with the copy going down and stays on the upper copy going up (as in VS Code).
+pub fn duplicate_lines(text: &str, sel: (usize, usize), up: bool) -> Edited {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let block = &text[start..end];
+    if up {
+        let out = format!("{}{block}\n{}", &text[..start], &text[start..]);
+        return edited(out, a, b);
+    }
+    let out = format!("{}\n{block}{}", &text[..end], &text[end..]);
+    let d = block.len() + 1;
+    edited(out, a + d, b + d)
+}
+
+/// Which items of a status bar stay when they do not all fit in `room`: each takes its width
+/// plus `gap`; items are dropped lowest `prio` first (the earlier of equals first) until the rest
+/// fit. Items with priority 255 always stay.
+fn fit_items(widths: &[f32], prio: &[u8], gap: f32, room: f32) -> Vec<bool> {
+    let mut keep = vec![true; widths.len()];
+    let total = |keep: &[bool]| {
+        let k: Vec<f32> = widths.iter().zip(keep).filter(|(_, k)| **k).map(|(w, _)| *w).collect();
+        k.iter().sum::<f32>() + gap * k.len().saturating_sub(1) as f32
+    };
+    let mut order: Vec<usize> = (0..widths.len()).filter(|&i| prio.get(i).copied().unwrap_or(255) < 255).collect();
+    order.sort_by_key(|&i| (prio[i], i));
+    for i in order {
+        if total(&keep) <= room {
+            break;
+        }
+        keep[i] = false;
+    }
+    keep
 }
 
 // ------------------------------------------------------------------ line endings
@@ -2246,7 +2357,7 @@ impl State {
         let typing = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Ime(_))));
         if !typing {
             if ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) {
-                if let Some(e) = enter_list(&self.text, self.sel) {
+                if let Some(e) = enter_list(&self.text, self.sel).or_else(|| enter_fence(&self.text, self.sel)) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                     self.apply(ctx, e, now);
                 }
@@ -2289,6 +2400,21 @@ impl State {
         if let Some(e) = typed.and_then(|s| wrap_typed(&self.text, self.sel, &s)) {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
             self.apply(ctx, e, now);
+        }
+        // Ctrl+Enter checks / unchecks the task boxes of the selected lines (makes them tasks
+        // first when they are not).
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            let e = check_tasks(&self.text, self.sel).unwrap_or_else(|| toggle_lines(&self.text, self.sel, LineKind::Task));
+            if e.text != self.text {
+                self.apply(ctx, e, now);
+            }
+        }
+        // Alt+Shift+Up / Down copy the selected lines (before plain Alt, which would match too).
+        for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT | Modifiers::SHIFT, key)) {
+                let e = duplicate_lines(&self.text, self.sel, up);
+                self.apply(ctx, e, now);
+            }
         }
         // Alt+Up / Alt+Down move the selected lines.
         for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
@@ -2412,10 +2538,12 @@ impl State {
         egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            let w = (ui.available_width() - 190.0).clamp(110.0, 320.0);
+            // The controls after the query take 240 px: the field gets the rest, and on a very
+            // narrow pane they wrap under it instead of being cut off at the right edge.
+            let w = (ui.available_width() - 244.0).clamp(100.0, 320.0);
             let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let escape = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let qid = egui::Id::NULL.with("tb-md-find-q");
                 let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.query).id(qid).hint_text(t("Tìm…")));
                 if self.find.focus {
@@ -2467,7 +2595,7 @@ impl State {
                 }
             });
             if self.find.replace {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.repl).id(egui::Id::NULL.with("tb-md-find-r")).hint_text(t("Thay bằng…")));
                     if enter(ui, &r) {
                         act = Some(Act::One);
@@ -2477,10 +2605,11 @@ impl State {
                         act = Some(Act::Close);
                     }
                     let can = n > 0;
-                    if ui.add_enabled(can, egui::Button::new(t("Thay")).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Thay kết quả đang chọn rồi sang kết quả sau (Enter)")).clicked() {
+                    let why = t("Không có kết quả để thay");
+                    if ui.add_enabled(can, egui::Button::new(t("Thay")).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Thay kết quả đang chọn rồi sang kết quả sau (Enter)")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::One);
                     }
-                    if ui.add_enabled(can, egui::Button::new(t("Thay tất cả")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    if ui.add_enabled(can, egui::Button::new(t("Thay tất cả")).min_size(egui::vec2(0.0, 30.0))).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::All);
                     }
                 });
@@ -2676,6 +2805,17 @@ impl State {
                     self.select_range(ctx, at);
                     ctx.memory_mut(|m| m.request_focus(Self::editor_id()));
                 }
+                // The right-hand group: with its labels when the row has room for them, as icons
+                // when only those fit, else on a row of its own (it would cover the buttons on the
+                // left otherwise).
+                let room = ui.available_rect_before_wrap().width();
+                let group = |ui: &egui::Ui, labels: bool| 24.0 + 12.0 + [t("Xuất HTML"), t("Sao chép HTML")].iter().map(|s| btn_width(ui, if labels { *s } else { "" })).sum::<f32>();
+                let mut labelled = !narrow && room >= group(ui, true);
+                if room < group(ui, labelled) {
+                    ui.end_row();
+                    labelled = !narrow;
+                }
+                let label = |s: &'static str| if labelled { s } else { "" };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     kit::icon_btn(ui, p, "keyboard", "").on_hover_text(shortcuts_help());
                     let ex = kit::btn(ui, p, "download", label(t("Xuất HTML"))).on_hover_text(t("Lưu thành tệp .html; chuột phải: bản để in"));
@@ -2877,7 +3017,9 @@ impl State {
         } else if let Some(crate::preview::Click::Link(url)) = env.click {
             if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
                 ctx.open_url(egui::OpenUrl::new_tab(&url));
-            } else if is_markdown_path(Path::new(&url)) && Path::new(&url).is_file() {
+            } else if is_markdown_path(Path::new(&url)) && Path::new(&url).is_absolute() && Path::new(&url).is_file() {
+                // Absolute only: a relative link in an unsaved document would be looked up in the
+                // app's working folder, not next to the document.
                 // A link to another Markdown file opens it here (asking first about unsaved changes).
                 self.request(ctx, Pending::OpenPath(PathBuf::from(&url)));
             } else {
@@ -2962,14 +3104,15 @@ impl State {
             Some(pc) => tf(format!("{}/{} từ ({pc}%)", s.words, self.goal)).to_string(),
             None => tf(format!("{} từ", s.words)).to_string(),
         };
-        let mut left = vec![
-            words,
-            tf(format!("{} ký tự", s.chars)).to_string(),
-            tf(format!("{} dòng", s.lines)).to_string(),
-            if s.minutes == 0 { t("Đọc: 0 phút").to_string() } else { tf(format!("Đọc ~{} phút", s.minutes)).to_string() },
+        // (text, priority): on a narrow page the least useful counts go first (see `fit_items`).
+        let mut left: Vec<(String, u8)> = vec![
+            (words, 255),
+            (tf(format!("{} ký tự", s.chars)).to_string(), 1),
+            (tf(format!("{} dòng", s.lines)).to_string(), 0),
+            (if s.minutes == 0 { t("Đọc: 0 phút").to_string() } else { tf(format!("Đọc ~{} phút", s.minutes)).to_string() }, 2),
         ];
         if self.view != View::Preview {
-            left.push(tf(format!("Dòng {}, cột {}", self.lc.0, self.lc.1)).to_string());
+            left.push((tf(format!("Dòng {}, cột {}", self.lc.0, self.lc.1)).to_string(), 5));
             if self.sel.1 > self.sel.0 {
                 let key = (self.gen, self.sel);
                 if key != self.sel_key {
@@ -2977,17 +3120,26 @@ impl State {
                     self.sel_words = count_words(&self.text[a..b]);
                     self.sel_key = key;
                 }
-                left.push(tf(format!("Đã chọn {} ký tự, {} từ", self.sel.1 - self.sel.0, self.sel_words)).to_string());
+                left.push((tf(format!("Đã chọn {} ký tự, {} từ", self.sel.1 - self.sel.0, self.sel_words)).to_string(), 4));
             }
         }
         let name = self.path.as_deref().map(file_name).unwrap_or_else(|| t("Chưa lưu thành tệp").to_string());
         // A long file name is cut so the counts on the left keep their room.
         let name = kit::elide(ui, &name, (ui.available_width() * 0.3).max(80.0), 11.5);
         let state = if self.modified() { t("● Có thay đổi") } else { t("Đã lưu") };
-        let mut right = if self.path.is_some() || !self.text.is_empty() { vec![name, state.to_string()] } else { vec![] };
+        let mut right: Vec<(String, u8)> = if self.path.is_some() || !self.text.is_empty() { vec![(name, 3), (state.to_string(), 255)] } else { vec![] };
         if self.crlf && self.path.is_some() {
-            right.insert(0, "CRLF".to_string());
+            right.insert(0, ("CRLF".to_string(), 0));
         }
+        // Items that do not fit are left out rather than drawn over each other.
+        let n_left = left.len();
+        let all: Vec<&(String, u8)> = left.iter().chain(&right).collect();
+        let font = egui::FontId::proportional(11.5);
+        let widths: Vec<f32> = all.iter().map(|(s, _)| ui.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), p.fg2).size().x)).collect();
+        let prio: Vec<u8> = all.iter().map(|(_, k)| *k).collect();
+        let keep = fit_items(&widths, &prio, 16.0, ui.available_width() - 20.0);
+        let pick = |items: &[(String, u8)], from: usize| items.iter().enumerate().filter(|(i, _)| keep[from + i]).map(|(_, (s, _))| s.clone()).collect::<Vec<_>>();
+        let (left, right) = (pick(&left, 0), pick(&right, n_left));
         kit::status_bar(ui, p, &left, &right);
         if let Some(pc) = pct {
             // Goal progress: a 2 px bar along the top of the status bar.
@@ -3006,7 +3158,7 @@ impl State {
         let r = egui::Modal::new(egui::Id::NULL.with("tb-md-confirm"))
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
-                ui.set_width(400.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.set_width(400.0_f32.min(ctx.content_rect().width() - 60.0).max(220.0));
                 let title = match what {
                     Pending::Reload => t("Tải lại tệp từ đĩa?"),
                     Pending::Overwrite => t("Ghi đè tệp đã bị sửa bên ngoài?"),
@@ -3076,6 +3228,14 @@ fn file_stem_for(text: &str, path: Option<&Path>) -> String {
     if clean.is_empty() { "tai-lieu".into() } else { clean }
 }
 
+/// The width `kit::btn` gives a button with an icon and `label` (30 px for an icon alone).
+fn btn_width(ui: &egui::Ui, label: &str) -> f32 {
+    if label.is_empty() {
+        return 30.0;
+    }
+    ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 15.0 + 7.0 + 24.0
+}
+
 /// A 24 px square toggle with a short text instead of an icon (like `kit::icon_btn_on`).
 fn text_toggle(ui: &mut egui::Ui, p: &Palette, text: &str, tip: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
@@ -3105,6 +3265,9 @@ fn shortcuts_help() -> String {
         t("Enter trong danh sách / trích dẫn: thêm mục mới; Enter ở mục trống: kết thúc danh sách"),
         t("Tab / Shift+Tab: thụt vào / lùi ra các dòng đang chọn hoặc mục danh sách"),
         t("Alt+↑ / Alt+↓: chuyển các dòng đang chọn lên / xuống"),
+        t("Alt+Shift+↑ / Alt+Shift+↓: nhân đôi các dòng đang chọn"),
+        t("Ctrl+Enter: đánh dấu xong / chưa xong các việc đang chọn"),
+        t("Enter sau ``` mở khối mã: tự thêm ``` đóng khối"),
         t("Dán các ô từ Excel / Google Sheets: tạo bảng Markdown"),
         t("Dán liên kết lên chữ đang chọn: tạo [chữ](liên kết)"),
         t("Gõ * _ ` ~ \" ( [ khi đang chọn chữ: bọc chữ đó lại (gõ * hai lần: đậm)"),
@@ -3750,5 +3913,55 @@ mod tests {
         let e = move_lines("một\nhai\nba", (4, 10), true).unwrap();
         assert_eq!(e.text, "hai\nba\nmột");
         assert_eq!(sel_text(&e), "hai\nba");
+    }
+
+    #[test]
+    fn ctrl_enter_checks_and_unchecks_tasks() {
+        let e = check_tasks("- [ ] a\n- [x] b", (0, 15)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("- [x] a\n- [x] b", (0, 15)));
+        assert_eq!(check_tasks(&e.text, e.sel).unwrap().text, "- [ ] a\n- [ ] b");
+        assert_eq!(check_tasks("> 1. [ ] q", (0, 0)).unwrap().text, "> 1. [x] q");
+        assert_eq!(check_tasks("- [ ]", (2, 2)).unwrap().text, "- [x]");
+        assert_eq!(check_tasks("- [X] a\nplain", (0, 13)).unwrap().text, "- [ ] a\nplain");
+        assert_eq!(check_tasks("abc", (1, 1)), None);
+        assert_eq!(check_tasks("- [ ]x", (0, 0)), None);
+        assert_eq!(check_tasks("```\n- [ ] x\n```", (0, 15)), None, "code block");
+    }
+
+    #[test]
+    fn enter_after_an_open_fence_closes_it() {
+        let e = enter_fence("```rust", (7, 7)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("```rust\n\n```", (8, 8)));
+        let e = enter_fence("  ~~~", (5, 5)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("  ~~~\n  \n  ~~~", (8, 8)));
+        let e = enter_fence("việt\n```", (8, 8)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("việt\n```\n\n```", (9, 9)));
+        assert_eq!(enter_fence("```\n```", (3, 3)), None, "already closed");
+        assert_eq!(enter_fence("```\nx\n```", (9, 9)), None, "a closing fence");
+        assert_eq!(enter_fence("```js", (3, 3)), None, "cursor inside the line");
+        assert_eq!(enter_fence("``", (2, 2)), None);
+        assert_eq!(enter_fence("``` a`b", (7, 7)), None);
+        assert_eq!(enter_fence("plain", (5, 5)), None);
+    }
+
+    #[test]
+    fn alt_shift_arrows_duplicate_lines() {
+        let e = duplicate_lines("a\nb\nc", (2, 2), false);
+        assert_eq!((e.text.as_str(), e.sel), ("a\nb\nb\nc", (4, 4)));
+        let e = duplicate_lines("a\nb\nc", (2, 2), true);
+        assert_eq!((e.text.as_str(), e.sel), ("a\nb\nb\nc", (2, 2)));
+        let e = duplicate_lines("một\nhai", (0, 7), false);
+        assert_eq!((e.text.as_str(), e.sel), ("một\nhai\nmột\nhai", (8, 15)));
+        assert_eq!(sel_text(&e), "một\nhai");
+    }
+
+    #[test]
+    fn status_items_drop_by_priority() {
+        let (w, pr) = ([50.0, 50.0, 50.0], [255u8, 1, 2]);
+        assert_eq!(fit_items(&w, &pr, 10.0, 200.0), [true, true, true]);
+        assert_eq!(fit_items(&w, &pr, 10.0, 120.0), [true, false, true]);
+        assert_eq!(fit_items(&w, &pr, 10.0, 50.0), [true, false, false]);
+        assert_eq!(fit_items(&w, &pr, 10.0, 10.0), [true, false, false], "255 always stays");
+        assert_eq!(fit_items(&[10.0, 10.0, 10.0], &[1, 1, 255], 0.0, 25.0), [false, true, true]);
     }
 }
