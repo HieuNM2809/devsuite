@@ -8103,6 +8103,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("GLSL / shader: các kênh từ 0 đến 1", "GLSL / shader: channels from 0 to 1"),
             ("Đưa lại {} màu đã lưu như trước lần xoá gần nhất", "Bring back the {} saved colours from before the last delete"),
             ("{} màu sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi lưu màu mới hoặc đóng ứng dụng.", "{} colours will be deleted. Undo brings them back until you save a new colour or close the app."),
+            ("Đến commit HEAD", "Go to the HEAD commit"),
+            ("Đến commit HEAD (Ctrl+Shift+H). Xoá bộ lọc nếu đang lọc.", "Go to the HEAD commit (Ctrl+Shift+H). Clears the filter if one is set."),
+            ("Còn file xung đột: giải quyết và stage chúng trước", "Files still in conflict: resolve and stage them first"),
         ])
     })
 }
