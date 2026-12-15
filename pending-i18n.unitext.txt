@@ -1,0 +1,2 @@
+("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một", "Precomposed (NFC) and decomposed (NFD) letters also count as the same"),
+("… và {} điểm mã nữa", "… and {} more code points"),
