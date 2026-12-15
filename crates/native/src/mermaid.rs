@@ -1015,6 +1015,51 @@ fn error_pos(e: &str) -> Option<(usize, Option<usize>)> {
     }
 }
 
+/// The version history's size limit: a big file saved once a minute would otherwise grow the
+/// history file (written on the UI thread) to hundreds of MB.
+const HISTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Drops the oldest unpinned versions while there are more than `keep` of them or all versions
+/// together pass `max_bytes`; pinned versions and the newest unpinned one always stay.
+fn trim_history(h: &mut Vec<Snap>, keep: usize, max_bytes: usize) {
+    loop {
+        let unpinned = h.iter().filter(|s| !s.pinned).count();
+        let bytes: usize = h.iter().map(|s| s.code.len()).sum();
+        if unpinned <= 1 || (unpinned <= keep && bytes <= max_bytes) {
+            return;
+        }
+        match h.iter().position(|s| !s.pinned) {
+            Some(i) => {
+                h.remove(i);
+            }
+            None => return,
+        }
+    }
+}
+
+/// Lines the text `new` has that `old` lacks, and the other way round, counted as multisets (a
+/// line that only moved counts as neither; trailing spaces are ignored).
+fn line_changes(old: &str, new: &str) -> (usize, usize) {
+    let mut m: std::collections::HashMap<&str, isize> = std::collections::HashMap::new();
+    for l in old.lines() {
+        *m.entry(l.trim_end()).or_default() += 1;
+    }
+    for l in new.lines() {
+        *m.entry(l.trim_end()).or_default() -= 1;
+    }
+    let added = m.values().filter(|v| **v < 0).map(|v| v.unsigned_abs()).sum();
+    let removed = m.values().filter(|v| **v > 0).map(|v| v.unsigned_abs()).sum();
+    (added, removed)
+}
+
+/// A file the editor opens when dropped on it.
+fn is_mermaid_path(p: &std::path::Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mmd", "mermaid", "md", "markdown", "txt"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// How long a new render waits for a running one before starting anyway (a hung worker).
+const RENDER_PATIENCE: Duration = Duration::from_secs(3);
+
 /// How many recent files the Open menu keeps.
 const RECENT_MAX: usize = 10;
 
@@ -1352,6 +1397,15 @@ pub struct Mermaid {
     /// as it is and never written in this run.
     saved_blocked: bool,
     hist_blocked: bool,
+    /// When the running full render started: a new one waits for it (up to RENDER_PATIENCE).
+    render_at: Option<Instant>,
+    /// The editor's caret while it has the keyboard: (0-based line, 1-based column, chars
+    /// selected). Reset every frame; the status line shows it and the preview outlines the line's
+    /// shapes.
+    caret: Option<(usize, usize, usize)>,
+    /// History rows' "+a −b" against the current text: (the text they were counted for,
+    /// (version time, version length) → counts).
+    hist_diff: (String, std::collections::HashMap<(i64, usize), (usize, usize)>),
 }
 
 /// What replaces the text once the user agrees.
@@ -1474,6 +1528,9 @@ impl Mermaid {
             disk_mtime: None,
             saved_blocked,
             hist_blocked,
+            render_at: None,
+            caret: None,
+            hist_diff: Default::default(),
             render_ms: 0,
             force: false,
             hits: vec![],
@@ -1553,13 +1610,8 @@ impl Mermaid {
             return;
         }
         self.history.push(Snap { at: chrono::Local::now().timestamp(), code: self.code.clone(), pinned });
-        // Keep pinned versions and the latest 100 others.
-        let unpinned = self.history.iter().filter(|s| !s.pinned).count();
-        if unpinned > 100 {
-            if let Some(i) = self.history.iter().position(|s| !s.pinned) {
-                self.history.remove(i);
-            }
-        }
+        // Keep pinned versions and the latest 100 others, within HISTORY_MAX_BYTES.
+        trim_history(&mut self.history, 100, HISTORY_MAX_BYTES);
         self.last_snap = Some(Instant::now());
         self.save_history();
     }
@@ -1570,6 +1622,7 @@ impl Mermaid {
 
     /// Starts drawing the current text (and pixels at `scale`) on a worker thread.
     fn render(&mut self, ctx: &egui::Context, look: &Look, scale: f32) {
+        self.render_at = Some(Instant::now());
         self.seq += 1;
         let seq = self.seq;
         let code = self.code.clone();
@@ -1901,6 +1954,7 @@ impl Mermaid {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let dark = p.dark;
+        self.caret = None;
         let look = Look { dark, bg: [p.bg.r(), p.bg.g(), p.bg.b()], theme: self.theme.clone(), config: self.config.clone(), transparent: false };
         // Results from the worker. One that died without an answer (a panic in the layout or the
         // rasterizer) must not leave "Đang vẽ…" up and zoom re-rendering blocked for good.
@@ -1975,10 +2029,16 @@ impl Mermaid {
             self.look = Some(look.clone());
             self.changed_at = Some(Instant::now() - Duration::from_secs(1));
         }
-        let mut render_now = std::mem::take(&mut self.force) || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+        // Ctrl+Enter in the AI dialog asks Claude; it does not redraw too.
+        let mut render_now = std::mem::take(&mut self.force) || (!self.ai_open && self.confirm.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)));
         if let Some(t0) = self.changed_at {
+            // A slow render still running: the next starts once it is in (its worker repaints),
+            // so typing through a big diagram does not stack up render threads.
+            let running = self.rx.as_ref().and(self.render_at).map(|at| RENDER_PATIENCE.saturating_sub(at.elapsed())).filter(|d| !d.is_zero());
             if self.manual && !render_now && self.tex.is_some() {
                 // Waits for "Vẽ".
+            } else if let Some(left) = running.filter(|_| !render_now) {
+                ctx.request_repaint_after(left);
             } else {
                 let wait = Duration::from_millis(250).saturating_sub(t0.elapsed());
                 if wait.is_zero() || render_now {
@@ -2068,10 +2128,32 @@ impl Mermaid {
             }
         }
         self.preview_ui(ui, p, &ctx, pv_rect, ppp);
+        self.drops(ui, p, &ctx, avail);
         self.ai_ui(&ctx, p);
         self.confirm_ui(&ctx, p);
         if let Some((m, err)) = self.status.take() {
             crate::kit::toast(&ctx, if err { crate::kit::Kind::Error } else { crate::kit::Kind::Ok }, m);
+        }
+    }
+
+    /// Files dragged over the editor: a hint while they hover; a dropped .mmd (or .md, .txt) is
+    /// opened, asking first when the open file has unsaved changes.
+    fn drops(&mut self, ui: &egui::Ui, p: &Palette, ctx: &egui::Context, area: egui::Rect) {
+        let (hovering, dropped, pos) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(), i.pointer.latest_pos()));
+        let inside = pos.is_none_or(|q| area.contains(q));
+        let blocked = self.confirm.is_some() || self.ai_open;
+        if hovering && inside && !blocked {
+            let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("mm-drop")));
+            let r = area.shrink(6.0);
+            painter.rect(r, 10.0, p.bg.gamma_multiply(0.92), egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp .mmd để mở"), egui::FontId::proportional(15.0), p.accent);
+        }
+        if dropped.is_empty() || !inside || blocked {
+            return;
+        }
+        match dropped.into_iter().find(|f| is_mermaid_path(f)) {
+            Some(f) => self.open_file(f),
+            None => self.status = Some((t("Chỉ mở được tệp .mmd, .mermaid, .md hoặc .txt").to_string(), true)),
         }
     }
 
@@ -2325,7 +2407,7 @@ impl Mermaid {
                 if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
                 }
-                let rec = kit::tb_btn(ui, p, "clock", t("Gần đây"), !self.recent.is_empty()).on_hover_text(t("Mở gần đây"));
+                let rec = kit::tb_btn(ui, p, "clock", t("Gần đây"), !self.recent.is_empty()).on_hover_text(if self.recent.is_empty() { t("Chưa có tệp gần đây") } else { t("Mở gần đây") });
                 let mut open_recent = None;
                 egui::Popup::menu(&rec).show(|ui| {
                     ui.set_min_width(300.0);
@@ -2459,6 +2541,7 @@ impl Mermaid {
                         ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
                     });
                     let ex = kit::tb_btn(ui, p, "export", t("Xuất"), has);
+                    let ex = if has { ex } else { ex.on_hover_text(t("Chưa có sơ đồ")) };
                     egui::Popup::menu(&ex).show(|ui| {
                         ui.set_min_width(250.0);
                         let (scale, transparent) = (self.png_scale, self.transparent);
@@ -2541,12 +2624,25 @@ impl Mermaid {
         let kind = kind_of(&self.code).map_or("?", |k| k.0);
         let lines = self.code.lines().count();
         let mut left = format!("{kind} · {lines} {} · {} {}", t("dòng"), self.code.chars().count(), t("ký tự"));
-        if self.side == Side::Code && sr.width() > 380.0 {
+        if let Some((l, c, sel)) = self.caret.filter(|_| self.side == Side::Code) {
+            left += &format!(" · {}", crate::i18n::tf(format!("Dòng {}, cột {}", l + 1, c)));
+            if sel > 0 {
+                left += &format!(" · {}", crate::i18n::tf(format!("{sel} ký tự đã chọn")));
+            }
+        } else if self.side == Side::Code && sr.width() > 380.0 {
             left += &format!(" · Ctrl+Space {}", t("gợi ý"));
         }
-        ui.painter().text(sr.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, left, egui::FontId::proportional(11.5), p.fg3);
         let right = if self.error.is_some() { t("Lỗi cú pháp").to_string() } else if self.svg.is_empty() { String::new() } else { format!("{} {} ms", t("Vẽ trong"), self.render_ms) };
-        ui.painter().text(sr.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.5), if self.error.is_some() { err_red(p) } else { p.fg3 });
+        let font = egui::FontId::proportional(11.5);
+        let rw = ui.fonts_mut(|f| f.layout_no_wrap(right.clone(), font.clone(), p.fg3).size().x);
+        // A narrow editor: the left text is cut short (in full on hover) instead of running under the right one.
+        let room = (sr.width() - rw - 36.0).max(40.0);
+        let shown = kit::elide(ui, &left, room, 11.5);
+        if shown != left && ui.rect_contains_pointer(sr) {
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with("mm-status-tip"), egui::PopupAnchor::Pointer).show(|ui| ui.label(&left));
+        }
+        ui.painter().text(sr.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, shown, font.clone(), p.fg3);
+        ui.painter().text(sr.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, right, font, if self.error.is_some() { err_red(p) } else { p.fg3 });
     }
 
     fn code_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ed_rect: egui::Rect) {
@@ -2686,6 +2782,12 @@ impl Mermaid {
                     }
                 }
                 let cur_row = out.cursor_range.map(|c| out.galley.layout_from_cursor(c.primary).row);
+                // Rows are lines here (no wrapping): the caret's line and column, and the selection.
+                if let Some(c) = out.cursor_range.filter(|_| out.response.has_focus()) {
+                    let lc = out.galley.layout_from_cursor(c.primary);
+                    let [a, b] = c.sorted_cursors();
+                    self.caret = Some((lc.row, usize::from(lc.column) + 1, usize::from(b.index) - usize::from(a.index)));
+                }
                 for (i, row) in out.galley.rows.iter().enumerate() {
                     let y = out.galley_pos.y + row.rect().center().y;
                     let is_err = err_line == Some(i + 1);
@@ -2976,6 +3078,9 @@ impl Mermaid {
         let mut restore = None;
         let mut remove = None;
         let mut pin = None;
+        if self.hist_diff.0 != self.code {
+            self.hist_diff = (self.code.clone(), Default::default());
+        }
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.add(kit::primary(t("Lưu phiên bản"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Ghim nội dung hiện tại vào lịch sử")).clicked() {
@@ -3006,9 +3111,27 @@ impl Mermaid {
                     }
                     let kind = kind_of(&s.code).map_or("?", |k| k.0);
                     let first = s.code.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("%%")).nth(1).unwrap_or("");
-                    let first: String = if first.chars().count() > 46 { first.chars().take(45).chain(['…']).collect() } else { first.to_string() };
                     ui.painter().text(r.left_top() + egui::vec2(10.0, 14.0), egui::Align2::LEFT_CENTER, format!("{}{kind}", if s.pinned { "📌 " } else { "" }), egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
                     ui.painter().text(r.right_top() + egui::vec2(-10.0, 14.0), egui::Align2::RIGHT_CENTER, format!("{} · {} {}", ago(s.at), s.code.lines().count(), t("dòng")), egui::FontId::proportional(11.5), p.fg3);
+                    // How this version differs from the text now: "+2 −1" (lines), counted once
+                    // per text and only for rows in view.
+                    let mut diff_w = 0.0;
+                    if !current && ui.is_rect_visible(r) {
+                        let code = &self.code;
+                        let (add, del) = *self.hist_diff.1.entry((s.at, s.code.len())).or_insert_with(|| line_changes(code, &s.code));
+                        let font = egui::FontId::proportional(11.5);
+                        let mut x = r.right() - 10.0;
+                        for (txt, c) in [(format!("−{del}"), kit::bad_text(p)), (format!("+{add}"), kit::ok_text(p))] {
+                            let g = ui.painter().layout_no_wrap(txt, font.clone(), c);
+                            x -= g.size().x;
+                            ui.painter().galley(egui::pos2(x, r.top() + 34.0 - g.size().y / 2.0), g, c);
+                            x -= 6.0;
+                        }
+                        diff_w = r.right() - 10.0 - x;
+                    }
+                    let first: String = first.chars().take(300).collect();
+                    let mono = egui::FontId::monospace(11.5);
+                    let first = kit::elide_with(&first, (w - 30.0 - diff_w).max(30.0), |x| ui.fonts_mut(|f| f.layout_no_wrap(x.to_string(), mono.clone(), p.fg2).size().x));
                     ui.painter().text(r.left_top() + egui::vec2(10.0, 34.0), egui::Align2::LEFT_CENTER, first, egui::FontId::monospace(11.5), p.fg2);
                     let resp = resp.on_hover_text(s.code.lines().take(12).collect::<Vec<_>>().join("\n"));
                     if resp.clicked() && !current {
@@ -3027,7 +3150,8 @@ impl Mermaid {
                             ui.ctx().copy_text(s.code.clone());
                             ui.close();
                         }
-                        if ui.button(t("Xoá")).clicked() {
+                        // A pinned version is one the user chose to keep: unpin it first.
+                        if ui.add_enabled(!s.pinned, egui::Button::new(t("Xoá"))).on_disabled_hover_text(t("Bỏ ghim trước khi xoá")).clicked() {
                             remove = Some(i);
                             ui.close();
                         }
@@ -3216,6 +3340,13 @@ impl Mermaid {
                 if resp.clicked() {
                     self.goto = Some((l, None));
                     self.side = Side::Code;
+                }
+            }
+            // The editor's caret line: its shapes get a light outline (not over a hovered one).
+            if let Some(l) = self.caret.map(|c| c.0).filter(|_| self.outline_hover.is_none() && !self.present) {
+                for (r, _) in self.hits.iter().filter(|h| h.1 == l && hit.is_none_or(|x| x.0 != h.0)) {
+                    let sr = egui::Rect::from_min_max(rect.min + r.min.to_vec2() * z, rect.min + r.max.to_vec2() * z).expand(4.0);
+                    painter.rect_stroke(sr, 4, egui::Stroke::new(1.5, p.accent.gamma_multiply(0.55)), egui::StrokeKind::Outside);
                 }
             }
             // The Outline row under the pointer: its shapes, outlined.
@@ -5001,5 +5132,47 @@ mod tests {
         let (pm, n) = pixmap(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="100"/>"#, 4.0, None).unwrap();
         assert_eq!((pm.width(), pm.height()), ((n.x * capped_scale(n, 4.0)).ceil() as u32, (n.y * capped_scale(n, 4.0)).ceil() as u32));
         assert_eq!(pm.width(), 8000);
+    }
+
+    #[test]
+    fn history_is_capped_by_count_and_size() {
+        let snap = |code: &str, pinned: bool| Snap { at: 0, code: code.into(), pinned };
+        // Count: the oldest unpinned go first; pinned ones stay wherever they are.
+        let mut h = vec![snap("a", false), snap("p", true), snap("b", false), snap("c", false)];
+        trim_history(&mut h, 2, usize::MAX);
+        assert_eq!(h.iter().map(|s| s.code.as_str()).collect::<Vec<_>>(), ["p", "b", "c"]);
+        // Size: old versions go until the rest fits, but the newest always stays.
+        let mut h = vec![snap(&"x".repeat(60), false), snap(&"y".repeat(60), false), snap(&"z".repeat(60), false)];
+        trim_history(&mut h, 100, 130);
+        assert_eq!(h.len(), 2);
+        trim_history(&mut h, 100, 10);
+        assert_eq!(h.len(), 1);
+        assert!(h[0].code.starts_with('z'));
+        // Only pinned: nothing to drop.
+        let mut h = vec![snap(&"p".repeat(99), true)];
+        trim_history(&mut h, 0, 1);
+        assert_eq!(h.len(), 1);
+        trim_history(&mut Vec::new(), 0, 0);
+    }
+
+    #[test]
+    fn line_changes_count_added_and_removed() {
+        assert_eq!(line_changes("a\nb\nc", "a\nb\nc"), (0, 0));
+        assert_eq!(line_changes("a\nb", "a\nb\nc\nd"), (2, 0));
+        assert_eq!(line_changes("a\nb\nc", "a\nX"), (1, 2));
+        // A moved line or trailing spaces / CRLF are no change; repeats count.
+        assert_eq!(line_changes("a\nb", "b  \r\na"), (0, 0));
+        assert_eq!(line_changes("a", "a\na\na"), (2, 0));
+        assert_eq!(line_changes("", "Người"), (1, 0));
+    }
+
+    #[test]
+    fn dropped_files_that_open() {
+        for ok in ["a.mmd", "b.MERMAID", "c.md", "d.txt", "e.markdown"] {
+            assert!(is_mermaid_path(std::path::Path::new(ok)), "{ok}");
+        }
+        for no in ["a.png", "b", "c.mmd.exe", ".mmd"] {
+            assert!(!is_mermaid_path(std::path::Path::new(no)), "{no}");
+        }
     }
 }
