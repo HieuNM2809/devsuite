@@ -305,6 +305,8 @@ pub struct Linux {
     log_kind: LogKind,
     log_targets: [String; 3],
     log_lines: u32,
+    /// Journal and Docker logs: only the last this many minutes (0: all; one of `LOG_SINCE`).
+    log_since: u32,
     log_sudo: bool,
     log_follow: bool,
     log_filter: String,
@@ -396,6 +398,7 @@ impl Linux {
             log_kind: LogKind::File,
             log_targets: Default::default(),
             log_lines: 500,
+            log_since: 0,
             log_sudo: false,
             log_follow: false,
             log_filter: String::new(),
@@ -465,7 +468,7 @@ impl Linux {
 
     fn load_log(&mut self, ctx: &egui::Context) {
         let Some(id) = &self.selected else { return };
-        let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) else { return };
+        let Some(cmd) = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since) else { return };
         self.log_req = Some(backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": cmd, "sudo": self.log_sudo, "timeout": 30 })));
         self.log_at = Some(std::time::Instant::now());
     }
@@ -550,6 +553,21 @@ impl Linux {
             match r {
                 Ok(v) => {
                     self.hosts = v["hosts"].as_array().cloned().unwrap_or_default();
+                    // Removed elsewhere (another window, the hosts file edited): stop reading it
+                    // every few seconds under a blank page, and show the first server instead.
+                    if let Some(gone) = self.selected.clone().filter(|id| !self.hosts.iter().any(|h| h["id"] == id.as_str())) {
+                        self.reset_host_state();
+                        self.selected = None;
+                        self.overview = None;
+                        self.overview_req = None;
+                        self.overview_host = None;
+                        self.error = None;
+                        self.conn.remove(&gone);
+                        if self.cmd_req.is_none() {
+                            self.cmd_out = None;
+                            self.cmd_meta = None;
+                        }
+                    }
                     if self.selected.is_none() {
                         if let Some(id) = self.hosts.first().and_then(|h| h["id"].as_str()) {
                             self.selected = Some(id.to_string());
@@ -1365,25 +1383,41 @@ impl Linux {
         // BusyBox's ps has no CPU / memory columns.
         let basic = !self.procs.is_empty() && self.procs.iter().all(|x| x.cpu.is_none());
         let mut refresh = false;
+        let mut copy_tsv = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() * 0.45).clamp(140.0, 280.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(egui::Id::NULL.with("linux-pfilter")).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
             esc_clears(ui, &r, &mut self.pfilter);
             let (shown, total) = (rows.len(), self.procs.len());
-            ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
+            let count = ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
             // What the filtered processes use together (all php-fpm workers, one user's jobs…).
             if !q.is_empty() && !basic && !rows.is_empty() {
                 let (cpu, mem, rss) = proc_totals(&rows);
                 let text = format!("Σ CPU {cpu:.1}% · MEM {mem:.1}% · RSS {}", crate::onedrive::fmt_size(rss));
-                ui.label(RichText::new(&text).size(12.0).color(p.fg2)).on_hover_text(crate::i18n::t("Tổng của các tiến trình đang hiện (theo bộ lọc)"));
+                let why = crate::i18n::t("Tổng của các tiến trình đang hiện (theo bộ lọc)");
+                // A narrow pane keeps the refresh and copy buttons: the totals go on the count's hover.
+                if ui.available_width() >= 300.0 {
+                    ui.label(RichText::new(&text).size(12.0).color(p.fg2)).on_hover_text(why);
+                } else {
+                    count.on_hover_text(format!("{text}\n{why}"));
+                }
             }
             if self.procs_req.is_some() {
                 ui.add(egui::Spinner::new().size(12.0).color(p.accent));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới")).clicked();
+                refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked();
+                // The rows shown, in their order, to paste in a spreadsheet or a ticket.
+                let r = ui.add_enabled_ui(!rows.is_empty(), |ui| crate::kit::btn(ui, p, "copy", "")).inner;
+                if r.on_hover_text(crate::i18n::t("Sao chép bảng đang hiện (TSV, dán vào Excel)")).clicked() {
+                    copy_tsv = true;
+                }
             });
         });
+        if copy_tsv {
+            ctx.copy_text(procs_tsv(&rows));
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} tiến trình", rows.len())));
+        }
         if let Some(e) = &self.procs_err {
             ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
         }
@@ -1406,7 +1440,9 @@ impl Linux {
         let cols = proc_cols(ui.available_width() - 24.0, basic);
         let warn_c = warn(p);
         card(ui, p, |ui| {
-            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true);
+            // The table's own default stops at 800 px: on a tall window it fills the pane instead.
+            let avail = ui.available_height();
+            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).max_scroll_height((avail - 36.0).max(120.0));
             for c in &cols {
                 tb = tb.column(match c {
                     PCol::Pid => Column::exact(64.0),
@@ -1550,7 +1586,8 @@ impl Linux {
         let compact = ui.available_width() < 640.0;
         let (good_c, bad_c, warn_c) = (good(p), bad(p), warn(p));
         card(ui, p, |ui| {
-            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true);
+            let avail = ui.available_height();
+            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).max_scroll_height((avail - 36.0).max(120.0));
             tb = if wide { tb.column(Column::exact(230.0).clip(true)) } else { tb.column(Column::remainder().at_least(120.0).clip(true)) };
             tb = tb.column(Column::exact(80.0)).column(Column::exact(80.0));
             if wide {
@@ -1869,7 +1906,14 @@ impl Linux {
                         meta = if meta.is_empty() { m.host_name.clone() } else { format!("{meta} · {}", m.host_name) };
                     }
                     if !meta.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.fg3)).truncate());
+                        // A long server name must not push the run-again, copy and save buttons
+                        // and the filter (about 330 px) off the row.
+                        let room = (ui.available_width() - 330.0).max(40.0);
+                        let short = crate::kit::elide(ui, &meta, room, 12.0);
+                        let r = ui.label(RichText::new(&short).size(12.0).color(p.fg3));
+                        if short != meta {
+                            r.on_hover_text(&meta);
+                        }
                     }
                 }
                 let busy = self.cmd_req.is_some();
@@ -1900,8 +1944,9 @@ impl Linux {
                 crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kết quả"));
             }
             if save {
-                let host = self.cmd_meta.as_ref().map(|m| m.host_name.clone()).unwrap_or_default();
-                save_text(ctx, &save_name(&host, &self.cmd, "txt"), text);
+                // Named after the command shown, not what has been typed in the field since.
+                let (host, ran) = self.cmd_meta.as_ref().map(|m| (m.host_name.clone(), m.cmd.clone())).unwrap_or_else(|| (String::new(), self.cmd.clone()));
+                save_text(ctx, &save_name(&host, &ran, "txt"), text);
             }
             if filtered == Some("") {
                 ui.label(RichText::new(crate::i18n::t("Không có dòng nào khớp bộ lọc.")).size(12.5).color(p.fg2));
@@ -1986,6 +2031,26 @@ impl Linux {
                 }
             });
             ui.label(crate::i18n::t("dòng"));
+            // A time window: the journal and docker logs can filter by time, a file cannot.
+            let timed = self.log_kind != LogKind::File;
+            let before_since = self.log_since;
+            let label = LOG_SINCE.iter().find(|(m, _)| *m == self.log_since).map_or("", |(_, l)| crate::i18n::t(l));
+            let r = ui.add_enabled_ui(timed, |ui| {
+                egui::ComboBox::from_id_salt("linux-log-since").width(100.0).selected_text(if timed { label } else { crate::i18n::t("Mọi lúc") }).show_ui(ui, |ui| {
+                    for (m, l) in LOG_SINCE {
+                        ui.selectable_value(&mut self.log_since, m, crate::i18n::t(l));
+                    }
+                });
+            });
+            if timed {
+                r.response.on_hover_text(crate::i18n::t("Chỉ đọc nhật ký trong khoảng thời gian này"));
+            } else {
+                r.response.on_disabled_hover_text(crate::i18n::t("File log được đọc theo số dòng, không lọc theo thời gian"));
+            }
+            // A new window is read at once (when there is something to read).
+            if timed && self.log_since != before_since && log_cmd(self.log_kind, &self.log_targets[k], self.log_lines).is_some() {
+                go = true;
+            }
             ui.checkbox(&mut self.log_sudo, "sudo");
             ui.checkbox(&mut self.log_follow, crate::i18n::t("Theo dõi")).on_hover_text(crate::i18n::t("Đọc lại mỗi 3 giây"));
             let ready = log_cmd(self.log_kind, &self.log_targets[k], self.log_lines).is_some();
@@ -2033,11 +2098,16 @@ impl Linux {
                 pause |= ui.add_enabled_ui(has || self.log_paused, |ui| crate::kit::btn(ui, p, icon, "")).inner.on_hover_text(tip).clicked();
                 if self.log_paused {
                     let text = if self.log_pending.is_some() { crate::i18n::t("Đã tạm dừng · có dữ liệu mới") } else { crate::i18n::t("Đã tạm dừng") };
-                    ui.label(RichText::new(text).size(12.0).color(warn(p)));
+                    // Elided in a narrow pane rather than drawn over the filter on its left.
+                    let short = crate::kit::elide(ui, text, (ui.available_width() - 8.0).max(0.0), 12.0);
+                    let r = ui.label(RichText::new(&short).size(12.0).color(warn(p)));
+                    if short != text {
+                        r.on_hover_text(text);
+                    }
                 }
             });
         });
-        if let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) {
+        if let Some(cmd) = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since) {
             ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
         }
         if copy {
@@ -2847,7 +2917,18 @@ fn host_rows(hosts: &[Value], pinned: &[String], collapsed: &HashSet<String>, q:
         out.push(HostRow::Pinned(pins.len()));
         out.extend(pins.iter().map(|&i| HostRow::Host(i, true)));
     }
-    let rest: Vec<usize> = (0..hosts.len()).filter(|&i| !is_pinned(&hosts[i]) && host_matches(&hosts[i], q)).collect();
+    let mut rest: Vec<usize> = (0..hosts.len()).filter(|&i| !is_pinned(&hosts[i]) && host_matches(&hosts[i], q)).collect();
+    // A hand-edited hosts file can list a group's servers apart: keep each group together (in the
+    // order groups first appear), or it would get two headers. Servers without a group come
+    // first, as the backend sorts them: below a group, with no header, they would look in it.
+    let mut order: Vec<&str> = vec![""];
+    for &i in &rest {
+        let g = hosts[i]["group"].as_str().unwrap_or("");
+        if !order.contains(&g) {
+            order.push(g);
+        }
+    }
+    rest.sort_by_key(|&i| order.iter().position(|g| *g == hosts[i]["group"].as_str().unwrap_or("")));
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for &i in &rest {
         *counts.entry(hosts[i]["group"].as_str().unwrap_or("")).or_insert(0) += 1;
@@ -3099,16 +3180,31 @@ fn service_cmd(verb: &str, name: &str) -> String {
 /// The read-only command printing the last `n` lines of a log; None while a file or container
 /// name is missing. An empty unit reads the whole journal.
 fn log_cmd(kind: LogKind, target: &str, n: u32) -> Option<String> {
+    log_cmd_since(kind, target, n, 0)
+}
+
+/// [`log_cmd`] limited to the last `mins` minutes (0: no limit) for the journal and Docker; a
+/// file has no time to filter on and reads its last lines as before.
+fn log_cmd_since(kind: LogKind, target: &str, n: u32, mins: u32) -> Option<String> {
     let t = target.trim();
+    let since = |s: String| if mins == 0 { String::new() } else { s };
     match kind {
         LogKind::File if !t.is_empty() => Some(format!("tail -n {n} -- {}", sh_quote(t))),
-        LogKind::Journal if t.is_empty() => Some(format!("journalctl --no-pager -n {n}")),
-        LogKind::Journal => Some(format!("journalctl --no-pager -n {n} -u {}", sh_quote(t))),
+        LogKind::Journal => {
+            let since = since(format!(" --since '{mins} min ago'"));
+            match t {
+                "" => Some(format!("journalctl --no-pager -n {n}{since}")),
+                _ => Some(format!("journalctl --no-pager -n {n}{since} -u {}", sh_quote(t))),
+            }
+        }
         // docker logs writes the container's stderr to stderr: merge to keep the order.
-        LogKind::Docker if !t.is_empty() => Some(format!("docker logs --tail {n} -- {} 2>&1", sh_quote(t))),
+        LogKind::Docker if !t.is_empty() => Some(format!("docker logs{} --tail {n} -- {} 2>&1", since(format!(" --since {mins}m")), sh_quote(t))),
         _ => None,
     }
 }
+
+/// Time windows offered for the journal and Docker logs, in minutes (0: all).
+const LOG_SINCE: [(u32, &str); 5] = [(0, "Mọi lúc"), (15, "15 phút qua"), (60, "1 giờ qua"), (360, "6 giờ qua"), (1440, "24 giờ qua")];
 
 /// Choices under the target field: common log files, or this server's services / containers.
 fn log_suggestions(kind: LogKind, o: &Value) -> Vec<String> {
@@ -3536,6 +3632,19 @@ fn proc_totals(rows: &[&Proc]) -> (f32, f32, u64) {
     rows.iter().fold((0.0, 0.0, 0), |(c, m, r), x| (c + x.cpu.unwrap_or(0.0), m + x.mem.unwrap_or(0.0), r.saturating_add(x.rss.unwrap_or(0))))
 }
 
+/// `rows` as tab-separated text with a header line: CPU and memory with one decimal, RSS in KiB
+/// (as ps prints it), a missing value empty; tabs and line breaks inside a field become spaces.
+fn procs_tsv(rows: &[&Proc]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let num = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.1}"));
+    let mut out = String::from("PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n");
+    for x in rows {
+        let rss = x.rss.map_or(String::new(), |b| (b / 1024).to_string());
+        out += &format!("{}\t{}\t{}\t{}\t{rss}\t{}\t{}\n", x.pid, clean(&x.user), num(x.cpu), num(x.mem), clean(&x.time), clean(&x.cmd));
+    }
+    out
+}
+
 /// Sorts by `by`, ties by PID so rows do not jump between refreshes.
 fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
     v.sort_by(|a, b| {
@@ -3948,6 +4057,45 @@ mod tests {
         // A pin of a deleted server and a pin not matching the search are skipped.
         assert_eq!(host_rows(&hosts, &["gone".to_string()], &none, "web"), vec![Group("Dev".into(), 1, false), Host(3, false)]);
         assert!(host_rows(&hosts, &pins, &none, "zzz").is_empty());
+    }
+
+    #[test]
+    fn split_groups_get_one_header() {
+        use HostRow::*;
+        let hosts = vec![
+            json!({ "id": "a", "group": "Prod" }),
+            json!({ "id": "b", "group": "Dev" }),
+            json!({ "id": "c", "group": "Prod" }),
+            json!({ "id": "d", "group": "" }),
+            json!({ "id": "e", "group": "Dev" }),
+        ];
+        let none = HashSet::new();
+        // The ungrouped one first (no header), then each group once, in the order they appear.
+        assert_eq!(host_rows(&hosts, &[], &none, ""), vec![Host(3, false), Group("Prod".into(), 2, false), Host(0, false), Host(2, false), Group("Dev".into(), 2, false), Host(1, false), Host(4, false)]);
+        let folded: HashSet<String> = ["Prod".to_string()].into();
+        assert_eq!(host_rows(&hosts, &[], &folded, ""), vec![Host(3, false), Group("Prod".into(), 2, true), Group("Dev".into(), 2, false), Host(1, false), Host(4, false)]);
+    }
+
+    #[test]
+    fn processes_as_tsv() {
+        let a = Proc { pid: 7, user: "www".into(), cpu: Some(12.5), mem: Some(2.0), rss: Some(2048 * 1024), time: "01:02".into(), cmd: "php-fpm: pool\tweb".into() };
+        let b = Proc { pid: 9, user: "root".into(), cpu: None, mem: None, rss: None, time: String::new(), cmd: "init".into() };
+        assert_eq!(procs_tsv(&[&a, &b]), "PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n7\twww\t12.5\t2.0\t2048\t01:02\tphp-fpm: pool web\n9\troot\t\t\t\t\tinit\n");
+        assert_eq!(procs_tsv(&[]), "PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n");
+    }
+
+    #[test]
+    fn log_commands_in_a_time_window() {
+        assert_eq!(log_cmd_since(LogKind::Journal, "", 200, 60).as_deref(), Some("journalctl --no-pager -n 200 --since '60 min ago'"));
+        assert_eq!(log_cmd_since(LogKind::Journal, "nginx", 500, 15).as_deref(), Some("journalctl --no-pager -n 500 --since '15 min ago' -u 'nginx'"));
+        assert_eq!(log_cmd_since(LogKind::Docker, "web", 100, 1440).as_deref(), Some("docker logs --since 1440m --tail 100 -- 'web' 2>&1"));
+        // A file has no time to filter on; no window is the plain command.
+        assert_eq!(log_cmd_since(LogKind::File, "/var/log/syslog", 100, 60), log_cmd(LogKind::File, "/var/log/syslog", 100));
+        for k in [LogKind::File, LogKind::Journal, LogKind::Docker] {
+            assert_eq!(log_cmd_since(k, "x", 100, 0), log_cmd(k, "x", 100));
+        }
+        assert_eq!(log_cmd_since(LogKind::Docker, " ", 100, 60), None);
+        assert!(LOG_SINCE.iter().any(|(m, _)| *m == 0));
     }
 
     #[test]
