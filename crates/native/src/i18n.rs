@@ -8205,6 +8205,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã sao chép {} dòng lịch sử", "Copied {} history lines"),
             ("Thao tác khác", "More actions"),
             ("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ", "Ctrl+Alt+1…8 go to that tab, Ctrl+Alt+9 the last · Ctrl+mouse wheel changes the font size"),
+            ("Công suất", "Power"),
+            ("Mã lực cơ học (hp) = 745,7 W; mã lực mét (PS, CV) = 735,5 W.", "Mechanical horsepower (hp) = 745.7 W; metric horsepower (PS, CV) = 735.5 W."),
+            ("Milioát", "Milliwatt"),
+            ("Oát", "Watt"),
+            ("Kilôoát", "Kilowatt"),
+            ("Megaoát", "Megawatt"),
+            ("Mã lực (hp)", "Horsepower (hp)"),
+            ("Mã lực mét (PS, CV)", "Metric horsepower (PS, CV)"),
+            ("BTU/giờ", "BTU/hour"),
+            ("Kilocalo/giờ", "Kilocalorie/hour"),
+            ("Foot-pound/giây", "Foot-pound/second"),
+            ("Kết quả quá lớn để tính", "The result is too large to compute"),
         ])
     })
 }
