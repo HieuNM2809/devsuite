@@ -7983,6 +7983,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nhập URL của repository", "Enter the repository URL"),
             ("Thư mục đích không tồn tại", "The target folder does not exist"),
             ("Đã có một thư mục không trống trùng tên ở đó", "A non-empty folder with that name is already there"),
+            ("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng", "A table needs at least one column; click Close to drop the whole table"),
+            ("Cột không có giá trị nào trong các dòng đang hiện", "The column has no values in the shown rows"),
+            ("Đã sao chép danh sách IN gồm {} giá trị", "Copied an IN list of {} values"),
+            ("Sao chép thành danh sách SQL IN (…)", "Copy as SQL IN (…) list"),
+            ("Bảng chưa có dòng nào: bấm “Dòng” hoặc dán (Ctrl+V) để thêm", "The table has no rows yet: click “Row” or paste (Ctrl+V) to add some"),
         ])
     })
 }
