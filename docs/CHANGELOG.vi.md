@@ -2,6 +2,77 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 11 và phần còn lại của đợt 10
+
+Các thay đổi của đợt 11, cùng các thay đổi của đợt 10 chưa có ở mục kế tiếp. Số phiên bản chưa được nâng.
+
+### Bản native: khung ứng dụng
+- **Mới:** trên thanh bên, Ctrl+bấm mở công cụ ở nửa phải của chế độ chia đôi, Shift+bấm mở nó trong cửa sổ riêng. Nút lọc của khung thông báo hiện số thông báo theo loại. Danh sách sao lưu có nút mở thư mục sao lưu trong Explorer.
+- **Sửa:** Ctrl+số không còn chạy khi có AltGr (gõ `@` trong ô nhập từng chuyển công cụ). Thanh bên cuộn được khi cửa sổ thấp và tạm hiện kiểu Icon + chữ khi cửa sổ hẹp. Menu chuột phải của thông báo mở được. Khoá bị từ chối vì thiếu Windows Hello (ví dụ sau Remote Desktop) được kiểm tra lại, tối đa mỗi phút một lần, nên không cần khởi động lại; màn hình khoá cuộn được khi cửa sổ thấp. Liên kết, chữ mờ, cảnh báo và lỗi đạt độ tương phản 4.5:1 trên mọi nền; giao diện tự tạo được xếp sáng / tối theo màu chữ; file giao diện có BOM đọc được. Tên dài trong cây và tiêu đề mục được cắt bằng "…", thông báo vừa cửa sổ hẹp.
+- **Sửa (bảo mật):** bản sao lưu OneDrive bỏ cả mật khẩu trong connection string (`Password=`, `Pwd=`, kể cả giá trị trong nháy hoặc `{…}`), không chỉ mật khẩu trong URL.
+
+### Bản native: Tiện ích
+- **Mới:** kết quả tìm xếp theo độ khớp, gõ liền không dấu (`mahoa`) vẫn tìm ra; Ctrl+Shift+F tới ô tìm. Ghim trang bằng ngôi sao hoặc chuột phải; trang tổng quan có chip lọc theo nhóm và các trang đã ghim.
+
+### Bản native: Database và Elasticsearch
+- **Database, mới:** menu **Tab đã đóng gần đây** và nút **Mở lại tab vừa đóng**; **Sao chép giá trị dạng IN (…)** trong menu tiêu đề cột. Với Redis và MongoDB, lệnh ghi trên kết nối production hỏi trước, và Ctrl+Enter chạy lệnh tại con trỏ.
+- **Database, sửa (mất dữ liệu):** đóng tab khi còn ô đang gõ dở nay hỏi trước thay vì bỏ mất nó.
+- **Database, sửa:** trong MySQL `--` cần dấu cách phía sau mới là chú thích, nên `select 1--1; drop table t` không giấu được DROP; `E'…'` chỉ thoát `\` trên PostgreSQL; BULK INSERT, SHUTDOWN, RESTORE, INSTALL được tính là lệnh ghi. Chép `IN (…)` bỏ dòng đã đánh dấu xoá. Sau khi đóng tab, màn hình chính không nhảy sang tab đang ở cửa sổ riêng. Kế hoạch thực thi và thẻ chào vừa khung hẹp.
+- **Elasticsearch, mới:** đi qua document trong Discover bằng nút trước / sau hoặc ↑ / ↓; chép danh sách index dạng TSV.
+- **Elasticsearch, sửa:** thao tác hàng loạt trên nhiều index được gửi theo lô vừa giới hạn dòng request, thao tác mới xếp hàng chờ thay vì làm rơi request đang chạy, và index đang đóng được bỏ qua; xoá lịch sử console phải bấm hai lần. Header, Discover, Console và Manage xuống dòng khi cửa sổ hẹp; hộp thoại vừa cửa sổ; tên file xuất bỏ mọi ký tự Windows không nhận.
+
+### Bản native: API
+- **Mới:** nhập file xuất của Insomnia 10+ (YAML v5) và Hoppscotch. Bộ lọc JSONPath nhận lát cắt và hợp (`[1:3]`, `[::-1]`, `['a','b']`, `[0,2]`). Console có nút chép từng phần.
+- **Sửa:** body file của form-data và body nhị phân không còn mất đường dẫn khi xuất / nhập Postman. YAML: dấu nháy trong `don't` không còn che chú thích hay kéo danh sách tới cuối file. Tên header có dấu cách thừa được cắt gọn thay vì bị từ chối; body bị cắt ở 50 MB không còn kết thúc giữa một ký tự. Trang HTML không có `</head>` vẫn xem trước được. Lịch sử được che bí mật ngoài luồng giao diện. Thanh công cụ response xuống dòng khi cửa sổ hẹp.
+
+### Bản native: Code và Git
+- **Code, mới:** vùng **tìm trong vùng chọn** được tô nền và dịch theo khi sửa.
+- **Code, sửa:** vùng tìm không còn mang sang tab khác; chọn vùng mới rồi Ctrl+F chuyển vùng tìm sang đó. **Sửa (bảo mật):** liên kết trong xem trước không bao giờ đi theo đường dẫn `\\server`, nên không gửi thông tin đăng nhập Windows; liên kết `HTTPS://` viết hoa mở được.
+- **Git, mới:** **Commit & Push** (Ctrl+Shift+Enter), **Mở commit trên web** (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea), **Đến commit HEAD** (Ctrl+Shift+H), bản nháp commit message được giữ theo repository qua lần khởi động lại, hỗ trợ repository SHA-256.
+- **Git, sửa:** đồ thị hẹp bỏ dần cột thay vì vẽ đè; vị trí cuộn đồ thị giữ theo tab; câu hỏi đóng tab không còn nhảy sang repository khác; **Chạy lại** trong Review giữ dấu đã xem; lịch sử file / blame lỗi có nút thử lại; phím tắt không chạy khi đang mở hộp thoại; đường dẫn dài cắt từ đầu để giữ tên file.
+- **Trình gộp, mới:** Alt+5 tự gộp xung đột đang chọn, F8 tới dấu xung đột kế tiếp trong kết quả, mỗi bên tô các dòng nó đã đổi.
+- **Trình gộp, sửa (mất dữ liệu):** khối `<<<<<<<` không đóng được tính là chưa giải quyết, nên file không còn lưu và đánh dấu đã giải quyết khi còn dấu xung đột. Màu chữ hai bên dễ đọc trên nền sáng; bố cục hẹp xuống dòng.
+- **Git (backend), sửa:** stage hunk của file không phải UTF-8 (TCVN3, VNI, Windows-1252) giữ đúng từng byte; output của git có giới hạn; `rebase -i` không còn treo chờ trình soạn thảo.
+
+### Bản native: Terminal và Linux
+- **Terminal, mới:** Ctrl+Alt+1…8 tới tab, Ctrl+Alt+9 tab cuối; Ctrl+lăn chuột đổi cỡ chữ; **Số dòng cuộn lại (tab mới)** trong menu ⌄; đồng hồ của lệnh đang chạy nhảy theo giây.
+- **Terminal, sửa:** Shift+Delete gửi Delete thay vì Ctrl+X; lệnh dài kết thúc khi Terminal đang ẩn được báo ngay; tiêu đề shell kết thúc bằng `/` không còn cho tên tab trống. Cửa sổ hẹp: các nút gộp vào menu **Thao tác khác**, nút AI gộp thành một chip, hộp thoại vừa cửa sổ.
+- **Linux, mới:** giới hạn log journal / Docker theo thời gian (15 phút, 1 giờ, 6 giờ, 24 giờ qua); chép bảng tiến trình dạng TSV.
+- **Linux, sửa:** server cùng nhóm luôn nằm chung; server bị xoá ở nơi khác không còn bị đọc ngầm; output đã lưu mang tên đúng lệnh; bảng cao hết khung; mã màu ANSI bị bỏ khỏi log và output; chỗ khớp bộ lọc được tô; kiểm tra lệnh rủi ro bắt thêm lệnh sau `do` / `then` / `if` và ghi vào `/dev/vd*`, `xvd*`, `hd*`, `mmcblk*`. **Sửa (bảo mật, backend):** `known_hosts.json` hỏng không còn khiến mọi khoá được tin; mật khẩu sudo không bao giờ tới được lệnh đang chạy qua stdin; mật khẩu không bị lưu rỗng khi DPAPI lỗi.
+
+### Bản native: OneDrive, Mermaid, Lịch
+- **OneDrive, mới:** rê chuột lên cột ngày sửa để xem ngày giờ chính xác.
+- **OneDrive, sửa (mất dữ liệu):** **Luôn giữ trên máy này** / **Giải phóng dung lượng** cho thư mục từng đổi nhầm các mục trùng tên ở chỗ khác; nay chỉ áp dụng cho thư mục đó và mọi thứ bên trong. **Sửa:** tên dài trong kết quả tìm không còn che thư mục chứa nó; thời gian không rõ để trống thay vì 01/01/1970. Cài Arke ghi nguyên khối và giữ bản cũ khi cập nhật lỗi.
+- **Mermaid, sửa (mất dữ liệu):** lúc khởi động, sơ đồ mẫu không bao giờ bị tính là phần sửa, nên Ctrl+S không ghi nó đè lên file. **Sửa:** chuyển / nhân đôi dòng giữ kiểu xuống dòng CRLF; băng báo lỗi vừa khung hẹp.
+- **Lịch, sửa:** ngày âm lịch đã lưu xếp theo tháng và ngày âm lịch; danh sách các năm tới được chép kèm tiêu đề.
+
+### Bản native: Gõ Việt
+- **Mới:** hoàn tác khi xoá từ tắt (20 giây); bấm **Thêm** cho từ tắt đã có với nội dung khác phải bấm lần nữa mới thay; tìm từ tắt không dấu; thẻ trạng thái loại trừ ứng dụng vừa gõ bằng một lần bấm; bố cục một cột khi trang hẹp; tên tiến trình của bộ gõ khác được hiện ra.
+- **Sửa:** Backspace khi gõ chữ hoa hoặc khi đặt dấu kiểu cũ không còn làm từ đang gõ đứng lại. Unicode → VIQR → Unicode giữ `đ` giữa từ và dấu thanh thứ hai. Esc xoá ô tìm từ tắt và ô tìm ứng dụng. Cài đặt được ghi trễ 400 ms ngoài luồng giao diện, nên bảng từ tắt không còn giật khi gõ; mở trang không cài hook bàn phím khi tuỳ chọn chạy cùng DevSuite đang tắt.
+
+### Bản native: các trang Tiện ích
+- **JSON:** **Hiện trong ô soạn thảo** từ cây và kết quả truy vấn, **Làm lại**, xuất YAML trong phần sinh code, **Mở chuỗi JSON lồng**. Sửa: schema đệ quy kiểm tra được tài liệu sâu hơn 32 cấp; `minimum` / `maximum` so sánh chính xác; worker chết không bị chạy lại mỗi khung hình; Sửa JSON đổi dấu cách không ngắt, `\v`, `\f` thành dấu cách; thanh chia kéo được khi hẹp.
+- **Máy tính lập trình:** dòng **Dạng ký tự**, chép cả lịch sử, ô lọc lịch sử, dòng đang gõ và `ans` được giữ qua lần khởi động lại. Sửa: chép kết quả có đơn vị lấy giá trị đầy đủ; nút trong lịch sử không còn nhấp nháy; thanh tab cuộn khi hẹp; bảng giá trị không còn bị ép thành cột hẹp.
+- **Đổi đơn vị:** loại **Công suất**, nút đổi chiều trong ô đổi nhanh, Shift khi chép để kèm đơn vị. Sửa: Ctrl+Enter ghim được; kết quả tràn số báo lỗi thay vì "—"; dòng ghim vừa bố cục hẹp; ô đổi nhanh giữ đủ độ chính xác.
+- **Định dạng mã:** Alt+Z ngắt dòng, mở file UTF-16. Sửa: chú thích `--` cuối dòng của SQL giữ chỗ; mảng PostgreSQL; `CREATE FUNCTION f()` không bị tách; HTML ngắt dòng không đổi chữ; CSS rút gọn bỏ khai báo rỗng; số dòng và ký tự không còn đếm lại mỗi khung hình.
+- **Dữ liệu mẫu:** cột **Ghép từ cột**, ngày giờ dạng Unix (giây / mili giây). Sửa: tên cột trùng so không phân biệt hoa thường cả với chữ có dấu; mốc "đến" `HH:MM` tính trọn phút; thẻ cột hẹp không còn cắt nút.
+- **Màu sắc:** hoàn tác khi xoá bảng màu, màu đã lưu hoặc xoá hết (nút **Hoàn tác** và Ctrl+Z); dòng GLSL; nhập từ văn bản đọc `Color(0x…)`, `vec3()` / `vec4()`, `hsb()`. Sửa: lưu cả thay đổi ngay trước khi rời trang hoặc đóng ứng dụng; quét văn bản dán vào không còn chậm theo bình phương; nút bị tắt có lý do.
+- **Mã QR và Ảnh:** quét được ảnh SVG / SVGZ và PNG trong suốt. Sửa: phím tắt của trang Ảnh không chạy khi đang có câu hỏi ghi đè / thay ảnh.
+- **Markdown:** chuột phải vào tiêu đề trong mục lục để chép liên kết. **Sửa (bảo mật):** ảnh `file://server/…` không được tải, nên không gửi thông tin đăng nhập Windows. Sửa: mục lục thoát ký tự Markdown trong tiêu đề; liên kết `HTTPS://` viết hoa mở được.
+- **Bảng CSV:** **Ẩn các dòng có giá trị này**. Sửa: bộ lọc so sánh chính xác mã số dài hơn 18 chữ số; file quá lớn vẫn ở lại danh sách gần đây.
+- **Xem file log:** sửa: dòng khớp cuối đang ghi dở có dòng ngữ cảnh; nhãn *N dòng mới* đếm dòng khớp; Ctrl+End trên màn hình trống bật theo dõi; giờ không kèm ngày qua nửa đêm sang ngày mới.
+- **Mạng:** nút mở địa chỉ DNS trong máy tính CIDR. Sửa: `://` trong query không còn bị hiểu là scheme; ô DNS và ô cổng đọc `\` như `/`; nhãn dài trong thông báo bị cắt.
+- **Thời gian và Hẹn giờ:** một con số hiện theo cả bốn đơn vị (s / ms / µs / ns), bấm để chọn. Sửa: **Bây giờ** đọc sai đơn vị thành năm 1970; menu múi giờ giữ một dòng; số lượt của đếm ngược được đặt lại khi chạy lại.
+- **Xử lý văn bản và Ký tự Unicode:** sửa: so sánh lỏng và đếm từ coi NFC và NFD là một; từ NFD không mất dấu cuối; thẻ thống kê vừa thẻ hẹp; cụm zalgo lớn không còn làm đơ tab độ dài.
+- **Mã hoá & Hash:** sửa: hash hex gõ sai một ký tự không còn bị đọc như Base64; số ký tự trên tiêu đề ô được cắt trước các nút.
+- **So sánh văn bản:** sửa: Ctrl+Z sau khi đã hoàn tác bằng nút không còn làm lại lần chép thay đổi.
+- **Ghi chú, Đoạn mã, Tra cứu nhanh:** sửa: ghi chú tên *Con*, *Nul*… xuất được; thanh hoàn tác ở lại khi con trỏ trên nó; Tra cứu nhanh không còn thử lưu lại mãi khi việc lưu bị chặn.
+- **Biến môi trường và Giám sát hệ thống:** thời gian đã chạy trong hộp thoại dừng tiến trình. Sửa: sắp xếp theo cột đang ẩn trong view cổng đang nghe chuyển sang sắp theo cổng; bảng cổng và trạng thái thanh công cụ vừa khung hẹp.
+- **Tô màu cú pháp và palette:** sửa: Svelte / Vue / HTML nhiều `{` chưa đóng và dòng JS dài nhiều `/[` không còn chậm; dòng `#!` đầu file Rust (cargo script) là chú thích; đường dẫn Windows trong mô tả được tô khớp; nhóm bị cắt ở 50 mục ghi rõ số (`50 / 230`).
+
+### Đã kiểm tra những gì
+Mọi thay đổi đều được biên dịch thử trên nhánh của nó, và logic mới có unit test. Chưa phải mọi thay đổi giao diện trong mục này đều đã được thử trên ứng dụng đang chạy.
+
 ## Chưa phát hành: đợt 9 và đợt 10
 
 Các thay đổi trong đợt 9 và đợt 10 của bản native. Số phiên bản chưa được nâng.
