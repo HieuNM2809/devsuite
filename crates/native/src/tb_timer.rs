@@ -1366,6 +1366,7 @@ impl State {
                                 // A finished timer set to repeat starts its next round.
                                 if x.repeat && x.done {
                                     x.done = false;
+                                    x.rounds = 0;
                                     x.run = Run::default();
                                     x.run.start(Instant::now());
                                 }
@@ -1387,14 +1388,17 @@ impl State {
                         let bw: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
                         let group = ui.allocate_ui_with_layout(Vec2::new(bw, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
                             if x.done {
+                                // Both start over: the rounds of an earlier repeat are not carried on.
                                 if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
                                     x.run = Run::default();
                                     x.done = false;
+                                    x.rounds = 0;
                                     x.run.start(Instant::now());
                                 }
                                 if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
                                     x.run = Run::default();
                                     x.done = false;
+                                    x.rounds = 0;
                                 }
                             } else {
                                 let (icon, tip) = if x.run.running() { ("pause", t("Tạm dừng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
