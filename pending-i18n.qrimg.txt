@@ -1,0 +1,1 @@
+("Hỗ trợ PNG, JPEG, GIF, WebP, BMP, ICO và SVG.", "Supports PNG, JPEG, GIF, WebP, BMP, ICO and SVG."),
