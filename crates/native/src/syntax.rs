@@ -604,6 +604,8 @@ fn ident_byte(c: u8) -> bool {
 pub fn job(text: &str, lang: Lang, c: &Colors, font: &FontId) -> LayoutJob {
     let mut out = Out { sections: Vec::with_capacity(text.len() / 6 + 1), font, run: (0, c.plain) };
     if text.len() <= MAX_HIGHLIGHT {
+        GROUPS.with(|g| *g.borrow_mut() = Some(Groups { base: text.as_ptr() as usize, len: text.len(), walks: Vec::new() }));
+        let _clear = GroupsGuard;
         lex(lang, text, 0, c, &mut out);
     }
     out.push(text.len(), text.len(), c.plain);
@@ -724,9 +726,190 @@ const MAX_GROUP: usize = 4096;
 /// The `close` byte ending a group whose inside starts at `from` (nested groups, strings and
 /// `/* */` comments in `{…}` skipped), within `MAX_GROUP` bytes.
 fn group_end(b: &[u8], from: usize, multiline: bool, open: u8, close: u8) -> Option<usize> {
+    // Most groups close within a few bytes: the plain scan is quicker than the bookkeeping.
+    if let Some(r) = group_scan(b, from, multiline, open, close, 64) {
+        return Some(r);
+    }
+    let memo = GROUPS.with(|g| {
+        let mut g = g.borrow_mut();
+        let g = g.as_mut().filter(|g| g.base == b.as_ptr() as usize && b.len() <= g.len)?;
+        let k = match g.walks.iter().position(|w| (w.open, w.close, w.ml) == (open, close, multiline)) {
+            Some(k) => k,
+            None => {
+                g.walks.push(Walk::new(open, close, multiline));
+                g.walks.len() - 1
+            }
+        };
+        Some(g.walks[k].query(b, g.len, from, b.len().min(from.saturating_add(MAX_GROUP))))
+    });
+    match memo {
+        Some(r) => r,
+        None => group_scan(b, from, multiline, open, close, MAX_GROUP),
+    }
+}
+
+thread_local! {
+    /// The text `job` is coloring and the group walks done on it. The lexers pass it or a prefix
+    /// of it (`&t[..close]`) to `group_end`, which then reuses what earlier scans found.
+    static GROUPS: std::cell::RefCell<Option<Groups>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Groups {
+    /// Address and length of the text (the lexers' slices all start at its first byte).
+    base: usize,
+    len: usize,
+    walks: Vec<Walk>,
+}
+
+/// Clears `GROUPS` when `job` returns or unwinds.
+struct GroupsGuard;
+
+impl Drop for GroupsGuard {
+    fn drop(&mut self) {
+        GROUPS.with(|g| g.borrow_mut().take());
+    }
+}
+
+/// `group_scan` answered from shared walks. The scan from `from` reads the same tokens as the
+/// scan from any earlier start that passed `from` (only the depth differs), so the groups still
+/// open on a walk are answered by carrying the walk on, and closed or line-cut groups are facts
+/// kept for later. Without it, Svelte / Vue / HTML text full of unclosed `{` or `{{"` scanned up
+/// to `MAX_GROUP` bytes at every brace (~2 µs per byte). Answers are those of `group_scan`.
+struct Walk {
+    open: u8,
+    close: u8,
+    ml: bool,
+    /// A few walks at once: in `{"{"{"` every other `{` lies inside a string of the other walk.
+    cursors: Vec<Cursor>,
+    tick: u64,
+    /// Group start -> its `close`.
+    closed: std::collections::HashMap<usize, usize>,
+    /// Group starts whose scan ends at a line break (single-line groups).
+    cut: std::collections::HashSet<usize>,
+    /// No `*/` starts in `a..b`, and the first one at or after any of `a..=b` is at `b`: each
+    /// walk looked for the end of the same unclosed `/*` again (`{/*{/*…`).
+    no_pair: (usize, usize),
+    pair: Option<(usize, usize)>,
+}
+
+struct Cursor {
+    /// The next token to read.
+    pos: usize,
+    /// Where to resume the string or comment at `pos`, cut at a previous limit.
+    skip: Option<usize>,
+    /// Starts of the groups open on the walk, outermost first.
+    stack: Vec<usize>,
+    used: u64,
+}
+
+impl Walk {
+    fn new(open: u8, close: u8, ml: bool) -> Self {
+        Walk { open, close, ml, cursors: Vec::new(), tick: 0, closed: Default::default(), cut: Default::default(), no_pair: (0, 0), pair: None }
+    }
+
+    /// The first `*/` at or after `st` that ends before `lim`.
+    fn comment_close(&mut self, b: &[u8], st: usize, lim: usize) -> Option<usize> {
+        if let Some((a, k)) = self.pair {
+            if a <= st && st <= k {
+                return (k + 1 < lim).then_some(k);
+            }
+        }
+        let (a, e) = self.no_pair;
+        let (lo, from) = if a <= st && st < e { (a, e) } else { (st, st) };
+        match b[from.min(lim)..lim].windows(2).position(|w| w == b"*/") {
+            Some(p) => {
+                self.pair = Some((lo, from + p));
+                Some(from + p)
+            }
+            None => {
+                self.no_pair = (lo, from.max(lim.saturating_sub(1)));
+                None
+            }
+        }
+    }
+
+    /// `group_scan(b, from, …)` where `limit = min(b.len(), from + max)`; `b` is a prefix of the
+    /// walked text, `n` its full length (only bytes before `limit` are read).
+    fn query(&mut self, b: &[u8], n: usize, from: usize, limit: usize) -> Option<usize> {
+        if let Some(&r) = self.closed.get(&from) {
+            return (r < limit).then_some(r);
+        }
+        if self.cut.contains(&from) {
+            return None;
+        }
+        self.tick += 1;
+        let k = match self.cursors.iter().position(|c| c.stack.binary_search(&from).is_ok()) {
+            Some(k) => k,
+            None => {
+                let fresh = Cursor { pos: from, skip: None, stack: vec![from], used: 0 };
+                if self.cursors.len() < 4 {
+                    self.cursors.push(fresh);
+                    self.cursors.len() - 1
+                } else {
+                    let k = (0..self.cursors.len()).min_by_key(|&k| self.cursors[k].used).unwrap_or(0);
+                    self.cursors[k] = fresh;
+                    k
+                }
+            }
+        };
+        let (open, close, ml) = (self.open, self.close, self.ml);
+        let mut cur = std::mem::replace(&mut self.cursors[k], Cursor { pos: 0, skip: None, stack: Vec::new(), used: 0 });
+        cur.used = self.tick;
+        let lim = limit.min(b.len());
+        while cur.pos < lim && !cur.stack.is_empty() {
+            let j = cur.pos;
+            let x = b[j];
+            if x == open {
+                cur.stack.push(j + 1);
+                cur.pos = j + 1;
+            } else if x == close {
+                let s = cur.stack.pop().unwrap_or(from);
+                self.closed.insert(s, j);
+                cur.pos = j + 1;
+                if s == from {
+                    break;
+                }
+            } else if x == b'\n' && !ml {
+                self.cut.extend(cur.stack.drain(..));
+                cur.pos = j + 1;
+            } else if x == b'/' && open == b'{' && j + 1 >= lim && lim < n {
+                // Whether a `/*` starts here is not known yet; any answer lies past `limit`.
+                break;
+            } else if x == b'/' && open == b'{' && j + 1 < lim && b[j + 1] == b'*' {
+                let st = cur.skip.take().unwrap_or(j + 2);
+                match self.comment_close(b, st, lim) {
+                    Some(k) => cur.pos = k + 2,
+                    None if lim >= n => cur.pos = n,
+                    None => {
+                        cur.skip = Some(st.max(lim - 1));
+                        break;
+                    }
+                }
+            } else if matches!(x, b'"' | b'\'' | b'`') {
+                let mut k = cur.skip.take().unwrap_or(j + 1);
+                while k < lim && b[k] != x && (b[k] != b'\n' || x == b'`') {
+                    k += if b[k] == b'\\' { 2 } else { 1 };
+                }
+                if k < lim || lim >= n {
+                    cur.pos = k + 1;
+                } else {
+                    cur.skip = Some(k);
+                    break;
+                }
+            } else {
+                cur.pos = j + 1;
+            }
+        }
+        self.cursors[k] = cur;
+        self.closed.get(&from).copied().filter(|&r| r < limit)
+    }
+}
+
+/// `group_end` without the shared walk, looking at most `max` bytes ahead.
+fn group_scan(b: &[u8], from: usize, multiline: bool, open: u8, close: u8, max: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = from;
-    let n = b.len().min(from.saturating_add(MAX_GROUP));
+    let n = b.len().min(from.saturating_add(max));
     while j < n {
         match b[j] {
             x if x == open => depth += 1,
@@ -985,12 +1168,30 @@ fn regex_start(b: &[u8], start: usize, i: usize) -> bool {
     false
 }
 
-fn regex_end(b: &[u8], i: usize) -> Option<usize> {
+/// Where regex scans found no closing `/`. A scan is a walk over (position, inside `[…]`) states,
+/// so one that reaches a state a failed scan went through fails too: a long line of `/[` (each
+/// `/` a regex start whose class never closes) was rescanned to the line end from every `/`.
+struct RegexFails {
+    /// Offset of `bits[0]`.
+    from: usize,
+    /// Bit 1: failed from this position outside a class; bit 2: inside one.
+    bits: Vec<u8>,
+    seen: Vec<(usize, u8)>,
+}
+
+fn regex_end(b: &[u8], i: usize, fails: &mut Option<RegexFails>) -> Option<usize> {
+    let f = fails.get_or_insert_with(|| RegexFails { from: i, bits: vec![0; b.len() - i], seen: Vec::new() });
+    f.seen.clear();
     let mut class = false;
     let mut j = i + 1;
     while j < b.len() {
+        let bit = 1 + class as u8;
+        if f.bits[j - f.from] & bit != 0 {
+            break;
+        }
+        f.seen.push((j, bit));
         match b[j] {
-            b'\n' => return None,
+            b'\n' => break,
             b'\\' => j += 1,
             b'[' => class = true,
             b']' => class = false,
@@ -1005,6 +1206,9 @@ fn regex_end(b: &[u8], i: usize) -> Option<usize> {
         }
         j += 1;
     }
+    for &(k, bit) in &f.seen {
+        f.bits[k - f.from] |= bit;
+    }
     None
 }
 
@@ -1015,6 +1219,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
     // A here-document word seen on this line: its body starts on the next one.
     let mut heredoc: Option<(usize, usize)> = None;
     let mut def_next = false;
+    let mut regex_fails = None;
     while i < n {
         let ch = b[i];
         if ch == b'\n' {
@@ -1081,7 +1286,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             continue;
         }
         if s.regex && ch == b'/' && regex_start(b, start, i) {
-            if let Some(end) = regex_end(b, i) {
+            if let Some(end) = regex_end(b, i, &mut regex_fails) {
                 o.push(i, end, c.regex);
                 i = end;
                 continue;
@@ -1276,7 +1481,15 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 }
             }
             // Rust attributes `#[…]` / `#![…]`, nested brackets included.
-            if s.hash == Hash::Attr && matches!(b.get(i + 1), Some(b'[' | b'!')) {
+            // A `#!/usr/bin/env -S cargo +nightly -Zscript` first line (cargo script) is a comment:
+            // taken for `#![`, it colored the code up to the first `]` as an attribute.
+            if s.hash == Hash::Attr && i == 0 && b.get(1) == Some(&b'!') && b.get(2) != Some(&b'[') {
+                let end = line_end(b, i);
+                o.push(i, end, c.comment);
+                i = end;
+                continue;
+            }
+            if s.hash == Hash::Attr && (b.get(i + 1) == Some(&b'[') || b[i + 1..].starts_with(b"![")) {
                 let mut depth = 0i32;
                 let mut k = i + 1;
                 let end = loop {
@@ -2440,23 +2653,45 @@ fn csv(t: &str, start: usize, sep: Option<u8>, c: &Colors, o: &mut Out) {
 /// A cached highlighted layout: rebuilt only when the text, theme or font changes.
 #[derive(Default)]
 pub struct Cache {
+    /// Hash of everything but the text, which is compared with the cached job's own copy.
     key: u64,
+    /// The caller's edit counter, from `get_versioned`.
+    version: Option<u64>,
     job: Option<LayoutJob>,
 }
 
 impl Cache {
-    pub fn get(&mut self, text: &str, lang: Lang, dark: bool, fg: Color32, font: &FontId) -> LayoutJob {
+    fn key(lang: Lang, dark: bool, fg: Color32, font: &FontId) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
         // The family too: a switch between monospace and proportional at one size kept the old font.
         (lang as u8, dark, fg.to_array(), font.size.to_bits(), &font.family).hash(&mut h);
-        let key = h.finish();
-        if self.key != key || self.job.is_none() {
+        h.finish()
+    }
+
+    pub fn get(&mut self, text: &str, lang: Lang, dark: bool, fg: Color32, font: &FontId) -> LayoutJob {
+        // Comparing with the cached copy is a memcmp: hashing the whole text every frame was the
+        // main cost on a 20 MB text.
+        let key = Self::key(lang, dark, fg, font);
+        if self.key != key || !self.job.as_ref().is_some_and(|j| j.text == text) {
             self.job = Some(job(text, lang, &Colors::new(dark, fg), font));
             self.key = key;
         }
-        self.job.clone().unwrap()
+        self.version = None;
+        self.job.clone().unwrap_or_default()
+    }
+
+    /// `get` for callers that count their edits: the same `version` (and length) means the same
+    /// text, so it is not even compared. A new version is checked against the cached text.
+    #[allow(dead_code)]
+    pub fn get_versioned(&mut self, version: u64, text: &str, lang: Lang, dark: bool, fg: Color32, font: &FontId) -> LayoutJob {
+        let same = self.version == Some(version) && self.key == Self::key(lang, dark, fg, font) && self.job.as_ref().is_some_and(|j| j.text.len() == text.len());
+        if !same {
+            let job = self.get(text, lang, dark, fg, font);
+            self.version = Some(version);
+            return job;
+        }
+        self.job.clone().unwrap_or_default()
     }
 }
 
@@ -3481,6 +3716,57 @@ mod tests {
         assert_eq!(group_end(b"{ /* never closed", 1, true, b'{', b'}'), None);
     }
 
+    /// The shared walk gives exactly `group_scan`'s answers: random texts over the bytes that
+    /// matter, starts in increasing order (as the lexers ask) and random prefixes, a tiny bound.
+    #[test]
+    fn group_walk_answers_like_a_scan() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let alphabet = b"{}()\"'`\\/*\nx";
+        for round in 0..3000 {
+            let len = 1 + rnd(60);
+            let text: Vec<u8> = (0..len).map(|_| alphabet[rnd(alphabet.len())]).collect();
+            let max = 1 + rnd(12);
+            let (open, close) = if round % 2 == 0 { (b'{', b'}') } else { (b'(', b')') };
+            let ml = rnd(2) == 0;
+            let mut w = Walk::new(open, close, ml);
+            let mut from = 0;
+            while from <= len {
+                let l = from + rnd(len + 1 - from);
+                let b = &text[..l];
+                let want = group_scan(b, from, ml, open, close, max);
+                let got = w.query(b, len, from, l.min(from + max));
+                assert_eq!(got, want, "{:?} from {from} len {l} max {max} ml {ml}", String::from_utf8_lossy(&text));
+                from += rnd(3);
+                if rnd(4) == 0 {
+                    from += 1;
+                }
+            }
+        }
+    }
+
+    /// A long line of `/[` (regex starts whose class never closes) and markup full of unclosed
+    /// `{` / `{{"` were rescanned from every byte: seconds on 200 KB.
+    #[test]
+    fn unclosed_regexes_and_braces_stay_linear() {
+        for (tok, l) in [("/[", Lang::JavaScript), ("(/[", Lang::TypeScript), ("{{\"", Lang::Vue), ("{\"", Lang::Svelte), ("{", Lang::Html), ("{{", Lang::Svelte), ("`${", Lang::JavaScript), ("f\"{", Lang::Python)] {
+            let src = tok.repeat(200_000 / tok.len());
+            let t = std::time::Instant::now();
+            assert_covers(&src, l);
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{l:?} {tok:?}: {:?}", t.elapsed());
+        }
+        let c = cs();
+        assert_eq!(color("x = /[/]/g; y = /a\\/b/;", Lang::JavaScript, "/[/]/g"), c.regex);
+        assert_eq!(color("x = /a\\/b/; z", Lang::JavaScript, "/a"), c.regex);
+        assert_eq!(color("<p>{{ a }} {{ \"b\" }}</p>", Lang::Vue, "a }}"), c.plain);
+        assert_eq!(color("<p>{{ a }} {{ \"b\" }}</p>", Lang::Vue, "\"b\""), c.string);
+    }
+
     #[test]
     fn html_entities_need_their_semicolon() {
         let c = cs();
@@ -3589,5 +3875,32 @@ mod tests {
         let a = cache.get("x", Lang::Plain, true, FG, &FontId::monospace(12.0));
         let b = cache.get("x", Lang::Plain, true, FG, &FontId::proportional(12.0));
         assert_ne!(a.sections[0].format.font_id, b.sections[0].format.font_id);
+    }
+
+    #[test]
+    fn rust_script_shebang_is_a_comment() {
+        let c = cs();
+        let src = "#!/usr/bin/env -S cargo +nightly -Zscript\nfn main() { let v = [1]; }\n#![allow(x)]\n";
+        assert_eq!(color(src, Lang::Rust, "cargo"), c.comment);
+        assert_eq!(color(src, Lang::Rust, "fn"), c.kw);
+        assert_eq!(color(src, Lang::Rust, "#![allow"), c.typ);
+        assert_eq!(color("#![no_std]\nfn x() {}", Lang::Rust, "no_std"), c.typ);
+    }
+
+    #[test]
+    fn cache_rebuilds_on_text_and_version_changes() {
+        let f = FontId::monospace(12.0);
+        let mut cache = Cache::default();
+        assert_eq!(cache.get("let", Lang::Rust, true, FG, &f).sections[0].format.color, cs().kw);
+        // Same length, other text: compared, so rebuilt.
+        assert_eq!(cache.get("abc", Lang::Rust, true, FG, &f).sections[0].format.color, FG);
+        assert_eq!(cache.get("abc", Lang::Rust, true, FG, &f).text, "abc");
+        assert_eq!(cache.get_versioned(1, "fn", Lang::Rust, true, FG, &f).text, "fn");
+        assert_eq!(cache.get_versioned(2, "x y", Lang::Rust, true, FG, &f).text, "x y");
+        // Same version and length: trusted.
+        assert_eq!(cache.get_versioned(2, "x y", Lang::Rust, true, FG, &f).text, "x y");
+        // A theme change rebuilds even at the same version.
+        assert_eq!(cache.get_versioned(2, "x y", Lang::Rust, false, FG, &f).sections[0].format.color, FG);
+        assert_eq!(cache.get_versioned(3, "let", Lang::Rust, false, FG, &f).sections[0].format.color, Colors::new(false, FG).kw);
     }
 }
