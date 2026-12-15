@@ -787,7 +787,14 @@ pub fn repair(src: &str, ind: Indent) -> Result<(String, Vec<Fix>), ParseError> 
         }
         match c {
             _ if c.is_whitespace() => {
-                out.push(c);
+                // JSON only allows these four; a no-break space (text copied from a web page),
+                // \v or \f between tokens becomes a plain space.
+                if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                    out.push(c);
+                } else {
+                    out.push(' ');
+                    note(Fix::Strays, &mut fixes);
+                }
                 i += 1;
             }
             '/' if cs.get(i + 1) == Some(&'/') => {
@@ -1885,10 +1892,10 @@ impl<'a> Checker<'a> {
     }
 
     /// The number of errors `v` gives against `s` (for anyOf / oneOf / not), without keeping them.
-    fn count(&mut self, v: &Value, s: &'a Value, depth: usize) -> usize {
+    fn count(&mut self, v: &Value, s: &'a Value, depth: usize, hops: usize) -> usize {
         let (out, total, cap) = (std::mem::take(&mut self.out), self.total, self.cap);
         self.cap = 0;
-        self.check(v, s, &mut String::new(), &mut Vec::new(), depth);
+        self.check(v, s, &mut String::new(), &mut Vec::new(), depth, hops);
         let n = self.total - total;
         self.out = out;
         self.total = total;
@@ -1896,8 +1903,13 @@ impl<'a> Checker<'a> {
         n
     }
 
-    fn check(&mut self, v: &Value, s: &'a Value, path: &mut String, steps: &mut Vec<u32>, depth: usize) {
-        if depth > 64 {
+    /// `depth` counts every nested check (bounds the stack); `hops` only those on the same value
+    /// ($ref, allOf, anyOf…), reset when a child of the value is checked. A recursive schema
+    /// (`{"properties": {"c": {"$ref": "#"}}}`) thus checks a deep document, while a `$ref`
+    /// loop that never moves into the document stops quickly (and anyOf over it cannot branch
+    /// for long).
+    fn check(&mut self, v: &Value, s: &'a Value, path: &mut String, steps: &mut Vec<u32>, depth: usize, hops: usize) {
+        if depth > 1200 || hops > 16 {
             self.push(path, steps, t("Schema lồng quá sâu (vòng lặp $ref?)").to_string());
             return;
         }
@@ -1909,7 +1921,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(Value::Str(r)) = sget(s, "$ref") {
             match self.deref(r) {
-                Some(target) => self.check(v, target, path, steps, depth + 1),
+                Some(target) => self.check(v, target, path, steps, depth + 1, hops + 1),
                 None => self.push(path, steps, tf(format!("Không tìm thấy $ref “{}” (chỉ hỗ trợ tham chiếu trong cùng schema)", r))),
             }
         }
@@ -2013,13 +2025,13 @@ impl<'a> Checker<'a> {
                         let len = path.len();
                         let _ = write!(path, "[{i}]");
                         steps.push(i as u32);
-                        self.check(x, sub, path, steps, depth + 1);
+                        self.check(x, sub, path, steps, depth + 1, 0);
                         steps.pop();
                         path.truncate(len);
                     }
                 }
                 if let Some(c) = sget(s, "contains") {
-                    if !a.iter().any(|x| self.count(x, c, depth + 1) == 0) {
+                    if !a.iter().any(|x| self.count(x, c, depth + 1, 0) == 0) {
                         self.push(path, steps, t("Không phần tử nào thoả “contains”").to_string());
                     }
                 }
@@ -2057,19 +2069,19 @@ impl<'a> Checker<'a> {
                     let mut known = false;
                     if let Some((_, sub)) = props.iter().find(|(pk, _)| pk == k) {
                         known = true;
-                        self.check(x, sub, path, steps, depth + 1);
+                        self.check(x, sub, path, steps, depth + 1, 0);
                     }
                     for (pat, sub) in &pats {
                         let re = self.res.entry((*pat).clone()).or_insert_with(|| regex::Regex::new(pat).ok()).clone();
                         if re.is_some_and(|re| re.is_match(k)) {
                             known = true;
-                            self.check(x, sub, path, steps, depth + 1);
+                            self.check(x, sub, path, steps, depth + 1, 0);
                         }
                     }
                     if !known {
                         match extra {
                             Some(Value::Bool(false)) => self.push(path, steps, tf(format!("Khoá “{}” không được phép (additionalProperties: false)", k))),
-                            Some(sub @ Value::Obj(_)) => self.check(x, sub, path, steps, depth + 1),
+                            Some(sub @ Value::Obj(_)) => self.check(x, sub, path, steps, depth + 1, 0),
                             _ => {}
                         }
                     }
@@ -2082,22 +2094,22 @@ impl<'a> Checker<'a> {
         // Combinators.
         if let Some(Value::Arr(all)) = sget(s, "allOf") {
             for sub in all {
-                self.check(v, sub, path, steps, depth + 1);
+                self.check(v, sub, path, steps, depth + 1, hops + 1);
             }
         }
         if let Some(Value::Arr(any)) = sget(s, "anyOf") {
-            if !any.is_empty() && !any.iter().any(|sub| self.count(v, sub, depth + 1) == 0) {
+            if !any.is_empty() && !any.iter().any(|sub| self.count(v, sub, depth + 1, hops + 1) == 0) {
                 self.push(path, steps, tf(format!("Không khớp schema nào trong anyOf ({} lựa chọn)", any.len())));
             }
         }
         if let Some(Value::Arr(one)) = sget(s, "oneOf") {
-            let ok = one.iter().filter(|sub| self.count(v, sub, depth + 1) == 0).count();
+            let ok = one.iter().filter(|sub| self.count(v, sub, depth + 1, hops + 1) == 0).count();
             if ok != 1 {
                 self.push(path, steps, tf(format!("Khớp {} schema trong oneOf, cần đúng 1", ok)));
             }
         }
         if let Some(sub) = sget(s, "not") {
-            if self.count(v, sub, depth + 1) == 0 {
+            if self.count(v, sub, depth + 1, hops + 1) == 0 {
                 self.push(path, steps, t("Khớp schema trong “not”").to_string());
             }
         }
@@ -2114,7 +2126,7 @@ pub fn validate_schema(doc: &Value, schema: &Value, cap: usize) -> Result<(Vec<S
         return Err(t("Schema phải là một đối tượng JSON (hoặc true / false)").to_string());
     }
     let mut c = Checker { root: schema, out: Vec::new(), total: 0, cap, res: std::collections::HashMap::new() };
-    c.check(doc, schema, &mut String::from("$"), &mut Vec::new(), 0);
+    c.check(doc, schema, &mut String::from("$"), &mut Vec::new(), 0, 0);
     Ok((c.out, c.total))
 }
 
@@ -2977,6 +2989,8 @@ pub enum Lang {
     Go,
     /// JSON Schema (draft 2020-12).
     Schema,
+    /// The document itself as YAML.
+    Yaml,
 }
 
 /// Go initialisms written in capitals ("userId" → "UserID").
@@ -3178,7 +3192,7 @@ impl Gen {
                 }
                 body.push('}');
             }
-            Lang::Go | Lang::Schema => {
+            Lang::Go | Lang::Schema | Lang::Yaml => {
                 let mut rows: Vec<(String, String, String)> = vec![];
                 let mut used: Vec<String> = vec![];
                 for (k, t, opt) in fields {
@@ -3261,6 +3275,9 @@ fn is_ts_ident(k: &str) -> bool {
 /// TypeScript interfaces or Rust serde structs for the value's shape. Array items are merged:
 /// keys missing in some items become optional, null makes a type nullable.
 pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
+    if lang == Lang::Yaml {
+        return to_yaml(v);
+    }
     let root = if root.trim().is_empty() { "Root".to_string() } else { pascal(root) };
     let ty = infer(v);
     if lang == Lang::Schema {
@@ -3302,7 +3319,7 @@ pub fn codegen(v: &Value, lang: Lang, root: &str) -> String {
                     };
                     format!("pub type {root} = {inner};")
                 }
-                Lang::Go | Lang::Schema => {
+                Lang::Go | Lang::Schema | Lang::Yaml => {
                     let inner = match &ty.k {
                         K::Arr(e) => format!("[]{}", g.go(e, &item_hint)),
                         _ => g.go(&ty, &item_hint),
@@ -3350,6 +3367,138 @@ fn schema_of(t: &Ty) -> Value {
         }
     }
     Value::Obj(o)
+}
+
+// ---------- YAML ----------
+
+/// Whether a string can be written as a plain YAML scalar: it starts with a letter or `_`, holds
+/// only letters, digits, spaces and `_ - . / ( ) @ +`, does not end with a space and is not a word
+/// YAML (1.1 or 1.2) reads as a boolean or null. Anything else is quoted.
+fn yaml_plain(s: &str) -> bool {
+    let ok_char = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/' | '(' | ')' | '@' | '+');
+    let reserved = ["true", "false", "yes", "no", "on", "off", "y", "n", "null"];
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_') && !s.ends_with(' ') && s.chars().all(ok_char) && !reserved.iter().any(|r| r.eq_ignore_ascii_case(s))
+}
+
+/// A YAML double-quoted scalar: JSON-style escapes, and \u for what YAML may not hold raw
+/// (control chars, DEL and the C1 range, U+FFFE / U+FFFF).
+fn yaml_quote(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) || matches!(c, '\u{fffe}' | '\u{ffff}') => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn yaml_scalar(out: &mut String, v: &Value) {
+    match v {
+        Value::Str(s) if yaml_plain(s) => out.push_str(s),
+        Value::Str(s) => yaml_quote(out, s),
+        Value::Arr(_) => out.push_str("[]"),
+        Value::Obj(_) => out.push_str("{}"),
+        _ => write_val(out, v, Indent::Min, 0),
+    }
+}
+
+/// A non-empty container as YAML lines at `ind` spaces; with `inline_first` the first line goes
+/// right after what is already written (the "- " of a list item).
+fn yaml_block(out: &mut String, v: &Value, ind: usize, inline_first: bool) {
+    let open = |x: &Value| matches!(x, Value::Arr(a) if !a.is_empty()) || matches!(x, Value::Obj(o) if !o.is_empty());
+    let lead = |out: &mut String, i: usize| {
+        if i > 0 || !inline_first {
+            for _ in 0..ind {
+                out.push(' ');
+            }
+        }
+    };
+    match v {
+        Value::Arr(a) => {
+            for (i, x) in a.iter().enumerate() {
+                lead(out, i);
+                out.push_str("- ");
+                if open(x) {
+                    yaml_block(out, x, ind + 2, true);
+                } else {
+                    yaml_scalar(out, x);
+                    out.push('\n');
+                }
+            }
+        }
+        Value::Obj(o) => {
+            for (i, (k, x)) in o.iter().enumerate() {
+                lead(out, i);
+                if yaml_plain(k) {
+                    out.push_str(k);
+                } else {
+                    yaml_quote(out, k);
+                }
+                out.push(':');
+                if open(x) {
+                    out.push('\n');
+                    yaml_block(out, x, ind + 2, false);
+                } else {
+                    out.push(' ');
+                    yaml_scalar(out, x);
+                    out.push('\n');
+                }
+            }
+        }
+        _ => {
+            yaml_scalar(out, v);
+            out.push('\n');
+        }
+    }
+}
+
+/// The value as block-style YAML (keys in their order, numbers as written, strings quoted only
+/// when a plain scalar would read as something else).
+pub fn to_yaml(v: &Value) -> String {
+    let mut out = String::new();
+    yaml_block(&mut out, v, 0, false);
+    if out.is_empty() {
+        // An empty array or object.
+        yaml_scalar(&mut out, v);
+        out.push('\n');
+    }
+    out
+}
+
+// ---------- nested JSON strings ----------
+
+/// Strings whose text is a JSON object or array (a payload logged as text: `"{\"a\":1}"`)
+/// replaced by the parsed value, all the way down (inside what was parsed too). A string is
+/// left as it is when expanding it would nest deeper than MAX_DEPTH. Returns how many strings
+/// were replaced.
+pub fn expand_json_strings(v: &mut Value) -> usize {
+    fn walk(v: &mut Value, depth: usize) -> usize {
+        match v {
+            Value::Str(s) => {
+                let t = s.trim();
+                let looks = (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
+                let Some(mut inner) = looks.then(|| parse(t).ok()).flatten() else { return 0 };
+                let n = 1 + walk(&mut inner, depth);
+                if depth + stats(&inner).depth > MAX_DEPTH {
+                    return 0;
+                }
+                *v = inner;
+                n
+            }
+            Value::Arr(a) => a.iter_mut().map(|x| walk(x, depth + 1)).sum(),
+            Value::Obj(o) => o.iter_mut().map(|(_, x)| walk(x, depth + 1)).sum(),
+            _ => 0,
+        }
+    }
+    walk(v, 0)
 }
 
 // ---------- stats ----------
@@ -3527,11 +3676,14 @@ fn spawn<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> T + Send + 
 struct Bg<K, T> {
     done: Option<(K, T)>,
     pending: Option<(K, mpsc::Receiver<T>)>,
+    /// A key whose worker died without a result (a panic): not started again, or a job that
+    /// always fails would be respawned on every frame.
+    failed: Option<K>,
 }
 
 impl<K, T> Default for Bg<K, T> {
     fn default() -> Self {
-        Self { done: None, pending: None }
+        Self { done: None, pending: None, failed: None }
     }
 }
 
@@ -3548,13 +3700,13 @@ impl<K: PartialEq + Clone, T: Send + 'static> Bg<K, T> {
             }
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.pending = None;
+                self.failed = self.pending.take().map(|p| p.0);
                 false
             }
         }
     }
     fn has(&self, key: &K) -> bool {
-        self.done.as_ref().is_some_and(|d| d.0 == *key) || self.pending.as_ref().is_some_and(|d| d.0 == *key)
+        self.done.as_ref().is_some_and(|d| d.0 == *key) || self.pending.as_ref().is_some_and(|d| d.0 == *key) || self.failed.as_ref() == Some(key)
     }
     fn start(&mut self, ctx: &egui::Context, key: K, f: impl FnOnce() -> T + Send + 'static) {
         self.pending = Some((key, spawn(ctx, f)));
@@ -3748,6 +3900,8 @@ enum Act {
     LinesToArray,
     /// An array → JSON Lines.
     ArrayToLines,
+    /// Strings holding JSON → the values they hold.
+    ExpandStrings,
 }
 
 type Rows = Arc<Vec<Box<[u32]>>>;
@@ -4268,6 +4422,16 @@ impl State {
                     };
                 }
                 Act::ArrayToLines => (t("Đã chuyển mảng thành JSON Lines"), parse(&text).map_err(|e| e.describe()).and_then(|v| to_lines(&v))),
+                Act::ExpandStrings => {
+                    let r = parse(&text).map_err(|e| e.describe()).and_then(|mut v| match expand_json_strings(&mut v) {
+                        0 => Err(t("Không có chuỗi nào chứa đối tượng hoặc mảng JSON").to_string()),
+                        n => Ok((n, to_text(&v, indent))),
+                    });
+                    return match r {
+                        Ok((n, s)) => (tf(format!("Đã mở {} chuỗi JSON lồng", n)), Ok(s)),
+                        Err(e) => (String::new(), Err(e)),
+                    };
+                }
                 Act::Repair => {
                     return match repair(&text, indent) {
                         Ok((s, fixes)) if fixes.is_empty() => (t("JSON đã hợp lệ: chỉ định dạng lại").to_string(), Ok(s)),
@@ -5208,7 +5372,8 @@ impl State {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 icons::show(ui, "search", 15.0, p.fg3);
                 let id = ui.make_persistent_id("tbj-find");
-                let w = (ui.available_width() - 150.0).max(80.0);
+                // Room for "12 / 10 000+" and the three buttons: they were clipped in a narrow pane.
+                let w = (ui.available_width() - 210.0).max(80.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut self.find).id(id).frame(egui::Frame::NONE).hint_text(t("Tìm khoá hoặc giá trị… (Ctrl+F)")).desired_width(w));
                 if std::mem::take(&mut self.find_focus) {
                     r.request_focus();
@@ -5217,7 +5382,8 @@ impl State {
                     step = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
                     r.request_focus();
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // egui drops the focus on Escape before the field runs: check lost_focus too.
+                if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.find.clear();
                 }
                 if q.is_empty() {
@@ -5554,14 +5720,29 @@ impl State {
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            kit::seg(ui, p, &mut self.s.lang, &[(Lang::TypeScript, "TypeScript"), (Lang::Rust, "Rust (serde)"), (Lang::Go, "Go"), (Lang::Schema, "JSON Schema")]);
-            ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
-            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-                ui.set_height(28.0);
-                ui.add(egui::TextEdit::singleline(&mut self.s.root).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
-            });
+            let langs = [(Lang::TypeScript, "TypeScript"), (Lang::Rust, "Rust (serde)"), (Lang::Go, "Go"), (Lang::Schema, "JSON Schema"), (Lang::Yaml, "YAML")];
+            // Five segments do not fit a narrow pane (they were cut at its right edge): a list then.
+            if ui.available_width() >= 440.0 {
+                kit::seg(ui, p, &mut self.s.lang, &langs);
+            } else {
+                let name = langs.iter().find(|l| l.0 == self.s.lang).map_or("", |l| l.1);
+                egui::ComboBox::from_id_salt("tbj-lang").selected_text(name).width(150.0).show_ui(ui, |ui| {
+                    for (l, n) in langs {
+                        ui.selectable_value(&mut self.s.lang, l, n);
+                    }
+                });
+            }
+            // YAML is the document itself: it has no type names.
+            if self.s.lang != Lang::Yaml {
+                ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
+                egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                    ui.set_height(28.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.s.root).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
+                });
+            }
         });
-        let key = (g.gen, self.s.lang, self.s.root.trim().to_string());
+        let root = if self.s.lang == Lang::Yaml { String::new() } else { self.s.root.trim().to_string() };
+        let key = (g.gen, self.s.lang, root);
         self.code_out.poll();
         if !self.code_out.has(&key) {
             let (d, lang, root) = (g.doc.clone(), self.s.lang, key.2.clone());
@@ -5587,6 +5768,7 @@ impl State {
                 Lang::TypeScript => t("Khoá thiếu ở vài phần tử mảng thành trường tuỳ chọn (?)."),
                 Lang::Go => t("Khoá thiếu ở vài phần tử thành con trỏ với omitempty."),
                 Lang::Schema => t("Bản nháp 2020-12; khoá có ở mọi phần tử nằm trong required."),
+                Lang::Yaml => t("YAML dạng khối; chuỗi được đặt trong nháy khi có thể bị đọc thành số, true/false hoặc null."),
             };
             ui.label(RichText::new(note).size(12.0).color(p.fg3));
         });
@@ -5596,6 +5778,7 @@ impl State {
                 Lang::Rust => ("types.rs", "rs"),
                 Lang::Go => ("types.go", "go"),
                 Lang::Schema => ("schema.json", "json"),
+                Lang::Yaml => ("data.yaml", "yaml"),
             };
             self.save_as(&ctx, code.clone(), name, ext);
         }
@@ -5849,6 +6032,14 @@ impl State {
                     act = Some(Act::ArrayToLines);
                 }
             });
+            ui.separator();
+            ui.label(RichText::new(t("Chuỗi chứa JSON")).family(crate::theme::semibold()));
+            if kit::btn(ui, p, "brackets", t("Mở chuỗi JSON lồng"))
+                .on_hover_text(t("Chuỗi có nội dung là đối tượng hoặc mảng JSON được thay bằng chính giá trị đó, ở mọi cấp (có thể hoàn tác)"))
+                .clicked()
+            {
+                act = Some(Act::ExpandStrings);
+            }
             ui.separator();
             ui.label(RichText::new(t("Sắp xếp mảng")).family(crate::theme::semibold()));
             ui.horizontal(|ui| {
@@ -6855,5 +7046,48 @@ mod tests {
         // A repeated key does not make two different objects equal.
         assert_eq!(errs(r#"{"a": 1, "a": 1}"#, r#"{"const": {"a": 1, "b": 2}}"#).len(), 1);
         assert!(errs(r#"{"b": 2, "a": 1.0}"#, r#"{"enum": [{"a": 1, "b": 2}]}"#).is_empty());
+    }
+
+    #[test]
+    fn recursive_schemas_check_deep_documents_and_ref_loops_stop() {
+        let tree = r##"{"type": "object", "properties": {"c": {"$ref": "#"}}}"##;
+        let deep = format!("{}{{}}{}", "{\"c\": ".repeat(40), "}".repeat(40));
+        assert!(errs(&deep, tree).is_empty());
+        let bad = format!("{}1{}", "{\"c\": ".repeat(40), "}".repeat(40));
+        assert_eq!(errs(&bad, tree).len(), 1);
+        // anyOf over a loop branches on every turn: it still ends, with one error.
+        assert_eq!(errs("1", r##"{"anyOf": [{"$ref": "#"}, {"$ref": "#"}]}"##).len(), 1);
+    }
+
+    #[test]
+    fn yaml_output() {
+        let v = p(r#"{"name":"Ann","age":30,"tags":["a b","true",""],"addr":{"city":"Hà Nội","zip":"100000"},"list":[{"id":1,"x":null},[1,[]],{}],"k: v":"x # y","multi":"a\nb","on":"No","ctl":"\u0007"}"#);
+        let want = "name: Ann\nage: 30\ntags:\n  - a b\n  - \"true\"\n  - \"\"\naddr:\n  city: Hà Nội\n  zip: \"100000\"\nlist:\n  - id: 1\n    x: null\n  - - 1\n    - []\n  - {}\n\"k: v\": \"x # y\"\nmulti: \"a\\nb\"\n\"on\": \"No\"\nctl: \"\\u0007\"\n";
+        assert_eq!(to_yaml(&v), want);
+        assert_eq!(to_yaml(&p("[]")), "[]\n");
+        assert_eq!(to_yaml(&p("{}")), "{}\n");
+        assert_eq!(to_yaml(&p(r#""x""#)), "x\n");
+        assert_eq!(to_yaml(&p("-1.50")), "-1.50\n");
+        assert_eq!(to_yaml(&p("[[]]")), "- []\n");
+        assert_eq!(codegen(&p("[true]"), Lang::Yaml, "ignored"), "- true\n");
+    }
+
+    #[test]
+    fn expands_json_held_in_strings() {
+        let mut v = p(r#"{"a":"{\"b\":\"[1,2]\"}","c":"[x]","d":" {} ","e":"{not json}","f":"plain","g":5}"#);
+        assert_eq!(expand_json_strings(&mut v), 3);
+        assert_eq!(to_text(&v, Indent::Min), r#"{"a":{"b":[1,2]},"c":"[x]","d":{},"e":"{not json}","f":"plain","g":5}"#);
+        assert_eq!(expand_json_strings(&mut v), 0);
+        // Never nested past MAX_DEPTH (the result must parse again).
+        let deep = |inner: &str| p(&format!("{}{}{}", "[".repeat(505), escape_string(inner), "]".repeat(505)));
+        assert_eq!(expand_json_strings(&mut deep("[1]")), 1);
+        assert_eq!(expand_json_strings(&mut deep("[[[[[[[[1]]]]]]]]")), 0);
+    }
+
+    #[test]
+    fn repair_turns_odd_spaces_into_spaces() {
+        let (s, fixes) = repair("{\u{a0}\"a\":\u{a0}1,\u{b}\"b\": 2}", Indent::Min).unwrap();
+        assert_eq!(s, r#"{"a":1,"b":2}"#);
+        assert!(fixes.contains(&Fix::Strays));
     }
 }
