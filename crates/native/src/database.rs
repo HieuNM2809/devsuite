@@ -1454,7 +1454,7 @@ impl Database {
                                 let mut shown = 0;
                                 let groups: [(&str, &str, &[&str]); 4] = [
                                     ("Bảng", "table", &["table", "base table", ""]),
-                                    ("Khung nhìn", "eye", &["view", "materialized view"]),
+                                    ("Khung nhìn (view)", "eye", &["view", "materialized view"]),
                                     ("Hàm", "code", &["function", "procedure"]),
                                     ("Tập hợp", "file", &["collection", "index", "key"]),
                                 ];
@@ -1481,10 +1481,14 @@ impl Database {
                                             let okind = o["kind"].as_str().unwrap_or("table");
                                             let label = obj_label(o);
                                             let rows = o["rows"].as_u64().map(short_count).unwrap_or_default();
-                                            let r = hl_row(ui, p, icon, &label, &rows, &f);
-                                            let r = match o["rows"].as_u64() {
-                                                Some(n) => r.on_hover_text(crate::i18n::tf(format!("{okind} · ~{n} dòng · bấm để mở"))),
-                                                None => r,
+                                            let (r, cut) = hl_row(ui, p, icon, &label, &rows, &f);
+                                            // A cut name is shown whole on hover, above the row count.
+                                            let tip = o["rows"].as_u64().map(|n| crate::i18n::tf(format!("{okind} · ~{n} dòng · bấm để mở")));
+                                            let r = match (cut, tip) {
+                                                (true, Some(t)) => r.on_hover_text(format!("{label}\n{t}")),
+                                                (true, None) => r.on_hover_text(&label),
+                                                (false, Some(t)) => r.on_hover_text(t),
+                                                (false, None) => r,
                                             };
                                             if r.clicked() {
                                                 actions.push(TreeAct::OpenTable(id.clone(), db.clone(), o.clone()));
@@ -2448,19 +2452,37 @@ fn hl_append(job: &mut egui::text::LayoutJob, text: &str, q: &str, fmt: egui::te
     }
 }
 
-/// A tree row (as kit::tree_row) whose name shows the search match.
-fn hl_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, q: &str) -> egui::Response {
+/// A tree row (as kit::tree_row) whose name shows the search match. A name too long for the row
+/// is cut with "…" (it ran past the panel edge and hid the row count); true when it was cut.
+fn hl_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, q: &str) -> (egui::Response, bool) {
     let r = kit::tree_row(ui, p, icon, "", "", false, false);
+    let (font, xfont) = (egui::FontId::proportional(13.0), egui::FontId::proportional(11.5));
+    let measure = |t: &str, f: &egui::FontId| ui.fonts_mut(|fs| fs.layout_no_wrap(t.to_string(), f.clone(), p.fg).size().x);
+    let name_w = measure(text, &font);
+    let extra_w = if extra.is_empty() { 0.0 } else { measure(extra, &xfont) };
+    let (name_room, show_extra) = hl_room((r.rect.width() - 38.0).max(0.0), name_w, extra_w);
+    let cut = name_w > name_room;
+    let shown = if cut { kit::elide_with(text, name_room, |t| measure(t, &font)) } else { text.to_string() };
     let mut job = egui::text::LayoutJob::default();
-    hl_append(&mut job, text, q, egui::text::TextFormat { font_id: egui::FontId::proportional(13.0), color: p.fg, ..Default::default() }, p);
+    hl_append(&mut job, &shown, q, egui::text::TextFormat { font_id: font, color: p.fg, ..Default::default() }, p);
     let g = ui.painter().layout_job(job);
     let pos = egui::pos2(r.rect.left() + 32.0, r.rect.center().y - g.size().y / 2.0);
     let w = g.size().x;
     ui.painter().galley(pos, g, p.fg);
-    if !extra.is_empty() {
-        ui.painter().text(egui::pos2(pos.x + w + 8.0, r.rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), p.fg3);
+    if show_extra {
+        ui.painter().text(egui::pos2(pos.x + w + 8.0, r.rect.center().y), egui::Align2::LEFT_CENTER, extra, xfont, p.fg3);
     }
-    r
+    (r, cut)
+}
+
+/// Room for a tree row's name, and whether its grey count still shows: the count stays while the
+/// name fits beside it or keeps at least 60 px, else the name gets the whole row.
+fn hl_room(room: f32, name_w: f32, extra_w: f32) -> (f32, bool) {
+    if extra_w <= 0.0 {
+        return (room, false);
+    }
+    let with_extra = room - extra_w - 8.0;
+    if name_w <= with_extra || with_extra >= 60.0 { (with_extra.max(0.0), true) } else { (room, false) }
 }
 
 /// A loading row of the tree: spinner, text and a Cancel link. True when Cancel is clicked.
@@ -2653,8 +2675,11 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 }
             }
             let pending = edit.count();
+            // With the cell being typed in: filters and sorts wait for it too (see the reload below).
+            let held = edit.unsaved();
             // A page is loading (the one shown is the previous one).
             let loading = data_req.is_some();
+            let saving = job.as_ref().is_some_and(|(k, _)| *k == "save");
             let pk = pk_of(data.as_ref(), structure.as_ref());
             let pk_known = !pk.is_empty() || structure.is_some();
             let col_list: Vec<(String, String)> = data
@@ -2845,7 +2870,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     filter.clear();
                     apply = true;
                 }
-                if apply && pending > 0 {
+                if apply && held > 0 {
                     kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
                 } else if apply {
                     if sql && !nav.raw {
@@ -2907,7 +2932,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                     });
                 });
-                if apply && pending > 0 {
+                if apply && held > 0 {
                     kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
                 } else if apply {
                     *sort = nav.sorts.iter().filter(|s| !s.0.is_empty()).cloned().collect();
@@ -2948,13 +2973,15 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
                     // Read-only while a page is on its way: an edit made on the rows shown now
                     // would land on the rows of the page that replaces them.
-                    let ed = if loading { None } else { Some((&mut *edit, !pk.is_empty())) };
+                    // Also while a save is on its way: its answer clears the edits, so one made
+                    // meanwhile would be lost without a word.
+                    let ed = if loading || saving { None } else { Some((&mut *edit, !pk.is_empty())) };
                     grid_ui_ex(ui, p, r, ("table", name.as_str()), sort, &mut out, ed, (&target, &engine));
                 });
-                if pending > 0 && (out.sort.is_some() || out.filter.is_some()) {
+                if held > 0 && (out.sort.is_some() || out.filter.is_some()) {
                     // Sorting or filtering reloads the page, which would drop the edits.
                     kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
-                } else if pending == 0 {
+                } else if held == 0 {
                     if let Some((c, desc, add)) = out.sort {
                         sort_click(sort, c, desc, add);
                         nav.sorts = sort.clone();
@@ -3005,8 +3032,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if let Some(t) = total {
                             ui.label(RichText::new(crate::i18n::tf(format!("{t} bản ghi"))).size(12.0).color(p.fg2));
-                            ui.add_space(10.0);
                         }
+                        // Which rows of the table this page holds, as "201–400".
+                        let on_page = r["rows"].as_array().map_or(0, Vec::len);
+                        if let Some((a, b)) = page_rows(*page, *page_size, on_page) {
+                            ui.label(RichText::new(format!("{a}–{b}")).size(12.0).monospace().color(p.fg2));
+                        }
+                        ui.add_space(10.0);
                         // Rows per page, as TablePlus / HeidiSQL let you pick.
                         let mut size = *page_size;
                         egui::ComboBox::from_id_salt(("db-page-size", conn.as_str(), name.as_str()))
@@ -3113,7 +3145,9 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             t.edit.preview = None;
         }
     }
-    if reload && t.edit.count() > 0 {
+    // A cell still being typed in counts: a page button clicked while typing reloads before
+    // the cell is committed (next frame), which dropped the typed value.
+    if reload && t.edit.unsaved() > 0 {
         // Paging, the page size or a refresh would throw the edits away: stay where we are.
         if let TabKind::Table { page, page_size, .. } = &mut t.kind {
             *page = page_before;
@@ -3125,6 +3159,12 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         load_data(ctx, t);
     }
     open_sql
+}
+
+/// Rows `from–to` (from 1) of the table that page `page` holds with `n` rows on it; none when empty.
+fn page_rows(page: u64, size: u64, n: usize) -> Option<(u64, u64)> {
+    let start = page.saturating_mul(size.max(1));
+    (n > 0).then(|| (start.saturating_add(1), start.saturating_add(n as u64)))
 }
 
 /// The SELECT of a table page as the Data view loads it: its WHERE, its ORDER BY, and the page
@@ -3734,14 +3774,16 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             history_push(&conn, db.as_deref(), &q);
             x.hist = Some((q.clone(), ui.input(|i| i.time)));
             let path = format!("strata:/connections/{}/execute", enc(&conn));
-            let body = json!({ "db": db, "query": q, "max_rows": 5000 });
-            x.plan = None;
-            x.ran = Some((base, q.clone()));
-            x.err_at = None;
-            x.failed = None;
             // Several SQL statements run one at a time: a result tab each, stop at the first error.
             let batch = crate::dbx::Batch::new(base, &q, &engine);
             let many = is_sql(&engine) && batch.stmts.len() > 1;
+            // One statement is sent as parsed: raw text with MySQL DELIMITER lines is rejected.
+            let (sent_at, sent) = if is_sql(&engine) { single_stmt(base, &q, &batch.stmts) } else { (base, q.clone()) };
+            let body = json!({ "db": db, "query": sent, "max_rows": 5000 });
+            x.plan = None;
+            x.ran = Some((sent_at, sent));
+            x.err_at = None;
+            x.failed = None;
             x.batch = many.then(|| (batch, path.clone(), json!({ "db": db, "max_rows": 5000 })));
             // A write on production, or a risky statement anywhere, waits for a confirmation.
             let danger = crate::dbx::dangers(&q, &engine);
@@ -4097,6 +4139,16 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
         }
     }
     out
+}
+
+/// What a run of `q` (starting at char `base`) sends when it holds exactly one statement: that
+/// statement and its offset, when the raw text differs from it (DELIMITER lines, comments around
+/// it); else the text as it is.
+fn single_stmt(base: usize, q: &str, stmts: &[(usize, String)]) -> (usize, String) {
+    match stmts {
+        [(at, st)] if st.trim() != q.trim() && !st.trim().is_empty() => (*at, st.clone()),
+        _ => (base, q.to_string()),
+    }
 }
 
 fn restart_hist(hist: &mut Option<(String, f64)>, now: f64) {
@@ -5784,5 +5836,39 @@ mod tests {
         assert_eq!(step_shown(&[false], 0, true), Some(0));
         assert_eq!(step_shown(&[true, true], 1, true), None);
         assert_eq!(step_shown(&[], 0, true), None);
+    }
+
+    #[test]
+    fn one_statement_is_sent_as_parsed() {
+        // A routine between DELIMITER lines: the lines go, the offset points at CREATE.
+        let q = "DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND//\nDELIMITER ;";
+        let b = crate::dbx::Batch::new(5, q, "mysql");
+        assert_eq!(single_stmt(5, q, &b.stmts), (18, "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND".to_string()));
+        // The same text, or nothing parsed: sent as it is.
+        let plain = vec![(3, "select 1".to_string())];
+        assert_eq!(single_stmt(3, " select 1 ", &plain), (3, " select 1 ".to_string()));
+        assert_eq!(single_stmt(0, "-- x", &[]), (0, "-- x".to_string()));
+        // Several statements are a script (run one by one elsewhere): untouched here.
+        let two = vec![(0, "a".to_string()), (2, "b".to_string())];
+        assert_eq!(single_stmt(0, "a;b", &two), (0, "a;b".to_string()));
+    }
+
+    #[test]
+    fn page_row_range() {
+        assert_eq!(page_rows(0, 200, 200), Some((1, 200)));
+        assert_eq!(page_rows(2, 100, 37), Some((201, 237)));
+        assert_eq!(page_rows(0, 200, 0), None);
+        assert_eq!(page_rows(u64::MAX, 1000, 5), Some((u64::MAX, u64::MAX)));
+    }
+
+    #[test]
+    fn tree_name_room() {
+        // No count: the whole row.
+        assert_eq!(hl_room(200.0, 500.0, 0.0), (200.0, false));
+        // The count fits beside a short name, or leaves at least 60 px to a long one.
+        assert_eq!(hl_room(200.0, 50.0, 30.0), (162.0, true));
+        assert_eq!(hl_room(200.0, 500.0, 30.0), (162.0, true));
+        // Too narrow for both: the name takes the row and the count goes.
+        assert_eq!(hl_room(90.0, 500.0, 30.0), (90.0, false));
     }
 }
