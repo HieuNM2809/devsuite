@@ -765,11 +765,14 @@ impl Session {
                             Ok(n) => {
                                 let (replies, noted) = {
                                     let mut p = parser.lock().unwrap();
+                                    let had = p.callbacks().note.is_some();
                                     p.process(&buf[..n]);
-                                    (std::mem::take(&mut p.callbacks_mut().replies), p.callbacks().note.is_some())
+                                    (std::mem::take(&mut p.callbacks_mut().replies), !had && p.callbacks().note.is_some())
                                 };
                                 // A long command finished: one frame even while the terminal is
-                                // hidden, so its toast shows now (see Terminal::popups).
+                                // hidden, so its toast shows now (see Terminal::popups). Only when
+                                // the note is new: while nobody takes it (DevSuite locked) a busy
+                                // program must not cost a frame per read.
                                 if noted && note_pop.lock().unwrap().is_none() {
                                     note_ctx.request_repaint();
                                 }
@@ -1305,6 +1308,8 @@ pub struct Terminal {
     strip_right_w: f32,
     /// Lines of scrollback a new tab keeps (a setting; open tabs keep theirs).
     scrollback: usize,
+    /// Ctrl+wheel zoom gathered towards the next font step (see wheel_zoom).
+    zoom_acc: f32,
 }
 
 /// A tab in its own window. The session is the same one (its shell keeps running).
@@ -1451,6 +1456,12 @@ fn search_lines(lines: &[String], re: &regex::Regex) -> (Vec<usize>, usize) {
 /// the buttons and the match count (about 300 px), never under 110.
 fn find_field_width(room: f32) -> f32 {
     if room.is_nan() { 260.0 } else { (room - 300.0).clamp(110.0, 260.0) }
+}
+
+/// Width of a dialog that wants `want` px in a window `room` px wide: what is left of the window
+/// after the dialog's margins (a popped-out tab's window can be 360 px), never under 260.
+fn dialog_width(want: f32, room: f32) -> f32 {
+    if room.is_nan() { want } else { want.min(room - 84.0).max(260.0) }
 }
 
 /// After a new search: the index of the first hit at or after absolute line `prev` (the match
@@ -1675,6 +1686,7 @@ impl Terminal {
             pop_req: None,
             strip_right_w: 320.0,
             scrollback: scrollback_lines(s.as_ref().map(|s| s.scrollback).unwrap_or_else(default_scrollback)),
+            zoom_acc: 0.0,
         }
     }
 
@@ -1840,7 +1852,7 @@ impl Terminal {
         }
         let mut act = 0; // 1 close, 2 cancel
         let r = egui::Modal::new(egui::Id::NULL.with("term-close-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(dialog_width(460.0, ctx.content_rect().width()));
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "alert", 16.0, WARN_AMBER);
                 let title = if n > 1 { crate::i18n::tf(format!("Đóng {n} tab?")) } else { crate::i18n::t("Đóng tab?").to_string() };
@@ -2074,11 +2086,17 @@ impl Terminal {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     crate::icons::show(ui, "alert", 14.0, WARN_AMBER);
-                    ui.label(RichText::new(crate::i18n::t("Đang gửi phím tới CẢ HAI khung — mọi lệnh gõ vào sẽ chạy ở cả hai shell.")).family(crate::theme::semibold()).color(p.fg));
+                    // The button first (from the right), the warning cut to what is left: in a
+                    // narrow window it never pushes the button out of view.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::kit::btn(ui, p, "x", crate::i18n::t("Tắt gửi đồng thời")).clicked() {
                             off = true;
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let warn = crate::i18n::t("Đang gửi phím tới CẢ HAI khung — mọi lệnh gõ vào sẽ chạy ở cả hai shell.");
+                            // Cut text shows in full on hover (egui's truncate).
+                            ui.add(egui::Label::new(RichText::new(warn).family(crate::theme::semibold()).color(p.fg)).truncate());
+                        });
                     });
                 });
             });
@@ -2247,6 +2265,7 @@ impl Terminal {
         let area = rect.shrink2(pad);
         let rows = ((area.height() / rh).floor() as u16).max(2);
         let cols = ((area.width() / cw).floor() as u16).max(10);
+        let mut zoom_step = 0;
         let res = {
             let t = &mut self.tabs[idx];
             t.resize(rows, cols);
@@ -2490,6 +2509,12 @@ impl Terminal {
                 }
                 None => {}
             }
+            // Ctrl+wheel: the font size, like Windows Terminal (saved once the pane is drawn).
+            if resp.hovered() && !modal {
+                let (acc, step) = wheel_zoom(self.zoom_acc, ui.input(|i| i.zoom_delta()));
+                self.zoom_acc = acc;
+                zoom_step = step;
+            }
             // Wheel: scrollback, or arrow keys in full-screen apps (less, vim, htop).
             if resp.hovered() {
                 let dy = ui.input(|i| i.smooth_scroll_delta.y);
@@ -2591,7 +2616,11 @@ impl Terminal {
                     // Scrolled back: a pill that says how far, and a click on it goes to the end.
                     let label = crate::i18n::tf(format!("↑ lùi {} dòng · bấm để về cuối", s.scrollback()));
                     let at = egui::pos2(rect.right() - 16.0, rect.top() + 12.0);
-                    let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), Color32::WHITE);
+                    let mut galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(12.0), Color32::WHITE);
+                    // A narrow half of a split: only the count, so the pill stays inside the pane.
+                    if galley.size().x + 48.0 > rect.width() {
+                        galley = ui.painter().layout_no_wrap(format!("↑ {}", s.scrollback()), egui::FontId::proportional(12.0), Color32::WHITE);
+                    }
                     let r = egui::Rect::from_min_size(at - egui::vec2(galley.size().x + 16.0, 0.0), galley.size() + egui::vec2(16.0, 8.0));
                     let pr = ui.interact(r, egui::Id::NULL.with(("term-sb-pill", t.id)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Về cuối (Ctrl+Shift+End)"));
                     ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(if pr.hovered() { 210 } else { 170 }));
@@ -2676,6 +2705,15 @@ impl Terminal {
             }
             (restart, focused)
         };
+        if zoom_step != 0 {
+            let f = font_step(self.font, zoom_step);
+            if f != self.font {
+                self.font = f;
+                self.persist(Changed::Font);
+                // The grid was laid out with the old size this frame.
+                ctx.request_repaint();
+            }
+        }
         if let Some(text) = held {
             let mirror = mirror.filter(|&o| o != idx).and_then(|o| self.tabs.get(o)).map(|t| t.id);
             self.paste_ask = Some(PasteAsk { tab: self.tabs[idx].id, mirror, text, dont_ask: false });
@@ -2851,6 +2889,8 @@ impl Terminal {
         let mut open_dir: Option<PathBuf> = None;
         // A popped-out tab's chip: bring its window up / put it back here (by window key).
         let (mut focus_pop, mut dock_pop) = (None::<u64>, None::<u64>);
+        // Find / clear picked in the "more" menu of a narrow strip.
+        let (mut more_find, mut more_clear) = (false, false);
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 10, top: 6, bottom: STRIP_BOTTOM }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3175,9 +3215,13 @@ impl Terminal {
                         }
                     });
                 });
+                // Not room for every chip beside the tabs at their narrowest (a popped-out
+                // Terminal, Code's panel in a narrow window): find, clear, snippets, split and the
+                // keys fold into one "more" menu, so the chips never cover the tabs.
+                let compact = !agents_fit(strip_w, n_tabs, self.popped.len(), FULL_CHIPS_W);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.embedded.is_none() {
-                        chip_btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+Shift+A chọn tất cả · nhấp đúp chọn từ, nhấp ba lần chọn dòng, kéo ra ngoài mép để cuộn · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu"));
+                    if self.embedded.is_none() && !compact {
+                        chip_btn(ui, p, "info", "").on_hover_text(keys_help());
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -3255,7 +3299,51 @@ impl Terminal {
                         self.colors_dirty = false;
                         self.persist(Changed::Colors);
                     }
-                    if !self.tabs.is_empty() {
+                    if compact && !self.tabs.is_empty() {
+                        let mb = chip_btn(ui, p, "more", crate::i18n::t("Thao tác khác"));
+                        egui::Popup::menu(&mb).show(|ui| {
+                            ui.set_min_width(230.0);
+                            let item = |ui: &mut egui::Ui, text: &str, keys: &str| ui.add(egui::Button::new(text).shortcut_text(keys).min_size(egui::vec2(0.0, 24.0))).clicked();
+                            if item(ui, crate::i18n::t("Tìm trong output"), "Ctrl+Shift+F") {
+                                more_find = true;
+                                ui.close();
+                            }
+                            if item(ui, crate::i18n::t("Xoá màn hình"), "") {
+                                more_clear = true;
+                                ui.close();
+                            }
+                            if item(ui, crate::i18n::t("Đoạn lệnh đã lưu…"), if self.embedded.is_none() { "Ctrl+Shift+P" } else { "" }) {
+                                snips_toggle = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if item(ui, crate::i18n::t("Chia dọc — cạnh nhau"), if self.embedded.is_none() { "Alt+Shift+D" } else { "" }) {
+                                split = Some(Some(true));
+                                ui.close();
+                            }
+                            if item(ui, crate::i18n::t("Chia ngang — trên dưới"), "") {
+                                split = Some(Some(false));
+                                ui.close();
+                            }
+                            if self.split.is_some() {
+                                if item(ui, crate::i18n::t("Bỏ chia"), "") {
+                                    split = Some(None);
+                                    ui.close();
+                                }
+                                let mut on = self.broadcast;
+                                if ui.checkbox(&mut on, crate::i18n::t("Gửi phím tới cả hai khung")).changed() {
+                                    self.broadcast = on;
+                                    self.want_focus = true;
+                                    ui.close();
+                                }
+                            }
+                            if self.embedded.is_none() {
+                                ui.separator();
+                                ui.label(RichText::new(crate::i18n::t("Phím tắt")).size(11.5).color(p.fg3)).on_hover_text(keys_help());
+                            }
+                        });
+                    }
+                    if !compact && !self.tabs.is_empty() {
                         let sb = chip_btn(ui, p, "split", crate::i18n::t("Chia màn hình (Alt+Shift+D)"));
                         egui::Popup::menu(&sb).show(|ui| {
                             if ui.button(crate::i18n::t("Chia dọc — cạnh nhau")).clicked() {
@@ -3281,17 +3369,19 @@ impl Terminal {
                             }
                         });
                     }
-                    let sn = chip_btn_on(ui, p, "snippet", "", self.snips.is_some());
-                    let tip = if self.embedded.is_none() { crate::i18n::t("Đoạn lệnh đã lưu (Ctrl+Shift+P) — dán vào dấu nhắc, không tự chạy") } else { crate::i18n::t("Đoạn lệnh đã lưu — dán vào dấu nhắc, không tự chạy") };
-                    if sn.on_hover_text(tip).clicked() {
-                        snips_toggle = true;
+                    if !compact {
+                        let sn = chip_btn_on(ui, p, "snippet", "", self.snips.is_some());
+                        let tip = if self.embedded.is_none() { crate::i18n::t("Đoạn lệnh đã lưu (Ctrl+Shift+P) — dán vào dấu nhắc, không tự chạy") } else { crate::i18n::t("Đoạn lệnh đã lưu — dán vào dấu nhắc, không tự chạy") };
+                        if sn.on_hover_text(tip).clicked() {
+                            snips_toggle = true;
+                        }
                     }
                     if let Some(t) = self.tabs.get_mut(self.active) {
-                        if chip_btn(ui, p, "trash", crate::i18n::t("Xoá màn hình và lịch sử cuộn")).clicked() {
+                        if !compact && chip_btn(ui, p, "trash", crate::i18n::t("Xoá màn hình và lịch sử cuộn")).clicked() {
                             clear_tab(&ui.ctx().clone(), t);
                             self.want_focus = true;
                         }
-                        if chip_btn(ui, p, "search", crate::i18n::t("Tìm trong output (Ctrl+Shift+F)")).clicked() {
+                        if !compact && chip_btn(ui, p, "search", crate::i18n::t("Tìm trong output (Ctrl+Shift+F)")).clicked() {
                             self.find.get_or_insert_with(Find::default).focus = true;
                         }
                         // Commands run in this tab (shell integration), newest first.
@@ -3376,6 +3466,13 @@ impl Terminal {
                 });
             });
         });
+        if more_find {
+            self.find.get_or_insert_with(Find::default).focus = true;
+        }
+        if let (true, Some(t)) = (more_clear, self.tabs.get_mut(self.active)) {
+            clear_tab(ctx, t);
+            self.want_focus = true;
+        }
         if let (Some(a), Some(t)) = (hist_act, self.tabs.get_mut(self.active)) {
             match a {
                 BlockAct::Show(i) => select_block(t, i),
@@ -3404,6 +3501,18 @@ impl Terminal {
             if back || fwd {
                 self.active = cycle_tab(self.active, self.tabs.len(), if back { -1 } else { 1 });
                 self.want_focus = true;
+            }
+        }
+        // Ctrl+Alt+1…9: that tab, 9 the last one (as in Windows Terminal and browsers).
+        if self.embedded.is_none() && !modal && !self.tabs.is_empty() {
+            use egui::Key as K;
+            for (n, k) in [K::Num1, K::Num2, K::Num3, K::Num4, K::Num5, K::Num6, K::Num7, K::Num8, K::Num9].into_iter().enumerate() {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, k)) {
+                    if let Some(i) = tab_for_digit(n + 1, self.tabs.len()) {
+                        self.active = i;
+                        self.want_focus = true;
+                    }
+                }
             }
         }
         let (shift_t, zoom_in, zoom_out, zoom_reset) = ui.input(|i| {
@@ -3515,22 +3624,25 @@ impl Terminal {
         let Some((idx, h)) = self.ssh_form.as_mut() else { return };
         let mut act = 0; // 1 save, 2 save + connect, 3 cancel
         let r = egui::Modal::new(egui::Id::NULL.with("term-ssh-form")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(420.0);
+            let w = dialog_width(420.0, ctx.content_rect().width());
+            ui.set_width(w);
+            // Fields narrow with the dialog (label column ~90 px).
+            let fw = (w - 110.0).clamp(140.0, 300.0);
             ui.label(RichText::new(if idx.is_some() { crate::i18n::t("Sửa kết nối SSH") } else { crate::i18n::t("Kết nối SSH mới") }).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             egui::Grid::new("ssh-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label(crate::i18n::t("Tên"));
-                ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(300.0));
+                ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(fw));
                 ui.end_row();
                 ui.label(crate::i18n::t("Máy"));
-                ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(300.0));
+                ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(fw));
                 ui.end_row();
                 ui.label(crate::i18n::t("Cổng"));
                 ui.add(egui::DragValue::new(&mut h.port).range(1..=65535));
                 ui.end_row();
                 ui.label(crate::i18n::t("File khoá"));
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut h.key).hint_text(crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519")).desired_width(220.0));
+                    ui.add(egui::TextEdit::singleline(&mut h.key).hint_text(crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519")).desired_width(fw - 80.0));
                     if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
                         let start = dirs::home_dir().map(|d| d.join(".ssh")).unwrap_or_default();
                         if let Some(f) = rfd::FileDialog::new().set_directory(start).pick_file() {
@@ -3651,7 +3763,7 @@ impl Terminal {
         let (lines, ends) = paste_preview(&ask.text);
         let mut act = 0; // 1 paste, 2 one line, 3 cancel
         let r = egui::Modal::new(egui::Id::NULL.with("term-paste-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(dialog_width(540.0, ctx.content_rect().width()));
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "alert", 16.0, WARN_AMBER);
                 ui.label(RichText::new(crate::i18n::tf(format!("Dán {} dòng?", lines.len()))).family(crate::theme::semibold()).size(16.0).color(p.fg));
@@ -3692,7 +3804,8 @@ impl Terminal {
                     act = 3;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(crate::i18n::t("Enter dán · Esc huỷ")).size(11.5).color(p.fg3));
+                    // A narrow window: the keys hint gives way to the buttons.
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::t("Enter dán · Esc huỷ")).size(11.5).color(p.fg3)).truncate());
                 });
             });
         });
@@ -3733,7 +3846,9 @@ impl Terminal {
         let (mut close, mut save, mut delete, mut make_default, mut open) = (false, None::<(Option<usize>, CustomProfile, bool)>, None::<usize>, None::<String>, None::<String>);
         let mut cancel_form = false;
         let r = egui::Modal::new(egui::Id::NULL.with("term-profiles")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(580.0);
+            let w = dialog_width(580.0, ctx.content_rect().width());
+            ui.set_width(w);
+            let fw = (w - 140.0).clamp(160.0, 440.0);
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "terminal", 16.0, p.accent);
                 ui.label(RichText::new(crate::i18n::t("Hồ sơ shell")).family(crate::theme::semibold()).size(16.0).color(p.fg));
@@ -3750,14 +3865,14 @@ impl Terminal {
                 };
                 egui::Grid::new("term-prof-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.label(crate::i18n::t("Tên"));
-                    let nr = field(ui, &mut c.name, crate::i18n::t("vd. Nushell, PowerShell không profile"), 440.0, false);
+                    let nr = field(ui, &mut c.name, crate::i18n::t("vd. Nushell, PowerShell không profile"), fw, false);
                     if std::mem::take(&mut ed.focus) {
                         nr.request_focus();
                     }
                     ui.end_row();
                     ui.label(crate::i18n::t("Chương trình"));
                     ui.horizontal(|ui| {
-                        field(ui, &mut c.exe, r"C:\Program Files\PowerShell\7\pwsh.exe", 370.0, true);
+                        field(ui, &mut c.exe, r"C:\Program Files\PowerShell\7\pwsh.exe", fw - 70.0, true);
                         if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
                             if let Some(f) = rfd::FileDialog::new().add_filter(crate::i18n::t("Chương trình"), &["exe", "cmd", "bat"]).pick_file() {
                                 c.exe = f.to_string_lossy().into_owned();
@@ -3766,11 +3881,11 @@ impl Terminal {
                     });
                     ui.end_row();
                     ui.label(crate::i18n::t("Tham số"));
-                    field(ui, &mut c.args, "-NoLogo -NoProfile", 440.0, true);
+                    field(ui, &mut c.args, "-NoLogo -NoProfile", fw, true);
                     ui.end_row();
                     ui.label(crate::i18n::t("Thư mục bắt đầu"));
                     ui.horizontal(|ui| {
-                        field(ui, &mut c.dir, crate::i18n::t("để trống: thư mục của tab đang mở"), 370.0, false);
+                        field(ui, &mut c.dir, crate::i18n::t("để trống: thư mục của tab đang mở"), fw - 70.0, false);
                         if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
                             if let Some(d) = rfd::FileDialog::new().pick_folder() {
                                 c.dir = d.to_string_lossy().into_owned();
@@ -3779,7 +3894,7 @@ impl Terminal {
                     });
                     ui.end_row();
                     ui.label(crate::i18n::t("Biến môi trường"));
-                    ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(440.0));
+                    ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(fw));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
@@ -3966,7 +4081,7 @@ impl Terminal {
         let has_tab = !self.tabs.is_empty();
         let (mut paste, mut close, mut save, mut delete) = (None::<usize>, false, None::<(Option<usize>, Snippet)>, None::<usize>);
         let r = egui::Modal::new(egui::Id::NULL.with("term-snippets")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(16)).show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(dialog_width(540.0, ctx.content_rect().width()));
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "snippet", 16.0, p.accent);
                 ui.label(RichText::new(crate::i18n::t("Đoạn lệnh đã lưu")).family(crate::theme::semibold()).size(16.0).color(p.fg));
@@ -3977,13 +4092,13 @@ impl Terminal {
                 // Add / edit.
                 egui::Grid::new("term-snip-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.label(crate::i18n::t("Tên"));
-                    let nr = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(crate::i18n::t("vd. Dọn build")).desired_width(420.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    let nr = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(crate::i18n::t("vd. Dọn build")).desired_width((dialog_width(540.0, ctx.content_rect().width()) - 120.0).clamp(160.0, 420.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                     if std::mem::take(&mut sp.focus) {
                         nr.request_focus();
                     }
                     ui.end_row();
                     ui.label(crate::i18n::t("Lệnh"));
-                    ui.add(egui::TextEdit::singleline(&mut s.text).font(egui::TextStyle::Monospace).hint_text("cargo clean && cargo build").desired_width(420.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    ui.add(egui::TextEdit::singleline(&mut s.text).font(egui::TextStyle::Monospace).hint_text("cargo clean && cargo build").desired_width((dialog_width(540.0, ctx.content_rect().width()) - 120.0).clamp(160.0, 420.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                     ui.end_row();
                 });
                 ui.add_space(10.0);
@@ -4632,6 +4747,16 @@ fn tab_title_room(width: f32, n: usize) -> f32 {
     if per.is_nan() { 200.0 } else { per.clamp(36.0, 200.0) }
 }
 
+/// The keyboard and mouse help of the tab strip's info chip.
+fn keys_help() -> String {
+    let first = crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+Shift+A chọn tất cả · nhấp đúp chọn từ, nhấp ba lần chọn dòng, kéo ra ngoài mép để cuộn · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu");
+    format!("{first}\n{}", crate::i18n::t("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ"))
+}
+
+/// The chips at the right of the tab strip when none is folded away (info, colours, split,
+/// snippets, clear, find, history: 30 px and a gap each), plus room for the AI chip.
+const FULL_CHIPS_W: f32 = 7.0 * 34.0 + 44.0;
+
 /// Whether the agent pills (`pills` px) fit in the `left` px of the tab strip that the buttons at
 /// its right leave, beside `tabs` tabs at their narrowest (a short title, icon, close button)
 /// and `popped` chips of tabs in their own window, plus the new-tab buttons.
@@ -4719,6 +4844,34 @@ fn active_after_close(ids: &[u64], active: usize, closed: &[u64]) -> usize {
     // The tabs before the active one that are still open: the next open tab sits right there.
     let before = ids.iter().take(active).filter(|i| !closed.contains(i)).count();
     before.min(left.len() - 1)
+}
+
+/// The tab Ctrl+Alt+`digit` goes to among `len` tabs: 1…8 that one (if there is one), 9 the
+/// last.
+fn tab_for_digit(digit: usize, len: usize) -> Option<usize> {
+    match digit {
+        9 => len.checked_sub(1),
+        1..=8 => (digit <= len).then(|| digit - 1),
+        _ => None,
+    }
+}
+
+/// Ctrl+wheel (or a touchpad pinch) over a pane: from the zoom gathered so far (`acc`, the log of
+/// the factor) and this frame's `factor`, the new sum and a font step (1 bigger, -1 smaller, 0
+/// none). A wheel notch (egui spreads its factor of about 1.28 over a few frames) is one step;
+/// a frame with no zoom ends the gesture and drops what is left.
+fn wheel_zoom(acc: f32, factor: f32) -> (f32, i32) {
+    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-4 {
+        return (0.0, 0);
+    }
+    let acc = acc + factor.ln();
+    if acc >= 0.2 {
+        (0.0, 1)
+    } else if acc <= -0.2 {
+        (0.0, -1)
+    } else {
+        (acc, 0)
+    }
 }
 
 /// The tab index after Ctrl+Tab (`step` 1) or Ctrl+Shift+Tab (-1), wrapping around.
@@ -4845,6 +4998,8 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
     let now = ui.input(|i| i.time);
     let mut act = None;
     let mut animate = false;
+    // When a running command's timer must be drawn again (see run_tick).
+    let mut tick: Option<std::time::Duration> = None;
     let focused = ui.input(|i| i.focused);
     // Test switch DEVSUITE_NATIVE_TERM_HOVER: the last finished block drawn as hovered.
     let force_hover = std::env::var_os("DEVSUITE_NATIVE_TERM_HOVER").is_some();
@@ -4882,6 +5037,12 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         let long_run = b.start.is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) && b.running();
         if !(hovered || failed || long_run) {
             continue;
+        }
+        // A quiet command (sleep, a silent build step) prints nothing that would repaint: its
+        // timer ticks on its own while the window has focus, never faster than it can change.
+        if b.running() && focused {
+            let next = run_tick(b.start.map(|(_, t)| t.elapsed()).unwrap_or_default());
+            tick = Some(tick.map_or(next, |d: std::time::Duration| d.min(next)));
         }
         let status = match (b.end, b.exit) {
             (None, _) => format!("⏵ {}", fmt_took(b.start.map(|(_, t)| t.elapsed()).unwrap_or_default())),
@@ -4936,8 +5097,16 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
     }
     if animate {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    } else if let Some(d) = tick {
+        ui.ctx().request_repaint_after(d);
     }
     act
+}
+
+/// How soon a running command's timer ("⏵ 12.3 s", "4m 05s", "2h 03m") needs drawing again
+/// after `running_for`: every second, every 30 s once it shows hours.
+fn run_tick(running_for: std::time::Duration) -> std::time::Duration {
+    if running_for.as_secs() < 3600 { std::time::Duration::from_secs(1) } else { std::time::Duration::from_secs(30) }
 }
 
 /// How many chars of the command a block's pill shows in `room` px of `char_w` each: at most 48,
@@ -6421,5 +6590,58 @@ mod tests {
         assert!(agents_fit(1000.0, 2, 0, 300.0));
         assert!(!agents_fit(500.0, 3, 1, 300.0));
         assert!(!agents_fit(f32::NAN, 1, 0, 100.0));
+    }
+
+    #[test]
+    fn dialogs_fit_narrow_windows() {
+        assert_eq!(dialog_width(540.0, 1400.0), 540.0);
+        // A popped-out tab window at its narrowest.
+        assert_eq!(dialog_width(540.0, 360.0), 276.0);
+        assert_eq!(dialog_width(460.0, 300.0), 260.0);
+        assert_eq!(dialog_width(420.0, f32::NAN), 420.0);
+        // The strip folds its chips once they would cover the tabs.
+        assert!(agents_fit(1000.0, 3, 0, FULL_CHIPS_W));
+        assert!(!agents_fit(500.0, 2, 0, FULL_CHIPS_W));
+    }
+
+    #[test]
+    fn a_quiet_command_timer_ticks() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(run_tick(s(0)), s(1));
+        assert_eq!(run_tick(s(3599)), s(1));
+        assert_eq!(run_tick(s(3600)), s(30));
+    }
+
+    #[test]
+    fn ctrl_alt_digit_picks_a_tab() {
+        assert_eq!(tab_for_digit(1, 3), Some(0));
+        assert_eq!(tab_for_digit(3, 3), Some(2));
+        assert_eq!(tab_for_digit(4, 3), None);
+        assert_eq!(tab_for_digit(9, 3), Some(2));
+        assert_eq!(tab_for_digit(9, 12), Some(11));
+        assert_eq!(tab_for_digit(8, 12), Some(7));
+        assert_eq!(tab_for_digit(9, 0), None);
+        assert_eq!(tab_for_digit(1, 0), None);
+        assert_eq!(tab_for_digit(0, 5), None);
+        assert_eq!(tab_for_digit(10, 5), None);
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_the_font_once_a_notch() {
+        assert_eq!(wheel_zoom(0.0, 1.0), (0.0, 0));
+        // One notch in one frame.
+        assert_eq!(wheel_zoom(0.0, 1.28), (0.0, 1));
+        assert_eq!(wheel_zoom(0.0, 1.0 / 1.28), (0.0, -1));
+        // One notch spread over two frames: one step, on the second.
+        let half = 1.28f32.sqrt();
+        let (acc, step) = wheel_zoom(0.0, half);
+        assert_eq!(step, 0);
+        assert!(acc > 0.1 && acc < 0.2);
+        assert_eq!(wheel_zoom(acc, half), (0.0, 1));
+        // A frame without zoom ends the gesture: what was gathered is dropped.
+        assert_eq!(wheel_zoom(acc, 1.0), (0.0, 0));
+        assert_eq!(wheel_zoom(0.1, f32::NAN), (0.0, 0));
+        assert_eq!(wheel_zoom(0.1, 0.0), (0.0, 0));
+        assert_eq!(wheel_zoom(0.1, f32::INFINITY), (0.0, 0));
     }
 }
