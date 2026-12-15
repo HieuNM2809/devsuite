@@ -1634,10 +1634,11 @@ impl Terminal {
         self.tabs.is_empty()
     }
 
+    /// Closes the active tab, asking first when it is busy (the same confirmation as its own
+    /// close button), so Code's panel button never kills a running command unasked.
     pub fn close_active(&mut self) {
-        if !self.tabs.is_empty() {
-            self.tabs.remove(self.active.min(self.tabs.len() - 1));
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if let Some(id) = self.tabs.get(self.active.min(self.tabs.len().saturating_sub(1))).map(|t| t.id) {
+            self.request_close(vec![id]);
         }
     }
 
