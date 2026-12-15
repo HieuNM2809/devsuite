@@ -8012,6 +8012,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dùng được {room} host", "{room} usable hosts"),
             ("Mỗi mạng IPv4 cộng thêm địa chỉ mạng và broadcast rồi làm tròn lên lũy thừa của 2; mạng lớn được cấp trước để không lệch ranh giới.", "Each IPv4 subnet adds the network and broadcast addresses, then rounds up to a power of 2; bigger subnets are placed first so boundaries stay aligned."),
             ("Chỉ liệt kê địa chỉ IPv4 của từng card (theo GetAdaptersInfo của Windows); IPv6 ra Internet ở khung trên.", "Lists only each adapter's IPv4 addresses (from Windows GetAdaptersInfo); the outbound IPv6 is in the box above."),
+            ("Mọi trạng thái", "Any status"),
+            ("Có trên máy này", "On this device"),
+            ("Chỉ hiện một loại mục hoặc một trạng thái đồng bộ", "Show only one kind of item or one sync status"),
+            ("Thư mục “{}” không còn: đã mở thư mục cha", "Folder “{}” is gone: opened its parent folder"),
+            ("Thuộc tính…    Alt+Enter", "Properties…    Alt+Enter"),
+            ("Không mở được hộp thoại Thuộc tính của Windows.", "Could not open the Windows Properties dialog."),
         ])
     })
 }
