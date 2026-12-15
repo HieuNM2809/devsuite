@@ -1211,7 +1211,8 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         if ch == b'#' {
             // Swift `#"raw \ string"#`.
             if s.swift {
-                let h = b[i..].iter().take_while(|&&x| x == b'#').count();
+                // Bounded: a long run of `#` was counted again from each of its bytes (seconds).
+                let h = b[i..].iter().take(32).take_while(|&&x| x == b'#').count();
                 if b.get(i + h) == Some(&b'"') {
                     let end = hashed_end(t, i + h + 1, h);
                     o.push(i, end, c.string);
@@ -1449,9 +1450,13 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             while k < n && (b[k] == b'-' || b[k] == b'+' || b[k].is_ascii_digit()) {
                 k += 1;
             }
-            let e = line_end(b, k);
-            let rest = t[k..e].trim();
-            if rest.is_empty() || rest.starts_with('#') {
+            // Only blanks, then the line end or a comment: looked at without scanning the rest of
+            // the line (a long line of `> > >` rescanned it at every `>`).
+            let mut q = k;
+            while q < n && (b[q] == b' ' || b[q] == b'\t') {
+                q += 1;
+            }
+            if q >= n || matches!(b[q], b'\n' | b'\r' | b'#') {
                 let ls = b[..i].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
                 block = Some(b[ls..].iter().take_while(|&&x| x == b' ').count());
                 o.push(i, k, c.ctl);
@@ -1614,11 +1619,15 @@ fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
             while j < n && b[j] != b'>' {
                 let x = b[j];
                 if x == b'"' || x == b'\'' {
-                    let e = t[j + 1..].find(x as char).map(|k| j + 1 + k + 1).unwrap_or(n);
-                    if dir && e > j + 1 {
+                    let found = t[j + 1..].find(x as char);
+                    let e = found.map(|k| j + 1 + k + 1).unwrap_or(n);
+                    // Unclosed, the code runs to the end of the text (cutting off its last byte
+                    // split a multi-byte character and panicked).
+                    let inner = if found.is_some() { e - 1 } else { e };
+                    if dir && inner > j + 1 {
                         o.push(j, j + 1, c.string);
-                        code(&t[..e - 1], j + 1, &js, c, o);
-                        o.push(e - 1, e, c.string);
+                        code(&t[..inner], j + 1, &js, c, o);
+                        o.push(inner, e, c.string);
                     } else {
                         o.push(j, e, c.string);
                     }
@@ -1982,10 +1991,17 @@ fn css(t: &str, start: usize, c: &Colors, o: &mut Out) {
             j += 1;
         }
         let word = &t[i..j];
-        if j == i + prefix || word.bytes().all(|x| x == b'-') {
+        if j == i + prefix {
             let w = utf8_len(ch);
             o.push(i, (i + w).min(n), c.punct);
             i += w;
+            continue;
+        }
+        // A run of dashes in one step: a byte at a time rescanned the run from each (minutes on
+        // a long `-----` line).
+        if word.bytes().all(|x| x == b'-') {
+            o.push(i, j, c.punct);
+            i = j;
             continue;
         }
         let mut k = j;
@@ -1997,7 +2013,8 @@ fn css(t: &str, start: usize, c: &Colors, o: &mut Out) {
         if call && word.eq_ignore_ascii_case("url") {
             let q = j + 1 + b[j + 1..].iter().take_while(|&&x| x == b' ').count();
             if !matches!(b.get(q), Some(b'"' | b'\'')) {
-                if let Some(p) = b[q..line_end(b, q)].iter().position(|&x| x == b')') {
+                // Looked for nearby only: `url(url(url(…` on one long line rescanned the line each time.
+                if let Some(p) = b[q.min(n)..n.min(q + 2048)].iter().position(|&x| x == b')' || x == b'\n').filter(|&p| b[q + p] == b')') {
                     o.push(i, j, c.func);
                     o.push(j, j + 1, c.punct);
                     o.push(j + 1, q + p, c.string);
@@ -2112,8 +2129,10 @@ fn ignore(t: &str, start: usize, c: &Colors, o: &mut Out) {
         while i < le {
             let x = b[i];
             if x == b'\\' && i + 1 < le {
-                o.push(i, i + 2, c.string);
-                i += 2;
+                // The escaped character may be several bytes (`\é`): a cut inside it panicked.
+                let e = (i + 1 + utf8_len(b[i + 1])).min(le);
+                o.push(i, e, c.string);
+                i = e;
                 continue;
             }
             if x == b' ' || x == b'\t' {
@@ -2261,8 +2280,8 @@ fn conf(t: &str, start: usize, c: &Colors, o: &mut Out) {
             _ => {}
         }
         if stmt && ch == b'<' {
-            let le = line_end(b, i);
-            let e = b[i..le].iter().position(|&x| x == b'>').map_or(le, |k| i + k);
+            // The `>` or the line end, in one scan (`<a><b><c>…` on one line rescanned it per tag).
+            let e = b[i..].iter().position(|&x| x == b'>' || x == b'\n').map_or(n, |k| i + k);
             let mut k = i + 1 + (b.get(i + 1) == Some(&b'/')) as usize;
             o.push(i, k, c.punct);
             let ns = k;
@@ -2375,7 +2394,8 @@ impl Cache {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut h);
-        (lang as u8, dark, fg.to_array(), font.size.to_bits()).hash(&mut h);
+        // The family too: a switch between monospace and proportional at one size kept the old font.
+        (lang as u8, dark, fg.to_array(), font.size.to_bits(), &font.family).hash(&mut h);
         let key = h.finish();
         if self.key != key || self.job.is_none() {
             self.job = Some(job(text, lang, &Colors::new(dark, fg), font));
@@ -3433,5 +3453,51 @@ mod tests {
         // Many brackets on one line stay quick (each `]` is looked for once).
         let many = "[x ".repeat(20000);
         let _ = run(&many, l);
+    }
+
+    fn assert_covers(src: &str, l: Lang) {
+        let j = run(src, l);
+        let mut at = 0;
+        for s in &j.sections {
+            assert_eq!(s.byte_range.start.0, at, "{l:?} {src:?}");
+            assert!(src.is_char_boundary(s.byte_range.end.0), "{l:?} {src:?}");
+            at = s.byte_range.end.0;
+        }
+        assert_eq!(at, src.len(), "{l:?} {src:?}");
+    }
+
+    /// Found by fuzzing: escapes before a multi-byte character, unclosed Vue directive values.
+    #[test]
+    fn multibyte_characters_are_never_cut() {
+        assert_covers("a\\é\n\\😀", Lang::Ignore);
+        assert_covers("<a @x=\"~\u{302}", Lang::Vue);
+        assert_covers("<a :x='é", Lang::Vue);
+        assert_eq!(color("*.log\nfoo\\ bar\n", Lang::Ignore, "\\ "), cs().string);
+    }
+
+    /// Long runs of one token were rescanned from each byte (Swift `#`, CSS `-` and `url(`,
+    /// YAML `>`, nginx `<tag>`): seconds to minutes on a 200 KB file.
+    #[test]
+    fn long_runs_stay_linear() {
+        for (tok, l) in [("#", Lang::Swift), ("-", Lang::Css), ("url(", Lang::Css), ("> ", Lang::Yaml), ("<a>", Lang::Nginx)] {
+            let src = format!("a {{ b: {} }}\n", tok.repeat(100_000 / tok.len()));
+            let t = std::time::Instant::now();
+            assert_covers(&src, l);
+            assert!(t.elapsed() < std::time::Duration::from_secs(3), "{l:?} {tok:?}: {:?}", t.elapsed());
+        }
+        // Colors unchanged: dashes are punctuation, `url(x)` a string, `|` a block scalar.
+        let c = cs();
+        assert_eq!(color("a { b: -- ; }", Lang::Css, "--"), c.punct);
+        assert_eq!(color("a { b: url(x.png) }", Lang::Css, "x.png"), c.string);
+        assert_eq!(color("k: |  # c\n  text\n", Lang::Yaml, "text"), c.string);
+        assert_eq!(color("k: > x\n", Lang::Yaml, "x"), c.string);
+    }
+
+    #[test]
+    fn cache_follows_the_font_family() {
+        let mut cache = Cache::default();
+        let a = cache.get("x", Lang::Plain, true, FG, &FontId::monospace(12.0));
+        let b = cache.get("x", Lang::Plain, true, FG, &FontId::proportional(12.0));
+        assert_ne!(a.sections[0].format.font_id, b.sections[0].format.font_id);
     }
 }
